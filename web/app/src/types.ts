@@ -22,6 +22,7 @@ export type RequestFieldType =
   | { fields: RequestField[] }
   | { asset: string }
   | { input: string }
+  | { prompt: string[] | { min?: number } }
 
 export interface RequestField {
   name: string

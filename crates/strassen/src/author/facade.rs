@@ -1486,6 +1486,20 @@ pub trait RequestHost {
         let host = HostTensor::from_raw(desc, vec![0u8; byte_len])?;
         self.import_host_tensor(host)
     }
+    /// Zeros that [`Self::grow_handle`] can make `reserve` bytes long.
+    fn create_zeros_to_grow(&mut self, desc: TensorDesc, _reserve: u64) -> AuthorResult<HandleRecord> {
+        self.create_zeros(desc)
+    }
+    /// `handle_id`'s tensor with more rows along `axis`, zeros, and nothing copied. That handle is
+    /// gone then. `None` if it has to be a new tensor.
+    fn grow_handle(
+        &mut self,
+        _handle_id: u64,
+        _desc: &TensorDesc,
+        _axis: usize,
+    ) -> AuthorResult<Option<HandleRecord>> {
+        Ok(None)
+    }
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord>;
     fn create_scalar_i64(&mut self, value: i64) -> AuthorResult<HandleRecord> {
         let desc = TensorDesc::contiguous(Vec::new(), DType::I64);
@@ -1811,6 +1825,25 @@ pub trait RequestHost {
     ) -> AuthorResult<Option<Vec<u8>>> {
         Ok(Some(local_payload.to_vec()))
     }
+
+    fn ulysses_send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()> {
+        Err(AuthorError::InvalidOp {
+            op: "Distributed::send_bytes".into(),
+            detail: format!(
+                "point-to-point send to rank {dst_rank} ({} bytes) requires a distributed host",
+                payload.len()
+            ),
+        })
+    }
+
+    fn ulysses_recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>> {
+        Err(AuthorError::InvalidOp {
+            op: "Distributed::recv_bytes".into(),
+            detail: format!(
+                "point-to-point recv from rank {src_rank} ({byte_len} bytes) requires a distributed host"
+            ),
+        })
+    }
 }
 
 /// Host-supplied lifetime-branded request capability (`cr-434` §4, `API-REVISION.md` A4–A19).
@@ -1988,6 +2021,150 @@ impl<'r> Reusable<'_, 'r> {
     }
 }
 
+/// Structured broadcast payload combining small JSON metadata `M`, validated [`HostTensor`]s
+/// (preserving exact [`TensorDesc`] shape/dtype/layout), and optional raw byte blobs (e.g. `f64`
+/// coordinate tables that have no [`DType`] variant).
+#[derive(Debug, Clone)]
+pub struct DistributedPlan<M> {
+    pub meta: M,
+    pub tensors: Vec<HostTensor>,
+    pub blobs: Vec<Vec<u8>>,
+}
+
+impl<M> DistributedPlan<M> {
+    #[inline]
+    pub fn new(meta: M) -> Self {
+        Self { meta, tensors: Vec::new(), blobs: Vec::new() }
+    }
+
+    #[inline]
+    pub fn with_tensor(mut self, tensor: HostTensor) -> Self {
+        self.tensors.push(tensor);
+        self
+    }
+
+    #[inline]
+    pub fn with_blob(mut self, blob: Vec<u8>) -> Self {
+        self.blobs.push(blob);
+        self
+    }
+}
+
+/// Rank-0 preparation outcome in [`Distributed::leader_prepare_then_run`].
+#[derive(Debug)]
+pub enum LeaderPrep<M, L, Early = ()> {
+    /// Broadcast `plan` to all ranks and execute the shared `run` path (`leader_local` stays on
+    /// rank 0).
+    Proceed { plan: DistributedPlan<M>, leader_local: L },
+    /// Short-circuit cleanly (e.g. passthrough upscale): broadcasts a skip sentinel so followers
+    /// exit immediately with [`DistributedRun::FollowerDone`]; rank 0 receives
+    /// [`DistributedRun::Leader`]`(early)`.
+    ShortCircuit(Early),
+}
+
+/// Outcome of [`Distributed::leader_prepare_then_run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistributedRun<Out> {
+    Leader(Out),
+    FollowerDone,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DistributedPlanWireHeader<M> {
+    meta: M,
+    tensor_descs: Vec<TensorDesc>,
+    blob_count: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+enum LeaderPrepWire<M> {
+    Proceed(M),
+    ShortCircuit,
+    LeaderPaused { next_step: usize, total_steps: usize },
+    LeaderFailed(String),
+}
+
+#[inline]
+fn dist_err(op: &str, detail: impl Into<String>) -> AuthorError {
+    AuthorError::InvalidOp { op: format!("Distributed::{op}"), detail: detail.into() }
+}
+
+fn encode_distributed_plan<M: Serialize>(plan: &DistributedPlan<M>) -> AuthorResult<Vec<u8>> {
+    let header = DistributedPlanWireHeader {
+        meta: &plan.meta,
+        tensor_descs: plan.tensors.iter().map(|t| t.desc().clone()).collect(),
+        blob_count: plan.blobs.len(),
+    };
+    let header_json = serde_json::to_vec(&header)
+        .map_err(|e| dist_err("broadcast_plan", format!("serialize plan header: {e}")))?;
+    let header_len = u32::try_from(header_json.len())
+        .map_err(|_| dist_err("broadcast_plan", format!("plan header {} B > u32::MAX", header_json.len())))?;
+
+    let mut total_len = 4usize.checked_add(header_json.len())
+        .ok_or_else(|| dist_err("broadcast_plan", "plan wire length overflow"))?;
+    for slice_len in plan.tensors.iter().map(|t| t.bytes().len()).chain(plan.blobs.iter().map(Vec::len)) {
+        total_len = total_len.checked_add(8).and_then(|n| n.checked_add(slice_len))
+            .ok_or_else(|| dist_err("broadcast_plan", "plan wire length overflow"))?;
+    }
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&header_len.to_le_bytes());
+    out.extend_from_slice(&header_json);
+    for bytes in plan.tensors.iter().map(HostTensor::bytes).chain(plan.blobs.iter().map(Vec::as_slice)) {
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    Ok(out)
+}
+
+fn decode_distributed_plan<M: DeserializeOwned>(raw: &[u8]) -> AuthorResult<DistributedPlan<M>> {
+    let take = |pos: &mut usize, len: usize| -> AuthorResult<&[u8]> {
+        let end = pos.checked_add(len).filter(|&e| e <= raw.len()).ok_or_else(|| {
+            dist_err("broadcast_plan", format!("truncated packet at {} (need {len} B, total {} B)", *pos, raw.len()))
+        })?;
+        let slice = &raw[*pos..end];
+        *pos = end;
+        Ok(slice)
+    };
+    let take_prefixed = |pos: &mut usize| -> AuthorResult<&[u8]> {
+        let len_u64 = u64::from_le_bytes(take(pos, 8)?.try_into().expect("8 B len"));
+        let len = usize::try_from(len_u64)
+            .map_err(|_| dist_err("broadcast_plan", "payload length exceeds usize"))?;
+        take(pos, len)
+    };
+
+    let mut pos = 0usize;
+    let hdr_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4 B hdr len")) as usize;
+    let header: DistributedPlanWireHeader<M> = serde_json::from_slice(take(&mut pos, hdr_len)?)
+        .map_err(|e| dist_err("broadcast_plan", format!("deserialize plan header: {e}")))?;
+
+    let max_items = (raw.len() - pos) / 8;
+    if header.tensor_descs.len().checked_add(header.blob_count).is_none_or(|n| n > max_items) {
+        return Err(dist_err(
+            "broadcast_plan",
+            format!(
+                "header declares {} tensor(s) + {} blob(s) exceeding remaining {} B",
+                header.tensor_descs.len(),
+                header.blob_count,
+                raw.len() - pos
+            ),
+        ));
+    }
+
+    let mut tensors = Vec::with_capacity(header.tensor_descs.len());
+    for desc in header.tensor_descs {
+        tensors.push(HostTensor::from_raw(desc, take_prefixed(&mut pos)?.to_vec())?);
+    }
+    let mut blobs = Vec::with_capacity(header.blob_count);
+    for _ in 0..header.blob_count {
+        blobs.push(take_prefixed(&mut pos)?.to_vec());
+    }
+    if pos != raw.len() {
+        return Err(dist_err("broadcast_plan", format!("{} unexpected trailing byte(s)", raw.len() - pos)));
+    }
+    Ok(DistributedPlan { meta: header.meta, tensors, blobs })
+}
+
 /// Request-scoped distributed sequence-parallel handle returned by [`Request::distributed`].
 #[must_use]
 pub struct Distributed<'a, 'r>(&'a mut Request<'r>);
@@ -1999,13 +2176,25 @@ impl<'r> Distributed<'_, 'r> {
         self.0.host.borrow().ulysses_rank()
     }
 
+    #[inline]
+    pub fn is_distributed(&self) -> bool {
+        self.rank().is_distributed()
+    }
+
+    #[inline]
+    pub fn is_leader(&self) -> bool {
+        self.rank().rank == 0
+    }
+
+    #[inline]
+    pub fn is_follower(&self) -> bool {
+        self.is_distributed() && self.rank().rank > 0
+    }
+
     /// Broadcast an opaque host byte packet from rank 0 to all Ulysses ranks.
     pub fn broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
         self.0.check_cancelled()?;
-        self.0
-            .host
-            .borrow_mut()
-            .ulysses_broadcast_bytes(rank0_payload)
+        self.0.host.borrow_mut().ulysses_broadcast_bytes(rank0_payload)
     }
 
     /// Gather ragged host byte slices from all Ulysses ranks onto rank 0.
@@ -2015,10 +2204,244 @@ impl<'r> Distributed<'_, 'r> {
         rank_byte_counts: &[usize],
     ) -> AuthorResult<Option<Vec<u8>>> {
         self.0.check_cancelled()?;
+        self.0.host.borrow_mut().ulysses_gather_bytes_ragged(local_payload, rank_byte_counts)
+    }
+
+    /// Logical AND of a per-rank boolean capability/readiness flag across the gang.
+    /// Single-GPU (`world_size <= 1`): returns `local_ready` with zero collectives.
+    pub fn all_true(&mut self, local_ready: bool) -> AuthorResult<bool> {
+        self.0.check_cancelled()?;
+        let rank_cfg = self.rank();
+        if !rank_cfg.is_distributed() {
+            return Ok(local_ready);
+        }
+        let gathered = self.gather_bytes_ragged(&[u8::from(local_ready)], &vec![1usize; rank_cfg.world_size])?;
+        let agreed = if rank_cfg.rank == 0 {
+            let flags = gathered.as_deref()
+                .ok_or_else(|| dist_err("all_true", "rank 0 gather returned None"))?;
+            if flags.len() != rank_cfg.world_size {
+                return Err(dist_err("all_true", format!("gathered {} flag(s) != {}", flags.len(), rank_cfg.world_size)));
+            }
+            Some([u8::from(flags.iter().all(|&b| b != 0))])
+        } else {
+            None
+        };
+        let bcast = self.broadcast_bytes(agreed.as_ref().map(|b| b.as_slice()))?;
+        if bcast.len() != 1 {
+            return Err(dist_err("all_true", format!("broadcast readiness len {} != 1", bcast.len())));
+        }
+        Ok(bcast[0] != 0)
+    }
+
+    /// Broadcast any `Serialize + DeserializeOwned` control/metadata struct from rank 0.
+    /// Single-GPU (`world_size <= 1`): returns `rank0_value` by move with zero serialization.
+    pub fn broadcast_json<T: Serialize + DeserializeOwned>(&mut self, rank0_value: Option<T>) -> AuthorResult<T> {
+        self.0.check_cancelled()?;
+        let rank_cfg = self.rank();
+        if !rank_cfg.is_distributed() {
+            return rank0_value.ok_or_else(|| dist_err("broadcast_json", "rank 0 must supply a value"));
+        }
+        if rank_cfg.rank == 0 {
+            let value = rank0_value.ok_or_else(|| dist_err("broadcast_json", "rank 0 must supply a value"))?;
+            let encoded = serde_json::to_vec(&value)
+                .map_err(|e| dist_err("broadcast_json", format!("serialize: {e}")))?;
+            let _ = self.broadcast_bytes(Some(&encoded))?;
+            Ok(value)
+        } else {
+            let raw = self.broadcast_bytes(None)?;
+            serde_json::from_slice(&raw)
+                .map_err(|e| dist_err("broadcast_json", format!("deserialize: {e}")))
+        }
+    }
+
+    /// Broadcast validated [`HostTensor`]s from rank 0 to all ranks in one collective packet.
+    /// Single-GPU (`world_size <= 1`): returns `rank0_tensors` by move with zero copy.
+    pub fn broadcast_tensors(&mut self, rank0_tensors: Option<Vec<HostTensor>>) -> AuthorResult<Vec<HostTensor>> {
+        self.0.check_cancelled()?;
+        let rank_cfg = self.rank();
+        if !rank_cfg.is_distributed() {
+            return rank0_tensors.ok_or_else(|| dist_err("broadcast_tensors", "rank 0 must supply tensors"));
+        }
+        let plan = if rank_cfg.rank == 0 {
+            let tensors = rank0_tensors.ok_or_else(|| dist_err("broadcast_tensors", "rank 0 must supply tensors"))?;
+            Some(DistributedPlan { meta: (), tensors, blobs: Vec::new() })
+        } else {
+            None
+        };
+        Ok(self.broadcast_plan(plan)?.tensors)
+    }
+
+    /// Broadcast a [`DistributedPlan<M>`] (JSON meta + validated [`HostTensor`]s + raw blobs) in
+    /// one single [`Self::broadcast_bytes`] collective.
+    /// Single-GPU (`world_size <= 1`): zero serialization and zero copy.
+    pub fn broadcast_plan<M: Serialize + DeserializeOwned>(
+        &mut self,
+        rank0_plan: Option<DistributedPlan<M>>,
+    ) -> AuthorResult<DistributedPlan<M>> {
+        self.0.check_cancelled()?;
+        let rank_cfg = self.rank();
+        if !rank_cfg.is_distributed() {
+            return rank0_plan.ok_or_else(|| dist_err("broadcast_plan", "rank 0 must supply a plan"));
+        }
+        if rank_cfg.rank == 0 {
+            let plan = rank0_plan.ok_or_else(|| dist_err("broadcast_plan", "rank 0 must supply a plan"))?;
+            let encoded = encode_distributed_plan(&plan)?;
+            let _ = self.broadcast_bytes(Some(&encoded))?;
+            Ok(plan)
+        } else {
+            decode_distributed_plan(&self.broadcast_bytes(None)?)
+        }
+    }
+
+    /// Broadcast one on-device [`Tensor<'r>`] from rank 0 to all ranks:
+    /// - `world_size == 1`: returns `rank0_tensor` untouched on GPU (`0 B` D2H / `0 B` H2D).
+    /// - `world_size > 1`: rank 0 reads back (optionally casting to `wire_dtype`, e.g. `Bf16`),
+    ///   broadcasts via [`Self::broadcast_tensors`], and returns its original on-device
+    ///   [`Tensor<'r>`] while followers import the received [`HostTensor`] onto their GPU.
+    pub async fn broadcast_device_tensor(
+        &mut self,
+        rank0_tensor: Option<Tensor<'r>>,
+        wire_dtype: Option<DType>,
+    ) -> AuthorResult<Tensor<'r>> {
+        self.0.check_cancelled()?;
+        let rank_cfg = self.rank();
+        if rank_cfg.rank == 0 || !rank_cfg.is_distributed() {
+            let tensor = rank0_tensor
+                .ok_or_else(|| dist_err("broadcast_device_tensor", "rank 0 must supply a tensor"))?;
+            self.0.check_tensor("Distributed::broadcast_device_tensor", &tensor)?;
+            if !rank_cfg.is_distributed() {
+                return Ok(tensor);
+            }
+            let host = self.0.readback(&tensor).await?;
+            let wire = match wire_dtype {
+                Some(dt) if host.dtype() != dt => {
+                    HostTensor::from_f32_as(&host.to_f32()?, host.shape().to_vec(), dt)?
+                        .with_layout(host.layout())
+                }
+                _ => host,
+            };
+            let _ = self.broadcast_tensors(Some(vec![wire]))?;
+            Ok(tensor)
+        } else {
+            let mut received = self.broadcast_tensors(None)?;
+            if received.len() != 1 {
+                return Err(dist_err("broadcast_device_tensor", format!("expected 1 tensor, got {}", received.len())));
+            }
+            self.0.import(received.pop().expect("len == 1")).await
+        }
+    }
+
+    /// Unified rank-0-prepare -> broadcast -> all-rank-run orchestrator.
+    ///
+    /// - Only rank 0 invokes `prepare(req)`.
+    /// - `LeaderPrep::ShortCircuit(early)` broadcasts a skip tag so followers exit cleanly without
+    ///   entering `run`; `AuthorError::Paused` in `prepare` broadcasts `LeaderPaused` so followers
+    ///   exit via `finish_paused(&[], next_step, total_steps)` without deadlocking NCCL; other
+    ///   non-cancel leader `prepare` failures broadcast `LeaderFailed` so followers exit cleanly
+    ///   with `AuthorError::Cancelled` (preserving rank 0's categorized error).
+    /// - Cancellation (`AuthorError::Cancelled` / `ExecError::Cancelled` / `Error::Cancelled`)
+    ///   propagates immediately with zero trailing NCCL calls.
+    pub async fn leader_prepare_then_run<M, L, Out>(
+        &mut self,
+        prepare: impl AsyncFnOnce(&mut Request<'r>) -> AuthorResult<LeaderPrep<M, L, Out>>,
+        run: impl AsyncFnOnce(&mut Request<'r>, DistributedPlan<M>, Option<L>) -> AuthorResult<Out>,
+    ) -> AuthorResult<DistributedRun<Out>>
+    where
+        M: Serialize + DeserializeOwned,
+    {
+        self.0.check_cancelled()?;
+        let rank_cfg = self.rank();
+        if !rank_cfg.is_distributed() {
+            return match prepare(&mut *self.0).await? {
+                LeaderPrep::ShortCircuit(early) => Ok(DistributedRun::Leader(early)),
+                LeaderPrep::Proceed { plan, leader_local } => {
+                    Ok(DistributedRun::Leader(run(&mut *self.0, plan, Some(leader_local)).await?))
+                }
+            };
+        }
+        if rank_cfg.rank == 0 {
+            match prepare(&mut *self.0).await {
+                Ok(LeaderPrep::Proceed { plan, leader_local }) => {
+                    let wire_plan = DistributedPlan {
+                        meta: LeaderPrepWire::Proceed(plan.meta),
+                        tensors: plan.tensors,
+                        blobs: plan.blobs,
+                    };
+                    let encoded = match encode_distributed_plan(&wire_plan) {
+                        Ok(bytes) => bytes,
+                        Err(enc_err) => {
+                            let _ = self.broadcast_plan(Some(DistributedPlan::new(
+                                LeaderPrepWire::<M>::LeaderFailed(enc_err.to_string()),
+                            )));
+                            return Err(enc_err);
+                        }
+                    };
+                    let _ = self.broadcast_bytes(Some(&encoded))?;
+                    let LeaderPrepWire::Proceed(meta) = wire_plan.meta else { unreachable!() };
+                    let plan = DistributedPlan { meta, tensors: wire_plan.tensors, blobs: wire_plan.blobs };
+                    Ok(DistributedRun::Leader(run(&mut *self.0, plan, Some(leader_local)).await?))
+                }
+                Ok(LeaderPrep::ShortCircuit(early)) => {
+                    let _ = self.broadcast_plan(Some(DistributedPlan::new(LeaderPrepWire::<M>::ShortCircuit)))?;
+                    Ok(DistributedRun::Leader(early))
+                }
+                Err(
+                    err @ (AuthorError::Cancelled
+                    | AuthorError::Exec(crate::exec::ExecError::Cancelled)
+                    | AuthorError::Strassen(crate::Error::Cancelled)),
+                ) => Err(err),
+                Err(err @ AuthorError::Paused { next_step, total_steps, .. }) => {
+                    let _ = self.broadcast_plan(Some(DistributedPlan::new(
+                        LeaderPrepWire::<M>::LeaderPaused { next_step, total_steps },
+                    )));
+                    Err(err)
+                }
+                Err(err) => {
+                    let _ = self.broadcast_plan(Some(DistributedPlan::new(
+                        LeaderPrepWire::<M>::LeaderFailed(err.to_string()),
+                    )));
+                    Err(err)
+                }
+            }
+        } else {
+            let received = self.broadcast_plan::<LeaderPrepWire<M>>(None)?;
+            match received.meta {
+                LeaderPrepWire::ShortCircuit => Ok(DistributedRun::FollowerDone),
+                LeaderPrepWire::LeaderPaused { next_step, total_steps } => {
+                    self.0.finish_paused(&[], next_step, total_steps)?;
+                    Ok(DistributedRun::FollowerDone)
+                }
+                LeaderPrepWire::LeaderFailed(msg) => {
+                    tracing::warn!(
+                        rank = rank_cfg.rank,
+                        "rank 0 preparation failed; exiting follower: {msg}"
+                    );
+                    Err(AuthorError::Cancelled)
+                }
+                LeaderPrepWire::Proceed(meta) => {
+                    let plan = DistributedPlan { meta, tensors: received.tensors, blobs: received.blobs };
+                    let _ = run(&mut *self.0, plan, None).await?;
+                    Ok(DistributedRun::FollowerDone)
+                }
+            }
+        }
+    }
+
+    /// Send host bytes directly to `dst_rank` via point-to-point `ncclSend` (chunked `<= 64 MiB`
+    /// through reusable device + pinned host staging; zero non-participating rank sync).
+    pub fn send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()> {
+        self.0.check_cancelled()?;
+        self.0.host.borrow_mut().ulysses_send_bytes(dst_rank, payload)
+    }
+
+    /// Receive `byte_len` host bytes directly from `src_rank` via point-to-point `ncclRecv`
+    /// (chunked `<= 64 MiB` through reusable device + pinned host staging).
+    pub fn recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>> {
+        self.0.check_cancelled()?;
         self.0
             .host
             .borrow_mut()
-            .ulysses_gather_bytes_ragged(local_payload, rank_byte_counts)
+            .ulysses_recv_bytes(src_rank, byte_len)
     }
 }
 
@@ -5579,11 +6002,16 @@ pub struct SessionRequestHost<'a> {
     host_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     relieve_vram_cb: Option<RelieveVramFn<'a>>,
     release_ephemera_cb: Option<ReleaseEphemeraFn<'a>>,
+    _pg_invoke_guard: Option<crate::engine::ProcessGroupInvokeGuard>,
 }
 
 impl<'a> SessionRequestHost<'a> {
     pub fn new(session: &'a mut AuthorSession) -> Self {
         let cancel_token = session.request_spec().cancel_token();
+        let pg_invoke_guard = session
+            .backend()
+            .process_group()
+            .map(|pg| pg.enter_invoke());
         Self {
             session,
             encoder_parent: None,
@@ -5654,6 +6082,7 @@ impl<'a> SessionRequestHost<'a> {
             host_resources: BTreeMap::new(),
             relieve_vram_cb: None,
             release_ephemera_cb: None,
+            _pg_invoke_guard: pg_invoke_guard,
         }
     }
 
@@ -6959,6 +7388,28 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(self.register_device_handle(dev_id))
     }
 
+    fn create_zeros_to_grow(&mut self, desc: TensorDesc, reserve: u64) -> AuthorResult<HandleRecord> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let dev_id = self.session.alloc_zeroed_tensor_to_grow(desc, reserve)?;
+        Ok(self.register_device_handle(dev_id))
+    }
+
+    fn grow_handle(
+        &mut self,
+        handle_id: u64,
+        desc: &TensorDesc,
+        axis: usize,
+    ) -> AuthorResult<Option<HandleRecord>> {
+        self.ensure_device_ready()?;
+        let dev_id = self.lookup_device("grow_handle", handle_id)?.clone();
+        let Some(grown) = self.session.grow_tensor(&dev_id, desc, axis)? else {
+            return Ok(None);
+        };
+        self.handles.remove(&handle_id);
+        Ok(Some(self.register_device_handle(grown)))
+    }
+
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
@@ -7540,19 +7991,16 @@ impl RequestHost for SessionRequestHost<'_> {
                 let pinned_before = sess.backend().resident_pinned_bytes();
                 let arena_before = sess.backend().allocated_arena_bytes() as u64;
                 sess.drain_ephemeral();
-                engine.release_ephemeral_buffers();
+                engine.trim_vram();
                 let _ = engine.flush_pending_persistent_vram();
-                let vmm_freed = engine.reclaim_own_vmm_weights() as u64;
-                let _ = engine.trim_device_graph_mempool();
                 let used_after = engine.mem_info().map_or(0, |(u, _)| u);
                 let freed = used_before
                     .saturating_sub(used_after)
-                    .max(pinned_before.saturating_add(vmm_freed));
+                    .max(pinned_before);
                 tracing::info!(
                     step_idx,
                     pinned_before_mib = pinned_before >> 20,
                     arena_before_mib = arena_before >> 20,
-                    vmm_freed_mib = vmm_freed >> 20,
                     used_before_mib = used_before >> 20,
                     used_after_mib = used_after >> 20,
                     freed_mib = freed >> 20,
@@ -7769,6 +8217,30 @@ impl RequestHost for SessionRequestHost<'_> {
         pg.gather_host_bytes_ragged(&eng, local_payload, rank_byte_counts, 0)
             .map_err(AuthorError::Strassen)
     }
+
+    fn ulysses_send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()> {
+        let Some(pg) = self.session.backend().process_group().cloned() else {
+            return Err(AuthorError::InvalidOp {
+                op: "Distributed::send_bytes".into(),
+                detail: format!("cannot send {} bytes to rank {dst_rank} without distributed ProcessGroup", payload.len()),
+            });
+        };
+        let eng = Arc::clone(self.session.backend().engine());
+        pg.p2p_send_host_bytes(&eng, dst_rank, payload)
+            .map_err(AuthorError::Strassen)
+    }
+
+    fn ulysses_recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>> {
+        let Some(pg) = self.session.backend().process_group().cloned() else {
+            return Err(AuthorError::InvalidOp {
+                op: "Distributed::recv_bytes".into(),
+                detail: format!("cannot recv {byte_len} bytes from rank {src_rank} without distributed ProcessGroup"),
+            });
+        };
+        let eng = Arc::clone(self.session.backend().engine());
+        pg.p2p_recv_host_bytes(&eng, src_rank, byte_len)
+            .map_err(AuthorError::Strassen)
+    }
 }
 
 #[cfg(test)]
@@ -7891,6 +8363,450 @@ mod step_sync_tests {
                 vec![(1, 4, 1), (2, 4, 2), (3, 4, 3), (4, 4, 4)]
             );
             assert_eq!(syncs.load(Ordering::SeqCst), 4);
+        }
+    }
+}
+
+#[cfg(test)]
+mod distributed_tests {
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::author::pipeline::{OperationId, RequestSpec};
+    use crate::exec::HardwareBudget;
+
+    struct MockGangBus {
+        world_size: usize,
+        broadcast_calls: AtomicUsize,
+        gather_calls: AtomicUsize,
+        broadcasts: Mutex<Vec<Vec<u8>>>,
+        bcast_cv: Condvar,
+        gathers: Mutex<Vec<Vec<Option<Vec<u8>>>>>,
+        gather_cv: Condvar,
+    }
+
+    impl MockGangBus {
+        fn new(world_size: usize) -> Arc<Self> {
+            Arc::new(Self {
+                world_size,
+                broadcast_calls: AtomicUsize::new(0),
+                gather_calls: AtomicUsize::new(0),
+                broadcasts: Mutex::new(Vec::new()),
+                bcast_cv: Condvar::new(),
+                gathers: Mutex::new(Vec::new()),
+                gather_cv: Condvar::new(),
+            })
+        }
+
+        fn broadcast(&self, rank: usize, seq: usize, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+            self.broadcast_calls.fetch_add(1, Ordering::SeqCst);
+            let mut slots = self.broadcasts.lock().unwrap();
+            if rank == 0 {
+                let bytes = rank0_payload.expect("rank 0 payload").to_vec();
+                assert_eq!(slots.len(), seq);
+                slots.push(bytes.clone());
+                self.bcast_cv.notify_all();
+                Ok(bytes)
+            } else {
+                assert!(rank0_payload.is_none());
+                let (guard, timeout) = self
+                    .bcast_cv
+                    .wait_timeout_while(slots, Duration::from_secs(5), |s| s.len() <= seq)
+                    .unwrap();
+                assert!(!timeout.timed_out(), "rank {rank} timed out on broadcast seq {seq}");
+                Ok(guard[seq].clone())
+            }
+        }
+
+        fn gather_ragged(
+            &self,
+            rank: usize,
+            seq: usize,
+            local_payload: &[u8],
+            rank_byte_counts: &[usize],
+        ) -> AuthorResult<Option<Vec<u8>>> {
+            self.gather_calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(rank_byte_counts.len(), self.world_size);
+            assert_eq!(local_payload.len(), rank_byte_counts[rank]);
+            let mut rounds = self.gathers.lock().unwrap();
+            while rounds.len() <= seq {
+                rounds.push(vec![None; self.world_size]);
+            }
+            rounds[seq][rank] = Some(local_payload.to_vec());
+            self.gather_cv.notify_all();
+            if rank == 0 {
+                let (guard, timeout) = self
+                    .gather_cv
+                    .wait_timeout_while(rounds, Duration::from_secs(5), |r| r[seq].iter().any(Option::is_none))
+                    .unwrap();
+                assert!(!timeout.timed_out(), "rank 0 timed out on gather seq {seq}");
+                let mut out = Vec::new();
+                for (r, &expected) in rank_byte_counts.iter().enumerate() {
+                    let piece = guard[seq][r].as_ref().expect("populated");
+                    assert_eq!(piece.len(), expected);
+                    out.extend_from_slice(piece);
+                }
+                Ok(Some(out))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    struct MockGangHost<'a> {
+        inner: SessionRequestHost<'a>,
+        rank_cfg: UlyssesRankConfig,
+        bus: Arc<MockGangBus>,
+        bcast_seq: usize,
+        gather_seq: usize,
+    }
+
+    impl<'a> MockGangHost<'a> {
+        fn new(inner: SessionRequestHost<'a>, rank: usize, world_size: usize, bus: Arc<MockGangBus>) -> Self {
+            Self { inner, rank_cfg: UlyssesRankConfig { rank, world_size }, bus, bcast_seq: 0, gather_seq: 0 }
+        }
+    }
+
+    impl RequestHost for MockGangHost<'_> {
+        fn request_id(&self) -> u64 { self.inner.request_id() }
+        fn is_cancelled(&self) -> bool { self.inner.is_cancelled() }
+        fn cancel_token(&self) -> CancelToken { self.inner.cancel_token() }
+        fn next_child_id(&mut self) -> u64 { self.inner.next_child_id() }
+        fn weight_resolver(&self) -> &dyn WeightResolver { self.inner.weight_resolver() }
+        fn run_graph_handles(&mut self, graph: &OpGraph, input_handles: &[u64]) -> AuthorResult<Vec<HandleRecord>> {
+            self.inner.run_graph_handles(graph, input_handles)
+        }
+        fn swap_lane(&mut self, lane: &mut LaneState) { self.inner.swap_lane(lane); }
+        fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
+            self.inner.import_host_tensor(tensor)
+        }
+        fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor> {
+            self.inner.readback_handle(handle_id)
+        }
+        fn release_handle(&mut self, handle_id: u64) { self.inner.release_handle(handle_id); }
+        fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord> { self.inner.create_noise(spec) }
+        fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> { self.inner.create_scalar_f32(value) }
+        fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, TensorDesc)> {
+            self.inner.create_state(initial_handle)
+        }
+        fn state_handle(&self, state_id: u64, expected_version: u64) -> AuthorResult<u64> {
+            self.inner.state_handle(state_id, expected_version)
+        }
+        fn commit_state(&mut self, state_id: u64, expected_version: u64, next_handle: u64) -> AuthorResult<u64> {
+            self.inner.commit_state(state_id, expected_version, next_handle)
+        }
+        fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]) {
+            self.inner.abort_state(state_id, tentative_handles);
+        }
+        fn pause_checkpoint_path(&self) -> Option<PathBuf> { self.inner.pause_checkpoint_path() }
+        fn work_dir(&self) -> Option<PathBuf> { self.inner.work_dir() }
+        fn ulysses_rank(&self) -> UlyssesRankConfig { self.rank_cfg }
+        fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+            let seq = self.bcast_seq;
+            self.bcast_seq += 1;
+            self.bus.broadcast(self.rank_cfg.rank, seq, rank0_payload)
+        }
+        fn ulysses_gather_bytes_ragged(
+            &mut self,
+            local_payload: &[u8],
+            rank_byte_counts: &[usize],
+        ) -> AuthorResult<Option<Vec<u8>>> {
+            let seq = self.gather_seq;
+            self.gather_seq += 1;
+            self.bus.gather_ragged(self.rank_cfg.rank, seq, local_payload, rank_byte_counts)
+        }
+    }
+
+    fn make_session(req_id: u64) -> (AuthorSession, CancelToken) {
+        let spec = RequestSpec::new(
+            req_id,
+            OperationId::new("test", "distributed"),
+            HardwareBudget {
+                usable_vram_bytes: 1 << 30,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 4,
+                block_compute_ms_hint: 1.0,
+            },
+        );
+        let tok = spec.cancel_token();
+        (AuthorSession::new(crate::Engine::cpu(crate::SmArch::Sm120), spec), tok)
+    }
+
+    fn run_gang<R: Send>(
+        world_size: usize,
+        rank0_ckpt: Option<PathBuf>,
+        f: impl Fn(usize, &mut Request<'_>) -> R + Sync,
+    ) -> (Vec<R>, Arc<MockGangBus>) {
+        let bus = MockGangBus::new(world_size);
+        let results = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..world_size)
+                .map(|rank| {
+                    let bus = Arc::clone(&bus);
+                    let ckpt = (rank == 0).then(|| rank0_ckpt.clone()).flatten();
+                    let f = &f;
+                    s.spawn(move || {
+                        let resolver = MemoryWeightResolver::new();
+                        let (mut session, _) = make_session(100 + rank as u64);
+                        let mut inner = SessionRequestHost::new(&mut session).with_resolver(&resolver);
+                        if let Some(p) = ckpt {
+                            inner = inner.with_pause_checkpoint_path(p);
+                        }
+                        let mut host = MockGangHost::new(inner, rank, world_size, bus);
+                        with_request(&mut host, |req| f(rank, req))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        (results, bus)
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct SampleMeta {
+        tag: String,
+        steps: usize,
+        flags: Vec<bool>,
+    }
+
+    #[test]
+    fn single_gpu_zero_collective_and_zero_d2h_invariant() {
+        let resolver = MemoryWeightResolver::new();
+        let (mut session, _) = make_session(1);
+        let bus = MockGangBus::new(1);
+        let mut host = MockGangHost::new(
+            SessionRequestHost::new(&mut session).with_resolver(&resolver),
+            0,
+            1,
+            Arc::clone(&bus),
+        );
+        let ht = HostTensor::from_f32(&[1.5, -2.25, 3.75, 0.5], [2, 2]).unwrap();
+        let expected_import_bytes = ht.byte_len() as u64;
+
+        with_request(&mut host, |req| -> AuthorResult<()> {
+            assert!(!req.distributed().is_distributed());
+            assert!(req.distributed().is_leader());
+            assert!(!req.distributed().is_follower());
+            assert!(req.distributed().all_true(true)?);
+            assert!(!req.distributed().all_true(false)?);
+
+            let meta = SampleMeta { tag: "solo".into(), steps: 8, flags: vec![true, false] };
+            assert_eq!(req.distributed().broadcast_json(Some(meta.clone()))?, meta);
+            assert_eq!(req.distributed().broadcast_tensors(Some(vec![ht.clone()]))?, vec![ht.clone()]);
+            let plan = DistributedPlan::new(meta.clone()).with_tensor(ht.clone()).with_blob(vec![7, 8, 9]);
+            let got = req.distributed().broadcast_plan(Some(plan))?;
+            assert_eq!((got.meta, got.tensors, got.blobs), (meta, vec![ht.clone()], vec![vec![7, 8, 9]]));
+
+            let dev = block_on(req.import(ht.clone()))?;
+            let dev = block_on(req.distributed().broadcast_device_tensor(Some(dev), Some(DType::Bf16)))?;
+            assert_eq!((dev.dtype(), dev.shape()), (DType::F32, [2, 2].as_slice()));
+
+            let out = block_on(req.distributed().leader_prepare_then_run(
+                async |_| Ok(LeaderPrep::Proceed { plan: DistributedPlan::new(42u32), leader_local: dev }),
+                async |_, p, local| {
+                    assert_eq!((p.meta, local.expect("local").dtype()), (42u32, DType::F32));
+                    Ok("ran")
+                },
+            ))?;
+            assert_eq!(out, DistributedRun::Leader("ran"));
+
+            let short = block_on(req.distributed().leader_prepare_then_run(
+                async |_| Ok(LeaderPrep::<u32, (), _>::ShortCircuit("skipped")),
+                async |_, _, _| unreachable!("ShortCircuit must not call run"),
+            ))?;
+            assert_eq!(short, DistributedRun::Leader("skipped"));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!((bus.broadcast_calls.load(Ordering::SeqCst), bus.gather_calls.load(Ordering::SeqCst)), (0, 0));
+        let totals = host.inner.transfer_totals();
+        assert_eq!(totals.total_d2h_bytes(), 0);
+        assert_eq!(totals.total_h2d_bytes(), expected_import_bytes);
+    }
+
+    #[test]
+    fn multi_rank_collectives_plan_device_tensor_and_corruption_rejection() {
+        let meta = SampleMeta { tag: "gang-3".into(), steps: 12, flags: vec![true, true, false] };
+        let t_f32 = HostTensor::from_f32(&[1.0, -2.5, 3.25, 4.0], [2, 2]).unwrap();
+        let t_bf16 = HostTensor::from_f32_as(&[0.5, -1.0, 2.0, -4.0], [1, 2, 2], DType::Bf16)
+            .unwrap()
+            .with_layout(Layout::Nhwc);
+        let t_empty = HostTensor::from_f32(&[], [0]).unwrap();
+        let pos_blob: Vec<u8> = [1.25_f64, -3.5_f64, 42.0_f64].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dev_src = HostTensor::from_f32(&[1.0, -0.5, 2.25, 3.5], [1, 4]).unwrap();
+
+        let (res, _) = run_gang(3, None, |rank, req| -> AuthorResult<()> {
+            assert!(req.distributed().is_distributed());
+            assert_eq!((req.distributed().is_leader(), req.distributed().is_follower()), (rank == 0, rank > 0));
+            assert!(req.distributed().all_true(true)?);
+            assert!(!req.distributed().all_true(rank != 1)?);
+            assert!(!req.distributed().all_true(rank != 0)?);
+
+            assert_eq!(req.distributed().broadcast_json((rank == 0).then(|| meta.clone()))?, meta);
+            let ts = req.distributed().broadcast_tensors(
+                (rank == 0).then(|| vec![t_f32.clone(), t_bf16.clone(), t_empty.clone()]),
+            )?;
+            assert_eq!(ts, vec![t_f32.clone(), t_bf16.clone(), t_empty.clone()]);
+            assert_eq!(ts[1].layout(), Layout::Nhwc);
+
+            let p = req.distributed().broadcast_plan((rank == 0).then(|| {
+                DistributedPlan::new(meta.clone())
+                    .with_tensor(t_f32.clone())
+                    .with_tensor(t_bf16.clone())
+                    .with_blob(pos_blob.clone())
+            }))?;
+            assert_eq!((p.meta, p.tensors, p.blobs), (meta.clone(), vec![t_f32.clone(), t_bf16.clone()], vec![pos_blob.clone()]));
+
+            let r0_dev = if rank == 0 { Some(block_on(req.import(dev_src.clone()))?) } else { None };
+            let dev_out = block_on(req.distributed().broadcast_device_tensor(r0_dev, Some(DType::Bf16)))?;
+            assert_eq!(dev_out.dtype(), if rank == 0 { DType::F32 } else { DType::Bf16 });
+            assert_eq!(block_on(req.readback(&dev_out))?.to_f32()?, vec![1.0, -0.5, 2.25, 3.5]);
+            Ok(())
+        });
+        for r in res {
+            r.unwrap();
+        }
+
+        let valid = encode_distributed_plan(&DistributedPlan::new(meta).with_tensor(t_f32).with_blob(pos_blob)).unwrap();
+        assert!(decode_distributed_plan::<SampleMeta>(&valid[..2]).is_err());
+        assert!(decode_distributed_plan::<SampleMeta>(&valid[..valid.len() - 1]).is_err());
+        let mut extra = valid.clone();
+        extra.push(0xAA);
+        assert!(decode_distributed_plan::<SampleMeta>(&extra).is_err());
+        let hdr_len = u32::from_le_bytes(valid[..4].try_into().unwrap()) as usize;
+        for bad_len in [4u64, u64::MAX] {
+            let mut bad = valid.clone();
+            bad[4 + hdr_len..4 + hdr_len + 8].copy_from_slice(&bad_len.to_le_bytes());
+            assert!(decode_distributed_plan::<SampleMeta>(&bad).is_err());
+        }
+        // Forged header with huge `blob_count` must fail BEFORE `Vec::with_capacity` OOMs.
+        let forged_hdr = format!(
+            r#"{{"meta":{{"tag":"dos","steps":1,"flags":[]}},"tensor_descs":[],"blob_count":{}}}"#,
+            usize::MAX
+        );
+        let mut forged = Vec::with_capacity(4 + forged_hdr.len());
+        forged.extend_from_slice(&(forged_hdr.len() as u32).to_le_bytes());
+        forged.extend_from_slice(forged_hdr.as_bytes());
+        assert!(decode_distributed_plan::<SampleMeta>(&forged).is_err());
+    }
+
+    #[test]
+    fn multi_rank_leader_prepare_then_run_all_outcomes() {
+        // 1. Proceed
+        let prep_calls = AtomicUsize::new(0);
+        let run_calls = AtomicUsize::new(0);
+        let (out, _) = run_gang(2, None, |_, req| {
+            block_on(req.distributed().leader_prepare_then_run(
+                async |_| {
+                    prep_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(LeaderPrep::Proceed {
+                        plan: DistributedPlan::new("go".to_owned())
+                            .with_tensor(HostTensor::from_f32(&[3.0, 4.0], [2]).unwrap()),
+                        leader_local: 99usize,
+                    })
+                },
+                async |req, plan, local| {
+                    run_calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!((plan.meta.as_str(), plan.tensors[0].to_f32()?), ("go", vec![3.0, 4.0]));
+                    assert_eq!(local, req.distributed().is_leader().then_some(99usize));
+                    Ok(local.unwrap_or(0) + 1)
+                },
+            ))
+        });
+        assert_eq!((prep_calls.load(Ordering::SeqCst), run_calls.load(Ordering::SeqCst)), (1, 2));
+        assert_eq!(out[0].as_ref().unwrap(), &DistributedRun::Leader(100));
+        assert_eq!(out[1].as_ref().unwrap(), &DistributedRun::FollowerDone);
+
+        // 2. ShortCircuit
+        let sc_runs = AtomicUsize::new(0);
+        let (out, _) = run_gang(2, None, |_, req| {
+            block_on(req.distributed().leader_prepare_then_run(
+                async |_| Ok(LeaderPrep::<String, (), _>::ShortCircuit("passthrough".to_owned())),
+                async |_, _, _| { sc_runs.fetch_add(1, Ordering::SeqCst); Ok(String::new()) },
+            ))
+        });
+        assert_eq!(sc_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(out[0].as_ref().unwrap(), &DistributedRun::Leader("passthrough".to_owned()));
+        assert_eq!(out[1].as_ref().unwrap(), &DistributedRun::FollowerDone);
+
+        // 3. LeaderFailed (unblocks followers cleanly with Cancelled, preserves rank-0 error type)
+        let (out, _) = run_gang(2, None, |_, req| {
+            block_on(req.distributed().leader_prepare_then_run(
+                async |_| -> AuthorResult<LeaderPrep<String, (), ()>> {
+                    Err(AuthorError::MissingWeight { slot: "upscaler".into(), key: "conv_in.weight".into() })
+                },
+                async |_, _, _| unreachable!("must not run"),
+            ))
+        });
+        assert!(matches!(out[0], Err(AuthorError::MissingWeight { ref slot, .. }) if slot == "upscaler"));
+        assert!(matches!(out[1], Err(AuthorError::Cancelled)));
+
+        // 4. Paused inside shared run
+        let tmp = tempfile::tempdir().unwrap();
+        let ckpt_path = tmp.path().join("step_checkpoint.bin");
+        let (out, _) = run_gang(2, Some(ckpt_path.clone()), |_, req| {
+            block_on(req.distributed().leader_prepare_then_run(
+                async |_| Ok(LeaderPrep::Proceed { plan: DistributedPlan::new(8usize), leader_local: () }),
+                async |req, p, _| {
+                    let bytes: &[u8] = if req.distributed().is_leader() { b"ckpt" } else { &[] };
+                    req.finish_paused(bytes, 3, p.meta)
+                },
+            ))
+        });
+        assert!(matches!(out[0], Err(AuthorError::Paused { checkpoint_path: Some(_), next_step: 3, total_steps: 8 })));
+        assert!(matches!(out[1], Err(AuthorError::Paused { checkpoint_path: None, next_step: 3, total_steps: 8 })));
+        assert_eq!(std::fs::read(&ckpt_path).unwrap(), b"ckpt");
+
+        // 5a. Paused inside rank-0 prepare broadcasts LeaderPaused so followers exit cleanly
+        let prep_ckpt_path = tmp.path().join("prep_step_checkpoint.bin");
+        let (out, _) = run_gang(2, Some(prep_ckpt_path.clone()), |_, req| {
+            block_on(req.distributed().leader_prepare_then_run(
+                async |req| -> AuthorResult<LeaderPrep<u32, (), ()>> {
+                    req.finish_paused(b"prep-ckpt", 1, 4)?;
+                    unreachable!("finish_paused returns Err(Paused)")
+                },
+                async |_, _, _| unreachable!("must not run"),
+            ))
+        });
+        assert!(matches!(out[0], Err(AuthorError::Paused { checkpoint_path: Some(_), next_step: 1, total_steps: 4 })));
+        assert!(matches!(out[1], Err(AuthorError::Paused { checkpoint_path: None, next_step: 1, total_steps: 4 })));
+        assert_eq!(std::fs::read(&prep_ckpt_path).unwrap(), b"prep-ckpt");
+
+        // 5b. All cancellation variants inside rank-0 prepare emit ZERO trailing NCCL calls
+        for kind in 0..3u8 {
+            let bus = MockGangBus::new(2);
+            let resolver = MemoryWeightResolver::new();
+            let (mut session, tok) = make_session(240 + u64::from(kind));
+            let mut host = MockGangHost::new(
+                SessionRequestHost::new(&mut session).with_resolver(&resolver),
+                0,
+                2,
+                Arc::clone(&bus),
+            );
+            let res = with_request(&mut host, |req| {
+                block_on(req.distributed().leader_prepare_then_run(
+                    async |_| -> AuthorResult<LeaderPrep<u32, (), ()>> {
+                        match kind {
+                            0 => {
+                                tok.cancel();
+                                Err(AuthorError::Cancelled)
+                            }
+                            1 => Err(AuthorError::Exec(crate::exec::ExecError::Cancelled)),
+                            _ => Err(AuthorError::Strassen(crate::Error::Cancelled)),
+                        }
+                    },
+                    async |_, _, _| unreachable!("must not run"),
+                ))
+            });
+            assert!(matches!(
+                res,
+                Err(AuthorError::Cancelled
+                    | AuthorError::Exec(crate::exec::ExecError::Cancelled)
+                    | AuthorError::Strassen(crate::Error::Cancelled))
+            ));
+            assert_eq!((bus.broadcast_calls.load(Ordering::SeqCst), bus.gather_calls.load(Ordering::SeqCst)), (0, 0));
         }
     }
 }

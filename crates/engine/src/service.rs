@@ -399,7 +399,23 @@ impl Service {
         invocation.degree = call.degree;
         invocation.widths = call.widths;
         invocation.parent = call.parent;
-        let record = self.engine.bind_prepared(id, invocation, preparation, memo, answer)?;
+        // A run doesn't fail because the journal can't take what it's bound to, or its known answer, just now: it says what it waits for,
+        // and goes on once the journal takes a write. What other runs do meanwhile changes nothing, so it isn't woken by that.
+        let bind = || self.engine.bind_prepared(id, invocation.clone(), preparation, memo.clone(), answer.clone());
+        let (mut bound, mut said) = (bind(), None);
+        while let Err(error) = &bound {
+            let why = crate::journal::waits_for(error);
+            if why.is_none() || self.stopping() { break; }
+            if said != why {
+                tracing::warn!(run = id, "a run that is ready to start is {}", why.unwrap_or_default());
+                said = why;
+            }
+            // Refused too if the run was never observed: showing it takes a write then.
+            let _ = self.engine.waiting_to_write(id, error);
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            bound = self.engine.writable(id).and_then(|()| bind());
+        }
+        let record = bound?;
         self.retain(&record, held.retention());
         Ok(record)
     }
@@ -449,7 +465,7 @@ impl Service {
         if let Some(pool) = self.pool() {
             pool.stop()?;
         }
-        let _ = self.engine.flush_journal();
+        self.engine.flush_journal();
         self.engine.flush_and_lock_sealed();
         self.engine.notify_activity();
         crate::reclaim::wake_all();
@@ -494,7 +510,7 @@ impl Service {
         if let Some(calls) = self.calls.lock().unwrap().take() {
             calls.stop(&self.engine);
         }
-        let _ = self.engine.flush_journal();
+        self.engine.write_last();
         self.engine.flush_and_lock_sealed();
         self.store_writer.lock().unwrap().take();
         pool_result
@@ -936,7 +952,8 @@ impl Service {
                 let left = sent.left();
                 match self.engine.get_in_scope(&key) {
                     Ok(rec) => {
-                        if rec.cancel_actor.is_some() {
+                        // Each word to the scheduler wakes dispatch, and an end that is held leaves nothing to cancel.
+                        if rec.cancel_actor.is_some() && rec.pending_completion.is_none() {
                             pool.scheduler().cancel_job(sent.job, "canceled");
                         }
                         if rec.state.terminal() {

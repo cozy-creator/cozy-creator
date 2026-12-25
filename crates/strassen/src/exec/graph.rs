@@ -238,6 +238,16 @@ impl TensorDesc {
             })
     }
 
+    /// Whether this is `whole` with fewer rows along `axis`, or as many, and nothing before that
+    /// axis: then its bytes are the first ones of `whole`.
+    pub fn is_start_of(&self, whole: &TensorDesc, axis: usize) -> bool {
+        (self.dtype, self.layout, self.shape.len())
+            == (whole.dtype, whole.layout, whole.shape.len())
+            && self.shape.iter().zip(&whole.shape).enumerate().all(|(i, (&n, &of))| {
+                n == of && (i >= axis || n == 1) || i == axis && n < of
+            })
+    }
+
     /// Leading row count (product of all dimensions except the last, or `1` for rank <= 1).
     pub fn leading_rows(&self) -> Result<u64, GraphError> {
         if self.shape.len() <= 1 {
@@ -1368,7 +1378,7 @@ pub enum OpTag {
     PleGateValue,
     GatedStreamSum,
     GatedStreamAdd,
-    QsaIndexMask,
+    QsaIndexBlocks,
     TimestepEmbedding,
     Tap,
     Conv1d,
@@ -1440,7 +1450,7 @@ impl OpTag {
         Self::PleGateValue,
         Self::GatedStreamSum,
         Self::GatedStreamAdd,
-        Self::QsaIndexMask,
+        Self::QsaIndexBlocks,
         Self::TimestepEmbedding,
         Self::Tap,
         Self::Conv1d,
@@ -1512,7 +1522,7 @@ impl OpTag {
             Self::PleGateValue => "ple_gate_value",
             Self::GatedStreamSum => "gated_stream_sum",
             Self::GatedStreamAdd => "gated_stream_add",
-            Self::QsaIndexMask => "qsa_index_mask",
+            Self::QsaIndexBlocks => "qsa_index_blocks",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
             Self::Conv1d => "conv1d",
@@ -1887,11 +1897,11 @@ pub enum OpKind {
         scatter_into_prefix: bool,
         #[serde(default)]
         has_scatter_pos: bool,
-        /// Optional additive attention mask bias `[seq_q, mask_stride]` appended as final input
-        /// (e.g. Qwen4 QSA sparse mask `0.0 / -inf`).
+        /// Block granularity (`kpool`) for compact `[seq_q, top_k_blocks + 2]` `I32` block-index
+        /// selection appended as the final input (`0` = dense attention, `> 0` = QSA sparse).
         #[serde(default)]
-        has_mask_bias: bool,
-        /// When `has_mask_bias` is true and `mask == Causal`, key counts `<= mask_dense_up_to`
+        select_block_size: usize,
+        /// When `select_block_size > 0` and `mask == Causal`, key counts `<= mask_dense_up_to`
         /// are guaranteed dense-causal so prefill may use fast cuDNN causal SDPA directly.
         #[serde(default)]
         mask_dense_up_to: usize,
@@ -1929,8 +1939,9 @@ pub enum OpKind {
     GatedStreamAdd {
         scale: CanonicalF32,
     },
-    /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
-    QsaIndexMask {
+    /// Qwen4Exp QSA sparse lightning-indexer cache update + compact `[seq_q, top_k_blocks + 2]`
+    /// `I32` block-index builder (sorted ascending pool IDs + `[n_valid, query_pos]`).
+    QsaIndexBlocks {
         n_idx_heads: usize,
         idx_dim: usize,
         kpool: usize,
@@ -2066,7 +2077,7 @@ impl OpKind {
             Self::PleGateValue => OpTag::PleGateValue,
             Self::GatedStreamSum { .. } => OpTag::GatedStreamSum,
             Self::GatedStreamAdd { .. } => OpTag::GatedStreamAdd,
-            Self::QsaIndexMask { .. } => OpTag::QsaIndexMask,
+            Self::QsaIndexBlocks { .. } => OpTag::QsaIndexBlocks,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
             Self::Conv1d { .. } => OpTag::Conv1d,
@@ -2099,7 +2110,7 @@ impl OpKind {
             Self::KaiserSincResample1d { filter, .. } => Some(filter),
             Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
             Self::GdnDecayGate { a_log, .. } => Some(a_log),
-            Self::QsaIndexMask { k_norm_weight, .. } => Some(k_norm_weight),
+            Self::QsaIndexBlocks { k_norm_weight, .. } => Some(k_norm_weight),
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
             Self::Moe {
                 expert_weights,
@@ -2241,7 +2252,7 @@ impl OpKind {
                 out.push(a_log);
                 out.push(dt_bias);
             }
-            Self::QsaIndexMask { k_norm_weight, .. } => {
+            Self::QsaIndexBlocks { k_norm_weight, .. } => {
                 out.push(k_norm_weight);
             }
             Self::WeightH2D { weight, .. }
@@ -2398,7 +2409,7 @@ impl OpKind {
             | Self::PleGateValue
             | Self::GatedStreamSum { .. }
             | Self::GatedStreamAdd { .. }
-            | Self::QsaIndexMask { .. }
+            | Self::QsaIndexBlocks { .. }
             | Self::Conv1d { .. }
             | Self::ConvTranspose1d { .. }
             | Self::Snake1d { .. }
@@ -3233,7 +3244,7 @@ impl CanonicalHasher {
                 has_kv_len,
                 scatter_into_prefix,
                 has_scatter_pos,
-                has_mask_bias,
+                select_block_size,
                 mask_dense_up_to,
             } => {
                 self.write_usize(*heads);
@@ -3279,8 +3290,9 @@ impl CanonicalHasher {
                 if *has_scatter_pos {
                     self.write_u8(1);
                 }
-                if *has_mask_bias {
-                    self.write_u8(2);
+                if *select_block_size > 0 {
+                    self.write_u8(3);
+                    self.write_usize(*select_block_size);
                     self.write_usize(*mask_dense_up_to);
                 }
             }
@@ -3316,7 +3328,7 @@ impl CanonicalHasher {
             OpKind::GatedStreamSum { scale } | OpKind::GatedStreamAdd { scale } => {
                 self.write_u32(scale.to_bits());
             }
-            OpKind::QsaIndexMask {
+            OpKind::QsaIndexBlocks {
                 n_idx_heads,
                 idx_dim,
                 kpool,
@@ -3465,6 +3477,10 @@ pub struct OpGraph {
     /// A plan gives them no room.
     #[serde(default)]
     pub in_place: BTreeSet<ValId>,
+    /// Those a run may bind with fewer rows than they have here, and the axis of the rows: the plan
+    /// stays, the kernels work on the rows there are.
+    #[serde(default)]
+    pub growing: BTreeMap<ValId, usize>,
     pub outputs: Vec<ValId>,
     pub states: Vec<StateDecl>,
     pub nodes: Vec<OpNode>,
@@ -3502,6 +3518,57 @@ impl OpGraph {
         self.in_place = inputs;
         self.fingerprint = self.compute_fingerprint();
         self
+    }
+
+    /// This graph for runs that have fewer rows along the axes of `inputs` than were recorded. It
+    /// stays as it is if an operation needs them all.
+    pub fn with_growing(mut self, inputs: BTreeMap<ValId, usize>) -> Self {
+        let grows = |v: &ValId| inputs.contains_key(v);
+        let reads_the_rows_there_are = |op: &OpKind| {
+            matches!(
+                op,
+                OpKind::KvAttention {
+                    has_prefix: true,
+                    has_new_kv: true,
+                    has_kv_len: true,
+                    scatter_into_prefix: true,
+                    ..
+                } | OpKind::QsaIndexBlocks { in_place_cache: true, has_scatter_pos: true, .. }
+            )
+        };
+        let fits = !self.outputs.iter().any(grows)
+            && (self.nodes.iter())
+                .all(|n| reads_the_rows_there_are(&n.op) || !n.inputs.iter().any(grows))
+            && inputs.iter().all(|(&v, &axis)| {
+                let one = |desc: &TensorDesc| desc.shape.iter().take(axis).all(|&n| n == 1);
+                self.in_place.contains(&v) && self.value_desc(v).is_some_and(one)
+            });
+        if fits {
+            self.growing = inputs;
+            self.fingerprint = self.compute_fingerprint();
+        }
+        self
+    }
+
+    /// The shape of input `val` in a run that binds `bound` to it.
+    pub fn bound_desc<'a>(&'a self, val: ValId, bound: &'a TensorDesc) -> Option<&'a TensorDesc> {
+        let whole = self.value_desc(val)?;
+        let fewer = self.growing.get(&val).is_some_and(|&axis| bound.is_start_of(whole, axis));
+        Some(if fewer { bound } else { whole })
+    }
+
+    /// The shapes that may differ from the recorded ones in a run that binds inputs of `bound`.
+    pub fn live_descs<'a>(
+        &'a self,
+        bound: impl Fn(ValId) -> Option<&'a TensorDesc>,
+    ) -> BTreeMap<ValId, TensorDesc> {
+        if self.growing.is_empty() {
+            return BTreeMap::new();
+        }
+        self.growing
+            .keys()
+            .filter_map(|&v| Some((v, self.bound_desc(v, bound(v)?)?.clone())))
+            .collect()
     }
 
     /// Returns `true` when any attention node opts into Ulysses sequence parallelism.
@@ -3619,6 +3686,11 @@ impl OpGraph {
         h.write_usize(self.in_place.len());
         for &inp in &self.in_place {
             h.write_u32(inp.0);
+        }
+        h.write_usize(self.growing.len());
+        for (&inp, &axis) in &self.growing {
+            h.write_u32(inp.0);
+            h.write_usize(axis);
         }
 
         h.write_usize(self.outputs.len());
@@ -4344,6 +4416,7 @@ impl GraphBuilder {
             values: self.values,
             inputs: self.inputs,
             in_place: BTreeSet::new(),
+            growing: BTreeMap::new(),
             outputs: self.outputs,
             states: self.states,
             nodes: self.nodes,

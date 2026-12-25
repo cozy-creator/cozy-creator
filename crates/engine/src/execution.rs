@@ -6,6 +6,7 @@ use crate::{
         Artifact, CallMemo, Execution, Invocation, Journal, Outcome, ProgressSnapshot,
         ResultRecord, State, Waits,
     },
+    run_table::{Record, What},
     sealed_vault::{RootKey, RunKey},
 };
 use serde_json::Value;
@@ -229,9 +230,12 @@ pub(crate) struct Engine {
     settled: OnceLock<Settled>,
     /// Each preparing run's stop, and whether it has begun what cannot stop (`Stoppable`).
     preparations: Mutex<HashMap<RunKey, Preparation>>,
+    /// The machine stops (`stop_preparations`). Set and read under `preparations`.
+    preparations_stopped: AtomicBool,
     /// Runs a GPU fault failed (`fault`): their failure, whatever their executor said after.
     faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
-    /// How each run ended whose end the journal didn't take, until it does (`reconcile`), and its processes still to end, if any.
+    /// How each run ended that can't be finished yet, until it is (`reconcile`): processes of its still have to end, or the journal
+    /// didn't take its end.
     unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
     /// Each running run's previews (cr-282), dropped at its end.
     previews: Mutex<HashMap<RunKey, Previewing>>,
@@ -255,6 +259,8 @@ impl Drop for Engine {
 struct Preparation {
     stop: Cancel,
     committed: bool,
+    /// The machine's stop ended it, not its run's cancel.
+    interrupted: bool,
     halt: Option<Halt>,
 }
 
@@ -291,6 +297,11 @@ impl Stoppable {
         };
         stop.cancel();
         if let Some(halt) = halt { let _ = halt(); }
+    }
+
+    /// Whether the machine's stop ended it: its run stays preparing, for the next start.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.engine.preparations.lock().unwrap().get(&self.key).is_some_and(|preparation| preparation.interrupted)
     }
 
     /// From here on the run cannot stop (an upload finalizing at its Hub): it refuses
@@ -450,14 +461,14 @@ impl Engine {
         } else {
             Arc::new(crate::blob_store::BlobStore::default_local(root))
         };
+        let records = journal.as_ref().map(|journal: &Mutex<Journal>| journal.lock().unwrap().records()).unwrap_or_default();
         let backend = Arc::new(crate::run_table::JournalBackend {
             journal,
+            records,
             reader,
             sealed_vault,
             zero_trace,
             sync_writes: std::sync::atomic::AtomicU64::new(0),
-            bg_batches: std::sync::atomic::AtomicU64::new(0),
-            bg_ops: std::sync::atomic::AtomicU64::new(0),
         });
         let async_writer = crate::run_table::AsyncJournalWriter::start(Arc::clone(&backend))?;
         let engine = Arc::new(Self {
@@ -484,6 +495,7 @@ impl Engine {
             memo: OnceLock::new(),
             settled: OnceLock::new(),
             preparations: Mutex::new(HashMap::new()),
+            preparations_stopped: AtomicBool::new(false),
             faults: Mutex::new(HashMap::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
@@ -499,7 +511,7 @@ impl Engine {
             vault.set_lock_hooks(crate::sealed_vault::VaultLockHooks {
                 before_lock_flush: Box::new(move || {
                     if let Some(e) = weak_flush.upgrade() {
-                        let _ = e.flush_journal();
+                        e.flush_journal();
                     }
                 }),
                 has_active_in_memory: Box::new(move |scope_id| {
@@ -651,27 +663,27 @@ impl Engine {
         self.progress.lock().clear();
     }
 
-    /// Block until every previously enqueued async SQLite persistence op has been committed.
-    pub(crate) fn flush_journal(&self) -> io::Result<()> {
-        self.async_writer.flush()
+    /// Writes every record asked for so far (`later`) that can be now.
+    pub(crate) fn flush_journal(&self) {
+        self.backend.write_all_records(false);
+    }
+    /// A record of top-level run `run` that is written a moment later: no caller waits for the disk. Not for who has the journal.
+    fn later(&self, run: RunKey, private: Option<api::machine::LocalPrivateStorage>, what: What) {
+        if self.is_project_retiring(private.as_ref()) {
+            return;
+        }
+        let progress = match what {
+            What::Attention | What::Measurements(_) => None,
+            _ => self.progress.lock().get(&run).cloned(),
+        };
+        let at_ms = crate::machine::lifecycle::now_ms();
+        self.async_writer.enqueue(run, Record { private, progress, at_ms, what });
     }
 
     /// Number of synchronous SQLite writes executed directly on caller threads (`cl-1495`).
     #[allow(dead_code)]
     pub(crate) fn sync_sqlite_writes(&self) -> u64 {
         self.backend.sync_writes()
-    }
-
-    /// Number of background SQLite flush batches completed asynchronously (`cl-1495`).
-    #[allow(dead_code)]
-    pub(crate) fn bg_sqlite_flushes(&self) -> u64 {
-        self.backend.bg_batches()
-    }
-
-    /// Number of background SQLite ops persisted asynchronously (`cl-1495`).
-    #[allow(dead_code)]
-    pub(crate) fn bg_sqlite_ops(&self) -> u64 {
-        self.backend.bg_ops()
     }
 
     /// Admit an ephemeral child run strictly in memory inside `RunTable` (`cl-1495`) with ZERO
@@ -902,15 +914,9 @@ impl Engine {
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let ephemeral = self.run_table.is_ephemeral_child(&key);
         self.run_table.record_measurements(&key, bytes.clone(), project_id);
-        if ephemeral || self.is_project_retiring(private.as_ref()) {
-            return Ok(());
+        if !ephemeral {
+            self.later(key, private, What::Measurements(bytes));
         }
-        self.async_writer.enqueue(crate::run_table::JournalOp::RecordMeasurements {
-            vault_scope: self.current_vault_scope(),
-            private,
-            id: id.to_owned(),
-            bytes,
-        });
         Ok(())
     }
 
@@ -923,7 +929,7 @@ impl Engine {
         if self.run_table.is_ephemeral_child(&key) {
             return Ok(None);
         }
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.read_journal(|j| j.measurements(id))
     }
 
@@ -1047,7 +1053,7 @@ impl Engine {
     /// and purges all in-memory `RunTable` and `BlobStore` plaintext state while preserving
     /// encrypted ciphertext + `keybag.json` on disk for restart recovery.
     pub(crate) fn flush_and_lock_sealed(&self) {
-        let _ = self.flush_journal();
+        self.flush_journal();
         if let Some(vault) = &self.backend.sealed_vault {
             vault.flush_and_lock_all();
         }
@@ -1057,7 +1063,7 @@ impl Engine {
     /// True rental teardown: clears keys and plaintext `RunTable`/`BlobStore` state in RAM
     /// immediately and deletes the entire sealed vault and scratch directory from disk.
     pub(crate) fn wipe_ephemeral(&self) {
-        let _ = self.flush_journal();
+        self.flush_journal();
         if let Some(vault) = &self.backend.sealed_vault {
             vault.wipe_all();
         } else {
@@ -1077,11 +1083,38 @@ impl Engine {
     pub(crate) fn stoppable(self: &Arc<Self>, id: &str) -> Stoppable {
         let key = self.run_key(id);
         let stop = Cancel::default();
-        self.preparations.lock().unwrap().insert(key.clone(), Preparation { stop: stop.clone(), committed: false, halt: None });
+        {
+            let mut preparations = self.preparations.lock().unwrap();
+            let interrupted = self.preparations_stopped.load(Ordering::Relaxed);
+            if interrupted {
+                stop.cancel();
+            }
+            preparations.insert(key.clone(), Preparation { stop: stop.clone(), committed: false, interrupted, halt: None });
+        }
         if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) {
             stop.cancel();
         }
         Stoppable { engine: self.clone(), key, stop }
+    }
+
+    /// The machine stops: each preparation ends, and one that registers later at once. One past its point of no return ends too, as
+    /// the next start asks its Hub to finalize the same again.
+    pub(crate) fn stop_preparations(&self) {
+        let halts: Vec<Halt> = {
+            let mut preparations = self.preparations.lock().unwrap();
+            self.preparations_stopped.store(true, Ordering::Relaxed);
+            (preparations.values_mut())
+                .filter(|preparation| !preparation.stop.is_cancelled())
+                .filter_map(|preparation| {
+                    preparation.interrupted = true;
+                    preparation.stop.cancel();
+                    preparation.halt.clone()
+                })
+                .collect()
+        };
+        for halt in halts {
+            let _ = halt();
+        }
     }
 
     /// A memoizable run's success is kept by `objects` from now on (`Objects::keep`).
@@ -1158,7 +1191,7 @@ impl Engine {
         // Gate new async ops for `project_id`, then drain all previously enqueued async ops
         // before entering `with_journal` so zero async writes can land after `retire_project`.
         let _retiring = self.enter_retiring_project(project_id);
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.with_journal(|j| {
             if self.run_table.has_active_for_project(project_id) {
                 return Err(io::Error::new(
@@ -1272,7 +1305,7 @@ impl Engine {
     /// more. A view a lock `ended` goes whatever the project is open in since. Answers whether they went.
     fn erase_project(&self, project_id: &str, ended: Option<&Path>, stopped: bool) -> io::Result<bool> {
         let _retiring = self.enter_retiring_project(project_id);
-        let _ = self.flush_journal();
+        self.flush_journal();
         // A folder may never answer, so the journal isn't held yet. The one it's open in is last: it may have opened there meanwhile.
         let ran = self.read_journal(|j| ran_in(j, project_id))?;
         let held = one_holds(&ran, project_id, ended);
@@ -1695,19 +1728,10 @@ impl Engine {
             return Ok(0);
         }
         let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
-        let progress_snap = self.progress.lock().get(&key).cloned();
         let private = self.private_storage(id).ok().flatten();
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let seq = self.run_table.next_log_seq(&key, project_id);
-        if !self.is_project_retiring(private.as_ref()) {
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendLog {
-                vault_scope: self.current_vault_scope(),
-                private,
-                id: id.to_owned(),
-                progress: progress_snap,
-                line,
-            });
-        }
+        self.later(key, private, What::Log(line));
         self.notify_observed();
         Ok(seq)
     }
@@ -1719,19 +1743,10 @@ impl Engine {
             return Ok(0);
         }
         let line = serde_json::to_vec(&serde_json::json!({"level": "warning", "text": text, "code": code}))?;
-        let progress_snap = self.progress.lock().get(&key).cloned();
         let private = self.private_storage(id).ok().flatten();
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let seq = self.run_table.next_log_seq(&key, project_id);
-        if !self.is_project_retiring(private.as_ref()) {
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendLog {
-                vault_scope: self.current_vault_scope(),
-                private,
-                id: id.to_owned(),
-                progress: progress_snap,
-                line,
-            });
-        }
+        self.later(key, private, What::Log(line));
         self.notify_observed();
         Ok(seq)
     }
@@ -1798,22 +1813,13 @@ impl Engine {
             "" => (id.to_owned(), text.to_string()),
             root => (root.to_owned(), format!("{}: {text}", record.invocation.entrypoint)),
         };
-        let root_key = RunKey::new(scope.clone(), &root);
+        let root_key = RunKey::new(scope, &root);
         if self.run_table.is_ephemeral_child(&root_key) {
             return Ok(());
         }
         let text = bounded(&text, PACKAGE_LOG_LINE);
         let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
-        let progress_snap = self.progress.lock().get(&root_key).cloned();
-        if !self.is_project_retiring(record.invocation.local_private.as_ref()) {
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendPackageLog {
-                vault_scope: scope,
-                private: record.invocation.local_private,
-                id: root,
-                progress: progress_snap,
-                line,
-            });
-        }
+        self.later(root_key, record.invocation.local_private, What::PackageLog(line));
         self.notify_observed();
         Ok(())
     }
@@ -1881,19 +1887,10 @@ impl Engine {
             return Ok(0);
         }
         let line = serde_json::to_vec(entry)?;
-        let progress_snap = self.progress.lock().get(&key).cloned();
         let private = self.private_storage(id).ok().flatten();
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let seq = self.run_table.next_log_seq(&key, project_id);
-        if !self.is_project_retiring(private.as_ref()) {
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendLog {
-                vault_scope: self.current_vault_scope(),
-                private,
-                id: id.to_owned(),
-                progress: progress_snap,
-                line,
-            });
-        }
+        self.later(key, private, What::Log(line));
         self.notify_observed();
         Ok(seq)
     }
@@ -1908,23 +1905,16 @@ impl Engine {
             } else {
                 live.invocation.root.clone()
             };
-            if !root.is_empty()
-                && !self.run_table.is_ephemeral_child(&self.run_key(&root))
-                && !self.is_project_retiring(live.invocation.local_private.as_ref())
-            {
-                self.async_writer
-                    .enqueue(crate::run_table::JournalOp::ApplyAttention {
-                        vault_scope: self.current_vault_scope(),
-                        private: live.invocation.local_private,
-                        root_id: root,
-                    });
+            let root_key = self.run_key(&root);
+            if !root.is_empty() && !self.run_table.is_ephemeral_child(&root_key) {
+                self.later(root_key, live.invocation.local_private, What::Attention);
             }
             return Ok(());
         }
         self.with_journal_coalesced(|j| j.apply_attention(id))
     }
     pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.read_journal(|j| j.logs(id))
     }
     /// A settled call of the run (`call` names it), recorded in the run's log once.
@@ -1940,16 +1930,9 @@ impl Engine {
         else {
             return Ok(None);
         };
-        if !self.run_table.is_ephemeral_child(&key) && !self.is_project_retiring(private.as_ref()) {
-            let progress_snap = self.progress.lock().get(&key).cloned();
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendCall {
-                vault_scope: self.current_vault_scope(),
-                private,
-                root_id: id.to_owned(),
-                child_id: call.to_owned(),
-                progress: progress_snap,
-                body: body.to_vec(),
-            });
+        if !self.run_table.is_ephemeral_child(&key) {
+            let what = What::Call { child: call.to_owned(), body: body.to_vec() };
+            self.later(key, private, what);
         }
         self.notify_observed();
         Ok(Some(seq))
@@ -1959,7 +1942,7 @@ impl Engine {
         if self.run_table.is_ephemeral_child(&key) {
             return Ok(self.run_table.call_events(&key).unwrap_or_default());
         }
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.read_journal(|j| j.calls(id))
     }
     pub(crate) fn commit_public_terminal(
@@ -1968,7 +1951,7 @@ impl Engine {
         events: Vec<u8>,
     ) -> io::Result<Vec<u8>> {
         // Final user output persistence is synchronously durable (`cl-1495`).
-        self.flush_journal()?;
+        self.flush_journal();
         let artifact_paths: Vec<String> = self
             .get(id)
             .ok()
@@ -2110,9 +2093,12 @@ impl Engine {
             waiters.fire();
             return Ok(bound);
         }
-        let result = self.with_journal_deferred(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
+        // Other runs need these locks, so this waits for no other program with them.
+        let result = self.with_journal_deferred(|j| j.at_once(|j| j.bind_prepared(id, invocation, preparation, memo, answer)));
         let (record, flush) = match result {
             Ok((bound, token)) => (Ok(bound), token),
+            // Its preparation goes on, and asks again (`Service::bind_prepared`). Nothing changed, so nobody is woken.
+            Err(err) if crate::journal::unwritten(&err) => return Err(err),
             Err(err) => (Err(err), JournalFlush::Done),
         };
         let held = progress.remove(&key);
@@ -2221,9 +2207,8 @@ impl Engine {
     }
 
     fn write_preparation_end(&self, id: &str, outcome: Outcome) -> io::Result<Execution> {
-        let _ = self.flush_journal();
-        let written = self.with_journal(|j| j.end_preparation(id, outcome.clone()));
         let key = self.run_key(id);
+        let written = self.with_journal(|j| j.end_preparation(id, outcome.clone()));
         if written.as_ref().is_ok_and(|rec| rec.state.terminal()) {
             self.run_table.evict_flushed_top_level(&key);
         }
@@ -2264,7 +2249,7 @@ impl Engine {
         states: &[String],
         limit: usize,
     ) -> io::Result<Vec<Execution>> {
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.select(|journal| journal.actor_page(actor, after, before, newest, states, limit))
     }
     /// See `Journal::jobs`.
@@ -2322,7 +2307,6 @@ impl Engine {
             waiters.fire();
             return Ok(record);
         }
-        let _ = self.flush_journal();
         let (record, flush) = self.with_journal_deferred(|j| j.fail_unstarted(id, failure))?;
         let flushed = flush.wait();
         if record.state.terminal() {
@@ -2704,9 +2688,6 @@ impl Engine {
         }
         let scope = self.current_vault_scope();
         let key = RunKey::new(scope.clone(), id);
-        if !self.run_table.is_ephemeral_child(&key) {
-            let _ = self.flush_journal();
-        }
         let (record, prep_stop, halt, flush, pending_waiters) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
@@ -2774,7 +2755,6 @@ impl Engine {
         {
             return self.cancel(&live.id, actor);
         }
-        let _ = self.flush_journal();
         let (record, prior_key, prep_stop, halt, flush) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
@@ -2910,15 +2890,20 @@ impl Engine {
     /// once it no longer does. Shown in the run's state while it is queued; nothing durable is
     /// written.
     pub(crate) fn waiting(&self, id: &str, reason: Option<String>) -> io::Result<()> {
-        self.set_waiting(id, reason, None)
+        self.set_waiting(id, reason, None, false)
+    }
+
+    /// `waiting`, for a run that the journal refused with `error`: without waiting for the journal.
+    pub(crate) fn waiting_to_write(&self, id: &str, error: &io::Error) -> io::Result<()> {
+        self.set_waiting(id, crate::journal::waits_for(error).map(str::to_owned), None, true)
     }
 
     /// Queued run `id` waits `reason` at `place` in this machine's line (1 is next), as `waiting`.
     pub(crate) fn in_line(&self, id: &str, place: u32, reason: String) -> io::Result<()> {
-        self.set_waiting(id, Some(reason), Some(place))
+        self.set_waiting(id, Some(reason), Some(place), false)
     }
 
-    fn set_waiting(&self, id: &str, reason: Option<String>, place: Option<u32>) -> io::Result<()> {
+    fn set_waiting(&self, id: &str, reason: Option<String>, place: Option<u32>, at_once: bool) -> io::Result<()> {
         let key = self.run_key(id);
         let mut progress = self.progress.lock();
         if progress.get(&key).map_or(reason.is_none(), |held| held.waiting == reason && held.place == place) {
@@ -2945,7 +2930,8 @@ impl Engine {
                     pending_waiters = waiters;
                 }
             } else {
-                record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
+                let reserve = |j: &mut Journal| j.reserve_observations(id, progress.get(&key));
+                record = self.with_journal_coalesced(|j| if at_once { j.at_once(reserve) } else { reserve(j) })?;
             }
         }
         let waits = progress.get(&key).and_then(|held| held.waits.clone());
@@ -3358,7 +3344,8 @@ impl Engine {
     pub(crate) fn finish(&self, id: &str, outcome: Outcome) -> io::Result<Execution> {
         let key = self.run_key(id);
         if self.run_table.is_ephemeral_child(&key) {
-            let outcome = self.faulted(id, outcome);
+            let (outcome, _) = self.ended_as(&key, outcome, vec![]);
+            self.unwritten_ends.lock().unwrap().remove(&key);
             // Pin completed output blobs under the parent BEFORE transitioning to terminal and
             // firing completion callbacks (preventing `Calls::ended(&child_id)` from racing to
             // free the child's output blob before `deliver_child_result` pins it, `cl-1495`).
@@ -3486,10 +3473,6 @@ impl Engine {
             waiters.fire();
             return Ok(record);
         }
-        // Flush all queued async logs, coded warnings, package logs, call events, and
-        // `ApplyAttention` markers BEFORE marking this top-level run terminal in SQLite so
-        // `Journal`'s `!record.state.terminal()` guard never silently drops trailing ops (`cl-1495`).
-        let _ = self.flush_journal();
         let (outcome, _) = self.ended_as(&key, outcome, vec![]);
         let held = self.held_memo(id, &outcome);
         let mut progress = self.progress.lock();
@@ -3566,20 +3549,21 @@ impl Engine {
         Ok(record)
     }
 
-    /// Custody is durable before post-response cleanup; no terminal or public result yet.
+    /// Custody is durable before post-response cleanup; no terminal or public result yet. The dispatch loop finishes it once
+    /// `processes` have ended (`write_ends`).
     pub(crate) fn defer_completion(
         &self, id: &str, outcome: Outcome, processes: Vec<Birth>,
     ) -> io::Result<()> {
         let key = self.run_key(id);
         if self.run_table.is_ephemeral_child(&key) {
-            let outcome = self.faulted(id, outcome);
+            let (outcome, processes) = self.ended_as(&key, outcome, processes);
             if processes.is_empty() {
                 return self.finish(id, outcome).map(drop);
             }
-            if let Some(((), waiters)) = self.run_table.mutate(&key, |live| {
+            if let Some((held, waiters)) = self.run_table.mutate(&key, |live| {
                 let record = &mut live.record;
                 if record.state.terminal() || record.pending_completion.is_some() {
-                    return Ok(());
+                    return Ok(!record.state.terminal());
                 }
                 if !matches!(record.state, State::Starting | State::Running) {
                     return Err(io::Error::other("only an active attempt can hold an outcome"));
@@ -3597,9 +3581,12 @@ impl Engine {
                     outcome: outcome.clone(),
                     processes: processes.clone(),
                 });
-                Ok(())
+                Ok(true)
             })? {
                 waiters.fire();
+                if held {
+                    return self.keep_end(&key, outcome, processes, Ok(()));
+                }
             }
             return Ok(());
         }
@@ -3611,10 +3598,12 @@ impl Engine {
             let progress = self.progress.lock();
             self.with_journal_deferred(|j| j.defer_completion(id, outcome.clone(), processes.clone(), progress.get(&key)))
         };
+        let ended = deferred.as_ref().is_ok_and(|(record, _)| record.state.terminal());
+        let processes = if ended { vec![] } else { processes };
         self.keep_end(&key, outcome, processes, deferred.and_then(|(_, flush)| flush.wait()))
     }
 
-    /// How run `key` ended and its processes still to end: as when that couldn't be written, whatever failed after, else as given.
+    /// How run `key` ended and its processes still to end: as it was kept, whatever failed after, else as given.
     fn ended_as(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>) -> (Outcome, Vec<Birth>) {
         let kept = self.unwritten_ends.lock().unwrap().get(key).cloned();
         kept.unwrap_or_else(|| (self.faulted(&key.id, outcome), processes))
@@ -3625,22 +3614,15 @@ impl Engine {
         self.unwritten_ends.lock().unwrap().get(key).is_some_and(|(_, processes)| all_ended(processes))
     }
 
-    /// Keeps how run `key` ended if the journal didn't take it now, and forgets it if it did or never will.
+    /// Keeps how run `key` ended while `processes` still have to end or if the journal didn't take it now, else forgets it.
     fn keep_end<T>(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>, written: io::Result<T>) -> io::Result<T> {
         let mut ends = self.unwritten_ends.lock().unwrap();
-        match &written {
-            Err(error) if crate::journal::unwritten(error) => ends.insert(key.clone(), (outcome, processes)),
-            _ => ends.remove(key),
+        let keeps = match &written {
+            Ok(_) => !processes.is_empty(),
+            Err(error) => crate::journal::unwritten(error),
         };
+        if keeps { ends.insert(key.clone(), (outcome, processes)) } else { ends.remove(key) };
         written
-    }
-
-    /// The caller has proved that the executor is idle in its pool, or its teardown ended.
-    pub(crate) fn finish_pending(&self, id: &str) -> io::Result<()> {
-        if let Some(pending) = self.get(id)?.pending_completion {
-            self.finish(id, pending.outcome)?;
-        }
-        Ok(())
     }
 
     /// A memoizable run's success, its files kept for its signer, to hold as it completes: a
@@ -3666,7 +3648,7 @@ impl Engine {
     /// Immediately unlinks all output/input blobs, `results/`, `staging/<id>/`, `scratch/<id>/`,
     /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged.
     pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str) -> io::Result<bool> {
-        let _ = self.flush_journal();
+        self.flush_journal();
         let _custody = self.object_custody.lock().unwrap();
         let prior = self.get_public(actor, request_id).ok();
         let result_paths: Vec<String> = prior
@@ -4142,7 +4124,7 @@ impl Engine {
 
     /// Fast-path steady-state reconcile check for `Service::dispatch_loop`: once boot-time
     /// reconciliation confirms zero prior-incarnation orphans remain and no `unwritten_ends`
-    /// await retry, returns immediately with zero SQLite lock contention (`cl-1495`, `cl-1474`).
+    /// await their processes' exit or a retry, returns immediately with zero SQLite lock contention (`cl-1495`, `cl-1474`).
     pub(crate) fn reconcile_if_needed(&self) -> io::Result<()> {
         if !self.has_unowned_orphans.load(Ordering::Acquire)
             && self.unwritten_ends.lock().unwrap().is_empty()
@@ -4156,25 +4138,9 @@ impl Engine {
     /// that were not written (`finish`). A live/unknown process birth keeps its obligation charged and nonterminal.
     /// A record that can't be written holds up no other; the error is the first such.
     pub(crate) fn reconcile(&self) -> io::Result<Vec<Execution>> {
-        let _ = self.flush_journal();
+        self.flush_journal();
         let scope = self.current_vault_scope();
-        let mut failed = None;
-        let ends: Vec<_> = self.unwritten_ends.lock().unwrap().iter()
-            .filter(|(key, _)| key.scope == scope).map(|(key, end)| (key.clone(), end.clone())).collect();
-        let mut changed = false;
-        for (key, (outcome, processes)) in ends {
-            // Its own thread may still be ending it.
-            if self.owns_key(&key) { continue; }
-            let written = self.get(&key.id).and_then(|record| match record.state {
-                State::Queued => self.write_preparation_end(&key.id, outcome).map(drop),
-                _ if all_ended(&processes) => self.finish(&key.id, outcome).map(drop),
-                _ => self.defer_completion(&key.id, outcome, processes),
-            });
-            match written {
-                Ok(()) => changed = true,
-                Err(error) => crate::journal::missed(&mut failed, &key.id, &error),
-            }
-        }
+        let (mut changed, mut failed) = self.write_ends(true);
         let owned = self.owned.lock();
         let mut remaining_unowned = 0usize;
         for record in self.read_journal(|journal| journal.active(usize::MAX))? {
@@ -4212,6 +4178,55 @@ impl Engine {
             self.notify_activity();
         }
         failed.map_or_else(|| self.nonterminal(1024), Err)
+    }
+
+    /// Finishes the runs of this scope that couldn't be when they ended (`keep_end`): whether any changed, and the first error. If it
+    /// `waits` for another program, then for all together as long as for one.
+    fn write_ends(&self, mut waits: bool) -> (bool, Option<io::Error>) {
+        let (scope, mut changed, mut failed) = (self.current_vault_scope(), false, None);
+        let ends: Vec<_> = self.unwritten_ends.lock().unwrap().iter()
+            .filter(|(key, _)| key.scope == scope).map(|(key, end)| (key.clone(), end.clone())).collect();
+        for (key, (outcome, processes)) in ends {
+            // Its own thread may still be ending it.
+            if self.owns_key(&key) { continue; }
+            let open = if waits { Ok(()) } else { self.writable(&key.id) };
+            let record = open.and_then(|()| self.get(&key.id));
+            if record.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+                // Forgotten with its project.
+                self.unwritten_ends.lock().unwrap().remove(&key);
+                continue;
+            }
+            let written = record.and_then(|record| match record.state {
+                State::Queued => self.write_preparation_end(&key.id, outcome).map(|_| true),
+                // One stuck in the kernel runs nothing again (`settle`).
+                _ if all_ended(&processes) || platform::contain::all_stuck(&processes) => self.finish(&key.id, outcome).map(|_| {
+                    self.prune_if_parent_terminal(&key.id);
+                    true
+                }),
+                // Their exit wakes dispatch (`watch_process`), and so does one found stuck (`Pool::watch_stuck`).
+                _ if record.pending_completion.is_some() => Ok(false),
+                _ => self.defer_completion(&key.id, outcome, processes).map(|()| true),
+            });
+            match written {
+                Ok(took) => changed |= took,
+                Err(error) => {
+                    waits &= !crate::journal::unwritten(&error);
+                    crate::journal::missed(&mut failed, &key.id, &error);
+                }
+            }
+        }
+        (changed, failed)
+    }
+
+    /// As this machine stops: what the journal hasn't taken goes once more, what runs were told and then how they ended.
+    pub(crate) fn write_last(&self) {
+        let waits = self.backend.write_all_records(true);
+        self.backend.give_up_records();
+        for scope in self.dispatch_scopes() {
+            if let (_, Some(error)) = crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.write_ends(waits)) {
+                tracing::warn!("how a run ended couldn't be written: {error}");
+            }
+        }
     }
 
     /// Ends or requeues active run `id`, which no process of this incarnation runs, once its own process has ended.
@@ -4710,6 +4725,17 @@ fn holds_project(root: &Path, project_id: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A run accepted just before the machine stops registers its preparation after the stop went by.
+    #[test]
+    fn a_preparation_that_registers_after_the_stop_ends_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        engine.stop_preparations();
+        let late = engine.stoppable("late");
+        assert!(late.stop.is_cancelled() && late.interrupted());
+    }
 
     /// A worker counts each part's bytes from its own start: an answer said in two parts, one after a thought, is whole, and words
     /// it says again are told once.
@@ -5824,5 +5850,41 @@ mod tests {
             State::Failed,
             "unowned Birth::own() orphan must settle cleanly on same-process Engine reboot"
         );
+    }
+
+    /// cl-1596: a machine that stops while a killed worker still exits ends its run at the next start, as it ended.
+    #[cfg(unix)]
+    #[test]
+    fn how_a_run_ended_outlives_a_stop_before_its_worker_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Engine::open(&dir.path().join("exec"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+        let mut worker = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let birth = Birth::of(worker.id()).unwrap();
+        let engine = open();
+        let accepting = crate::journal::Accepting { id: "faulted", digest: "sha256:faulted", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let run = engine.accept_runs("u", vec![accepting], false).unwrap().remove(0).unwrap().0.id;
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&run, 0)?);
+                j.register_process(&run, birth.clone())?;
+                j.running(&run, None).map(drop)
+            })
+            .unwrap();
+        let broke = crate::journal::Failure::abandoned("the attention kernel broke the GPU");
+        engine.defer_completion(&run, Outcome::Failed(broke), vec![birth.clone()]).unwrap();
+        engine.write_last();
+        assert_eq!(engine.get(&run).unwrap().state, State::Running);
+        drop(engine);
+
+        // As `Service::open` does.
+        let engine = open();
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&run).unwrap().state, State::Running);
+        engine.end_orphan(birth).unwrap();
+        worker.wait().unwrap();
+        engine.reconcile_if_needed().unwrap();
+        let ended = engine.get(&run).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        assert!(ended.failure.unwrap().contains("the attention kernel broke the GPU"));
     }
 }

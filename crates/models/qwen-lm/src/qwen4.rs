@@ -19,8 +19,8 @@
 //!     depthwise `Conv1d` + `SiLU`.
 //! - **Hybrid Attention Trunk**:
 //!   - 30 GDN recurrent layers reusing `qwen3_5::gdn_body_with_gate(..., use_sigmoid_gate = true)`.
-//!   - 10 QSA sparse attention layers (`indexer.{q,k}_proj`, `indexer.{q,k}_norm`, `qsa_mask`,
-//!     and `qwen3_5::gated_full_attn_with_bias` with fast cuDNN dense shortcut for `sk <= (top_k_blocks + 1) * kpool - 1`).
+//!   - 10 QSA sparse attention layers (`indexer.{q,k}_proj`, `indexer.{q,k}_norm`, `qsa_blocks`,
+//!     and `qwen3_5::gated_full_attn_with_select` with fast cuDNN dense shortcut for `sk <= (top_k_blocks + 1) * kpool - 1`).
 //! - **MoE + Sigmoid-Gated Shared Expert** on every layer (`packed_experts` 3D `[E, out, in]` or
 //!   per-expert fallback, `Q4_K` gate/up + `Q6_K` down, normalized softmax routing, plus separate
 //!   `ffn_{gate,up,down}_shexp` scaled by `sigmoid(ffn_gate_inp_shexp(x))`).
@@ -41,7 +41,7 @@ use crate::common::{
     parse_tie_word_embeddings, post_attn_norm_key, req_usize, resolve_lm_head_key, rms_norm_qwen,
     rope_is_interleaved, says_gguf_values, swiglu_named,
 };
-use crate::qwen3_5::{Qwen35Config, gdn_body_with_gate, gated_full_attn_with_bias};
+use crate::qwen3_5::{Qwen35Config, gdn_body_with_gate, gated_full_attn_with_select};
 
 /// Exact Per-Layer Embedding (PLE) n-gram configuration (`qwen4exp.ple.*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,14 +248,23 @@ impl Qwen4Config {
         let hidden_size = req_usize(text_obj, "hidden_size", OP)?;
         let heads = req_usize(text_obj, "num_attention_heads", OP)?;
         let head_dim = opt_usize(text_obj, "head_dim").unwrap_or(256);
+        let trunk_layers = req_usize(text_obj, "num_hidden_layers", OP)?;
+        let compress_ratios = opt_u64_vec(text_obj, "compress_ratios");
+        let compress_kpool = compress_ratios
+            .iter()
+            .copied()
+            .find(|&r| r > 0)
+            .and_then(|r| usize::try_from(r).ok());
         let layer_is_recurrent: Vec<bool> = text_obj
             .get("layer_is_recurrent")
             .and_then(serde_json::Value::as_array)
+            .filter(|a| !a.is_empty())
             .map(|arr| arr.iter().map(|v| v.as_bool() == Some(true)).collect())
             .or_else(|| {
                 text_obj
                     .get("layer_types")
                     .and_then(serde_json::Value::as_array)
+                    .filter(|a| !a.is_empty())
                     .map(|arr| {
                         arr.iter()
                             .map(|v| {
@@ -267,6 +276,15 @@ impl Qwen4Config {
                             .collect()
                     })
             })
+            .or_else(|| {
+                (compress_ratios.len() >= trunk_layers && trunk_layers > 0).then(|| {
+                    compress_ratios
+                        .iter()
+                        .take(trunk_layers)
+                        .map(|&r| r == 0)
+                        .collect()
+                })
+            })
             .unwrap_or_default();
 
         let gguf_values = says_gguf_values(root_obj);
@@ -276,10 +294,20 @@ impl Qwen4Config {
         let moe_intermediate_size = opt_usize(text_obj, "moe_intermediate_size")
             .or_else(|| opt_usize(text_obj, "intermediate_size"))
             .unwrap_or(512);
+        let has_non_null = |key: &str| text_obj.get(key).is_some_and(|v| !v.is_null());
+        let opt_u32_or_first = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| {
+            opt_u32(obj, key).or_else(|| {
+                obj.get(key)
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| arr.iter().find_map(serde_json::Value::as_u64))
+                    .map(|v| v as u32)
+            })
+        };
 
         // Parse optional PLE config (nested `"ple"` object or flat `ple_*` HF fields).
         let ple = if let Some(ple_obj) = text_obj
             .get("ple")
+            .or_else(|| root_obj.get("ple"))
             .and_then(serde_json::Value::as_object)
         {
             let layer_multipliers = opt_u64_vec(ple_obj, "layer_multipliers");
@@ -300,13 +328,19 @@ impl Qwen4Config {
                 embd_dim: opt_usize(ple_obj, "embd_dim").unwrap_or(default_ple_embd_dim()),
                 conv_kernel: opt_usize(ple_obj, "conv_kernel").unwrap_or(default_ple_conv_kernel()),
                 dilation: opt_usize(ple_obj, "dilation"),
-                eos_token_id: opt_u32(ple_obj, "eos_token_id").unwrap_or(default_qwen4_eos_id()),
+                eos_token_id: opt_u32_or_first(ple_obj, "eos_token_id")
+                    .or_else(|| opt_u32_or_first(text_obj, "eos_token_id"))
+                    .or_else(|| opt_u32_or_first(root_obj, "eos_token_id"))
+                    .unwrap_or(default_qwen4_eos_id()),
                 image_token_id: opt_u32(ple_obj, "image_token_id"),
                 layer_multipliers,
                 head_offsets,
                 head_vocab_sizes: opt_u64_vec(ple_obj, "head_vocab_sizes"),
             })
-        } else if text_obj.contains_key("ple_layer_ids") || text_obj.contains_key("ple_ngram_size") {
+        } else if has_non_null("ple_layer_ids")
+            || has_non_null("ple_ngram_size")
+            || has_non_null("ple_layer_multipliers")
+        {
             let layer_multipliers = opt_u64_vec(text_obj, "ple_layer_multipliers");
             let head_offsets = opt_u64_vec(text_obj, "ple_head_offsets");
             (!layer_multipliers.is_empty() && !head_offsets.is_empty()).then(|| Qwen4PleConfig {
@@ -326,8 +360,13 @@ impl Qwen4Config {
                 conv_kernel: opt_usize(text_obj, "ple_conv_kernel")
                     .unwrap_or(default_ple_conv_kernel()),
                 dilation: opt_usize(text_obj, "ple_dilation"),
-                eos_token_id: opt_u32(text_obj, "eos_token_id").unwrap_or(default_qwen4_eos_id()),
-                image_token_id: opt_u32(root_obj, "image_token_id"),
+                eos_token_id: opt_u32_or_first(text_obj, "ple_eos_token_id")
+                    .or_else(|| opt_u32_or_first(text_obj, "eos_token_id"))
+                    .or_else(|| opt_u32_or_first(root_obj, "eos_token_id"))
+                    .unwrap_or(default_qwen4_eos_id()),
+                image_token_id: opt_u32(text_obj, "ple_image_token_id")
+                    .or_else(|| opt_u32(text_obj, "image_token_id"))
+                    .or_else(|| opt_u32(root_obj, "image_token_id")),
                 layer_multipliers,
                 head_offsets,
                 head_vocab_sizes: opt_u64_vec(text_obj, "ple_head_vocab_sizes"),
@@ -339,19 +378,30 @@ impl Qwen4Config {
         // Parse optional QSA sparse indexer config.
         let qsa = if let Some(qsa_obj) = text_obj
             .get("qsa")
+            .or_else(|| root_obj.get("qsa"))
             .and_then(serde_json::Value::as_object)
         {
             Some(Qwen4QsaConfig {
                 indexer_heads: opt_usize(qsa_obj, "indexer_heads").unwrap_or(default_qsa_heads()),
                 indexer_dim: opt_usize(qsa_obj, "indexer_dim").unwrap_or(default_qsa_dim()),
-                kpool: opt_usize(qsa_obj, "kpool").unwrap_or(default_qsa_kpool()),
+                kpool: opt_usize(qsa_obj, "kpool")
+                    .or(compress_kpool)
+                    .unwrap_or(default_qsa_kpool()),
                 top_k_tokens: opt_usize(qsa_obj, "top_k_tokens")
                     .unwrap_or(default_qsa_top_k_tokens()),
                 rotary_dim: opt_usize(qsa_obj, "rotary_dim").unwrap_or(default_qsa_rotary_dim()),
             })
-        } else if text_obj.contains_key("qsa_kpool")
-            || text_obj.contains_key("indexer_head_dim")
-            || text_obj.contains_key("sparse_attention_top_k")
+        } else if compress_kpool.is_some()
+            || has_non_null("qsa_kpool")
+            || has_non_null("indexer_pool_size")
+            || has_non_null("indexer_head_dim")
+            || has_non_null("qsa_indexer_dim")
+            || has_non_null("indexer_num_heads")
+            || has_non_null("qsa_indexer_heads")
+            || has_non_null("sparse_attention_top_k")
+            || has_non_null("qsa_top_k_tokens")
+            || has_non_null("indexer_rotary_dim")
+            || has_non_null("qsa_rotary_dim")
         {
             Some(Qwen4QsaConfig {
                 indexer_heads: opt_usize(text_obj, "indexer_num_heads")
@@ -362,6 +412,7 @@ impl Qwen4Config {
                     .unwrap_or(default_qsa_dim()),
                 kpool: opt_usize(text_obj, "qsa_kpool")
                     .or_else(|| opt_usize(text_obj, "indexer_pool_size"))
+                    .or(compress_kpool)
                     .unwrap_or(default_qsa_kpool()),
                 top_k_tokens: opt_usize(text_obj, "sparse_attention_top_k")
                     .or_else(|| opt_usize(text_obj, "qsa_top_k_tokens"))
@@ -377,7 +428,7 @@ impl Qwen4Config {
         let cfg = Self {
             vocab_size: req_usize(text_obj, "vocab_size", OP)?,
             hidden_size,
-            trunk_layers: req_usize(text_obj, "num_hidden_layers", OP)?,
+            trunk_layers,
             full_attention_interval: opt_usize(text_obj, "full_attention_interval").unwrap_or(4),
             layer_is_recurrent,
             heads,
@@ -721,9 +772,8 @@ pub fn ple_ngram_hash_exact_u64(
 }
 
 /// Host-resident Qwen4 PLE n-gram table gather (0 B GPU VRAM): computes exact 64-bit prime n-gram
-/// row indices over `history_ids[..cursor] ++ token_ids`, gathers only the needed rows via
-/// `WeightResolver::load_weight_rows_f32`, applies optional scalar scale, and encodes into
-/// `[seq_len, n_heads * embd_dim]` bytes of `ctx.dtype` (compatible with `FastGraphInput::Host`
+/// row indices over `history_ids[..cursor] ++ token_ids` and reads only those rows, times the table's
+/// scale, as `[seq_len, n_heads * embd_dim]` of `ctx.dtype` (compatible with `FastGraphInput::Host`
 /// CUDA-graph replay).
 fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
     let owned_ple;
@@ -748,7 +798,6 @@ fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
     };
     let seq_len = ctx.token_ids.len();
     let n_heads = ple.num_heads();
-    let concat_dim = ple.concat_dim();
     let tail_keep = ple.ngram_size.saturating_sub(1);
     let prefix_len = ctx.cursor.min(ctx.history_ids.len());
     let tail_start = prefix_len.saturating_sub(tail_keep);
@@ -772,34 +821,17 @@ fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
         );
         flat_rows.extend_from_slice(&rows);
     }
-    let mut vals = ctx.resolver.load_weight_rows_f32(
+    let scale = ctx.resolver.load_weight_scalar_f32(ctx.role, "per_layer_token_embd.scale")?;
+    let mut rows = ctx.resolver.load_weight_rows(
         ctx.role,
         "per_layer_token_embd.weight",
         &flat_rows,
         ple.embd_dim,
+        scale.unwrap_or(1.0),
+        ctx.dtype,
     )?;
-    if vals.len() != seq_len * concat_dim {
-        return Err(AuthorError::InvalidShape {
-            op: "qwen4::gather_ple_bytes".into(),
-            detail: format!(
-                "PLE table 'per_layer_token_embd.weight' returned {} elems for seq_len={seq_len}, concat_dim={concat_dim}",
-                vals.len()
-            ),
-        });
-    }
-    if let Some(scale) = ctx
-        .resolver
-        .load_weight_scalar_f32(ctx.role, "per_layer_token_embd.scale")?
-        && (scale - 1.0_f32).abs() > 1e-7
-    {
-        for v in &mut vals {
-            *v *= scale;
-        }
-    }
-    if ctx.valid_rows < seq_len {
-        vals[ctx.valid_rows * concat_dim..].fill(0.0);
-    }
-    strassen::author::encode_f32_slice(&vals, ctx.dtype)
+    rows[ctx.valid_rows.min(ctx.token_ids.len()) * ple.concat_dim() * ctx.dtype.byte_size()..].fill(0);
+    Ok(rows)
 }
 
 /// Input operands and geometry for Qwen4Exp QSA sparse lightning-indexer mask builder.
@@ -819,12 +851,12 @@ struct QsaSpec<'g> {
     mrope_sections: [i32; 4],
     eps: f32,
     zero_centered_k_norm: bool,
-    mask_dtype: DType,
 }
 
-/// Qwen4Exp QSA sparse lightning-indexer cache update + additive top-k mask wrapper built on
-/// Strassen's generic [`Kv::declare_in_place_rows`] and [`Kv::step_cursor`] primitives.
-fn qsa_mask<'g>(
+/// Qwen4Exp QSA sparse lightning-indexer cache update + compact `[seq_q, top_k_blocks + 2]` `I32`
+/// block-index wrapper built on Strassen's generic [`Kv::declare_in_place_rows`] and
+/// [`Kv::step_cursor`] primitives.
+fn qsa_blocks<'g>(
     ops: &Ops<'g>,
     kv: &mut Kv<'g>,
     layer: usize,
@@ -832,7 +864,7 @@ fn qsa_mask<'g>(
 ) -> AuthorResult<Value<'g>> {
     if spec.kpool == 0 || spec.idx_dim == 0 || spec.n_idx_heads == 0 || spec.top_k_blocks == 0 {
         return Err(AuthorError::InvalidShape {
-            op: "qwen4::qsa_mask".into(),
+            op: "qwen4::qsa_blocks".into(),
             detail: format!(
                 "layer {layer} invalid QSA dims heads={}, idx_dim={}, kpool={}, top_k_blocks={}",
                 spec.n_idx_heads, spec.idx_dim, spec.kpool, spec.top_k_blocks
@@ -841,8 +873,8 @@ fn qsa_mask<'g>(
     }
     let cursor = kv.step_cursor();
     if cursor.stateless {
-        let (mask, _) = ops.qsa_index_mask(
-            "qsa_mask",
+        let (blocks, _) = ops.qsa_index_blocks(
+            "qsa_blocks",
             spec.idx_q,
             spec.idx_k_raw,
             spec.pos_ids,
@@ -863,20 +895,19 @@ fn qsa_mask<'g>(
             spec.eps,
             spec.zero_centered_k_norm,
             false,
-            spec.mask_dtype,
         )?;
-        Ok(mask)
+        Ok(blocks)
     } else {
         let max_pools = (cursor.kv_cap / spec.kpool).max(1);
         let rows = |n| TensorDesc::contiguous(vec![n, spec.idx_dim], DType::F32);
-        let kc_in = kv.declare_in_place_rows(layer, "qsa_keys", rows(cursor.kv_cap))?;
-        let pk_in = kv.declare_in_place_rows(layer, "qsa_pools", rows(max_pools))?;
+        let kc_in = kv.declare_in_place_rows(layer, "qsa_keys", 1, rows(cursor.kv_cap))?;
+        let pk_in = kv.declare_in_place_rows(layer, "qsa_pools", spec.kpool, rows(max_pools))?;
         let pl = cursor.prefix_len.ok_or_else(|| AuthorError::InvalidOp {
-            op: "qwen4::qsa_mask".into(),
+            op: "qwen4::qsa_blocks".into(),
             detail: "stateful recording has no prefix_len scalar".into(),
         })?;
-        let (mask, updated) = ops.qsa_index_mask(
-            "qsa_mask",
+        let (blocks, updated) = ops.qsa_index_blocks(
+            "qsa_blocks",
             spec.idx_q,
             spec.idx_k_raw,
             spec.pos_ids,
@@ -897,13 +928,12 @@ fn qsa_mask<'g>(
             spec.eps,
             spec.zero_centered_k_norm,
             cursor.scatter_into_prefix,
-            spec.mask_dtype,
         )?;
         if let Some((keys, pools)) = updated.filter(|_| !cursor.scatter_into_prefix) {
             kv.commit_in_place_rows(ops, layer, "qsa_keys", keys)?;
             kv.commit_in_place_rows(ops, layer, "qsa_pools", pools)?;
         }
-        Ok(mask)
+        Ok(blocks)
     }
 }
 
@@ -973,10 +1003,26 @@ fn ple_block<'g>(
     b.add(res_hc, b.add(gated, conv_out)?)
 }
 
-/// Qwen4Exp QSA sparse attention body (`qwen4exp.cpp:895-1214`): computes indexer Q/K + sparse
-/// top-k additive mask via [`qsa_mask`], then runs output-gated full attention via
-/// `qwen3_5::gated_full_attn_with_bias` (using cuDNN dense causal fast-path when
-/// `sk <= (top_k_blocks + 1) * kpool - 1`).
+fn has_block_ple_weights(b: &Ops<'_>) -> bool {
+    b.has_weight("ple_key.weight")
+        || b.has_weight("ple_value.weight")
+        || b.has_weight("ple_norm_key.weight")
+        || b.has_weight("ple_norm_query.weight")
+        || b.has_weight("ple_norm_conv.weight")
+        || b.has_weight("ple_conv1d.weight")
+}
+
+fn has_block_indexer_weights(b: &Ops<'_>) -> bool {
+    b.has_weight("indexer.q_proj.weight")
+        || b.has_weight("indexer.k_proj.weight")
+        || b.has_weight("indexer.q_norm.weight")
+        || b.has_weight("indexer.k_norm.weight")
+}
+
+/// Qwen4Exp QSA sparse attention body (`qwen4exp.cpp:895-1214`): computes indexer Q/K + compact
+/// `[seq_q, top_k_blocks + 2]` `I32` block indices via [`qsa_blocks`], then runs output-gated
+/// block-skipping sparse attention via `qwen3_5::gated_full_attn_with_select` (using cuDNN dense
+/// causal fast-path on prefill when `sk <= (top_k_blocks + 1) * kpool - 1`).
 #[allow(clippy::too_many_arguments)]
 fn qsa_attn<'g>(
     b: &Ops<'g>,
@@ -987,11 +1033,32 @@ fn qsa_attn<'g>(
     c: &Qwen4Config,
     attn_cfg: &Qwen35Config,
 ) -> AuthorResult<Value<'g>> {
+    let has_indexer = has_block_indexer_weights(b);
     let Some(ref qsa) = c.qsa else {
-        return gated_full_attn_with_bias(b, kv_layer, n, p, kv, attn_cfg, None, 0);
+        if has_indexer {
+            return Err(AuthorError::InvalidOp {
+                op: "qwen4::qsa_attn".into(),
+                detail: format!(
+                    "layer {kv_layer} has QSA indexer weights (indexer.*), \
+                     but Qwen4Config.qsa is not declared"
+                ),
+            });
+        }
+        return gated_full_attn_with_select(b, kv_layer, n, p, kv, attn_cfg, None, 0, 0);
     };
+    if !has_indexer {
+        return gated_full_attn_with_select(b, kv_layer, n, p, kv, attn_cfg, None, 0, 0);
+    }
     if !b.has_weight("indexer.q_proj.weight") || !b.has_weight("indexer.k_proj.weight") {
-        return gated_full_attn_with_bias(b, kv_layer, n, p, kv, attn_cfg, None, 0);
+        return Err(AuthorError::InvalidOp {
+            op: "qwen4::qsa_attn".into(),
+            detail: format!(
+                "layer {kv_layer} has partial QSA indexer weights (q_proj={}, k_proj={}); \
+                 both indexer.q_proj.weight and indexer.k_proj.weight are required",
+                b.has_weight("indexer.q_proj.weight"),
+                b.has_weight("indexer.k_proj.weight"),
+            ),
+        });
     }
 
     let n_shape = b.shape(n)?;
@@ -1028,12 +1095,7 @@ fn qsa_attn<'g>(
         b.linear("indexer.k_proj", n, qsa.indexer_dim)?,
         [seq_len, qsa.indexer_dim],
     )?;
-    let mask_dtype = if matches!(b.dtype(n)?, DType::Bf16 | DType::Fp16) {
-        DType::Fp16
-    } else {
-        DType::F32
-    };
-    let mask_bias = qsa_mask(
+    let select_blocks = qsa_blocks(
         b,
         kv,
         kv_layer,
@@ -1052,17 +1114,17 @@ fn qsa_attn<'g>(
             mrope_sections: c.mrope_sections,
             eps: c.rms_norm_eps,
             zero_centered_k_norm: c.zero_centered_rmsnorm,
-            mask_dtype,
         },
     )?;
-    gated_full_attn_with_bias(
+    gated_full_attn_with_select(
         b,
         kv_layer,
         n,
         p,
         kv,
         attn_cfg,
-        Some(mask_bias),
+        Some(select_blocks),
+        qsa.kpool,
         qsa.dense_prefix_threshold(),
     )
 }
@@ -1172,6 +1234,17 @@ pub fn forward<'g>(
 ) -> AuthorResult<LmOut<'g>> {
     let c = o.config::<Qwen4Config>()?;
     c.validate()?;
+    if c.ple.as_ref().is_none_or(|p| p.layers.is_empty())
+        && (o.has_weight("per_layer_token_embd.weight")
+            || o.has_weight("per_layer_token_embd.scale"))
+    {
+        return Err(AuthorError::InvalidOp {
+            op: "qwen4::forward".into(),
+            detail: "weights contain per-layer embedding table (per_layer_token_embd.*), \
+                     but Qwen4Config.ple is missing or declares empty layers"
+                .into(),
+        });
+    }
     let attn_cfg = c.as_qwen35_attn_cfg();
 
     let (_, seq_len, x0) =
@@ -1187,10 +1260,37 @@ pub fn forward<'g>(
         for i in 0..c.trunk_layers {
             res_hc = o.block(i, "blk", |b| {
                 let mut cur = res_hc;
+                let has_ple = has_block_ple_weights(b);
+                if has_ple && !c.has_ple_at(i) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "qwen4::forward".into(),
+                        detail: format!(
+                            "blk.{i} has per-layer embedding weights (ple_*), \
+                             but Qwen4Config.ple does not declare layer {i}"
+                        ),
+                    });
+                }
+                if has_block_indexer_weights(b) && c.is_recurrent(i) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "qwen4::forward".into(),
+                        detail: format!(
+                            "blk.{i} has QSA indexer weights (indexer.*), \
+                             but Qwen4Config marks layer {i} as recurrent"
+                        ),
+                    });
+                }
                 if let Some(ref ple) = ple_arc
                     && c.has_ple_at(i)
-                    && b.has_weight("ple_key.weight")
+                    && has_ple
                 {
+                    if !b.has_weight("ple_key.weight") {
+                        return Err(AuthorError::InvalidOp {
+                            op: "qwen4::forward".into(),
+                            detail: format!(
+                                "blk.{i} has partial per-layer embedding weights (missing ple_key.weight)"
+                            ),
+                        });
+                    }
                     cur = ple_block(b, t, kv, i, cur, seq_len, &c, ple)?;
                 }
                 let (attn_in, attn_inj) = hc_mix(b, "hc_attn", cur, seq_len, hc, &c)?;
@@ -1223,9 +1323,39 @@ pub fn forward<'g>(
         project_qwen4_out(o, p, h_head, mtp_carry, &c)
     } else {
         // Standard single-stream residual fallback (`hc_count <= 1`).
+        if c.ple.as_ref().is_some_and(|p| !p.layers.is_empty())
+            || o.has_weight("per_layer_token_embd.weight")
+            || o.has_weight("per_layer_token_embd.scale")
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "qwen4::forward".into(),
+                detail: format!(
+                    "per-layer embeddings (ple) require hc_count > 1 (got hc_count={})",
+                    c.hc_count
+                ),
+            });
+        }
         let mut x = x0;
         for i in 0..c.trunk_layers {
             x = o.block(i, "blk", |b| {
+                if has_block_ple_weights(b) || c.has_ple_at(i) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "qwen4::forward".into(),
+                        detail: format!(
+                            "blk.{i} uses per-layer embeddings (ple), which requires hc_count > 1 (got hc_count={})",
+                            c.hc_count
+                        ),
+                    });
+                }
+                if has_block_indexer_weights(b) && c.is_recurrent(i) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "qwen4::forward".into(),
+                        detail: format!(
+                            "blk.{i} has QSA indexer weights (indexer.*), \
+                             but Qwen4Config marks layer {i} as recurrent"
+                        ),
+                    });
+                }
                 let n = rms_norm_qwen(b, "attn_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
                 let a = if c.is_recurrent(i) {
                     gdn_body_with_gate(b, i, n, kv, &attn_cfg, true)?

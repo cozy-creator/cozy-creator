@@ -2,12 +2,11 @@
 //!
 //! Live executions, ephemeral child calls (`!invocation.parent.is_empty()`), in-flight progress,
 //! parent→child cancellation links, and direct `oneshot` completion waiters live strictly in memory
-//! inside [`RunTable`]. Completed top-level run history, logs, call records, and memo entries are
-//! flushed asynchronously in batched `PRAGMA synchronous = NORMAL` SQLite transactions by
-//! [`AsyncJournalWriter`] (and flushed synchronously on Engine graceful shutdown / `Drop`).
+//! inside [`RunTable`]. A top-level run's log lines, calls and measurements are written a moment later
+//! ([`Records`]), and before its end is.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io,
     sync::{
         Arc, Mutex,
@@ -18,8 +17,8 @@ use std::{
 
 use crate::{
     journal::{
-        Execution, Invocation, Journal, Preparation, ProgressSnapshot, ResultRecord, State,
-        StoredProduct, SubmissionContext,
+        Execution, Invocation, Journal, PACKAGE_LOG_BYTES, PACKAGE_LOG_LINES, Preparation,
+        ProgressSnapshot, ResultRecord, State, StoredProduct, SubmissionContext,
     },
     sealed_vault::RunKey,
 };
@@ -32,15 +31,13 @@ const FIRST_EPHEMERAL_CHILD_ID: u64 = 1_000_000_000_000;
 /// without creating an `Arc<Engine>` cycle.
 pub(crate) struct JournalBackend {
     pub(crate) journal: Option<Mutex<Journal>>,
+    /// `journal`'s own.
+    pub(crate) records: Arc<Records>,
     pub(crate) reader: Option<Mutex<Journal>>,
     pub(crate) sealed_vault: Option<Arc<crate::sealed_vault::SealedVaultManager>>,
     pub(crate) zero_trace: bool,
     /// Number of synchronous SQLite write calls executed directly on caller threads.
     pub(crate) sync_writes: AtomicU64,
-    /// Number of batched SQLite flush transactions executed on the background writer thread.
-    pub(crate) bg_batches: AtomicU64,
-    /// Number of individual async journal ops persisted by the background writer thread.
-    pub(crate) bg_ops: AtomicU64,
 }
 
 impl JournalBackend {
@@ -73,236 +70,236 @@ impl JournalBackend {
         self.with_local_journal(|j| j.with_normal_sync(f))
     }
 
+    /// What waits for the journal of `scope`, or for the machine's own. None: that scope is locked.
+    fn records(&self, scope: Option<&str>) -> Option<Arc<Records>> {
+        match &self.sealed_vault {
+            Some(vault) => crate::sealed_vault::within_scope_opt(scope, || vault.active_unlocked()).ok().map(|scope| scope.records.clone()),
+            None => Some(self.records.clone()),
+        }
+    }
+
+    /// Writes what waits of `run`, as far as it can be now.
+    fn write_records(&self, run: &RunKey) {
+        // What can't be stays in line, and what is lost is said there.
+        let _ = crate::sealed_vault::within_scope_opt(run.scope.as_deref(), || {
+            self.with_journal_normal_sync(|journal| journal.at_once(|journal| journal.write_records(&run.id)))
+        });
+    }
+
+    /// Writes what waits of every run, as far as it can be now, or once another program is done, if it `waits`: for all together as long as
+    /// for one. False: some of it still waits.
+    pub(crate) fn write_all_records(&self, waits: bool) -> bool {
+        let mut all = true;
+        let scopes = self.sealed_vault.as_ref().map_or_else(|| vec![None], |vault| vault.unlocked_scopes().into_iter().map(Some).collect());
+        for scope in scopes {
+            let runs = self.records(scope.as_deref()).map(|records| records.names()).unwrap_or_default();
+            if runs.is_empty() {
+                continue;
+            }
+            let written = crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
+                self.with_journal_normal_sync(|journal| {
+                    for run in &runs {
+                        let written = if waits && all { journal.write_records(run) } else { journal.at_once(|journal| journal.write_records(run)) };
+                        all &= written.is_ok();
+                    }
+                    Ok(())
+                })
+            });
+            all &= written.is_ok();
+        }
+        all
+    }
+
+    /// What still waits is never written.
+    pub(crate) fn give_up_records(&self) {
+        let scopes = self.sealed_vault.as_ref().map_or_else(|| vec![None], |vault| vault.unlocked_scopes().into_iter().map(Some).collect());
+        for records in scopes.iter().filter_map(|scope| self.records(scope.as_deref())) {
+            records.give_up();
+        }
+    }
+
     pub(crate) fn sync_writes(&self) -> u64 {
         self.sync_writes.load(Ordering::Acquire)
     }
+}
 
-    pub(crate) fn bg_batches(&self) -> u64 {
-        self.bg_batches.load(Ordering::Acquire)
-    }
+/// A record of a top-level run, for its history.
+pub(crate) struct Record {
+    pub(crate) private: Option<api::machine::LocalPrivateStorage>,
+    pub(crate) progress: Option<ProgressSnapshot>,
+    /// When it was asked for (Unix ms).
+    pub(crate) at_ms: i64,
+    pub(crate) what: What,
+}
 
-    pub(crate) fn bg_ops(&self) -> u64 {
-        self.bg_ops.load(Ordering::Acquire)
+pub(crate) enum What {
+    Log(Vec<u8>),
+    /// A line that its package logged, of which its log takes only so many (`Journal::append_package_log`).
+    PackageLog(Vec<u8>),
+    Call { child: String, body: Vec<u8> },
+    Measurements(Vec<u8>),
+    /// A call of it applied its attention pin.
+    Attention,
+}
+
+impl Record {
+    fn bytes(&self) -> u64 {
+        match &self.what {
+            What::Log(body) | What::PackageLog(body) | What::Call { body, .. } | What::Measurements(body) => body.len() as u64,
+            What::Attention => 0,
+        }
     }
 }
 
-/// Async persistence operation queued to [`AsyncJournalWriter`].
-pub(crate) enum JournalOp {
-    AppendLog {
-        vault_scope: Option<String>,
-        private: Option<api::machine::LocalPrivateStorage>,
-        id: String,
-        progress: Option<ProgressSnapshot>,
-        line: Vec<u8>,
-    },
-    AppendPackageLog {
-        vault_scope: Option<String>,
-        private: Option<api::machine::LocalPrivateStorage>,
-        id: String,
-        progress: Option<ProgressSnapshot>,
-        line: Vec<u8>,
-    },
-    AppendCall {
-        vault_scope: Option<String>,
-        private: Option<api::machine::LocalPrivateStorage>,
-        root_id: String,
-        child_id: String,
-        progress: Option<ProgressSnapshot>,
-        body: Vec<u8>,
-    },
-    RecordMeasurements {
-        vault_scope: Option<String>,
-        private: Option<api::machine::LocalPrivateStorage>,
-        id: String,
-        bytes: Vec<u8>,
-    },
-    ApplyAttention {
-        vault_scope: Option<String>,
-        private: Option<api::machine::LocalPrivateStorage>,
-        root_id: String,
-    },
-    Flush(mpsc::SyncSender<io::Result<()>>),
-    Shutdown(mpsc::SyncSender<io::Result<()>>),
+/// What was asked for of a journal's runs and isn't in it yet. `Journal::write_records` writes it, each run's in order, and before
+/// anything else changes in that run: its end can't go ahead of it (cl-1564). Asked for by [`AsyncJournalWriter`] a moment later, so that no
+/// caller waits for the disk. What can't be written because another program holds the journal, or its disk is full, stays here.
+#[derive(Default)]
+pub(crate) struct Records(Mutex<BTreeMap<String, Waiting>>);
+
+#[derive(Default)]
+struct Waiting {
+    records: VecDeque<Record>,
+    bytes: u64,
+    /// The thread was told of them, and hasn't looked yet.
+    told: bool,
+    /// Who has the journal is writing one.
+    writing: bool,
+    /// How many will never be written, and why, if that may be said.
+    lost: usize,
+    why: Option<String>,
 }
 
-/// Dedicated background SQLite batch writer (`engine-journal-bg`, `cl-1495`).
+impl Waiting {
+    fn full(&self) -> bool {
+        self.records.len() as u64 > PACKAGE_LOG_LINES || self.bytes > PACKAGE_LOG_BYTES
+    }
+}
+
+impl Records {
+    fn runs(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Waiting>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn full(&self, run: &str) -> bool {
+        self.runs().get(run).is_some_and(Waiting::full)
+    }
+
+    /// Keeps as much of `run` as its log does, and one more, by which the log says that there were more. What comes once a run stays in any
+    /// case. Whether the thread has to be told.
+    fn add(&self, run: &str, record: Record) -> bool {
+        let mut runs = self.runs();
+        let waiting = runs.entry(run.to_owned()).or_default();
+        if waiting.full() && !matches!(record.what, What::Measurements(_) | What::Attention) {
+            waiting.lost += 1;
+            return false;
+        }
+        waiting.bytes += record.bytes();
+        waiting.records.push_back(record);
+        !std::mem::replace(&mut waiting.told, true)
+    }
+
+    /// The next record of `run`, for who has the journal, until it's said to be `written` or put `back`. None as well while one is being
+    /// written: that write is asking.
+    pub(crate) fn next(&self, run: &str) -> Option<Record> {
+        let mut runs = self.runs();
+        let waiting = runs.get_mut(run)?;
+        if waiting.writing {
+            return None;
+        }
+        waiting.told = false;
+        if let Some(record) = waiting.records.pop_front() {
+            waiting.bytes -= record.bytes();
+            waiting.writing = true;
+            return Some(record);
+        }
+        let gone = runs.remove(run)?;
+        drop(runs);
+        gone.say(run);
+        None
+    }
+
+    /// The record of `run` that was `next` is in the journal, or never will be: `lost`, if so why, if that may be said.
+    pub(crate) fn written(&self, run: &str, lost: Option<Option<String>>) {
+        let mut runs = self.runs();
+        let Some(waiting) = runs.get_mut(run) else { return };
+        waiting.writing = false;
+        if let Some(why) = lost {
+            (waiting.lost, waiting.why) = (waiting.lost + 1, why);
+        }
+    }
+
+    /// The record of `run` that was `next` can't be written now.
+    pub(crate) fn back(&self, run: &str, record: Record, why: Option<String>) {
+        let mut runs = self.runs();
+        let waiting = runs.entry(run.to_owned()).or_default();
+        waiting.bytes += record.bytes();
+        waiting.records.push_front(record);
+        (waiting.writing, waiting.why) = (false, why);
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.runs().keys().cloned().collect()
+    }
+
+    /// Nothing is written any more.
+    fn give_up(&self) {
+        for (run, mut waiting) in std::mem::take(&mut *self.runs()) {
+            waiting.lost += waiting.records.len();
+            waiting.say(&run);
+        }
+    }
+}
+
+impl Waiting {
+    fn say(&self, run: &str) {
+        match (self.lost, &self.why) {
+            (0, _) => {}
+            (lost, Some(why)) => tracing::warn!(run, "{lost} records of the run's history couldn't be written: {why}"),
+            (lost, None) => tracing::warn!(run, "{lost} records of the run's history couldn't be written"),
+        }
+    }
+}
+
+/// The thread that writes [`Records`] (`engine-journal-bg`, `cl-1495`). It never waits for another program.
 pub(crate) struct AsyncJournalWriter {
-    tx: Mutex<Option<mpsc::Sender<JournalOp>>>,
+    backend: Arc<JournalBackend>,
+    asked: Mutex<Option<mpsc::Sender<RunKey>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl AsyncJournalWriter {
     pub(crate) fn start(backend: Arc<JournalBackend>) -> io::Result<Self> {
-        let (tx, rx) = mpsc::channel::<JournalOp>();
-        let handle = std::thread::Builder::new()
-            .name("engine-journal-bg".into())
-            .spawn(move || Self::worker_loop(backend, rx))?;
-        Ok(Self {
-            tx: Mutex::new(Some(tx)),
-            thread: Mutex::new(Some(handle)),
-        })
+        let (asked, runs) = mpsc::channel::<RunKey>();
+        let writes = Arc::clone(&backend);
+        let thread = std::thread::Builder::new().name("engine-journal-bg".into()).spawn(move || {
+            for run in runs {
+                writes.write_records(&run);
+            }
+        })?;
+        Ok(Self { backend, asked: Mutex::new(Some(asked)), thread: Mutex::new(Some(thread)) })
     }
 
-    pub(crate) fn enqueue(&self, op: JournalOp) {
-        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = tx.send(op);
+    /// `record` of `run` is written a moment later. Not for who has the journal: if as many wait as may, the caller writes them first.
+    pub(crate) fn enqueue(&self, run: RunKey, record: Record) {
+        let Some(records) = self.backend.records(run.scope.as_deref()) else { return };
+        if records.full(&run.id) {
+            self.backend.write_records(&run);
+        }
+        if records.add(&run.id, record) {
+            if let Some(asked) = &*self.asked.lock().unwrap_or_else(|e| e.into_inner()) {
+                let _ = asked.send(run);
+            }
         }
     }
 
-    /// Block until every previously enqueued async SQLite write has been committed.
-    pub(crate) fn flush(&self) -> io::Result<()> {
-        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let Some(tx) = tx else {
-            return Ok(());
-        };
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if tx.send(JournalOp::Flush(ack_tx)).is_err() {
-            return Ok(());
-        }
-        ack_rx.recv().unwrap_or(Ok(()))
-    }
-
-    /// Drain all queued writes, commit cleanly, and join the background writer thread.
+    /// Writes what is asked for so far, waiting for another program once, and ends the thread.
     pub(crate) fn shutdown(&self) {
-        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(tx) = tx {
-            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-            if tx.send(JournalOp::Shutdown(ack_tx)).is_ok() {
-                let _ = ack_rx.recv();
-            }
-        }
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if handle.thread().id() != std::thread::current().id() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn worker_loop(backend: Arc<JournalBackend>, rx: mpsc::Receiver<JournalOp>) {
-        while let Ok(first) = rx.recv() {
-            let mut batch = vec![first];
-            while let Ok(more) = rx.try_recv() {
-                batch.push(more);
-                if batch.len() >= 128 {
-                    break;
-                }
-            }
-            let mut flush_acks = Vec::new();
-            let mut shutdown_acks = Vec::new();
-            let mut ops = Vec::with_capacity(batch.len());
-            for op in batch {
-                match op {
-                    JournalOp::Flush(ack) => flush_acks.push(ack),
-                    JournalOp::Shutdown(ack) => shutdown_acks.push(ack),
-                    other => ops.push(other),
-                }
-            }
-
-            let mut batch_res: io::Result<()> = Ok(());
-            if !ops.is_empty() {
-                let applied = ops.len() as u64;
-                for op in ops {
-                    if let Err(err) = Self::apply_one(&backend, op) {
-                        if crate::sealed_vault::downcast_locked(&err).is_none()
-                            && err.kind() != io::ErrorKind::NotFound
-                        {
-                            tracing::debug!("async journal op skipped: {err}");
-                            if batch_res.is_ok() {
-                                batch_res = Err(err);
-                            }
-                        }
-                    }
-                }
-                backend.bg_batches.fetch_add(1, Ordering::AcqRel);
-                backend.bg_ops.fetch_add(applied, Ordering::AcqRel);
-            }
-
-            let shutdown_requested = !shutdown_acks.is_empty();
-            for ack in flush_acks {
-                let _ = ack.send(match &batch_res {
-                    Ok(()) => Ok(()),
-                    Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-                });
-            }
-            for ack in shutdown_acks {
-                let _ = ack.send(match &batch_res {
-                    Ok(()) => Ok(()),
-                    Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-                });
-            }
-            if shutdown_requested {
-                break;
-            }
-        }
-    }
-
-    fn apply_one(backend: &JournalBackend, op: JournalOp) -> io::Result<()> {
-        match op {
-            JournalOp::AppendLog {
-                vault_scope,
-                private,
-                id,
-                progress,
-                line,
-            } => crate::sealed_vault::within_scope_opt(vault_scope.as_deref(), || {
-                crate::private_io::within(private, || {
-                    backend
-                        .with_journal_normal_sync(|j| j.append_log(&id, progress.as_ref(), &line))
-                        .map(drop)
-                })
-            }),
-            JournalOp::AppendPackageLog {
-                vault_scope,
-                private,
-                id,
-                progress,
-                line,
-            } => crate::sealed_vault::within_scope_opt(vault_scope.as_deref(), || {
-                crate::private_io::within(private, || {
-                    backend
-                        .with_journal_normal_sync(|j| {
-                            j.append_package_log(&id, progress.as_ref(), &line)
-                        })
-                        .map(drop)
-                })
-            }),
-            JournalOp::AppendCall {
-                vault_scope,
-                private,
-                root_id,
-                child_id,
-                progress,
-                body,
-            } => crate::sealed_vault::within_scope_opt(vault_scope.as_deref(), || {
-                crate::private_io::within(private, || {
-                    backend
-                        .with_journal_normal_sync(|j| {
-                            j.append_call(&root_id, progress.as_ref(), &child_id, &body)
-                        })
-                        .map(drop)
-                })
-            }),
-            JournalOp::RecordMeasurements {
-                vault_scope,
-                private,
-                id,
-                bytes,
-            } => crate::sealed_vault::within_scope_opt(vault_scope.as_deref(), || {
-                crate::private_io::within(private, || {
-                    backend.with_journal_normal_sync(|j| j.record_measurements(&id, &bytes))
-                })
-            }),
-            JournalOp::ApplyAttention {
-                vault_scope,
-                private,
-                root_id,
-            } => crate::sealed_vault::within_scope_opt(vault_scope.as_deref(), || {
-                crate::private_io::within(private, || {
-                    backend.with_journal_normal_sync(|j| j.apply_attention(&root_id))
-                })
-            }),
-            JournalOp::Flush(_) | JournalOp::Shutdown(_) => Ok(()),
-        }
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let _ = thread.join();
+        self.backend.write_all_records(true);
+        self.backend.give_up_records();
     }
 }
 

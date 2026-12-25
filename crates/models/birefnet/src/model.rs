@@ -472,7 +472,7 @@ pub fn birefnet_alpha_forward<'g>(
 }
 
 // ============================================================================
-// Declarative `CheckpointWeightStore` Mounting & Synthetic Weight Helpers
+// Declarative `CheckpointWeightStore` Mounting
 // ============================================================================
 
 /// Mount a TensorFS `cozytensors/1` BiRefNet checkpoint component into `store` under `slot`.
@@ -496,192 +496,34 @@ pub fn mount_birefnet_checkpoint(
     )
 }
 
-/// Populate deterministic synthetic BiRefNet weights into `store` under `slot` for fast offline
-/// CPU unit tests and opt-in CUDA parity controls.
-pub fn populate_synthetic_birefnet_weights(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    cfg: &BiRefNetConfig,
-    seed: u64,
-) -> Result<()> {
-    for (idx, (key, shape, dtype)) in cfg.weight_specs()?.into_iter().enumerate() {
-        let numel: usize = shape.iter().product();
-        let vals: Vec<f32> = if key.ends_with(".running_var") {
-            vec![1.0_f32; numel]
-        } else {
-            let s = seed.wrapping_mul(6364136223846793005).wrapping_add(idx as u64);
-            (0..numel)
-                .map(|i| {
-                    let h = s.wrapping_add((i as u64).wrapping_mul(1442695040888963407));
-                    (((h >> 16) % 97) as f32 - 48.0) * 0.005
-                })
-                .collect()
-        };
-        let res = match dtype {
-            DType::Bf16 => store.insert_bf16(slot, &key, shape, &vals),
-            DType::F32 => store.insert_f32(slot, &key, shape, &vals),
-            other => {
-                return Err(Error::Config(format!(
-                    "BiRefNet synthetic unsupported weight dtype {other}"
-                )));
-            }
-        };
-        res.map_err(|e| Error::Runtime(e.to_string()))?;
-    }
-    Ok(())
-}
-
 // ============================================================================
-// Image Buffers, Preprocessing & Alpha-Matte Compositing Pipeline
-// (delegated to `strassen_media::{image, mask, resize}`)
+// ImageNet Preprocessing Helper (backed directly by `strassen_media`)
 // ============================================================================
 
-#[inline]
-fn media_err(err: strassen_media::MediaError) -> Error {
-    Error::Config(err.to_string())
-}
-
-macro_rules! media_wrapper {
-    ($name:ident, $inner:ty, $ctor:ident, $arg:ident: $arg_ty:ty $(, $extra_derive:ident)*) => {
-        #[derive(Debug, Clone, PartialEq $(, $extra_derive)*)]
-        pub struct $name(pub $inner);
-
-        impl $name {
-            pub fn $ctor(width: usize, height: usize, $arg: $arg_ty) -> Result<Self> {
-                <$inner>::$ctor(width, height, $arg).map(Self).map_err(media_err)
-            }
-
-            pub fn validate(&self) -> Result<()> {
-                self.0.validate().map_err(media_err)
-            }
-        }
-
-        impl std::ops::Deref for $name {
-            type Target = $inner;
-            #[inline]
-            fn deref(&self) -> &Self::Target { &self.0 }
-        }
-
-        impl std::ops::DerefMut for $name {
-            #[inline]
-            fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
-        }
-    };
-}
-
-media_wrapper!(RgbImage, strassen_media::RgbImage, new, data: Vec<u8>, Eq);
-media_wrapper!(RgbaImage, strassen_media::RgbaImage, new, data: Vec<u8>, Eq);
-media_wrapper!(AlphaMatte, strassen_media::AlphaMatte, from_f32, alpha_f32: Vec<f32>);
-
-/// Complete output of [`remove_background_with_fn`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct BackgroundRemovalOutput {
-    pub alpha: AlphaMatte,
-    pub rgba_cutout: RgbaImage,
-    pub white_composite: RgbImage,
-}
-
-/// Bilinear resize of a single-channel `[in_h, in_w]` `f32` plane (`align_corners = false`).
-pub fn resize_bilinear_plane(
-    plane: &[f32],
-    in_w: usize,
-    in_h: usize,
-    out_w: usize,
-    out_h: usize,
-) -> Result<Vec<f32>> {
-    strassen_media::resize::bilinear_interpolate_planes_f32(plane, 1, in_h, in_w, out_h, out_w, false)
-        .map_err(media_err)
-}
-
-/// Bilinear resize of a packed [`RgbImage`] (`align_corners = false`).
-pub fn resize_bilinear_rgb8(image: &RgbImage, out_w: usize, out_h: usize) -> Result<RgbImage> {
-    image.validate()?;
-    let rgb = strassen_media::resize::resize_bilinear_rgb8(
-        &image.data,
-        image.width,
-        image.height,
-        out_w,
-        out_h,
-        strassen_media::resize::RoundingMode::TiesToEven,
-    )
-    .map_err(media_err)?;
-    RgbImage::new(out_w, out_h, rgb)
-}
-
-/// Resize an [`RgbImage`] to `(input_size, input_size)`, scale to `[0, 1]`, and ImageNet-normalize
-/// into NCHW `[1, 3, input_size, input_size]` `f32`.
+/// Resize a packed [`strassen_media::RgbImage`] to `(input_size, input_size)`, scale to `[0, 1]`,
+/// and ImageNet-normalize into NCHW `[1, 3, input_size, input_size]` `f32`.
 pub fn preprocess_rgb_imagenet(
-    image: &RgbImage,
+    image: &strassen_media::RgbImage,
     input_size: usize,
     mean: [f32; 3],
     std: [f32; 3],
 ) -> Result<Vec<f32>> {
+    let media_err = |err: strassen_media::MediaError| Error::Config(err.to_string());
     if input_size == 0 {
-        return Err(Error::Config("preprocess_rgb_imagenet input_size must be >= 1".into()));
+        return Err(Error::Config(
+            "preprocess_rgb_imagenet input_size must be >= 1".into(),
+        ));
     }
-    let resized = resize_bilinear_rgb8(image, input_size, input_size)?;
-    strassen_media::image::rgb8_to_nchw_imagenet(&resized.data, input_size, input_size, mean, std)
+    image.validate().map_err(media_err)?;
+    let resized = strassen_media::resize::resize_bilinear_rgb8(
+        &image.data,
+        image.width,
+        image.height,
+        input_size,
+        input_size,
+        strassen_media::resize::RoundingMode::TiesToEven,
+    )
+    .map_err(media_err)?;
+    strassen_media::image::rgb8_to_nchw_imagenet(&resized, input_size, input_size, mean, std)
         .map_err(media_err)
-}
-
-pub fn composite_rgba_cutout(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbaImage> {
-    strassen_media::mask::composite_rgba_cutout(&image.0, &alpha.0)
-        .map(RgbaImage)
-        .map_err(media_err)
-}
-
-pub fn composite_on_rgb(image: &RgbImage, alpha: &AlphaMatte, bg_rgb: [u8; 3]) -> Result<RgbImage> {
-    strassen_media::mask::composite_on_rgb(&image.0, &alpha.0, bg_rgb)
-        .map(RgbImage)
-        .map_err(media_err)
-}
-
-pub fn composite_on_white(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbImage> {
-    strassen_media::mask::composite_on_white(&image.0, &alpha.0)
-        .map(RgbImage)
-        .map_err(media_err)
-}
-
-/// Predict only the resized [`AlphaMatte`] for `image` via `run_alpha`.
-pub fn predict_alpha_with_fn(
-    image: &RgbImage,
-    cfg: &BiRefNetConfig,
-    run_alpha: impl FnOnce(&[f32], usize) -> Result<Vec<f32>>,
-) -> Result<AlphaMatte> {
-    cfg.validate()?;
-    if cfg.in_channels != 3 {
-        return Err(Error::Config(format!(
-            "remove_background requires cfg.in_channels == 3 for RGB input, got {}",
-            cfg.in_channels
-        )));
-    }
-    image.validate()?;
-    let s = cfg.input_size;
-    let nchw = preprocess_rgb_imagenet(image, s, cfg.imagenet_mean, cfg.imagenet_std)?;
-    let raw_alpha = run_alpha(&nchw, s)?;
-    let expected = s
-        .checked_mul(s)
-        .ok_or_else(|| Error::Config("remove_background alpha size overflow".into()))?;
-    if raw_alpha.len() != expected {
-        return Err(Error::Config(format!(
-            "remove_background callback returned {} values, expected {expected} ({s}x{s})",
-            raw_alpha.len()
-        )));
-    }
-    let resized = resize_bilinear_plane(&raw_alpha, s, s, image.width, image.height)?;
-    AlphaMatte::from_f32(image.width, image.height, resized)
-}
-
-/// End-to-end background removal pipeline parameterized by an alpha-prediction callback.
-pub fn remove_background_with_fn(
-    image: &RgbImage,
-    cfg: &BiRefNetConfig,
-    run_alpha: impl FnOnce(&[f32], usize) -> Result<Vec<f32>>,
-) -> Result<BackgroundRemovalOutput> {
-    let alpha = predict_alpha_with_fn(image, cfg, run_alpha)?;
-    Ok(BackgroundRemovalOutput {
-        rgba_cutout: composite_rgba_cutout(image, &alpha)?,
-        white_composite: composite_on_white(image, &alpha)?,
-        alpha,
-    })
 }

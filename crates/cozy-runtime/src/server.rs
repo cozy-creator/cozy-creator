@@ -484,11 +484,10 @@ impl LoadedConstruction {
         }
     }
 
-    /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): for VMM-backed runners,
-    /// releases ephemeral GPU buffers, captured CUDA graph `DeviceBuf`s, shared VAE
-    /// strong refs, and targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) while
-    /// keeping sibling `Level::Gpu` models' resident VRAM pages untouched. For non-VMM runners
-    /// (`supports_host_ram_demotion == false`), drops the runner outside the lock (`EvictedToCold`)
+    /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): for CUDA runners, releases its
+    /// weights, ephemeral GPU buffers, captured CUDA graph `DeviceBuf`s and shared VAE strong refs
+    /// while keeping sibling `Level::Gpu` models' resident VRAM pages untouched. For non-VMM runners
+    /// (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`), drops the runner outside the lock (`EvictedToCold`)
     /// so non-VMM GPU weights are genuinely freed instead of becoming un-evictable `HostRam` zombies.
     fn demote_warm_runner_to_ram(&self, reclaim_device_idle: bool) -> WarmDemoteOutcome {
         #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -978,669 +977,6 @@ struct WeightlessConstruction {
     entrypoint_package: Option<String>,
 }
 
-/// Snapshot of runtime settings shared with [`BackgroundPrewarmCoordinator`] so out-of-band
-/// `Command::Prewarm` frames arriving while an `Invoke` is stepping can pre-pack weights (and
-/// opportunistically pre-upload on a low-priority secondary CUDA copy stream) without blocking
-/// the active GPU model.
-#[derive(Clone)]
-struct PrewarmRuntimeContext {
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    devices: String,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    vram_budget_bytes: u64,
-    root: Option<PathBuf>,
-}
-
-#[derive(Default)]
-struct PrewarmedConstruction {
-    #[allow(dead_code)]
-    host: Option<strassen::internal::weights::PrepackedHostWeights>,
-    #[cfg(feature = "cuda")]
-    #[allow(dead_code)]
-    gpu: Option<strassen::internal::weights::varena_bind::PreuploadedGpuWeights>,
-}
-
-struct PrewarmPending {
-    generation: u64,
-    prewarm: executor_api::Prewarm,
-    ctx: PrewarmRuntimeContext,
-    cancel: Arc<AtomicBool>,
-}
-
-/// Grace window protecting a prewarmed construction's retained slabs against an out-of-band
-/// queue-empty `Command::Prewarm(default)` cancel racing ahead of `Command::PrepareRequest` /
-/// `Command::Invoke` on the IPC reader thread (Codex §8).
-const PREWARM_HANDOVER_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-
-#[derive(Default)]
-struct PrewarmState {
-    generation: u64,
-    pending: Option<PrewarmPending>,
-    active_construction: Option<String>,
-    active_level: Option<Level>,
-    active_cancel: Option<Arc<AtomicBool>>,
-    active_job_generation: u64,
-    worker_busy: bool,
-    worker_spawned: bool,
-    shutdown: bool,
-    retained: BTreeMap<String, PrewarmedConstruction>,
-    completed_constructions: BTreeSet<String>,
-    resolved_constructions: BTreeSet<String>,
-    /// Requests with an in-flight `PrepareRequest`/`Invoke` handover observed on the IPC reader
-    /// thread (`request_id -> (construction, deadline)`), protecting matching retained slabs from
-    /// racing out-of-band queue-empty cancels without letting a cancelled `PrepareRequest` pin
-    /// retained slabs for the grace window.
-    handover_grace: BTreeMap<String, (String, Instant)>,
-    cancel_count: u64,
-    worker_spawn_count: u64,
-}
-
-/// RAII guard releasing retained prewarm slabs for `construction` when `on_invoke` finishes.
-struct PrewarmInvokeReleaseGuard {
-    prewarm: Arc<BackgroundPrewarmCoordinator>,
-    construction: String,
-}
-
-impl Drop for PrewarmInvokeReleaseGuard {
-    fn drop(&mut self) {
-        self.prewarm.release_retained(&self.construction);
-    }
-}
-
-/// Out-of-band background pre-pack & secondary-stream H2D pre-upload coordinator (`#4301`).
-///
-/// Runs all background prewarm work on a single dedicated worker thread with a latest-wins slot
-/// so overlapping OS threads are never spawned, concurrent H2D uploads never race, and `on_invoke`
-/// can deterministically cancel/drain any in-flight upload before binding weights.
-pub(crate) struct BackgroundPrewarmCoordinator {
-    ctx: Mutex<PrewarmRuntimeContext>,
-    state: Mutex<PrewarmState>,
-    cv: Condvar,
-    worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-impl BackgroundPrewarmCoordinator {
-    fn new(ctx: PrewarmRuntimeContext) -> Self {
-        Self {
-            ctx: Mutex::new(ctx),
-            state: Mutex::new(PrewarmState::default()),
-            cv: Condvar::new(),
-            worker_handle: Mutex::new(None),
-        }
-    }
-
-    fn update_context(&self, ctx: PrewarmRuntimeContext) {
-        *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = ctx;
-    }
-
-    /// Record that the IPC reader thread observed a `PrepareRequest` or `Invoke` for
-    /// `(request_id, construction)` so an out-of-band queue-empty `Command::Prewarm` cancel racing
-    /// on the wire does not wipe matching retained slabs before `on_invoke` claims them (Codex §8).
-    fn note_handover(&self, request_id: &str, construction: &str) {
-        if construction.is_empty() {
-            return;
-        }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        state.handover_grace.retain(|_, (_, deadline)| *deadline > now);
-        let key = if request_id.is_empty() {
-            format!("construction:{construction}")
-        } else {
-            request_id.to_owned()
-        };
-        state.handover_grace.insert(
-            key,
-            (construction.to_owned(), now + PREWARM_HANDOVER_GRACE),
-        );
-    }
-
-    /// Clear any active handover grace associated with `request_id` (e.g. when `Command::Cancel`
-    /// arrives or `on_cancel_cleanup` / failed `PrepareRequest` drops a prepared request).
-    fn clear_handover_for_request(&self, request_id: &str) {
-        if request_id.is_empty() {
-            return;
-        }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.handover_grace.remove(request_id);
-    }
-
-    /// Cancel any in-flight or pending background prewarm and drop retained prewarm slabs for all
-    /// constructions not currently protected by an active IPC invoke handover.
-    fn cancel_and_clear_retained(&self) {
-        self.cancel_and_clear_retained_inner(false);
-    }
-
-    /// Explicit VRAM-pressure cancellation: cancel any in-flight or pending background prewarm,
-    /// clear all active handover grace entries, and immediately drop every retained prewarm slab.
-    fn force_cancel_and_clear_retained(&self) {
-        self.cancel_and_clear_retained_inner(true);
-    }
-
-    fn cancel_and_clear_retained_inner(&self, force: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.generation = state.generation.wrapping_add(1);
-        state.pending = None;
-        if let Some(flag) = state.active_cancel.take() {
-            flag.store(true, Ordering::Release);
-            state.cancel_count = state.cancel_count.saturating_add(1);
-        }
-        state.active_construction = None;
-        state.active_level = None;
-        if force {
-            state.handover_grace.clear();
-            state.retained.clear();
-            state.completed_constructions.clear();
-        } else {
-            let now = Instant::now();
-            state.handover_grace.retain(|_, (_, deadline)| *deadline > now);
-            if state.handover_grace.is_empty() {
-                state.retained.clear();
-                state.completed_constructions.clear();
-            } else {
-                let protected: BTreeSet<String> = state
-                    .handover_grace
-                    .values()
-                    .map(|(construction, _)| construction.clone())
-                    .collect();
-                state.retained.retain(|k, _| protected.contains(k));
-                state
-                    .completed_constructions
-                    .retain(|k| protected.contains(k));
-            }
-        }
-        self.cv.notify_all();
-    }
-
-    /// Cancel any in-flight or pending prewarm and wait until the worker thread is idle before
-    /// `on_invoke` begins filling `construction`, unless `construction` already completed cleanly
-    /// with no in-flight background work.
-    fn prepare_for_invoke(&self, construction: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.completed_constructions.contains(construction)
-            && !state.worker_busy
-            && state.pending.is_none()
-        {
-            state.retained.retain(|k, _| k == construction);
-            return;
-        }
-        state.generation = state.generation.wrapping_add(1);
-        state.pending = None;
-        if let Some(flag) = state.active_cancel.take() {
-            flag.store(true, Ordering::Release);
-            state.cancel_count = state.cancel_count.saturating_add(1);
-        }
-        state.active_construction = None;
-        state.active_level = None;
-        state.retained.retain(|k, _| k == construction);
-        self.cv.notify_all();
-        while state.worker_busy {
-            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Drop retained prewarm slabs for `construction` (e.g. once `on_invoke` exits).
-    fn release_retained(&self, construction: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.retained.remove(construction);
-        state.completed_constructions.remove(construction);
-        state.handover_grace.retain(|_, (c, _)| c != construction);
-    }
-
-    /// Drop retained prewarm slabs to relieve host-RAM or VRAM pressure, optionally preserving
-    /// slabs belonging to `exclude` (e.g. the construction about to be invoked).
-    fn clear_retained_except(&self, exclude: Option<&str>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let before = state.retained.len();
-        match exclude {
-            Some(keep) => {
-                state.retained.retain(|k, _| k == keep);
-                state.completed_constructions.retain(|k| k == keep);
-                state.handover_grace.retain(|_, (c, _)| c == keep);
-            }
-            None => {
-                state.retained.clear();
-                state.completed_constructions.clear();
-                state.handover_grace.clear();
-            }
-        }
-        before.saturating_sub(state.retained.len())
-    }
-
-    /// Drop any retained prewarmed slabs and cancel active/pending work for `construction`
-    /// (e.g. on `Command::Release` or `Command::Map(Level::Ram)`).
-    fn release(&self, construction: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.prewarm.construction == construction)
-        {
-            state.pending = None;
-        }
-        if state.active_construction.as_deref() == Some(construction) {
-            state.generation = state.generation.wrapping_add(1);
-            if let Some(flag) = state.active_cancel.take() {
-                flag.store(true, Ordering::Release);
-                state.cancel_count = state.cancel_count.saturating_add(1);
-            }
-            state.active_construction = None;
-            state.active_level = None;
-        }
-        state.retained.remove(construction);
-        state.completed_constructions.remove(construction);
-        state.resolved_constructions.remove(construction);
-        state.handover_grace.retain(|_, (c, _)| c != construction);
-        self.cv.notify_all();
-    }
-
-    /// Wait for an already-cancelled in-flight background prewarm job to unwind before reclaiming
-    /// GPU and pinned host weight slabs (`cl-1443`). Returns immediately when idle or when an
-    /// active, uncancelled prewarm belongs to another queued construction.
-    fn drain_cancelled(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.worker_busy || state.active_construction.is_some() {
-            return;
-        }
-        let cancelled_gen = state.active_job_generation;
-        while state.worker_busy && state.active_job_generation == cancelled_gen && !state.shutdown {
-            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Stop the background worker thread and drop every retained prewarmed construction (e.g. on
-    /// session teardown).
-    /// Non-blocking prewarm shutdown used after a sticky CUDA context fault so we cancel and
-    /// disarm future background prewarms without risking a join hang on a poisoned CUDA driver
-    /// call before flushing the `cuda_context_poisoned` IPC reply frame.
-    fn stop_without_join(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.shutdown = true;
-        state.generation = state.generation.wrapping_add(1);
-        state.pending = None;
-        if let Some(flag) = state.active_cancel.take() {
-            flag.store(true, Ordering::Release);
-            state.cancel_count = state.cancel_count.saturating_add(1);
-        }
-        state.active_construction = None;
-        state.active_level = None;
-        state.completed_constructions.clear();
-        state.resolved_constructions.clear();
-        state.handover_grace.clear();
-        self.cv.notify_all();
-    }
-
-    fn shutdown(&self) {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.shutdown = true;
-            state.generation = state.generation.wrapping_add(1);
-            state.pending = None;
-            if let Some(flag) = state.active_cancel.take() {
-                flag.store(true, Ordering::Release);
-                state.cancel_count = state.cancel_count.saturating_add(1);
-            }
-            state.active_construction = None;
-            state.active_level = None;
-            state.retained.clear();
-            state.completed_constructions.clear();
-            state.resolved_constructions.clear();
-            state.handover_grace.clear();
-            self.cv.notify_all();
-        }
-        if let Some(handle) = self
-            .worker_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = handle.join();
-        }
-    }
-
-    #[cfg(test)]
-    fn is_resolved(&self, construction: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resolved_constructions
-            .contains(construction)
-    }
-
-    #[cfg(test)]
-    fn retained_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retained
-            .len()
-    }
-
-    #[cfg(test)]
-    fn cancel_count(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel_count
-    }
-
-    #[cfg(test)]
-    fn worker_spawn_count(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .worker_spawn_count
-    }
-
-    #[cfg(test)]
-    fn wait_idle(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while state.worker_busy || state.pending.is_some() {
-            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Handle an out-of-band `Command::Prewarm` frame.
-    ///
-    /// Empty `construction` or empty `models` cancels any in-flight background prewarm and clears
-    /// stale prewarmed slabs. Otherwise enqueues into the single worker thread's latest-wins slot
-    /// for host-RAM pre-packing (and optional secondary-stream low-priority H2D pre-upload when
-    /// VRAM headroom permits).
-    fn submit(self: &Arc<Self>, prewarm: executor_api::Prewarm) {
-        if prewarm.construction.is_empty() || prewarm.models.is_empty() {
-            // Queue-empty cancel (`Prewarm::default()`) preserves active IPC invoke handover grace
-            // (Codex §8). Targeted construction cancel (`!construction.is_empty()`) or explicit
-            // VRAM-pressure cancel (`vram_margin_bytes > 0`) clears handover grace immediately.
-            if !prewarm.construction.is_empty() {
-                self.release(&prewarm.construction);
-            } else if prewarm.vram_margin_bytes > 0 {
-                self.force_cancel_and_clear_retained();
-            } else {
-                self.cancel_and_clear_retained();
-            }
-            return;
-        }
-
-        let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut spawn_worker = false;
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.shutdown {
-                return;
-            }
-            let pending_matches = state.pending.as_ref().is_some_and(|p| {
-                p.prewarm.construction == prewarm.construction && p.prewarm.level == prewarm.level
-            });
-            let active_matches = state.pending.is_none()
-                && state.active_construction.as_deref() == Some(prewarm.construction.as_str())
-                && state.active_level == Some(prewarm.level);
-            if pending_matches || active_matches {
-                return;
-            }
-            if prewarm.level == Level::Ram {
-                // On Gpu -> Ram downgrade, immediately drop any retained GPU pre-upload slabs so
-                // VRAM pressure is relieved even if host slabs remain cached.
-                if let Some(entry) = state.retained.get_mut(&prewarm.construction) {
-                    #[cfg(feature = "cuda")]
-                    {
-                        entry.gpu = None;
-                    }
-                    if entry.host.is_some()
-                        && state.completed_constructions.contains(&prewarm.construction)
-                        && !state.worker_busy
-                    {
-                        return;
-                    }
-                }
-            }
-            state.generation = state.generation.wrapping_add(1);
-            if let Some(prev) = state.active_cancel.take() {
-                prev.store(true, Ordering::Release);
-                state.cancel_count = state.cancel_count.saturating_add(1);
-            }
-            let cancel = Arc::new(AtomicBool::new(false));
-            state.pending = Some(PrewarmPending {
-                generation: state.generation,
-                prewarm,
-                ctx,
-                cancel,
-            });
-            if !state.worker_spawned {
-                state.worker_spawned = true;
-                state.worker_spawn_count = state.worker_spawn_count.saturating_add(1);
-                spawn_worker = true;
-            }
-            self.cv.notify_all();
-        }
-
-        if spawn_worker {
-            let coordinator = Arc::clone(self);
-            if let Ok(handle) = std::thread::Builder::new()
-                .name("cozy-runtime-prewarm".into())
-                .spawn(move || coordinator.worker_loop())
-            {
-                *self.worker_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-            } else {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.worker_spawned = false;
-                state.pending = None;
-                self.cv.notify_all();
-            }
-        }
-    }
-
-    fn worker_loop(self: Arc<Self>) {
-        loop {
-            let job = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if state.shutdown {
-                        return;
-                    }
-                    if let Some(job) = state.pending.take() {
-                        state.worker_busy = true;
-                        state.active_job_generation = job.generation;
-                        state.active_construction = Some(job.prewarm.construction.clone());
-                        state.active_level = Some(job.prewarm.level);
-                        state.active_cancel = Some(Arc::clone(&job.cancel));
-                        break job;
-                    }
-                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-            };
-
-            struct WorkerBusyGuard<'a> {
-                coord: &'a BackgroundPrewarmCoordinator,
-                generation: u64,
-            }
-            impl Drop for WorkerBusyGuard<'_> {
-                fn drop(&mut self) {
-                    let mut state = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.worker_busy = false;
-                    if state.generation == self.generation {
-                        state.active_construction = None;
-                        state.active_level = None;
-                        state.active_cancel = None;
-                    }
-                    self.coord.cv.notify_all();
-                }
-            }
-            let _busy = WorkerBusyGuard {
-                coord: self.as_ref(),
-                generation: job.generation,
-            };
-            self.run_prewarm(job.generation, job.prewarm, job.ctx, job.cancel);
-        }
-    }
-
-    fn run_prewarm(
-        &self,
-        generation: u64,
-        prewarm: executor_api::Prewarm,
-        ctx: PrewarmRuntimeContext,
-        cancel: Arc<AtomicBool>,
-    ) {
-        if cancel.load(Ordering::Acquire) {
-            return;
-        }
-        let bindings: Vec<&executor_api::Binding> = prewarm
-            .models
-            .iter()
-            .filter(|b| !b.snapshot.is_empty() || !b.store.is_empty() || b.view.is_some())
-            .collect();
-        if bindings.is_empty() {
-            return;
-        }
-
-        let Ok(declared) = crate::plugin_host::DeclaredTransformer::selections(&bindings, "") else {
-            return;
-        };
-        // Open checkpoints and resolve the primary DiT model.
-        let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
-        for (idx, binding) in bindings.iter().enumerate() {
-            if cancel.load(Ordering::Acquire) {
-                return;
-            }
-            let slot_name = binding_slot_name(binding, idx);
-            let Ok(ck) = open_binding_checkpoint(binding, &slot_name, ctx.root.as_deref()) else {
-                if declared.contains_key(&idx) {
-                    return;
-                }
-                continue;
-            };
-            let ck = Arc::new(ck);
-            if let Some(selection) = declared.get(&idx) {
-                match selection.bind(ck.header(), &binding.components, primary.is_some()) {
-                    Ok(Some(model)) => primary = Some((ck, model)),
-                    Ok(None) => {}
-                    Err(_) => return,
-                }
-            } else if declared.is_empty()
-                && primary.is_none()
-                && let Ok(resolved) = resolve_checkpoint_for_binding(
-                    &ck,
-                    is_llm_application(&binding.application),
-                    &binding.components,
-                )
-            {
-                primary = Some((ck, resolved));
-            }
-        }
-
-        if cancel.load(Ordering::Acquire) {
-            return;
-        }
-        let Some((primary_ck, resolved_model)) = primary else {
-            return;
-        };
-        let Some(arch) = resolved_model.as_dit() else {
-            return;
-        };
-        let Ok(resolved_weights) = CheckpointResolver::resolve(primary_ck.header(), arch) else {
-            return;
-        };
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.generation == generation {
-                state.resolved_constructions.insert(prewarm.construction.clone());
-            }
-        }
-
-        // Stage 1: Background CPU weight pre-packing into the content-addressed host-RAM pool
-        // (only non-Direct `Packed` regions, admission-checked against `varena::ledger::host::admission`;
-        // Direct-eligible regions bind straight from TensorFS chunk files and skip Stage 1 completely
-        // since Engine's `stage` already warms the OS page cache; `RS-1`).
-        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-        let mut host_prepack = match strassen::internal::weights::prepack_checkpoint_regions_into_host_pool(
-            &primary_ck,
-            &resolved_weights,
-            &cancel,
-        ) {
-            Ok(p) if !p.slabs.is_empty() => Some(p),
-            Ok(_) => None,
-            Err(err) => {
-                tracing::debug!(
-                    construction = %prewarm.construction,
-                    "background pre-pack skipped: {err}"
-                );
-                return;
-            }
-        };
-        if cancel.load(Ordering::Acquire) {
-            return;
-        }
-
-        // Stage 2 (CUDA): When requested at Level::Gpu and VRAM headroom allows (respecting
-        // `vram_budget_bytes` + safety margin), pre-upload weight regions asynchronously on a
-        // dedicated low-priority non-blocking CUDA copy stream.
-        #[cfg(feature = "cuda")]
-        let gpu_preupload = if prewarm.level == Level::Gpu
-            && !ctx.devices.trim().is_empty()
-            && !cancel.load(Ordering::Acquire)
-        {
-            let dev_ord = parse_first_cuda_device(&ctx.devices);
-            let margin = usize::try_from(prewarm.vram_margin_bytes.max(1 << 30))
-                .unwrap_or(1 << 30);
-            let budget_allows = ctx.vram_budget_bytes == 0
-                || resolved_weights
-                    .total_stored_bytes
-                    .saturating_add(margin as u64)
-                    <= ctx.vram_budget_bytes;
-            if !budget_allows {
-                None
-            } else {
-                match (
-                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(
-                        dev_ord, 0,
-                    ),
-                    varena::GpuMemoryManager::open(dev_ord),
-                ) {
-                    (Ok(runtime), Ok(vdev)) => {
-                        strassen::internal::weights::varena_bind::preupload_checkpoint_regions_async(
-                            &runtime,
-                            &vdev,
-                            &primary_ck,
-                            &resolved_weights,
-                            &prewarm.construction,
-                            margin,
-                            &cancel,
-                        )
-                        .ok()
-                    }
-                    _ => None,
-                }
-            }
-        } else {
-            None
-        };
-        // Once Stage 2 has copied weights into pinned/GPU slabs, drop the duplicate pageable
-        // `Arc<[u8]>` slabs from `host_prepack` immediately so host RAM is not doubled.
-        #[cfg(feature = "cuda")]
-        if gpu_preupload.is_some() {
-            host_prepack = None;
-        }
-
-        if cancel.load(Ordering::Acquire) {
-            return;
-        }
-
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.generation != generation {
-            return;
-        }
-        // Keep at most 1 retained queued prewarm construction so host/GPU memory stays bounded.
-        state.retained.clear();
-        state.completed_constructions.insert(prewarm.construction.clone());
-        state.retained.insert(
-            prewarm.construction,
-            PrewarmedConstruction {
-                host: host_prepack,
-                #[cfg(feature = "cuda")]
-                gpu: gpu_preupload,
-            },
-        );
-    }
-}
-
 /// Resolve the per-construction `(application, package_interface)` from `Load.models` bindings
 /// (falling back to runtime-described built-in package interfaces or session defaults when
 /// bindings omit them).
@@ -1726,7 +1062,6 @@ pub struct ExecutorSession {
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     yield_registry: Arc<ActiveYieldRegistry>,
-    prewarm: Arc<BackgroundPrewarmCoordinator>,
     /// Single authoritative per-GPU memory coordinator tracking model weight pools and
     /// registered ephemeral/cache pools (`VmmScratchPool`, cuDNN/graph mempools).
     vram_authority: Arc<GpuMemoryAuthority>,
@@ -1752,7 +1087,6 @@ pub struct ExecutorSession {
 impl Drop for ExecutorSession {
     fn drop(&mut self) {
         self.wait_for_active_concurrent_llm();
-        let cuda_poisoned = self.is_cuda_poisoned();
         let any_poisoned = self.worker_state.is_cuda_poisoned();
         let session_devs: Vec<i32> = if self.devices.trim().is_empty() {
             Vec::new()
@@ -1763,11 +1097,6 @@ impl Drop for ExecutorSession {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
             self.reclaim_hooks.clear();
-        }
-        if cuda_poisoned {
-            self.prewarm.stop_without_join();
-        } else {
-            self.prewarm.shutdown();
         }
         self.constructions.clear();
         for name in &dropped_names {
@@ -1813,11 +1142,6 @@ impl ExecutorSession {
             config.default_vram_bytes,
         );
         let active_fetcher = Arc::new(SwappableObjectFetcher::new());
-        let prewarm_ctx = PrewarmRuntimeContext {
-            devices: devices.clone(),
-            vram_budget_bytes,
-            root: config.store_root().map(Path::to_path_buf),
-        };
         let vram_authority = worker_state.vram_authority();
         let prepared = Arc::new(Mutex::new(PreparedState::default()));
         let prepared_for_forget = Arc::clone(&prepared);
@@ -1855,7 +1179,6 @@ impl ExecutorSession {
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             yield_registry: Arc::new(ActiveYieldRegistry::default()),
-            prewarm: Arc::new(BackgroundPrewarmCoordinator::new(prewarm_ctx)),
             vram_authority,
             worker_state,
             #[cfg(feature = "cuda")]
@@ -2147,7 +1470,6 @@ impl ExecutorSession {
                 }
                 if let Ok(mgr) = varena::GpuMemoryManager::open(device) {
                     mgr.set_vram_cap(self.vram_cap_bytes.and_then(|c| usize::try_from(c).ok()));
-                    strassen::internal::cuda_ffi::ensure_cudnn_reclaim_hook_registered(&mgr);
                     self.reclaim_hooks.insert(device);
                 }
             }
@@ -2178,7 +1500,6 @@ impl ExecutorSession {
             let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
             record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
             ctx.set_software_vram_cap(self.vram_cap_bytes);
-            let mut seen_engines: std::collections::HashSet<usize> = std::collections::HashSet::new();
             let mut seen_warm_caches: std::collections::HashSet<usize> =
                 std::collections::HashSet::new();
             for (name, c) in &self.constructions {
@@ -2192,36 +1513,16 @@ impl ExecutorSession {
                 }
                 let is_primary_cache_owner =
                     seen_warm_caches.insert(Arc::as_ptr(&c.warm_runner) as usize);
-                let mut live_vmm_weight_bytes = 0u64;
-                let mut any_vmm_on_dev = false;
-                let mut any_mapped_vmm_on_dev = false;
-                let runner_weight_bytes = c
+                let resident_weight_bytes = c
                     .warm_runner
                     .with_runner(|r| r.resident_weight_vram_bytes(dev))
                     .unwrap_or(0);
-                for eng in &engines {
-                    if eng.device_ordinal() == dev {
-                        let eng_vmm_bytes = eng.vmm_weight_vram_bytes();
-                        if eng.use_vmm_streaming() {
-                            any_vmm_on_dev = true;
-                            if eng_vmm_bytes > 0 || runner_weight_bytes > 0 {
-                                any_mapped_vmm_on_dev = true;
-                            }
-                        }
-                        // Deduplicate shared `Arc<Engine>` instances (e.g. shared FLUX.2 VAE)
-                        // so shared weights are never double-counted when summing VRAM (`cr-358`).
-                        if seen_engines.insert(Arc::as_ptr(eng) as usize) {
-                            live_vmm_weight_bytes =
-                                live_vmm_weight_bytes.saturating_add(eng_vmm_bytes);
-                        }
-                    }
-                }
-                if is_primary_cache_owner {
-                    live_vmm_weight_bytes = live_vmm_weight_bytes.max(runner_weight_bytes);
-                }
+                let cuda_on_dev = engines
+                    .iter()
+                    .any(|e| e.device_ordinal() == dev && e.is_cuda());
                 let tier = match c.warm_runner.residency() {
                     Some(WarmResidency::Gpu) => {
-                        if any_vmm_on_dev && !any_mapped_vmm_on_dev {
+                        if cuda_on_dev && resident_weight_bytes == 0 {
                             ModelResidencyTier::HostRam
                         } else {
                             ModelResidencyTier::Gpu
@@ -2234,8 +1535,8 @@ impl ExecutorSession {
                 // alias constructions sharing the same `Arc<ConstructionWarmCache>`.
                 let weight_vram_bytes = match tier {
                     ModelResidencyTier::Gpu if is_primary_cache_owner => {
-                        if live_vmm_weight_bytes > 0 {
-                            live_vmm_weight_bytes
+                        if resident_weight_bytes > 0 {
+                            resident_weight_bytes
                         } else {
                             c.estimated_gpu_weight_bytes()
                         }
@@ -2300,26 +1601,6 @@ impl ExecutorSession {
             }
         }
         None
-    }
-
-    fn sync_prewarm_context(&self) {
-        self.prewarm.update_context(PrewarmRuntimeContext {
-            devices: self.devices.clone(),
-            vram_budget_bytes: self.vram_budget_bytes,
-            root: self.config.store_root().map(Path::to_path_buf),
-        });
-    }
-
-    pub(crate) fn prewarm_coordinator(&self) -> Arc<BackgroundPrewarmCoordinator> {
-        Arc::clone(&self.prewarm)
-    }
-
-    fn on_prewarm(&self, prewarm: executor_api::Prewarm) {
-        if self.is_cuda_poisoned() {
-            return;
-        }
-        self.sync_prewarm_context();
-        self.prewarm.submit(prewarm);
     }
 
     fn send_checkpoint_item<W: Write + Send>(
@@ -2416,7 +1697,6 @@ impl ExecutorSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear_all();
-        self.prewarm.stop_without_join();
         tracing::error!(
             devices = ?devices,
             reason = %reason,
@@ -2498,9 +1778,6 @@ impl ExecutorSession {
             Command::PrepareRequest(prep) => {
                 let req_id = prep.request_id.clone();
                 let mut frame = self.on_prepare(prep);
-                if !frame.ok {
-                    self.prewarm.clear_handover_for_request(&req_id);
-                }
                 if frame.request_id.is_empty() && !req_id.is_empty() {
                     frame.request_id = req_id;
                 }
@@ -2522,10 +1799,6 @@ impl ExecutorSession {
             Command::Release(release) => {
                 self.on_release(&release.constructions);
                 self.emit_residency_report(writer, true)?;
-                Ok(None)
-            }
-            Command::Prewarm(prewarm) => {
-                self.on_prewarm(*prewarm);
                 Ok(None)
             }
             Command::Map(map) => {
@@ -2856,7 +2129,6 @@ impl ExecutorSession {
                 sealed,
                 previews,
                 releases: 1,
-                prewarms: 1,
                 option_b_worker,
                 gpu_uuid: self.worker_state.gpu_uuid().0,
                 worker_incarnation: self.worker_state.worker_incarnation(),
@@ -3169,7 +2441,6 @@ impl ExecutorSession {
         }
         self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
-        self.sync_prewarm_context();
         let kernels_absent =
             if cfg!(any(feature = "cuda", feature = "metal")) || self.active_wasm_sha256.is_some() {
                 String::new()
@@ -3243,7 +2514,6 @@ impl ExecutorSession {
             self.refresh_live_target_arch();
             self.refresh_live_vram_policy();
             self.ensure_external_vram_donor_registered();
-            self.sync_prewarm_context();
         }
         if !self.config.isolated_custom_gpu_kernel_worker {
             for binding in &load.models {
@@ -5253,35 +4523,15 @@ impl ExecutorSession {
     /// set the live cancel flag, so a Cancel arriving mid-invoke never re-inserts a stale flag
     /// after `on_invoke` has cleared it).
     fn on_cancel_cleanup(&mut self, request_id: &str) {
-        let (cancelled_construction, still_prepared) = {
+        {
             let mut prep = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cancelled_construction = None;
-            if let Some(app) = prep.apps.remove(request_id) {
-                cancelled_construction = Some(app.construction);
-            }
-            if let Some(q) = prep.quantize.remove(request_id) {
-                cancelled_construction.get_or_insert(q.construction);
-            }
-            if let Some(w) = prep.wasm.remove(request_id) {
-                cancelled_construction.get_or_insert(w.construction);
-            }
+            prep.apps.remove(request_id);
+            prep.quantize.remove(request_id);
+            prep.wasm.remove(request_id);
             prep.project_scopes.remove(request_id);
-            let still_prepared = cancelled_construction.as_deref().is_some_and(|construction| {
-                prep.apps.values().any(|p| p.construction == construction)
-                    || prep.quantize.values().any(|p| p.construction == construction)
-                    || prep.wasm.values().any(|p| p.construction == construction)
-            });
-            (cancelled_construction, still_prepared)
-        };
+        }
         self.requested_attention_pins.remove(request_id);
         self.preview_deadlines.remove(request_id);
-        self.prewarm.clear_handover_for_request(request_id);
-        if let Some(construction) = cancelled_construction
-            && !still_prepared
-        {
-            self.prewarm
-                .clear_handover_for_request(&format!("construction:{construction}"));
-        }
     }
 
     fn on_preview(&mut self, request_id: &str, for_ms: u64) {
@@ -5327,14 +4577,13 @@ impl ExecutorSession {
     }
 
     /// Enforce the safe host-RAM budget across all `WarmResidency::HostRam` constructions by
-    /// dropping speculative retained prewarm slabs first, then evicting least-recently-used
-    /// host-RAM runners until total retained bytes fit within budget.
+    /// evicting least-recently-used host-RAM runners until total retained bytes fit within budget.
     fn enforce_host_ram_budget(&mut self) -> usize {
         self.enforce_host_ram_budget_excluding(None)
     }
 
     /// Same as [`Self::enforce_host_ram_budget`], while protecting `exclude` (e.g. the incoming
-    /// construction about to be invoked) from both prewarm-slab dropping and host-RAM eviction.
+    /// construction about to be invoked) from eviction.
     fn enforce_host_ram_budget_excluding(&mut self, exclude: Option<&str>) -> usize {
         let budget = self.effective_host_ram_budget_bytes();
         let exclude_cache_ptr = exclude
@@ -5363,59 +4612,6 @@ impl ExecutorSession {
             .iter()
             .map(|(_, _, bytes, _)| *bytes)
             .fold(0u64, u64::saturating_add);
-        let mut exclude_owners: Vec<&str> = Vec::new();
-        if let Some(ex) = exclude {
-            if let Some(loaded) = self.constructions.get(ex) {
-                collect_construction_pinned_owners(ex, loaded, &mut exclude_owners);
-            } else {
-                exclude_owners.push(ex);
-            }
-        }
-        if retained > budget || budget == 0 {
-            let dropped_prewarms = self.prewarm.clear_retained_except(exclude);
-            if dropped_prewarms > 0 {
-                tracing::info!(
-                    dropped_prewarms,
-                    retained_mib = retained / (1024 * 1024),
-                    budget_mib = budget / (1024 * 1024),
-                    "dropped speculative background prewarm slabs to relieve host-RAM pressure"
-                );
-            }
-            let target_pinned_trim = if budget == 0 {
-                usize::MAX
-            } else {
-                usize::try_from(retained.saturating_sub(budget)).unwrap_or(usize::MAX)
-            };
-            let freed_pinned = strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(
-                target_pinned_trim,
-                &exclude_owners,
-            );
-            if freed_pinned > 0 {
-                // Account for released pinned host-RAM slabs when budget > 0 so freeing pinned
-                // weight copies actually preserves warm runners (keeping DirectChunkSource +
-                // captured CUDA graphs intact) whenever the trim brings `retained <= budget`.
-                if budget > 0 {
-                    retained = retained.saturating_sub(freed_pinned as u64);
-                }
-                tracing::info!(
-                    freed_pinned_mib = freed_pinned / (1024 * 1024),
-                    retained_mib = retained / (1024 * 1024),
-                    budget_mib = budget / (1024 * 1024),
-                    "evicted LRU demoted pinned host-RAM slabs before evicting warm runners"
-                );
-            }
-        } else {
-            let freed_pinned =
-                strassen::internal::weights::trim_pinned_host_slabs_to_safety_floor_excluding_any(
-                    &exclude_owners,
-                );
-            if freed_pinned > 0 {
-                tracing::info!(
-                    freed_pinned_mib = freed_pinned / (1024 * 1024),
-                    "trimmed LRU demoted pinned host-RAM slabs to preserve 6 GiB host safety floor"
-                );
-            }
-        }
         let reclaim_device_idle = !self.has_active_gpu_construction();
         let session_devs = parse_all_cuda_devices(&self.devices);
         let mut evicted = 0usize;
@@ -5467,10 +4663,8 @@ impl ExecutorSession {
         if !invoke_settled_failed_or_cancelled(frame) {
             return;
         }
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         let poisoned = self.is_cuda_poisoned();
-        if !poisoned {
-            self.prewarm.drain_cancelled();
-        }
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if !poisoned
             && let Some(loaded) = self.constructions.get(construction)
@@ -5503,8 +4697,6 @@ impl ExecutorSession {
         devs: &[i32],
         regime: varena::ExecutionRegime,
         admitted_activation_bytes: u64,
-        admitted_weight_bytes: u64,
-        admitted_stream_slots: usize,
     ) -> varena::Result<()> {
         let Some(&dev) = devs.first() else {
             return Ok(());
@@ -5577,20 +4769,13 @@ impl ExecutorSession {
             .warm_runner
             .with_runner(|r| r.resident_weight_vram_bytes(dev))
             .unwrap_or(0);
-        let incoming_uses_vmm = incoming_engines
+        let incoming_on_cuda = incoming_engines
             .iter()
-            .any(|e| e.device_ordinal() == dev && e.use_vmm_streaming());
-        let incoming_resident_weight_bytes = if incoming_already_on_gpu && incoming_live_resident > 0 {
-            let vmm_bytes = incoming_engines
-                .iter()
-                .filter(|e| e.device_ordinal() == dev)
-                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes()));
-            incoming_live_resident.max(vmm_bytes)
-        } else if incoming_already_on_gpu && incoming_uses_vmm {
-            incoming_engines
-                .iter()
-                .filter(|e| e.device_ordinal() == dev)
-                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes()))
+            .any(|e| e.device_ordinal() == dev && e.is_cuda());
+        let incoming_resident_weight_bytes = if incoming_already_on_gpu
+            && (incoming_live_resident > 0 || incoming_on_cuda)
+        {
+            incoming_live_resident
         } else if incoming_already_on_gpu {
             weight_bytes
         } else {
@@ -5611,44 +4796,14 @@ impl ExecutorSession {
             active_required_mib = active_required >> 20,
             "varena regime-derived pre-invoke VRAM relief target"
         );
-        let mut all_incoming_region_ids: Vec<u64> = Vec::new();
         let mut incoming_owner_ids_by_dev: Vec<(i32, u64)> = Vec::new();
-        for &d in devs {
-            let mut dev_regions: Vec<u64> = Vec::new();
-            for eng in &incoming_engines {
-                if eng.device_ordinal() == d {
-                    for rid in eng.varena_weight_region_ids() {
-                        if !dev_regions.contains(&rid) {
-                            dev_regions.push(rid);
-                        }
-                        if !all_incoming_region_ids.contains(&rid) {
-                            all_incoming_region_ids.push(rid);
-                        }
-                    }
-                    if let Some(oid) = eng.varena_owner_id()
-                        && !incoming_owner_ids_by_dev.contains(&(d, oid))
-                    {
-                        incoming_owner_ids_by_dev.push((d, oid));
-                    }
-                }
-            }
-            if let Some(mgr) = varena::GpuMemoryManager::get(d) {
-                mgr.set_upcoming_region_order(&dev_regions);
-                if let Some(pin_summary) = crate::gpu_residency::request_live_loop_prefix(
-                    &mgr,
-                    &dev_regions,
-                    admitted_weight_bytes,
-                    admitted_stream_slots,
-                ) {
-                    tracing::debug!(
-                        construction = %incoming_name,
-                        device = d,
-                        pinned_regions = pin_summary.pinned_count,
-                        streamed_regions = pin_summary.streamed_count,
-                        full_resident = pin_summary.full_resident,
-                        "varena prefix requested for live invoke"
-                    );
-                }
+        for eng in &incoming_engines {
+            let d = eng.device_ordinal();
+            if devs.contains(&d)
+                && let Some(oid) = eng.varena_owner_id()
+                && !incoming_owner_ids_by_dev.contains(&(d, oid))
+            {
+                incoming_owner_ids_by_dev.push((d, oid));
             }
         }
         let relieved = run_pre_invoke_vram_relief(
@@ -5656,7 +4811,6 @@ impl ExecutorSession {
             active_required,
             &query_free,
             |req| {
-                let _region_protect = varena::protect_reclaim_regions(&all_incoming_region_ids);
                 let _owner_protects: Vec<varena::ReclaimProtectGuard> = incoming_owner_ids_by_dev
                     .iter()
                     .filter_map(|&(d, oid)| {
@@ -5688,6 +4842,9 @@ impl ExecutorSession {
     }
 
     fn on_release(&mut self, constructions: &[String]) {
+        if !constructions.is_empty() {
+            self.worker_state.clear_all_nccl_workspaces();
+        }
         let session_devs: Vec<i32> = if self.devices.trim().is_empty() {
             Vec::new()
         } else {
@@ -5698,10 +4855,8 @@ impl ExecutorSession {
         #[cfg(not(feature = "cuda"))]
         let gpu_free_mib = Vec::<Option<u64>>::new();
         tracing::info!(?constructions, ?gpu_free_mib, "releasing loaded models: Engine asked");
-        let mut removed_owners: Vec<String> = Vec::new();
         for name in constructions {
             self.worker_state.release_construction_leases(name);
-            self.prewarm.release(name);
             self.places
                 .0
                 .lock()
@@ -5712,15 +4867,6 @@ impl ExecutorSession {
                     .constructions
                     .values()
                     .any(|other| Arc::ptr_eq(&other.warm_runner, &loaded.warm_runner));
-                if !still_shared {
-                    let mut owner_refs = Vec::new();
-                    collect_construction_pinned_owners(name, &loaded, &mut owner_refs);
-                    for o in owner_refs {
-                        if !removed_owners.iter().any(|existing| existing == o) {
-                            removed_owners.push(o.to_owned());
-                        }
-                    }
-                }
                 if session_devs.is_empty() {
                     for ctx in self.vram_authority.device_contexts() {
                         ctx.remove_model(name);
@@ -5746,17 +4892,9 @@ impl ExecutorSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain_excluding_construction(name);
         }
-        let poisoned = self.is_cuda_poisoned();
-        let has_active_gpu = self.has_active_gpu_construction();
-        // Wait for any cancelled prewarm job to drop its local slab Arcs, then drop shared
-        // `Flux2Vae` and retire GPU idle/async fences BEFORE evicting pinned host slabs so
-        // `SharedPinnedSlot::evict_pinned()` sees `is_sole_owner() == true` (`cl-1443`).
-        if !poisoned {
-            self.prewarm.drain_cancelled();
-        }
         #[cfg(any(feature = "cuda", feature = "metal"))]
-        if !poisoned {
-            if !has_active_gpu {
+        if !self.is_cuda_poisoned() {
+            if !self.has_active_gpu_construction() {
                 for &dev in &session_devs {
                     reclaim_gpu_idle(dev);
                 }
@@ -5765,33 +4903,6 @@ impl ExecutorSession {
                     let _ = crate::gpu_residency::reclaim_pending_persistent_vram(dev);
                 }
             }
-        }
-        // Release pinned host-RAM weight slabs (`cuMemHostAlloc` / `SharedPinnedHostWeightCache`)
-        // owned by the released constructions (`cl-1443`): dropping only the warm runner leaves
-        // `GLOBAL_SHARED_PINNED_HOST_WEIGHT_CACHE` holding 20–30 GiB of `/dev/zero (deleted)`
-        // shmem across `Command::Release` on 64 GiB pods.
-        let mut sibling_owners: Vec<String> = Vec::new();
-        for (other_name, other) in &self.constructions {
-            if !other.warm_runner.is_occupied() {
-                continue;
-            }
-            let mut refs = Vec::new();
-            collect_construction_pinned_owners(other_name, other, &mut refs);
-            for o in refs {
-                if !sibling_owners.iter().any(|existing| existing == o) {
-                    sibling_owners.push(o.to_owned());
-                }
-            }
-        }
-        let freed_pinned_host =
-            reclaim_pinned_host_slabs_for_release(&removed_owners, &sibling_owners, poisoned);
-        if freed_pinned_host > 0 {
-            tracing::info!(
-                constructions = ?constructions,
-                freed_pinned_host_mib = freed_pinned_host >> 20,
-                remaining_occupied = !sibling_owners.is_empty(),
-                "released pinned host weight slabs on Command::Release"
-            );
         }
         // The allocator would keep what was freed until something allocates again, and an idle worker doesn't (cr-514).
         platform::heap::give_back();
@@ -5831,9 +4942,6 @@ impl ExecutorSession {
                     .is_none_or(|tw| !Arc::ptr_eq(&c.warm_runner, tw))
                 && c.warm_runner.residency() == Some(WarmResidency::Gpu)
         });
-        if map.level == Level::Ram {
-            self.prewarm.release(&map.construction);
-        }
         let loaded = self
             .constructions
             .get_mut(&map.construction)
@@ -5841,8 +4949,7 @@ impl ExecutorSession {
         let evicted_dev = match map.level {
             Level::Ram => {
                 // Owner decision (2026-12-10 & 2026-12-12): demote this construction's GPU scratch
-                // AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) immediately
-                // while keeping pre-packed host-RAM weight regions alive within the safe host-RAM
+                // AND weights immediately while keeping its host-RAM copies within the safe host-RAM
                 // budget — leaving sibling `Level::Gpu` constructions' resident VRAM pages
                 // untouched. Non-VMM runners (`BiRefNet`, `FaceIdentity`) drop to
                 // `Cold` so non-VMM GPU weights never leak across `Map(Level::Ram)`. Run
@@ -5894,16 +5001,10 @@ impl ExecutorSession {
                             ))]
                             {
                                 let dev = ctx.gpu_id();
-                                let runner_weight_bytes = c
+                                let resident = c
                                     .warm_runner
                                     .with_runner(|r| r.resident_weight_vram_bytes(dev))
                                     .unwrap_or(0);
-                                let mapped: u64 = engines
-                                    .iter()
-                                    .filter(|e| e.device_ordinal() == dev)
-                                    .map(|e| e.vmm_weight_vram_bytes())
-                                    .sum();
-                                let resident = mapped.max(runner_weight_bytes);
                                 if resident > 0 {
                                     resident
                                 } else {
@@ -6602,7 +5703,7 @@ impl ExecutorSession {
             );
         }
 
-        // RT-6 (`cr-378`): every `ModelPlugin` `Invoke` must match a prior `PrepareRequest` for
+        // RT-6 (`cr-378`): every package `Invoke` must match a prior `PrepareRequest` for
         // the same `request_id` and `construction`; never synthesize an empty `{}` request.
         let mut prepared_app = match prepared_app {
             Some(p) if p.construction == invoke.construction => p,
@@ -6833,15 +5934,6 @@ impl ExecutorSession {
             ctx.set_software_vram_cap(self.vram_cap_bytes);
         }
 
-        // For exclusive invokes, cancel/drain any in-flight background prewarm before admission.
-        let _prewarm_release_guard = (mode == ConcurrencyMode::Exclusive).then(|| {
-            self.prewarm.prepare_for_invoke(&invoke.construction);
-            PrewarmInvokeReleaseGuard {
-                prewarm: Arc::clone(&self.prewarm),
-                construction: invoke.construction.clone(),
-            }
-        });
-
         let quant_policy = strassen::adapter::QuantPolicy::auto();
         let (effective_profile, effective_attention_backend) = (
             prepared_app.call.profile,
@@ -7044,8 +6136,6 @@ impl ExecutorSession {
                 .expect("non-empty target_devs produces at least one LiveAdmissionDecision");
             let primary_regime = primary_decision.varena_regime;
             let primary_activation_bytes = primary_decision.activation_reservation_bytes();
-            let primary_weight_bytes = primary_decision.weight_reservation_bytes();
-            let primary_stream_slots = primary_decision.tail_ring_slots.max(1);
             tracing::debug!(
                 construction = %invoke.construction,
                 request_id = %invoke.request_id,
@@ -7054,14 +6144,12 @@ impl ExecutorSession {
                 min_floor_mib = primary_decision.min_floor_bytes >> 20,
                 activation_mib = primary_activation_bytes >> 20,
                 pinned_prefix_blocks = primary_decision.pinned_prefix_blocks,
-                stream_slots = primary_stream_slots,
+                stream_slots = primary_decision.tail_ring_slots.max(1),
                 "live strassen::exec + varena admission granted"
             );
             Some((
                 primary_regime,
                 primary_activation_bytes,
-                primary_weight_bytes,
-                primary_stream_slots,
                 gang_guard,
             ))
         } else {
@@ -7069,26 +6157,10 @@ impl ExecutorSession {
         };
 
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        struct UpcomingRegionOrderGuard {
-            devices: Vec<i32>,
-        }
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        impl Drop for UpcomingRegionOrderGuard {
-            fn drop(&mut self) {
-                for &d in &self.devices {
-                    if let Some(mgr) = varena::GpuMemoryManager::get(d) {
-                        mgr.clear_upcoming_region_order();
-                    }
-                }
-            }
-        }
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        let (gang_vram_guard, _upcoming_region_order_guard) =
+        let gang_vram_guard =
             if let Some((
                 admitted_regime,
                 admitted_activation_bytes,
-                admitted_weight_bytes,
-                admitted_stream_slots,
                 gang_guard,
             )) = admitted_regime_and_guard
             {
@@ -7117,14 +6189,7 @@ impl ExecutorSession {
                     &target_devs,
                     admitted_regime,
                     admitted_activation_bytes,
-                    admitted_weight_bytes,
-                    admitted_stream_slots,
                 ) {
-                    for &d in &target_devs {
-                        if let Some(mgr) = varena::GpuMemoryManager::get(d) {
-                            mgr.clear_upcoming_region_order();
-                        }
-                    }
                     tracing::error!(
                         construction = %invoke.construction,
                         request_id = %invoke.request_id,
@@ -7154,17 +6219,12 @@ impl ExecutorSession {
                     }
                     return finish_frame(&mut sink, frame);
                 }
-                let order_guard = (mode == ConcurrencyMode::Exclusive).then(|| {
-                    UpcomingRegionOrderGuard {
-                        devices: target_devs.clone(),
-                    }
-                });
-                (Some(gang_guard), order_guard)
+                Some(gang_guard)
             } else {
-                (None, None)
+                None
             };
         #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-        let gang_vram_guard = admitted_regime_and_guard.map(|(_, _, _, _, g)| g);
+        let gang_vram_guard = admitted_regime_and_guard.map(|(_, _, g)| g);
 
         let active_model_leases: Vec<_> = target_devs
             .iter()
@@ -7503,9 +6563,6 @@ impl ExecutorSession {
                 mgr.set_vram_cap(self.vram_cap_bytes.map(|b| b as usize));
             }
         }
-        if changed {
-            self.sync_prewarm_context();
-        }
     }
 
     #[cfg(test)]
@@ -7709,18 +6766,42 @@ fn run_prepared_plugin_invoke(
         comm_key: u64,
         comm_generation: u64,
         pg: Arc<strassen::engine::ProcessGroup>,
+        invoke_lease: Option<strassen::engine::ProcessGroupInvokeGuard>,
+        device: i32,
+        vram_cap_bytes: Option<u64>,
         succeeded: bool,
+        keep_workspaces: bool,
     }
     impl Drop for NcclInvokeGuard {
         fn drop(&mut self) {
+            #[cfg(feature = "cuda")]
+            const NCCL_KEEP_WORKSPACES_MIN_FREE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+            drop(self.invoke_lease.take());
             if !self.succeeded {
                 let _ = self.worker_state.abort_nccl_comm_by_id(
                     self.comm_key,
                     self.comm_generation,
                     "invoke_error_or_cancel",
                 );
+                self.pg.clear_workspaces();
+                return;
             }
-            self.pg.clear_workspaces();
+            if !self.keep_workspaces {
+                self.pg.clear_workspaces();
+                return;
+            }
+            #[cfg(feature = "cuda")]
+            let keep_warm = self.vram_cap_bytes.is_none()
+                && varena::device_free_bytes(self.device)
+                    .is_some_and(|free| free >= NCCL_KEEP_WORKSPACES_MIN_FREE_BYTES);
+            #[cfg(not(feature = "cuda"))]
+            let keep_warm = {
+                let _ = (self.device, self.vram_cap_bytes);
+                false
+            };
+            if !keep_warm {
+                self.pg.clear_workspaces();
+            }
         }
     }
     let mut nccl_guard = active_pg.as_ref().map(|pg| NcclInvokeGuard {
@@ -7728,7 +6809,11 @@ fn run_prepared_plugin_invoke(
         comm_key: active_comm_key,
         comm_generation: active_comm_gen,
         pg: Arc::clone(pg),
+        invoke_lease: Some(pg.enter_invoke()),
+        device: device_ordinal,
+        vram_cap_bytes,
         succeeded: false,
+        keep_workspaces: false,
     });
     let mut run_ctx = RunCtx::new(&invoke.request_id, Arc::clone(&cancel_flag), writer, policies)
         .with_target_devices(&target_devs)
@@ -7787,6 +6872,10 @@ fn run_prepared_plugin_invoke(
         }) => {
             if let Some(ref mut g) = nccl_guard {
                 g.succeeded = true;
+                // On `Paused` (`Resize(W -> 0)` preemption), keep the NCCL communicator intact
+                // but release cached Ulysses workspaces so maximum VRAM is freed for `High`
+                // interactive jobs.
+                g.keep_workspaces = false;
             }
             drop(nccl_guard);
             let peak = if mode == ConcurrencyMode::Multiplexed {
@@ -7810,6 +6899,7 @@ fn run_prepared_plugin_invoke(
         Ok(AppOutputs::FollowerCompleted { peak_vram_bytes }) => {
             if let Some(ref mut g) = nccl_guard {
                 g.succeeded = true;
+                g.keep_workspaces = true;
             }
             drop(nccl_guard);
             attach_frame_adjustments(
@@ -7840,6 +6930,7 @@ fn run_prepared_plugin_invoke(
         Ok(app_out) => {
             if let Some(ref mut g) = nccl_guard {
                 g.succeeded = true;
+                g.keep_workspaces = true;
             }
             drop(nccl_guard);
             let peak_vram = if mode == ConcurrencyMode::Multiplexed {
@@ -8019,51 +7110,6 @@ fn resolve_construction_spec_and_caps(
     });
     (spec, caps)
 }
-
-fn collect_construction_pinned_owners<'a>(
-    name: &'a str,
-    loaded: &'a LoadedConstruction,
-    out: &mut Vec<&'a str>,
-) {
-    out.push(name);
-    out.push(loaded.primary_checkpoint.id().sha256.as_str());
-    for slot in loaded.slots.values() {
-        out.push(slot.checkpoint.id().sha256.as_str());
-    }
-}
-
-/// Evict pinned host-RAM weight slabs owned by released constructions while sparing any remaining
-/// occupied sibling construction (`cl-1443`). When zero occupied constructions remain (and the
-/// CUDA context is not poisoned), also clears `GLOBAL_SHARED_PINNED_HOST_WEIGHT_CACHE` so no
-/// `cuMemHostAlloc` mappings linger across `Command::Release`.
-fn reclaim_pinned_host_slabs_for_release(
-    removed_owners: &[String],
-    sibling_owners: &[String],
-    poisoned: bool,
-) -> usize {
-    if poisoned {
-        return 0;
-    }
-    if sibling_owners.is_empty() {
-        let freed =
-            strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(usize::MAX, &[]);
-        #[cfg(feature = "cuda")]
-        let freed = freed.saturating_add(
-            strassen::internal::weights::varena_bind::clear_shared_pinned_host_weight_cache(),
-        );
-        freed
-    } else if removed_owners.is_empty() {
-        0
-    } else {
-        let target_refs: Vec<&str> = removed_owners.iter().map(String::as_str).collect();
-        let sibling_refs: Vec<&str> = sibling_owners.iter().map(String::as_str).collect();
-        strassen::internal::weights::evict_pinned_host_slabs_for_owners_excluding(
-            &target_refs,
-            &sibling_refs,
-        )
-    }
-}
-
 fn invoke_settled_failed_or_cancelled(frame: &Frame) -> bool {
     !frame.poisoned.is_empty()
         || frame.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
@@ -10053,7 +9099,7 @@ fn write_invoke_outputs_with_format(
     Ok((result_ref, outputs))
 }
 
-/// Probe the target GPU device and sidecar/metallib path for a unified [`ModelPlugin`] invoke.
+/// Probe the target GPU device and sidecar/metallib path for a package invoke.
 #[allow(unused_variables)]
 fn probe_plugin_device(
     loaded: &LoadedConstruction,
@@ -10093,7 +9139,7 @@ fn probe_plugin_device(
     }
 }
 
-/// Unified host spool writer for [`AppOutputs`] returned by Strassen v1 [`ModelPlugin`]s.
+/// Writes a package run's [`AppOutputs`] to its spool.
 fn write_plugin_spool_outputs(
     invoke: &executor_api::Invoke,
     schema: &OutputSchema,
@@ -11484,7 +10530,7 @@ fn is_nccl_cuda_error_message(msg: &str) -> bool {
 }
 
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
-/// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Yield`, `Command::Prewarm`,
+/// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Yield`,
 /// and `Command::AbortNcclComm` out-of-band so active invokes never block control frames (`cr-497`).
 fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     mut reader: R,
@@ -11506,7 +10552,6 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
     let cancel_reg = session.cancel_registry();
     let yield_reg = session.yield_registry();
-    let prewarm_coord = session.prewarm_coordinator();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
     let llm_yield_sink = yield_sink.clone();
@@ -11570,7 +10615,6 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                         match Command::decode(&raw) {
                             Ok(Command::Cancel(cancel)) => {
                                 mark_cancelled(&cancel_reg, &cancel.request_id);
-                                prewarm_coord.clear_handover_for_request(&cancel.request_id);
                                 yield_reg.cancel(&cancel.request_id);
                                 if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
                                     break;
@@ -11581,11 +10625,6 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     &yield_cmd.request_id,
                                     yield_cmd.attempt_id,
                                 );
-                            }
-                            Ok(Command::Prewarm(prewarm)) => {
-                                if !reader_worker_state.is_process_cuda_poisoned() {
-                                    prewarm_coord.submit(*prewarm);
-                                }
                             }
                             Ok(Command::AbortNcclComm(abort)) => {
                                 if abort.worker_incarnation == 0
@@ -11643,15 +10682,11 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 match &cmd {
                                     Command::PrepareRequest(prep) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &prep.request_id);
-                                        prewarm_coord
-                                            .note_handover(&prep.request_id, &prep.construction);
                                     }
                                     Command::Invoke(inv) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &inv.request_id);
                                         yield_reg
                                             .note_queued_invoke(&inv.request_id, inv.attempt_id);
-                                        prewarm_coord
-                                            .note_handover(&inv.request_id, &inv.construction);
                                     }
                                     _ => {}
                                 }
@@ -11766,8 +10801,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
 
 /// Run the `executor-api` frame loop with an owned writer and dedicated IPC reader thread,
 /// enabling full-duplex `Request::ModelNeed` read-through fetch-on-miss on every loaded
-/// `Checkpoint` while keeping `Command::Cancel` and
-/// `Command::Prewarm` responsive out-of-band.
+/// `Checkpoint` while keeping `Command::Cancel` responsive out-of-band.
 pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'static>(
     reader: R, writer: W, session: &mut ExecutorSession,
 ) -> Result<()> { serve_stream_split_owned_with_slabs(reader, writer, session, None) }
@@ -12091,8 +11125,8 @@ fn invoke_source_stores(
     candidate_stores
 }
 
-/// Open per-invoke `weights: true` checkpoints from an [`AppBinding`] (shared by migrated
-/// `ModelPlugin` prompt expanders such as `flux3-klein` and `qwen-image-2`).
+/// Open per-invoke `weights: true` checkpoints from an [`AppBinding`] (shared by
+/// prompt expanders such as `flux3-klein` and `qwen-image-2`).
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 pub(crate) fn open_invoke_source_checkpoints_from_binding(
     bind: &AppBinding<'_>,
@@ -12730,34 +11764,6 @@ mod tests {
         let reply = session.handle_command(Command::Load(load)).unwrap();
         assert_eq!(reply.ok, session.constructions.contains_key("c1"));
         reply
-    }
-
-    #[test]
-    fn declared_checkpoint_binding_prewarm_never_detects_a_companion_as_the_model() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("klein.cozytensors");
-        fs::write(&path, build_synthetic_flux2_header_cbor()).unwrap();
-        for (app, binding_path, resolved) in [
-            ("flux_3_klein:app", "generate.models.model", true),
-            ("flux_3_klein:app", "generate.models.vae", false),
-        ] {
-            let session = ExecutorSession::new(ServerConfig::default());
-            let coord = session.prewarm_coordinator();
-            let ctx = coord.ctx.lock().unwrap().clone();
-            let prewarm = executor_api::Prewarm {
-                construction: "probe".into(),
-                models: vec![Binding {
-                    application: app.into(),
-                    model_binding_path: binding_path.into(),
-                    snapshot: path.to_string_lossy().into_owned(),
-                    ..Binding::default()
-                }],
-                level: executor_api::Level::Ram,
-                ..Default::default()
-            };
-            coord.run_prewarm(0, prewarm, ctx, Arc::new(AtomicBool::new(false)));
-            assert_eq!(coord.is_resolved("probe"), resolved, "{binding_path}");
-        }
     }
 
     #[test]
@@ -14839,237 +13845,6 @@ mod tests {
     }
 
     #[test]
-    fn out_of_band_prewarm_resolves_model_and_cancels_cleanly() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let flux_header = dir.path().join("prewarm-flux2.cozytensors");
-        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
-
-        let mut session = ExecutorSession::new(ServerConfig {
-            ..ServerConfig::default()
-        });
-        assert!(
-            session
-                .handle_command(Command::Start(Start {
-                    devices: "0".into(),
-                    application: "flux-2".into(),
-                    package_interface: PathBuf::new(),
-                    call_interfaces: Vec::new(),
-                    constructions: Vec::new(),
-                    memo: None,
-                    gpu_memory_limit: None,
-                    shared: false,
-                    display_limit: Vec::new(),
-                    display_pace: None,
-                    dev: false,
-                    wasm_module: None,
-                    wasm_sha256: None,
-                }))
-                .unwrap()
-                .ok
-        );
-
-        let coord = session.prewarm_coordinator();
-        assert!(
-            session
-                .handle_command(Command::Prewarm(Box::new(executor_api::Prewarm {
-                    construction: "c-next-model".into(),
-                    models: vec![Binding {
-                        application: "flux-2".into(),
-                        model_parameter_name: "model".into(),
-                        snapshot: flux_header.display().to_string(),
-                        ..Binding::default()
-                    }],
-                    level: Level::Ram,
-                    vram_margin_bytes: 2 * 1024 * 1024 * 1024,
-                })))
-                .is_none()
-        );
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !coord.is_resolved("c-next-model") && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            coord.is_resolved("c-next-model"),
-            "background prewarm must resolve Model B asynchronously off the active thread"
-        );
-
-        // Sending empty Prewarm cancels cleanly, clears retained slabs, and Release frees state.
-        assert!(
-            session
-                .handle_command(Command::Prewarm(Box::new(executor_api::Prewarm::default())))
-                .is_none()
-        );
-        coord.wait_idle();
-        assert_eq!(
-            coord.retained_count(),
-            0,
-            "explicit empty Prewarm cancel must immediately drop retained prewarm slabs"
-        );
-        assert_eq!(
-            coord.worker_spawn_count(),
-            1,
-            "BackgroundPrewarmCoordinator must serialize work onto one dedicated worker thread"
-        );
-        assert!(
-            session
-                .handle_command(Command::Release(Release {
-                    constructions: vec!["c-next-model".into()],
-                }))
-                .is_none()
-        );
-        assert_eq!(coord.retained_count(), 0);
-        assert!(!coord.is_resolved("c-next-model"));
-        let _ = coord.cancel_count();
-    }
-
-    #[test]
-    fn prewarm_clears_retained_on_map_ram_host_budget_and_invoke_exit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let flux_header = dir.path().join("prewarm-retain-flux2.cozytensors");
-        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
-
-        let mut session = ExecutorSession::new(ServerConfig {
-            host_ram_budget_bytes: Some(0),
-            ..ServerConfig::default()
-        });
-        assert!(
-            session
-                .handle_command(Command::Start(Start {
-                    devices: "0".into(),
-                    application: "flux-2".into(),
-                    package_interface: PathBuf::new(),
-                    call_interfaces: Vec::new(),
-                    constructions: Vec::new(),
-                    memo: None,
-                    gpu_memory_limit: None,
-                    shared: false,
-                    display_limit: Vec::new(),
-                    display_pace: None,
-                    dev: false,
-                    wasm_module: None,
-                    wasm_sha256: None,
-                }))
-                .unwrap()
-                .ok
-        );
-        assert!(
-            session
-                .handle_command(Command::Load(Box::new(Load {
-                    construction: "c-flux".into(),
-                    tensorfs: None,
-                    actor: String::new(),
-                    devices: "0".into(),
-                    models: vec![Binding {
-                        application: "flux-2".into(),
-                        model_parameter_name: "model".into(),
-                        snapshot: flux_header.display().to_string(),
-                        ..Binding::default()
-                    }],
-                    attention_pin: String::new(),
-                    store_leases: Vec::new(),
-                })))
-                .unwrap()
-                .ok
-        );
-
-        let coord = session.prewarm_coordinator();
-        let insert_dummy_retained = |name: &str| {
-            let mut state = coord.state.lock().unwrap();
-            state.retained.insert(
-                name.to_owned(),
-                PrewarmedConstruction {
-                    host: None,
-                    #[cfg(feature = "cuda")]
-                    gpu: None,
-                },
-            );
-            state.completed_constructions.insert(name.to_owned());
-        };
-
-        // 1. `Map(Level::Ram)` must clear retained prewarm slabs for that construction.
-        insert_dummy_retained("c-flux");
-        assert_eq!(coord.retained_count(), 1);
-        assert!(
-            session
-                .handle_command(Command::Map(Map {
-                    construction: "c-flux".into(),
-                    level: Level::Ram,
-                    ..Default::default()
-                }))
-                .unwrap()
-                .ok
-        );
-        assert_eq!(coord.retained_count(), 0);
-
-        // 2. `enforce_host_ram_budget()` under pressure (budget=0) must drop retained prewarm slabs.
-        insert_dummy_retained("c-other");
-        assert_eq!(coord.retained_count(), 1);
-        let _ = session.enforce_host_ram_budget();
-        assert_eq!(coord.retained_count(), 0);
-
-        // 3. `on_invoke` must release `&invoke.construction` from `state.retained` on exit.
-        insert_dummy_retained("c-flux");
-        assert_eq!(coord.retained_count(), 1);
-        let prep = session
-            .handle_command(make_test_prepare(
-                "req-prewarm-release",
-                "c-flux",
-                "generate",
-                json!({"prompt": "test"}),
-            ))
-            .unwrap();
-        assert!(prep.ok, "{prep:?}");
-        let spool = dir.path().join("spool-prewarm-release");
-        let inv = session
-            .handle_command(Command::Invoke(Box::new(Invoke {
-                tensorfs: None,
-                max_output_bytes: 64 * 1024 * 1024,
-                request_id: "req-prewarm-release".into(),
-                construction: "c-flux".into(),
-                entrypoint: "generate".into(),
-                spool,
-                deadline_s: None,
-                attention_kernel: String::new(),
-                attention_capture: String::new(),
-                bits: 16,
-                inputs: BTreeMap::new(),
-                trees: BTreeMap::new(),
-                sources: BTreeMap::new(),
-                unbound: BTreeMap::new(),
-                weights: BTreeMap::new(),
-                destination: String::new(),
-                actor: String::new(),
-                operation: String::new(),
-                family: String::new(),
-                display_limit: Vec::new(),
-                scratch: None,
-                store: None,
-                target_devices: Vec::new(),
-                project_scope: None,
-                job_id: None,
-                attempt_id: None,
-                scope_id: None,
-                worker_incarnation: 0,
-                gpus: Vec::new(),
-                group_generation: 0,
-                vram_budget: None,
-                host_ram_credit_bytes: None,
-                nccl_bootstrap: None,
-                store_leases: Vec::new(),
-                verify_plan: false,
-                resume_checkpoint: None,
-            })))
-            .unwrap();
-        assert!(inv.ok, "{inv:?}");
-        assert_eq!(
-            coord.retained_count(),
-            0,
-            "on_invoke must release retained prewarm slabs for invoke.construction on exit"
-        );
-    }
-
-    #[test]
     fn apply_attention_kernel_pin_routes_profile_and_backend_without_clobbering() {
         let mut p1 = json!({"prompt": "fox"});
         ExecutorSession::apply_attention_kernel_pin(&mut p1, "profile=fast");
@@ -15220,7 +13995,7 @@ mod tests {
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
-    fn enforce_host_ram_budget_excluding_protects_incoming_runner_and_prewarm_slabs() {
+    fn enforce_host_ram_budget_excluding_protects_incoming_runner() {
         use crate::warm_cache::WarmRunnerKey;
 
         let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
@@ -15296,21 +14071,6 @@ mod tests {
             .unwrap()
             .demote_warm_runner_to_ram(false);
 
-        let coord = session.prewarm_coordinator();
-        {
-            let mut state = coord.state.lock().unwrap();
-            for name in ["incoming", "other"] {
-                state.retained.insert(
-                    name.to_owned(),
-                    PrewarmedConstruction {
-                        host: None,
-                    },
-                );
-                state.completed_constructions.insert(name.to_owned());
-            }
-        }
-        assert_eq!(coord.retained_count(), 2);
-
         let evicted = session.enforce_host_ram_budget_excluding(Some("incoming"));
         assert_eq!(evicted, 1);
         assert_eq!(
@@ -15332,140 +14092,6 @@ mod tests {
                 .residency(),
             None,
             "non-excluded sibling must be evicted to satisfy host-RAM budget"
-        );
-        assert_eq!(
-            coord.retained_count(),
-            1,
-            "incoming's retained prewarm slab must survive while other slabs are dropped"
-        );
-        assert!(
-            coord
-                .state
-                .lock()
-                .unwrap()
-                .retained
-                .contains_key("incoming")
-        );
-    }
-
-    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    #[test]
-    fn enforce_host_ram_budget_subtracts_freed_pinned_and_preserves_warm_runners() {
-        use crate::warm_cache::WarmRunnerKey;
-
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let header_path = dir.path().join("flux2-pinned-trim.cozytensors");
-        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
-
-        let load_cmd = |name: &str| {
-            Command::Load(Box::new(Load {
-                construction: name.into(),
-                tensorfs: None,
-                actor: String::new(),
-                devices: "cuda:0".into(),
-                models: vec![Binding {
-                    snapshot: header_path.to_string_lossy().into_owned(),
-                    ..Default::default()
-                }],
-                attention_pin: String::new(),
-                store_leases: Vec::new(),
-            }))
-        };
-
-        let mut probe = ExecutorSession::new(ServerConfig {
-            ..ServerConfig::default()
-        });
-        assert!(probe.handle_command(sample_start_command()).unwrap().ok);
-        assert!(probe.handle_command(load_cmd("incoming")).unwrap().ok);
-        let one_size = probe
-            .constructions
-            .get("incoming")
-            .unwrap()
-            .estimated_host_ram_bytes()
-            .max(1);
-
-        // Budget fits 1 model; both `incoming` and `sibling` are in HostRam (`retained == 2 * one_size`).
-        let mut session = ExecutorSession::new(ServerConfig {
-            host_ram_budget_bytes: Some(one_size),
-            ..ServerConfig::default()
-        });
-        assert!(session.handle_command(sample_start_command()).unwrap().ok);
-        assert!(session.handle_command(load_cmd("incoming")).unwrap().ok);
-        assert!(session.handle_command(load_cmd("sibling")).unwrap().ok);
-
-        let key = WarmRunnerKey::new(
-            "flux2",
-            0,
-            "prim-sha",
-            "vae-sha",
-            strassen::adapter::QuantPolicy::auto(),
-        );
-        for name in ["incoming", "sibling"] {
-            let loaded = session.constructions.get(name).unwrap();
-            loaded.warm_runner.insert(key.clone(), ());
-            loaded.demote_warm_runner_to_ram(false);
-        }
-
-        // Register two pinned slabs in the global registry:
-        // - `incoming`'s checkpoint-SHA-tagged slab (MUST stay protected!)
-        // - a sibling checkpoint's slab sized `one_size` (evicting it brings
-        //   `retained - freed_pinned <= budget`, preserving BOTH warm runners!)
-        let incoming_sha = session
-            .constructions
-            .get("incoming")
-            .unwrap()
-            .primary_checkpoint
-            .id()
-            .sha256
-            .clone();
-        let slab_bytes = usize::try_from(one_size).unwrap();
-        let local_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 4);
-        let slot_incoming = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(
-            strassen::internal::weights::direct_pinned_owner_tag(&incoming_sha, "transformer", "denoise"),
-            slab_bytes,
-        ));
-        let slot_other = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(
-            strassen::internal::weights::direct_pinned_owner_tag(
-                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-                "transformer",
-                "denoise",
-            ),
-            slab_bytes,
-        ));
-        strassen::internal::weights::global_pinned_slab_registry().register(
-            Arc::downgrade(&slot_incoming)
-                as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>,
-        );
-        strassen::internal::weights::global_pinned_slab_registry().register(
-            Arc::downgrade(&slot_other)
-                as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>,
-        );
-        slot_incoming.set(Arc::new(local_budget.try_reserve(slab_bytes).unwrap()));
-        slot_other.set(Arc::new(local_budget.try_reserve(slab_bytes).unwrap()));
-
-        let evicted = session.enforce_host_ram_budget_excluding(Some("incoming"));
-        assert_eq!(
-            evicted, 0,
-            "evicting pinned slab must bring retained <= budget without evicting warm runners"
-        );
-        assert!(
-            slot_incoming.is_present(),
-            "incoming construction's checkpoint-SHA-tagged pinned slab must remain protected"
-        );
-        assert!(
-            !slot_other.is_present(),
-            "non-excluded pinned slab must be evicted first to relieve host-RAM pressure"
-        );
-        assert_eq!(
-            session
-                .constructions
-                .get("sibling")
-                .unwrap()
-                .warm_runner
-                .residency(),
-            Some(WarmResidency::HostRam),
-            "sibling warm runner must be preserved once pinned slab trim satisfies budget"
         );
     }
 
@@ -17557,99 +16183,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     }
 
     #[test]
-    fn prewarm_handover_grace_clears_on_cancelled_prepare_and_vram_pressure_cancel() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let flux_header = dir.path().join("prewarm-cancel-flux2.cozytensors");
-        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
-
-        let mut session = ExecutorSession::new(ServerConfig::default());
-        assert!(session.handle_command(sample_start_command()).unwrap().ok);
-        assert!(session.handle_command(sample_load_command(&flux_header)).unwrap().ok);
-
-        let coord = session.prewarm_coordinator();
-        // Seed retained prewarm slabs for construction "c1".
-        {
-            let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.retained
-                .insert("c1".into(), PrewarmedConstruction::default());
-            st.completed_constructions.insert("c1".into());
-        }
-
-        // 1. PrepareRequest arms handover grace; racing queue-empty Prewarm::default() preserves slabs.
-        let prep_cmd = Command::PrepareRequest(PrepareRequest {
-            request_id: "req-prep-cancel".into(),
-            construction: "c1".into(),
-            entrypoint: "generate".into(),
-            payload: Json(json!({
-                "prompt": "a cozy cabin",
-                "width": 64,
-                "height": 64,
-                "steps": 1,
-            })),
-            attention_kernel: String::new(),
-            bits: 8,
-            input_metadata: BTreeMap::new(),
-            project_scope: None,
-        });
-        coord.note_handover("req-prep-cancel", "c1");
-        assert!(session.handle_command(prep_cmd).unwrap().ok);
-        assert!(
-            session
-                .prepared
-                .lock()
-                .unwrap()
-                .apps
-                .contains_key("req-prep-cancel")
-        );
-
-        coord.submit(executor_api::Prewarm::default());
-        assert_eq!(
-            coord.retained_count(),
-            1,
-            "active PrepareRequest handover must protect matching retained slabs from queue-empty cancel"
-        );
-
-        // 2. Cancelling the prepared request via on_cancel_cleanup clears handover grace immediately
-        //    so retained slabs are NOT pinned for 10s.
-        session.on_cancel_cleanup("req-prep-cancel");
-        assert!(
-            !session
-                .prepared
-                .lock()
-                .unwrap()
-                .apps
-                .contains_key("req-prep-cancel")
-        );
-        coord.submit(executor_api::Prewarm::default());
-        assert_eq!(
-            coord.retained_count(),
-            0,
-            "cancelled PrepareRequest must not pin retained prewarm slabs for 10s"
-        );
-
-        // 3. Explicit VRAM-pressure cancel (non-zero vram_margin_bytes on empty cancel) clears
-        //    handover grace and drops retained slabs even while a handover is active.
-        {
-            let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.retained
-                .insert("c1".into(), PrewarmedConstruction::default());
-            st.completed_constructions.insert("c1".into());
-        }
-        coord.note_handover("req-active", "c1");
-        coord.submit(executor_api::Prewarm {
-            construction: String::new(),
-            models: Vec::new(),
-            level: Level::Ram,
-            vram_margin_bytes: 2 * 1024 * 1024 * 1024,
-        });
-        assert_eq!(
-            coord.retained_count(),
-            0,
-            "explicit VRAM-pressure cancellation must clear handover grace and drop retained slabs"
-        );
-    }
-
-    #[test]
     fn forget_project_on_control_session_evicts_sibling_lane_prepared_requests() {
         let worker_state = WorkerState::new(&[0, 1]);
         let mut control = ExecutorSession::with_worker_state(
@@ -18366,11 +16899,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     // weights or pinned host weight slabs (explicit `Command::Release` handles eviction).
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
-    fn failed_and_cancelled_invoke_preserves_warm_model_cache_and_pinned_host_slabs() {
+    fn failed_and_cancelled_invoke_preserves_warm_model_cache() {
         use crate::warm_cache::WarmRunnerKey;
         const GIB: u64 = 1024 * 1024 * 1024;
-        const MIB: u64 = 1024 * 1024;
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let (hdr_a, hdr_b) = (dir.path().join("a.cozytensors"), dir.path().join("b.cozytensors"));
         fs::write(&hdr_a, build_synthetic_klein_base_header_cbor()).unwrap();
@@ -18385,25 +16916,12 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             load.construction = name.into();
             assert!(session.handle_command(Command::Load(load)).unwrap().ok);
         }
-        let (sha_a, sha_b) = (session.constructions["model-a"].primary_checkpoint.id().sha256.clone(), session.constructions["model-b"].primary_checkpoint.id().sha256.clone());
-        assert_ne!(sha_a, sha_b);
         let key_a = WarmRunnerKey::new("flux3-klein", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto());
         session.constructions["model-a"].warm_runner.insert(key_a, ());
         session.constructions["model-b"].warm_runner.insert(WarmRunnerKey::new("flux3-klein", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()), ());
         let gpu0 = session.vram_authority.get_or_create_device(0, 24 * GIB);
         gpu0.set_model_residency("model-a", ModelResidencyTier::Gpu, 10 * GIB, 10 * GIB, 8 * GIB, 1);
         gpu0.set_model_residency("model-b", ModelResidencyTier::Gpu, 8 * GIB, 8 * GIB, 6 * GIB, 2);
-        let slab_bytes = 8 * (MIB as usize);
-        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 2);
-        let reg_slab = |sha: &str, b: &Arc<strassen::internal::weights::GlobalPinnedHostBudget>| {
-            let s = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(strassen::internal::weights::direct_pinned_owner_tag(sha, "transformer", "denoise"), slab_bytes));
-            strassen::internal::weights::global_pinned_slab_registry().register(Arc::downgrade(&s) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>);
-            s.set(Arc::new(b.try_reserve(slab_bytes).expect("fill host budget")));
-            s
-        };
-        let slot_a = reg_slab(&sha_a, &host_budget);
-        let slot_b = reg_slab(&sha_b, &host_budget);
-
         let assert_warm = |session: &ExecutorSession| {
             for name in ["model-a", "model-b"] {
                 assert_eq!(
@@ -18413,8 +16931,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 );
             }
             assert_eq!(gpu0.snapshot().gpu_model_count, 2);
-            assert!(slot_a.is_present() && slot_b.is_present());
-            assert_eq!(host_budget.used_bytes(), slab_bytes * 2);
         };
 
         let prep = make_test_prepare(
@@ -18547,113 +17063,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    #[test]
-    fn on_release_evicts_pinned_host_slabs_for_released_constructions() {
-        use crate::warm_cache::WarmRunnerKey;
-        const MIB: usize = 1024 * 1024;
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let (hdr_a, hdr_b) = (dir.path().join("rel-a.cozytensors"), dir.path().join("rel-b.cozytensors"));
-        fs::write(&hdr_a, build_synthetic_klein_base_header_cbor()).unwrap();
-        fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
-        let mut session = ExecutorSession::new(ServerConfig::default());
-        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
-        start.application = "flux_3_klein:app".into();
-        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
-        for (name, path) in [("model-a", &hdr_a), ("model-b", &hdr_b)] {
-            let Command::Load(mut load) = sample_load_command(path) else { unreachable!() };
-            load.construction = name.into();
-            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
-        }
-        let (sha_a, sha_b) = (
-            session.constructions["model-a"].primary_checkpoint.id().sha256.clone(),
-            session.constructions["model-b"].primary_checkpoint.id().sha256.clone(),
-        );
-        assert_ne!(sha_a, sha_b);
-        session.constructions["model-a"].warm_runner.insert(
-            WarmRunnerKey::new("flux3-klein", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto()),
-            (),
-        );
-        session.constructions["model-b"].warm_runner.insert(
-            WarmRunnerKey::new("flux3-klein", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()),
-            (),
-        );
-
-        let slab_bytes = 8 * MIB;
-        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 3);
-        let reg_slab = |sha: &str| {
-            let s = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(
-                strassen::internal::weights::direct_pinned_owner_tag(sha, "transformer", "denoise"),
-                slab_bytes,
-            ));
-            strassen::internal::weights::global_pinned_slab_registry().register(
-                Arc::downgrade(&s) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>,
-            );
-            s.set(Arc::new(host_budget.try_reserve(slab_bytes).expect("fill host budget")));
-            s
-        };
-        let slot_a = reg_slab(&sha_a);
-        let slot_b = reg_slab(&sha_b);
-        let slot_orphan = reg_slab("orphaned-unmatched-sha");
-        assert_eq!(host_budget.used_bytes(), slab_bytes * 3);
-
-        // Demote model-b to `WarmResidency::HostRam` to prove HostRam siblings are spared while
-        // `Cold` siblings do not block full sweep.
-        assert!(session.constructions["model-b"].warm_runner.demote_to_ram().is_some());
-        assert_eq!(session.constructions["model-b"].warm_runner.residency(), Some(WarmResidency::HostRam));
-
-        // 1. Partial `Command::Release(["model-a"])` evicts model-a's pinned host slabs while
-        //    sparing the occupied `HostRam` sibling model-b (and untouched orphan until full sweep).
-        let _ = session.handle_command(Command::Release(executor_api::Release {
-            constructions: vec!["model-a".into()],
-        }));
-        assert!(!slot_a.is_present(), "Command::Release must evict released construction's pinned host slabs");
-        assert!(slot_b.is_present(), "Command::Release must spare remaining HostRam sibling's pinned host slabs");
-        assert!(slot_orphan.is_present());
-        assert_eq!(host_budget.used_bytes(), slab_bytes * 2);
-
-        // 2. Load a Cold (unoccupied) sibling model-c, then release model-b: Cold sibling must NOT
-        //    block the full sweep, so both model-b AND the orphaned slab are reclaimed to 0.
-        let Command::Load(mut load_c) = sample_load_command(&hdr_a) else { unreachable!() };
-        load_c.construction = "model-c".into();
-        assert!(session.handle_command(Command::Load(load_c)).unwrap().ok);
-        assert!(session.constructions["model-c"].warm_runner.residency().is_none());
-
-        let _ = session.handle_command(Command::Release(executor_api::Release {
-            constructions: vec!["model-b".into()],
-        }));
-        assert!(!slot_b.is_present(), "releasing last occupied construction must evict its pinned host slabs");
-        assert!(!slot_orphan.is_present(), "Cold sibling must not block full sweep of orphaned pinned host slabs");
-        assert_eq!(host_budget.used_bytes(), 0, "host budget must drop to 0 once zero occupied constructions remain");
-    }
-
-    #[test]
-    fn reclaim_pinned_host_slabs_for_release_skips_when_poisoned() {
-        const MIB: usize = 1024 * 1024;
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
-        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(4 * MIB);
-        let slot = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(
-            strassen::internal::weights::direct_pinned_owner_tag("poison-sha", "transformer", "denoise"),
-            4 * MIB,
-        ));
-        strassen::internal::weights::global_pinned_slab_registry().register(
-            Arc::downgrade(&slot) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>,
-        );
-        slot.set(Arc::new(host_budget.try_reserve(4 * MIB).unwrap()));
-        assert_eq!(
-            reclaim_pinned_host_slabs_for_release(&["poison-sha".into()], &[], true),
-            0,
-            "poisoned worker must skip pinned host slab free"
-        );
-        assert!(slot.is_present() && host_budget.used_bytes() == 4 * MIB);
-        // Non-poisoned release frees the slot cleanly (and cleans up the global registry).
-        assert_eq!(
-            reclaim_pinned_host_slabs_for_release(&["poison-sha".into()], &[], false),
-            4 * MIB
-        );
-        assert!(!slot.is_present() && host_budget.used_bytes() == 0);
-    }
-
     /// Codex Counterexample #4 (`design/strassen-model-cutover.md`):
     /// (a) Impossible memory floor is refused upfront before preparation with nonzero
     ///     `required_bytes > available_bytes` and nonzero `min_activation_bytes`.

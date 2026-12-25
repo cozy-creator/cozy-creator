@@ -39,6 +39,8 @@ use api::{
 
 /// A cap is checked when a request opens; an open stream outlives it.
 const CAP_SECONDS: i64 = 300;
+/// As a tag: whatever is there, or that nothing is.
+static ANY: header::HeaderValue = header::HeaderValue::from_static("*");
 /// TCP keepalive: a probe after this long without a packet, and again this often; the
 /// connection ends once `PROBES` in a row go unanswered by the peer's kernel.
 const PROBE: Duration = Duration::from_secs(20);
@@ -786,26 +788,33 @@ impl Machine {
         json(self.send(|| self.request(Method::GET, path::VAULTS, &[])).await?).await
     }
 
-    /// Uploads a vault's ciphertext-only portable keybag (`PUT /v1/vaults/{vault_id}/keybag`).
+    /// Uploads a vault's ciphertext-only portable keybag (`PUT /v1/vaults/{vault_id}/keybag`) in place of the one it was made from,
+    /// by its tag, or of none. Another there by now is `vault_keybag_changed`. Answers its own tag, none from a machine too old to compare.
     pub(crate) async fn put_vault_keybag(
         &self,
         vault_id: &str,
         keybag: Vec<u8>,
-    ) -> Result<api::machine::VaultKeybagAck, Error> {
+        replaces: Option<&header::HeaderValue>,
+    ) -> Result<Option<header::HeaderValue>, Error> {
         let resp = self
             .send(|| {
                 self.request(Method::PUT, path::VAULT_KEYBAG, &[vault_id])
                     .header(header::CONTENT_TYPE, "application/json")
+                    .header(if replaces.is_some() { header::IF_MATCH } else { header::IF_NONE_MATCH }, replaces.unwrap_or(&ANY))
                     .body(keybag.clone())
             })
             .await?;
-        json(resp).await
+        let tag = resp.headers().get(header::ETAG).cloned();
+        json::<api::machine::VaultKeybagAck>(resp).await?;
+        Ok(tag)
     }
 
-    /// Downloads a vault's ciphertext-only portable keybag (`GET /v1/vaults/{vault_id}/keybag`).
-    pub(crate) async fn get_vault_keybag(&self, vault_id: &str) -> Result<Vec<u8>, Error> {
+    /// Downloads a vault's ciphertext-only portable keybag (`GET /v1/vaults/{vault_id}/keybag`), and its tag: none from a machine too
+    /// old to compare.
+    pub(crate) async fn get_vault_keybag(&self, vault_id: &str) -> Result<(Vec<u8>, Option<header::HeaderValue>), Error> {
         let response = self.send(|| self.request(Method::GET, path::VAULT_KEYBAG, &[vault_id])).await?;
-        Ok(bytes_bounded(response, project_vault::MAX_KEYBAG_BYTES as usize).await?.to_vec())
+        let tag = response.headers().get(header::ETAG).cloned();
+        Ok((bytes_bounded(response, project_vault::MAX_KEYBAG_BYTES as usize).await?.to_vec(), tag))
     }
 
     /// Appends one encrypted CRDT log envelope (`POST /v1/vaults/{vault_id}/log`).

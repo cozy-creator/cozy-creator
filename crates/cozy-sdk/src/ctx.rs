@@ -352,7 +352,7 @@ pub struct LaunchWasmRunOptions {
     pub input: BTreeMap<String, Value>,
     /// Optional named input files to upload and attach alongside the run.
     pub files: BTreeMap<String, MediaInput>,
-    /// Optional target machine selector (`local`, machine name, `any`, `new[:sku]`).
+    /// Optional target machine selector (`local`, machine name, `any`, `new:<sku>`).
     pub machine: Option<String>,
 }
 

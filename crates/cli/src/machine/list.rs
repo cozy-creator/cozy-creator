@@ -589,7 +589,7 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
     }
     // A process that never leaves the kernel holds its GPUs until the computer restarts (cl-935).
     if !status.gpus.is_empty() && status.gpus.iter().all(|g| !g.out_of_service.is_empty()) {
-        fields.push(("no gpu serves".into(), "none is in service: if that lasts, `cozy machine end` this machine, and `--on new` rents another".into()));
+        fields.push(("no gpu serves".into(), "none is in service: if that lasts, `cozy machine end` this machine, and `cozy machine rent` rents another".into()));
     }
     // Beside each card's own size, so a limited card is not mistaken for a smaller one.
     let limited: Vec<_> = status.gpus.iter().filter(|g| g.memory_limit_bytes > 0).collect();
@@ -853,8 +853,7 @@ fn closing(m: &Machine) -> Option<String> {
     let reason = m.reason.as_deref().filter(|_| m.state == MachineState::Ending)?;
     let r = m.rental.as_ref()?;
     Some(format!(
-        "{} is ending ({reason}): it takes no runs, and its Hub destroys it. To keep working: `cozy machine rent {}`, or \
-         `cozy run … --on new`.",
+        "{} is ending ({reason}): it takes no runs, and its Hub destroys it. To keep working: `cozy machine rent {}`.",
         m.name, r.sku
     ))
 }

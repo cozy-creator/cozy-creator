@@ -1,6 +1,6 @@
 //! A run far slower than its function is known to take on its card and lane says so, naming the likely cause (cl-913). What it's
 //! known to take, its bar: this machine's runs of it, else runs on other machines of its card, else its release's benchmarks (cl-1024:
-//! of its card, else another's scaled by the Hub's per-SKU speeds; local code's: its source's, cl-1161); at its lane and size (megapixels and steps as its time left reads them, and frames, tokens and media
+//! of its card, else another's scaled to it as their benchmarks compare; local code's: its source's, cl-1161); at its lane and size (megapixels and steps as its time left reads them, and frames, tokens and media
 //! duration asked), never from a run itself slow or slowed (a GPU held back for heat or a host's power limit, a Runtime without its
 //! kernels). A run whose bar has stages is timed from its first one, so a cold start's load is no slowness, and what a run spends downloading weights is never counted. Far is 1.4× the bar and 20 s more: said once, as soon as its
 //! time so far is and a cause is known (`tick`), else at its end with what its record measured.
@@ -118,20 +118,13 @@ fn input(row: &store::RunRow) -> Map<String, Value> {
     row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default()
 }
 
-/// `org/pkg/fn@release` as its package, release and function.
-fn parts(target: &str) -> Option<(&str, &str, &str)> {
-    let (path, release) = target.split_once('@')?;
-    let (package, function) = path.rsplit_once('/')?;
-    Some((package, release, function))
-}
-
 fn minutes(ms: f64) -> String {
     ::api::calcifer::clock(ms as i64)
 }
 
 impl Calcifer {
     /// `row`'s bar on `machine`, from what ran before it. None: nothing like it ran, or it is no call.
-    pub(crate) async fn bar(&self, row: &store::RunRow, machine: &str) -> Option<Bar> {
+    pub(crate) fn bar(&self, row: &store::RunRow, machine: &str) -> Option<Bar> {
         if row.kind != Kind::Call {
             return None;
         }
@@ -163,10 +156,6 @@ impl Calcifer {
         // Its release's benchmark (cl-1024): of its card, else another's scaled to it (estimated); at what it asks. Local code names no
         // release: its source's benchmarks, as placement's quotes take them (cl-1161).
         let machines = self.machines()?;
-        let (package, release, function) = parts(&row.target)?;
-        let hub = row.hub.as_ref()?.to_string();
-        // The Hub's speeds for it, read as its placement is, so a speed-scaled benchmark has them.
-        let _ = tokio::time::timeout(crate::toolbox::HUB_LATE, fit::speeds(&machines.hubs, &hub, package, release, function)).await;
         let (references, whose) = (crate::placement::references(&machines.hubs, std::slice::from_ref(&row.target)), "its release's");
         let size = v1::JobSize::of(&Value::Object(asked.clone()));
         let warm_ms = references.time(&row.target, &gpu, &size, ::api::estimate::Runs { lane: &row.spec.lane, ..Default::default() })?.ms;
@@ -192,11 +181,11 @@ impl Calcifer {
     }
 
     /// Its bar, worked out once as its machine is followed.
-    pub(crate) async fn set_bar(&self, row: &store::RunRow, machine: &str) {
+    pub(crate) fn set_bar(&self, row: &store::RunRow, machine: &str) {
         if lock(&self.live).get(&row.id).is_some_and(|live| live.barred) {
             return;
         }
-        let bar = self.bar(row, machine).await;
+        let bar = self.bar(row, machine);
         let mut live = lock(&self.live);
         let live = live.entry(row.id.clone()).or_default();
         (live.bar, live.barred) = (bar, true);

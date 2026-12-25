@@ -7,10 +7,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Condvar, LazyLock, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, LazyLock, Mutex, Weak},
 };
 
 use axum::{
@@ -335,12 +332,11 @@ struct Upload {
     storage: StoreHandle,
     digest: Digest,
     length: u64,
-    /// The store's partial, until the settle that names the file takes it.
+    /// The store's partial, until the settle that names or drops the file takes it: later writes land nowhere, and a new upload
+    /// starts afresh.
     partial: Mutex<Option<Partial>>,
     /// One settle at a time.
     settling: Mutex<()>,
-    /// Named or dropped: later writes land nowhere, and a new upload starts afresh.
-    ended: AtomicBool,
     /// A project's upload keeps its file and its store open in the view past the read it lets go of while a lock waits: a transition
     /// knows it's going until these close (`vault::uploading`). Last, so it goes after them.
     _uploading: Option<crate::project::vault::Uploading>,
@@ -367,15 +363,14 @@ impl Upload {
 
     fn settle_with_hook(&self, after_commit: impl FnOnce()) -> Result<Settled, Refusal> {
         let _settling = self.settling.lock().expect("settling lock");
-        if self.ended.load(Ordering::Acquire) {
+        if self.partial.lock().expect("partial lock").is_none() {
             return Ok(Settled::Held);
         }
         let held = self.held();
         if held != whole(self.length) {
             return Ok(Settled::Partly(held));
         }
-        self.ended.store(true, Ordering::Release);
-        let partial = self.partial.lock().expect("partial lock").take().expect("an upload has its partial until it ends");
+        let partial = self.partial.lock().expect("partial lock").take().expect("only a settle takes it");
         let object = object(&self.digest, self.length);
         let named = partial.commit_pinned().and_then(|pin| {
             after_commit();
@@ -457,7 +452,7 @@ fn open(storage: StoreHandle, digest: Digest, length: u64, project: Option<PathB
     // `maintain()` -> `on_short` -> `Service::reclaim_for` never deadlocks.
     let partial = storage.handle.partial(&object(&digest, length)).map_err(|e| refused(e.refusal()))?;
     let _uploading = project.as_deref().map(crate::project::vault::uploading);
-    let upload = Arc::new(Upload { storage, digest, length, partial: Mutex::new(Some(partial)), settling: Mutex::default(), ended: AtomicBool::new(false), _uploading });
+    let upload = Arc::new(Upload { storage, digest, length, partial: Mutex::new(Some(partial)), settling: Mutex::default(), _uploading });
     uploads.insert(key, (length, Arc::downgrade(&upload)));
     Ok(upload)
 }
@@ -692,17 +687,8 @@ fn land(
         held: held.here(),
     });
     let mut wrote = Ok(());
-    let open = || {
-        upload
-            .partial
-            .lock()
-            .expect("partial lock")
-            .as_ref()
-            .map(Partial::writer)
-            .transpose()
-            .map_err(refused)
-    };
-    let mut writer = open()?;
+    let open = || upload.partial.lock().expect("partial lock").as_ref().map(Partial::writer);
+    let mut writer = open();
     while let Some(data) = receiver.blocking_recv() {
         if at + data.len() as u64 > end {
             wrote = Err(Refusal(Error::new(
@@ -720,13 +706,9 @@ fn land(
             drop(writer.take());
             // Locked meanwhile: what's written stays held, and the upload goes on from it once the project is unlocked.
             gate = Some(gate.take().expect("a gate").kept()?);
-            writer = open()?;
+            writer = open();
         }
-        // An upload that ended meanwhile takes no more.
-        let live = writer
-            .as_mut()
-            .filter(|_| !upload.ended.load(Ordering::Acquire));
-        if let Some(Err(e)) = live.map(|writer| writer.write_at(at, &data)) {
+        if let Some(Err(e)) = writer.as_mut().map(|writer| writer.write_at(at, &data)) {
             wrote = Err(refused(e));
             break;
         }
@@ -973,7 +955,7 @@ mod writer_ownership_tests {
 
     #[test]
     fn reentrant_on_short_locking_store_writer_does_not_deadlock_open_or_hold() {
-        use std::sync::{atomic::AtomicUsize, mpsc};
+        use std::sync::{atomic::{AtomicUsize, Ordering}, mpsc};
         use std::time::Duration;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1060,7 +1042,7 @@ mod writer_ownership_tests {
         let upload = open(handle.clone(), upload_digest, upload_payload.len() as u64, None).unwrap();
         {
             let partial = upload.partial.lock().unwrap();
-            let mut stretch = partial.as_ref().unwrap().writer().unwrap();
+            let mut stretch = partial.as_ref().unwrap().writer();
             stretch.write_at(0, &upload_payload).unwrap();
         }
         let handle_for_settle_gc = handle.clone();
@@ -1119,8 +1101,8 @@ mod writer_ownership_tests {
         }
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Separate-root old writer still alive after Handover drops (e.g. timed-out
-        //    InProcessHost::shutdown()): store() must NOT hand out the stopped writer.
+        // 1. Separate-root old writer still alive after Handover drops (e.g. a stop that
+        //    panicked): store() must NOT hand out the stopped writer.
         let mut old_raw = StoreWriter::open_exclusive(dir.path().join("old-machine-store")).unwrap();
         old_raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
         let old_writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(old_raw));

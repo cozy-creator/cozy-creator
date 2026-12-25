@@ -5,7 +5,6 @@ use std::time::Instant;
 
 use super::*;
 use crate::author::{CheckpointWeightStore, compile_plan_for};
-use crate::cuda_ffi::VmmScratchSlab;
 use crate::exec::cuda_backend::cr444_runtime_safety_tests::CUDA_LIVE_TEST_LOCK;
 use crate::exec::expert_slots::HEADER;
 use crate::exec::expert_slots::tests::{DIM, EXPERTS, TOP_K, budget, graph, mixture, noise};
@@ -187,7 +186,7 @@ fn the_experts_in_ram_are_counted_until_the_model_goes() {
         let (_, (room, ..)) = slots.expert_rooms().into_iter().next().unwrap();
         room.stride as usize * EXPERTS
     };
-    let counted = || crate::raw_weights::global_pinned_host_budget().used_bytes();
+    let counted = || varena::global_pinned_host_budget().used_bytes();
     let before = counted();
     let mut be = backend(&engine, &store, true);
     run(&mut be, &slots, &input(1, &mut seed)).unwrap();
@@ -202,6 +201,20 @@ fn the_experts_in_ram_are_counted_until_the_model_goes() {
     run(&mut be, &slots, &input(1, &mut seed)).unwrap();
     drop(be);
     assert_eq!(counted(), before);
+}
+
+/// Fails if the readers' threads don't know the call's flag.
+#[test]
+fn reading_the_experts_stops_with_the_call() {
+    let parts = [(LoadedWeightBytes::ReadonlyArc(Arc::new(vec![7u8; 64 * EXPERTS])), 64)];
+    let budget = varena::PinnedHostBudget::with_limit(1 << 20);
+    let mut ram = RamToLock::try_alloc(128 * EXPERTS, &budget).unwrap();
+    let mut read = |stopped: bool| {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(stopped));
+        cancel::with_request_cancellation(flag, || fill(&parts, 128, ram.as_uninit()).map(|_| ()))
+    };
+    assert_eq!(read(true), Err(ExecError::Cancelled));
+    assert_eq!(read(false), Ok(()));
 }
 
 #[test]
@@ -382,7 +395,7 @@ fn a_captured_graph_outlives_a_change_of_the_slots() {
         bytes.fill(i as u8 + 1);
     }
     let whole = expert * experts;
-    let slots = VmmScratchSlab::reserve(cuda.driver_arc(), cuda.device(), cuda.context_handle(), whole).unwrap();
+    let slots = varena::GpuMemoryManager::open(cuda.device()).unwrap().scratch_arena_on_stream(whole, 0).unwrap();
     let card = |len| DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), len, stream).unwrap();
     let (table, ids) = (card(SlotTable::empty(8, experts).to_bytes().len()), card(experts * 4));
     let step = |first: usize| {

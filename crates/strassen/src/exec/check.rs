@@ -3501,7 +3501,6 @@ fn verify_decode_fusions(
                     has_new_kv: true,
                     has_kv_len: true,
                     scatter_into_prefix: true,
-                    has_mask_bias: false,
                     ..
                 }
             )
@@ -4079,7 +4078,7 @@ fn verify_decode_fusions(
                 has_new_kv: true,
                 has_kv_len: true,
                 scatter_into_prefix: true,
-                has_mask_bias: false,
+                select_block_size: 0,
                 ..
             }
         ) {

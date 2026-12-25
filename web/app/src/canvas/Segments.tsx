@@ -9,9 +9,8 @@ import { glimpseOf, isRenderAsked, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { useFullScreen } from "./FullScreen"
 import { WalkedFrames } from "./Media"
-import { orbitOf } from "./Orbit"
 import { cutClock, FPS, framesIn, pickupAt, segmentAt, segmentsOf, segmentWords } from "./ranges"
-import { makes, type Shown, shownOf } from "./shown"
+import { makes, orbitOf, type Shown, shownOf } from "./shown"
 import { Playhead, Ruler, Transport } from "./timeline/Player"
 
 /** Where each of a take's segments after the first starts, in frames: `seams` in the result of the run that made it (se-130). None
@@ -72,8 +71,8 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
     }
   }
   if (beingMade(view)) return <>{track}<Transport playback={playback} frames={length} fps={fps} remember={remember} pictured={pictured} /></>
-  if (shown?.field !== "video" || !shown.duration_ms || orbitOf(shown)) return null
-  return <>{track}<Transport playback={playback} frames={framesIn(shown.duration_ms, fps)} fps={fps} remember={remember} pictured={pictured} /></>
+  if (shown?.field !== "video" || !(shown.frames || shown.duration_ms) || orbitOf(shown)) return null
+  return <>{track}<Transport playback={playback} frames={framesIn(shown, fps)} fps={fps} remember={remember} pictured={pictured} /></>
 }
 
 /** Its track (Paul, 11-12; cl-965): the take's segments as spans on the time ruler every video has, the one the playhead is in marked,
@@ -111,7 +110,7 @@ export function Segments({ name, view, inFrame = false }: { name: string; view: 
   const made: Pickup | null | undefined = making ? null : view.asset?.prefixes?.find((version) => version.number === shown?.number)?.pickup
   const of = made ? store.mentionOf(bare(made.take), name) : null
   const own = of?.name === name
-  const last = making ? length : shown?.duration_ms ? framesIn(shown.duration_ms, fps) : 0
+  const last = making ? length : shown && (shown.frames || shown.duration_ms) ? framesIn(shown, fps) : 0
   const blocks = last ? segmentsOf(pickup && seams ? seams : [], last) : []
   const at = blocks.length ? Math.min(blocks.length - 1, segmentAt(frame, pickup && seams ? seams : [])) : 0
   const scale = last && room ? room / last : 0
@@ -181,9 +180,9 @@ export function LeadIn({ name, view }: { name: string; view: NodeRecord }) {
   const version = source?.asset?.prefixes?.find((held) => held.number === said?.number)
   const seams = useSeams(version?.run ?? undefined)
   const file: Shown | null = going ? store.fileOf(bare(going.take), name) : null
-  if (!going || !said || !file?.duration_ms) return null
+  if (!going || !said || !(file?.frames || file?.duration_ms)) return null
   const fps = view.ui.continuingFps ?? file.fps ?? FPS
-  const last = framesIn(file.duration_ms, fps)
+  const last = framesIn(file, fps)
   const own = said.name === name
   const take = `<${said.name}.${said.number}>`
   const end = pickupAt(last, last, tools.get(view.asset?.tool ?? "")?.pickup ?? undefined) ?? last

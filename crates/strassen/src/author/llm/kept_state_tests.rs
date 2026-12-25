@@ -5,11 +5,12 @@
 //! what reading the same tokens once would leave.
 
 use std::cell::RefCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::author::facade::{SessionRequestHost, with_request};
+use crate::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use crate::author::media::ArtifactStore;
-use crate::author::ops::Bias;
 use crate::author::pending::block_on;
 use crate::author::pipeline::{OperationId, RequestSpec};
 use crate::author::session::AuthorSession;
@@ -127,9 +128,9 @@ fn block<'g>(
     let x = o.add(x, before)?;
 
     let cursor = kv.step_cursor();
-    let mask = if cursor.stateless {
-        o.qsa_index_mask(
-            "qsa_mask",
+    let blocks = if cursor.stateless {
+        o.qsa_index_blocks(
+            "qsa_blocks",
             o.reshape(x, [1, n, 1, D])?,
             x,
             p.ids(),
@@ -150,16 +151,15 @@ fn block<'g>(
             1e-6,
             false,
             false,
-            DType::Fp16,
         )?
         .0
     } else {
         let max_pools = (cursor.kv_cap / POOL).max(1);
         let rows_desc = |r| TensorDesc::contiguous(vec![r, D], DType::F32);
-        let kc_in = kv.declare_in_place_rows(0, "qsa_keys", rows_desc(cursor.kv_cap))?;
-        let pk_in = kv.declare_in_place_rows(0, "qsa_pools", rows_desc(max_pools))?;
-        let (mask, updated) = o.qsa_index_mask(
-            "qsa_mask",
+        let kc_in = kv.declare_in_place_rows(0, "qsa_keys", 1, rows_desc(cursor.kv_cap))?;
+        let pk_in = kv.declare_in_place_rows(0, "qsa_pools", POOL, rows_desc(max_pools))?;
+        let (blocks, updated) = o.qsa_index_blocks(
+            "qsa_blocks",
             o.reshape(x, [1, n, 1, D])?,
             x,
             p.ids(),
@@ -180,13 +180,12 @@ fn block<'g>(
             1e-6,
             false,
             cursor.scatter_into_prefix,
-            DType::Fp16,
         )?;
         if let Some((keys, pools)) = updated.filter(|_| !cursor.scatter_into_prefix) {
             kv.commit_in_place_rows(o, 0, "qsa_keys", keys)?;
             kv.commit_in_place_rows(o, 0, "qsa_pools", pools)?;
         }
-        mask
+        blocks
     };
     // Two query heads, of which one asks for the opposite, share each of two heads of keys and values.
     let (minus, other) = (o.scale(x, -1.0)?, o.scale(x, -0.7)?);
@@ -197,7 +196,7 @@ fn block<'g>(
     let (q, kv_rows) = (heads(&[x, minus, x, minus])?, heads(&[x, other])?);
     let attn = Attn {
         causal: Causal::BottomRight,
-        bias: Some(Bias::Key(mask)),
+        select: Some(blocks),
         ..Attn::new(4, 2, D)
     };
     let y = kv.attend_with_dense_threshold(
@@ -207,6 +206,7 @@ fn block<'g>(
         q,
         Some((kv_rows, kv_rows)),
         &attn,
+        POOL,
         2 * POOL - 1,
     )?;
     let said = o.reshape(o.cast(y, DType::F32)?, [n, 4 * D])?;
@@ -404,6 +404,7 @@ fn session_with(engine: Arc<Engine>, store: &Arc<CheckpointWeightStore>) -> Auth
     // Both as the app does.
     session.backend_mut().set_retain_pinned_within_budget(true);
     session.backend_mut().config_mut().enable_cuda_graphs = session.backend().engine().is_cuda();
+    session.backend_mut().check_followed_graphs = true;
     session
 }
 
@@ -537,7 +538,7 @@ fn kept<'r>(req: &mut Request<'r>, s: &Session<'r>) -> Vec<(StateKey, Vec<f32>)>
     for state in states.into_iter().flatten() {
         for (&key, (keep, t)) in &state.kept {
             let mut vals = block_on(req.readback(t)).unwrap().to_f32().unwrap();
-            if *keep == Keep::Rows {
+            if matches!(keep, Keep::Rows { .. }) {
                 let rows = t.shape()[usize::from(t.shape().len() == 4)];
                 vals.truncate(vals.len() / rows * (s.consumed * rows / state.cap));
             }
@@ -1317,7 +1318,7 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
                 ..Step::default()
             };
             let step = record_step(host, &mut s, model, &step, cap, true, true).unwrap();
-            let kept = step.kept.iter().map(|k| k.desc.byte_len().unwrap());
+            let kept = step.kept.iter().map(|k| k.with_room(cap).byte_len().unwrap());
             let ladder =
                 compile_plan_ladder_prepared(&step.graph, ExecTarget::Sm120, &BUDGET, |_, _| Ok(0))
                     .unwrap();
@@ -1326,9 +1327,525 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
             (kept.sum::<u64>(), plan.arena.total_arena_bytes)
         };
         let ((few, small), (many, large)) = (sizes(256), sizes(8192));
-        // The model writes its own rows out (`Kv::rows`) and pads them. Nothing else grows.
+        // A model writes its own rows out (`Kv::rows`) and pads them. Nothing else grows.
         let own = 2 * (8192 - 256) * (D * 4) as u64;
         assert!(own < many - few);
         assert!(large - small <= own, "{small} {large}, of {few} {many}");
     });
+}
+
+#[test]
+fn a_chat_that_grows_keeps_its_plan() {
+    everywhere(|host, model| {
+        let mut record = |cap| {
+            let step = Step {
+                ids: &[2],
+                positions: &[0],
+                out_rows: &[0],
+                logits: true,
+                ..Step::default()
+            };
+            let mut s = Session::new("m", 0, 0);
+            record_step(host, &mut s, model, &step, cap, true, true).unwrap()
+        };
+        let (short, long, longer) = (record(512), record(32_768), record(33_024));
+        // With `Kv::rows` a model gets all the rows there are, and may do anything with them.
+        assert_eq!(short.any_room, std::ptr::eq(model, &NO_ROWS));
+        assert_eq!(short.graph.fingerprint == long.graph.fingerprint, short.any_room);
+        assert_ne!(long.graph.fingerprint, longer.graph.fingerprint);
+        if !short.any_room {
+            return;
+        }
+        let graph = &short.graph;
+        let bound = |(&input, &axis): (&_, &usize)| {
+            let mut desc = graph.value_desc(input).unwrap().clone();
+            desc.shape[axis] /= 32_768 / 512;
+            (input, desc)
+        };
+        let bound: BTreeMap<_, _> = graph.growing.iter().map(bound).collect();
+        assert_eq!(bound.len(), 4, "keys, values, and the sparse attention's keys and pools");
+        let mut live = graph.live_descs(|input| bound.get(&input));
+        for (input, desc) in &bound {
+            assert_eq!(live.remove(input).as_ref(), Some(desc));
+        }
+        assert!(live.is_empty(), "compact QsaIndexBlocks output has fixed [seq_q, top_k + 2] shape");
+    });
+}
+
+/// So long that a short answer needs more room, which `model` doesn't end before.
+fn nearly_full<'r>(model: &'static Lm, req: &mut Request<'r>) -> Vec<u32> {
+    let mut prompts = (3..29).map(|k| (0..250).map(|i| 2 + (i * k) % 29).collect::<Vec<u32>>());
+    let goes_on = |ids: &Vec<u32>| {
+        let mut s = req.session("m");
+        say(model, req, &mut s, ids, 13, DraftPolicy::Off).unwrap().stop == StopReason::MaxTokens
+    };
+    prompts.find(goes_on).expect("a prompt with a long answer")
+}
+
+#[test]
+fn an_answer_goes_on_while_its_state_grows() {
+    everywhere(|host, model| {
+        with_request(host, |req| {
+            let prompt = nearly_full(model, req);
+            let mut answers = [DraftPolicy::Off, DraftPolicy::Force(3)].map(|policy| {
+                let mut s = req.session("m");
+                let got = say(model, req, &mut s, &prompt, 13, policy).unwrap();
+                assert_eq!(s.state.target.cap, 512);
+                assert_as_if_read_once(model, req, &s, "grown");
+                (s, [&prompt[..], &got.tokens].concat())
+            });
+            assert_eq!(answers[0].1, answers[1].1);
+            for said in 254..260 {
+                let mut s = req.session("m");
+                let read = &answers[0].1[..said];
+                let next = say(model, req, &mut s, read, 1, DraftPolicy::Off).unwrap();
+                assert_eq!(next.tokens, answers[0].1[said..=said]);
+            }
+            // Both go on in turns.
+            for turn in 0..3 {
+                let [a, b] = answers.each_mut().map(|(s, ids)| {
+                    ids.push(20 + turn);
+                    let got = say(model, req, s, &*ids, 3, DraftPolicy::Off).unwrap();
+                    ids.extend(&got.tokens);
+                    got.tokens
+                });
+                assert_eq!(a, b);
+            }
+        });
+        if host.is_cuda_host() && std::ptr::eq(model, &NO_ROWS) {
+            assert!(host.session().backend().stats().cuda_graph_follows > 0);
+        }
+    });
+}
+
+#[test]
+fn chats_that_take_turns_share_a_graph() {
+    const TOKENS: usize = 24;
+    everywhere(|host, model| {
+        // Without the check, which captures.
+        host.session_mut().backend_mut().check_followed_graphs = false;
+        // The second one has room for 512 tokens.
+        let prompts = [5, 300].map(|len| (0..len).map(|i| i * 7 % 29 + 2).collect::<Vec<u32>>());
+        let answer = |host: &mut SessionRequestHost<'_>, draft: DraftPolicy, tokens: usize| {
+            let before = host.session().backend().stats().clone();
+            let said = with_request(host, |req| {
+                let mut chats = prompts.clone().map(|ids| (req.session("m"), ids));
+                for _ in 0..TOKENS / tokens {
+                    for (s, ids) in &mut chats {
+                        let got = say(model, req, s, &*ids, tokens as u32, draft);
+                        ids.extend(got.unwrap().tokens);
+                    }
+                }
+                chats.map(|(_, ids)| ids)
+            });
+            let now = host.session().backend().stats();
+            let captured = now.cuda_graph_captures - before.cuda_graph_captures;
+            (said, captured, now.cuda_graph_follows - before.cuda_graph_follows)
+        };
+        let (alone, ..) = answer(host, DraftPolicy::Off, TOKENS);
+        for (draft, tokens) in [(DraftPolicy::Off, 1), (DraftPolicy::Auto, 4)] {
+            let (in_turns, captured, followed) = answer(host, draft, tokens);
+            assert_eq!(in_turns, alone);
+            // Steps that read rows of their own aren't captured.
+            if host.is_cuda_host() && std::ptr::eq(model, &NO_ROWS) {
+                assert!(followed > captured, "{captured} captures, {followed} changes");
+            }
+        }
+    });
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn a_node_that_stays_as_it_was_is_noticed() {
+    everywhere(|host, model| {
+        if !host.is_cuda_host() || !std::ptr::eq(model, &NO_ROWS) {
+            return;
+        }
+        let prompt = with_request(host, |req| nearly_full(model, req));
+        host.session_mut().backend_mut().inject_node_left_as_it_was = true;
+        with_request(host, |req| {
+            let mut s = req.session("m");
+            let noticed = say(model, req, &mut s, &prompt, 13, DraftPolicy::Off);
+            let noticed = noticed.unwrap_err().to_string();
+            assert!(noticed.contains("isn't what a new capture gives"), "{noticed}");
+        });
+    });
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn kept_graphs_leave_before_weights_do() {
+    everywhere(|host, model| {
+        if !host.is_cuda_host() || !std::ptr::eq(model, &NO_ROWS) {
+            return;
+        }
+        let prompt: Vec<u32> = (0..20).map(|i| i * 7 % 29 + 2).collect();
+        let answer = |host: &mut SessionRequestHost<'_>| {
+            let said = with_request(host, |req| {
+                let mut s = req.session("m");
+                say(model, req, &mut s, &prompt, 6, DraftPolicy::Off).unwrap().tokens
+            });
+            (said, host.session().backend().stats().clone())
+        };
+        let (want, before) = answer(host);
+        assert!(before.captured_graph_count > 0);
+        // The prompt, which has no graph of its own, lacks memory.
+        let first = crate::exec::graph::NodeId(0);
+        host.session_mut().backend_mut().inject_oom_once_at_node = Some(first);
+        let (said, after) = answer(host);
+        assert_eq!(said, want);
+        assert!(after.cuda_graph_captures > before.cuda_graph_captures);
+        // Weights that had left would have been loaded again.
+        assert_eq!(after.pinned_bytes_uploaded_total, before.pinned_bytes_uploaded_total);
+    });
+}
+
+#[test]
+fn failed_reusable_prefill_publishes_no_prefix_and_disjoint_replacement_restores_state() {
+    let (store, names) = weights();
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let mut host = host_of(&mut session, &store, &names);
+
+    with_request(&mut host, |req| {
+        let a = Tokens::from_ids(&[2, 9, 4]);
+        let b = Tokens::from_ids(&[7, 13, 8]);
+        let invalid = GenerateOptions {
+            max_tokens: 0,
+            grammar: Some(Grammar::json_schema(r#"{"type":"object"}"#)),
+            ..GenerateOptions::default()
+        };
+
+        // 1. Failed `.reusable()` prefill must publish ZERO entries to `LlmPrefixCache`.
+        let mut s_fail = req.session("m").reusable();
+        let err = block_on(req.generate(&mut s_fail, &a, &AVERAGE, &invalid)).unwrap_err();
+        assert!(err.to_string().contains("not valid complete JSON"), "{err}");
+        assert_eq!(block_on(s_fail.snapshot()).unwrap().layer_count(), 0);
+
+        let mut a_ext = a.clone();
+        a_ext.push(&[11]).unwrap();
+        let mut s_after = req.session("m").reusable();
+        let out_after = say(&AVERAGE, req, &mut s_after, Prompt(a_ext.clone()), 0, DraftPolicy::Off).unwrap();
+        assert_eq!(out_after.usage.cached, 0, "failed prefill published a cache entry");
+
+        // Positive control: succeeding prefill of `a` publishes `consumed == 3`, hit by `a_ext`.
+        let mut s_ok = req.session("m").reusable();
+        say(&AVERAGE, req, &mut s_ok, Prompt(a.clone()), 0, DraftPolicy::Off).unwrap();
+        let mut s_hit = req.session("m").reusable();
+        let out_hit = say(&AVERAGE, req, &mut s_hit, Prompt(a_ext.clone()), 0, DraftPolicy::Off).unwrap();
+        assert_eq!(out_hit.usage.cached, 3);
+
+        // 2. Disjoint (`read == 0`) replacement failure restores target + draft bytes & continuation.
+        let mut s = req.session("m");
+        say(&AVERAGE, req, &mut s, Prompt(a.clone()), 0, DraftPolicy::Force(2)).unwrap();
+        let expected = kept(req, &s);
+        let rep_err = block_on(req.generate(&mut s, &b, &AVERAGE, &invalid)).unwrap_err();
+        assert!(rep_err.to_string().contains("not valid complete JSON"), "{rep_err}");
+        assert_eq!((s.tokens(), s.consumed, s.draft_consumed()), (a.ids(), 3, 3));
+        assert!(kept(req, &s) == expected, "disjoint replacement rollback must restore target + draft bytes");
+
+        let resumed = say(&AVERAGE, req, &mut s, Prompt(a_ext.clone()), 4, DraftPolicy::Force(2)).unwrap();
+        let mut fresh = req.session("m");
+        let isolated = say(&AVERAGE, req, &mut fresh, Prompt(a_ext), 4, DraftPolicy::Force(2)).unwrap();
+        assert_eq!(resumed.usage.cached, 3);
+        assert_eq!(resumed.tokens, isolated.tokens);
+    });
+}
+
+#[test]
+fn speculative_repair_fault_filter_lockstep_and_cancel_boundaries_emit_exact_deltas() {
+    let (store, names) = weights();
+    let prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13]);
+    let want = {
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names);
+        with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&AVERAGE, req, &mut s, Prompt(prompt.clone()), 4, DraftPolicy::Off).unwrap().tokens
+        })
+    };
+    assert_eq!(want.len(), 4);
+    let wrong_2 = (want[2] + 1) % 29 + 2;
+
+    // 1. Speculative repair failure (`recurrent_rollback`) emits zero uncommitted TextDeltas or advances.
+    {
+        let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deltas_cb = Arc::clone(&deltas);
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names)
+            .with_text_delta_cb(move |d| {
+                if let Part::Text(t) = &d.part {
+                    deltas_cb.lock().unwrap().push(t.clone());
+                }
+            })
+            .with_speculative_repair_fault("recurrent_rollback");
+        let opts = GenerateOptions {
+            max_tokens: 4,
+            stream: Stream::Parts,
+            draft: DraftPolicy::Force(2),
+            ..GenerateOptions::default()
+        };
+        let (res, len, consumed) = with_request(&mut host, |req| {
+            let mut s = req.session("m").with_diagnostic_draft_rounds(vec![vec![want[1], wrong_2]]);
+            let r = block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts));
+            (r, s.tokens().len(), s.consumed)
+        });
+        assert!(matches!(res, Err(AuthorError::InvalidOp { ref op, .. }) if op.contains("speculative_repair")), "{res:?}");
+        assert_eq!(deltas.lock().unwrap().len(), 1, "zero deltas for uncommitted draft token");
+        assert_eq!((len, consumed), (prompt.len() + 1, prompt.len()));
+    }
+
+    // 2. `LlmLogitFilter` forces lockstep under `Force(2)` + `grammar == None`, and failing
+    //    `commit_token` on token #2 emits zero delta for token #2.
+    {
+        struct Filter {
+            committed: Arc<Mutex<Vec<u32>>>,
+            fail_on_second: bool,
+        }
+        impl LlmLogitFilter for Filter {
+            fn mask_logits(&mut self, _: &mut [f32]) -> AuthorResult<()> {
+                Ok(())
+            }
+            fn commit_token(&mut self, id: u32) -> AuthorResult<()> {
+                let mut g = self.committed.lock().unwrap();
+                if self.fail_on_second && g.len() == 1 {
+                    return Err(AuthorError::InvalidOp { op: "filter::commit".into(), detail: "fail #2".into() });
+                }
+                g.push(id);
+                Ok(())
+            }
+        }
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names).with_logit_filter(Filter {
+            committed: Arc::clone(&committed),
+            fail_on_second: false,
+        });
+        let lock_out = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&AVERAGE, req, &mut s, Prompt(prompt.clone()), 4, DraftPolicy::Force(2)).unwrap()
+        });
+        assert_eq!(lock_out.usage.drafted, 0, "host filter must force lockstep");
+        assert_eq!(lock_out.tokens, want);
+        assert_eq!(*committed.lock().unwrap(), want);
+
+        committed.lock().unwrap().clear();
+        let deltas = Arc::new(AtomicUsize::new(0));
+        let deltas_cb = Arc::clone(&deltas);
+        let mut sess2 = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host2 = host_of(&mut sess2, &store, &names)
+            .with_text_delta_cb(move |_| { deltas_cb.fetch_add(1, Ordering::SeqCst); })
+            .with_logit_filter(Filter { committed: Arc::clone(&committed), fail_on_second: true });
+        let opts = GenerateOptions {
+            max_tokens: 4,
+            stream: Stream::Parts,
+            draft: DraftPolicy::Force(2),
+            ..GenerateOptions::default()
+        };
+        let fail_res = with_request(&mut host2, |req| {
+            let mut s = req.session("m");
+            block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts))
+        });
+        assert!(fail_res.is_err());
+        assert_eq!(committed.lock().unwrap().as_slice(), &[want[0]]);
+        assert_eq!(deltas.load(Ordering::SeqCst), 1, "failed commit_token must emit zero delta for token #2");
+    }
+
+    // 3. Cancel during `mask_logits` discards uncommitted token vs cancel inside callback preserves it.
+    {
+        struct CancelInMask(crate::author::CancelToken);
+        impl LlmLogitFilter for CancelInMask {
+            fn mask_logits(&mut self, _: &mut [f32]) -> AuthorResult<()> {
+                self.0.cancel();
+                Ok(())
+            }
+            fn commit_token(&mut self, _: u32) -> AuthorResult<()> {
+                panic!("commit_token must not be called after cancel in mask_logits");
+            }
+        }
+        let deltas = Arc::new(AtomicUsize::new(0));
+        let deltas_cb = Arc::clone(&deltas);
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let host = host_of(&mut sess, &store, &names)
+            .with_text_delta_cb(move |_| { deltas_cb.fetch_add(1, Ordering::SeqCst); });
+        let cancel = host.cancel_token();
+        let mut host = host.with_logit_filter(CancelInMask(cancel));
+        let opts = GenerateOptions { max_tokens: 4, stream: Stream::Parts, ..GenerateOptions::default() };
+        let out = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts)).unwrap()
+        });
+        assert_eq!((out.stop, out.tokens.len(), deltas.load(Ordering::SeqCst)), (StopReason::Cancelled, 0, 0));
+
+        let mut sess2 = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let host2 = host_of(&mut sess2, &store, &names);
+        let cancel2 = host2.cancel_token();
+        let mut host2 = host2.with_text_delta_cb(move |_| cancel2.cancel());
+        let out2 = with_request(&mut host2, |req| {
+            let mut s = req.session("m");
+            block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts)).unwrap()
+        });
+        assert_eq!((out2.stop, out2.tokens.len()), (StopReason::Cancelled, 1));
+    }
+}
+
+#[test]
+fn multimodal_aba_rebind_weights_and_authority_scope_invalidate_cached_state() {
+    let (store, names) = weights();
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max)
+    };
+
+    // 1. Same-session multimodal `A -> B -> A` invalidates changed media digest despite identical
+    //    token IDs, positions, and kinds (and `max_tokens = 1` keeps `consumed == prompt.len()`).
+    let artifacts: Arc<Mutex<ArtifactStore>> = Arc::default();
+    let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let toks_a = {
+        let mut host = host_of(&mut sess, &store, &names)
+            .with_artifact_store(Arc::clone(&artifacts))
+            .with_capture_prefill_logits(true);
+        let mut toks_a = about_a_picture(&host, 3);
+        let toks_b = about_a_picture(&host, 200);
+        assert_eq!(
+            (toks_a.ids(), toks_a.positions(), toks_a.kinds()),
+            (toks_b.ids(), toks_b.positions(), toks_b.kinds())
+        );
+
+        let run_fresh = |host: &mut SessionRequestHost<'_>, t: &Tokens| -> (Vec<f32>, Vec<u32>) {
+            host.clear_last_prefill_logits();
+            let out = with_request(host, |req| {
+                let mut s = req.session("m");
+                say(&AVERAGE, req, &mut s, Prompt(t.clone()), 1, DraftPolicy::Off).unwrap()
+            });
+            (host.last_prefill_logits().unwrap().to_vec(), out.tokens)
+        };
+        let (fresh_a_logits, fresh_a_toks) = run_fresh(&mut host, &toks_a);
+        let (fresh_b_logits, fresh_b_toks) = run_fresh(&mut host, &toks_b);
+        assert!(max_diff(&fresh_a_logits, &fresh_b_logits) > 1e-4, "distinct images must yield distinct logits");
+
+        let (o1, o2, o3) = with_request(&mut host, |req| {
+            let mut same = req.session("m");
+            let o1 = say(&AVERAGE, req, &mut same, Prompt(toks_a.clone()), 1, DraftPolicy::Off).unwrap();
+            let o2 = say(&AVERAGE, req, &mut same, Prompt(toks_b.clone()), 1, DraftPolicy::Off).unwrap();
+            let o3 = say(&AVERAGE, req, &mut same, Prompt(toks_a.clone()), 1, DraftPolicy::Off).unwrap();
+            (o1, o2, o3)
+        });
+        assert_eq!((&o1.tokens, &o2.tokens, &o3.tokens), (&fresh_a_toks, &fresh_b_toks, &fresh_a_toks));
+        assert!(max_diff(host.last_prefill_logits().unwrap(), &fresh_a_logits) < 1e-5);
+
+        host.clear_last_prefill_logits();
+        with_request(&mut host, |req| {
+            let mut same = req.session("m");
+            say(&AVERAGE, req, &mut same, Prompt(toks_a.clone()), 1, DraftPolicy::Off).unwrap();
+            say(&AVERAGE, req, &mut same, Prompt(toks_b.clone()), 1, DraftPolicy::Off).unwrap();
+        });
+        assert!(max_diff(host.last_prefill_logits().unwrap(), &fresh_b_logits) < 1e-5);
+
+        // 2. `rebind_weights` bumps weights_revision and invalidates `LlmPrefixCache`.
+        toks_a.turn_boundaries = vec![7];
+        let hit_before = with_request(&mut host, |req| {
+            let mut s1 = req.session("m").reusable();
+            assert_eq!(say(&AVERAGE, req, &mut s1, Prompt(toks_a.clone()), 2, DraftPolicy::Off).unwrap().usage.cached, 0);
+            let mut s2 = req.session("m").reusable();
+            say(&AVERAGE, req, &mut s2, Prompt(toks_a.clone()), 2, DraftPolicy::Off).unwrap().usage.cached
+        });
+        assert!(hit_before >= 7);
+        toks_a
+    };
+    let (store2, _) = weights();
+    sess.rebind_weights(Arc::clone(&store2));
+    {
+        let mut host2 = host_of(&mut sess, &store2, &names).with_artifact_store(artifacts);
+        let after_rebind = with_request(&mut host2, |req| {
+            let mut s = req.session("m").reusable();
+            say(&AVERAGE, req, &mut s, Prompt(toks_a), 2, DraftPolicy::Off).unwrap().usage.cached
+        });
+        assert_eq!(after_rebind, 0, "rebind_weights must invalidate LlmPrefixCache");
+    }
+
+    // 3. Authority-scoped `LlmPrefixCache` isolates `proj-a` -> `proj-b` (`cached == 0`) & forgets cleanly.
+    let mut sess_scope = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let mut prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13, 8, 15, 10]);
+    prompt.turn_boundaries = vec![7];
+    let run_scoped = |sess: &mut AuthorSession, scope: &str| -> u32 {
+        let mut h = host_of(sess, &store, &names).with_authority_scope(Some(scope.to_owned()));
+        with_request(&mut h, |req| {
+            let mut s = req.session("m").reusable();
+            say(&AVERAGE, req, &mut s, Prompt(prompt.clone()), 2, DraftPolicy::Off).unwrap().usage.cached
+        })
+    };
+    assert_eq!(run_scoped(&mut sess_scope, "proj-a"), 0);
+    assert!(run_scoped(&mut sess_scope, "proj-a") >= 7);
+    assert_eq!(run_scoped(&mut sess_scope, "proj-b"), 0, "proj-b must not reuse proj-a prefix");
+    assert!(sess_scope.forget_llm_prefix_scope("proj-a") >= 1);
+    assert!(run_scoped(&mut sess_scope, "proj-b") >= 7, "forgetting proj-a preserves proj-b");
+    assert_eq!(run_scoped(&mut sess_scope, "proj-a"), 0, "proj-a misses after forget");
+}
+
+#[test]
+fn upfront_unsupported_grammar_midflight_streaming_and_unconstrained_capacity_stop() {
+    let (store, names) = weights();
+    let prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13]);
+
+    // 1. Upfront refusal of `Grammar::Regex` / `Grammar::Lark` before prefill (zero recordings).
+    for bad in [Grammar::Regex("[0-9]+".into()), Grammar::Lark("start: /[a-z]+/".into())] {
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names);
+        let opts = GenerateOptions { max_tokens: 4, grammar: Some(bad), ..GenerateOptions::default() };
+        let (res, consumed) = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            let r = block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts));
+            (r, s.consumed)
+        });
+        assert!(matches!(res, Err(AuthorError::Unsupported { .. })), "{res:?}");
+        assert_eq!((consumed, host.llm_stats().graph_recordings), (0, 0));
+    }
+
+    // 2. `Generating::next_event()` delivers committed visible first delta before completion.
+    {
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names);
+        let opts = GenerateOptions {
+            max_tokens: 6,
+            stream: Stream::Parts,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let (first, unfinished, out) = with_request(&mut host, |req| {
+            let cancel = req.cancel_token();
+            let mut s = req.session("m");
+            let mut generating = req.generate(&mut s, &prompt, &AVERAGE, &opts);
+            let first = generating.next_event().expect("first committed visible delta");
+            let unfinished = !generating.is_finished();
+            cancel.cancel();
+            (first, unfinished, block_on(generating).unwrap())
+        });
+        assert!(matches!(&first.part, Part::Text(t) if !t.is_empty()), "{first:?}");
+        assert!(unfinished, "generation must still be in flight when first delta arrives");
+        assert_eq!((out.stop, out.tokens.len()), (StopReason::Cancelled, 1));
+    }
+
+    // 3. Unconstrained `kv_growth_oom` returns `StopReason::Capacity { retryable: true }` preserving partial tokens.
+    {
+        struct SuppressEos;
+        impl LlmLogitFilter for SuppressEos {
+            fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()> {
+                logits[1] = f32::NEG_INFINITY;
+                Ok(())
+            }
+            fn commit_token(&mut self, _: u32) -> AuthorResult<()> {
+                Ok(())
+            }
+        }
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names)
+            .with_logit_filter(SuppressEos)
+            .with_speculative_repair_fault("kv_growth_oom");
+        let long_prompt = Tokens::from_ids(&words(253));
+        let out = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&AVERAGE, req, &mut s, Prompt(long_prompt), 16, DraftPolicy::Off).unwrap()
+        });
+        assert!(matches!(out.stop, StopReason::Capacity { retryable: true, .. }), "{:?}", out.stop);
+        assert!(!out.tokens.is_empty() && out.tokens.len() < 16, "got {} tokens", out.tokens.len());
+    }
 }

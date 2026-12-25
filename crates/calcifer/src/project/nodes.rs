@@ -24,14 +24,14 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Folder, Lock},
-    format::{self, Doc, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
+    format::{self, Doc, ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
     graph::name_key,
     written::{Boxed, Written},
 };
 use crate::api::{Api, Refusal};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 11] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const OWN: [&str; 12] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]
@@ -43,6 +43,7 @@ pub(super) struct View {
     pub kind: String,
     /// Semantic asset category (`character`, `prop`, `environment`), when tagged.
     pub asset_type: Option<String>,
+    pub video_timeline: Option<Value>,
     /// Its tool as its box writes it.
     pub tool: Option<String>,
     pub description: String,
@@ -89,6 +90,7 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
         name: boxed.name.clone(),
         id: boxed.id.clone(),
         kind: node::kind_of(media, plain.as_deref()).to_owned(),
+        video_timeline: held.get(VIDEO_TIMELINE).cloned(),
         asset_type: format::asset_type(held.get(ASSET_TYPE)).ok().flatten().map(str::to_owned),
         text: (media == TEXT && tool.is_none()).then(|| text(TEXT).unwrap_or_default()),
         tool,
@@ -242,6 +244,9 @@ fn shown<'a>(takes: &'a [Take<'a>], approved: Option<u32>, which: Shown) -> (Vec
 fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&Tool>, takes: &[Take<'_>], which: Shown, rev: &str, full: bool) -> (Value, usize) {
     let mut node = Map::new();
     node.insert("kind".to_owned(), json!(view.kind));
+    if let Some(plan) = &view.video_timeline {
+        node.insert(VIDEO_TIMELINE.to_owned(), plan.clone());
+    }
     if let Some(asset_type) = &view.asset_type {
         node.insert(ASSET_TYPE.to_owned(), json!(asset_type));
     }
@@ -467,7 +472,7 @@ mod tests {
         super::super::db::create(&path, &stored, &[], &[]).unwrap();
         let reopened = super::super::db::open(&path).unwrap();
         let loaded = super::super::db::load(&reopened, &path).unwrap();
-        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), run: Some(41), queued: false, asked: None, after: None }];
+        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), run: Some(41), queued: false, asked: None, after: None, character_look: None }];
         let rows = takes("shot", &loaded.lock, dir.path(), &going);
         assert_eq!(rows.len(), 1);
         let (selected, _) = shown(&rows, None, Shown::One(3));
@@ -534,7 +539,7 @@ mod tests {
             seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
         });
         let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
-        let pending = [TakeNow { id: "later".to_owned(), run: Some(99), queued: false, asked: None, after: None }];
+        let pending = [TakeNow { id: "later".to_owned(), run: Some(99), queued: false, asked: None, after: None, character_look: None }];
         let rows = takes("shot", &loaded, FsPath::new("project"), &pending);
         let summary = rows[0].value(false);
         assert_eq!(summary["availability"], "missing");

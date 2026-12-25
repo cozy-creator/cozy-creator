@@ -1,6 +1,6 @@
 //! Pure typed `#[entrypoint]` + `req.sample` implementation of FLUX.3 Image Klein (`_/flux.3-klein`):
-//! ZERO raw request JSON, ZERO double-parsing, ZERO `resolved_slot_configs` round-trip, ZERO
-//! `ModelPlugin`/`ModelSession`, and ONE immutable resolved layout shared by admission & execution
+//! ZERO raw request JSON, ZERO double-parsing, ZERO `resolved_slot_configs` round-trip,
+//! and ONE immutable resolved layout shared by admission & execution
 //! (`Owner decision 2026-12-22`, `cr-455`, `GEMINI-NEXT-11` §6).
 
 #![forbid(unsafe_code)]
@@ -34,11 +34,12 @@ use strassen_model::diffusion::{
 use strassen_model::media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
-    BinaryPacketReader, BinaryPacketWriter, BoundaryWirePolicy, CustomSlotMountFn,
-    EntrypointPrepareHints, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
-    ImageDitRequestInput, ImageDitResolvedLayout, ModelError, PrepareMeta, TextEncodeRequest,
-    TypedEntrypointPackage, TypedPrepareCtx, active_primary_edit_frame, image_dit_package,
-    plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
+    BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, FlowOutpaintHost,
+    ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
+    ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
+    TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
+    active_primary_edit_frame, checked_grid_area, image_dit_package, plan_image_dit_geometry,
+    preserve_outpaint_rgba8, resolve_prepared_or, validate_ref_grids_tokens,
 };
 
 use crate::config::{
@@ -215,19 +216,10 @@ async fn encode_klein_prompt<'r>(
     Ok((encoded.hidden, seq))
 }
 
-const KLEIN_STEP_CHECKPOINT_VERSION: u32 = 1;
+const KLEIN_CHECKPOINT_KIND: &str = "flux.3-klein";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct KleinTensorMeta {
-    shape: Vec<usize>,
-    dtype: DType,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct KleinStepCheckpointMeta {
-    version: u32,
-    next_step: usize,
-    total_steps: usize,
+struct KleinResumeMeta {
     seed: u64,
     rows: u32,
     cols: u32,
@@ -235,196 +227,83 @@ struct KleinStepCheckpointMeta {
     neg_seq: Option<usize>,
     ref_grids: Vec<(u32, u32)>,
     has_start_latent: bool,
-    has_outpaint_mask: bool,
-    edit_source_dims: Option<(usize, usize, usize)>,
-    latent: KleinTensorMeta,
-    pos_embeds: KleinTensorMeta,
-    neg_embeds: Option<KleinTensorMeta>,
-    ref_latents: Option<KleinTensorMeta>,
-    blend_z_orig: Option<KleinTensorMeta>,
-    blend_eps0: Option<KleinTensorMeta>,
-    blend_keep: Option<KleinTensorMeta>,
 }
 
-struct KleinStepCheckpoint {
-    meta: KleinStepCheckpointMeta,
+struct KleinResumeState {
+    next_step: usize,
+    meta: KleinResumeMeta,
     latent: HostTensor,
     pos_embeds: HostTensor,
     neg_embeds: Option<HostTensor>,
     ref_latents: Option<HostTensor>,
-    latent_blend: Option<(HostTensor, HostTensor, HostTensor)>,
+    latent_blend: Option<FlowOutpaintHost>,
     outpaint_mask: Option<Vec<u8>>,
     edit_source: Option<SourceImage>,
 }
 
-fn klein_tensor_meta(t: &HostTensor) -> KleinTensorMeta {
-    KleinTensorMeta {
-        shape: t.shape().to_vec(),
-        dtype: t.dtype(),
-    }
-}
-
-fn read_host_tensor_blob(
-    r: &mut BinaryPacketReader<'_>,
-    meta: &KleinTensorMeta,
-) -> Result<HostTensor> {
-    let bytes = r.next_bytes().map_err(|e| AuthorError::InvalidOp {
-        op: "unpack_klein_step_checkpoint".into(),
-        detail: e.to_string(),
-    })?;
-    HostTensor::from_raw(TensorDesc::contiguous(meta.shape.clone(), meta.dtype), bytes.to_vec())
-}
-
 #[allow(clippy::too_many_arguments)]
-fn pack_klein_step_checkpoint(
-    next_step: usize,
-    total_steps: usize,
-    seed: u64,
+fn decode_klein_resume_checkpoint(
+    raw: &[u8],
+    layout: &KleinResolvedLayout,
+    cfg: &Flux3KleinConfig,
     rows: u32,
     cols: u32,
-    pos_seq: usize,
-    neg_seq: Option<usize>,
-    ref_grids: &[(u32, u32)],
-    has_start_latent: bool,
-    latent: &HostTensor,
-    pos_embeds: &HostTensor,
-    neg_embeds: Option<&HostTensor>,
-    ref_latents: Option<&HostTensor>,
-    latent_blend: Option<&(HostTensor, HostTensor, HostTensor)>,
-    outpaint_mask: Option<&[u8]>,
-    edit_source: Option<&SourceImage>,
-) -> Result<Vec<u8>> {
-    let meta = KleinStepCheckpointMeta {
-        version: KLEIN_STEP_CHECKPOINT_VERSION,
-        next_step,
-        total_steps,
-        seed,
-        rows,
-        cols,
-        pos_seq,
-        neg_seq,
-        ref_grids: ref_grids.to_vec(),
-        has_start_latent,
-        has_outpaint_mask: outpaint_mask.is_some(),
-        edit_source_dims: edit_source.map(|s| (s.width, s.height, s.channels)),
-        latent: klein_tensor_meta(latent),
-        pos_embeds: klein_tensor_meta(pos_embeds),
-        neg_embeds: neg_embeds.map(klein_tensor_meta),
-        ref_latents: ref_latents.map(klein_tensor_meta),
-        blend_z_orig: latent_blend.map(|(z, _, _)| klein_tensor_meta(z)),
-        blend_eps0: latent_blend.map(|(_, e, _)| klein_tensor_meta(e)),
-        blend_keep: latent_blend.map(|(_, _, k)| klein_tensor_meta(k)),
-    };
-    let mut w = BinaryPacketWriter::new(&meta).map_err(|e| AuthorError::InvalidOp {
-        op: "pack_klein_step_checkpoint".into(),
-        detail: e.to_string(),
-    })?;
-    w.push_bytes(latent.bytes());
-    w.push_bytes(pos_embeds.bytes());
-    if let Some(neg) = neg_embeds {
-        w.push_bytes(neg.bytes());
-    }
-    if let Some(rl) = ref_latents {
-        w.push_bytes(rl.bytes());
-    }
-    if let Some((z0, eps0, kw)) = latent_blend {
-        w.push_bytes(z0.bytes());
-        w.push_bytes(eps0.bytes());
-        w.push_bytes(kw.bytes());
-    }
-    if let Some(mask) = outpaint_mask {
-        w.push_bytes(mask);
-    }
-    if let Some(src) = edit_source {
-        w.push_bytes(&src.pixels);
-    }
-    Ok(w.finish())
-}
-
-fn unpack_klein_step_checkpoint(raw: &[u8]) -> Result<KleinStepCheckpoint> {
-    let (meta, mut r) = BinaryPacketReader::open::<KleinStepCheckpointMeta>(raw).map_err(|e| {
-        AuthorError::InvalidOp {
-            op: "unpack_klein_step_checkpoint".into(),
-            detail: e.to_string(),
-        }
-    })?;
-    if meta.version != KLEIN_STEP_CHECKPOINT_VERSION {
-        return Err(AuthorError::InvalidOp {
-            op: "unpack_klein_step_checkpoint".into(),
-            detail: format!("unsupported checkpoint version {}", meta.version),
+    expected_has_start_latent: bool,
+    expected_ref_count: usize,
+    expected_steps: usize,
+) -> Result<KleinResumeState> {
+    let op = "flux3_klein::resume_checkpoint";
+    let mut ckpt =
+        StepCheckpointReader::<KleinResumeMeta>::open(raw, KLEIN_CHECKPOINT_KIND, expected_steps)?;
+    if (ckpt.meta.rows, ckpt.meta.cols) != (rows, cols) {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!("checkpoint grid {}x{} != request grid {rows}x{cols}", ckpt.meta.rows, ckpt.meta.cols),
         });
     }
-    let latent = read_host_tensor_blob(&mut r, &meta.latent)?;
-    let pos_embeds = read_host_tensor_blob(&mut r, &meta.pos_embeds)?;
-    let neg_embeds = match meta.neg_embeds.as_ref() {
-        Some(tm) => Some(read_host_tensor_blob(&mut r, tm)?),
-        None => None,
-    };
-    let ref_latents = match meta.ref_latents.as_ref() {
-        Some(tm) => Some(read_host_tensor_blob(&mut r, tm)?),
-        None => None,
-    };
-    let latent_blend = match (
-        meta.blend_z_orig.as_ref(),
-        meta.blend_eps0.as_ref(),
-        meta.blend_keep.as_ref(),
-    ) {
-        (Some(zm), Some(em), Some(km)) => Some((
-            read_host_tensor_blob(&mut r, zm)?,
-            read_host_tensor_blob(&mut r, em)?,
-            read_host_tensor_blob(&mut r, km)?,
-        )),
-        (None, None, None) => None,
+    if ckpt.meta.seed != layout.seed || ckpt.meta.has_start_latent != expected_has_start_latent {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: format!(
+                "checkpoint seed/start_latent ({}, {}) != request ({}, {expected_has_start_latent})",
+                ckpt.meta.seed, ckpt.meta.has_start_latent, layout.seed
+            ),
+        });
+    }
+    let total_ref_tokens = validate_ref_grids_tokens(
+        &ckpt.meta.ref_grids, expected_ref_count, FLUX3_MAX_REFERENCES, 1, 1, op,
+    )?;
+    let img_tokens = checked_grid_area(rows, cols, op)?;
+    let (pos_seq_exp, neg_seq_exp) = (ckpt.meta.pos_seq, ckpt.meta.neg_seq);
+    let latent = ckpt.take_host_tensor("latent", &[img_tokens, cfg.in_channels], TensorDtypeCheck::Exact(DType::F32))?;
+    let (pos_embeds, _) = ckpt.take_seq_host_tensor(
+        "pos_embeds", cfg.joint_attention_dim, Some(pos_seq_exp), Some(FLUX3_MAX_TEXT_TOKENS), TensorDtypeCheck::AnyFloat,
+    )?;
+    let expect_neg = !cfg.flow_map && layout.guidance_scale > 1.0;
+    let neg_embeds = match (expect_neg, neg_seq_exp) {
+        (true, Some(n_seq)) => Some(
+            ckpt.take_seq_host_tensor(
+                "neg_embeds", cfg.joint_attention_dim, Some(n_seq), Some(FLUX3_MAX_TEXT_TOKENS), TensorDtypeCheck::AnyFloat,
+            )?
+            .0,
+        ),
+        (false, None) => None,
         _ => {
             return Err(AuthorError::InvalidOp {
-                op: "unpack_klein_step_checkpoint".into(),
-                detail: "incomplete outpaint latent_blend checkpoint metadata".into(),
+                op: op.into(),
+                detail: format!("inconsistent neg_seq {neg_seq_exp:?} for expect_neg={expect_neg}"),
             });
         }
     };
-    let outpaint_mask = if meta.has_outpaint_mask {
-        Some(
-            r.next_bytes()
-                .map_err(|e| AuthorError::InvalidOp {
-                    op: "unpack_klein_step_checkpoint".into(),
-                    detail: e.to_string(),
-                })?
-                .to_vec(),
-        )
-    } else {
-        None
-    };
-    let edit_source = if let Some((width, height, channels)) = meta.edit_source_dims {
-        let pixels = r
-            .next_bytes()
-            .map_err(|e| AuthorError::InvalidOp {
-                op: "unpack_klein_step_checkpoint".into(),
-                detail: e.to_string(),
-            })?
-            .to_vec();
-        Some(SourceImage {
-            width,
-            height,
-            channels,
-            pixels,
-        })
-    } else {
-        None
-    };
-    r.finish().map_err(|e| AuthorError::InvalidOp {
-        op: "unpack_klein_step_checkpoint".into(),
-        detail: e.to_string(),
-    })?;
-    Ok(KleinStepCheckpoint {
-        meta,
-        latent,
-        pos_embeds,
-        neg_embeds,
-        ref_latents,
-        latent_blend,
-        outpaint_mask,
-        edit_source,
-    })
+    let ref_latents = (total_ref_tokens > 0)
+        .then(|| ckpt.take_host_tensor("ref_latents", &[total_ref_tokens, cfg.in_channels], TensorDtypeCheck::AnyFloat))
+        .transpose()?;
+    let allow_outpaint = !layout.upscale && !layout.references.is_empty() && layout.edit_frame.is_some();
+    let latent_blend = ckpt.take_flow_outpaint_host(img_tokens, cfg.in_channels, allow_outpaint)?;
+    let (outpaint_mask, edit_source) = ckpt.take_outpaint_artifacts(layout.width, layout.height, allow_outpaint)?;
+    let next_step = ckpt.next_step;
+    let meta = ckpt.finish()?;
+    Ok(KleinResumeState { next_step, meta, latent, pos_embeds, neg_embeds, ref_latents, latent_blend, outpaint_mask, edit_source })
 }
 
 async fn run_klein_entrypoint<'r>(
@@ -437,12 +316,38 @@ async fn run_klein_entrypoint<'r>(
     let patch_px = vae_cfg.patch_px();
     let (rows, cols) = (layout.height / patch_px, layout.width / patch_px);
     let img_tokens = (rows as usize) * (cols as usize);
+    let is_single_upscale_canvas =
+        layout.upscale && layout.references.is_empty() && layout.init_artifact_id.is_some();
+    let total_cond_refs = layout.references.len() + usize::from(is_single_upscale_canvas);
+    let has_start_latent = layout.init_artifact_id.is_some() && layout.denoise < 1.0;
+
+    // Precompute deterministic flow schedule & sinusoidal timestep tables (shared by fresh + resume).
+    let mut sampler = Sampler::new(
+        SamplerKind::Euler,
+        Grid::flow_match_shifted(layout.steps.max(1), FLUX3_ALPHA)?,
+        PredictionKind::Velocity,
+    )?;
+    if has_start_latent {
+        sampler = sampler.truncated(Truncation::InsertSigma(layout.denoise as f32))?;
+    }
+    let steps_vec: Vec<StepInfo> = sampler.steps().collect();
+    let t_sins: Vec<_> = steps_vec
+        .iter()
+        .map(|st| timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels))
+        .collect::<Result<_>>()?;
+    sampler = sampler.with_tensor_table("t_sin", t_sins)?;
+    if cfg.flow_map {
+        let t_tgts: Vec<_> = steps_vec
+            .iter()
+            .map(|st| timestep_sinusoidal_host_tensor(st.sigma_next(), cfg.timestep_channels))
+            .collect::<Result<_>>()?;
+        sampler = sampler.with_tensor_table("t_target_sin", t_tgts)?;
+    }
 
     // Resume fast path (`cr-497`): when `Invoke.resume_checkpoint` is present, skip Qwen3-VL
     // text encoding and AutoencoderKLFlux2 reference/init VAE encoding completely!
     let (
         start_step,
-        has_start_latent,
         init_f32,
         pos_embeds,
         pos_seq,
@@ -454,58 +359,21 @@ async fn run_klein_entrypoint<'r>(
         raw_edit_source,
         sampler,
     ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
-        let ckpt = unpack_klein_step_checkpoint(&resume_bytes)?;
-        if ckpt.meta.rows != rows || ckpt.meta.cols != cols {
-            return Err(AuthorError::InvalidShape {
-                op: "flux3_klein::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint grid {}x{} != request grid {rows}x{cols}",
-                    ckpt.meta.rows, ckpt.meta.cols
-                ),
-            });
-        }
-        let mut sampler = Sampler::new(
-            SamplerKind::Euler,
-            Grid::flow_match_shifted(layout.steps.max(1), FLUX3_ALPHA)?,
-            PredictionKind::Velocity,
+        let ckpt = decode_klein_resume_checkpoint(
+            &resume_bytes,
+            layout,
+            &cfg,
+            rows,
+            cols,
+            has_start_latent,
+            total_cond_refs,
+            sampler.num_steps(),
         )?;
-        if ckpt.meta.has_start_latent {
-            sampler = sampler.truncated(Truncation::InsertSigma(layout.denoise as f32))?;
-        }
-        if ckpt.meta.total_steps != sampler.num_steps() {
-            return Err(AuthorError::InvalidOp {
-                op: "flux3_klein::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint total_steps {} != sampler num_steps {}",
-                    ckpt.meta.total_steps,
-                    sampler.num_steps()
-                ),
-            });
-        }
-        let steps_vec: Vec<StepInfo> = sampler.steps().collect();
-        let t_sins: Vec<_> = steps_vec
-            .iter()
-            .map(|st| timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels))
-            .collect::<Result<_>>()?;
-        sampler = sampler.with_tensor_table("t_sin", t_sins)?;
-        if cfg.flow_map {
-            let t_tgts: Vec<_> = steps_vec
-                .iter()
-                .map(|st| timestep_sinusoidal_host_tensor(st.sigma_next(), cfg.timestep_channels))
-                .collect::<Result<_>>()?;
-            sampler = sampler.with_tensor_table("t_target_sin", t_tgts)?;
-        }
         let init_f32 = req.import(ckpt.latent).await?;
         let pos_embeds = req.import(ckpt.pos_embeds).await?;
         let neg_pair = match (ckpt.neg_embeds, ckpt.meta.neg_seq) {
             (Some(neg_ht), Some(n_seq)) => Some((req.import(neg_ht).await?, n_seq)),
-            (None, None) => None,
-            _ => {
-                return Err(AuthorError::InvalidOp {
-                    op: "flux3_klein::resume_checkpoint".into(),
-                    detail: "inconsistent neg_embeds/neg_seq in checkpoint".into(),
-                });
-            }
+            _ => None,
         };
         let ref_latents = match ckpt.ref_latents {
             Some(rl_ht) => Some(req.import(rl_ht).await?),
@@ -523,8 +391,7 @@ async fn run_klein_entrypoint<'r>(
             None => None,
         };
         (
-            ckpt.meta.next_step,
-            ckpt.meta.has_start_latent,
+            ckpt.next_step,
             init_f32,
             pos_embeds,
             ckpt.meta.pos_seq,
@@ -552,9 +419,6 @@ async fn run_klein_entrypoint<'r>(
         };
 
         // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
-        let is_single_upscale_canvas =
-            layout.upscale && layout.references.is_empty() && layout.init_artifact_id.is_some();
-        let total_cond_refs = layout.references.len() + usize::from(is_single_upscale_canvas);
         let prep_refs = prepare_staged_image_references(
             req,
             layout,
@@ -617,31 +481,8 @@ async fn run_klein_entrypoint<'r>(
         }
 
         let ref_latents = concat_optional_tensors(req, ref_tensors, 0).await?;
-        let has_start_latent = start_latent.is_some();
 
-        // 3. Sampler with precomputed sinusoidal timestep tensor tables (0 B H2D per step).
-        let mut sampler = Sampler::new(
-            SamplerKind::Euler,
-            Grid::flow_match_shifted(layout.steps.max(1), FLUX3_ALPHA)?,
-            PredictionKind::Velocity,
-        )?;
-        if has_start_latent {
-            sampler = sampler.truncated(Truncation::InsertSigma(layout.denoise as f32))?;
-        }
-        let steps_vec: Vec<StepInfo> = sampler.steps().collect();
-        let t_sins: Vec<_> = steps_vec
-            .iter()
-            .map(|st| timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels))
-            .collect::<Result<_>>()?;
-        sampler = sampler.with_tensor_table("t_sin", t_sins)?;
-        if cfg.flow_map {
-            let t_tgts: Vec<_> = steps_vec
-                .iter()
-                .map(|st| timestep_sinusoidal_host_tensor(st.sigma_next(), cfg.timestep_channels))
-                .collect::<Result<_>>()?;
-            sampler = sampler.with_tensor_table("t_target_sin", t_tgts)?;
-        }
-
+        // 3. Initial FP32 latent noise & rectified-flow early-step outpaint clamping.
         let ref_digests = layout.ref_digests(true, true);
         let s0 = sampler.sigmas()[0];
         let init_f32 = match start_latent.as_ref() {
@@ -670,7 +511,6 @@ async fn run_klein_entrypoint<'r>(
             ))?,
         };
 
-        // Rectified-flow early-step latent outpaint clamping (`FLUX3_KLEIN_OUTPAINT_BLEND`).
         let (sampler, latent_blend) = if !layout.upscale
             && FLUX3_KLEIN_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
             && let Some(rect) = prep_refs.overlap_tok_rect
@@ -687,7 +527,6 @@ async fn run_klein_entrypoint<'r>(
 
         (
             0usize,
-            has_start_latent,
             init_f32,
             pos_embeds,
             pos_seq,
@@ -818,47 +657,23 @@ async fn run_klein_entrypoint<'r>(
                     detail: "paused sampler returned empty state_tensors".into(),
                 }
             })?;
-            let latent_ht = req.readback(&cur_lat_t).await?;
-            let pos_ht = req.readback(&pos_embeds).await?;
-            let neg_ht = match neg_pair.as_ref() {
-                Some((nt, _)) => Some(req.readback(nt).await?),
-                None => None,
-            };
-            let ref_ht = match ref_latents.as_ref() {
-                Some(rt) => Some(req.readback(rt).await?),
-                None => None,
-            };
-            let blend_ht = match latent_blend.as_ref() {
-                Some((z0, eps0, kw)) => Some((
-                    req.readback(z0).await?,
-                    req.readback(eps0).await?,
-                    req.readback(kw).await?,
-                )),
-                None => None,
-            };
-            let bytes = pack_klein_step_checkpoint(
-                next_step,
-                total_steps,
-                layout.seed,
+            let meta = KleinResumeMeta {
+                seed: layout.seed,
                 rows,
                 cols,
                 pos_seq,
-                neg_pair.as_ref().map(|(_, s)| *s),
-                &ref_grids,
+                neg_seq: neg_pair.as_ref().map(|(_, s)| *s),
+                ref_grids,
                 has_start_latent,
-                &latent_ht,
-                &pos_ht,
-                neg_ht.as_ref(),
-                ref_ht.as_ref(),
-                blend_ht.as_ref(),
-                outpaint_mask.as_deref(),
-                raw_edit_source.as_ref(),
-            )?;
-            req.finish_paused(&bytes, next_step, total_steps)?;
-            return Err(AuthorError::InvalidOp {
-                op: "flux3_klein::pause".into(),
-                detail: "finish_paused unexpectedly returned Ok".into(),
-            });
+            };
+            let mut w = StepCheckpointWriter::new(KLEIN_CHECKPOINT_KIND, next_step, total_steps, meta);
+            w.push_tensor(req, "latent", &cur_lat_t).await?;
+            w.push_tensor(req, "pos_embeds", &pos_embeds).await?;
+            w.push_opt_tensor(req, "neg_embeds", neg_pair.as_ref().map(|(t, _)| t)).await?;
+            w.push_opt_tensor(req, "ref_latents", ref_latents.as_ref()).await?;
+            w.push_flow_outpaint(req, latent_blend.as_ref()).await?;
+            w.push_outpaint_artifacts(outpaint_mask.as_deref(), raw_edit_source.as_ref())?;
+            match w.finish_paused(req)? {}
         }
     };
     req.tap("latent.final", &final_latent)?;
@@ -873,13 +688,13 @@ async fn run_klein_entrypoint<'r>(
     let rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    let rgba_full = if layout.upscale {
-        rgba_full
-    } else {
+    let rgba_full = if !layout.upscale && !layout.references.is_empty() && layout.edit_frame.is_some() {
         preserve_outpaint_rgba8(
             rgba_full, layout.width, layout.height, outpaint_mask.as_deref(),
             raw_edit_source.as_ref(), "flux3_klein::edit_preserve",
         )?
+    } else {
+        rgba_full
     };
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
@@ -1822,34 +1637,58 @@ mod tests {
 
     #[test]
     fn klein_step_checkpoint_roundtrips_t2i_and_full_cfg_ref_outpaint() {
+        let mut tiny_cfg = Flux3KleinConfig::base();
+        tiny_cfg.in_channels = 4;
+        tiny_cfg.joint_attention_dim = 4;
+
+        let make_layout = |seed: u64, guidance: f32, upscale: bool| {
+            let mut l = package()
+                .prepare_invocation(
+                    "generate",
+                    json!({"prompt": "fox", "width": 64, "height": 64, "seed": seed, "guidance": guidance}),
+                    &PrepareMeta::default(),
+                    None,
+                )
+                .unwrap()
+                .prepared_state::<KleinResolvedLayout>()
+                .unwrap()
+                .as_ref()
+                .clone();
+            l.width = 2;
+            l.height = 2;
+            l.upscale = upscale;
+            l
+        };
+
         let latent = HostTensor::from_f32(&[0.25_f32, -0.5, 1.5, -2.0, 0.1, 0.2, 0.3, 0.4], [2, 4])
             .unwrap();
         let pos = HostTensor::from_f32_as(&[1.0_f32; 12], [3, 4], DType::Bf16).unwrap();
 
         // 1. Minimal T2I checkpoint (no CFG neg, no refs, no outpaint).
-        let raw_t2i = pack_klein_step_checkpoint(
+        let mut w_t2i = StepCheckpointWriter::new(
+            KLEIN_CHECKPOINT_KIND,
             2,
             8,
-            42,
-            2,
-            1,
-            3,
-            None,
-            &[],
-            false,
-            &latent,
-            &pos,
-            None,
-            None,
-            None,
-            None,
-            None,
+            KleinResumeMeta {
+                seed: 42,
+                rows: 2,
+                cols: 1,
+                pos_seq: 3,
+                neg_seq: None,
+                ref_grids: vec![],
+                has_start_latent: false,
+            },
+        );
+        w_t2i.push_host_tensor("latent", latent.clone()).unwrap();
+        w_t2i.push_host_tensor("pos_embeds", pos.clone()).unwrap();
+        let raw_t2i = w_t2i.finish().unwrap();
+
+        let t2i_layout = make_layout(42, 1.0, false);
+        let dec_t2i = decode_klein_resume_checkpoint(
+            &raw_t2i, &t2i_layout, &tiny_cfg, 2, 1, false, 0, 8,
         )
         .unwrap();
-        let dec_t2i = unpack_klein_step_checkpoint(&raw_t2i).unwrap();
-        assert_eq!(dec_t2i.meta.next_step, 2);
-        assert_eq!(dec_t2i.meta.total_steps, 8);
-        assert_eq!(dec_t2i.meta.seed, 42);
+        assert_eq!((dec_t2i.next_step, dec_t2i.meta.seed), (2, 42));
         assert_eq!((dec_t2i.meta.rows, dec_t2i.meta.cols), (2, 1));
         assert!(!dec_t2i.meta.has_start_latent);
         assert_eq!(dec_t2i.latent, latent);
@@ -1869,28 +1708,61 @@ mod tests {
         let mask = vec![255u8, 0, 128, 255];
         let edit_src = SourceImage::rgba8(2, 2, vec![10u8; 16]).unwrap();
 
-        let raw_full = pack_klein_step_checkpoint(
+        let mut w_full = StepCheckpointWriter::new(
+            KLEIN_CHECKPOINT_KIND,
             5,
             20,
-            99,
-            2,
-            1,
-            3,
-            Some(2),
-            &[(2, 1), (2, 1)],
-            true,
-            &latent,
-            &pos,
-            Some(&neg),
-            Some(&refs),
-            Some(&(z0.clone(), eps0.clone(), kw.clone())),
-            Some(&mask),
-            Some(&edit_src),
+            KleinResumeMeta {
+                seed: 99,
+                rows: 2,
+                cols: 1,
+                pos_seq: 3,
+                neg_seq: Some(2),
+                ref_grids: vec![(2, 1), (2, 1)],
+                has_start_latent: true,
+            },
+        );
+        w_full.push_host_tensor("latent", latent.clone()).unwrap();
+        w_full.push_host_tensor("pos_embeds", pos.clone()).unwrap();
+        w_full.push_host_tensor("neg_embeds", neg.clone()).unwrap();
+        w_full.push_host_tensor("ref_latents", refs.clone()).unwrap();
+        w_full
+            .push_flow_outpaint_host(Some((z0.clone(), eps0.clone(), kw.clone())))
+            .unwrap();
+        w_full
+            .push_outpaint_artifacts(Some(&mask), Some(&edit_src))
+            .unwrap();
+        let raw_full = w_full.finish().unwrap();
+
+        let mut cfg_layout = package()
+            .prepare_invocation(
+                "generate",
+                json!({
+                    "prompt": {
+                        "text": "extend <r0> with <r1>",
+                        "references": { "r0": "img0", "r1": "img1" }
+                    },
+                    "width": 64,
+                    "height": 64,
+                    "seed": 99,
+                    "guidance": 4.0,
+                    "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+                }),
+                &PrepareMeta::default(),
+                None,
+            )
+            .unwrap()
+            .prepared_state::<KleinResolvedLayout>()
+            .unwrap()
+            .as_ref()
+            .clone();
+        cfg_layout.width = 2;
+        cfg_layout.height = 2;
+        let dec_full = decode_klein_resume_checkpoint(
+            &raw_full, &cfg_layout, &tiny_cfg, 2, 1, true, 2, 20,
         )
         .unwrap();
-        let dec_full = unpack_klein_step_checkpoint(&raw_full).unwrap();
-        assert_eq!(dec_full.meta.next_step, 5);
-        assert_eq!(dec_full.meta.total_steps, 20);
+        assert_eq!(dec_full.next_step, 5);
         assert_eq!(dec_full.meta.neg_seq, Some(2));
         assert_eq!(dec_full.meta.ref_grids, vec![(2, 1), (2, 1)]);
         assert!(dec_full.meta.has_start_latent);
@@ -1904,7 +1776,45 @@ mod tests {
         assert_eq!((dec_src.width, dec_src.height, dec_src.channels), (2, 2, 4));
         assert_eq!(dec_src.pixels, edit_src.pixels);
 
-        // 3. Truncated / corrupt bytes must fail cleanly.
-        assert!(unpack_klein_step_checkpoint(&raw_t2i[..raw_t2i.len() - 3]).is_err());
+        // 3. Truncated bytes and fail-closed resume mismatches must reject cleanly.
+        assert!(
+            decode_klein_resume_checkpoint(
+                &raw_t2i[..raw_t2i.len() - 3], &t2i_layout, &tiny_cfg, 2, 1, false, 0, 8,
+            )
+            .is_err()
+        );
+        assert!(
+            decode_klein_resume_checkpoint(&raw_t2i, &t2i_layout, &tiny_cfg, 4, 1, false, 0, 8)
+                .is_err()
+        );
+        assert!(
+            decode_klein_resume_checkpoint(&raw_t2i, &t2i_layout, &tiny_cfg, 2, 1, true, 0, 8)
+                .is_err()
+        );
+        assert!(
+            decode_klein_resume_checkpoint(&raw_t2i, &t2i_layout, &tiny_cfg, 2, 1, false, 0, 12)
+                .is_err()
+        );
+        // Plain T2I (no refs/edit_frame), multi-ref without edit_frame, and upscale must all reject outpaint artifacts.
+        let plain_no_edit_layout = make_layout(99, 4.0, false);
+        assert!(
+            decode_klein_resume_checkpoint(&raw_full, &plain_no_edit_layout, &tiny_cfg, 2, 1, true, 2, 20)
+                .is_err(),
+            "plain T2I request must reject outpaint/latent_blend artifacts in checkpoint"
+        );
+        let mut refs_no_edit_frame = cfg_layout.clone();
+        refs_no_edit_frame.edit_frame = None;
+        assert!(
+            decode_klein_resume_checkpoint(&raw_full, &refs_no_edit_frame, &tiny_cfg, 2, 1, true, 2, 20)
+                .is_err(),
+            "multi-ref request without edit_frame must reject outpaint/latent_blend artifacts in checkpoint"
+        );
+        let mut upscale_layout = cfg_layout.clone();
+        upscale_layout.upscale = true;
+        assert!(
+            decode_klein_resume_checkpoint(&raw_full, &upscale_layout, &tiny_cfg, 2, 1, true, 2, 20)
+                .is_err(),
+            "upscale must reject outpaint/latent_blend artifacts in checkpoint"
+        );
     }
 }

@@ -4,7 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod color;
 pub mod config;
 pub mod dit;
 pub mod entrypoints;
@@ -19,4 +18,4 @@ pub use config::{
     SEEDVR2_DIT_EXPECTED_TENSOR_COUNT, SEEDVR2_VAE_EXPECTED_TENSOR_COUNT, SeedVr2Config,
     SeedVr2DitConfig, SeedVr2VaeConfig, VAE_COMPONENT_NAME,
 };
-pub use entrypoints::{mount_seedvr2_checkpoints, package, populate_synthetic_seedvr2_weights};
+pub use entrypoints::{mount_seedvr2_checkpoints, package};

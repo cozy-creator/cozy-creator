@@ -869,10 +869,6 @@ enum InboxMsg {
         why: &'static str,
         reply: mpsc::Sender<Option<Vec<PendingUnloadConfirm>>>,
     },
-    ActiveWorkerLine {
-        gpu: PhysicalGpuId,
-        reply: mpsc::Sender<Option<(u32, u32, device_executor::Line)>>,
-    },
     EvictIdle {
         why: &'static str,
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
@@ -1321,20 +1317,6 @@ impl NodeScheduler {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_constructions(&self, pid: u32, constructions: &[String]) -> bool {
         matches!(self.release_constructions_outcome(pid, constructions, "test"), SchedulerReleaseOutcome::Confirmed)
-    }
-
-    pub(crate) fn active_worker_line(
-        &self,
-        gpu: &PhysicalGpuId,
-    ) -> Option<(u32, u32, device_executor::Line)> {
-        let (reply, rx) = mpsc::channel();
-        self.inbox
-            .send(InboxMsg::ActiveWorkerLine {
-                gpu: gpu.clone(),
-                reply,
-            })
-            .ok()?;
-        rx.recv().ok().flatten()
     }
 
     pub(crate) fn evict_idle_workers_confirmed(&self, why: &'static str) -> BTreeMap<PhysicalGpuId, Vec<String>> {
@@ -1929,18 +1911,6 @@ impl Reactor {
                         self.begin_worker_unload(gpu, w, &constructions, wait_confirm, why)
                     }).collect());
                     let _ = reply.send(out);
-                }
-                InboxMsg::ActiveWorkerLine { gpu, reply } => {
-                    let line = self
-                        .workers
-                        .get(&gpu)
-                        .filter(|_w| matches!(self.core.gpu_state(&gpu), Some(GpuState::Busy { .. })))
-                        .and_then(|w| {
-                            let ex = w.executor.as_ref()?;
-                            (ex.hello.prewarms > 0)
-                                .then(|| (w.pid.unwrap_or(ex.birth.pid), w.ordinal, ex.line()))
-                        });
-                    let _ = reply.send(line);
                 }
                 InboxMsg::RetireIdleWorkers { reply } => {
                     let idle: Vec<(PhysicalGpuId, u64)> = self
@@ -4480,7 +4450,6 @@ mod tests {
                 step_yield: 1,
                 previews: 1,
                 releases: 1,
-                prewarms: 1,
                 ..Hello::default()
             };
 

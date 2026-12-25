@@ -362,7 +362,7 @@ pub type HostTableGatherFn = fn(&HostTableCtx<'_>) -> AuthorResult<Vec<u8>>;
 /// Generic host-resident per-token table lookup specification for [`Toks::host_table`].
 ///
 /// A step's rows are read from host storage together (e.g. via
-/// `WeightResolver::load_weight_rows_f32`, keeping multi-GB tables completely out of GPU VRAM)
+/// `WeightResolver::load_weight_rows`, keeping multi-GB tables completely out of GPU VRAM)
 /// while streaming only `[seq_len, cols]` bytes per step as a `FastGraphInput::Host` input
 /// (preserving warm CUDA-graph decode replay).
 #[derive(Clone)]
@@ -797,10 +797,10 @@ impl<'g> Pos<'g> {
 /// How a kept value follows the tokens: what giving it room, saving it and taking tokens back mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keep {
-    /// A row for each token, or for each group of a few, at its place. Taking tokens back only moves
+    /// A row for each group of `tokens`, mostly one, at its place. Taking tokens back only moves
     /// the end: rows past it are written again before they are read. So it's never a ring, which
     /// would write over rows still needed; a sliding window is a mask over all of them.
-    Rows,
+    Rows { axis: usize, tokens: usize },
     /// One value, left by the last token. Taking tokens back puts an earlier one back.
     Latest,
 }
@@ -910,6 +910,17 @@ pub(crate) struct Kept {
     left: Left,
     /// Room for a copy from before the step and after each of its tokens, and the bytes between two.
     copies: Option<(TensorDesc, usize)>,
+}
+
+impl Kept {
+    /// Its shape with room for `cap` tokens.
+    fn with_room(&self, cap: usize) -> TensorDesc {
+        let mut desc = self.desc.clone();
+        if let Keep::Rows { axis, tokens } = self.keep {
+            desc.shape[axis] = (cap / tokens).max(1);
+        }
+        desc
+    }
 }
 
 struct Declared<'g> {
@@ -1090,12 +1101,13 @@ impl<'g> Kv<'g> {
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
     ) -> AuthorResult<Value<'g>> {
-        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0)
+        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0, 0)
     }
 
-    /// Attend `q` over cached prefix + optional new `(k, v)` with an optional additive mask bias
-    /// (`p.bias = Some(Bias::Key(mask))`) and dense-causal shortcut threshold `mask_dense_up_to`
-    /// (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
+    /// Attend `q` over cached prefix + optional new `(k, v)` with optional compact sparse block
+    /// selection (`p.select = Some(block_indices)` of shape `[seq_q, top_k_blocks + 2]` `I32`,
+    /// block granularity `select_block_size`) and dense-causal shortcut threshold
+    /// `mask_dense_up_to` (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
     #[allow(clippy::too_many_arguments)]
     pub fn attend_with_dense_threshold(
         &mut self,
@@ -1105,28 +1117,32 @@ impl<'g> Kv<'g> {
         q: Value<'g>,
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
+        select_block_size: usize,
         mask_dense_up_to: usize,
     ) -> AuthorResult<Value<'g>> {
-        let mask_bias = match p.bias {
-            None => None,
-            Some(crate::author::ops::Bias::Key(v)) => Some(v),
-            Some(crate::author::ops::Bias::Segment(_)) => {
-                return Err(AuthorError::Unsupported {
-                    op: "Kv::attend".into(),
-                    detail: "Bias::Segment is not supported in Kv::attend".into(),
-                });
-            }
-        };
+        if p.bias.is_some() {
+            return Err(AuthorError::Unsupported {
+                op: "Kv::attend".into(),
+                detail: "additive Bias is not supported in Kv::attend; use Attn::select for sparse block attention".into(),
+            });
+        }
         if p.query_rows.is_some() {
             return Err(AuthorError::Unsupported {
                 op: "Kv::attend".into(),
                 detail: "query_rows subsetting not yet supported in Kv::attend".into(),
             });
         }
-        if p.select.is_some() {
-            return Err(AuthorError::Unsupported {
+        let select_blocks = p.select;
+        if select_blocks.is_some() && select_block_size == 0 {
+            return Err(AuthorError::InvalidOp {
                 op: "Kv::attend".into(),
-                detail: "sparse select indices not yet supported in Kv::attend".into(),
+                detail: "Attn::select requires select_block_size > 0".into(),
+            });
+        }
+        if select_blocks.is_none() && select_block_size != 0 {
+            return Err(AuthorError::InvalidOp {
+                op: "Kv::attend".into(),
+                detail: "select_block_size > 0 requires Attn::select = Some(blocks)".into(),
             });
         }
         let mask = match p.causal {
@@ -1182,7 +1198,8 @@ impl<'g> Kv<'g> {
                     mask,
                     p.scale.map(CanonicalF32::new),
                     None,
-                    mask_bias,
+                    select_blocks,
+                    select_block_size,
                     mask_dense_up_to,
                     prec_override,
                 )
@@ -1219,7 +1236,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
+                        select_blocks,
+                        select_block_size,
                         mask_dense_up_to,
                         prec_override,
                     )
@@ -1240,11 +1258,12 @@ impl<'g> Kv<'g> {
                         dtype,
                         Layout::Bshd,
                     );
+                    let keep = Keep::Rows { axis: 1, tokens: 1 };
                     let (k_pre, v_pre) = match (self.last(layer, KEYS), self.last(layer, VALUES)) {
                         (Some(kp), Some(vp)) => (kp, vp),
                         _ => (
-                            self.declare(layer, KEYS, Keep::Rows, rows.clone())?,
-                            self.declare(layer, VALUES, Keep::Rows, rows)?,
+                            self.declare(layer, KEYS, keep, rows.clone())?,
+                            self.declare(layer, VALUES, keep, rows)?,
                         ),
                     };
                     if self.scatter_into_prefix {
@@ -1274,7 +1293,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
+                        select_blocks,
+                        select_block_size,
                         mask_dense_up_to,
                         prec_override,
                     )
@@ -1416,7 +1436,8 @@ impl<'g> Kv<'g> {
 
     /// Declare a row-indexed stateful buffer (`Keep::Rows`, eligible for `DeviceDirect` in-place
     /// CUDA-graph replay when `step_cursor().scatter_into_prefix` is true and automatic rollback
-    /// on speculative draft rejection).
+    /// on speculative draft rejection). Each `tokens` tokens share a row of its first dimension, so
+    /// `desc` has `step_cursor().kv_cap / tokens` of them.
     ///
     /// Callers using out-of-place kernels (`!step_cursor().scatter_into_prefix`) MUST pass the
     /// returned updated buffer to [`Self::commit_in_place_rows`].
@@ -1424,6 +1445,7 @@ impl<'g> Kv<'g> {
         &mut self,
         layer: usize,
         name: &'static str,
+        tokens: usize,
         desc: TensorDesc,
     ) -> AuthorResult<Value<'g>> {
         if self.stateless {
@@ -1434,13 +1456,17 @@ impl<'g> Kv<'g> {
                 ),
             });
         }
-        if desc.shape.is_empty() || desc.shape.iter().any(|&d| d == 0) {
+        let rows = self.kv_cap.checked_div(tokens).map(|n| n.max(1));
+        if rows.is_none() || desc.shape.first() != rows.as_ref() || desc.shape.contains(&0) {
             return Err(AuthorError::InvalidShape {
                 op: "Kv::declare_in_place_rows".into(),
-                detail: format!("layer {layer} '{name}': invalid shape {:?}", desc.shape),
+                detail: format!(
+                    "layer {layer} '{name}': {:?} hasn't a row for each {tokens} of {} tokens",
+                    desc.shape, self.kv_cap
+                ),
             });
         }
-        self.declare_own(layer, name, Keep::Rows, desc)
+        self.declare_own(layer, name, Keep::Rows { axis: 0, tokens }, desc)
     }
 
     /// Record the out-of-place updated tensor for a buffer declared via
@@ -1458,7 +1484,7 @@ impl<'g> Kv<'g> {
                 detail: format!("layer {layer} has no declared rows buffer named {name:?}"),
             });
         };
-        if d.kept.keep != Keep::Rows {
+        if !matches!(d.kept.keep, Keep::Rows { .. }) {
             return Err(AuthorError::InvalidOp {
                 op: "Kv::commit_in_place_rows".into(),
                 detail: format!("layer {layer} {name:?} was not declared with Keep::Rows"),
@@ -1507,7 +1533,7 @@ impl<'g> Kv<'g> {
             });
         };
         *room = self.kv_cap;
-        let last = self.declare_own(layer, name, Keep::Rows, desc)?;
+        let last = self.declare_own(layer, name, Keep::Rows { axis: 0, tokens: 1 }, desc)?;
         let start = Index::Bound(self.earlier_tokens("Kv::rows")?);
         let all = ops.write_slice(last, &[(0, start)], x)?;
         self.leave(layer, name, Left::Rows(0), x);
@@ -2397,6 +2423,8 @@ pub(crate) struct RecordedLmGraph {
     /// One for each input after the fixed ones.
     bound: Vec<Bound>,
     host_table_specs: Vec<RecordedHostTableSpec>,
+    /// Whether a run may have less room than it was recorded with.
+    any_room: bool,
     /// Whether the kernels that write kept values in place can.
     in_place: bool,
     has_hidden: bool,
@@ -4617,6 +4645,14 @@ pub(crate) fn kv_bucket_capacity(needed: usize) -> usize {
     needed.max(1).next_multiple_of(step)
 }
 
+/// The room a short step is planned for while a state has `cap`: one plan and one captured graph
+/// serve a chat that grows.
+fn planned_room(cap: usize) -> usize {
+    // More makes the arena larger for every chat (`QsaIndexBlocks` scores all live pools).
+    const SHORT_CHAT: usize = 32_768;
+    cap.next_power_of_two().max(SHORT_CHAT)
+}
+
 fn import_i32_vec(
     host: &mut (dyn RequestHost + '_),
     shape: Vec<usize>,
@@ -6324,13 +6360,15 @@ enum Undo<'r> {
     Before(State<Tensor<'r>>),
 }
 
+/// `src` and zeros after it in a buffer of its own, with addresses to grow to `reserve` bytes.
 fn private_copy<'r>(
     host: &mut (dyn RequestHost + '_),
     desc: &TensorDesc,
+    reserve: u64,
     src: Option<&Tensor<'r>>,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<Tensor<'r>> {
-    let fresh = wrap(host.create_zeros(desc.clone())?, None);
+    let fresh = wrap(host.create_zeros_to_grow(desc.clone(), reserve)?, None);
     if let Some(src) = src {
         let start = vec![0; desc.shape.len()];
         host.write_slice_unpublished(fresh.handle_id(), src.handle_id(), &start, 1)?;
@@ -6339,7 +6377,7 @@ fn private_copy<'r>(
 }
 
 /// Gives every kept value room for `cap` tokens, and those the step writes to a buffer no fork or
-/// saved prefix shares. Says whether that took new buffers.
+/// saved prefix shares. Says whether that took memory.
 fn ready_state<'r>(
     host: &mut (dyn RequestHost + '_),
     state: &mut State<Tensor<'r>>,
@@ -6351,14 +6389,22 @@ fn ready_state<'r>(
     // First, so that a value left larger by a failure here is never copied into a smaller one.
     state.cap = cap;
     for k in kept {
+        let desc = k.with_room(cap);
         let now = state.kept.get(&k.key).map(|(_, now)| now);
         if let Some(now) = now {
             let own = now.interest_count() == 1 && host.is_handle_unaliased(now.handle_id(), 1);
-            if *now.desc() != k.desc {
+            if *now.desc() != desc {
                 if !grew {
                     host.maybe_inject_speculative_repair_fault("kv_growth_oom")?;
                 }
-                grew = true;
+                (grew, fresh) = (true, true);
+                if let Keep::Rows { axis, .. } = k.keep
+                    && own
+                    && let Some(longer) = host.grow_handle(now.handle_id(), &desc, axis)?
+                {
+                    state.kept.insert(k.key, (k.keep, wrap(longer, None)));
+                    continue;
+                }
             } else if own || k.left == Left::Whole {
                 continue;
             } else {
@@ -6366,7 +6412,8 @@ fn ready_state<'r>(
             }
         }
         fresh = true;
-        let own = private_copy(host, &k.desc, now, wrap)?;
+        let reserve = k.with_room(planned_room(cap)).byte_len()?;
+        let own = private_copy(host, &desc, reserve, now, wrap)?;
         state.kept.insert(k.key, (k.keep, own));
     }
     if grew {
@@ -6396,9 +6443,28 @@ pub fn recorded_step(
     Ok(record_step(host, &mut Session::new(role, 0, 0), model, &step, room, true, false)?.graph.clone())
 }
 
-/// The graph of a step of this shape with room for `cap` tokens, recorded once. `direct` is for
-/// kernels that write kept values in place, `copies` for those to leave copies of them.
+/// The graph of a step of this shape for a state with room for `cap` tokens, recorded once. `direct`
+/// is for kernels that write kept values in place, `copies` for those to leave copies of them.
 fn record_step<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    step: &Step<'_, 'r>,
+    cap: usize,
+    direct: bool,
+    copies: bool,
+) -> AuthorResult<Arc<RecordedLmGraph>> {
+    if direct && step.ids.len() <= SHORT_STEP {
+        let room = planned_room(cap);
+        let recorded = record_step_with(host, session, model, step, room, direct, copies)?;
+        if recorded.any_room || room == cap {
+            return Ok(recorded);
+        }
+    }
+    record_step_with(host, session, model, step, cap, direct, copies)
+}
+
+fn record_step_with<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
     model: &'static Lm,
@@ -6571,9 +6637,22 @@ fn record_step<'r>(
         Bound::Copies(_) => true,
         Bound::HostTable(_) | Bound::Window(_) => false,
     };
-    let stay = graph.inputs[descs.len()..].iter().zip(&bound).filter(|(_, bound)| stays(bound));
-    let stay = stay.map(|(&input, _)| input).collect();
-    let graph = graph.with_in_place(stay);
+    let named = graph.inputs[descs.len()..].iter().zip(&bound);
+    let stay = named.clone().filter(|(_, bound)| stays(bound)).map(|(&input, _)| input).collect();
+    let rows = named.filter_map(|(&input, bound)| match *bound {
+        Bound::Kept(i) => match kept[i].keep {
+            Keep::Rows { axis, .. } => Some((input, axis)),
+            Keep::Latest => None,
+        },
+        _ => None,
+    });
+    let rows: BTreeMap<_, _> = rows.collect();
+    let mut any_room = direct && n <= SHORT_STEP;
+    let mut graph = graph.with_in_place(stay);
+    if any_room && !rows.is_empty() {
+        graph = graph.with_growing(rows);
+        any_room = !graph.growing.is_empty();
+    }
     let graph = match expert_slots {
         Some(count) => graph.with_expert_slots(count)?,
         None => graph,
@@ -6583,6 +6662,7 @@ fn record_step<'r>(
         kept,
         bound,
         host_table_specs,
+        any_room,
         in_place,
         has_hidden,
         logits_dtype,
@@ -6642,7 +6722,7 @@ fn run_step<'r>(
         let mut fresh = false;
         for (key, desc) in recorded.kept.iter().filter_map(|k| Some((k.key, &k.copies.as_ref()?.0))) {
             if session.copies.get(&key).is_none_or(|t| t.desc() != desc) {
-                session.copies.insert(key, private_copy(host, desc, None, wrap)?);
+                session.copies.insert(key, private_copy(host, desc, 0, None, wrap)?);
                 fresh = true;
             }
         }
@@ -10305,6 +10385,96 @@ mod template_dialect_tests {
                     assert_eq!([opens, closes], expected, "{form:?} {choice:?} {thought:?} {written:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn repeat_penalty_covers_conversation_past_64_while_presence_and_frequency_cover_reply_only() {
+        // Token 0 appears at pos 0, followed by 100 filler tokens (distance 100 > 64).
+        let mut history = Vec::with_capacity(103);
+        history.push(0u32);
+        history.extend(std::iter::repeat_n(2u32, 100));
+        let prompt_len = history.len();
+
+        // Neutral penalties leave logits untouched.
+        let mut neutral = [10.0_f32, 8.5, -2.0];
+        apply_penalties(&mut neutral, &history, prompt_len, &Penalties::default());
+        assert_eq!(neutral, [10.0, 8.5, -2.0]);
+
+        // Presence & frequency ignore prompt-only occurrences (before any reply token is written).
+        let mut reply_only = [10.0_f32, 8.5, -2.0];
+        let pf = Penalties { presence: 3.0, frequency: 2.0, ..Penalties::default() };
+        apply_penalties(&mut reply_only, &history, prompt_len, &pf);
+        assert_eq!(reply_only, [10.0, 8.5, -2.0]);
+
+        // Repeat penalty covers the entire conversation past 64 tokens (positive divided, negative multiplied).
+        let mut rep = [10.0_f32, 8.5, -2.0];
+        let rp = Penalties { repeat: 1.5, ..Penalties::default() };
+        apply_penalties(&mut rep, &history, prompt_len, &rp);
+        assert!((rep[0] - 10.0 / 1.5).abs() < 1e-5 && rep[0] < rep[1]);
+        assert_eq!(rep[1], 8.5);
+        assert!((rep[2] - (-3.0)).abs() < 1e-5);
+
+        // Once the reply itself repeats token 0 twice, presence + frequency penalize only token 0.
+        history.extend([0u32, 0u32]);
+        let mut after_reply = [10.0_f32, 8.5, -2.0];
+        apply_penalties(&mut after_reply, &history, prompt_len, &pf);
+        assert!((after_reply[0] - 3.0).abs() < 1e-5 && after_reply[0] < after_reply[1]);
+        assert_eq!(after_reply[1], 8.5);
+        assert_eq!(after_reply[2], -2.0, "prompt-only filler token must stay unpenalized");
+    }
+
+    #[test]
+    fn multi_token_stop_holdback_and_mid_answer_literal_think_preserve_clean_stream() {
+        // Multi-token stop string "END" split across "E", "N", "D" must hold back partial prefixes
+        // with zero TextDelta or visible_text leakage.
+        let tok = Tokenizer::from_whitespace_vocab(&[
+            "<unk>", "alpha", "E", "N", "D", "Here", "tag:", "<think>", "hello", "</think>",
+        ]);
+        let mut acc = StreamAccumulator::new(0, "", vec!["END".to_owned()], true);
+        let mut out_events = VecDeque::new();
+        assert_eq!(acc.push_token(1, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1);
+        assert_eq!(acc.push_token(2, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1, "partial prefix 'E' must be held back");
+        assert_eq!(acc.push_token(3, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1, "partial prefix 'EN' must be held back");
+        assert_eq!(acc.push_token(4, &tok, None), Some("END".to_owned()));
+        acc.drain_new_events(&mut out_events);
+        assert!(acc.holdback.is_empty());
+        assert_eq!(acc.visible_text, "alpha");
+        let joined: String = out_events
+            .iter()
+            .filter_map(|d| match &d.part {
+                Part::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, "alpha");
+
+        // Mid-answer literal `<think>` (both after visible text and under closed Reasoning::Off
+        // prefix) stays verbatim Part::Text and never opens Part::Thinking.
+        for gen_prefix in ["", "<think>\n\n</think>\n\n"] {
+            let mut acc = StreamAccumulator::new(0, gen_prefix, Vec::new(), true);
+            for id in [5u32, 6, 7, 8, 9] {
+                assert_eq!(acc.push_token(id, &tok, None), None);
+            }
+            assert!(acc.holdback.is_empty());
+            assert!(
+                acc.visible_text.contains("<think>")
+                    && acc.visible_text.contains("hello")
+                    && acc.visible_text.contains("</think>"),
+                "gen_prefix={gen_prefix:?}: got {:?}",
+                acc.visible_text
+            );
+            assert!(
+                acc.parts.iter().all(|p| !matches!(p, Part::Thinking(_))),
+                "gen_prefix={gen_prefix:?}: literal mid-answer <think> must stay Part::Text, got {:?}",
+                acc.parts
+            );
         }
     }
 }

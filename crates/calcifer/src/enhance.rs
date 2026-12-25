@@ -85,8 +85,8 @@ pub(crate) struct EnhancerPackageReply {
     pub rented_new: bool,
 }
 
-/// Failure from invoking the enhancer package, preserving any newly rented machine so `--on new`
-/// callers still reuse that pod instead of double-renting (`cl-1496`).
+/// Failure from invoking the enhancer package, preserving any newly rented machine so
+/// callers that rent still reuse that pod instead of double-renting (`cl-1496`).
 pub(crate) struct EnhanceCallFailure {
     pub error: Error,
     pub executed_machine: Option<String>,
@@ -186,9 +186,8 @@ pub(crate) struct EnhanceRequest<'a> {
     pub on: Vec<On>,
     pub hub: String,
     pub agreed: Option<Agreed>,
-    /// Optional target-run placement specs used to size a single `--on new` rental for both
-    /// enhancement and the target run (`cl-1496`).
-    pub rent_for_jobs: Vec<crate::rentals::Placing>,
+    /// The GPU count of the one rental the enhancement and the target run share (`cl-1496`).
+    pub gpus: Option<u32>,
     pub speculative: bool,
     pub force: bool,
     pub hard_fail: bool,
@@ -517,7 +516,7 @@ impl EnhancerService {
         let on = req.on;
         let hub = req.hub;
         let agreed = req.agreed;
-        let rent_for_jobs = req.rent_for_jobs;
+        let gpus = req.gpus;
         let cancel = req.cancel;
 
         async move {
@@ -528,14 +527,13 @@ impl EnhancerService {
                 force,
                 hard_fail,
                 || async move {
-                    let jobs = (!rent_for_jobs.is_empty()).then_some(rent_for_jobs.as_slice());
                     let call = vlm::run_json_call(
                         &api_call,
                         project_id.as_deref(),
                         &on,
                         &hub,
                         agreed.as_ref(),
-                        jobs,
+                        gpus,
                         &enhancer_target,
                         input,
                         priority,

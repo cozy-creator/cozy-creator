@@ -19,7 +19,6 @@ crates/calcifer/src/hub/models.rs | recommended_groups | elapsed_cmp | RECOMMEND
 crates/calcifer/src/hub/models.rs | recommended_groups | tokio::timeout | RECOMMENDED_TIMEOUT | a | bounded per-adapter Hub card lookup timeout
 crates/calcifer/src/hub/models.rs | recommended_groups#2 | elapsed_cmp | RECOMMENDED_FOR | n | cache freshness window for recommended adapter strength lookups
 crates/calcifer/src/hub/models.rs | sync_expert_catalog | tokio::timeout | HUB_LATE | a | single-call Hub catalog fetch bound with local fallback
-crates/calcifer/src/lib.rs | Calcifer::card_prior | tokio::timeout | HUB_LATE | a | single-call Hub card metadata bound with local fallback
 crates/calcifer/src/lib.rs | Calcifer::follow | elapsed_cmp | BATCH_MAX_AGE | n | event batch flush latency cap for UI stream
 crates/calcifer/src/lib.rs | Calcifer::tick | elapsed_cmp | SLOW_EVERY | n | periodic slow-housekeeping cadence check
 crates/calcifer/src/local.rs | Local::serving | tokio::timeout | SERVING_CHECK | n | sampling cadence slice waiting for local engine ready file
@@ -51,8 +50,8 @@ crates/calcifer/src/project/fit.rs | checkpoint | elapsed_cmp | KEPT | n | check
 crates/calcifer/src/project/fit.rs | checkpoint | tokio::timeout | HUB_LATE | a | single-call Hub checkpoint size lookup with local fallback
 crates/calcifer/src/project/fit.rs | estimate | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
 crates/calcifer/src/project/fit.rs | need_of | tokio::timeout | HUB_LATE | a | single-call Hub package need lookup with local fallback
-crates/calcifer/src/project/fit.rs | placed_by | elapsed_cmp | KEPT | n | placement estimate cache TTL
-crates/calcifer/src/project/fit.rs | placed_by | tokio::timeout | HUB_LATE | a | single-call Hub placement lookup with local fallback
+crates/calcifer/src/project/fit.rs | offers | elapsed_cmp | KEPT | n | cache freshness window for the Hub's cards and prices
+crates/calcifer/src/project/fit.rs | offers | tokio::timeout | HUB_LATE | a | single-call read of the Hub's cards and prices with the last ones as fallback
 crates/calcifer/src/project/folder.rs | Ring::until | wait_timeout | left | n | condvar wake slice for file-watcher event ring
 crates/calcifer/src/project/guess.rs | guess | elapsed_cmp | dyn | n | debounce/settle interval for project asset guesser
 crates/calcifer/src/project/guess.rs | keep | elapsed_cmp | SETTLE | n | settle debounce window for asset guesser
@@ -94,7 +93,6 @@ crates/calcifer/src/runs/target.rs | Releases::refresh_builtin_in_background | t
 crates/calcifer/src/runs/target.rs | Releases::refresh_builtin_in_background#2 | tokio::timeout | BUILTIN_REFRESH_TIMEOUT | a | background Hub builtin refresh bound with local fallback
 crates/calcifer/src/serve.rs | serve | instant_deadline | STOP_WITHIN | e | Calcifer graceful shutdown drain bound after stop signal
 crates/calcifer/src/serve.rs | shutdown_after_signal | elapsed_cmp | 5s | e | shutdown progress reporting/grace check after stop signal
-crates/calcifer/src/slow.rs | Calcifer::bar | tokio::timeout | HUB_LATE | a | single-call Hub status check with fallback for UI bar
 crates/calcifer/src/toolbox.rs | download_wasm_bounded | read_timeout | WASM_READ_SILENCE | a | per-call wasm download read silence bound (resets on every byte)
 crates/calcifer/src/update.rs | Machines::came_back | tokio::timeout | 5s | a | per-probe status check while following machine update restart
 crates/cli/src/calcifer_client.rs | Client::kept | tokio::timeout | REPORT | n | CLI wait-status report cadence while waiting on Calcifer
@@ -167,11 +165,10 @@ crates/engine/src/hub.rs | Capability::current | tokio::timeout_at | until | a |
 crates/engine/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::granted | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::renew | wait_timeout | wait | c | sleep until next Hub capability lease renewal window
-crates/engine/src/in_process.rs | InProcessHost::shutdown | wait_timeout | STORE_RELEASE_DRAIN | e | post-stop drain grace for lingering in-process store handles without self-deadlocking on owner.lock
 crates/engine/src/journal.rs | Journal::accept_runs | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
 crates/engine/src/journal.rs | Journal::open_reader | busy_timeout | 5s | a | per-statement SQLite busy_timeout for journal reader
-crates/engine/src/journal.rs | Journal::writable | busy_timeout | ZERO | a | disable SQLite busy_timeout while asking whether a run's record takes a write
-crates/engine/src/journal.rs | Journal::writable#2 | busy_timeout | wait | a | restore SQLite busy_timeout after asking
+crates/engine/src/journal.rs | Journal::at_once | busy_timeout | ZERO | a | disable SQLite busy_timeout while a run's record is written, or asked whether it could be, without waiting
+crates/engine/src/journal.rs | Journal::at_once#2 | busy_timeout | wait | a | restore SQLite busy_timeout afterwards
 crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | connect_timeout | CONNECT_TIMEOUT | a | per-call sidecar download TCP/TLS connect bound
 crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | read_timeout | read_silence | a | per-call sidecar download read silence bound (resets on every byte)
 crates/engine/src/machine/local_sidecars.rs | SidecarHealer::ensure_ready_inner | elapsed_cmp | dyn | e | retry backoff window after failed sidecar download
@@ -249,5 +246,4 @@ crates/tensorfs/src/fetch/grant.rs | unrouted | elapsed_cmp | UNROUTED | n | sho
 crates/tensorfs/src/fetch/net.rs | Answer::frame | tokio::timeout | STALL | a | per-frame body read silence bound (range retries from held bytes)
 crates/tensorfs/src/fetch/net.rs | http | connect_timeout | CONNECT | a | per-call TCP/TLS connect silence bound
 crates/tensorfs/src/session/load.rs | LoadTicket::wait_until | tokio::sleep_until | dyn | n | ticket backoff wake sleep
-crates/tensorfs/src/store/writer.rs | OwnerRelease::wait_timeout | wait_timeout_while | timeout | b | caller-supplied bounded drain wait for in-process owner.lock release
 crates/varena/src/ledger/table.rs | Table::serve | instant_deadline | CADENCE | n | VRAM ledger table periodic publish cadence

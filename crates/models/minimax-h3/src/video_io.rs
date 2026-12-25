@@ -1,27 +1,13 @@
-//! MiniMax-H3 streaming MP4 recovery, Ulysses sequence-parallel row sharding, 5D latent
-//! safetensors loading, and batched host tile stitching (`crates/models/minimax-h3/src/video_io.rs`).
+//! MiniMax-H3 Ulysses sequence-parallel row sharding, 5D latent safetensors loading,
+//! and streaming MP4 mux verification (`crates/models/minimax-h3/src/video_io.rs`).
 
 #![forbid(unsafe_code)]
-
-use std::fs;
-use std::path::PathBuf;
 
 use strassen::adapter::SafetensorsArchive;
 use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::prelude::*;
-use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary};
-use strassen_media::tiling::{
-    slice_axis_f32, stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
-};
-use strassen_model::{ModelError, Result as ModelResult, WORK_DIR_RESOURCE_KEY};
-
-#[inline]
-fn video_invalid_op(op: &str, err: impl std::fmt::Display) -> AuthorError {
-    AuthorError::InvalidOp {
-        op: op.to_owned(),
-        detail: err.to_string(),
-    }
-}
+use strassen_media::mux::Mp4WriteSummary;
+use strassen_model::{ModelError, Result as ModelResult};
 
 /// Normalize `-0.0` to `+0.0` and return exact IEEE-754 binary32 bits for map lookup keys.
 #[inline]
@@ -189,71 +175,6 @@ impl UlyssesRowShardPlan {
     }
 }
 
-/// Broadcast one or more `f32` slices from Ulysses rank 0 to every rank in one collective packet.
-pub fn ulysses_broadcast_f32_slices(
-    req: &mut Request<'_>,
-    rank0_slices: Option<&[&[f32]]>,
-    expected_lens: &[usize],
-) -> AuthorResult<Vec<Vec<f32>>> {
-    let total_elems: usize = expected_lens.iter().sum();
-    let expected_bytes = total_elems.checked_mul(4).ok_or_else(|| {
-        AuthorError::InvalidShape {
-            op: "ulysses_broadcast_f32_slices".into(),
-            detail: "broadcast f32 byte length overflow".into(),
-        }
-    })?;
-
-    let mut pkt = Vec::new();
-    if let Some(slices) = rank0_slices {
-        if slices.len() != expected_lens.len() {
-            return Err(AuthorError::InvalidShape {
-                op: "ulysses_broadcast_f32_slices".into(),
-                detail: format!(
-                    "rank0 slice count {} != expected {}",
-                    slices.len(),
-                    expected_lens.len()
-                ),
-            });
-        }
-        pkt.reserve(expected_bytes);
-        for (i, (&slice, &want)) in slices.iter().zip(expected_lens.iter()).enumerate() {
-            if slice.len() != want {
-                return Err(AuthorError::InvalidShape {
-                    op: "ulysses_broadcast_f32_slices".into(),
-                    detail: format!("slice {i} len {} != expected {want}", slice.len()),
-                });
-            }
-            for &f in slice {
-                pkt.extend_from_slice(&f.to_le_bytes());
-            }
-        }
-    }
-
-    let raw = req
-        .distributed()
-        .broadcast_bytes(rank0_slices.map(|_| pkt.as_slice()))?;
-    if raw.len() != expected_bytes {
-        return Err(AuthorError::InvalidShape {
-            op: "ulysses_broadcast_f32_slices".into(),
-            detail: format!("received {} bytes != expected {expected_bytes}", raw.len()),
-        });
-    }
-    let mut out = Vec::with_capacity(expected_lens.len());
-    let mut byte_off = 0usize;
-    for &len in expected_lens {
-        let byte_len = len * 4;
-        let vals: Vec<f32> = raw[byte_off..byte_off + byte_len]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect();
-        out.push(vals);
-        byte_off += byte_len;
-    }
-    Ok(out)
-}
-
 /// Read a device [`Tensor`] back to host raw BF16 little-endian bytes (converting from FP32/FP16
 /// only when needed), suitable for compact Ulysses rank-0 conditioning broadcast.
 pub async fn readback_tensor_bf16_bytes<'r>(
@@ -317,28 +238,6 @@ pub fn load_safetensors_5d_latents_f32(
 // Streaming Video Decode, MP4 OOM Recovery & Batched Host Tile Stitching
 // ============================================================================
 
-/// Resolve a request-scoped working directory for temporary MP4 muxing/splicing, reading the
-/// host-bound `WORK_DIR_RESOURCE_KEY` when present and falling back to a RAII [`tempfile::TempDir`].
-pub fn resolve_work_dir_on_request(
-    req: &Request<'_>,
-) -> AuthorResult<(PathBuf, Option<tempfile::TempDir>)> {
-    if let Some(dir) = req.host_resource::<PathBuf>(WORK_DIR_RESOURCE_KEY) {
-        let path = (*dir).clone();
-        fs::create_dir_all(&path).map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        Ok((path, None))
-    } else {
-        let tmp = tempfile::tempdir().map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        let path = tmp.path().to_path_buf();
-        Ok((path, Some(tmp)))
-    }
-}
-
 /// Verify an [`Mp4WriteSummary`] wrote the exact expected frame count and audio track presence.
 pub fn verify_mp4_mux_summary(
     summary: &Mp4WriteSummary,
@@ -360,99 +259,6 @@ pub fn verify_mp4_mux_summary(
         });
     }
     Ok(())
-}
-
-/// Aggressively relieve VRAM and restart an [`Mp4StreamWriter`] from frame 0 after a typed VRAM
-/// OOM during streaming video decode, returning the refreshed `free_vram_bytes` for retry.
-pub fn recover_streaming_mp4_writer_on_oom(
-    req: &mut Request<'_>,
-    min_free_bytes: u64,
-    mp4_cfg: &Mp4StreamWriterConfig,
-    mp4_writer_slot: &mut Option<Mp4StreamWriter>,
-) -> AuthorResult<u64> {
-    let retry_free = req
-        .memory_phase(MemoryPhase::PreDecode {
-            min_free_bytes,
-            aggressive: true,
-        })
-        .free_vram_bytes;
-    drop(mp4_writer_slot.take());
-    *mp4_writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| {
-        AuthorError::InvalidOp {
-            op: "Mp4StreamWriter::start".into(),
-            detail: format!("retry failed: {e}"),
-        }
-    })?);
-    Ok(retry_free)
-}
-
-/// Synchronous single-retry driver for streaming tiled video decode into [`Mp4StreamWriter`].
-#[allow(clippy::too_many_arguments)]
-pub fn retry_streaming_mp4_on_typed_oom<E, S, T>(
-    env: &mut E,
-    is_cancelled: impl Fn(&E) -> bool,
-    mp4_cfg: &Mp4StreamWriterConfig,
-    mp4_writer_slot: &mut Option<Mp4StreamWriter>,
-    state: &mut S,
-    mut on_reset: impl FnMut(&mut S),
-    mut on_oom_drain_and_relieve: impl FnMut(&mut E, &AuthorError),
-    mut attempt: impl FnMut(&mut E, bool, &mut Option<Mp4StreamWriter>, &mut S) -> AuthorResult<T>,
-) -> AuthorResult<T> {
-    match attempt(env, false, mp4_writer_slot, state) {
-        Ok(v) => Ok(v),
-        Err(AuthorError::Cancelled) => Err(AuthorError::Cancelled),
-        Err(ref err) if err.is_oom() && !is_cancelled(env) => {
-            on_oom_drain_and_relieve(env, err);
-            on_reset(state);
-            drop(mp4_writer_slot.take());
-            *mp4_writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| {
-                AuthorError::InvalidOp {
-                    op: "Mp4StreamWriter::start".into(),
-                    detail: format!("retry failed: {e}"),
-                }
-            })?);
-            attempt(env, true, mp4_writer_slot, state)
-        }
-        Err(other) => Err(other),
-    }
-}
-
-/// Stitch a batched `[num_rows * num_cols, ...]` [`HostTensor`] tile grid into `[1, ...]` `f32`,
-/// taking the zero-copy Rayon 16-bit fast path for `BF16`/`FP16` and falling back to `f32`.
-pub fn stitch_host_tiles(
-    out_h: &HostTensor,
-    num_rows: usize,
-    num_cols: usize,
-    y_overlaps: &[usize],
-    x_overlaps: &[usize],
-) -> AuthorResult<(Vec<f32>, Vec<usize>)> {
-    if matches!(out_h.dtype(), DType::Bf16 | DType::Fp16) {
-        return stitch_batched_tiles_16bit_to_ncthw_f32(
-            out_h.bytes(),
-            out_h.dtype() == DType::Fp16,
-            out_h.shape(),
-            num_rows,
-            num_cols,
-            y_overlaps,
-            x_overlaps,
-        )
-        .map_err(|e| video_invalid_op("stitch_host_tiles", e));
-    }
-    let out_f32 = out_h.to_f32()?;
-    let out_sh = out_h.shape().to_vec();
-    let mut rows = Vec::with_capacity(num_rows);
-    for r in 0..num_rows {
-        let mut row = Vec::with_capacity(num_cols);
-        for c in 0..num_cols {
-            row.push(
-                slice_axis_f32(&out_f32, &out_sh, 0, r * num_cols + c, 1)
-                    .map_err(|e| video_invalid_op("stitch_host_tiles", e))?,
-            );
-        }
-        rows.push(row);
-    }
-    stitch_tiles_f32(&rows, y_overlaps, x_overlaps)
-        .map_err(|e| video_invalid_op("stitch_host_tiles", e))
 }
 
 #[cfg(test)]

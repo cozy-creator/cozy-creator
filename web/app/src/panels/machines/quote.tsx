@@ -1,4 +1,4 @@
-import type { Alternative, RentalSku, RunQuote } from "../../api/calcifer"
+import type { RentalSku, RunQuote } from "../../api/calcifer"
 import { usd } from "../format"
 
 /** A new rental's offer as its button states it, `1× CPU at $0.83/h`: pressing that button is agreeing to it. */
@@ -7,41 +7,57 @@ export const offered = (quote: RunQuote) => `${quote.gpus ?? 1}× ${quote.sku.to
 /** Whether the Hub stated a price that can be agreed to. */
 export const agreeable = (quote: RunQuote | null | undefined) => Boolean(quote?.quote.agreed)
 
-/** What a quote says beside its price: why the Hub picked it, what it changed, a price it didn't confirm, the machines it would rent
- *  instead (`onOther` picks one), and what renting costs. The run form's and a render's new rental alike (cl-1066); `why` false where
- *  what's around it already says why (Slow here). */
-export function QuoteNotes({ quote, onOther, why = true }: { quote: RunQuote; onOther?: (other: Alternative) => void; why?: boolean }) {
+/** What a quote says beside its price: what is still open, what the Hub warns of, a price it didn't confirm, and what renting costs. The
+ *  run form's and a render's new rental alike (cl-1066). */
+export function QuoteNotes({ quote }: { quote: RunQuote }) {
   return (
     <div className="quoted">
-      {why && quote.why && <p className="muted">{quote.why}</p>}
-      {[...(quote.quote.warnings ?? []), ...(quote.warnings ?? [])].map((warning) => (
+      {quote.note && <p className="muted">{quote.note}</p>}
+      {quote.quote.warnings?.map((warning) => (
         <p className="warn" key={warning}>
           {warning}
         </p>
       ))}
       {!agreeable(quote) && <p className="warn">Cozy Creator didn't confirm this price, so you can't rent it from here.</p>}
-      {onOther &&
-        quote.alternatives?.map((other) => (
-          <button type="button" className="more alt" key={`${other.sku}:${other.gpus}`} onClick={() => onOther(other)}>
-            or {other.gpus}× {other.sku.toUpperCase()}
-            {other.label ? ` (${other.label})` : ""}: {other.time.toFixed(2)}× the time at {usd(other.usd_micros_per_hour)}/h
-          </button>
-        ))}
       <p className="muted">You pay for it until you end it. It also ends by itself after 15 minutes idle.</p>
     </div>
   )
 }
 
-/** A select's new rentals, by `new[:sku]`: the Hub's pick, then each product it rents now, by its price an hour. */
+const place = (sku: RentalSku) => `new:${sku.name.toLowerCase()}`
+
+/** The card a new rental's place (`new:<card>`) names, of those for rent. */
+export const cardAt = (skus: RentalSku[] | undefined, on: string) => skus?.find((sku) => place(sku) === on)
+
+/** The fewest GPUs a card is rented with, as an ask says it: naming none is one, or none of the CPU product (as the CLI). */
+export const fewest = (sku: RentalSku | undefined) => counted(sku?.widths[0]?.accelerator_count)
+
+export const counted = (gpus: number | undefined) => (gpus && gpus > 1 ? gpus : undefined)
+
+/** A select's new rentals: each card for rent now, by its price an hour. The person picks the card (cl-1548). */
 export function NewOptions({ skus }: { skus: RentalSku[] | undefined }) {
   return (
     <>
-      <option value="new">A new rental (the Hub picks)</option>
       {skus?.map((sku) => (
-        <option key={sku.name} value={`new:${sku.name.toLowerCase()}`}>
-          A new {sku.name} rental, {usd(sku.widths[0]?.price_usd_micros_per_hour ?? 0)}/h
+        <option key={sku.name} value={place(sku)}>
+          A new {sku.widths[0] && sku.widths[0].accelerator_count > 1 ? `${sku.widths[0].accelerator_count}× ` : ""}
+          {sku.name} rental, {usd(sku.widths[0]?.price_usd_micros_per_hour ?? 0)}/h
         </option>
       ))}
     </>
+  )
+}
+
+/** How many of a card to rent, where it comes in more than one count. */
+export function GpuCount({ sku, gpus, onChange }: { sku: RentalSku | undefined; gpus: number | undefined; onChange: (gpus: number) => void }) {
+  if (!sku || sku.widths.length < 2) return null
+  return (
+    <select className="field" aria-label={`GPUs for ${sku.name}`} value={gpus ?? sku.widths[0].accelerator_count} onChange={(event) => onChange(Number(event.target.value))}>
+      {sku.widths.map((choice) => (
+        <option key={choice.accelerator_count} value={choice.accelerator_count}>
+          {choice.accelerator_count}×
+        </option>
+      ))}
+    </select>
   )
 }

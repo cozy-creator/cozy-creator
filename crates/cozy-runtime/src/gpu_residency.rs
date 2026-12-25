@@ -1156,40 +1156,6 @@ pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
     }
 }
 
-/// Check whether `varena::host_cache` admission has room to hold demoted VMM weights.
-#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-pub(crate) fn pinned_host_backing_available_for_vmm(
-    total_vmm_bytes: u64,
-    unpinned_vmm_bytes: u64,
-) -> bool {
-    unpinned_vmm_bytes == 0
-        || (usize::try_from(unpinned_vmm_bytes).is_ok_and(varena::live_host_admission_allows)
-            && usize::try_from(total_vmm_bytes)
-                .is_ok_and(|total| varena::global_pinned_host_budget().limit_bytes() >= total))
-}
-
-/// Ask varena to keep a `LoopPrefix` of the ordered region sequence resident within the admitted
-/// plan's weight reservation (`LiveAdmissionDecision::weight_reservation_bytes`), streaming the
-/// tail through `stream_slots` ring slots. varena stays the authority: it may re-decide the
-/// prefix from live state and reclaim it under pressure.
-#[cfg(feature = "cuda")]
-#[cfg_attr(
-    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
-    allow(dead_code)
-)]
-pub(crate) fn request_live_loop_prefix(
-    mgr: &varena::GpuMemoryManager,
-    regions: &[varena::RegionId],
-    weight_reservation_bytes: u64,
-    stream_slots: usize,
-) -> Option<varena::PrefixPinSummary> {
-    if regions.is_empty() {
-        return None;
-    }
-    let budget = usize::try_from(weight_reservation_bytes).unwrap_or(usize::MAX);
-    Some(mgr.pin_loop_prefix_with_stream_slots(regions, budget, stream_slots.max(1)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1462,42 +1428,6 @@ mod tests {
                 .expect("after capture exit, fitting request returns Ok(0)"),
             0
         );
-
-        // 3. `request_live_loop_prefix` asks varena for the largest prefix `0..K` that fits the
-        //    admitted plan's weight reservation, streaming `K..N`.
-        struct NoopWeightSource;
-        impl varena::Source for NoopWeightSource {
-            fn fill(
-                &self,
-                _fill: varena::Fill,
-                _consumer: Option<u64>,
-            ) -> varena::Result<Option<varena::Pin>> {
-                Err(varena::Error::Busy)
-            }
-        }
-        let pin_mgr = varena::GpuMemoryManager::with_backend_and_reserve(
-            Arc::new(SharedGpuMockBackend::new(24 * MIB as usize, 0)),
-            0,
-        );
-        let mut regs = Vec::new();
-        for _ in 0..8 {
-            regs.push(
-                pin_mgr
-                    .weight_region(2 * MIB as usize, Arc::new(NoopWeightSource), Some("blk"), None)
-                    .expect("register 2 MiB region"),
-            );
-        }
-        let ids: Vec<varena::RegionId> = regs.iter().map(|r| r.id()).collect();
-        // A 16 MiB weight reservation fits all 8x2 MiB blocks.
-        let full_pin = request_live_loop_prefix(&pin_mgr, &ids, 16 * MIB, 2)
-            .expect("non-empty region list returns PrefixPinSummary");
-        assert!(full_pin.full_resident && full_pin.pinned_count == 8 && full_pin.streamed_count == 0);
-        // A 12 MiB weight reservation with 2 stream slots -> 4 pinned + 4 tail.
-        let partial_pin =
-            request_live_loop_prefix(&pin_mgr, &ids, 12 * MIB, 2).expect("partial prefix pin");
-        assert!(!partial_pin.full_resident);
-        assert_eq!(partial_pin.pinned_count, 4);
-        assert_eq!(partial_pin.streamed_count, 4);
     }
 
     #[test]

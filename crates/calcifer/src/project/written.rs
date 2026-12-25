@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
+    format::{ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -18,7 +18,7 @@ use super::{
 pub(super) const TOOL: &str = "tool";
 const SECTION: &str = "assets";
 /// What a box holds whatever its tool: the platform's words.
-const BOX: [&str; 13] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const BOX: [&str; 14] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
 
 /// A project's boxes and what else it says, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -131,7 +131,7 @@ impl Written {
 
     /// What `snapshot` kept.
     pub(crate) fn of_snapshot(json: &str) -> Result<Self, Error> {
-        serde_json::from_str(json).map_err(|e| Error::new(Kind::Internal, "snapshot_unreadable", format!("a render's snapshot of the project: {e}")))
+        serde_json::from_str(json).map_err(|e| Error::new(Kind::Internal, "snapshot_unreadable", format!("a render's snapshot of the project: {}", super::unparsed(&e))))
     }
 
     /// Box `name`'s fields set, a null cleared, and what was said doing so. Setting what it holds changes nothing. A text is kept with
@@ -347,6 +347,19 @@ impl Written {
         self.get_mut(name)?.fields.clone_from(&back.fields);
         Ok(())
     }
+
+    /// Replay a previously committed history field diff verbatim on `name` (Undo / Redo).
+    /// Values in `Change::Fields` were already normalized and validated when originally written;
+    /// applying them directly preserves server-side transitions (such as atomic Character take
+    /// discard/restore) while still enforcing the structural tool-less image invariant for Characters.
+    pub(crate) fn restore_fields(&mut self, name: &str, fields: &Map<String, Value>) -> Result<(), Error> {
+        let held = self.get_mut(name)?;
+        super::character::check_shape(held, fields)?;
+        for (field, value) in fields {
+            held.set(field, value.clone());
+        }
+        Ok(())
+    }
 }
 
 /// Where a box's words are as its tool changes: its tool's main text (`tool::main_text`) now (`from`, none with no tool or one not
@@ -369,6 +382,13 @@ pub(crate) enum Start {
 pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
     match key {
         ENHANCED => {}
+        VIDEO_TIMELINE => {
+            for span in value.get_mut("generate").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(prompt) = span.get_mut("prompt") {
+                    mentions_renamed(prompt, renamed);
+                }
+            }
+        }
         "character" if value.get("looks").is_some_and(Value::is_array) => {
             if let Some(raws) = value.get_mut("raws") {
                 mentions_renamed(raws, renamed);

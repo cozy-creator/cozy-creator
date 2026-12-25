@@ -1968,10 +1968,12 @@ impl Mp4Reader {
     /// explicit `file:<path>`, symlink rejected). Returns post-rotation (and square-pixel SAR)
     /// display `width`/`height` along with normalized clockwise `rotation_deg`.
     pub fn probe(path: &Path) -> Result<Mp4Probe> {
-        Self::probe_internal(path).map(|(probe, _)| probe)
+        Self::probe_internal(path).map(|(probe, _, _)| probe)
     }
 
-    fn probe_internal(path: &Path) -> Result<(Mp4Probe, bool)> {
+    /// The ordinary probe plus non-square pixel geometry and whether the first
+    /// audio stream lies entirely within the first video's presentation interval.
+    pub(crate) fn probe_internal(path: &Path) -> Result<(Mp4Probe, bool, bool)> {
         validate_local_path_no_nul(path)?;
         reject_if_symlink(path)?;
         let file_arg = ffmpeg_file_arg(path)?;
@@ -2067,6 +2069,13 @@ impl Mp4Reader {
 
         let starts = |of: &serde_json::Value| of["start_time"].as_str()?.parse::<f64>().ok();
         let picture_from_s = starts(video).zip(starts(&json["format"])).map_or(0.0, |(picture, file)| (picture - file).max(0.0));
+        let bounds = |stream: &serde_json::Value| {
+            let start = starts(stream)?;
+            let duration = stream["duration"].as_str()?.parse::<f64>().ok()?;
+            (duration > 0.).then_some((start, start + duration))
+        };
+        let audio_in_picture = audio.and_then(bounds).zip(bounds(video))
+            .is_some_and(|((a, b), (start, end))| start <= a && b <= end);
 
         let frame_count = video["nb_frames"]
             .as_str()
@@ -2121,6 +2130,7 @@ impl Mp4Reader {
                 metadata,
             },
             non_square_sar,
+            audio_in_picture,
         ))
     }
 
@@ -2132,7 +2142,7 @@ impl Mp4Reader {
         start_frame: usize,
         max_frames: Option<usize>,
     ) -> Result<(Mp4Probe, DecodedVideoRgb8)> {
-        let (mut probe, non_square_sar) = Self::probe_internal(path)?;
+        let (mut probe, non_square_sar, _) = Self::probe_internal(path)?;
         if max_frames == Some(0) {
             let (width, height) = (probe.width, probe.height);
             return Ok((

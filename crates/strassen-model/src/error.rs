@@ -4,7 +4,7 @@
 
 use thiserror::Error;
 
-/// Unified error type returned by [`crate::ModelPlugin::run`] and model execution helpers.
+/// Unified error type returned by package runs and model execution helpers.
 #[derive(Debug, Error)]
 pub enum ModelError {
     #[error("input schema error: {0}")]

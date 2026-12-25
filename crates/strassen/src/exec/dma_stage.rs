@@ -32,7 +32,7 @@ pub const MAX_PINNED_DMA_STAGE_BYTES: usize = 128 * 1024 * 1024;
 const PART_ALIGN: usize = 64;
 /// More threads than this don't read a file in RAM faster (`cr-519`, two machines).
 #[cfg(any(feature = "cuda", test))]
-const READERS: usize = 8;
+pub(super) const READERS: usize = 8;
 
 /// Size of one pinned piece, and of all of them (at most [`MAX_PINNED_DMA_STAGE_BYTES`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +88,7 @@ impl UploadSource {
             detail,
         };
         match self {
-            Self::File(file, at) => crate::raw_weights::read_exact_at_file_ref(file, *at, buf)
+            Self::File(file, at) => cozytensors::direct::read_file_exact_at(file, buf, *at)
                 .map_err(|e| err(format!("read {} B at offset {at}: {e}", buf.len()))),
             Self::Bytes(bytes, at) => {
                 let src = (**bytes).as_ref();

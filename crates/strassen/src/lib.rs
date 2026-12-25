@@ -21,6 +21,8 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(any(feature = "cuda", test))]
+mod graph_nodes;
 mod tokenizer_regex;
 mod vocabulary;
 
@@ -43,11 +45,12 @@ pub use author::{
     Bias, Branches, Buckets, Cache, CallForm, CallFormFn, CancelToken, Causal, Chat,
     ChatDialectSpec, ChatRenderFn, CheckpointMount, CheckpointWeightStore, Child, ChildByteGrant,
     ChildDispatcher, ChildGrantBytes, ChildWaitPermit, Children, CompiledForward, ComputeHost,
-    ContractBuilder, ContractWeight, DeltaNet, DetokenizeOpts, Distributed, Draft, DraftFn,
-    DraftMode, DraftPolicy, EncodedVideoOutput, ExecReceipt, FfnAct, FitMismatch, FitReport,
-    ForwardFn, Function, GateMode, GenerateOptions, Generated, Generating, Grammar, Grid, Guidance,
-    Guided, HostMedia, HostTableCtx, HostTableGatherFn, HostTableSpec, HostTensor, InPlaceCursor,
-    Index, Interval, Kv, KvRows, KvView, LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
+    ContractBuilder, ContractWeight, DeltaNet, DetokenizeOpts, Distributed, DistributedPlan,
+    DistributedRun, Draft, DraftFn, DraftMode, DraftPolicy, EncodedVideoOutput, ExecReceipt,
+    FfnAct, FitMismatch, FitReport, ForwardFn, Function, GateMode, GenerateOptions, Generated,
+    Generating, Grammar, Grid, Guidance, Guided, HostMedia, HostTableCtx, HostTableGatherFn,
+    HostTableSpec, HostTensor, InPlaceCursor, Index, Interval, Kv, KvRows, KvView, LeaderPrep,
+    LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
     MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel,
     MediaPiece, MediaPositions, MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, MemoryPhase,
     MemorySnapshot, MemoryWeightResolver, Mod, Moe, MoeKeys, MultiStreamSampler, NdRope,

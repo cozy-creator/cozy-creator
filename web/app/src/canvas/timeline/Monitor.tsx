@@ -1,0 +1,73 @@
+import { useLayoutEffect, useRef } from "react"
+import { useSignal } from "../../ui/signal"
+import { useCanvasStore } from "../context"
+import { Thumb } from "../Media"
+import { isStill, type Layout, named, type Placed } from "./model"
+import type { Preview } from "./Preview"
+
+const PICTURE_HEIGHT = 66
+const STRIP_FRAMES = [1, 2, 4, 8, 16, 32]
+
+/** Its frames side by side, each where it falls in the source: a trim only moves the window on them. */
+export function Strip({ place, scale }: { place: Placed; scale: number }) {
+  const { clip } = place
+  const sha256 = clip.sha256
+  if (!sha256) return null
+  const tile = PICTURE_HEIGHT * (clip.width && clip.height ? clip.width / clip.height : 16 / 9)
+  if (isStill(clip)) {
+    return (
+      <div className="tl-tiles">
+        {Array.from({ length: Math.min(32, Math.max(1, Math.ceil(place.w / tile))) }, (_, n) => (
+          <div key={n} className="tl-tile" style={{ width: tile }}>
+            <Thumb sha256={sha256} cardWidth={128} />
+          </div>
+        ))}
+      </div>
+    )
+  }
+  const whole = (clip.holds ?? place.frames) * scale
+  const strip = STRIP_FRAMES.find((frames) => frames >= Math.round(whole / tile)) ?? 32
+  return (
+    <div className="tl-frames" style={{ left: -place.in * scale, width: whole }}>
+      <Thumb sha256={sha256} cardWidth={128} strip={strip} exact />
+    </div>
+  )
+}
+
+/** What's at the playhead, filling the frame center-cropped as the film is, exact once it's been sought. A click plays or pauses it. Until a
+ *  video clip's own frame is decoded, its poster stands in at no more than its own size (cl-1080). */
+export function Monitor({ preview, layout, empty }: { preview: Preview; layout: Layout; empty: boolean }) {
+  const store = useCanvasStore()
+  const holder = useRef<HTMLDivElement>(null)
+  const still = useRef<HTMLCanvasElement>(null)
+  const showing = useSignal(preview.showing)
+  const live = useSignal(preview.live)
+  const ready = useSignal(preview.ready)
+  const kept = useSignal(preview.kept)
+  const failed = useSignal(preview.failed)
+  useLayoutEffect(() => {
+    preview.attach(holder.current, still.current)
+    return () => preview.attach(null, null)
+  }, [preview])
+  const place = layout.placed[showing ?? -1]
+  const clip = place?.clip
+  const moving = clip && !isStill(clip) && clip.path
+  const drawn = Boolean(kept && (!live || !ready))
+  const videoReady = moving && live && ready
+  const pictureReady = () => {
+    const image = holder.current?.parentElement?.querySelector("img")
+    if (place && clip?.sha256 && image) preview.picture(place.index, clip.sha256, image)
+  }
+  return (
+    <div className="tl-monitor" data-clip={clip ? (clip.name ?? named(clip)) : undefined} data-live={live ? "" : undefined} onClick={() => !empty && preview.toggle()}>
+      {clip?.sha256 && !clip.missing && (isStill(clip) || !(videoReady || drawn)) && store.projectId && (
+        <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} onSize={pictureReady} />
+      )}
+      <canvas ref={still} className={drawn ? "" : "off"} />
+      {/* One for the box, there only while it holds its slot: what plays is whatever it holds now. */}
+      <div ref={holder} className={`tl-video ${videoReady ? "" : "off"}`} />
+      {empty && <p className="tl-empty">Drop videos and images on the timeline</p>}
+      {failed && <p className="tl-empty">{failed}</p>}
+    </div>
+  )
+}

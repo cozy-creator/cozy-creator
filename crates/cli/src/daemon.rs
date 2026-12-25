@@ -41,11 +41,28 @@ pub(crate) async fn restart_calcifer(ctx: &Context, _args: Restart) -> Result<Ex
 }
 
 #[derive(clap::Args, Debug)]
-pub(crate) struct Status {}
+pub(crate) struct Status {
+    #[command(subcommand)]
+    command: Option<StatusCommand>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum StatusCommand {
+    /// Dismiss the warnings that stay until you've seen them. No file is deleted.
+    Dismiss,
+}
 
 /// The current project's health, active downloads, and actionable warnings.
-pub(crate) async fn status(ctx: &Context, _args: Status) -> Result<ExitCode, Error> {
-    let project = crate::project::current(ctx).await?;
+pub(crate) async fn status(ctx: &Context, args: Status) -> Result<ExitCode, Error> {
+    let mut project = crate::project::current(ctx).await?;
+    if let Some(StatusCommand::Dismiss) = args.command {
+        let client = ctx.calcifer().await?;
+        for warning in project.warnings.iter().filter_map(|warning| warning.id.as_deref()) {
+            let _: serde_json::Value = client.delete(&crate::calcifer_client::path(&["v1", "projects", &project.id, "warnings", warning])).await?;
+        }
+        project = crate::project::current(ctx).await?;
+    }
+    project.warnings.iter_mut().filter(|warning| warning.id.is_some()).for_each(|warning| warning.message += " `cozy status dismiss` ends this warning.");
     let downloads = active_downloads(ctx, &project.id).await;
     let attention = project.absent > 0 || !project.missing.is_empty() || !project.warnings.is_empty() || !project.unsent.is_empty();
     let mut next: Vec<String> = Vec::new();
