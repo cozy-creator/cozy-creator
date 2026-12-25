@@ -751,7 +751,7 @@ impl Document {
         beside.iter().filter_map(|held| self.told(held)).filter(|said| told.insert(said.clone())).collect()
     }
 
-    /// Only what a person set, and can set again: a box's field or name, or the project's. Not of a box that is gone.
+    /// Only what a person set, and can set again: a box's field or name. Not of a box that is gone.
     fn told(&self, Beside { path, stands, others }: &Beside) -> Option<String> {
         if others.is_empty() {
             return None;
@@ -762,7 +762,6 @@ impl Document {
             ["boxes", id, "name"] => Some(format!("More than one computer renamed {} before they synced. Another called it {was}.", name(id)?)),
             ["boxes", id, "fields", field] => Some(format!("More than one computer set `{field}` of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", name(id)?)),
             ["boxes", id, "fields", field, .., part] => Some(format!("More than one computer set {} of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", if part.parse::<usize>().is_ok() { format!("`{field}`") } else { format!("`{part}` in `{field}`") }, name(id)?)),
-            ["head", key] => Some(format!("More than one computer set this project's `{key}` before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.")),
             _ => None,
         }
     }
@@ -804,6 +803,12 @@ impl Document {
         let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(at)).collect();
         purged.retain(|file| !named.contains(super::folder::prefix_of(file)));
         Ok(purged)
+    }
+
+    /// The name and the fields of box `id`, also of one that is deleted.
+    pub(super) fn record_of(&self, id: &str) -> Option<(String, Map<String, Value>)> {
+        let held = root_records(&self.projection, "boxes")?.get(id)?;
+        Some((text(held, "name"), object(held, "fields")?.clone()))
     }
 
     pub(super) fn identity(&self) -> Option<(String, String)> {
@@ -1006,7 +1011,7 @@ fn ops_in(projection: &Projection) -> Result<Vec<OpRow>, Error> {
         row.uid.clone_from(uid);
         rows.push(row);
     }
-    rows.sort_by(|a, b| (&a.id, &a.uid).cmp(&(&b.id, &b.uid)));
+    rows.sort_by(|a, b| (a.id, a.at_ms, &a.uid).cmp(&(b.id, b.at_ms, &b.uid)));
     Ok(rows)
 }
 
@@ -1615,6 +1620,29 @@ fn alike(was: &Value, is: &Value) -> bool {
         (Value::Object(was), Value::Object(is)) => ["id", "ref"].iter().all(|key| was.get(*key) == is.get(*key)),
         _ => std::mem::discriminant(was) == std::mem::discriminant(is),
     }
+}
+
+/// `one` and `other`, each made from `from` in `field`, as a merge puts them together. None unless all are prose, lists or maps alike.
+pub(super) fn together(prose: &Prose, field: &str, from: &Value, one: &Value, other: &Value) -> Option<Value> {
+    if from.is_string() && !prose.has(field) {
+        return None;
+    }
+    let kind = |value: &Value| (!value.is_null() && !value.is_boolean() && !value.is_number()).then(|| std::mem::discriminant(value));
+    if kind(from)? != kind(one)? || kind(from)? != kind(other)? {
+        return None;
+    }
+    let merged = || -> Result<Value, Error> {
+        let mut doc = AutoCommit::new().with_actor(ActorId::from([0]));
+        put_node(&mut doc, &ROOT, Prop::from(field), None, from, false, prose)?;
+        doc.commit();
+        let mut theirs = doc.fork().with_actor(ActorId::from([1]));
+        put_node(&mut theirs, &ROOT, Prop::from(field), Some(from), other, false, prose)?;
+        put_node(&mut doc, &ROOT, Prop::from(field), Some(from), one, false, prose)?;
+        doc.merge(&mut theirs).map_err(invalid)?;
+        let (value, object) = doc.get(ROOT, field).map_err(invalid)?.ok_or_else(|| invalid("no merged value"))?;
+        materialize(&doc, &object, value, "", None)
+    };
+    merged().ok()
 }
 
 /// What turns `from` into `to`, in code points: where they first differ, how much of `from` goes, and what comes in its place.

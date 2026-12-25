@@ -1198,7 +1198,7 @@ impl Lock {
         self.restore(name, "")
     }
 
-    /// Box `id`'s row a delete set aside (any of `name`'s with no id), back under `name` as it was before, if its window hasn't ended and
+    /// Box `id`'s row a delete set aside, whatever it was called (any of `name`'s with no id), back under `name` as it was before, if its window hasn't ended and
     /// nothing holds that name. Whether one came back.
     pub(crate) fn restore(&mut self, name: &str, id: &str) -> bool {
         let key = name_key(name);
@@ -1206,17 +1206,11 @@ impl Lock {
             return false;
         }
         let now = super::now_ms();
-        let prefix = format!("{key}{TOMBSTONE}");
-        let latest = |of_box: bool| {
-            (self.assets.iter())
-                .filter(|(at, held)| at.starts_with(&prefix) && (!of_box || held.id == id) && !held.lapsed(now) && held.files().next().is_some())
-                .max_by_key(|(at, _)| at[prefix.len()..].parse::<u32>().unwrap_or(0))
-                .map(|(at, _)| at.clone())
-        };
-        let at = latest(!id.is_empty()).or_else(|| latest(false));
+        let at = self.buried(name, id, |held| !held.lapsed(now) && held.files().next().is_some()).cloned();
         let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
         (held.deleted_ms, held.held) = (None, None);
         held.held_media.clear();
+        held.name = name.to_owned();
         if held.on_record().next().is_some() {
             self.assets.insert(key, held);
         }
@@ -1239,14 +1233,18 @@ impl Lock {
 
     /// The tombstone row a delete of box `id` (else of `name`) set aside, the latest.
     pub(crate) fn deleted_box(&self, name: &str, id: &str) -> Option<&Asset> {
-        let prefix = format!("{}{TOMBSTONE}", name_key(name));
-        let latest = |of_box: bool| {
-            (self.assets.iter())
-                .filter(|(at, held)| at.starts_with(&prefix) && (!of_box || held.id == id))
-                .max_by_key(|(at, _)| at[prefix.len()..].parse::<u32>().unwrap_or(0))
-                .map(|(_, held)| held)
+        self.buried(name, id, |_| true).map(|at| &self.assets[at])
+    }
+
+    /// Where the latest row is that a delete of box `id`, whatever it was called, else of `name`, set aside, of those that are `wanted`.
+    fn buried(&self, name: &str, id: &str, wanted: impl Fn(&Asset) -> bool) -> Option<&String> {
+        let key = name_key(name);
+        let latest = |its: &dyn Fn(&str, &Asset) -> bool| {
+            let rows = self.assets.iter().filter_map(|(at, held)| Some((at.split_once(TOMBSTONE)?, at, held)));
+            rows.filter(|((was, _), _, held)| its(was, held) && wanted(held)).max_by_key(|((_, count), ..)| count.parse::<u32>().unwrap_or(0)).map(|(_, at, _)| at)
         };
-        latest(!id.is_empty()).or_else(|| latest(false))
+        let its = if id.is_empty() { None } else { latest(&|_, held| held.id == id) };
+        its.or_else(|| latest(&|was, _| was == key))
     }
 
     /// The row a delete of box `id` set aside under `name`, the latest; none for a box with no id (nothing says it's the same box).
@@ -1823,6 +1821,11 @@ impl Folder {
     /// What's written from now on asks these packages' tools which of their fields are prose.
     pub(crate) fn knows(&self, packages: &Arc<PackagesStore>) {
         drop(self.shared.packages.set(packages.clone()));
+    }
+
+    /// Which fields of a box of `tool` are prose.
+    pub(super) fn prose<'a>(&'a self, tool: Option<&'a Value>) -> super::crdt::Prose<'a> {
+        super::crdt::Prose::of(tool, self.shared.packages.get().map(Arc::as_ref))
     }
 
     /// Its identity: the document's, as its rows keep it beside it (`db::identity`).

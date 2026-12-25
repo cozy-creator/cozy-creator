@@ -1118,12 +1118,16 @@ export type HeldRequest = { digests: Array<string>, };
 /**
  * `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.
  */
-export type History = { entries: Array<HistoryEntry>, undo?: number | null, redo?: number | null, };
+export type History = { entries: Array<HistoryEntry>, undo?: string | null, redo?: string | null, };
 
 /**
  * One edit of a project as its history keeps it: what it did in plain words, and whether it's undone.
  */
-export type HistoryEntry = { id: number, at_ms: number, by: By, words: string,
+export type HistoryEntry = {
+/**
+ * The same on every computer that has the project, and no other entry's.
+ */
+id: string, at_ms: number, by: By, words: string,
 /**
  * The assets it touched.
  */
@@ -1134,23 +1138,19 @@ names?: Array<string>,
 edits?: Array<string>, undone?: Undone | null, };
 
 /**
- * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with `to`, every entry back to it (undo)
- * or up to it (redo); with nothing, the next.
+ * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
  */
-export type HistoryStep = { entry?: number | null, edit?: string | null, to?: number | null, };
+export type HistoryStep = { entry?: string | null, edit?: string | null, };
 
 /**
- * What a step undid or redid, in the order it did them; `already` when the entry asked was so already.
+ * What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.
  */
 export type HistoryStepped = { entries: Array<HistoryEntry>, already?: boolean,
 /**
- * What refused the next of a `to`, short of it.
+ * What came back without its files or not at all, as a person says it: a box whose undo window ended (cl-919), a field where a sync kept
+ * another computer's edit.
  */
-stopped?: ErrorBody | null,
-/**
- * What came back without its files, as a person says it: a box whose undo window ended (cl-919).
- */
-lost?: Array<string>, undo?: number | null, redo?: number | null, };
+lost?: Array<string>, undo?: string | null, redo?: string | null, };
 
 /**
  * When a Hub last answered a machine listing.
