@@ -126,7 +126,9 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
     lift(pressed) {
       const from = pressed.closest<HTMLElement>(".take[data-take]")
       const version = from && asset.prefixes?.find((held) => held.number === Number(from.dataset.take))
-      return from && version?.main ? { load: { take: taken(store, name, asset, { ...version, main: version.main }) }, from } : null
+      const main: Shown | null | undefined = version && version.main
+      // A crop being saved has no file of its own yet, only that of the picture it cuts.
+      return from && version && main && !main.cut ? { load: { take: taken(store, name, asset, { ...version, main }) }, from } : null
     },
   })
   const { look } = takeScope(view)

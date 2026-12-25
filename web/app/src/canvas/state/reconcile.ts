@@ -213,8 +213,8 @@ export function reconcileSnapshot(
       present: Boolean(incoming),
       asset: incoming,
       prevAssetEtag: record.serverAsset?.etag ?? null,
-      // When this very row was read: a later read of others says nothing of an edit this one doesn't hold yet.
-      snapshotSeq: incoming ? (snapshot.beganOf?.[incoming.name] ?? snapshot.wholeBegan) : snapshot.began,
+      snapshotSeq: snapshot.began,
+      rowSeq: (incoming && snapshot.beganOf?.[incoming.name]) ?? snapshot.wholeBegan,
       wholeSnapshotSeq: snapshot.wholeBegan,
       oldNamePresent: record.overlay.kind === "renaming" && snapshot.presentNames.has(record.overlay.fromServerName),
       oldNameReusedByOther:

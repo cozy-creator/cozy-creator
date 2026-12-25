@@ -2944,7 +2944,7 @@ export class CanvasStore {
       (served, write) => this.client.cropAsset(this.projectId!, served, { ...(number === undefined ? {} : { version: number }), ...rect }, write),
       "crop",
       edit,
-      { done: saved, refused: () => this.view(key, viewed) },
+      { adds: next, done: saved, refused: () => this.view(key, viewed) },
     )
     this.pickTake(key, next)
   }
@@ -3465,7 +3465,7 @@ export class CanvasStore {
 
   // ─── Optimistic Row Patches (`over`) ──────────────────────────────────────
 
-  private overlayPatch(id: NodeId, row: Partial<Asset>): { patchId: number; ack(seq: MutationSeq, etag?: string): void; drop(): void } {
+  private overlayPatch(id: NodeId, row: Partial<Asset>, adds?: number): { patchId: number; ack(seq: MutationSeq, etag?: string): void; drop(): void } {
     const patchId = ++this.nextPatchId
     const rec = this.getById(id)
     if (rec) {
@@ -3473,6 +3473,7 @@ export class CanvasStore {
         type: "user_overlay_patch",
         patchId,
         row,
+        adds,
         baseRev: rec.serverAsset?.etag ?? null,
       })
     }
@@ -3495,12 +3496,12 @@ export class CanvasStore {
     send: (served: string, write: Write, show: (row: Partial<Asset>) => void) => Promise<T | null>,
     what: string,
     edit: string | undefined,
-    then?: { done?(answer: T): void; refused?(): void; gone?(): void },
+    then?: { adds?: number; done?(answer: T): void; refused?(): void; gone?(): void },
   ) {
     const rec = this.get(name)
     if (!rec?.asset) return
     const id = rec.id
-    let shown = row ? this.overlayPatch(id, row) : undefined
+    let shown = row ? this.overlayPatch(id, row, then?.adds) : undefined
     const show = (later: Partial<Asset>) => {
       if (!shown && this.getById(id)) shown = this.overlayPatch(id, later)
     }
