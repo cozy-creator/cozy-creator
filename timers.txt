@@ -170,8 +170,8 @@ crates/engine/src/hub.rs | Capability::renew | wait_timeout | wait | c | sleep u
 crates/engine/src/in_process.rs | InProcessHost::shutdown | wait_timeout | STORE_RELEASE_DRAIN | e | post-stop drain grace for lingering in-process store handles without self-deadlocking on owner.lock
 crates/engine/src/journal.rs | Journal::accept_runs | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
 crates/engine/src/journal.rs | Journal::open_reader | busy_timeout | 5s | a | per-statement SQLite busy_timeout for journal reader
-crates/engine/src/journal.rs | Journal::writable | busy_timeout | ZERO | a | disable SQLite busy_timeout while asking whether a run's record takes a write
-crates/engine/src/journal.rs | Journal::writable#2 | busy_timeout | wait | a | restore SQLite busy_timeout after asking
+crates/engine/src/journal.rs | Journal::at_once | busy_timeout | ZERO | a | disable SQLite busy_timeout while a run's record is written, or asked whether it could be, without waiting
+crates/engine/src/journal.rs | Journal::at_once#2 | busy_timeout | wait | a | restore SQLite busy_timeout afterwards
 crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | connect_timeout | CONNECT_TIMEOUT | a | per-call sidecar download TCP/TLS connect bound
 crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | read_timeout | read_silence | a | per-call sidecar download read silence bound (resets on every byte)
 crates/engine/src/machine/local_sidecars.rs | SidecarHealer::ensure_ready_inner | elapsed_cmp | dyn | e | retry backoff window after failed sidecar download

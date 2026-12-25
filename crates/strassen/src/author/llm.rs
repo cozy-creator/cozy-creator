@@ -362,7 +362,7 @@ pub type HostTableGatherFn = fn(&HostTableCtx<'_>) -> AuthorResult<Vec<u8>>;
 /// Generic host-resident per-token table lookup specification for [`Toks::host_table`].
 ///
 /// A step's rows are read from host storage together (e.g. via
-/// `WeightResolver::load_weight_rows_f32`, keeping multi-GB tables completely out of GPU VRAM)
+/// `WeightResolver::load_weight_rows`, keeping multi-GB tables completely out of GPU VRAM)
 /// while streaming only `[seq_len, cols]` bytes per step as a `FastGraphInput::Host` input
 /// (preserving warm CUDA-graph decode replay).
 #[derive(Clone)]
@@ -797,10 +797,10 @@ impl<'g> Pos<'g> {
 /// How a kept value follows the tokens: what giving it room, saving it and taking tokens back mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keep {
-    /// A row for each token, or for each group of a few, at its place. Taking tokens back only moves
+    /// A row for each group of `tokens`, mostly one, at its place. Taking tokens back only moves
     /// the end: rows past it are written again before they are read. So it's never a ring, which
     /// would write over rows still needed; a sliding window is a mask over all of them.
-    Rows,
+    Rows { axis: usize, tokens: usize },
     /// One value, left by the last token. Taking tokens back puts an earlier one back.
     Latest,
 }
@@ -910,6 +910,17 @@ pub(crate) struct Kept {
     left: Left,
     /// Room for a copy from before the step and after each of its tokens, and the bytes between two.
     copies: Option<(TensorDesc, usize)>,
+}
+
+impl Kept {
+    /// Its shape with room for `cap` tokens.
+    fn with_room(&self, cap: usize) -> TensorDesc {
+        let mut desc = self.desc.clone();
+        if let Keep::Rows { axis, tokens } = self.keep {
+            desc.shape[axis] = (cap / tokens).max(1);
+        }
+        desc
+    }
 }
 
 struct Declared<'g> {
@@ -1240,11 +1251,12 @@ impl<'g> Kv<'g> {
                         dtype,
                         Layout::Bshd,
                     );
+                    let keep = Keep::Rows { axis: 1, tokens: 1 };
                     let (k_pre, v_pre) = match (self.last(layer, KEYS), self.last(layer, VALUES)) {
                         (Some(kp), Some(vp)) => (kp, vp),
                         _ => (
-                            self.declare(layer, KEYS, Keep::Rows, rows.clone())?,
-                            self.declare(layer, VALUES, Keep::Rows, rows)?,
+                            self.declare(layer, KEYS, keep, rows.clone())?,
+                            self.declare(layer, VALUES, keep, rows)?,
                         ),
                     };
                     if self.scatter_into_prefix {
@@ -1416,7 +1428,8 @@ impl<'g> Kv<'g> {
 
     /// Declare a row-indexed stateful buffer (`Keep::Rows`, eligible for `DeviceDirect` in-place
     /// CUDA-graph replay when `step_cursor().scatter_into_prefix` is true and automatic rollback
-    /// on speculative draft rejection).
+    /// on speculative draft rejection). Each `tokens` tokens share a row of its first dimension, so
+    /// `desc` has `step_cursor().kv_cap / tokens` of them.
     ///
     /// Callers using out-of-place kernels (`!step_cursor().scatter_into_prefix`) MUST pass the
     /// returned updated buffer to [`Self::commit_in_place_rows`].
@@ -1424,6 +1437,7 @@ impl<'g> Kv<'g> {
         &mut self,
         layer: usize,
         name: &'static str,
+        tokens: usize,
         desc: TensorDesc,
     ) -> AuthorResult<Value<'g>> {
         if self.stateless {
@@ -1434,13 +1448,17 @@ impl<'g> Kv<'g> {
                 ),
             });
         }
-        if desc.shape.is_empty() || desc.shape.iter().any(|&d| d == 0) {
+        let rows = self.kv_cap.checked_div(tokens).map(|n| n.max(1));
+        if rows.is_none() || desc.shape.first() != rows.as_ref() || desc.shape.contains(&0) {
             return Err(AuthorError::InvalidShape {
                 op: "Kv::declare_in_place_rows".into(),
-                detail: format!("layer {layer} '{name}': invalid shape {:?}", desc.shape),
+                detail: format!(
+                    "layer {layer} '{name}': {:?} hasn't a row for each {tokens} of {} tokens",
+                    desc.shape, self.kv_cap
+                ),
             });
         }
-        self.declare_own(layer, name, Keep::Rows, desc)
+        self.declare_own(layer, name, Keep::Rows { axis: 0, tokens }, desc)
     }
 
     /// Record the out-of-place updated tensor for a buffer declared via
@@ -1458,7 +1476,7 @@ impl<'g> Kv<'g> {
                 detail: format!("layer {layer} has no declared rows buffer named {name:?}"),
             });
         };
-        if d.kept.keep != Keep::Rows {
+        if !matches!(d.kept.keep, Keep::Rows { .. }) {
             return Err(AuthorError::InvalidOp {
                 op: "Kv::commit_in_place_rows".into(),
                 detail: format!("layer {layer} {name:?} was not declared with Keep::Rows"),
@@ -1507,7 +1525,7 @@ impl<'g> Kv<'g> {
             });
         };
         *room = self.kv_cap;
-        let last = self.declare_own(layer, name, Keep::Rows, desc)?;
+        let last = self.declare_own(layer, name, Keep::Rows { axis: 0, tokens: 1 }, desc)?;
         let start = Index::Bound(self.earlier_tokens("Kv::rows")?);
         let all = ops.write_slice(last, &[(0, start)], x)?;
         self.leave(layer, name, Left::Rows(0), x);
@@ -2397,6 +2415,8 @@ pub(crate) struct RecordedLmGraph {
     /// One for each input after the fixed ones.
     bound: Vec<Bound>,
     host_table_specs: Vec<RecordedHostTableSpec>,
+    /// Whether a run may have less room than it was recorded with.
+    any_room: bool,
     /// Whether the kernels that write kept values in place can.
     in_place: bool,
     has_hidden: bool,
@@ -4617,6 +4637,14 @@ pub(crate) fn kv_bucket_capacity(needed: usize) -> usize {
     needed.max(1).next_multiple_of(step)
 }
 
+/// The room a short step is planned for while a state has `cap`: one plan and one captured graph
+/// serve a chat that grows.
+fn planned_room(cap: usize) -> usize {
+    // More makes the arena larger for every chat. `QsaIndexMask` can't sort more groups of 4 yet.
+    const SHORT_CHAT: usize = 32_768;
+    cap.next_power_of_two().max(SHORT_CHAT)
+}
+
 fn import_i32_vec(
     host: &mut (dyn RequestHost + '_),
     shape: Vec<usize>,
@@ -6324,13 +6352,15 @@ enum Undo<'r> {
     Before(State<Tensor<'r>>),
 }
 
+/// `src` and zeros after it in a buffer of its own, with addresses to grow to `reserve` bytes.
 fn private_copy<'r>(
     host: &mut (dyn RequestHost + '_),
     desc: &TensorDesc,
+    reserve: u64,
     src: Option<&Tensor<'r>>,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<Tensor<'r>> {
-    let fresh = wrap(host.create_zeros(desc.clone())?, None);
+    let fresh = wrap(host.create_zeros_to_grow(desc.clone(), reserve)?, None);
     if let Some(src) = src {
         let start = vec![0; desc.shape.len()];
         host.write_slice_unpublished(fresh.handle_id(), src.handle_id(), &start, 1)?;
@@ -6339,7 +6369,7 @@ fn private_copy<'r>(
 }
 
 /// Gives every kept value room for `cap` tokens, and those the step writes to a buffer no fork or
-/// saved prefix shares. Says whether that took new buffers.
+/// saved prefix shares. Says whether that took memory.
 fn ready_state<'r>(
     host: &mut (dyn RequestHost + '_),
     state: &mut State<Tensor<'r>>,
@@ -6351,14 +6381,22 @@ fn ready_state<'r>(
     // First, so that a value left larger by a failure here is never copied into a smaller one.
     state.cap = cap;
     for k in kept {
+        let desc = k.with_room(cap);
         let now = state.kept.get(&k.key).map(|(_, now)| now);
         if let Some(now) = now {
             let own = now.interest_count() == 1 && host.is_handle_unaliased(now.handle_id(), 1);
-            if *now.desc() != k.desc {
+            if *now.desc() != desc {
                 if !grew {
                     host.maybe_inject_speculative_repair_fault("kv_growth_oom")?;
                 }
-                grew = true;
+                (grew, fresh) = (true, true);
+                if let Keep::Rows { axis, .. } = k.keep
+                    && own
+                    && let Some(longer) = host.grow_handle(now.handle_id(), &desc, axis)?
+                {
+                    state.kept.insert(k.key, (k.keep, wrap(longer, None)));
+                    continue;
+                }
             } else if own || k.left == Left::Whole {
                 continue;
             } else {
@@ -6366,7 +6404,8 @@ fn ready_state<'r>(
             }
         }
         fresh = true;
-        let own = private_copy(host, &k.desc, now, wrap)?;
+        let reserve = k.with_room(planned_room(cap)).byte_len()?;
+        let own = private_copy(host, &desc, reserve, now, wrap)?;
         state.kept.insert(k.key, (k.keep, own));
     }
     if grew {
@@ -6396,9 +6435,28 @@ pub fn recorded_step(
     Ok(record_step(host, &mut Session::new(role, 0, 0), model, &step, room, true, false)?.graph.clone())
 }
 
-/// The graph of a step of this shape with room for `cap` tokens, recorded once. `direct` is for
-/// kernels that write kept values in place, `copies` for those to leave copies of them.
+/// The graph of a step of this shape for a state with room for `cap` tokens, recorded once. `direct`
+/// is for kernels that write kept values in place, `copies` for those to leave copies of them.
 fn record_step<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    step: &Step<'_, 'r>,
+    cap: usize,
+    direct: bool,
+    copies: bool,
+) -> AuthorResult<Arc<RecordedLmGraph>> {
+    if direct && step.ids.len() <= SHORT_STEP {
+        let room = planned_room(cap);
+        let recorded = record_step_with(host, session, model, step, room, direct, copies)?;
+        if recorded.any_room || room == cap {
+            return Ok(recorded);
+        }
+    }
+    record_step_with(host, session, model, step, cap, direct, copies)
+}
+
+fn record_step_with<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
     model: &'static Lm,
@@ -6571,9 +6629,22 @@ fn record_step<'r>(
         Bound::Copies(_) => true,
         Bound::HostTable(_) | Bound::Window(_) => false,
     };
-    let stay = graph.inputs[descs.len()..].iter().zip(&bound).filter(|(_, bound)| stays(bound));
-    let stay = stay.map(|(&input, _)| input).collect();
-    let graph = graph.with_in_place(stay);
+    let named = graph.inputs[descs.len()..].iter().zip(&bound);
+    let stay = named.clone().filter(|(_, bound)| stays(bound)).map(|(&input, _)| input).collect();
+    let rows = named.filter_map(|(&input, bound)| match *bound {
+        Bound::Kept(i) => match kept[i].keep {
+            Keep::Rows { axis, .. } => Some((input, axis)),
+            Keep::Latest => None,
+        },
+        _ => None,
+    });
+    let rows: BTreeMap<_, _> = rows.collect();
+    let mut any_room = direct && n <= SHORT_STEP;
+    let mut graph = graph.with_in_place(stay);
+    if any_room && !rows.is_empty() {
+        graph = graph.with_growing(rows);
+        any_room = !graph.growing.is_empty();
+    }
     let graph = match expert_slots {
         Some(count) => graph.with_expert_slots(count)?,
         None => graph,
@@ -6583,6 +6654,7 @@ fn record_step<'r>(
         kept,
         bound,
         host_table_specs,
+        any_room,
         in_place,
         has_hidden,
         logits_dtype,
@@ -6642,7 +6714,7 @@ fn run_step<'r>(
         let mut fresh = false;
         for (key, desc) in recorded.kept.iter().filter_map(|k| Some((k.key, &k.copies.as_ref()?.0))) {
             if session.copies.get(&key).is_none_or(|t| t.desc() != desc) {
-                session.copies.insert(key, private_copy(host, desc, None, wrap)?);
+                session.copies.insert(key, private_copy(host, desc, 0, None, wrap)?);
                 fresh = true;
             }
         }
