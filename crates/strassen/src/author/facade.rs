@@ -1825,6 +1825,25 @@ pub trait RequestHost {
     ) -> AuthorResult<Option<Vec<u8>>> {
         Ok(Some(local_payload.to_vec()))
     }
+
+    fn ulysses_send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()> {
+        Err(AuthorError::InvalidOp {
+            op: "Distributed::send_bytes".into(),
+            detail: format!(
+                "point-to-point send to rank {dst_rank} ({} bytes) requires a distributed host",
+                payload.len()
+            ),
+        })
+    }
+
+    fn ulysses_recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>> {
+        Err(AuthorError::InvalidOp {
+            op: "Distributed::recv_bytes".into(),
+            detail: format!(
+                "point-to-point recv from rank {src_rank} ({byte_len} bytes) requires a distributed host"
+            ),
+        })
+    }
 }
 
 /// Host-supplied lifetime-branded request capability (`cr-434` §4, `API-REVISION.md` A4–A19).
@@ -2406,6 +2425,23 @@ impl<'r> Distributed<'_, 'r> {
                 }
             }
         }
+    }
+
+    /// Send host bytes directly to `dst_rank` via point-to-point `ncclSend` (chunked `<= 64 MiB`
+    /// through reusable device + pinned host staging; zero non-participating rank sync).
+    pub fn send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()> {
+        self.0.check_cancelled()?;
+        self.0.host.borrow_mut().ulysses_send_bytes(dst_rank, payload)
+    }
+
+    /// Receive `byte_len` host bytes directly from `src_rank` via point-to-point `ncclRecv`
+    /// (chunked `<= 64 MiB` through reusable device + pinned host staging).
+    pub fn recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>> {
+        self.0.check_cancelled()?;
+        self.0
+            .host
+            .borrow_mut()
+            .ulysses_recv_bytes(src_rank, byte_len)
     }
 }
 
@@ -5966,11 +6002,16 @@ pub struct SessionRequestHost<'a> {
     host_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     relieve_vram_cb: Option<RelieveVramFn<'a>>,
     release_ephemera_cb: Option<ReleaseEphemeraFn<'a>>,
+    _pg_invoke_guard: Option<crate::engine::ProcessGroupInvokeGuard>,
 }
 
 impl<'a> SessionRequestHost<'a> {
     pub fn new(session: &'a mut AuthorSession) -> Self {
         let cancel_token = session.request_spec().cancel_token();
+        let pg_invoke_guard = session
+            .backend()
+            .process_group()
+            .map(|pg| pg.enter_invoke());
         Self {
             session,
             encoder_parent: None,
@@ -6041,6 +6082,7 @@ impl<'a> SessionRequestHost<'a> {
             host_resources: BTreeMap::new(),
             relieve_vram_cb: None,
             release_ephemera_cb: None,
+            _pg_invoke_guard: pg_invoke_guard,
         }
     }
 
@@ -8176,6 +8218,30 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         let eng = Arc::clone(self.session.backend().engine());
         pg.gather_host_bytes_ragged(&eng, local_payload, rank_byte_counts, 0)
+            .map_err(AuthorError::Strassen)
+    }
+
+    fn ulysses_send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()> {
+        let Some(pg) = self.session.backend().process_group().cloned() else {
+            return Err(AuthorError::InvalidOp {
+                op: "Distributed::send_bytes".into(),
+                detail: format!("cannot send {} bytes to rank {dst_rank} without distributed ProcessGroup", payload.len()),
+            });
+        };
+        let eng = Arc::clone(self.session.backend().engine());
+        pg.p2p_send_host_bytes(&eng, dst_rank, payload)
+            .map_err(AuthorError::Strassen)
+    }
+
+    fn ulysses_recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>> {
+        let Some(pg) = self.session.backend().process_group().cloned() else {
+            return Err(AuthorError::InvalidOp {
+                op: "Distributed::recv_bytes".into(),
+                detail: format!("cannot recv {byte_len} bytes from rank {src_rank} without distributed ProcessGroup"),
+            });
+        };
+        let eng = Arc::clone(self.session.backend().engine());
+        pg.p2p_recv_host_bytes(&eng, src_rank, byte_len)
             .map_err(AuthorError::Strassen)
     }
 }

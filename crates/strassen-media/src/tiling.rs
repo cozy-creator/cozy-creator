@@ -7,12 +7,90 @@
 //! Endpoint ramp (`i / extent`, [`linear_blend_weights`] + [`split_tiles_aligned`]):
 //! MiniMax-H3 & LTX-2.5 3D/2D video/image VAEs.
 
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{MediaError, Result};
+
+/// Maximum Rayon worker threads per process for CPU-side tiled media stitching, seam blending,
+/// and RGB8 conversion (`cr-469`). Caps high-core datacenter nodes (e.g. `8× H100` with 192
+/// threads) so `W` concurrent GPU worker processes never oversubscribe CPU cores (`8 × 192 = 1536`
+/// threads) or thrash NUMA caches.
+pub const MAX_MEDIA_RAYON_THREADS: usize = 16;
+
+/// Compute the deterministic per-process Rayon thread budget for media stitching/conversion given
+/// `available_cpus`, `concurrent_workers` (e.g. active Ulysses `world_size`), and an optional
+/// explicit `RAYON_NUM_THREADS` cap.
+#[inline]
+pub fn media_cpu_thread_budget_for(
+    available_cpus: usize,
+    concurrent_workers: usize,
+    env_cap: Option<usize>,
+) -> usize {
+    let avail = available_cpus.max(1);
+    let workers = concurrent_workers.max(1);
+    let bounded = (avail / workers).clamp(1, MAX_MEDIA_RAYON_THREADS);
+    match env_cap.filter(|&n| n > 0) {
+        Some(cap) => bounded.min(cap).max(1),
+        None => bounded,
+    }
+}
+
+/// Resolve this process's bounded media Rayon thread budget for `concurrent_workers` active
+/// sibling GPU processes, respecting `RAYON_NUM_THREADS` when set.
+pub fn media_cpu_thread_budget(concurrent_workers: usize) -> usize {
+    let avail = std::thread::available_parallelism().map_or(1, usize::from);
+    let env_cap = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    media_cpu_thread_budget_for(avail, concurrent_workers, env_cap)
+}
+
+fn cached_bounded_media_pool(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
+    static POOLS: OnceLock<Mutex<BTreeMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+    let num_threads = threads.max(1);
+    let cache = POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(existing) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&num_threads)
+        .cloned()
+    {
+        return Some(existing);
+    }
+    let built = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(move |i| format!("cozy-media-{num_threads}-{i}"))
+            .build()
+            .ok()?,
+    );
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Some(Arc::clone(
+        guard.entry(num_threads).or_insert_with(|| Arc::clone(&built)),
+    ))
+}
+
+/// Execute `f` inside a lazily-cached, process-bounded Rayon [`rayon::ThreadPool`] sized for
+/// `concurrent_workers` sibling processes (`cr-469`).
+///
+/// Always installs into the bounded pool (even when the budget is `1`) so nested `.par_iter()` /
+/// `.par_chunks_mut()` calls inside `strassen-media` never escape to Rayon's unbounded global
+/// `available_parallelism()` thread pool.
+pub fn with_bounded_media_pool<R: Send>(
+    concurrent_workers: usize,
+    f: impl FnOnce() -> R + Send,
+) -> R {
+    let threads = media_cpu_thread_budget(concurrent_workers);
+    match cached_bounded_media_pool(threads) {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
 
 // ============================================================================
 // 1. 1-D Overlapping Span Ranges (Shared MultiDiffusion / Adaptive VAE)
@@ -1893,5 +1971,52 @@ mod tests {
         let clamped_high = sample_posterior_f32(&[0.0, 0.0, 100.0, 100.0], 1, 2, 1, 42).unwrap();
         assert!(clamped_high.iter().all(|v| v.is_finite()));
         assert!(sample_posterior_f32(&[0.0; 3], 1, 2, 1, 42).is_err());
+    }
+
+    #[test]
+    fn media_cpu_thread_budget_bounds_multi_worker_oversubscription() {
+        for &avail in &[4usize, 8, 16, 32, 64, 192] {
+            for &workers in &[1usize, 2, 4, 7, 8] {
+                let budget = media_cpu_thread_budget_for(avail, workers, None);
+                assert!((1..=MAX_MEDIA_RAYON_THREADS).contains(&budget));
+                if avail >= workers {
+                    assert!(
+                        budget * workers <= avail,
+                        "avail={avail}, workers={workers}, budget={budget} oversubscribes CPUs"
+                    );
+                }
+            }
+        }
+        // Concrete 8x H100 (192 threads) and smaller workstation checks:
+        assert_eq!(media_cpu_thread_budget_for(192, 1, None), 16);
+        assert_eq!(media_cpu_thread_budget_for(192, 7, None), 16);
+        assert_eq!(media_cpu_thread_budget_for(192, 8, None), 16);
+        assert_eq!(media_cpu_thread_budget_for(64, 8, None), 8);
+        assert_eq!(media_cpu_thread_budget_for(16, 8, None), 2);
+        assert_eq!(media_cpu_thread_budget_for(4, 8, None), 1);
+        // Respect explicit RAYON_NUM_THREADS cap and ignore zero/degenerate inputs:
+        assert_eq!(media_cpu_thread_budget_for(192, 1, Some(4)), 4);
+        assert_eq!(media_cpu_thread_budget_for(192, 8, Some(6)), 6);
+        assert_eq!(media_cpu_thread_budget_for(16, 8, Some(10)), 2);
+        assert_eq!(media_cpu_thread_budget_for(0, 0, Some(0)), 1);
+    }
+
+    #[test]
+    fn with_bounded_media_pool_installs_exact_worker_count() {
+        for &workers in &[1usize, 4, 8] {
+            let expected = media_cpu_thread_budget(workers);
+            let observed = with_bounded_media_pool(workers, rayon::current_num_threads);
+            assert_eq!(observed, expected);
+        }
+        // Single-thread pool still traps nested par_iter without escaping to global pool:
+        let pool1 = cached_bounded_media_pool(1).expect("build 1-thread pool");
+        let observed = pool1.install(|| {
+            (0..8usize)
+                .into_par_iter()
+                .map(|_| rayon::current_num_threads())
+                .max()
+                .unwrap()
+        });
+        assert_eq!(observed, 1);
     }
 }
