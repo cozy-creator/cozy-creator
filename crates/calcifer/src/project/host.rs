@@ -13,6 +13,7 @@ use api::{
     error::{Error, Kind},
     ids::{Digest, RunId},
     interface::{Call, Interface, Slot},
+    machine as v1,
     names::shown,
     calcifer::tool,
 };
@@ -91,9 +92,9 @@ impl Package {
         tool::title(&self.name, &self.summary)
     }
 
-    /// `function` of it as a machine's estimate names it: `org/pkg/fn@release`.
+    /// `function` of it as a machine's estimate names it: `org/pkg/fn[@release]`.
     pub(crate) fn estimated(&self, function: &str) -> String {
-        format!("{}/{function}@{}", self.name, self.release)
+        v1::Release::of(&self.name, &self.release, "").function(function)
     }
 
     /// The function its tool names, as a run of it is sent. None: it names none.
@@ -214,9 +215,9 @@ impl Renderer {
         self.calls.iter().flat_map(|call| &call.models).collect()
     }
 
-    /// Its run's name for people: `org/package/function@release`.
+    /// Its run's name for people: `org/package/function[@release]`.
     pub(crate) fn target(&self) -> String {
-        format!("{}/{}@{}", self.package, self.function, self.release)
+        v1::Release::of(&self.package, &self.release, "").function(&self.function)
     }
 }
 

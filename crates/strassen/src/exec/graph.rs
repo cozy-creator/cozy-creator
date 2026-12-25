@@ -12,7 +12,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::exec::expert_slots::ExpertSlots;
+use crate::exec::expert_slots::{ExpertLayer, ExpertSlots, SlotLayers};
 use crate::exec::ulysses::UlyssesRankConfig;
 pub use crate::DType;
 pub use crate::shape::Layout;
@@ -1267,6 +1267,13 @@ pub struct MoeExpertWeights {
     pub down_proj: WeightRef,
 }
 
+impl MoeExpertWeights {
+    /// Gate, if there is one, up and down.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = &WeightRef> {
+        self.gate_proj.iter().chain([&self.up_proj, &self.down_proj])
+    }
+}
+
 /// Typed elementwise operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1361,7 +1368,6 @@ pub enum OpTag {
     L2NormalizeRows,
     BmmNT,
     ScaleSoftmaxRows,
-    AimGateFuse,
     QuickGelu,
     Expand,
     ScaleBy,
@@ -1433,7 +1439,6 @@ impl OpTag {
         Self::L2NormalizeRows,
         Self::BmmNT,
         Self::ScaleSoftmaxRows,
-        Self::AimGateFuse,
         Self::QuickGelu,
         Self::Expand,
         Self::ScaleBy,
@@ -1505,7 +1510,6 @@ impl OpTag {
             Self::L2NormalizeRows => "l2_normalize_rows",
             Self::BmmNT => "bmm_nt",
             Self::ScaleSoftmaxRows => "scale_softmax_rows",
-            Self::AimGateFuse => "aim_gate_fuse",
             Self::QuickGelu => "quick_gelu",
             Self::Expand => "expand",
             Self::ScaleBy => "scale_by",
@@ -1817,10 +1821,6 @@ pub enum OpKind {
     ScaleSoftmaxRows {
         scales: Option<WeightRef>,
     },
-    /// Fused DAT2 AIM dual-gate merge (`attened_blc`, `conv_nchw`, `c_map`, `s_map`).
-    AimGateFuse {
-        swapped: bool,
-    },
     /// Fused OpenAI CLIP QuickGELU (`x * sigmoid(1.702 * x)` without intermediate BF16 sigmoid store).
     QuickGelu,
     /// Explicit broadcast expansion (`A16`, replaces implicit cyclic broadcasts).
@@ -2060,7 +2060,6 @@ impl OpKind {
             Self::L2NormalizeRows { .. } => OpTag::L2NormalizeRows,
             Self::BmmNT => OpTag::BmmNT,
             Self::ScaleSoftmaxRows { .. } => OpTag::ScaleSoftmaxRows,
-            Self::AimGateFuse { .. } => OpTag::AimGateFuse,
             Self::QuickGelu => OpTag::QuickGelu,
             Self::Expand { .. } => OpTag::Expand,
             Self::ScaleBy => OpTag::ScaleBy,
@@ -2152,7 +2151,6 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
             | Self::BmmNT
-            | Self::AimGateFuse { .. }
             | Self::QuickGelu
             | Self::Expand { .. }
             | Self::ScaleBy
@@ -2317,7 +2315,6 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
             | Self::BmmNT
-            | Self::AimGateFuse { .. }
             | Self::QuickGelu
             | Self::Expand { .. }
             | Self::ScaleBy
@@ -2398,7 +2395,6 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::BmmNT
             | Self::ScaleSoftmaxRows { .. }
-            | Self::AimGateFuse { .. }
             | Self::Embedding { .. }
             | Self::GatherRows { .. }
             | Self::Argmax
@@ -3128,7 +3124,6 @@ impl CanonicalHasher {
             }
             OpKind::L2NormalizeRows { eps } => self.write_u32(eps.to_bits()),
             OpKind::ScaleSoftmaxRows { scales } => self.write_opt_weight(scales.as_ref()),
-            OpKind::AimGateFuse { swapped } => self.write_u8(u8::from(*swapped)),
             OpKind::QuickGelu | OpKind::ScaleBy => {}
             OpKind::Expand { target_shape } => {
                 self.write_usize(target_shape.len());
@@ -3613,21 +3608,19 @@ impl OpGraph {
         self.nodes.get(id.index())
     }
 
-    /// Keeps `count` experts of every mixture on the card and the others in page-locked RAM. A mixture of no more than
-    /// `count` stays whole.
-    pub fn with_expert_slots(mut self, count: usize) -> Result<Self, GraphError> {
-        let mut rooms = BTreeMap::new();
+    /// Keeps only some experts of the mixtures `kept` names on the card, and all of them in page-locked RAM.
+    pub fn with_expert_slots(mut self, kept: SlotLayers) -> Result<Self, GraphError> {
+        let (mut rooms, mut layer) = (BTreeMap::new(), 0);
         for node in &mut self.nodes {
             let OpKind::Moe { experts, top_k, hidden, act, packed_experts, expert_slots, .. } = &mut node.op else {
                 continue;
             };
-            if count >= *experts {
-                continue;
-            }
+            layer += 1;
+            let Some(count) = kept.of(layer - 1, *experts) else { continue };
             let slots = ExpertSlots::new(count, *experts, *top_k, *hidden, *act, packed_experts.as_ref())
                 .map_err(|reason| GraphError::InvalidTensor { context: node.name.clone(), reason })?;
-            for w in packed_experts.iter().flat_map(|w| [w.gate_proj.as_ref(), Some(&w.up_proj), Some(&w.down_proj)]) {
-                rooms.extend(w.map(|w| (w.scoped_cache_key(), slots.room.clone())));
+            for w in packed_experts.iter().flat_map(MoeExpertWeights::parts) {
+                rooms.insert(w.scoped_cache_key(), slots.room.clone());
             }
             *expert_slots = Some(slots);
         }
@@ -3656,6 +3649,35 @@ impl OpGraph {
             _ => None,
         });
         rooms.collect()
+    }
+
+    /// The packed weights of every mixture, how many experts they are, and its slots.
+    pub(crate) fn expert_weights(&self) -> impl Iterator<Item = (&MoeExpertWeights, usize, Option<&ExpertSlots>)> + Clone {
+        self.nodes.iter().filter_map(|node| match &node.op {
+            OpKind::Moe { experts, packed_experts: Some(w), expert_slots, .. } => Some((w, *experts, expert_slots.as_ref())),
+            _ => None,
+        })
+    }
+
+    /// The mixtures whose experts can leave the card, in order; none if one of them can't.
+    pub(crate) fn expert_layers(&self) -> Vec<ExpertLayer> {
+        let layers = self.nodes.iter().filter_map(|node| {
+            let OpKind::Moe { experts, top_k, hidden, act, packed_experts, .. } = &node.op else { return None };
+            let weights = packed_experts.clone();
+            let slots = ExpertSlots::new(*top_k, *experts, *top_k, *hidden, *act, weights.as_ref()).ok();
+            Some((|| Some(ExpertLayer { experts: *experts, top_k: *top_k, weights: weights?, slots: slots?.with_count(0) }))())
+        });
+        layers.collect::<Option<_>>().unwrap_or_default()
+    }
+
+    /// The bytes of every weight by its key, with or without the experts of mixtures and their rooms.
+    pub(crate) fn weight_bytes(&self, with_experts: bool) -> BTreeMap<(String, String), u64> {
+        let experts = self.expert_weights().filter(|_| !with_experts);
+        let experts = experts.flat_map(|(w, _, slots)| w.parts().chain(slots.map(|s| &s.room)));
+        let experts: BTreeSet<_> = experts.map(WeightRef::scoped_cache_key).collect();
+        let all = self.pinned_weights.iter().chain(self.blocks.iter().flat_map(|b| &b.weights));
+        let stay = all.map(|w| (w.scoped_cache_key(), w.bytes)).filter(|(key, _)| !experts.contains(key));
+        stay.collect()
     }
 
     /// Total deduplicated weight bytes across all blocks.

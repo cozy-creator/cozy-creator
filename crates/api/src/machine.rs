@@ -93,8 +93,6 @@ pub const CLIENT: &str = "cozy-client";
 /// again on next use, so a storage conversion leaves it out.
 pub mod project_area {
     pub const DIR: &str = ".vault-machine";
-    /// Package environments, by identity.
-    pub const GENERATIONS: &str = "generations";
     /// Each executor's working root.
     pub const EXECUTORS: &str = "executors";
     /// A launch's home, compiled kernels and JIT scope.
@@ -112,6 +110,7 @@ pub mod project_area {
     /// (including legacy Python-era `.vault-machine` entries skipped during vault conversion).
     pub fn rebuildable(name: &str) -> bool {
         // Legacy Python-era entries kept private so pre-v1 vault conversion still skips them.
+        const GENERATIONS: &str = "generations";
         const EDITABLE: &str = "editable";
         const UV_CACHE: &str = "uv-cache";
         const UV_TOOLS: &str = "uv-tools";
@@ -907,6 +906,34 @@ pub struct Release {
     pub card: String,
 }
 
+impl Release {
+    /// `package` at `release`, whose files have `digest`. A built-in is only its package, as Cozy writes it: a machine runs its own
+    /// Cozy's, whatever version it is on (cl-1615).
+    pub fn of(package: &str, release: &str, digest: &str) -> Self {
+        match crate::builtins::find(package) {
+            Some(own) => Self { package: own.package.to_owned(), ..Default::default() },
+            None => Self { package: package.to_owned(), release: release.to_owned(), digest: digest.to_owned(), card: String::new() },
+        }
+    }
+
+    /// `org/name[@release]`.
+    pub fn name(&self) -> String {
+        self.at(&self.package)
+    }
+
+    /// `org/name/function[@release]`, as a run of it is named.
+    pub fn function(&self, function: &str) -> String {
+        self.at(&format!("{}/{function}", self.package))
+    }
+
+    fn at(&self, path: &str) -> String {
+        match self.release.as_str() {
+            "" => path.to_owned(),
+            release => format!("{path}@{release}"),
+        }
+    }
+}
+
 /// Local code: `manifest` names a JSON object written with `PUT /v1/objects`:
 /// `{package: "local/<dist>", release, python_requires, python_version, callees: {distribution:
 /// package}}` and its code, by content. The project is installed editable from `files: [{name,
@@ -1187,7 +1214,8 @@ pub struct RunState {
     /// A list item's (`StatusFrame::ahead`): how ready its machine is for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readiness: Option<Readiness>,
-    /// Why a list's item failed (`StatusFrame::ahead`, cl-1104): what its caller decides by whether to send it again.
+    /// Why a list's item failed (`StatusFrame::ahead`, cl-1104): what its caller decides by whether to send it again. Or why a run that
+    /// ended comes without its outcome (cl-806).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
     /// Evidence-based liveness verdict from this machine's meters (`design/liveness.md` §2, xs-254).

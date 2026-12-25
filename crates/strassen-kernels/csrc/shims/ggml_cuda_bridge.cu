@@ -23,6 +23,7 @@
 #include "lightning-indexer.cuh"
 #include "ggml/exceptions.hpp"
 #include "ggml/internal.cuh"
+#include "launch.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -122,11 +123,11 @@ bool ggml_cuda_pool_debug_enabled() {
 }
 
 #if defined(GGML_CUDA_USE_PDL)
+// Asked right before each launch through `ggml_cuda_kernel_launch`. The kernels upstream launches that way all wait
+// (`EARLY_START_KERNELS`); the others never ask.
 bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
     (void) kernel;
-    // Disabled intentionally so vendored ggml-cuda kernels never overlap via Hopper/Blackwell
-    // PDL with Cozy's non-PDL custom kernels on the shared compute stream.
-    return false;
+    return strassen::next_kernel_may_start_early();
 }
 #endif
 
@@ -1833,6 +1834,32 @@ STRASSEN_EXPORT int strassen_ggml_top_k_f32(
         ScratchPool pool(scratch, scratch_bytes);
         strassen_ggml::launch_top_k(pool, x, ids, ncols, nrows, k, stream);
         return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_mul_mat_vec_f(
+        const void * weight, int32_t weight_type, const void * x, int32_t x_type, float * out,
+        int32_t cols, int32_t rows, int32_t batch, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        // Both are read in pairs.
+        const auto aligned = [](const void * p) { return p && reinterpret_cast<uintptr_t>(p) % 8 == 0; };
+        if (!aligned(weight) || !aligned(x) || !out || cols <= 0 || cols % 2 != 0 || rows <= 0 || batch <= 0 || batch > 8) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return strassen_ggml::launch_mul_mat_vec_f(
+            weight, static_cast<ggml_type>(weight_type), x, static_cast<ggml_type>(x_type), out, cols, rows, batch, stream);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_rms_norm(
+        const void * x, int32_t x_type, const float * weight, int32_t weight_rows, void * out,
+        int32_t cols, int32_t rows, int32_t batch, float eps, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!x || !out || cols <= 0 || rows <= 0 || batch <= 0 || (weight && weight_rows != 1 && weight_rows != rows)) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return strassen_ggml::launch_rms_norm(
+            x, static_cast<ggml_type>(x_type), weight, weight_rows, out, cols, rows, batch, eps, stream);
     });
 }
 

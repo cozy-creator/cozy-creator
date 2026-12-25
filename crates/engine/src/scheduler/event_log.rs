@@ -45,7 +45,7 @@ pub struct SchedulerEventLog {
 }
 
 fn db_io(e: rusqlite::Error) -> io::Error { io::Error::other(format!("scheduler WAL sqlite error: {e}")) }
-fn json_io(e: serde_json::Error) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, format!("scheduler WAL json error: {e}")) }
+fn json_io(e: serde_json::Error) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, format!("scheduler WAL json error: {}", executor_api::misread(&e))) }
 fn unix_now_ms() -> u64 { jiff::Timestamp::now().as_millisecond().max(0) as u64 }
 
 /// Redact any freeform failure/stderr/reason text into a closed vocabulary of non-sensitive
@@ -390,7 +390,7 @@ fn replay_with_snapshot(boot_id: u64, base_snap: Option<&CoreSnapshot>, boot_rec
                 if actual != snap.state_hash { mismatches.push(ReplayMismatch { seq: snap.seq, expected_state_hash: snap.state_hash, actual_state_hash: actual, detail: "snapshot state_hash mismatch".into() }); }
             }
             Err(err) => {
-                mismatches.push(ReplayMismatch { seq: snap.seq, expected_state_hash: snap.state_hash, actual_state_hash: 0, detail: format!("corrupt snapshot json: {err}") });
+                mismatches.push(ReplayMismatch { seq: snap.seq, expected_state_hash: snap.state_hash, actual_state_hash: 0, detail: format!("corrupt snapshot json: {}", executor_api::misread(&err)) });
                 return ReplayReport { boot_id, events_replayed: 0, final_state_hash: 0, expected_state_hash, hash_matches: false, mismatches };
             }
         }
@@ -404,7 +404,7 @@ fn replay_with_snapshot(boot_id: u64, base_snap: Option<&CoreSnapshot>, boot_rec
                 let actual = core.state_hash();
                 if actual != rec.post_state_hash { mismatches.push(ReplayMismatch { seq: rec.seq, expected_state_hash: rec.post_state_hash, actual_state_hash: actual, detail: "post_state_hash divergence".into() }); }
             }
-            Err(err) => mismatches.push(ReplayMismatch { seq: rec.seq, expected_state_hash: rec.post_state_hash, actual_state_hash: core.state_hash(), detail: format!("corrupt event json: {err}") }),
+            Err(err) => mismatches.push(ReplayMismatch { seq: rec.seq, expected_state_hash: rec.post_state_hash, actual_state_hash: core.state_hash(), detail: format!("corrupt event json: {}", executor_api::misread(&err)) }),
         }
     }
     let final_state_hash = core.state_hash();

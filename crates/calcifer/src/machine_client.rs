@@ -1626,8 +1626,7 @@ async fn json<T: DeserializeOwned>(response: Response) -> Result<T, Error> {
 }
 
 fn parse<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
-    serde_json::from_str(text)
-        .map_err(|e| Error::Answer(format!("the machine answered unreadable JSON: {e}")))
+    executor_api::read_json(text.as_bytes()).map_err(|why| Error::Answer(format!("the machine answered unreadable JSON: {why}")))
 }
 
 async fn bytes_bounded(mut response: Response, max: usize) -> Result<Bytes, Error> {

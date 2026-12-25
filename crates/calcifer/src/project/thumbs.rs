@@ -739,6 +739,7 @@ mod tests {
 
     /// Drawn as it's looked at, a still is the frame `poster` draws of the moment chosen; a faint one in the middle is drawn again.
     #[test]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
     fn a_still_is_the_frame_it_was_chosen_by() {
         let dir = tempfile::tempdir().unwrap();
         let (ffmpeg, scale) = (FsPath::new("ffmpeg"), "scale='min(iw,200)':-2");

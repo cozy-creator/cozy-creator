@@ -79,6 +79,7 @@ inline CUresult encode_tiled(
 
 #include "export.h"
 #include "kernel_attrs.cuh"
+#include "launch_product.cuh"
 #include "kernel_table.hpp"
 #include "../ptx/wgmma_sm90.hpp"
 
@@ -248,10 +249,10 @@ struct Sm120Fp8EvtResGate {
             static_cast<int>(sizeof(typename CollectiveEpilogue::SharedStorage))>,
         MainloopSchedule>::CollectiveOp;
 
-    using Kernel = cutlass::gemm::kernel::GemmUniversal<
+    using Kernel = strassen::Product<cutlass::gemm::kernel::GemmUniversal<
         Shape<int, int, int, int>,
         CollectiveMainloop,
-        CollectiveEpilogue>;
+        CollectiveEpilogue>>;
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 
 #ifdef _MSC_VER
@@ -485,20 +486,7 @@ struct Sm120Fp8EvtResGate {
             return cudaErrorInvalidConfiguration;
         }
 
-        cudaLaunchAttribute attributes[2];
-        attributes[0].id = cudaLaunchAttributeClusterDimension;
-        attributes[0].val.clusterDim = {
-            unsigned(size<0>(Cluster{})), unsigned(size<1>(Cluster{})), 1};
-        attributes[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attributes[1].val.programmaticStreamSerializationAllowed = 1;
-        cudaLaunchConfig_t config{
-            Kernel::get_grid_shape(params),
-            Kernel::get_block_shape(),
-            size_t(Kernel::SharedStorageSize),
-            stream,
-            attributes,
-            2};
-        return cudaLaunchKernelEx(&config, cutlass::device_kernel<Kernel>, params);
+        return strassen::launch_product<Kernel>(params, stream);
 #endif
     }
 };

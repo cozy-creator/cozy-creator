@@ -48,6 +48,10 @@ pub use backend::{
     SLAB_GRANULARITY, VmmBackend, format_cuda_uuid, query_nvml_free_bytes, query_nvml_total_bytes,
 };
 
+/// What stands last on each CUDA stream, for kernels that may start early.
+#[cfg(feature = "cuda")]
+pub mod stream_tail;
+
 /// Fixed-VA 2 MiB VMM scratch arena per lane.
 #[cfg(feature = "cuda")]
 pub mod scratch;

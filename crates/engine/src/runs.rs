@@ -33,7 +33,7 @@ mod model_folder;
 mod read;
 mod sent;
 pub(crate) use read::{actor_id, Log, OutputSnapshot};
-pub(crate) use sent::{choices, identity, identity_value, resume, resume_private};
+pub(crate) use sent::{choices, identity, identity_value, open_private, resume};
 
 pub(crate) enum Source {
     /// A published release by name (th-245); empty: the Hub's newest. `digest`: the release digest its caller pinned (a project's
@@ -165,8 +165,8 @@ pub(crate) struct Runs {
     /// Unfinished runs' preparation: their children prepare with it, and their weights are
     /// fetched and published with its access.
     pub contexts: Mutex<HashMap<RunKey, RunContext>>,
-    /// Held while a finished run's log is made: one maker of an output's custody at a time.
-    pub projection: Mutex<()>,
+    /// One maker of a finished run's log at a time. A run waits for no other's: the scheduler's thread makes that of a run it refuses.
+    pub projection: crate::one_per::OnePer<RunKey>,
     /// Bounded actor-scoped memo index for in-process `cozy:package@0.3.0` `.wasm` runs (`cl-1497`).
     pub wasm_memo: Arc<Mutex<crate::memo::MemoStore>>,
     /// Coalesced on-demand `model_need` fetches with ref-counted `Stop` across waiters (`cr-358`).

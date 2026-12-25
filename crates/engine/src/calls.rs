@@ -760,9 +760,11 @@ impl Calls {
         parent: &Parent,
         call: &executor_api::ChildCall,
     ) -> Result<(String, String), (&'static str, String)> {
+        // Nothing would end one accepted after the stop, and its caller, whose thread holds all of this, would wait for it.
         let service = self
             .service
             .upgrade()
+            .filter(|service| !service.stopping())
             .ok_or(("child_call_refused", "machine is stopping".into()))?;
         let callee = parent.callable(&call.module, &call.export)?;
         let mut target = callee.target();
@@ -3584,6 +3586,15 @@ mod cl1495_fast_package_calls_tests {
             self.calls.stop(&self.service.engine);
             let _ = self.service.force_stop();
         }
+    }
+
+    #[test]
+    fn a_machine_that_stops_takes_no_more_calls() {
+        let fx = FastCallFixture::new();
+        fx.service.force_stop().unwrap();
+        let Some(Request::ChildCall(call)) = fx.child_call_frame(1, 0, "late").request else { unreachable!() };
+        assert_eq!(fx.calls.admit_child_call(&fx.parent, &call), Err(("child_call_refused", "machine is stopping".into())));
+        fx.stop();
     }
 
     #[test]
