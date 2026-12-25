@@ -1,6 +1,8 @@
 """cl-1631: a disk refuses writes to a part of a project's log for a moment (device-mapper's `error` target), then all is well again. What does Cozy say of each edit, and what is there once the computer has started again?"""
 import re, sqlite3, struct
 from lib import *
+from playwright.sync_api import sync_playwright
+CHROME = sync_playwright().start().chromium.launch(channel="chrome")
 P = T / "projects"; P.mkdir(exist_ok=True); SIDES = os.environ.get("SIDES", "rc mine").split()
 def sudo(*a, **k): return subprocess.run(["sudo", *map(str, a)], capture_output=True, text=True, **k)
 def must(o): o.returncode and check("the disk is made", False, f"{o.args} {o.stderr}"); return o.stdout.strip()
@@ -54,7 +56,9 @@ for side in SIDES:
         saved, refused, names = [], [], iter(range(10**6))
         def more(size=700):
             n = f"e{next(names)}"; c, said = edit(p, n, size); (refused if c else saved).append(n); return n, c, said
+        page = CHROME.new_page(); page.goto(p.cozy("open", "--json").json()["url"]); time.sleep(2) # a person has the project open
         for _ in range(6): more()
+        if not log.exists(): say("  no log:", sorted(str(f.relative_to(root)) for f in root.rglob("*"))[:40], saved, refused)
         subprocess.run(["sync"]); end, size = ending(log); begin = end // 4096
         if kind == "encrypted": # 16 bytes, then each block with 28 more; the first one fails in its second half
             want = 16 + size // 4096 * 4124 + (size % 4096 + 28 if size % 4096 else 0); stored = [f for f in (p.dir / "project.vault.data").rglob("*") if f.is_file() and f.stat().st_size == want]; first, last = ((16 + begin * 4124) // 4096 + 1) * 4096, want // 4096 * 4096
@@ -67,7 +71,7 @@ for side in SIDES:
         for _ in range(400 if copied else 10):
             more(9000 if copied else 700)
             if copied and (db.stat().st_mtime_ns != mark or db.stat().st_size != size0): time.sleep(0.5); break
-        say(f"  then {len(saved) - was} edits saved, {len(refused)} refused in all; the log {ending(log)}; the database written since: {db.stat().st_mtime_ns != mark}")
+        page.close(); say(f"  then {len(saved) - was} edits saved, {len(refused)} refused in all; the log {ending(log)}; the database written since: {db.stat().st_mtime_ns != mark}")
         cut(h, p); disk.mount(); h.start(); u = None if kind == "plain" else p.unlock(); there, err = boxes(p); missing = [n for n in saved if n not in (there or [])]
         u and say("  unlock:", u.code, (u.err or u.out)[-300:].strip() if u.code else "")
         root = p.dir if kind == "plain" else p.view(); sound = "no view"
