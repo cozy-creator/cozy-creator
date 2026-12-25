@@ -912,40 +912,11 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
             length,
         } => {
             let mut buf = vec![0u8; *length];
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                file.read_exact_at(&mut buf, *offset).map_err(|e| ExecError::Backend {
-                    context: ctx.into(),
-                    detail: format!(
-                        "read {length} B at offset {offset} from '{}': {e}",
-                        path.display()
-                    ),
-                })?;
-            }
-            #[cfg(not(unix))]
-            {
-                use std::io::{Read, Seek, SeekFrom};
-                let mut f = file.try_clone().map_err(|e| ExecError::Backend {
-                    context: ctx.into(),
-                    detail: format!("clone weight shard '{}': {e}", path.display()),
-                })?;
-                f.seek(SeekFrom::Start(*offset))
-                    .map_err(|e| ExecError::Backend {
-                        context: ctx.into(),
-                        detail: format!(
-                            "seek weight shard '{}' to offset {offset}: {e}",
-                            path.display()
-                        ),
-                    })?;
-                f.read_exact(&mut buf).map_err(|e| ExecError::Backend {
-                    context: ctx.into(),
-                    detail: format!(
-                        "read {length} B at offset {offset} from '{}': {e}",
-                        path.display()
-                    ),
-                })?;
-            }
+            // Not by the file's position: other readers use the same handle.
+            cozytensors::direct::read_file_exact_at(file, &mut buf, *offset).map_err(|e| ExecError::Backend {
+                context: ctx.into(),
+                detail: format!("read {length} B at offset {offset} from '{}': {e}", path.display()),
+            })?;
             Ok(buf)
         }
     }
