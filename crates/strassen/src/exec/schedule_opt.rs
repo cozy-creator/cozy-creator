@@ -297,8 +297,8 @@ impl<'a> ScheduleAnalysis<'a> {
                 producer.insert(v, idx);
             }
         }
-        // Outputs stay live past their final internal use, including passthrough inputs.
-        for &v in &graph_outputs {
+        // Outputs stay live past their final internal use, including passthrough inputs, but those that have left.
+        for &v in graph_outputs.difference(&graph.leaving) {
             if producer.contains_key(&v) || graph_inputs.contains(&v) {
                 last_use.insert(v, schedule.len());
             }
@@ -945,7 +945,7 @@ pub(super) fn plan_analyzed_range(
                     };
                     // Reject if `src` overlaps any live graph output (e.g. an upstream value
                     // aliased to `in_val` via Reshape/Slice).
-                    let overlaps_graph_output = graph_outputs.iter().any(|&go| {
+                    let overlaps_graph_output = graph_outputs.difference(&graph.leaving).any(|&go| {
                         let defined_at_or_before = graph_inputs.contains(&go)
                             || producer.get(&go).is_some_and(|&p| p <= idx);
                         defined_at_or_before
