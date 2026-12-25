@@ -1670,13 +1670,13 @@ mod tests {
                 .with_flag("sidecar", "/b/lib.so"),
         );
         assert_ne!(
-            WarmRunnerKey::new("upscale-dat2", 0, "p1", "", QuantPolicy::force_bf16()),
-            WarmRunnerKey::new("upscale-dat2", 0, "p2", "", QuantPolicy::force_bf16()),
+            WarmRunnerKey::new("bi-ref-net", 0, "p1", "", QuantPolicy::force_bf16()),
+            WarmRunnerKey::new("bi-ref-net", 0, "p2", "", QuantPolicy::force_bf16()),
         );
         assert_ne!(
-            WarmRunnerKey::new("upscale-dat2", 0, "p1", "", QuantPolicy::force_bf16())
+            WarmRunnerKey::new("bi-ref-net", 0, "p1", "", QuantPolicy::force_bf16())
                 .with_flag("key_prefix", "net."),
-            WarmRunnerKey::new("upscale-dat2", 0, "p1", "", QuantPolicy::force_bf16())
+            WarmRunnerKey::new("bi-ref-net", 0, "p1", "", QuantPolicy::force_bf16())
                 .with_flag("key_prefix", ""),
         );
     }

@@ -527,7 +527,7 @@ pub struct Slot {
     /// Optional human-readable label for Canvas `ModelPicker`.
     #[serde(default, deserialize_with = "or_default")]
     pub label: Option<String>,
-    /// Optional primary-slot hint for Canvas `ModelPicker` and Auto routing.
+    /// Marks a main model, the one `--lane` names (`choices::main_slots`), for Canvas `ModelPicker` and Auto routing too.
     #[serde(default, deserialize_with = "or_default")]
     pub primary: Option<bool>,
     /// Hide this slot from the Canvas `ModelPicker` UI.
@@ -1135,7 +1135,9 @@ impl Interface {
             return true;
         }
         if !callable.calls.is_empty() {
-            return callable.calls.iter().any(|call| call.gpu() && builds(&call.models));
+            return callable.calls.iter().any(|call| {
+                call.gpu() && (builds(&call.models) || call.accelerator == Some(true))
+            });
         }
         callable.accelerator == Some(false)
             && self.callables.iter().any(|other| other.internal && other.accelerator != Some(false) && builds(&other.models))
@@ -1629,6 +1631,28 @@ mod tests {
             h1,
             function_schema_hash("other/filter", &nested).unwrap(),
             "changing package id must mutate schema_hash"
+        );
+    }
+
+    #[test]
+    fn prompt_enhancer_interface_is_weightless_gpu_composer_with_ephemeral_and_no_enhance_cl1496() {
+        let builtin = crate::builtins::find("_/prompt-enhancer")
+            .expect("_/prompt-enhancer must be registered in builtins");
+        let iface = builtin.interface();
+        let ep = iface
+            .callables
+            .iter()
+            .find(|c| c.name == "enhance")
+            .expect("enhance entrypoint must exist");
+        assert_eq!(ep.accelerator, Some(false), "enhance itself holds 0 GPU lease");
+        assert!(ep.models.is_empty(), "enhance itself binds 0 GPU model slots");
+        assert!(ep.ephemeral, "enhance must declare ephemeral: true");
+        assert!(ep.no_enhance, "enhance must declare no_enhance: true");
+        assert!(iface.composes(ep), "enhance composes GPU child calls");
+        assert!(iface.gpu(ep), "enhance runs GPU child calls");
+        assert!(
+            iface.needs_gpu(ep),
+            "enhance needs a GPU-capable host so its qwen4/ask child can execute"
         );
     }
 }

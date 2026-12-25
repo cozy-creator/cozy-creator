@@ -120,6 +120,13 @@ pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
     TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
 };
+/// Host resource key carrying the current attempt's spool directory (`PathBuf`) for weightless
+/// composable packages that stage derived inputs (`ChildCall.saved`) for child calls (`cl-1496`).
+pub const SPOOL_DIR_RESOURCE_KEY: &str = "__cozy_spool_dir__";
+
+/// Host resource key carrying the full [`cozy_plugin_spec::StagedInputs`] table for weightless
+/// composable packages that resolve staged files dynamically from request descriptors (`cl-1496`).
+pub const STAGED_INPUTS_RESOURCE_KEY: &str = "__cozy_staged_inputs__";
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
     BoundWeightSlot, HOST_LATENT_MEMO_MAX_BYTES, HOST_LATENT_MEMO_MAX_ENTRIES, HostLatentMemo,

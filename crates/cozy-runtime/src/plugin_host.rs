@@ -135,6 +135,8 @@ impl PluginRegistry {
             .expect("built-in minimax_h3_image EntrypointPackage registration must never collide");
         reg.register_package(minimax_h3::p_h3_image_package())
             .expect("built-in p_h3_image EntrypointPackage registration must never collide");
+        reg.register_package(prompt_enhancer::package())
+            .expect("built-in prompt_enhancer EntrypointPackage registration must never collide");
         reg.register_package(qwen_lm::qwen3_5_package())
             .expect("built-in qwen3.5 EntrypointPackage registration must never collide");
         reg.register_package(qwen_lm::qwen3_package())
@@ -145,8 +147,6 @@ impl PluginRegistry {
             .expect("built-in relayvsr EntrypointPackage registration must never collide");
         reg.register_package(seedvr2::package())
             .expect("built-in seedvr2 EntrypointPackage registration must never collide");
-        reg.register_package(upscale_dat2::package())
-            .expect("built-in upscale_dat2 EntrypointPackage registration must never collide");
         reg
     }
 
@@ -839,15 +839,6 @@ fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedChec
         };
         return Ok(Some(ResolvedCheckpoint::non_dit(
             "bi-ref-net",
-            variant,
-            comp.name.clone(),
-        )));
-    }
-    if upscale_dat2::looks_like_upscale_dat2_component(comp) {
-        let (cfg, _) = upscale_dat2::infer_dat2_config_from_component(comp)?;
-        let variant = format!("dat2-{}x", cfg.scale);
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "upscale-dat2",
             variant,
             comp.name.clone(),
         )));
@@ -1686,6 +1677,8 @@ impl PluginHost {
         &self,
         id_or_family: &str,
         call: PreparedPluginCall,
+        invoke_inputs: &BTreeMap<String, executor_api::InputFile>,
+        spool_dir: Option<&Path>,
         run_ctx: &mut HostRunCtx<'_>,
     ) -> Result<AppOutputs> {
         let pkg = self.registry.resolve_for_application(id_or_family, &call.prepare_meta.application).ok_or_else(|| {
@@ -1730,6 +1723,18 @@ impl PluginHost {
             Arc::clone(&cancel_token),
         );
         let fallback_te = strassen_model::NullTextEncoder;
+        let staged = staged_inputs_from_invoke(invoke_inputs);
+        let mut extra_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();
+        extra_resources.insert(
+            strassen_model::STAGED_INPUTS_RESOURCE_KEY.to_owned(),
+            Arc::new(staged),
+        );
+        if let Some(spool) = spool_dir {
+            extra_resources.insert(
+                strassen_model::SPOOL_DIR_RESOURCE_KEY.to_owned(),
+                Arc::new(spool.to_path_buf()),
+            );
+        }
         let mut env = InvocationEnv::new(
             Arc::clone(&engine),
             &weights,
@@ -1754,7 +1759,7 @@ impl PluginHost {
             env = env.with_wait_permit(permit);
         }
 
-        let run_res = host.run_entrypoint(
+        let run_res = host.run_entrypoint_with_resources(
             &mut env,
             self.registry.operations(),
             target_pkg,
@@ -1762,6 +1767,7 @@ impl PluginHost {
             expected_hash,
             &call.hints,
             Default::default(),
+            &extra_resources,
         );
         drop(env);
 
@@ -1948,7 +1954,8 @@ impl PluginHost {
             .build_mount_plan(&load_weights, &call.hints)
             .map_err(model_error_to_strassen)?
         else {
-            return self.execute_weightless(id_or_family, call, run_ctx);
+            let empty_inputs = BTreeMap::new();
+            return self.execute_weightless(id_or_family, call, &empty_inputs, None, run_ctx);
         };
 
         #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -3079,17 +3086,6 @@ mod tests {
                 .is_some(),
             "missing built-in birefnet #[entrypoint] remove_background"
         );
-        assert!(host.registry().contains("upscale-dat2"));
-        assert!(host.registry().contains("_/upscale-dat2"));
-        assert!(host.registry().contains("_/upscale-models"));
-        assert!(!host.registry().is_known_unmigrated("upscale-dat2"));
-        assert!(
-            host.registry()
-                .operations()
-                .get("_/upscale-models", "upscale_image")
-                .is_some(),
-            "missing built-in upscale-dat2 #[entrypoint] upscale_image"
-        );
         assert!(host.registry().contains("flux3-klein"));
         assert!(host.registry().contains("_/flux.3-klein"));
         assert!(host.registry().contains("_/qwen3.5"));
@@ -3266,62 +3262,6 @@ mod tests {
         assert!(
             err.to_string().contains("missing"),
             "expected missing tensor error, got: {err}"
-        );
-
-        // Verify DAT2 checkpoint resolution & truncated checkpoint refusal.
-        let dat_specs = upscale_dat2::Dat2Config::tiny_test().weight_specs().unwrap();
-        let make_dat_header = |specs: &[(String, Vec<usize>, strassen::DType)]| {
-            let mut cursor = 0u64;
-            let align = tensorfs::format::ALIGN;
-            let mut tensors = Vec::with_capacity(specs.len());
-            for (key, shape, dt) in specs {
-                cursor = (cursor + align - 1) & !(align - 1);
-                let shape_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
-                let cdt = match dt {
-                    strassen::DType::I64 => Dtype::I64,
-                    _ => Dtype::F32,
-                };
-                let len = cdt.byte_len(&shape_u64).unwrap();
-                tensors.push(Tensor {
-                    key: key.clone(),
-                    dtype: cdt,
-                    shape: shape_u64,
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset: cursor,
-                        length: len,
-                    }),
-                });
-                cursor += len;
-            }
-            cursor = (cursor + align - 1) & !(align - 1);
-            let chunk = ObjectRef {
-                sha256: "d".repeat(64),
-                length: cursor,
-            };
-            let comp = Component {
-                name: "model".into(),
-                class: ClassRef::new("cozy", "0.30.0", "UpscaleNetwork"),
-                config: Config::new(),
-                tensors,
-                assets: BTreeMap::new(),
-                config_file: None,
-            };
-            Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap()
-        };
-        let valid_dat = make_dat_header(&dat_specs);
-        let resolved_dat = resolve_checkpoint(&valid_dat).expect("resolve valid DAT2 header");
-        assert_eq!(resolved_dat.family(), "upscale-dat2");
-        assert_eq!(resolved_dat.component_name(), "model");
-        assert!(resolved_dat.as_dit().is_none());
-
-        let truncated_dat_specs: Vec<_> = dat_specs
-            .into_iter()
-            .filter(|(k, _, _)| k != "conv_after_body.weight")
-            .collect();
-        assert!(
-            resolve_checkpoint(&make_dat_header(&truncated_dat_specs)).is_err(),
-            "truncated DAT2 checkpoint must be refused"
         );
     }
 
@@ -3992,6 +3932,34 @@ mod tests {
             read(),
             4,
             "one that's read is kept, a slot that had none is asked again"
+        );
+    }
+
+    #[test]
+    fn prompt_enhancer_is_registered_weightless_and_matches_llm_child_schema_hashes() {
+        let reg = PluginRegistry::default_builtin();
+        let pkg = reg
+            .resolve("_/prompt-enhancer")
+            .expect("_/prompt-enhancer must be registered in PluginRegistry::default_builtin()");
+        assert!(pkg.is_weightless(), "_/prompt-enhancer must be weightless (0 GPU lease)");
+        assert_eq!(pkg.spec().slots.len(), 0);
+        let ep = pkg.spec().entrypoint("enhance").unwrap();
+        assert_eq!(ep.accelerator, Some(false));
+        assert!(ep.ephemeral);
+        assert!(ep.no_enhance);
+        let caps = pkg.spec().entrypoint_capabilities("enhance");
+        assert!(caps.ephemeral_outputs);
+        assert!(caps.is_interactive());
+
+        // Child schema hashes computed by prompt-enhancer MUST match qwen_lm's exact registered
+        // Operation schema hashes bit-for-bit so Engine::calls schema verification never drifts.
+        assert_eq!(
+            prompt_enhancer::qwen4_ask_schema_hash(),
+            qwen_lm::qwen4_ops::ASK.schema_hash()
+        );
+        assert_eq!(
+            prompt_enhancer::qwen3_5_ask_schema_hash(),
+            qwen_lm::qwen3_5_ops::ASK.schema_hash()
         );
     }
 }

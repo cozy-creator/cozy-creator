@@ -1,0 +1,108 @@
+//! Built-in weightless composable package specification for `_/prompt-enhancer` (`cl-1496`).
+
+use cozy_plugin_spec::{
+    CallSpec, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind,
+    StagedMedia, entrypoint_spec,
+};
+use serde_json::Value;
+
+use crate::shared::RETIRED_INSTRUCTIONS;
+
+/// Ordered media item schema matching `api::canonical_prompt::CanonicalMedia`.
+pub const ENHANCE_MEDIA_TYPE_JSON: &str = r#"{"list":{"fields":[{"default":1,"name":"slot","type":"int","wire":"optional"},{"default":"reference","name":"role","type":"str","wire":"optional"},{"default":"image","name":"kind","type":"str","wire":"optional"},{"default":"","name":"label","type":"str","wire":"optional"},{"default":"","name":"asset","type":"str","wire":"optional"},{"name":"description","type":{"union":["str","null"]},"wire":"optional"}]}}"#;
+
+/// Typed JSON output schema for `_/prompt-enhancer/enhance`.
+pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"}]}"#;
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(
+    entrypoint = "enhance",
+    summary = "Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.",
+    retired("instructions" => "The `instructions` field is retired; use `prompt` instead.")
+)]
+pub struct EnhanceInput {
+    /// Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`).
+    #[cozy(max_length = 1048576)]
+    pub prompt: String,
+    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`).
+    #[cozy(default, max_length = 32, type_json = ENHANCE_MEDIA_TYPE_JSON)]
+    pub media: Vec<Value>,
+    /// Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`).
+    #[cozy(staged_media(image), default, max_items = 16)]
+    pub images: Vec<StagedMedia>,
+    /// Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide).
+    #[cozy(max_length = 1048576)]
+    pub guide: Option<String>,
+    /// Enhancer mode: `"qwen4"` (default) or `"official"` (uses the target model's declared official upsampler).
+    #[cozy(default = "qwen4", choices("qwen4", "official"))]
+    pub mode: String,
+    /// Target generative model (`"minimax-h3-image/generate"`, `"flux.3-klein/image"`, `"qwen-image-2/image"`, etc.) used to resolve `PROMPT_GUIDE.md` or official rewriter config.
+    pub target_model: Option<String>,
+    /// Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`).
+    pub aspect_ratio: Option<String>,
+    /// Optional negative prompt authored by the caller.
+    #[cozy(max_length = 65536)]
+    pub negative_prompt: Option<String>,
+    /// Optional video-plate edit mode when editing a video plate.
+    pub edit_mode: Option<String>,
+    /// Optional model checkpoint override for the underlying rewriter (`mode == "qwen4"` or `"official"`).
+    pub checkpoint: Option<String>,
+    /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
+    #[cozy(default, max_length = 16)]
+    pub loras: Vec<String>,
+}
+
+const ENHANCE_CALLS: &[CallSpec] = &[
+    CallSpec {
+        package: "qwen4",
+        function: "ask",
+        accelerator: Some(true),
+        needs: None,
+        gpus: &[],
+        models: &[],
+    },
+    CallSpec {
+        package: "qwen3.5",
+        function: "ask",
+        accelerator: Some(true),
+        needs: None,
+        gpus: &[],
+        models: &[],
+    },
+];
+
+const ENTRYPOINTS: &[EntrypointSpec] = &[entrypoint_spec::<EnhanceInput>(OutputKind::Multi)
+    .with_slots(&[])
+    .with_module("prompt_enhancer")
+    .with_memoize(false, &[])
+    .with_accelerator(false)
+    .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
+    .with_ephemeral_outputs(true)
+    .with_ephemeral(true)
+    .with_no_enhance(true)
+    .with_result_json(ENHANCE_RESULT_JSON)
+    .with_calls(ENHANCE_CALLS)];
+
+/// Canonical specification for `_/prompt-enhancer`.
+pub const SPEC: ModelSpec = ModelSpec {
+    id: "_/prompt-enhancer",
+    aliases: &[],
+    release: "0.1.0",
+    revision: 1,
+    updated_at: "2026-12-24T00:00:00Z",
+    title: "Prompt Enhancer",
+    summary: "Weightless composable prompt enhancer calling Qwen-4 or a target model's official upsampler with 1024 px image capping and strict output validation",
+    runtime: RuntimeKind::Strassen,
+    family: "prompt-enhancer",
+    application: "prompt_enhancer:app",
+    entrypoints: ENTRYPOINTS,
+    slots: &[],
+    parallel_degrees: &[1],
+    canvas: None,
+    prompting: PromptingSpec::NONE,
+    prompt_guide: None,
+    recipes: &[],
+    retired_fields: RETIRED_INSTRUCTIONS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY
+        .with_backends(cozy_plugin_spec::BACKENDS_ALL),
+};

@@ -4348,13 +4348,16 @@ mod tests {
             )
         });
 
-        // Also seed canonical ephemeral VLM executions (`_/qwen4` `ask` and `_/qwen3` `caption`)
-        // with published outputs — BOTH MUST be excluded from `GET /v1/outputs/unsaved` so
-        // `cozy machine end` never hangs on VLM/rewrite/router/caption runs.
+        // Also seed canonical ephemeral VLM & prompt-enhancer executions (`_/qwen4/ask`,
+        // `_/qwen3/caption`, `_/qwen3.5/ask`, and `_/prompt-enhancer/enhance`) with published
+        // outputs — ALL MUST be excluded from `GET /v1/outputs/unsaved` so `cozy machine end`
+        // never hangs on VLM/official-rewriter/prompt-enhancer/router/caption runs (`cl-1496`).
         crate::sealed_vault::within_scope(scope_id.clone(), || {
             for (run_id, digest_suffix, pkg, ep) in [
                 ("run-vlm-rewrite-1", "99", "_/qwen4", "ask"),
                 ("run-vlm-caption-1", "98", "_/qwen3", "caption"),
+                ("run-vlm-official-1", "97", "_/qwen3.5", "ask"),
+                ("run-prompt-enhancer-1", "96", "_/prompt-enhancer", "enhance"),
             ] {
                 let vlm_bytes = format!("ephemeral-vlm-output-{run_id}").into_bytes();
                 let vlm_raw = tensorfs::sha256::digest(&vlm_bytes);

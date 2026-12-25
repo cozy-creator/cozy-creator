@@ -57,9 +57,9 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/prompt-enhancer",
     "_/relayvsr",
     "_/seedvr2",
-    "_/upscale-models",
 ];
 
 /// Canonical native LLM package IDs served by `strassen-llm` / `qwen-lm`.
@@ -142,6 +142,7 @@ const REMOVED: &[Removed] = &[
     gone("_/qwen3.6", &[], "Qwen3.6", None),
     gone("_/rmbg-3", &["_/rmbg3", "_/rmbg-3.0", "_/fibo-edit-rmbg"], "RMBG 3.0", None),
     gone("_/sdxl", &["_/stable-diffusion-xl"], "SDXL", None),
+    gone("_/upscale-models", &["_/upscale-dat2"], "DAT2", Some("seedvr2/upscale_image")),
 ];
 
 /// One built-in package shipped natively with Cozy, projected from a [`ModelSpec`].
@@ -149,7 +150,7 @@ const REMOVED: &[Removed] = &[
 pub struct BuiltinPackage {
     /// Canonical Hub package name (`_/flux-2`).
     pub package: &'static str,
-    /// Additional accepted package names / legacy spellings (`_/flux-3-klein`, `_/upscale-dat2`).
+    /// Additional accepted package names / legacy spellings (`_/flux-3-klein`).
     pub aliases: &'static [&'static str],
     /// Canonical release version of the `cozy.package/1` manifest.
     pub release: &'static str,
@@ -815,8 +816,15 @@ mod tests {
             );
             let tools = builtin.tools();
             if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
-                // Workflow entrypoints are callable without pretending to be a single model tool.
+                // Workflow / composable enhancer entrypoints are callable without pretending to be a single model tool.
                 assert!(interface.callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+                if builtin.package == "_/prompt-enhancer" {
+                    assert!(
+                        tools.is_empty(),
+                        "{} is a composable enhancer and must not expose a canvas tool",
+                        builtin.package
+                    );
+                }
             } else {
                 assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
             }
@@ -837,10 +845,6 @@ mod tests {
         assert_eq!(
             find("_/flux.3-klein@0.13.2").map(|b| b.package),
             Some("_/flux.3-klein")
-        );
-        assert_eq!(
-            find("upscale-dat2").map(|b| b.package),
-            Some("_/upscale-models")
         );
         assert_eq!(
             find_by_application("h3:app").map(|b| b.package),
@@ -1342,6 +1346,7 @@ mod tests {
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/character",
             "_/relayvsr",
             "relayvsr/upscale",
             "relay-vsr/upscale",
@@ -1349,9 +1354,6 @@ mod tests {
             "seedvr2/upscale",
             "seedvr2/upscale_image",
             "seedvr2-7b/upscale",
-            "_/upscale-models",
-            "upscale-dat2/upscale",
-            "upscale-models/upscale_image",
             "_/flux.3-klein",
             "flux.3-klein/image",
             "flux-3-klein/generate",
@@ -1365,6 +1367,8 @@ mod tests {
             "minimax-h3-image/generate",
             "_/p-h3-image",
             "p-h3-image/generate",
+            "_/prompt-enhancer",
+            "prompt-enhancer/enhance",
             "_/qwen3.5",
             "qwen3.5/ask",
             "_/qwen3",

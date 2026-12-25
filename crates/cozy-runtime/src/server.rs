@@ -4948,7 +4948,7 @@ impl ExecutorSession {
                 // Owner decision (2026-12-10 & 2026-12-12): demote this construction's GPU scratch
                 // AND weights immediately while keeping its host-RAM copies within the safe host-RAM
                 // budget — leaving sibling `Level::Gpu` constructions' resident VRAM pages
-                // untouched. Non-VMM runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to
+                // untouched. Non-VMM runners (`BiRefNet`, `FaceIdentity`) drop to
                 // `Cold` so non-VMM GPU weights never leak across `Map(Level::Ram)`. Run
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
@@ -5639,14 +5639,23 @@ impl ExecutorSession {
             )
             .with_scratch_base(work_base);
             if let Some(ref dispatcher) = self.child_dispatcher {
-                run_ctx = run_ctx.with_child_dispatcher(Arc::clone(dispatcher));
-                if let Some(permit) = dispatcher.wait_permit() {
-                    run_ctx = run_ctx.with_wait_permit(permit);
-                }
+                // Weightless packages run deviceless (`degree == 0`, 0 GPU lease): wrap the
+                // dispatcher to suppress `wait_permit()` so `spawn_via_dispatcher` cannot fall
+                // back to `IpcGpuReleasePermit` and emit spurious `gpu-0` `ResidencyReport` /
+                // `gpu_release` (`no_grant_held`) IPC round-trips.
+                run_ctx = run_ctx.with_child_dispatcher(Arc::new(
+                    crate::child_dispatch::WeightlessChildDispatcher(Arc::clone(dispatcher)),
+                ));
             }
             let app_res = self
                 .plugin_host
-                .execute_weightless(&pkg_id, plugin_call, &mut run_ctx)
+                .execute_weightless(
+                    &pkg_id,
+                    plugin_call,
+                    &invoke.inputs,
+                    Some(&invoke.spool),
+                    &mut run_ctx,
+                )
                 .map_err(map_strassen_invoke_err);
             adjustments.extend(run_ctx.take_warnings());
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -15502,12 +15511,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             assert!(spec.is_some(), "`{fam}` is not in the catalog");
             caps
         };
-        for fam in ["bi-ref-net", "upscale-dat2"] {
-            assert!(
-                !caps_of(fam).supports_host_ram_demotion,
-                "non-VMM utility family `{fam}` must evict to Cold instead of stranding HostRam"
-            );
-        }
+        assert!(!caps_of("bi-ref-net").supports_host_ram_demotion, "a utility family must evict to Cold instead of stranding HostRam");
         for fam in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
             assert!(caps_of(fam).supports_host_ram_demotion, "{fam}");
         }

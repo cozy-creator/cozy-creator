@@ -213,7 +213,7 @@ mod tests {
         assert!(lookup_parallel_capability_in(&caps, "flux3-klein", "generate").is_none());
         assert!(lookup_parallel_capability_in(&caps, "qwen-image-2", "generate").is_none());
         assert!(lookup_parallel_capability_in(&caps, "birefnet", "remove_background").is_none());
-        assert!(lookup_parallel_capability_in(&caps, "upscale-dat2", "upscale_image").is_none());
+        assert!(lookup_parallel_capability_in(&caps, "qwen-image-2", "upscale").is_none());
     }
 
     #[test]

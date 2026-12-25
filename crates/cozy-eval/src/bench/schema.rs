@@ -921,7 +921,7 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
 }
 
 /// Find a [`ModelBenchSpec`] by canonical ID or any `api::builtins` alias (e.g. `"flux-3-klein"`,
-/// `"upscale-dat2"`, `"qwen-4"`).
+/// `"qwen-4"`).
 pub fn find_model_spec(id: &str) -> Option<ModelBenchSpec> {
     let norm = id.trim().to_ascii_lowercase();
     let canonical = canonical_model_name(id);

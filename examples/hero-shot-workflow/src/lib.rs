@@ -9,13 +9,13 @@
 //! - `ctx.join_all(...)` parallel candidate fan-out with `flux.3-klein/image`
 //! - `ctx.llm().ask_json::<JudgeVerdict>(...)` structured VLM grading
 //! - RAII [`ScopedArtifact`] automatic early release of losing drafts on drop
-//! - Typed `ctx.models().upscale_models().upscale_image(...)` final 4K upscale
+//! - Typed `ctx.models().seedvr2().upscale_image(...)` final 4K upscale
 //! - `ctx.emit_output("hero_shot", &mut final_art)` persisting the final output
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
-use cozy_sdk::models::{Flux3KleinImageRequest, UpscaleModelsUpscaleImageRequest};
+use cozy_sdk::models::{Flux3KleinImageRequest, Seedvr2UpscaleImageRequest};
 use cozy_sdk::{CozyCtx, CozyError, LlmRequest, LogLevel, ModelRequest, ScopedArtifact};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -63,7 +63,7 @@ pub struct HeroShotSummary {
 
 /// Execute the full Hero-Shot pipeline: memoized guide + LLM prompt expansion -> parallel
 /// `flux.3-klein/image` fan-out -> VLM `ask_json` judging -> RAII cleanup of losing drafts ->
-/// `upscale-models/upscale_image`.
+/// `seedvr2/upscale_image`.
 pub async fn run_hero_shot(
     ctx: &CozyCtx,
     params: HeroShotParams,
@@ -188,14 +188,15 @@ pub async fn run_hero_shot(
         CozyError::validation("no_candidates", "all hero-shot candidate generations failed")
     })?;
 
-    // 4. Final 4K upscale using typed `upscale-models/upscale_image`.
+    // 4. Final 4K upscale using typed `seedvr2/upscale_image`.
     ctx.progress("upscale", Some(0.85), Some("Upscaling winning hero shot"));
     let mut upscaled = ctx
         .models()
-        .upscale_models()
-        .upscale_image(UpscaleModelsUpscaleImageRequest {
+        .seedvr2()
+        .upscale_image(Seedvr2UpscaleImageRequest {
             image: (&winner).into(),
             resolution: Some(params.resolution),
+            ..Default::default()
         })
         .await?
         .into_artifact()?;
@@ -282,7 +283,7 @@ mod tests {
                                 }
                             }));
                         }
-                        if target == "upscale-models/upscale_image" {
+                        if target == "seedvr2/upscale_image" {
                             return Json(json!({
                                 "run": {
                                     "id": format!("run-{id}"),

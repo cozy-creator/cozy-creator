@@ -1,13 +1,14 @@
-//! Clean two-layer prompt enhancement engine (`cl-1454` Phase 1B).
+//! Thin host UX layer for prompt enhancement (`cl-1454`, `cl-1496`).
 //!
-//! - **Layer 1 ([`compile_project_prompt`]):** Deterministically compiles Cozy canvas syntax
-//!   (`<Edit:Photo> with <Woman1>`) into a project-agnostic [`CanonicalPrompt`] JSON payload
-//!   via `project::binder`, preserving the model manifest's exact reference label format
-//!   (`<Picture {n}>`, `<image{n}>`, `image {n}`) and promoting `<edit:...>` to slot 1.
-//! - **Layer 2 ([`EnhancerService`]):** Project-agnostic, memoized, in-flight coalesced enhancer
-//!   that runs either `_/qwen4/ask` guided by the target model's `PROMPT_GUIDE.md` (default) or
-//!   the model's declared official upsampler slot, validates output invariants via
-//!   [`validate_enhanced_output`], and skips cleanly with a note on failure so renders never fail.
+//! - **Layer 1 ([`compile_project_prompt`] / [`compile_bound_prompt`]):** Deterministically
+//!   compiles Cozy canvas syntax (`<Edit:Photo> with <Woman1>`) or direct `cozy run` payloads
+//!   into a project-agnostic [`CanonicalPrompt`], preserving the target model manifest's exact
+//!   reference label format (`<Picture {n}>`, `<image{n}>`, `image {n}`).
+//! - **Layer 2 ([`EnhancerService`]):** Host memoization (256-entry FIFO cache), blur-to-render
+//!   in-flight coalescing, and graceful raw-prompt fallback delegating all prompt rewriting,
+//!   1024 px reference-image capping, `PROMPT_GUIDE.md` assembly, and output validation to the
+//!   configured composable enhancer package (default `_/prompt-enhancer/enhance`, or any
+//!   compatible third-party `.wasm` package).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,41 +20,26 @@ use ::api::{
     calcifer::{Agreed, On},
     canonical_prompt::{
         CanonicalMedia, CanonicalPrompt, EnhancerMode, guide_sha256, resolve_prompt_guide,
-        validate_enhanced_output,
     },
     error::{Error, Kind},
-    interface::{Callable, Interface, Slot, Type},
+    interface::{Callable, Interface, Type},
     machine::RequestPriority,
-    package_manifest::{NativeOutputUnwrapConfig, NativeRewriterConfig, NativeUserFormatConfig},
 };
 use futures_util::{
     FutureExt as _,
     future::{BoxFuture, Shared, WeakShared},
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::{
     api::Api,
     project::{binder, format::EnhancedPrompt},
-    vlm::{self, ChatRequest, VlmBackend, VlmImage},
+    vlm,
 };
 
 /// Maximum cached enhanced prompts held in memory (FIFO eviction).
 const MAX_CACHE_ENTRIES: usize = 256;
-
-/// Longest-edge cap (pixels) for attached reference images sent to VLM prompt enhancers.
-/// Live RTX 4090 qualification (`kyouko`, 2026-12-23): uncapped 4 MP photos expanded to
-/// 12.8k–19.9k prompt tokens (7.5–25.7s prefill) and caused empty completions on
-/// `minimaxai/minimax-h3-image-pe`; capping at 1024 px keeps vision tokens bounded and reliable.
-const ENHANCE_IMAGE_MAX_EDGE: u32 = 1024;
-
-const DEFAULT_FALLBACK_GUIDE: &str = "\
-You write and format prompts for generative image and video models.\n\
-Given a JSON request with `prompt` and optional ordered `media` slots (plus attached images in slot order 1..N):\n\
-- When `media` is empty (text-to-image / text-to-video): if the user's draft is brief, expand concrete, visually helpful details (framing, lighting, atmosphere, textures, and natural environment) that fulfill the user's premise, while strictly preserving any explicit medium/style, restraint words (`minimalist`, `empty`, `clean`), and exact quoted text (never drifting stylized art into photorealism or adding clutter to minimalist scenes).\n\
-- When `media` is non-empty (image editing / multi-reference): stay strictly grounded in what is visible in the attached media plus only the changes the user requested, preserving every `media[].label` verbatim without dropping any attached media or inventing unrequested props, outfits, or text.\n\
-Output ONLY the final prompt text with no headings, markdown fences, or commentary.";
 
 /// Successful enhanced prompt result with provenance metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +50,10 @@ pub(crate) struct EnhancedResult {
     pub checkpoint: String,
     pub reused: bool,
     pub timing_ms: u64,
+    /// Machine that executed this enhancement run (`None` on cache hits or unknown).
+    pub executed_machine: Option<String>,
+    /// Whether this enhancement call itself provisioned a new rental (`wants == "new..."`).
+    pub rented_new: bool,
 }
 
 impl EnhancedResult {
@@ -83,11 +73,102 @@ impl EnhancedResult {
     }
 }
 
+/// Decoded payload returned by `_/prompt-enhancer/enhance` or any compatible drop-in `.wasm`
+/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label? }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EnhancerPackageReply {
+    pub prompt: String,
+    pub rewriter: Option<String>,
+    pub rewriter_label: Option<String>,
+    pub checkpoint: String,
+    pub executed_machine: Option<String>,
+    pub rented_new: bool,
+}
+
+/// Failure from invoking the enhancer package, preserving any newly rented machine so `--on new`
+/// callers still reuse that pod instead of double-renting (`cl-1496`).
+pub(crate) struct EnhanceCallFailure {
+    pub error: Error,
+    pub executed_machine: Option<String>,
+    pub rented_new: bool,
+}
+
+impl From<Error> for EnhanceCallFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            executed_machine: None,
+            rented_new: false,
+        }
+    }
+}
+
+impl EnhancerPackageReply {
+    pub(crate) fn from_result_value(
+        val: &Value,
+        executed_machine: Option<String>,
+        rented_new: bool,
+    ) -> Result<Self, Error> {
+        let Some(obj) = val.as_object() else {
+            return Err(Error::new(
+                Kind::Unavailable,
+                "enhance_invalid",
+                "prompt enhancer returned a non-object result",
+            ));
+        };
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    Kind::Unavailable,
+                    "enhance_invalid",
+                    "prompt enhancer returned an empty prompt",
+                )
+            })?
+            .to_owned();
+        let rewriter = obj
+            .get("rewriter")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let rewriter_label = obj
+            .get("rewriter_label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let checkpoint = obj
+            .get("checkpoint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        Ok(Self {
+            prompt,
+            rewriter,
+            rewriter_label,
+            checkpoint,
+            executed_machine,
+            rented_new,
+        })
+    }
+}
+
 /// Outcome of a Layer 2 enhancement attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    Skipped { note: String },
+    Skipped {
+        note: String,
+        /// Machine that ran a failed/empty enhancement attempt, when executed live.
+        executed_machine: Option<String>,
+        /// Whether that machine was newly rented for this call (`wants == "new..."`).
+        rented_new: bool,
+    },
     Off,
 }
 
@@ -105,6 +186,9 @@ pub(crate) struct EnhanceRequest<'a> {
     pub on: Vec<On>,
     pub hub: String,
     pub agreed: Option<Agreed>,
+    /// Optional target-run placement specs used to size a single `--on new` rental for both
+    /// enhancement and the target run (`cl-1496`).
+    pub rent_for_jobs: Vec<crate::rentals::Placing>,
     pub speculative: bool,
     pub force: bool,
     pub hard_fail: bool,
@@ -137,10 +221,26 @@ impl CacheState {
     }
 }
 
-/// A rewrite under way, `Shared` by all who wait for it: it goes on while one of them does, and is dropped, its run canceled, with the
-/// last. Failed, it says why, and what a render that goes on without it says.
-type Rewrite = BoxFuture<'static, Result<EnhancedResult, (Error, String)>>;
+/// Built-in LLM and enhancer packages that must never recursively enhance their own prompts.
+pub(crate) fn is_non_enhanced_package(package: &str) -> bool {
+    let short = package.trim().strip_prefix("_/").unwrap_or(package.trim());
+    matches!(
+        short,
+        "qwen4" | "qwen3" | "qwen3.5" | "qwen3.6" | "prompt-enhancer"
+    )
+}
 
+#[derive(Clone)]
+struct RewriteError {
+    error: Error,
+    note: String,
+    executed_machine: Option<String>,
+    rented_new: bool,
+}
+
+/// A rewrite under way, `Shared` by all who wait for it: it goes on while one of them does, and is dropped, its run canceled, with the
+/// last. Failed, it says why, what a render that goes on without it says, and any rented pod for the initiator.
+type Rewrite = BoxFuture<'static, Result<EnhancedResult, RewriteError>>;
 /// Memoized, in-flight coalesced prompt enhancement service owned by [`Api`].
 #[derive(Clone, Default)]
 pub(crate) struct EnhancerService {
@@ -163,36 +263,48 @@ impl EnhancerService {
     pub(crate) async fn enhance_with<F, Fut>(
         &self,
         cache_key: String,
-        canonical: &CanonicalPrompt,
-        mode: EnhancerMode,
-        rewriter_label: String,
-        checkpoint: String,
+        mode: &EnhancerMode,
+        fallback_label: String,
         force: bool,
         hard_fail: bool,
-        run_llm: F,
+        run_enhancer: F,
     ) -> Result<EnhanceOutcome, Error>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<String, Error>> + Send + 'static,
+        Fut: Future<Output = Result<EnhancerPackageReply, EnhanceCallFailure>> + Send + 'static,
     {
-        if mode == EnhancerMode::Off {
+        if *mode == EnhancerMode::Off {
             return Ok(EnhanceOutcome::Off);
         }
 
-        let reused = |hit: EnhancedResult| EnhanceOutcome::Enhanced(EnhancedResult { reused: true, timing_ms: 0, ..hit });
+        let reused = |hit: EnhancedResult| {
+            EnhanceOutcome::Enhanced(EnhancedResult {
+                reused: true,
+                timing_ms: 0,
+                executed_machine: None,
+                rented_new: false,
+                ..hit
+            })
+        };
         let hit = self.cache.lock().expect("enhancer cache lock").get(&cache_key).cloned();
         if let Some(hit) = hit.filter(|_| !force) {
             return Ok(reused(hit));
         }
 
         // Join an existing in-flight call for the same cache key (e.g. Render arriving while
-        // speculative blur/idle pre-enhance is already running) so zero duplicate GPU work runs.
+        // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
+        // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
         let (rewrite, joined) = {
             let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
             match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
                 Some(going) => (going, true),
                 None => {
-                    let rewrite = self.rewrite(cache_key.clone(), canonical.clone(), mode, rewriter_label, checkpoint, run_llm());
+                    let rewrite = self.rewrite(
+                        cache_key.clone(),
+                        mode.clone(),
+                        fallback_label,
+                        run_enhancer(),
+                    );
                     in_flight.insert(cache_key, rewrite.downgrade().expect("not polled yet"));
                     (rewrite, false)
                 }
@@ -201,126 +313,132 @@ impl EnhancerService {
         match rewrite.await {
             Ok(done) if joined => Ok(reused(done)),
             Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
-            Err((error, _)) if hard_fail => Err(error),
-            Err((_, note)) => Ok(EnhanceOutcome::Skipped { note }),
+            Err(fail) if hard_fail => Err(fail.error),
+            Err(fail) => Ok(EnhanceOutcome::Skipped {
+                note: fail.note,
+                executed_machine: if joined { None } else { fail.executed_machine },
+                rented_new: if joined { false } else { fail.rented_new },
+            }),
         }
     }
 
-    /// The rewrite `run_llm` makes, kept in the cache if it can be used.
-    fn rewrite(&self, key: String, canonical: CanonicalPrompt, mode: EnhancerMode, label: String, checkpoint: String, run_llm: impl Future<Output = Result<String, Error>> + Send + 'static) -> Shared<Rewrite> {
+    /// The rewrite `run_enhancer` makes, kept in the cache if it can be used.
+    fn rewrite(
+        &self,
+        key: String,
+        mode: EnhancerMode,
+        fallback_label: String,
+        run_enhancer: impl Future<Output = Result<EnhancerPackageReply, EnhanceCallFailure>> + Send + 'static,
+    ) -> Shared<Rewrite> {
         let place = InFlight(self.clone(), key);
         let scope = crate::private_io::current();
         crate::private_io::context(scope, async move {
             let InFlight(service, key) = &place;
             let started_ms = crate::store::now_ms();
-            let raw_text = run_llm.await.map_err(|err| {
-                let note = format!("Prompt enhancement ({label}) skipped ({}); using raw prompt.", err.message);
-                (err, note)
+            let reply = run_enhancer.await.map_err(|fail| {
+                let note = format!(
+                    "Prompt enhancement ({fallback_label}) skipped ({}); using raw prompt.",
+                    fail.error.message
+                );
+                RewriteError {
+                    error: fail.error,
+                    note,
+                    executed_machine: fail.executed_machine,
+                    rented_new: fail.rented_new,
+                }
             })?;
             let timing_ms = crate::store::now_ms().saturating_sub(started_ms).max(0) as u64;
-            let prompt = validate_enhanced_output(&canonical, &raw_text).map_err(|why| {
-                let failed = format!("Prompt enhancement ({label}) failed validation: {why}");
-                let note = format!("Prompt enhancement ({label}) output rejected ({why}); using raw prompt.");
-                (Error::new(Kind::Unavailable, "enhance_invalid", failed), note)
-            })?;
-            let done = EnhancedResult { prompt, rewriter: mode.as_str().to_owned(), rewriter_label: label, checkpoint, reused: false, timing_ms };
-            service.cache.lock().expect("enhancer cache lock").insert(key.clone(), done.clone());
+            let prompt = reply.prompt.trim().to_owned();
+            if prompt.is_empty() {
+                return Err(RewriteError {
+                    error: Error::new(
+                        Kind::Unavailable,
+                        "enhance_invalid",
+                        format!("Prompt enhancement ({fallback_label}) returned empty output."),
+                    ),
+                    note: format!(
+                        "Prompt enhancement ({fallback_label}) returned empty output; using raw prompt."
+                    ),
+                    executed_machine: reply.executed_machine,
+                    rented_new: reply.rented_new,
+                });
+            }
+            let rewriter = match &mode {
+                EnhancerMode::Custom(target) => target.clone(),
+                _ => mode.as_str().to_owned(),
+            };
+            let rewriter_label = match &mode {
+                EnhancerMode::Custom(_) => reply
+                    .rewriter_label
+                    .or(reply.rewriter)
+                    .unwrap_or(fallback_label),
+                _ => reply.rewriter_label.unwrap_or(fallback_label),
+            };
+            let done = EnhancedResult {
+                prompt,
+                rewriter,
+                rewriter_label,
+                checkpoint: reply.checkpoint,
+                reused: false,
+                timing_ms,
+                executed_machine: reply.executed_machine,
+                rented_new: reply.rented_new,
+            };
+            service.cache.lock().expect("enhancer cache lock").insert(
+                key.clone(),
+                EnhancedResult {
+                    executed_machine: None,
+                    rented_new: false,
+                    ..done.clone()
+                },
+            );
             Ok(done)
-        }).boxed().shared()
+        })
+        .boxed()
+        .shared()
     }
 
-    /// Runs Layer 2 enhancement against `_/qwen4/ask` (with `PROMPT_GUIDE.md`) or the model's
-    /// declared official upsampler slot, memoized by input + guide fingerprint.
-    pub(crate) async fn enhance_canonical(
+    /// Invokes the configured composable enhancer package (default `_/prompt-enhancer/enhance`,
+    /// or any custom `<org>/<pkg>/<fn>` `.wasm` package) with memoization and in-flight coalescing.
+    pub(crate) fn enhance_canonical(
         &self,
         api: &Arc<Api>,
         req: EnhanceRequest<'_>,
-    ) -> Result<EnhanceOutcome, Error> {
+    ) -> BoxFuture<'static, Result<EnhanceOutcome, Error>> {
         if req.mode == EnhancerMode::Off
             || req.canonical.prompt.trim().is_empty()
             || !req.callable.allows_prompt_enhancement()
+            || req.callable.no_enhance
+            || is_non_enhanced_package(req.package)
         {
-            return Ok(EnhanceOutcome::Off);
+            return std::future::ready(Ok(EnhanceOutcome::Off)).boxed();
         }
-
-        let priority = if req.speculative {
-            RequestPriority::Speculative
-        } else {
-            RequestPriority::Interactive
+        let Some(enhancer_target) = req.mode.target().map(str::to_owned) else {
+            return std::future::ready(Ok(EnhanceOutcome::Off)).boxed();
         };
-        let allow_rent = !req.speculative;
-        let images: Vec<VlmImage> = req
+        let pkg_mode = req.mode.package_mode().unwrap_or("qwen4");
+
+        // Resolve guide for the target model:
+        // - Third-party `.wasm` enhancers (`EnhancerMode::Custom`) do not embed `cozy-model-catalog`,
+        //   so always forward the full resolved `PROMPT_GUIDE.md` (TensorHub override or built-in).
+        // - Built-in `_/prompt-enhancer/enhance` embeds the catalog, so only forward an override
+        //   when TensorHub overrides the built-in guide or the target is a non-built-in model.
+        let guide_override = resolve_guide_for_mode(&req.mode, req.package, req.interface);
+        let guide_sig = guide_override
+            .as_deref()
+            .map(guide_sha256)
+            .or_else(|| resolve_prompt_guide(req.package, req.interface).map(|g| guide_sha256(&g)))
+            .unwrap_or_default();
+
+        // Forward any user-overridden official upsampler slot ref / LoRA from `req.made` when in
+        // `Official` mode; defaults are resolved declaratively inside `_/prompt-enhancer/enhance`.
+        let has_images = req
             .canonical
             .media
             .iter()
-            .filter(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"))
-            .map(|m| VlmImage::from_sha256(m.asset.clone()))
-            .collect();
-
-        match req.mode {
-            EnhancerMode::Off => Ok(EnhanceOutcome::Off),
-            EnhancerMode::Qwen4 => {
-                let guide = resolve_prompt_guide(req.package, req.interface)
-                    .unwrap_or_else(|| DEFAULT_FALLBACK_GUIDE.to_owned());
-                let g_sha = guide_sha256(&guide);
-                let cache_key = req.canonical.cache_key(req.model_target, req.mode, &g_sha);
-                let checkpoint = vlm::default_qwen4_checkpoint().to_owned();
-                let user_json = serde_json::to_string_pretty(req.canonical)
-                    .unwrap_or_else(|_| req.canonical.prompt.clone());
-                let backend = match VlmBackend::resolve_with(
-                    api,
-                    req.project_id,
-                    req.on,
-                    req.hub,
-                    req.agreed,
-                ) {
-                    Ok(backend) => backend,
-                    Err(err) => {
-                        if req.hard_fail {
-                            return Err(err);
-                        }
-                        return Ok(EnhanceOutcome::Skipped {
-                            note: format!(
-                                "Prompt enhancement (Qwen-4) skipped ({}); using raw prompt.",
-                                err.message
-                            ),
-                        });
-                    }
-                };
-                let chat_req = ChatRequest {
-                    system: guide,
-                    user: user_json,
-                    plain: true,
-                    images,
-                    max_edge: Some(ENHANCE_IMAGE_MAX_EDGE),
-                    max_tokens: 1024,
-                    temperature: 0.35,
-                    top_p: Some(0.9),
-                    top_k: Some(40),
-                    presence_penalty: None,
-                    thinking: false,
-                    stop: Vec::new(),
-                    priority,
-                    allow_rent,
-                    cancel: req.cancel,
-                };
-                self.enhance_with(
-                    cache_key,
-                    req.canonical,
-                    EnhancerMode::Qwen4,
-                    "Qwen-4".to_owned(),
-                    checkpoint,
-                    req.force,
-                    req.hard_fail,
-                    || async move {
-                        let done = vlm::complete_chat_detailed(&backend, chat_req).await?;
-                        check_completion_not_truncated(&done)?;
-                        Ok(done.raw_text)
-                    },
-                )
-                .await
-            }
-            EnhancerMode::Official => {
+            .any(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"));
+        let (checkpoint_override, loras_override, official_label) =
+            if req.mode == EnhancerMode::Official {
                 let Some(cfg) = ::api::calcifer::tool::resolve_native_rewriter_config(
                     req.package,
                     req.interface,
@@ -331,112 +449,239 @@ impl EnhancerService {
                         req.package, req.entrypoint
                     );
                     if req.hard_fail {
-                        return Err(Error::new(Kind::Unavailable, "official_enhancer_missing", msg));
+                        return std::future::ready(Err(Error::new(
+                            Kind::Unavailable,
+                            "official_enhancer_missing",
+                            msg,
+                        )))
+                        .boxed();
                     }
-                    return Ok(EnhanceOutcome::Skipped { note: msg });
+                    return std::future::ready(Ok(EnhanceOutcome::Skipped {
+                        note: msg,
+                        executed_machine: None,
+                        rented_new: false,
+                    }))
+                    .boxed();
                 };
-
-                let has_images = !images.is_empty();
-                let Some(checkpoint) = resolve_official_checkpoint(
-                    req.package,
-                    &cfg,
-                    req.callable,
-                    req.made,
-                    has_images,
-                ) else {
-                    let msg = format!(
-                        "Official prompt enhancer slot is unavailable for {}/{}; using raw prompt.",
-                        req.package, req.entrypoint
-                    );
-                    if req.hard_fail {
-                        return Err(Error::new(Kind::Unavailable, "official_enhancer_slot_missing", msg));
-                    }
-                    return Ok(EnhanceOutcome::Skipped { note: msg });
-                };
-
-                let (system, user) = format_official_prompts(&cfg, req.canonical, has_images);
-                let official_sig = guide_sha256(&format!("{}|{checkpoint}|{system}", cfg.target));
-                let cache_key = req.canonical.cache_key(req.model_target, req.mode, &official_sig);
+                let ckpt_ov = cfg
+                    .slots_for(has_images)
+                    .iter()
+                    .find_map(|leaf| slot_override_ref(req.made, leaf));
                 let label = if cfg.label.trim().is_empty() {
                     "Official".to_owned()
                 } else {
                     cfg.label.clone()
                 };
-                let backend = match VlmBackend::resolve_with(
-                    api,
-                    req.project_id,
-                    req.on,
-                    req.hub,
-                    req.agreed,
-                ) {
-                    Ok(backend) => backend.with_override(cfg.target.clone(), checkpoint.clone(), Vec::new()),
-                    Err(err) => {
-                        if req.hard_fail {
-                            return Err(err);
+                (ckpt_ov, Vec::new(), Some(label))
+            } else {
+                (None, Vec::new(), None)
+            };
+
+        let cache_sig = guide_sha256(&format!(
+            "{enhancer_target}|{guide_sig}|{}|{}",
+            checkpoint_override.as_deref().unwrap_or(""),
+            loras_override.join(",")
+        ));
+        let cache_key = req
+            .canonical
+            .cache_key(req.model_target, &req.mode, &cache_sig);
+
+        let fallback_label = official_label.unwrap_or_else(|| req.mode.label().to_owned());
+        let priority = if req.speculative {
+            RequestPriority::Speculative
+        } else {
+            RequestPriority::Interactive
+        };
+        let allow_rent = !req.speculative;
+
+        let target_model = format!(
+            "{}/{}",
+            req.package.trim().strip_prefix("_/").unwrap_or(req.package.trim()),
+            req.entrypoint
+        );
+        let input = build_enhancer_input(
+            req.canonical,
+            pkg_mode,
+            &target_model,
+            guide_override,
+            checkpoint_override,
+            loras_override,
+        );
+
+        let this = self.clone();
+        let mode = req.mode;
+        let force = req.force;
+        let hard_fail = req.hard_fail;
+        let api_call = api.clone();
+        let project_id = req.project_id.map(str::to_owned);
+        let on = req.on;
+        let hub = req.hub;
+        let agreed = req.agreed;
+        let rent_for_jobs = req.rent_for_jobs;
+        let cancel = req.cancel;
+
+        async move {
+            this.enhance_with(
+                cache_key,
+                &mode,
+                fallback_label,
+                force,
+                hard_fail,
+                || async move {
+                    let jobs = (!rent_for_jobs.is_empty()).then_some(rent_for_jobs.as_slice());
+                    let call = vlm::run_json_call(
+                        &api_call,
+                        project_id.as_deref(),
+                        &on,
+                        &hub,
+                        agreed.as_ref(),
+                        jobs,
+                        &enhancer_target,
+                        input,
+                        priority,
+                        allow_rent,
+                        cancel,
+                    )
+                    .await
+                    .map_err(EnhanceCallFailure::from)?;
+                    let raw = match call.result {
+                        Ok(raw) => raw,
+                        Err(error) => {
+                            return Err(EnhanceCallFailure {
+                                error,
+                                executed_machine: call.executed_machine,
+                                rented_new: call.rented_new,
+                            });
                         }
-                        return Ok(EnhanceOutcome::Skipped {
-                            note: format!(
-                                "Prompt enhancement ({label}) skipped ({}); using raw prompt.",
-                                err.message
-                            ),
-                        });
-                    }
-                };
-                let chat_req = ChatRequest {
-                    system,
-                    user,
-                    plain: true,
-                    images,
-                    max_edge: Some(ENHANCE_IMAGE_MAX_EDGE),
-                    max_tokens: if has_images {
-                        cfg.edit_max_tokens.unwrap_or(cfg.max_tokens)
-                    } else {
-                        cfg.max_tokens
-                    },
-                    temperature: if has_images {
-                        cfg.edit_temperature.unwrap_or(cfg.temperature)
-                    } else {
-                        cfg.temperature
-                    },
-                    top_p: cfg.top_p,
-                    top_k: cfg.top_k.and_then(|k| i32::try_from(k).ok()),
-                    presence_penalty: if has_images {
-                        cfg.edit_presence_penalty.or(cfg.presence_penalty)
-                    } else {
-                        cfg.presence_penalty
-                    },
-                    thinking: cfg.thinking.unwrap_or(false),
-                    stop: cfg.stop.clone(),
-                    priority,
-                    allow_rent,
-                    cancel: req.cancel,
-                };
-                let unwrap_cfg = cfg.unwrap.clone();
-                self.enhance_with(
-                    cache_key,
-                    req.canonical,
-                    EnhancerMode::Official,
-                    label,
-                    checkpoint,
-                    req.force,
-                    req.hard_fail,
-                    || async move {
-                        let done = vlm::complete_chat_detailed(&backend, chat_req).await?;
-                        check_completion_not_truncated(&done)?;
-                        if ::api::think::has_unclosed_think_block(&done.raw_text) {
-                            return Err(Error::new(
-                                Kind::Unavailable,
-                                "enhance_invalid",
-                                "enhancer returned an unclosed <think> block",
-                            ));
-                        }
-                        Ok(unwrap_native_output(&unwrap_cfg, &done.raw_text))
-                    },
-                )
-                .await
-            }
+                    };
+                    EnhancerPackageReply::from_result_value(
+                        &raw,
+                        call.executed_machine.clone(),
+                        call.rented_new,
+                    )
+                    .map_err(|error| EnhanceCallFailure {
+                        error,
+                        executed_machine: call.executed_machine,
+                        rented_new: call.rented_new,
+                    })
+                },
+            )
+            .await
         }
+        .boxed()
     }
+}
+
+/// Builds the typed wire payload accepted by `_/prompt-enhancer/enhance` and any compatible
+/// drop-in `.wasm` prompt-enhancer package.
+pub(crate) fn build_enhancer_input(
+    canonical: &CanonicalPrompt,
+    mode: &str,
+    target_model: &str,
+    guide_override: Option<String>,
+    checkpoint_override: Option<String>,
+    loras_override: Vec<String>,
+) -> Map<String, Value> {
+    let mut input = Map::new();
+    input.insert("prompt".into(), Value::String(canonical.prompt.clone()));
+    if !canonical.media.is_empty() {
+        input.insert(
+            "media".into(),
+            serde_json::to_value(&canonical.media).unwrap_or_else(|_| json!([])),
+        );
+    }
+    let image_digests: Vec<Value> = canonical
+        .media
+        .iter()
+        .filter(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"))
+        .map(|m| Value::String(m.asset.clone()))
+        .collect();
+    if !image_digests.is_empty() {
+        input.insert("images".into(), Value::Array(image_digests));
+    }
+    input.insert("mode".into(), Value::String(mode.to_owned()));
+    if !target_model.trim().is_empty() {
+        input.insert("target_model".into(), Value::String(target_model.to_owned()));
+    }
+    if let Some(guide) = guide_override.filter(|g| !g.trim().is_empty()) {
+        input.insert("guide".into(), Value::String(guide));
+    }
+    if let Some(ar) = canonical
+        .aspect_ratio
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        input.insert("aspect_ratio".into(), Value::String(ar.to_owned()));
+    }
+    if let Some(neg) = canonical
+        .negative_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        input.insert("negative_prompt".into(), Value::String(neg.to_owned()));
+    }
+    if let Some(edit_mode) = canonical
+        .edit_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        input.insert("edit_mode".into(), Value::String(edit_mode.to_owned()));
+    }
+    if let Some(ckpt) = checkpoint_override.filter(|s| !s.trim().is_empty()) {
+        input.insert("checkpoint".into(), Value::String(ckpt));
+    }
+    if !loras_override.is_empty() {
+        input.insert(
+            "loras".into(),
+            Value::Array(loras_override.into_iter().map(Value::String).collect()),
+        );
+    }
+    input
+}
+
+/// Returns the Markdown guide forwarded to the enhancer package for `mode`:
+/// - For external `.wasm` drop-in enhancers (`EnhancerMode::Custom`), always resolves the full
+///   `PROMPT_GUIDE.md` (TensorHub override or built-in catalog guide) because third-party packages
+///   do not embed `cozy-model-catalog`.
+/// - For built-in `_/prompt-enhancer/enhance`, only forwards a TensorHub override or non-built-in
+///   guide so built-in models resolve directly from the package's embedded catalog.
+fn resolve_guide_for_mode(
+    mode: &EnhancerMode,
+    package: &str,
+    interface: Option<&Interface>,
+) -> Option<String> {
+    if matches!(mode, EnhancerMode::Custom(_)) {
+        return resolve_prompt_guide(package, interface);
+    }
+    resolve_guide_override(package, interface)
+}
+
+/// Returns an explicit Markdown guide override only when the loaded interface overrides a built-in
+/// `PROMPT_GUIDE.md` (e.g. from TensorHub) or belongs to a non-built-in package. Built-in models
+/// without an override let `_/prompt-enhancer/enhance` resolve their catalog `PROMPT_GUIDE.md`.
+fn resolve_guide_override(package: &str, interface: Option<&Interface>) -> Option<String> {
+    let iface = interface?;
+    if let Some(guide) = iface
+        .prompt_guide
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let builtin_guide = ::api::builtins::find(package)
+            .and_then(|b| b.spec.prompt_guide)
+            .map(str::trim);
+        if builtin_guide != Some(guide) {
+            return Some(guide.to_owned());
+        }
+        return None;
+    }
+    if ::api::builtins::find(package).is_none() {
+        return resolve_prompt_guide(package, Some(iface));
+    }
+    None
 }
 
 /// Layer 1: Deterministically compiles a project box's Cozy canvas prompt (`<Edit:Photo>`,
@@ -547,35 +792,49 @@ pub(crate) fn compile_project_prompt(
     // changing any image labels. Only images are attached to the vision model.
     // A trimmed plate isn't cut yet, so its clip and range say which it is.
     let mut edit_mode = None;
-    let plate = bound.payload.get("plate").and_then(|plate| plate.as_str().or_else(|| plate.get("file")?.as_str()));
+    let plate = bound
+        .payload
+        .get("plate")
+        .and_then(|plate| plate.as_str().or_else(|| plate.get("file")?.as_str()));
     let plate = plate.and_then(|file| match file.strip_prefix(binder::CUT) {
-        Some(n) => bound.cuts.get(n.parse::<usize>().ok()?).map(|cut| format!("{} {}", cut.source, cut.range)),
+        Some(n) => bound
+            .cuts
+            .get(n.parse::<usize>().ok()?)
+            .map(|cut| format!("{} {}", cut.source, cut.range)),
         None => file.starts_with("sha256:").then(|| file.to_owned()),
     });
     if let Some(asset) = plate {
-        edit_mode = request_ctx.get("edit").and_then(Value::as_str).map(str::to_owned);
+        edit_mode = request_ctx
+            .get("edit")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         for m in &mut media {
             m.slot += 1;
         }
-        media.insert(0, CanonicalMedia {
-            slot: 1,
-            role: "edit".into(),
-            kind: "video".into(),
-            label: String::new(),
-            asset,
-            description: None,
-        });
+        media.insert(
+            0,
+            CanonicalMedia {
+                slot: 1,
+                role: "edit".into(),
+                kind: "video".into(),
+                label: String::new(),
+                asset,
+                description: None,
+            },
+        );
     }
 
     // Include explicit first_frame / last_frame image slots when present (e.g. I2V/FL2V)
-    // with an empty label so Qwen-4 sees the conditioning frames without inventing fake tags.
+    // with an empty label so the enhancer sees the conditioning frames without inventing fake tags.
     for slot_role in ["first_frame", "last_frame"] {
         if let Some(val) = bound.payload.get(slot_role) {
             let asset = val
                 .as_str()
                 .or_else(|| val.get("file").and_then(Value::as_str))
                 .unwrap_or_default();
-            if asset.starts_with("sha256:") && !media.iter().any(|m| m.asset == asset && m.role == slot_role) {
+            if asset.starts_with("sha256:")
+                && !media.iter().any(|m| m.asset == asset && m.role == slot_role)
+            {
                 let slot = media.len() + 1;
                 media.push(CanonicalMedia {
                     slot,
@@ -615,6 +874,241 @@ pub(crate) fn compile_project_prompt(
     }))
 }
 
+/// Compiles an already-bound `cozy run` request payload into a [`CanonicalPrompt`] for direct CLI
+/// / HTTP prompt enhancement (`cl-1496`).
+pub(crate) fn compile_bound_prompt(
+    callable: &Callable,
+    payload: &Map<String, Value>,
+) -> Option<CanonicalPrompt> {
+    let primary_field = binder::primary_prompt_field(callable)?;
+    let field_spec = callable
+        .request
+        .fields
+        .iter()
+        .find(|f| f.name == primary_field);
+    let request_ctx = Value::Object(payload.clone());
+
+    let (prompt_text, mut media) = match payload.get(primary_field) {
+        Some(Value::Object(obj)) => {
+            let text = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if text.is_empty() {
+                return None;
+            }
+            let normalized_refs: Vec<Value> = match obj.get("references") {
+                Some(Value::Array(items)) => items.clone(),
+                Some(Value::Object(map)) => map
+                    .iter()
+                    .filter_map(|(k, val)| match val {
+                        Value::Object(ref_obj) => {
+                            let mut cloned = ref_obj.clone();
+                            cloned
+                                .entry("key".to_owned())
+                                .or_insert_with(|| Value::String(k.clone()));
+                            Some(Value::Object(cloned))
+                        }
+                        Value::String(file) if !file.trim().is_empty() => Some(json!({
+                            "key": k,
+                            "file": file.trim(),
+                            "role": "reference",
+                            "type": "image",
+                        })),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let refs = normalized_refs.as_slice();
+            let prompt_spec = field_spec.and_then(|f| match f.ty.plain() {
+                Type::Prompt(spec) => Some(spec),
+                _ => None,
+            });
+            let mut items = Vec::with_capacity(refs.len());
+            for (idx, r) in refs.iter().enumerate() {
+                let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
+                let role = r
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("reference")
+                    .to_owned();
+                let kind = r
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image")
+                    .to_owned();
+                let asset = r
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let description = r
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let label = match prompt_spec {
+                    Some(spec) => binder::render_label(
+                        spec,
+                        &callable.request,
+                        &request_ctx,
+                        refs,
+                        idx,
+                        key,
+                        false,
+                    ),
+                    None if !key.is_empty() => format!("<{key}>"),
+                    None => String::new(),
+                };
+                items.push(CanonicalMedia {
+                    slot: idx + 1,
+                    role,
+                    kind,
+                    label,
+                    asset,
+                    description,
+                });
+            }
+            (text, items)
+        }
+        Some(Value::String(text)) => {
+            let trimmed = text.trim().to_owned();
+            if trimmed.is_empty() {
+                return None;
+            }
+            (trimmed, Vec::new())
+        }
+        _ => return None,
+    };
+
+    // Standalone `image` input (e.g. `qwen-image-2/upscale`, `sdxl/image` img2img start image):
+    // prepend as slot 1 with empty label so the vision enhancer sees the base picture without
+    // inventing a synthetic tag that the user's prompt didn't use.
+    if let Some(val) = payload.get("image") {
+        let asset = val
+            .as_str()
+            .or_else(|| val.get("file").and_then(Value::as_str))
+            .unwrap_or_default();
+        if asset.starts_with("sha256:") && !media.iter().any(|m| m.asset == asset) {
+            for m in &mut media {
+                m.slot += 1;
+            }
+            media.insert(
+                0,
+                CanonicalMedia {
+                    slot: 1,
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    label: String::new(),
+                    asset: asset.to_owned(),
+                    description: None,
+                },
+            );
+        }
+    }
+
+    // Standalone video `plate` input (e.g. `minimax-h3/edit`), matching `compile_project_prompt`.
+    if let Some(val) = payload.get("plate") {
+        let asset = val
+            .as_str()
+            .or_else(|| val.get("file").and_then(Value::as_str))
+            .unwrap_or_default();
+        if asset.starts_with("sha256:") && !media.iter().any(|m| m.asset == asset && m.role == "edit")
+        {
+            for m in &mut media {
+                m.slot += 1;
+            }
+            media.insert(
+                0,
+                CanonicalMedia {
+                    slot: 1,
+                    role: "edit".into(),
+                    kind: "video".into(),
+                    label: String::new(),
+                    asset: asset.to_owned(),
+                    description: None,
+                },
+            );
+        }
+    }
+
+    for slot_role in ["first_frame", "last_frame"] {
+        if let Some(val) = payload.get(slot_role) {
+            let asset = val
+                .as_str()
+                .or_else(|| val.get("file").and_then(Value::as_str))
+                .unwrap_or_default();
+            if asset.starts_with("sha256:")
+                && !media.iter().any(|m| m.asset == asset && m.role == slot_role)
+            {
+                let slot = media.len() + 1;
+                media.push(CanonicalMedia {
+                    slot,
+                    role: slot_role.to_owned(),
+                    kind: "image".to_owned(),
+                    label: String::new(),
+                    asset: asset.to_owned(),
+                    description: None,
+                });
+            }
+        }
+    }
+
+    let negative_prompt = payload
+        .get("negative_prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let aspect_ratio = payload
+        .get("aspect_ratio")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let edit_mode = payload
+        .get("edit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Some(CanonicalPrompt {
+        prompt: prompt_text,
+        media,
+        edit_mode,
+        negative_prompt,
+        aspect_ratio,
+    })
+}
+
+/// Writes an enhanced prompt back into an already-bound `cozy run` payload map, preserving any
+/// structured `Prompt` object's `references` array cleanly.
+pub(crate) fn apply_enhanced_prompt_to_payload(
+    callable: &Callable,
+    payload: &mut Map<String, Value>,
+    enhanced_prompt: &str,
+) -> bool {
+    let Some(primary_field) = binder::primary_prompt_field(callable) else {
+        return false;
+    };
+    match payload.get_mut(primary_field) {
+        Some(Value::Object(obj)) => {
+            obj.insert("text".into(), Value::String(enhanced_prompt.to_owned()));
+            true
+        }
+        Some(Value::String(s)) => {
+            *s = enhanced_prompt.to_owned();
+            true
+        }
+        _ => false,
+    }
+}
+
 fn slot_override_ref(made: &Map<String, Value>, slot_leaf: &str) -> Option<String> {
     let models = made.get("models")?.as_object()?;
     for (k, v) in models {
@@ -627,192 +1121,6 @@ fn slot_override_ref(made: &Map<String, Value>, slot_leaf: &str) -> Option<Strin
             if let Some(found) = raw {
                 return Some(found.to_owned());
             }
-        }
-    }
-    None
-}
-
-fn check_completion_not_truncated(completion: &vlm::ChatCompletion) -> Result<(), Error> {
-    if let Some(reason) = completion.finish_reason.as_deref()
-        && (reason.eq_ignore_ascii_case("length") || reason.eq_ignore_ascii_case("capacity"))
-    {
-        return Err(Error::new(
-            Kind::Unavailable,
-            "enhance_truncated",
-            format!("enhancer hit token limit (finish_reason={reason})"),
-        ));
-    }
-    Ok(())
-}
-
-fn append_slot_components(
-    pkg: &str,
-    slot: Option<&Slot>,
-    slot_leaf: &str,
-    checkpoint: String,
-) -> String {
-    if !::api::model_ref::components(&checkpoint).1.is_empty() {
-        return checkpoint;
-    }
-    let mut components: Vec<String> = slot
-        .map(|s| {
-            s.components
-                .iter()
-                .map(|c| c.trim().to_owned())
-                .filter(|c| !c.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    if components.is_empty()
-        && let Some(bp) = ::api::builtins::find(pkg)
-    {
-        for call in bp.interface().callables {
-            if let Some(builtin_slot) = call.models.iter().find(|s| {
-                ::api::model_ref::slot_leaf(&s.param).eq_ignore_ascii_case(slot_leaf)
-                    || ::api::model_ref::slot_leaf(&s.path).eq_ignore_ascii_case(slot_leaf)
-            }) && !builtin_slot.components.is_empty()
-            {
-                components = builtin_slot
-                    .components
-                    .iter()
-                    .map(|c| c.trim().to_owned())
-                    .filter(|c| !c.is_empty())
-                    .collect();
-                break;
-            }
-        }
-    }
-    if components.is_empty() || (components.len() == 1 && components[0] == "model") {
-        return checkpoint;
-    }
-    format!("{checkpoint}:{}", components.join(","))
-}
-
-fn resolve_official_checkpoint(
-    pkg: &str,
-    cfg: &NativeRewriterConfig,
-    callable: &Callable,
-    made: &Map<String, Value>,
-    has_images: bool,
-) -> Option<String> {
-    for want in cfg.slots_for(has_images) {
-        let slot = callable.models.iter().find(|s| {
-            ::api::model_ref::slot_leaf(&s.param).eq_ignore_ascii_case(want)
-                || ::api::model_ref::slot_leaf(&s.path).eq_ignore_ascii_case(want)
-        });
-        if let Some(overridden) = slot_override_ref(made, want) {
-            return Some(append_slot_components(pkg, slot, want, overridden));
-        }
-        if let Some(default_ref) = slot
-            .and_then(|s| s.default.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(append_slot_components(
-                pkg,
-                slot,
-                want,
-                default_ref.to_owned(),
-            ));
-        }
-    }
-    None
-}
-
-fn format_official_prompts(
-    cfg: &NativeRewriterConfig,
-    canonical: &CanonicalPrompt,
-    has_images: bool,
-) -> (String, String) {
-    let system = if has_images {
-        cfg.system_i2i.clone().unwrap_or_default()
-    } else {
-        cfg.system_t2i.clone().unwrap_or_default()
-    };
-    let fmt = if has_images {
-        &cfg.user_i2i
-    } else {
-        &cfg.user_t2i
-    };
-    let draft = canonical.prompt.as_str();
-    let user = match fmt {
-        NativeUserFormatConfig::Default | NativeUserFormatConfig::PlainDraft => draft.to_owned(),
-        NativeUserFormatConfig::Template {
-            template,
-            default_aspect_ratio,
-        } => {
-            let ar = canonical
-                .aspect_ratio
-                .as_deref()
-                .or(default_aspect_ratio.as_deref())
-                .unwrap_or("1:1");
-            template
-                .replace("{draft}", draft)
-                .replace("{aspect_ratio}", ar)
-        }
-        NativeUserFormatConfig::OptionalAspectPrefix { prefix, sep } => match &canonical.aspect_ratio {
-            Some(ar) => format!("{prefix}{ar}{sep}{draft}"),
-            None => draft.to_owned(),
-        },
-        NativeUserFormatConfig::MediaHeaderPrefix { item_template } => {
-            let mut lines: Vec<String> = canonical
-                .media
-                .iter()
-                .filter(|m| m.kind.eq_ignore_ascii_case("image"))
-                .map(|m| item_template.replace("{n}", &m.slot.to_string()))
-                .collect();
-            lines.push(draft.to_owned());
-            lines.join("\n")
-        }
-    };
-    (system, user)
-}
-
-/// Unwraps structured output envelopes emitted by official native prompt enhancers.
-pub(crate) fn unwrap_native_output(cfg: &NativeOutputUnwrapConfig, raw: &str) -> String {
-    let cleaned = ::api::think::strip_think_blocks(raw);
-    let trimmed = cleaned.trim();
-    match cfg {
-        NativeOutputUnwrapConfig::None => trimmed.to_owned(),
-        NativeOutputUnwrapConfig::JsonField { keys } => {
-            extract_json_string_field(trimmed, keys).unwrap_or_else(|| trimmed.to_owned())
-        }
-        NativeOutputUnwrapConfig::LastJsonObject { prompt_keys, .. } => {
-            extract_last_json_string_field(trimmed, prompt_keys)
-                .unwrap_or_else(|| trimmed.to_owned())
-        }
-    }
-}
-
-fn extract_json_string_field(text: &str, keys: &[String]) -> Option<String> {
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) {
-        return first_non_empty_string(&map, keys);
-    }
-    extract_last_json_string_field(text, keys)
-}
-
-fn extract_last_json_string_field(text: &str, keys: &[String]) -> Option<String> {
-    let mut best = None;
-    for (idx, ch) in text.char_indices() {
-        if ch != '{' {
-            continue;
-        }
-        let mut de = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
-        if let Some(Ok(Value::Object(map))) = de.next()
-            && let Some(found) = first_non_empty_string(&map, keys)
-        {
-            best = Some(found);
-        }
-    }
-    best
-}
-
-fn first_non_empty_string(map: &Map<String, Value>, keys: &[String]) -> Option<String> {
-    for key in keys {
-        if let Some(s) = map.get(key).and_then(Value::as_str).map(str::trim)
-            && !s.is_empty()
-        {
-            return Some(s.to_owned());
         }
     }
     None
@@ -866,7 +1174,7 @@ mod tests {
             svc: &EnhancerService,
             c: &CanonicalPrompt,
             target: &str,
-            mode: EnhancerMode,
+            mode: &EnhancerMode,
             guide: &str,
             calls: &Arc<AtomicUsize>,
         ) -> EnhanceOutcome {
@@ -874,18 +1182,22 @@ mod tests {
             let key = c.cache_key(target, mode, guide);
             svc.enhance_with(
                 key,
-                c,
                 mode,
                 mode.label().to_owned(),
-                "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into(),
                 false,
                 false,
                 || async move {
                     let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    Ok(format!(
-                        "<think>step {n}</think>The photo in <Picture 1> is <Subject 1>, \
-                         <Picture 2> is <Subject 2>, and <Picture 3> is <Subject 3> (pass {n})."
-                    ))
+                    Ok(EnhancerPackageReply {
+                        prompt: format!(
+                            "The photo in <Picture 1> with <Picture 2> and <Picture 3> (pass {n})."
+                        ),
+                        rewriter: Some("qwen4".into()),
+                        rewriter_label: Some("Qwen-4".into()),
+                        checkpoint: "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into(),
+                        executed_machine: None,
+                        rented_new: false,
+                    })
                 },
             )
             .await
@@ -897,9 +1209,24 @@ mod tests {
         let guide = guide_sha256("# Guide v1");
         let calls = Arc::new(AtomicUsize::new(0));
 
-        // First call computes; second identical call hits cache with 0 ms and zero extra LLM call.
-        let first = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
-        let second = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
+        let first = run(
+            &svc,
+            &canonical,
+            "minimax-h3-image/generate",
+            &EnhancerMode::Qwen4,
+            &guide,
+            &calls,
+        )
+        .await;
+        let second = run(
+            &svc,
+            &canonical,
+            "minimax-h3-image/generate",
+            &EnhancerMode::Qwen4,
+            &guide,
+            &calls,
+        )
+        .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         match (&first, &second) {
             (EnhanceOutcome::Enhanced(a), EnhanceOutcome::Enhanced(b)) => {
@@ -911,99 +1238,171 @@ mod tests {
             other => panic!("expected Enhanced hit, got {other:?}"),
         }
 
-        // Prompt change invalidates cache.
         let mut changed_prompt = canonical.clone();
         changed_prompt.prompt.push_str(" in rain");
-        let _ = run(&svc, &changed_prompt, "minimax-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
+        let _ = run(
+            &svc,
+            &changed_prompt,
+            "minimax-h3-image/generate",
+            &EnhancerMode::Qwen4,
+            &guide,
+            &calls,
+        )
+        .await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // Media digest change invalidates cache.
         let mut changed_media = canonical.clone();
         changed_media.media[0].asset = "sha256:9999".into();
-        let _ = run(&svc, &changed_media, "minimax-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
+        let _ = run(
+            &svc,
+            &changed_media,
+            "minimax-h3-image/generate",
+            &EnhancerMode::Qwen4,
+            &guide,
+            &calls,
+        )
+        .await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-        // Model target change invalidates cache.
-        let _ = run(&svc, &canonical, "p-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
+        let _ = run(
+            &svc,
+            &canonical,
+            "p-h3-image/generate",
+            &EnhancerMode::Qwen4,
+            &guide,
+            &calls,
+        )
+        .await;
         assert_eq!(calls.load(Ordering::SeqCst), 4);
 
-        // Enhancer mode change invalidates cache.
-        let _ = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Official, &guide, &calls).await;
+        let _ = run(
+            &svc,
+            &canonical,
+            "minimax-h3-image/generate",
+            &EnhancerMode::Official,
+            &guide,
+            &calls,
+        )
+        .await;
         assert_eq!(calls.load(Ordering::SeqCst), 5);
 
-        // Off mode never calls LLM.
-        let off = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Off, &guide, &calls).await;
+        let custom = EnhancerMode::Custom("acme/custom-enhancer/enhance".into());
+        let custom_out = run(
+            &svc,
+            &canonical,
+            "minimax-h3-image/generate",
+            &custom,
+            &guide,
+            &calls,
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert!(matches!(
+            custom_out,
+            EnhanceOutcome::Enhanced(ref res) if res.rewriter == "acme/custom-enhancer/enhance"
+        ));
+
+        let off = run(
+            &svc,
+            &canonical,
+            "minimax-h3-image/generate",
+            &EnhancerMode::Off,
+            &guide,
+            &calls,
+        )
+        .await;
         assert_eq!(off, EnhanceOutcome::Off);
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
     }
 
     #[tokio::test]
-    async fn graceful_fallback_skips_cleanly_when_enhancer_unavailable_or_invalid() {
+    async fn graceful_fallback_skips_cleanly_when_enhancer_unavailable_or_empty() {
         let svc = EnhancerService::default();
         let canonical = sample_canonical();
-        let key = canonical.cache_key("minimax-h3-image/generate", EnhancerMode::Qwen4, "g");
+        let key = canonical.cache_key("minimax-h3-image/generate", &EnhancerMode::Qwen4, "g");
 
-        // Unavailable / OOM backend returns Skipped with brief note (never fails render).
         let skipped = svc
             .enhance_with(
                 key.clone(),
-                &canonical,
-                EnhancerMode::Qwen4,
+                &EnhancerMode::Qwen4,
                 "Qwen-4".into(),
-                String::new(),
                 false,
                 false,
                 || async {
-                    Err(Error::new(
-                        Kind::Unavailable,
-                        "no_machine",
-                        "no GPU machine available for qwen4/ask",
-                    ))
+                    Err(EnhanceCallFailure {
+                        error: Error::new(
+                            Kind::Unavailable,
+                            "no_machine",
+                            "no GPU machine available for prompt-enhancer/enhance",
+                        ),
+                        executed_machine: Some("pod-a".into()),
+                        rented_new: true,
+                    })
                 },
             )
             .await
             .expect("soft fallback must not error");
         match skipped {
-            EnhanceOutcome::Skipped { note } => {
+            EnhanceOutcome::Skipped {
+                note,
+                executed_machine,
+                rented_new,
+            } => {
                 assert!(note.contains("skipped"));
                 assert!(note.contains("using raw prompt"));
+                assert_eq!(executed_machine.as_deref(), Some("pod-a"));
+                assert!(rented_new);
             }
             other => panic!("expected Skipped, got {other:?}"),
         }
 
-        // Dropped <Picture 3> output also skips cleanly and does not poison cache.
-        let rejected = svc
+        // Empty output from a custom package also falls back softly and preserves rented pod info.
+        let empty = svc
             .enhance_with(
                 key.clone(),
-                &canonical,
-                EnhancerMode::Qwen4,
+                &EnhancerMode::Qwen4,
                 "Qwen-4".into(),
-                String::new(),
                 false,
                 false,
-                || async { Ok("Edit <Picture 1> with <Picture 2> only.".to_owned()) },
+                || async {
+                    Ok(EnhancerPackageReply {
+                        prompt: "   ".into(),
+                        rewriter: None,
+                        rewriter_label: None,
+                        checkpoint: String::new(),
+                        executed_machine: Some("pod-b".into()),
+                        rented_new: true,
+                    })
+                },
             )
             .await
-            .expect("validation rejection must fall back softly");
-        match rejected {
-            EnhanceOutcome::Skipped { note } => {
-                assert!(note.contains("<Picture 3>"));
-            }
-            other => panic!("expected Skipped, got {other:?}"),
-        }
+            .expect("empty output must fall back softly");
+        assert!(matches!(
+            empty,
+            EnhanceOutcome::Skipped {
+                executed_machine: Some(ref m),
+                rented_new: true,
+                ..
+            } if m == "pod-b"
+        ));
 
         // Subsequent healthy call succeeds cleanly because failed attempts were not cached.
         let ok = svc
             .enhance_with(
                 key,
-                &canonical,
-                EnhancerMode::Qwen4,
+                &EnhancerMode::Qwen4,
                 "Qwen-4".into(),
-                "ckpt".into(),
                 false,
                 false,
                 || async {
-                    Ok("Edit <Picture 1> with <Picture 2> and <Picture 3>.".to_owned())
+                    Ok(EnhancerPackageReply {
+                        prompt: "Edit <Picture 1> with <Picture 2> and <Picture 3>.".into(),
+                        rewriter: Some("qwen4".into()),
+                        rewriter_label: Some("Qwen-4".into()),
+                        checkpoint: "ckpt".into(),
+                        executed_machine: None,
+                        rented_new: false,
+                    })
                 },
             )
             .await
@@ -1012,16 +1411,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_in_flight_calls_coalesce_to_one_llm_invocation() {
+    async fn concurrent_in_flight_calls_coalesce_to_one_enhancer_invocation() {
         let svc = Arc::new(EnhancerService::default());
         let canonical = sample_canonical();
-        let key = canonical.cache_key("minimax-h3-image/generate", EnhancerMode::Qwen4, "g");
+        let key = canonical.cache_key("minimax-h3-image/generate", &EnhancerMode::Qwen4, "g");
         let calls = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(tokio::sync::Notify::new());
         let started = Arc::new(tokio::sync::Notify::new());
 
         let svc1 = svc.clone();
-        let c1 = canonical.clone();
         let k1 = key.clone();
         let calls1 = calls.clone();
         let gate1 = gate.clone();
@@ -1029,17 +1427,22 @@ mod tests {
         let first = tokio::spawn(async move {
             svc1.enhance_with(
                 k1,
-                &c1,
-                EnhancerMode::Qwen4,
+                &EnhancerMode::Qwen4,
                 "Qwen-4".into(),
-                "ckpt".into(),
                 false,
                 false,
                 || async move {
                     calls1.fetch_add(1, Ordering::SeqCst);
                     started1.notify_one();
                     gate1.notified().await;
-                    Ok("Edit <Picture 1> with <Picture 2> and <Picture 3>.".to_owned())
+                    Ok(EnhancerPackageReply {
+                        prompt: "Edit <Picture 1> with <Picture 2> and <Picture 3>.".into(),
+                        rewriter: Some("qwen4".into()),
+                        rewriter_label: Some("Qwen-4".into()),
+                        checkpoint: "ckpt".into(),
+                        executed_machine: Some("pod-a".into()),
+                        rented_new: true,
+                    })
                 },
             )
             .await
@@ -1049,27 +1452,30 @@ mod tests {
         started.notified().await;
 
         let svc2 = svc.clone();
-        let c2 = canonical.clone();
         let calls2 = calls.clone();
         let second = tokio::spawn(async move {
             svc2.enhance_with(
                 key,
-                &c2,
-                EnhancerMode::Qwen4,
+                &EnhancerMode::Qwen4,
                 "Qwen-4".into(),
-                "ckpt".into(),
                 false,
                 false,
                 || async move {
                     calls2.fetch_add(1, Ordering::SeqCst);
-                    Ok("should never execute".to_owned())
+                    Ok(EnhancerPackageReply {
+                        prompt: "should never execute".into(),
+                        rewriter: None,
+                        rewriter_label: None,
+                        checkpoint: String::new(),
+                        executed_machine: None,
+                        rented_new: false,
+                    })
                 },
             )
             .await
             .unwrap()
         });
 
-        // Give the second task a turn to register on the in-flight watch channel.
         tokio::task::yield_now().await;
         gate.notify_one();
 
@@ -1078,7 +1484,11 @@ mod tests {
         match (r1.unwrap(), r2.unwrap()) {
             (EnhanceOutcome::Enhanced(a), EnhanceOutcome::Enhanced(b)) => {
                 assert_eq!(a.prompt, b.prompt);
+                assert_eq!(a.executed_machine.as_deref(), Some("pod-a"));
+                assert!(a.rented_new);
                 assert!(b.reused);
+                assert_eq!(b.executed_machine, None);
+                assert!(!b.rented_new);
             }
             other => panic!("expected both callers to receive Enhanced, got {other:?}"),
         }
@@ -1087,14 +1497,21 @@ mod tests {
     /// Two boxes wait for one rewrite: it lasts as long as one of them does, and no longer.
     #[tokio::test]
     async fn a_shared_rewrite_lasts_while_one_waits_for_it() {
-        let (svc, canonical) = (EnhancerService::default(), sample_canonical());
+        let svc = EnhancerService::default();
         let (calls, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(tokio::sync::Notify::new()));
         let asks = || {
             let (calls, gate) = (calls.clone(), gate.clone());
-            svc.enhance_with("key".into(), &canonical, EnhancerMode::Qwen4, "Qwen-4".into(), "ckpt".into(), false, false, || async move {
+            svc.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, || async move {
                 calls.fetch_add(1, Ordering::SeqCst);
                 gate.notified().await;
-                Ok("Edit <Picture 1> with <Picture 2> and <Picture 3>.".to_owned())
+                Ok(EnhancerPackageReply {
+                    prompt: "Edit <Picture 1> with <Picture 2> and <Picture 3>.".to_owned(),
+                    rewriter: Some("qwen4".into()),
+                    rewriter_label: Some("Qwen-4".into()),
+                    checkpoint: "ckpt".into(),
+                    executed_machine: None,
+                    rented_new: false,
+                })
             })
         };
         for both_leave in [true, false] {
@@ -1113,103 +1530,116 @@ mod tests {
     }
 
     #[test]
-    fn unwrap_native_output_handles_json_and_tags() {
-        let json_cfg = NativeOutputUnwrapConfig::JsonField {
-            keys: vec!["expanded_caption".into(), "prompt".into()],
-        };
-        assert_eq!(
-            unwrap_native_output(
-                &json_cfg,
-                "<think>plan</think>{\"expanded_caption\":\"Crisp scene.\"}"
-            ),
-            "Crisp scene."
-        );
-
-        let last_cfg = NativeOutputUnwrapConfig::LastJsonObject {
-            prompt_keys: vec!["rewritten_prompt".into()],
-            aspect_key: Some("wh_ratio".into()),
-            ratio_follow_key: None,
-        };
-        assert_eq!(
-            unwrap_native_output(
-                &last_cfg,
-                "draft {\"rewritten_prompt\":\"old\"}\n{\"rewritten_prompt\":\"final\"}"
-            ),
-            "final"
-        );
+    fn non_enhanced_packages_exclude_llms_and_prompt_enhancer() {
+        assert!(is_non_enhanced_package("_/qwen4"));
+        assert!(is_non_enhanced_package("qwen3.5"));
+        assert!(is_non_enhanced_package("_/prompt-enhancer"));
+        assert!(is_non_enhanced_package("prompt-enhancer"));
+        assert!(!is_non_enhanced_package("_/flux.3-klein"));
+        assert!(!is_non_enhanced_package("minimax-h3-image"));
     }
 
     #[test]
-    fn resolve_official_checkpoint_appends_ph3_prompt_upsampler_component() {
-        let resolve = |pkg: &str, ep: &str, made: &Map<String, Value>, has_images: bool| {
-            let iface = ::api::builtins::find(pkg).expect("builtin").interface();
-            let call = iface.callables.iter().find(|c| c.name == ep).expect("callable");
-            let cfg = ::api::calcifer::tool::resolve_native_rewriter_config(pkg, Some(&iface), ep)
-                .expect("native rewriter config");
-            resolve_official_checkpoint(pkg, &cfg, call, made, has_images)
-        };
-        let empty = Map::new();
+    fn custom_wasm_enhancer_receives_builtin_prompt_guide_while_builtin_enhancer_omits_redundant_copy() {
+        let builtin = ::api::builtins::find("minimax-h3-image").expect("minimax-h3-image builtin");
+        let iface = builtin.interface();
 
-        for has_images in [false, true] {
-            let ckpt = resolve("p-h3-image", "generate", &empty, has_images).expect("ph3 ckpt");
-            assert_eq!(ckpt, "prunaai/p-h3-image@0.2.1:prompt_upsampler");
-            let wired = ::api::choices::wire(&[::api::choices::Choice {
-                slot: "model".into(), reference: Some(ckpt), adapters: Vec::new(),
-            }])
-            .expect("wire ph3 upsampler ref");
-            assert_eq!((wired[0].model.as_str(), wired[0].release.as_str()), ("prunaai/p-h3-image", "0.2.1"));
-            assert_eq!(wired[0].components, vec!["prompt_upsampler".to_owned()]);
-        }
-
-        // Unqualified override inherits `:prompt_upsampler`; already-qualified override is kept as-is.
-        let mut unqualified = Map::new();
-        unqualified.insert("models".into(), serde_json::json!({"expander": "prunaai/p-h3-image@0.2.2"}));
-        assert_eq!(resolve("p-h3-image", "generate", &unqualified, false).as_deref(), Some("prunaai/p-h3-image@0.2.2:prompt_upsampler"));
-        let mut qualified = Map::new();
-        qualified.insert("models".into(), serde_json::json!({"expander": "prunaai/p-h3-image@0.2.2:prompt_upsampler"}));
-        assert_eq!(resolve("p-h3-image", "generate", &qualified, false).as_deref(), Some("prunaai/p-h3-image@0.2.2:prompt_upsampler"));
-
-        // Standalone upsampler checkpoints (`components: ["model"]`) stay unqualified.
-        assert_eq!(
-            resolve("flux.3-klein", "image", &empty, false).as_deref(),
-            Some("black-forest-labs/flux-3-klein-upsampler@0.2.0")
+        // Built-in `_/prompt-enhancer/enhance` already embeds `cozy-model-catalog`, so no override is sent.
+        assert!(
+            resolve_guide_for_mode(&EnhancerMode::Qwen4, builtin.package, Some(&iface)).is_none()
         );
+
+        // External `.wasm` drop-in enhancers do NOT embed `cozy-model-catalog`, so Calcifer forwards
+        // the built-in `PROMPT_GUIDE.md` in `guide`.
+        let custom_mode = EnhancerMode::Custom("acme/my-enhancer/enhance".into());
+        let custom_guide = resolve_guide_for_mode(&custom_mode, builtin.package, Some(&iface))
+            .expect("custom enhancer must receive built-in PROMPT_GUIDE.md");
+        assert!(custom_guide.contains("<Picture 1>"));
     }
 
-    #[tokio::test]
-    async fn truncated_length_completion_is_rejected_and_falls_back_softly() {
-        let svc = EnhancerService::default();
-        let canonical = sample_canonical();
-        let key = canonical.cache_key("minimax-h3-image/generate", EnhancerMode::Qwen4, "g");
-
-        // Reproduces `mmh3i_e3_same_person`: labels survived, but `finish_reason == "length"` truncated mid-sentence.
-        let truncated = vlm::ChatCompletion {
-            raw_text: "Edit <Picture 1> with <Picture 2> and <Picture 3>. The target".into(),
-            finish_reason: Some("length".into()),
-        };
-        assert!(check_completion_not_truncated(&truncated).is_err());
-
-        let skipped = svc
-            .enhance_with(key.clone(), &canonical, EnhancerMode::Qwen4, "Qwen-4".into(), "ckpt".into(), false, false, || async move {
-                check_completion_not_truncated(&truncated)?;
-                Ok(truncated.raw_text)
-            })
-            .await
-            .expect("truncated completion must fall back softly");
-        assert!(matches!(skipped, EnhanceOutcome::Skipped { ref note } if note.contains("finish_reason=length")));
-
-        let complete = vlm::ChatCompletion {
-            raw_text: "Edit <Picture 1> with <Picture 2> and <Picture 3> in warm afternoon light.".into(),
-            finish_reason: Some("stop".into()),
-        };
-        assert!(check_completion_not_truncated(&complete).is_ok());
-        let ok = svc
-            .enhance_with(key, &canonical, EnhancerMode::Qwen4, "Qwen-4".into(), "ckpt".into(), false, false, || async move {
-                check_completion_not_truncated(&complete)?;
-                Ok(complete.raw_text)
-            })
-            .await
+    #[test]
+    fn compile_bound_prompt_covers_map_refs_plate_and_standalone_image() {
+        // 1. Map-form `prompt.references` (both object and bare string entries).
+        let klein = ::api::builtins::find("flux.3-klein").expect("flux.3-klein");
+        let klein_iface = klein.interface();
+        let klein_call = klein_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
             .unwrap();
-        assert!(matches!(ok, EnhanceOutcome::Enhanced(_)));
+        let map_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "Put image 1 beside image 2",
+                "references": {
+                    "hero": { "file": "sha256:1111", "role": "edit", "type": "image" },
+                    "prop": "sha256:2222"
+                }
+            }
+        }))
+        .unwrap();
+        let map_canonical =
+            compile_bound_prompt(klein_call, &map_payload).expect("map-form references compiled");
+        assert_eq!(map_canonical.media.len(), 2);
+        assert_eq!(map_canonical.media[0].asset, "sha256:1111");
+        assert_eq!(map_canonical.media[0].role, "edit");
+        assert_eq!(map_canonical.media[1].asset, "sha256:2222");
+
+        // 2. Standalone `image` field (e.g. `qwen-image-2/upscale`).
+        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        let upscale_call = qwen2_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "upscale")
+            .unwrap();
+        let upscale_payload: Map<String, Value> = serde_json::from_value(json!({
+            "image": "sha256:aaaa",
+            "prompt": {
+                "text": "Restore sharp film grain matching <image1>",
+                "references": [
+                    { "key": "ref1", "file": "sha256:bbbb", "role": "reference", "type": "image" }
+                ]
+            }
+        }))
+        .unwrap();
+        let upscale_canonical =
+            compile_bound_prompt(upscale_call, &upscale_payload).expect("upscale compiled");
+        assert_eq!(upscale_canonical.media.len(), 2);
+        assert_eq!(upscale_canonical.media[0].slot, 1);
+        assert_eq!(upscale_canonical.media[0].role, "edit");
+        assert_eq!(upscale_canonical.media[0].kind, "image");
+        assert_eq!(upscale_canonical.media[0].asset, "sha256:aaaa");
+        assert_eq!(upscale_canonical.media[1].slot, 2);
+        assert_eq!(upscale_canonical.media[1].asset, "sha256:bbbb");
+
+        // 3. Standalone video `plate` + `edit` mode (e.g. `minimax-h3/edit`).
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3");
+        let h3_iface = h3.interface();
+        let edit_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "edit")
+            .unwrap();
+        let plate_payload: Map<String, Value> = serde_json::from_value(json!({
+            "plate": "sha256:cccc",
+            "edit": "replace",
+            "prompt": {
+                "text": "Replace the hat with <ref>",
+                "references": [
+                    { "key": "ref", "file": "sha256:dddd", "role": "reference", "type": "image" }
+                ]
+            }
+        }))
+        .unwrap();
+        let plate_canonical =
+            compile_bound_prompt(edit_call, &plate_payload).expect("plate compiled");
+        assert_eq!(plate_canonical.edit_mode.as_deref(), Some("replace"));
+        assert_eq!(plate_canonical.media.len(), 2);
+        assert_eq!(plate_canonical.media[0].slot, 1);
+        assert_eq!(plate_canonical.media[0].role, "edit");
+        assert_eq!(plate_canonical.media[0].kind, "video");
+        assert_eq!(plate_canonical.media[0].asset, "sha256:cccc");
+        assert_eq!(plate_canonical.media[1].slot, 2);
+        assert_eq!(plate_canonical.media[1].asset, "sha256:dddd");
     }
 }

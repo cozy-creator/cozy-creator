@@ -1115,15 +1115,34 @@ fn remove(path: &Path) {
 
 
 /// Whether `target` is an internal/ephemeral tool (VLM `_/qwen4/ask`, `_/qwen4/caption`,
-/// `_/qwen3/ask`, `_/qwen3/caption`, or checkpoint-only `quantize`) whose outputs must never
-/// block `cozy machine end` (`cl-1374`).
+/// `_/qwen3.5/ask`, `_/qwen3.5/caption`, `_/qwen3/ask`, `_/qwen3/caption`,
+/// `_/prompt-enhancer/enhance`, any builtin declaring `ephemeral: true`, or checkpoint-only
+/// `quantize`) whose outputs must never block `cozy machine end` (`cl-1374`, `cl-1496`).
 pub(crate) fn is_ephemeral_target(target: &str) -> bool {
-    let base = target.split('@').next().unwrap_or(target);
+    let base = target.split('@').next().unwrap_or(target).trim();
     let base = base.strip_prefix("_/").unwrap_or(base);
-    matches!(
+    if matches!(
         base,
-        "qwen4/ask" | "qwen4/caption" | "qwen3/ask" | "qwen3/caption"
+        "qwen4/ask"
+            | "qwen4/caption"
+            | "qwen3.5/ask"
+            | "qwen3.5/caption"
+            | "qwen3.6/ask"
+            | "qwen3.6/caption"
+            | "qwen3/ask"
+            | "qwen3/caption"
+            | "prompt-enhancer/enhance"
     ) || base.ends_with("/quantize")
+    {
+        return true;
+    }
+    if let Some((pkg, fn_name)) = base.split_once('/')
+        && let Some(builtin) = ::api::builtins::find(pkg)
+        && let Some(ep) = builtin.spec.entrypoint(fn_name)
+    {
+        return ep.ephemeral || builtin.entrypoint_capabilities(fn_name).ephemeral_outputs;
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -2067,14 +2086,24 @@ mod security_tests {
         assert!(super::is_ephemeral_target("_/qwen4/ask"));
         assert!(super::is_ephemeral_target("_/qwen4/ask@0.2.0"));
         assert!(super::is_ephemeral_target("_/qwen4/caption"));
+        assert!(super::is_ephemeral_target("_/qwen3.5/ask"));
+        assert!(super::is_ephemeral_target("_/qwen3.5/ask@0.9.0"));
+        assert!(super::is_ephemeral_target("_/qwen3.5/caption"));
         assert!(super::is_ephemeral_target("_/qwen3/ask"));
         assert!(super::is_ephemeral_target("_/qwen3/caption"));
+        assert!(super::is_ephemeral_target("_/prompt-enhancer/enhance"));
+        assert!(super::is_ephemeral_target("_/prompt-enhancer/enhance@0.1.0"));
         assert!(super::is_ephemeral_target("_/flux.3/quantize"));
         assert!(super::is_ephemeral_target("qwen4/ask"));
         assert!(super::is_ephemeral_target("qwen4/ask@0.2.0"));
         assert!(super::is_ephemeral_target("qwen4/caption"));
+        assert!(super::is_ephemeral_target("qwen3.5/ask"));
+        assert!(super::is_ephemeral_target("qwen3.5/ask@0.9.0"));
+        assert!(super::is_ephemeral_target("qwen3.5/caption"));
         assert!(super::is_ephemeral_target("qwen3/ask"));
         assert!(super::is_ephemeral_target("qwen3/caption"));
+        assert!(super::is_ephemeral_target("prompt-enhancer/enhance"));
+        assert!(super::is_ephemeral_target("prompt-enhancer/enhance@0.1.0"));
         assert!(super::is_ephemeral_target("flux.3/quantize"));
         assert!(!super::is_ephemeral_target("_/ltx-2.5/generate"));
         assert!(!super::is_ephemeral_target("ltx-2.5/generate"));
@@ -2082,6 +2111,8 @@ mod security_tests {
         assert!(!super::is_ephemeral_target("flux.3/image"));
         assert!(!super::is_ephemeral_target("_/qwen4/write"));
         assert!(!super::is_ephemeral_target("qwen4/write"));
+        assert!(!super::is_ephemeral_target("_/qwen3.5/write"));
+        assert!(!super::is_ephemeral_target("qwen3.5/write"));
     }
 
     #[tokio::test]

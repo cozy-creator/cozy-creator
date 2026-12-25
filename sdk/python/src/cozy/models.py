@@ -76,6 +76,7 @@ ModelTarget: TypeAlias = Literal[
     "p-h3-image/generate",
     "p-h3-image/quantize",
     "p-h3-image/upscale",
+    "prompt-enhancer/enhance",
     "qwen-image-2/generate",
     "qwen-image-2/generate_turbo",
     "qwen-image-2/image",
@@ -96,7 +97,6 @@ ModelTarget: TypeAlias = Literal[
     "relayvsr/upscale",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
-    "upscale-models/upscale_image",
 ]
 
 BIREFNET_REMOVE_BACKGROUND: Final[Literal["birefnet/remove_background"]] = "birefnet/remove_background"
@@ -122,6 +122,7 @@ ORBIT_ORBIT: Final[Literal["orbit/orbit"]] = "orbit/orbit"
 P_H3_IMAGE_GENERATE: Final[Literal["p-h3-image/generate"]] = "p-h3-image/generate"
 P_H3_IMAGE_QUANTIZE: Final[Literal["p-h3-image/quantize"]] = "p-h3-image/quantize"
 P_H3_IMAGE_UPSCALE: Final[Literal["p-h3-image/upscale"]] = "p-h3-image/upscale"
+PROMPT_ENHANCER_ENHANCE: Final[Literal["prompt-enhancer/enhance"]] = "prompt-enhancer/enhance"
 QWEN_IMAGE_2_GENERATE: Final[Literal["qwen-image-2/generate"]] = "qwen-image-2/generate"
 QWEN_IMAGE_2_GENERATE_TURBO: Final[Literal["qwen-image-2/generate_turbo"]] = "qwen-image-2/generate_turbo"
 QWEN_IMAGE_2_IMAGE: Final[Literal["qwen-image-2/image"]] = "qwen-image-2/image"
@@ -142,7 +143,6 @@ QWEN4_WRITE: Final[Literal["qwen4/write"]] = "qwen4/write"
 RELAYVSR_UPSCALE: Final[Literal["relayvsr/upscale"]] = "relayvsr/upscale"
 SEEDVR2_UPSCALE: Final[Literal["seedvr2/upscale"]] = "seedvr2/upscale"
 SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscale_image"
-UPSCALE_MODELS_UPSCALE_IMAGE: Final[Literal["upscale-models/upscale_image"]] = "upscale-models/upscale_image"
 
 ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     BIREFNET_REMOVE_BACKGROUND,
@@ -168,6 +168,7 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     P_H3_IMAGE_GENERATE,
     P_H3_IMAGE_QUANTIZE,
     P_H3_IMAGE_UPSCALE,
+    PROMPT_ENHANCER_ENHANCE,
     QWEN_IMAGE_2_GENERATE,
     QWEN_IMAGE_2_GENERATE_TURBO,
     QWEN_IMAGE_2_IMAGE,
@@ -188,7 +189,6 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     RELAYVSR_UPSCALE,
     SEEDVR2_UPSCALE,
     SEEDVR2_UPSCALE_IMAGE,
-    UPSCALE_MODELS_UPSCALE_IMAGE,
 )
 
 MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
@@ -445,6 +445,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "internal": False,
         "aliases": ("ph3-image",),
     },
+    PROMPT_ENHANCER_ENHANCE: {
+        "target": PROMPT_ENHANCER_ENHANCE,
+        "package": "prompt-enhancer",
+        "function": "enhance",
+        "title": "Prompt Enhancer",
+        "summary": "Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": (),
+    },
     QWEN_IMAGE_2_GENERATE: {
         "target": QWEN_IMAGE_2_GENERATE,
         "package": "qwen-image-2",
@@ -664,17 +675,6 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "image",
         "internal": False,
         "aliases": ("seedvr2-7b", "seed-vr2"),
-    },
-    UPSCALE_MODELS_UPSCALE_IMAGE: {
-        "target": UPSCALE_MODELS_UPSCALE_IMAGE,
-        "package": "upscale-models",
-        "function": "upscale_image",
-        "title": "Upscale Models",
-        "summary": "A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("upscale-dat2",),
     },
 }
 
@@ -1052,6 +1052,31 @@ class PH3ImageUpscaleRequest(TypedDict, total=False):
     megapixels: float
     denoise: float
     seed: int | None
+
+
+class PromptEnhancerEnhanceMediaItem(TypedDict, total=False):
+    slot: int
+    role: str
+    kind: str
+    label: str
+    asset: str
+    description: str | None
+
+
+class PromptEnhancerEnhanceRequest(TypedDict, total=False):
+    """Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation."""
+
+    prompt: str
+    media: Sequence[PromptEnhancerEnhanceMediaItem]
+    images: Sequence[MediaInput]
+    guide: str | None
+    mode: Literal["qwen4", "official"]
+    target_model: str | None
+    aspect_ratio: str | None
+    negative_prompt: str | None
+    edit_mode: str | None
+    checkpoint: str | None
+    loras: Sequence[str]
 
 
 class QwenImage2GenerateEditFrame(TypedDict, total=False):
@@ -1509,13 +1534,6 @@ class Seedvr2UpscaleImageRequest(TypedDict, total=False):
     color_correction: Literal["lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"]
     input_noise_scale: float
     latent_noise_scale: float
-
-
-class UpscaleModelsUpscaleImageRequest(TypedDict, total=False):
-    """Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it."""
-
-    image: MediaInput
-    resolution: Literal["1080p", "1440p", "2160p"]
 
 
 class BirefnetModels:
@@ -2326,6 +2344,46 @@ class PH3ImageModels:
         )
 
 
+class PromptEnhancerModels:
+    """Typed endpoint helpers for `_/prompt-enhancer`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def enhance(
+        self,
+        request: PromptEnhancerEnhanceRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `prompt-enhancer/enhance`."""
+        return self._client.run(
+            PROMPT_ENHANCER_ENHANCE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
 class QwenImage2Models:
     """Typed endpoint helpers for `_/qwen-image-2`."""
 
@@ -3028,46 +3086,6 @@ class Seedvr2Models:
         )
 
 
-class UpscaleModelsModels:
-    """Typed endpoint helpers for `_/upscale-models`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def upscale_image(
-        self,
-        request: UpscaleModelsUpscaleImageRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `upscale-models/upscale_image`."""
-        return self._client.run(
-            UPSCALE_MODELS_UPSCALE_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
 class CozyModels:
     """Typed endpoint helpers for every built-in Cozy model."""
 
@@ -3079,13 +3097,13 @@ class CozyModels:
         self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
         self.orbit: Final[OrbitModels] = OrbitModels(client)
         self.p_h3_image: Final[PH3ImageModels] = PH3ImageModels(client)
+        self.prompt_enhancer: Final[PromptEnhancerModels] = PromptEnhancerModels(client)
         self.qwen_image_2: Final[QwenImage2Models] = QwenImage2Models(client)
         self.qwen3: Final[Qwen3Models] = Qwen3Models(client)
         self.qwen3_5: Final[Qwen35Models] = Qwen35Models(client)
         self.qwen4: Final[Qwen4Models] = Qwen4Models(client)
         self.relayvsr: Final[RelayvsrModels] = RelayvsrModels(client)
         self.seedvr2: Final[Seedvr2Models] = Seedvr2Models(client)
-        self.upscale_models: Final[UpscaleModelsModels] = UpscaleModelsModels(client)
 
 
 def create_models(client: CozyClient) -> CozyModels:
@@ -3169,9 +3187,13 @@ __all__: list[str] = [
     "PH3ImageModels",
     "PH3ImageQuantizeRequest",
     "PH3ImageUpscaleRequest",
+    "PROMPT_ENHANCER_ENHANCE",
     "P_H3_IMAGE_GENERATE",
     "P_H3_IMAGE_QUANTIZE",
     "P_H3_IMAGE_UPSCALE",
+    "PromptEnhancerEnhanceMediaItem",
+    "PromptEnhancerEnhanceRequest",
+    "PromptEnhancerModels",
     "PromptInput",
     "PromptObject",
     "PromptReference",
@@ -3241,8 +3263,5 @@ __all__: list[str] = [
     "Seedvr2Models",
     "Seedvr2UpscaleImageRequest",
     "Seedvr2UpscaleRequest",
-    "UPSCALE_MODELS_UPSCALE_IMAGE",
-    "UpscaleModelsModels",
-    "UpscaleModelsUpscaleImageRequest",
     "create_models",
 ]

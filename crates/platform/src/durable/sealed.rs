@@ -1,39 +1,124 @@
 //! A project's SQLite databases, in a folder that may be encrypted (cl-1527). The encrypted folder's provider checks each 4 KiB
 //! block as a whole. One only partly written, by a full disk or a power loss, can't be read at all, nor written in part, where a
 //! plain disk gives back a mix of old and new. SQLite's log is made for such a mix, which its checksums leave out, and not for a
-//! read that fails: it refuses the whole database. So here a full disk leaves no such block in a log.
+//! read that fails: it refuses the whole database. So here a full disk leaves no such block in a log, and a log whose last save has
+//! one all the same is put right before SQLite reads it (`torn`, cl-1535).
 #![allow(unsafe_code)]
+use super::torn;
 use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use std::{
-    ffi::{CStr, OsString, c_char, c_int, c_void},
-    fs,
+    ffi::{CStr, c_int, c_void},
     path::Path,
     ptr,
     sync::LazyLock,
+    time::Duration,
 };
 
 const BLOCK: i64 = 4096;
 /// How much room a log takes at a time.
 const STEP: i64 = 16 * BLOCK;
 
-/// Opens the database at `path` with SQLite's own file access, but for its log, which takes the room it needs before it is written,
-/// and that log's index, which is made anew if it broke.
-pub fn open(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
-    LazyLock::force(&FILES);
-    let open = |flags| Connection::open_with_flags_and_vfs(path, flags, NAME);
-    // The first read is what meets a broken index.
-    let broken = |database: &Connection| {
-        let read = database.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()));
-        read.is_err_and(|error| error.sqlite_error_code() == Some(ErrorCode::SystemIoFailure))
+/// Opens the database at `path` with SQLite's own file access, but for its log, which takes the room it needs before it is written. If
+/// nothing can be read, and nothing else has the database open, what stands beside it is put right first (`torn::mend`), or isn't
+/// touched and this says why. It waits as long as `wait` for another's lock.
+pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<Connection> {
+    let open = |flags| {
+        LazyLock::force(&FILES);
+        let database = Connection::open_with_flags_and_vfs(path, flags, NAME)?;
+        database.busy_timeout(wait)?;
+        Ok(database)
     };
-    let database = open(flags)?;
-    // Only a connection that may write can lock the database for itself to make the index anew (`index`).
-    if flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) && broken(&database) {
-        drop(database);
-        broken(&open(OpenFlags::SQLITE_OPEN_READ_WRITE)?);
-        return open(flags);
+    let database: Connection = open(flags)?;
+    let read = database.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()));
+    match read.map_err(|error| (error.sqlite_error_code(), error)) {
+        Err((Some(ErrorCode::SystemIoFailure), _)) => {
+            drop(database);
+            torn::mend(
+                &Alone::with(open(OpenFlags::SQLITE_OPEN_READ_WRITE)?)?,
+                path,
+            )?;
+            open(flags)
+        }
+        Err((Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked), error)) => Err(error),
+        // What else is wrong, the caller's first use says.
+        _ => Ok(database),
     }
-    Ok(database)
+}
+
+/// A database that nothing else has open, nor can open, as long as this is there.
+pub(super) struct Alone {
+    /// SQLite's own open file: to open and close it once more would let go of SQLite's locks on it.
+    file: *mut ffi::sqlite3_file,
+    _open: Connection,
+}
+
+impl Alone {
+    /// Each one that uses a database's log or its index holds a shared lock on the database until it is closed. So SQLite too takes this
+    /// one to know that it closes the last and may delete both.
+    fn with(database: Connection) -> rusqlite::Result<Self> {
+        let mut file: *mut ffi::sqlite3_file = ptr::null_mut();
+        // SAFETY: SQLite says which file the connection has open, which nothing was read of yet: it holds no lock. `Alone` keeps it open,
+        // and lets go of the locks.
+        unsafe {
+            let into = (&raw mut file).cast();
+            let what = ffi::SQLITE_FCNTL_FILE_POINTER;
+            said(ffi::sqlite3_file_control(
+                database.handle(),
+                c"main".as_ptr(),
+                what,
+                into,
+            ))?;
+            let alone = Self {
+                file,
+                _open: database,
+            };
+            let lock = (*(*ours(file)).own).xLock.expect("a file locks");
+            said(lock(file, ffi::SQLITE_LOCK_SHARED))?;
+            said(lock(file, ffi::SQLITE_LOCK_EXCLUSIVE))?;
+            Ok(alone)
+        }
+    }
+
+    pub(super) fn size(&self) -> rusqlite::Result<u64> {
+        let mut size = 0;
+        // SAFETY: SQLite's own method, on its own open file.
+        unsafe {
+            said((*(*ours(self.file)).own)
+                .xFileSize
+                .expect("a file has a size")(
+                self.file, &raw mut size
+            ))?
+        };
+        Ok(size as u64)
+    }
+
+    /// Fills `to` from what it has at `at`, with zeros past its end.
+    pub(super) fn read(&self, to: &mut [u8], at: u64) -> rusqlite::Result<()> {
+        // SAFETY: as above.
+        said(unsafe { get(self.file, to, at as i64) })
+    }
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        // SAFETY: as above; the connection is closed after it.
+        unsafe {
+            (*(*ours(self.file)).own).xUnlock.expect("a file unlocks")(
+                self.file,
+                ffi::SQLITE_LOCK_NONE,
+            )
+        };
+    }
+}
+
+fn said(code: c_int) -> rusqlite::Result<()> {
+    match code {
+        ffi::SQLITE_OK => Ok(()),
+        failed => Err(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(failed),
+            None,
+        )),
+    }
 }
 
 const NAME: &CStr = c"cozy-project";
@@ -67,16 +152,24 @@ static FILES: LazyLock<Files> = LazyLock::new(|| {
     }
 });
 
-/// What a log, or a database for the sake of its log's index, has behind SQLite's own file.
+/// What a log, or a database, has behind SQLite's own file.
 struct Ours {
     own: *const ffi::sqlite3_io_methods,
     methods: ffi::sqlite3_io_methods,
-    name: *const c_char,
     /// Where the last write to a log ended, and how far the log reached then.
     next: i64,
     room: i64,
-    /// Whether a database's index was asked for before.
-    mapped: bool,
+    /// Of a database: its log, and what is known of it as it is copied from.
+    log: *mut ffi::sqlite3_file,
+    copies: Copies,
+}
+
+/// Whether a checkpoint is under way, and all of the log it copies can be read.
+#[derive(PartialEq)]
+enum Copies {
+    Not,
+    Unknown,
+    Whole,
 }
 
 unsafe fn ours(file: *mut ffi::sqlite3_file) -> *mut Ours {
@@ -104,16 +197,18 @@ unsafe extern "C" fn open_file(
             let mut methods = *own;
             if log {
                 methods.xWrite = Some(write);
-            } else if methods.xShmMap.is_some() {
-                methods.xShmMap = Some(index);
+                (*ours(ffi::sqlite3_database_file_object(name))).log = file;
+            } else {
+                methods.xFileControl = Some(control);
+                methods.xWrite = Some(copy);
             }
             ours(file).write(Ours {
                 own,
                 methods,
-                name,
                 next: -1,
                 room: 0,
-                mapped: false,
+                log: ptr::null_mut(),
+                copies: Copies::Not,
             });
             (*file).pMethods = &raw const (*ours(file)).methods;
         }
@@ -121,45 +216,78 @@ unsafe extern "C" fn open_file(
     }
 }
 
-/// Maps a part of a log's index, which only says where the log's pages are. A full disk or a power loss may leave one that SQLite
-/// can't even empty, and then nothing opens the database: it is made anew, if nothing else has the database open.
-unsafe extern "C" fn index(
-    file: *mut ffi::sqlite3_file,
-    region: c_int,
-    size: c_int,
-    extend: c_int,
-    out: *mut *mut c_void,
-) -> c_int {
-    // SAFETY: SQLite's own call, on its own methods, which are there (`open_file`). Unmapping the index lets go of this connection's
-    // locks on it, and SQLite wouldn't know. So that is only done at the connection's first call: `xShmLock` refuses every lock before
-    // it. Later calls may hold one: SQLite extends the index under its write lock.
+/// Whether every page that SQLite takes for one of the log can be read: up to the first whose checksum isn't that of all before it.
+unsafe fn whole(log: *mut ffi::sqlite3_file) -> bool {
+    let (mut size, mut header) = (0, [0; 32]);
+    // SAFETY: SQLite's own methods, on its own open file.
+    let read = |to: &mut [u8], at| unsafe { get(log, to, at) == ffi::SQLITE_OK };
+    if !read(&mut header, 0) {
+        return false;
+    }
+    // SAFETY: as above.
+    unsafe { (*(*ours(log)).own).xFileSize.expect("a file has a size")(log, &raw mut size) };
+    let word =
+        |of: &[u8], at: usize| u32::from_be_bytes([of[at], of[at + 1], of[at + 2], of[at + 3]]);
+    let mut sum = [word(&header, 24), word(&header, 28)];
+    let mut page = vec![0; 24 + word(&header, 8) as usize];
+    for at in (32..size).step_by(page.len()) {
+        if !read(&mut page, at) {
+            return false;
+        }
+        sum = torn::sum(&header, torn::sum(&header, sum, &page[..8]), &page[24..]);
+        if page[8..16] != header[16..24] || sum != [word(&page, 16), word(&page, 20)] {
+            break;
+        }
+    }
+    true
+}
+
+/// Fills `to` from a file, with zeros past its end.
+unsafe fn get(file: *mut ffi::sqlite3_file, to: &mut [u8], at: i64) -> c_int {
+    // SAFETY: SQLite's own method, on its own open file, with a buffer as long as it's told.
     unsafe {
-        let own = &*(*ours(file)).own;
-        let map = own.xShmMap.expect("it maps");
-        let first = !std::mem::replace(&mut (*ours(file)).mapped, true);
-        let mut done = map(file, region, size, extend, out);
-        if !first || extend != 0 || done & 0xff != ffi::SQLITE_IOERR {
-            return done;
+        let read = (*(*ours(file)).own).xRead.expect("a file reads");
+        match read(file, to.as_mut_ptr().cast(), to.len() as c_int, at) {
+            ffi::SQLITE_IOERR_SHORT_READ => ffi::SQLITE_OK,
+            done => done,
         }
-        let mut level = ffi::SQLITE_LOCK_NONE;
-        let asked = (&raw mut level).cast();
-        own.xFileControl.expect("a file answers")(file, ffi::SQLITE_FCNTL_LOCKSTATE, asked);
-        if level != ffi::SQLITE_LOCK_SHARED {
-            return done;
+    }
+}
+
+/// A checkpoint begins or ends.
+unsafe extern "C" fn control(
+    file: *mut ffi::sqlite3_file,
+    what: c_int,
+    with: *mut c_void,
+) -> c_int {
+    // SAFETY: SQLite's own call, on its own method.
+    unsafe {
+        match what {
+            ffi::SQLITE_FCNTL_CKPT_START => (*ours(file)).copies = Copies::Unknown,
+            ffi::SQLITE_FCNTL_CKPT_DONE => (*ours(file)).copies = Copies::Not,
+            _ => {}
         }
-        // The lock by which SQLite knows that it closes a database's last connection, and so may delete its log and index: each one
-        // that uses them holds a shared lock on the database until it is closed.
-        if own.xLock.expect("a file locks")(file, ffi::SQLITE_LOCK_EXCLUSIVE) == ffi::SQLITE_OK {
-            own.xShmUnmap.expect("it unmaps")(file, 0);
-            let database = CStr::from_ptr((*ours(file)).name).to_bytes();
-            let mut index = OsString::from_encoded_bytes_unchecked(database.to_owned());
-            index.push("-shm");
-            if fs::remove_file(index).is_ok() {
-                done = map(file, region, size, extend, out);
+        (*(*ours(file)).own).xFileControl.expect("a file answers")(file, what, with)
+    }
+}
+
+/// A write to a database. A checkpoint copies the log's pages in their order in the database, and ends at one it can't read. The last
+/// save would then be there in part, and the log may lose the rest of it: nothing is copied unless all of the log can be read.
+unsafe extern "C" fn copy(
+    file: *mut ffi::sqlite3_file,
+    from: *const c_void,
+    amount: c_int,
+    at: i64,
+) -> c_int {
+    // SAFETY: SQLite's own call, on its own method. A checkpoint has the log open.
+    unsafe {
+        if (*ours(file)).copies == Copies::Unknown {
+            if !whole((*ours(file)).log) {
+                return ffi::SQLITE_IOERR_READ;
             }
+            (*ours(file)).copies = Copies::Whole;
         }
-        own.xUnlock.expect("a file unlocks")(file, level);
-        done
+        (*(*ours(file)).own).xWrite.expect("a file writes")(file, from, amount, at)
     }
 }
 
@@ -177,6 +305,9 @@ unsafe extern "C" fn write(
         if at != (*log).next {
             (*log).room = 0;
         }
+        if (*log).next < 0 {
+            clear(file, at);
+        }
         let end = at + i64::from(amount);
         (*log).next = end;
         if end > (*log).room {
@@ -186,6 +317,23 @@ unsafe extern "C" fn write(
             }
         }
         (*(*log).own).xWrite.expect("a file writes")(file, from, amount, at)
+    }
+}
+
+/// Behind where a connection first writes to a log, nothing it holds counts. A block there that a power loss tore couldn't be written in
+/// part, so it is written whole first.
+unsafe fn clear(file: *mut ffi::sqlite3_file, at: i64) {
+    let (mut size, mut block) = (0, [0; BLOCK as usize]);
+    // SAFETY: SQLite's own methods, on its own file, with a buffer as long as they are told.
+    unsafe {
+        let own = &*(*ours(file)).own;
+        own.xFileSize.expect("a file has a size")(file, &raw mut size);
+        for at in ((at + BLOCK - 1) / BLOCK * BLOCK..size).step_by(BLOCK as usize) {
+            if get(file, &mut block, at) != ffi::SQLITE_OK {
+                block.fill(0);
+                own.xWrite.expect("a file writes")(file, block.as_ptr().cast(), BLOCK as c_int, at);
+            }
+        }
     }
 }
 

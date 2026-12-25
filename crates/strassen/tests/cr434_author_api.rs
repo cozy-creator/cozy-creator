@@ -239,7 +239,7 @@ use strassen::author::{
 };
 use strassen::exec::ExecError;
 use strassen::prelude::{
-    Accum, Attn, AudioSpec, Bias, Canvas, Children, DType, Grid, Guidance, Guided, HostImage,
+    Attn, AudioSpec, Bias, Canvas, Children, DType, Grid, Guidance, Guided, HostImage,
     Image, ImageEncode, Index, Interval, Layout, Loras, Media, NoiseKey, NoiseSpec, NoiseStream,
     Operation, PixelSpec, Prediction, PredictionKind, Preds, Prompt, RationalFps, Region, Rng,
     Sampler, SamplerKind, SegKind, SeqLayout, SigmaSpace, TensorDesc, TensorSpace, TextEncode,
@@ -995,7 +995,7 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
                 Err(AuthorError::Unsupported { .. })
             ));
 
-            // A12: deterministic TilePlan + req.tile_map with Accum::F64!
+            // A12: deterministic TilePlan + req.tile_map!
             let full = req
                 .import(HostTensor::from_f32(&[2.0; 16], [1, 1, 4, 4])?)
                 .await?;
@@ -1013,7 +1013,6 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
                         Window::Ramp,
                     ),
                 ],
-                Accum::F64,
             );
             let tiled = req
                 .tile_map(&full, &plan, |ops, tile| ops.scale(tile, 3.0))
@@ -2546,12 +2545,12 @@ fn delta_d3_video_streaming_budget_append_and_on_demand_frames() {
 }
 
 #[test]
-fn delta_d3_nd_device_tile_map_zero_readback_and_f64_accum() {
+fn delta_d3_nd_device_tile_map_zero_readback() {
     let store = Arc::new(CheckpointWeightStore::new());
     let mut session = cpu_session(store);
     let mut host = SessionRequestHost::new(&mut session);
 
-    // 1. 2D + 3D Accum::F32 run 100% device-resident with ZERO host readback bytes!
+    // 1. 2D + 3D tile maps run 100% device-resident with ZERO host readback bytes!
     let data_2d: Vec<f32> = (0..16).map(|i| (i + 1) as f32).collect();
     let plan_2d = TilePlan::new(
         "2d_overlap",
@@ -2567,11 +2566,10 @@ fn delta_d3_nd_device_tile_map_zero_readback_and_f64_accum() {
                 Window::Ramp,
             ),
         ],
-        Accum::F32,
     );
     let data_3d: Vec<f32> = (0..32).map(|i| (i + 1) as f32).collect();
-    let plan_3d_f32 = TilePlan::new(
-        "3d_video_f32",
+    let plan_3d = TilePlan::new(
+        "3d_video",
         vec![
             Tile::new(
                 Region::rect_3d(0, 0, 0, 3, 2, 2),
@@ -2584,9 +2582,7 @@ fn delta_d3_nd_device_tile_map_zero_readback_and_f64_accum() {
                 Window::Ramp,
             ),
         ],
-        Accum::F32,
     );
-    let plan_3d_f64 = TilePlan::new("3d_video_f64", plan_3d_f32.tiles.clone(), Accum::F64);
 
     host.clear_transfer_totals();
     with_request(&mut host, |req| {
@@ -2601,7 +2597,7 @@ fn delta_d3_nd_device_tile_map_zero_readback_and_f64_accum() {
                 .import(HostTensor::from_f32(&data_3d, [1, 2, 4, 2, 2])?)
                 .await?;
             let _y3 = req
-                .tile_map(&x3, &plan_3d_f32, |ops, tile| ops.scale(tile, 3.0))
+                .tile_map(&x3, &plan_3d, |ops, tile| ops.scale(tile, 3.0))
                 .await?;
             Ok::<_, AuthorError>(())
         })
@@ -2610,11 +2606,11 @@ fn delta_d3_nd_device_tile_map_zero_readback_and_f64_accum() {
     assert_eq!(
         host.transfer_totals().readback_bytes,
         0,
-        "2D and 3D Accum::F32 tile_map must stay 100% device-resident with 0 B readback"
+        "2D and 3D tile_map must stay 100% device-resident with 0 B readback"
     );
 
-    // 2. Verify numerical exactness for 2D F32, 3D F32, and 3D F64 accumulation!
-    let (got_2d, got_3d_f32, got_3d_f64) = with_request(&mut host, |req| {
+    // 2. Verify numerical exactness for 2D and 3D accumulation!
+    let (got_2d, got_3d) = with_request(&mut host, |req| {
         block_on(async {
             let x2 = req
                 .import(HostTensor::from_f32(&data_2d, [1, 1, 4, 4])?.with_layout(Layout::Nchw))
@@ -2625,16 +2621,12 @@ fn delta_d3_nd_device_tile_map_zero_readback_and_f64_accum() {
             let x3 = req
                 .import(HostTensor::from_f32(&data_3d, [1, 2, 4, 2, 2])?)
                 .await?;
-            let y3_f32 = req
-                .tile_map(&x3, &plan_3d_f32, |ops, tile| ops.scale(tile, 3.0))
-                .await?;
-            let y3_f64 = req
-                .tile_map(&x3, &plan_3d_f64, |ops, tile| ops.scale(tile, 3.0))
+            let y3 = req
+                .tile_map(&x3, &plan_3d, |ops, tile| ops.scale(tile, 3.0))
                 .await?;
             Ok::<_, AuthorError>((
                 req.readback(&y2).await?.to_f32()?,
-                req.readback(&y3_f32).await?.to_f32()?,
-                req.readback(&y3_f64).await?.to_f32()?,
+                req.readback(&y3).await?.to_f32()?,
             ))
         })
     })
@@ -2642,12 +2634,8 @@ fn delta_d3_nd_device_tile_map_zero_readback_and_f64_accum() {
     for (i, &v) in got_2d.iter().enumerate() {
         assert!((v - data_2d[i] * 2.0).abs() < 1e-4, "2D idx {i}: {v}");
     }
-    for (i, &v) in got_3d_f32.iter().enumerate() {
-        assert!((v - data_3d[i] * 3.0).abs() < 1e-4, "3D F32 idx {i}: {v}");
-        assert!(
-            (got_3d_f64[i] - data_3d[i] * 3.0).abs() < 1e-4,
-            "3D F64 idx {i}"
-        );
+    for (i, &v) in got_3d.iter().enumerate() {
+        assert!((v - data_3d[i] * 3.0).abs() < 1e-4, "3D idx {i}: {v}");
     }
 }
 

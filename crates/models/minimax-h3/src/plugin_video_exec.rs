@@ -67,7 +67,7 @@ use crate::orbit::{
     OrbitLoopMode, compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config, plan_bridged_loop,
     plan_pinned_loop,
 };
-use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, Pdd8TurboOverlay, PddOutputHeads};
+use crate::pdd::{AdalnPrunedHostTables, Pdd8TurboOverlay, PddOutputHeads};
 use crate::plates::{H3_PLATE_STRIP_PREFIXES, H3AdapterKind, H3AdapterStack, PlateMode};
 use crate::plugin::{
     TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_VIDEO_FRAMES,
@@ -454,7 +454,6 @@ fn load_h3_trunk_config(
 #[derive(Default)]
 struct LoadedPdd8OverlayMeta {
     heads: Option<Arc<PddOutputHeads>>,
-    adaln_layout: Option<AdalnTableLayout>,
     adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
     manifest_sha256: Option<String>,
 }
@@ -489,28 +488,29 @@ fn load_pdd8_turbo_into_stack(
         let adaln_tables = parse_pdd8_adaln_tables_from_safetensors(
             &bytes,
             trunk,
-            overlay.adaln_layout.clone(),
+            overlay.adaln_layout,
             cfg,
         )?;
-        let digest = hex_digest(&bytes);
+        let digest = &ck.id().sha256;
         applied_names.push(overlay.lora.name.clone());
         overlay.lora.name = format!("{}:{digest}", overlay.lora.name);
-        *stack = overlay.compose_with_stack(stack);
+        stack.push_lora_adapter(H3AdapterKind::Pdd8Turbo, overlay.lora);
         LoadedPdd8OverlayMeta {
             heads: Some(Arc::new(overlay.heads)),
-            adaln_layout: Some(overlay.adaln_layout),
             adaln_tables,
             manifest_sha256: Some(format!("sha256:{digest}")),
         }
     } else {
         LoadedPdd8OverlayMeta::default()
     };
-    if meta.adaln_tables.is_none() {
-        meta.adaln_tables = if turbo {
-            load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", cfg)?
-        } else {
-            load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, cfg)?
-        };
+    if turbo && meta.adaln_tables.is_none() {
+        meta.adaln_tables = load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", cfg)?;
+    }
+    // The trunk's own tables cover the full schedule, not Turbo's: one that has its weights too computes them.
+    if meta.adaln_tables.is_none()
+        && (!turbo || cfg.modulation == MinimaxH3Modulation::AdalnPruned)
+    {
+        meta.adaln_tables = load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, cfg)?;
     }
     Ok(meta)
 }
@@ -554,8 +554,6 @@ pub(crate) struct H3VideoSessionMeta {
     pub audio_cfg: H3AudioVaeConfig,
     pub has_audio_vae: bool,
     pub latent_resizer: Option<(LatentResizer3DConfig, DType)>,
-    pub base_adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
-    pub fallback_adaln_raw_tables: Option<(Vec<f32>, Vec<Vec<f32>>)>,
     pub vae_identity: String,
     pub is_cuda: bool,
     pub reference_memo: Mutex<H3ReferenceMemo>,
@@ -567,7 +565,6 @@ pub(crate) struct H3VideoSessionMeta {
 #[derive(Clone, Default)]
 pub(crate) struct H3RequestAdapterBundle {
     pub pdd8_heads: Option<Arc<PddOutputHeads>>,
-    pub adaln_layout: Option<AdalnTableLayout>,
     pub adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
     pub pdd8_manifest_sha256: Option<String>,
     pub applied_names: Vec<String>,
@@ -651,26 +648,6 @@ pub(crate) fn mount_h3_video_slots(
         }
     }
 
-    let base_adaln_tables = load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &cfg)?;
-    let fallback_adaln_raw_tables = if cfg.modulation == MinimaxH3Modulation::AdalnPruned
-        && base_adaln_tables.is_none()
-        && store.contains("model", "norm_out.table")
-    {
-        let norm_out_table = store
-            .read_f32("model", "norm_out.table")
-            .map_err(|e| ModelError::Weights(format!("read model:norm_out.table: {e}")))?;
-        let mut block_tables = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            let key = format!("transformer_blocks.{i}.adaln_proj.table");
-            let vals = store
-                .read_f32("model", &key)
-                .map_err(|e| ModelError::Weights(format!("read model:{key}: {e}")))?;
-            block_tables.push(vals);
-        }
-        Some((norm_out_table, block_tables))
-    } else {
-        None
-    };
     let fallback_variant = weights
         .resource::<String>(VARIANT_NAME_RESOURCE_KEY)
         .map(|s| (*s).clone())
@@ -692,8 +669,6 @@ pub(crate) fn mount_h3_video_slots(
             audio_cfg,
             has_audio_vae,
             latent_resizer,
-            base_adaln_tables,
-            fallback_adaln_raw_tables,
             vae_identity,
             is_cuda: engine.is_cuda(),
             reference_memo: Mutex::new(H3ReferenceMemo::default_bounded()),
@@ -786,7 +761,7 @@ pub(crate) fn resolve_h3_request_adapters(
                 p.push(&mut stack)?;
                 applied_names.push(p.mode.as_str().to_owned());
             }
-            let lora_set = (!stack.is_empty()).then(|| Arc::new(stack.to_lora_set()));
+            let lora_set = (!stack.is_empty()).then(|| Arc::new(stack.into_lora_set()));
             let plate_adapter_receipt = plate
                 .map(|p| p.receipt(lora_set.as_deref()))
                 .transpose()?;
@@ -795,7 +770,6 @@ pub(crate) fn resolve_h3_request_adapters(
                 lora_set.unwrap_or_else(LoraSet::empty_arc),
                 H3RequestAdapterBundle {
                     pdd8_heads: pdd8_meta.heads,
-                    adaln_layout: pdd8_meta.adaln_layout,
                     adaln_tables: pdd8_meta.adaln_tables,
                     pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
                     applied_names,
@@ -845,10 +819,9 @@ pub(crate) fn resolve_h3_request_adapters(
             stack.push(loaded_orb);
             finish_h3_adapter_resolution(
                 fingerprint,
-                Arc::new(stack.to_lora_set()),
+                Arc::new(stack.into_lora_set()),
                 H3RequestAdapterBundle {
                     pdd8_heads: pdd8_meta.heads,
-                    adaln_layout: pdd8_meta.adaln_layout,
                     adaln_tables: pdd8_meta.adaln_tables,
                     pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
                     applied_names,
@@ -950,43 +923,18 @@ pub(crate) fn resolve_h3_request_adapters(
 async fn resolve_adaln_source_on_request(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
-    override_tables: Option<Arc<AdalnPrunedHostTables>>,
-    override_layout: Option<AdalnTableLayout>,
+    tables: Option<Arc<AdalnPrunedHostTables>>,
     plan: &Ref2VaPackedPlan,
     schedule: &H3DualSchedule,
 ) -> AuthorResult<H3AdalnSource> {
-    if let Some(tbls) = override_tables {
-        return Ok(H3AdalnSource::Tables(tbls));
+    if let Some(tables) = tables {
+        return Ok(H3AdalnSource::Tables(tables));
     }
     if meta.model_cfg.modulation == MinimaxH3Modulation::AdalnPruned {
-        if let Some(ref tbls) = meta.base_adaln_tables {
-            return Ok(H3AdalnSource::Tables(Arc::clone(tbls)));
-        }
-        let layout = match override_layout {
-            Some(l) => l,
-            None => AdalnTableLayout::from_schedule(
-                &schedule.video.timesteps,
-                &schedule.audio.timesteps,
-                true,
-                true,
-            )
-            .map_err(|e| invalid_op("AdalnTableLayout::from_schedule", e))?,
-        };
-        let (norm_out_table, block_tables) =
-            meta.fallback_adaln_raw_tables.as_ref().ok_or_else(|| {
-                AuthorError::MissingWeight {
-                    slot: "model".into(),
-                    key: "norm_out.table".into(),
-                }
-            })?;
-        let tbls = AdalnPrunedHostTables::new(
-            layout,
-            meta.model_cfg.hidden_size as usize,
-            norm_out_table.clone(),
-            block_tables.clone(),
-        )
-        .map_err(|e| invalid_op("AdalnPrunedHostTables::new", e))?;
-        return Ok(H3AdalnSource::Tables(Arc::new(tbls)));
+        return Err(invalid_op(
+            "resolve_adaln_source",
+            "an AdaLN-pruned MiniMax-H3 trunk needs its AdaLN tables",
+        ));
     }
 
     let mut req_t_bits: Vec<u32> = Vec::new();
@@ -1248,7 +1196,6 @@ enum H3UpscaleBroadcastMeta {
     DenoisePass {
         plan_hdr: Ref2VaPackedPlan,
         schedule: H3DualSchedule,
-        adaln_layout: AdalnTableLayout,
         outer_step: Option<(usize, usize)>,
     },
 }
@@ -1259,7 +1206,6 @@ enum H3UpscaleBroadcastPacket {
     DenoisePass {
         plan: Ref2VaPackedPlan,
         schedule: H3DualSchedule,
-        adaln_layout: AdalnTableLayout,
         hidden_states_bf16: Vec<u8>,
         outer_step: Option<(usize, usize)>,
     },
@@ -1276,7 +1222,6 @@ fn pack_h3_upscale_vae_probe_packet() -> ModelResult<Vec<u8>> {
 fn pack_h3_upscale_denoise_packet(
     plan: &Ref2VaPackedPlan,
     schedule: &H3DualSchedule,
-    adaln_layout: &AdalnTableLayout,
     hidden_states_bf16: &[u8],
     outer_step: Option<(usize, usize)>,
 ) -> ModelResult<Vec<u8>> {
@@ -1284,7 +1229,6 @@ fn pack_h3_upscale_denoise_packet(
     let mut w = BinaryPacketWriter::new(&H3UpscaleBroadcastMeta::DenoisePass {
         plan_hdr,
         schedule: schedule.clone(),
-        adaln_layout: adaln_layout.clone(),
         outer_step,
     })?;
     push_plan_arrays(&mut w, &v_lat, &a_lat, &pos_flat, hidden_states_bf16);
@@ -1305,7 +1249,6 @@ fn unpack_h3_upscale_broadcast_packet(raw: &[u8]) -> ModelResult<H3UpscaleBroadc
         H3UpscaleBroadcastMeta::DenoisePass {
             mut plan_hdr,
             schedule,
-            adaln_layout,
             outer_step,
         } => {
             let hidden_states_bf16 = read_plan_arrays(&mut plan_hdr, &mut r)?;
@@ -1313,7 +1256,6 @@ fn unpack_h3_upscale_broadcast_packet(raw: &[u8]) -> ModelResult<H3UpscaleBroadc
             Ok(H3UpscaleBroadcastPacket::DenoisePass {
                 plan: plan_hdr,
                 schedule,
-                adaln_layout,
                 hidden_states_bf16,
                 outer_step,
             })
@@ -2438,7 +2380,6 @@ async fn run_h3_ulysses_follower(
         req,
         meta,
         adapters.adaln_tables.clone(),
-        adapters.adaln_layout.clone(),
         &plan,
         &schedule,
     )
@@ -3412,7 +3353,6 @@ async fn run_h3_denoise_or_pause<'r>(
         req,
         meta,
         adapters.adaln_tables.clone(),
-        adapters.adaln_layout.clone(),
         &state.plan,
         &state.schedule,
     )
@@ -4264,7 +4204,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
                 H3UpscaleBroadcastPacket::DenoisePass {
                     mut plan,
                     schedule,
-                    adaln_layout,
                     hidden_states_bf16,
                     outer_step,
                 } => {
@@ -4275,7 +4214,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
                         req,
                         &meta,
                         adapters.adaln_tables.clone(),
-                        Some(adaln_layout),
                         &plan,
                         &schedule,
                     )
@@ -4497,7 +4435,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
         req: &mut Request<'r>,
         meta: &H3VideoSessionMeta,
         adapters: &H3RequestAdapterBundle,
-        plan: &Regenerate2kPlan,
         token_tags: &[u8],
         comp_wh: (u32, u32),
         win_pix_frames: u32,
@@ -4533,7 +4470,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
             req,
             meta,
             adapters.adaln_tables.clone(),
-            Some(plan.adaln_layout.clone()),
             &packed_plan,
             schedule,
         )
@@ -4542,7 +4478,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
             let pkt = pack_h3_upscale_denoise_packet(
                 &packed_plan,
                 schedule,
-                &plan.adaln_layout,
                 hs_slice,
                 outer_step,
             )
@@ -4575,7 +4510,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
             req,
             &meta,
             &adapters,
-            &plan,
             &token_tags,
             (comp_w, comp_h),
             win_pix_frames,
@@ -4618,7 +4552,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
                     req,
                     &meta,
                     &adapters,
-                    &plan,
                     &token_tags,
                     (comp_w, comp_h),
                     win_pix_frames,
@@ -5168,7 +5101,6 @@ mod tests {
         let raw_single = pack_h3_upscale_denoise_packet(
             &packed,
             &sched,
-            &reg_plan.adaln_layout,
             &hs_bf16,
             None,
         )
@@ -5177,7 +5109,6 @@ mod tests {
             H3UpscaleBroadcastPacket::DenoisePass {
                 plan,
                 schedule,
-                adaln_layout,
                 hidden_states_bf16,
                 outer_step,
             } => {
@@ -5185,7 +5116,6 @@ mod tests {
                 assert_eq!(plan.audio_latents, packed.audio_latents);
                 assert_eq!(plan.position_ids, packed.position_ids);
                 assert_eq!(schedule.num_evaluations(), sched.num_evaluations());
-                assert_eq!(adaln_layout, reg_plan.adaln_layout);
                 assert_eq!(hidden_states_bf16, hs_bf16);
                 assert_eq!(outer_step, None);
             }
@@ -5199,7 +5129,6 @@ mod tests {
         let raw_multi = pack_h3_upscale_denoise_packet(
             &packed,
             &step_sched,
-            &reg_plan.adaln_layout,
             &[],
             Some((0, reg_plan.num_steps())),
         )
@@ -5357,6 +5286,76 @@ mod tests {
             unpack_h3_broadcast_packet_with_step(&raw_fresh).unwrap();
         assert_eq!(fresh_start, 0);
         assert_eq!(fresh_post, None);
+    }
+
+    #[test]
+    fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_weights() {
+        use cozy_model_catalog::models::minimax_h3::GenerateInput;
+        use cozy_plugin_spec::ModelInputs as _;
+        use strassen_model::EntrypointPrepareHints;
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+        use tensorfs::store::Store;
+
+        use crate::plugin_video_req::prepare_generate_request;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
+        let checkpoint = |name: &str, config: Value, tensors: &[(&str, &[u64])]| {
+            let config: Config = serde_json::from_value(config).unwrap();
+            let (mut bytes, mut listed) = (Vec::new(), Vec::new());
+            for &(key, shape) in tensors {
+                let length = 4 * shape.iter().product::<u64>();
+                let at = Location { chunk: 0, offset: bytes.len() as u64, length };
+                bytes.resize(bytes.len() + (length as usize).next_multiple_of(4096), 0u8);
+                listed.push(Tensor { key: key.into(), dtype: Dtype::F32, shape: shape.to_vec(), body: Body::Data(at) });
+            }
+            listed.sort_by(|a, b| a.key.cmp(&b.key));
+            let class = ClassRef::new("test", "1", name);
+            let component = Component { name: name.into(), class, config, tensors: listed, ..Default::default() };
+            let chunk = store.put_bytes(&bytes).unwrap();
+            let header = Header::new(vec![chunk], None, vec![component], Metadata::new()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&header.sha256).unwrap())
+        };
+        // One block of width 4, with tables for the first timestep only.
+        let first = crate::pdd::format_f32_hex(1.0).unwrap();
+        let config = serde_json::json!({"num_layers": 1, "hidden_size": 4, "attention_head_dim": 8,
+            "num_attention_heads": 1, "rope_freq_dim": 1, "table_keys": {
+                "final_normalization": [{"index": 0, "timestep": first}],
+                "block_modulation": [{"index": 0, "timestep": first, "modality": "video"}]}});
+        let weights: (&str, &[u64]) = ("transformer_blocks.0.adaln_proj.linear.weight", &[24, 4]);
+        let tables: [(&str, &[u64]); 2] =
+            [("transformer_blocks.0.adaln_proj.table", &[1, 6, 4]), ("norm_out.table", &[1, 2, 4])];
+        let whole = checkpoint("transformer", config.clone(), &[weights, tables[0], tables[1]]);
+        let pruned = checkpoint("transformer", config, &tables);
+        let turbo = checkpoint("fl2va_turbo", serde_json::json!({}), &[
+            ("proj_out.weight", &[8, 2, 4]),
+            ("proj_out.bias", &[8, 2]),
+            ("audio_proj_out.weight", &[8, 2, 4]),
+            ("audio_proj_out.bias", &[8, 2]),
+            ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
+            ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
+        ]);
+
+        for (trunk, with_turbo, uses_tables) in
+            [(&whole, true, false), (&whole, false, true), (&pruned, true, true), (&pruned, false, true)]
+        {
+            let mut slots = WeightSlots::new();
+            slots.insert_checkpoint("primary", Arc::clone(trunk), None);
+            slots.insert_checkpoint("pdd8", Arc::clone(&turbo), None);
+            let input = serde_json::json!({"prompt": {"text": "A tram."}, "turbo": with_turbo});
+            let request = prepare_generate_request(&GenerateInput::from_wire_value(input).unwrap(), (None, None));
+            let hints = EntrypointPrepareHints::typed("generate").with_prepared_state(request.unwrap());
+            let resolved = resolve_h3_request_adapters(&hints, &slots, None).unwrap().unwrap();
+            let bundle = Arc::clone(&resolved.resources[H3_ADAPTER_BUNDLE_RESOURCE_KEY]);
+            let bundle = bundle.downcast::<H3RequestAdapterBundle>().unwrap();
+            assert_eq!(
+                bundle.adaln_tables.is_some(),
+                uses_tables,
+                "pruned: {}, turbo: {with_turbo}",
+                Arc::ptr_eq(trunk, &pruned)
+            );
+        }
     }
 
     #[test]
