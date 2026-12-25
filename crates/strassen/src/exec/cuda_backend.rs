@@ -31855,7 +31855,9 @@ mod cr444_runtime_safety_tests {
 
     /// Lists shared by 8 tokens, up to the longest allowed. A token of Qwen4 reads 512 pools of 4 rows that follow each
     /// other in the list: spread evenly, each step adds least to a sum in F16. An RTX 3060 rounds it after every 8 rows,
-    /// so 2,051 single rows of 16,640 come out 7% too large there. So many tokens that a block adds up whole lists.
+    /// so 2,051 single rows of 16,640 come out 7% too large there. If the first row holds nine tenths of the weight, the
+    /// others' steps are too small for the sum and they are lost, in llama.cpp too. So many tokens that a block adds up
+    /// whole lists.
     #[cfg(feature = "cuda")]
     #[test]
     fn a_sum_over_the_longest_list_keeps_its_size() {
@@ -31907,20 +31909,38 @@ mod cr444_runtime_safety_tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let sizes = [(8_192, 4, 512), (ROWS, 4, 512), (8_192, 1, 8_192)].map(|(rows, pool, picked)| {
+        let half_bits = |x: f32| f16_bits_to_f32(f32_to_f16_bits(x));
+        let cases = [
+            (8_192, 4, 512, 0.0, 0.01),
+            (ROWS, 4, 512, 0.0, 0.01),
+            (ROWS, 4, 512, 0.5, 0.01),
+            (ROWS, 4, 512, 0.9, 0.1),
+            (8_192, 1, 8_192, 0.0, 0.01),
+        ];
+        let sizes = cases.map(|(rows, pool, picked, first, within)| {
             let (pools, open) = (rows / pool, pool * picked);
             let reads = |token: usize, row: usize| (row / pool + token) * picked % pools < picked;
-            let mask: Vec<f32> = (0..8)
-                .flat_map(|t| (0..rows).map(move |row| if reads(t, row) { 0.0 } else { f32::NEG_INFINITY }))
-                .collect();
-            // Queries of 0 give each open row the same weight, so the answer is the mean of their values.
-            let want: Vec<Vec<f64>> = (0..8)
+            // Queries of 0 leave the weights to the mask: the first open row has `first` of all, or each as much.
+            let rest = if first == 0.0 { 0.0 } else { half_bits(((1.0 - first) / first / (open - 1) as f32).ln()) };
+            let masks: Vec<Vec<f32>> = (0..8)
                 .map(|t| {
-                    let mut mean = vec![0.0; DIM];
-                    for row in (0..rows).filter(|row| reads(t, *row)) {
-                        mean.iter_mut().zip(&v[row * DIM..]).for_each(|(sum, x)| *sum += f64::from(*x) / open as f64);
+                    let mut mask: Vec<f32> =
+                        (0..rows).map(|row| if reads(t, row) { rest } else { f32::NEG_INFINITY }).collect();
+                    let at = mask.iter().position(|open| *open == rest).unwrap();
+                    mask[at] = 0.0;
+                    mask
+                })
+                .collect();
+            let want: Vec<Vec<f64>> = masks
+                .iter()
+                .map(|mask| {
+                    let (mut mean, mut all) = (vec![0.0; DIM], 0.0);
+                    for (row, open) in mask.iter().enumerate().filter(|(_, open)| open.is_finite()) {
+                        let weight = f64::from(*open).exp();
+                        all += weight;
+                        mean.iter_mut().zip(&v[row * DIM..]).for_each(|(sum, x)| *sum += weight * f64::from(*x));
                     }
-                    mean
+                    mean.iter().map(|sum| sum / all).collect()
                 })
                 .collect();
             let g = record(rows).unwrap();
@@ -31935,7 +31955,7 @@ mod cr444_runtime_safety_tests {
                     (ROWS as i64).to_le_bytes().to_vec(),
                     (LISTS as i64 * 8).to_le_bytes().to_vec(),
                     (0..rows as i32).flat_map(i32::to_le_bytes).collect::<Vec<u8>>().repeat(LISTS),
-                    bytes(&mask).repeat(LISTS),
+                    bytes(&masks.concat()).repeat(LISTS),
                 ])
                 .collect();
             let mut gpu = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig::default());
@@ -31958,12 +31978,12 @@ mod cr444_runtime_safety_tests {
             let of_all = (0..LISTS * 8 * 8).map(size).fold((f64::MAX, 0.0_f64), |(a, b), x| (a.min(x), b.max(x)));
             let worst = (0..LISTS * 8 * 8).map(off).fold(0.0_f64, f64::max);
             eprintln!(
-                "a sum over {picked} pools of {pool} in {rows} rows has {:.4} to {:.4} of its size, a value is off by up to {worst:.4}",
+                "a sum over {picked} pools of {pool} in {rows} rows, {first} of it in the first, has {:.4} to {:.4} of its size, a value is off by up to {worst:.4}",
                 of_all.0, of_all.1
             );
-            of_all
+            (of_all.0 > 1.0 - within && of_all.1 < 1.0 + within, of_all)
         });
-        assert!(sizes.iter().all(|(least, most)| *least > 0.99 && *most < 1.01), "{sizes:?}");
+        assert!(sizes.iter().all(|(fits, _)| *fits), "{sizes:?}");
     }
 }
 
