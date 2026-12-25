@@ -189,7 +189,7 @@ impl VolumeOrigin {
                     break;
                 }
                 file.write_all(&buffer[..read])?;
-                paced.wrote(&file, at, read as u64);
+                paced.wrote(&file, at, read as u64)?;
                 at += read as u64;
             }
             file.sync_all()?;

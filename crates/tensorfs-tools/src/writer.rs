@@ -71,8 +71,34 @@ pub struct Scratch {
     path: PathBuf,
 }
 impl Scratch {
-    pub fn file(&mut self) -> &mut File {
+    fn file(&mut self) -> &mut File {
         self.file.as_mut().expect("live temporary part")
+    }
+}
+impl Read for Scratch {
+    /// At its end, it fails if the disk refused any of it: that was read as it was before, once it had left memory.
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        let file = self.file();
+        let read = file.read(into)?;
+        if read == 0 && !into.is_empty() {
+            // Emptied first, so that nothing is written for the flush.
+            file.set_len(0)?;
+            file.sync_data()?;
+        }
+        Ok(read)
+    }
+}
+impl Write for Scratch {
+    fn write(&mut self, from: &[u8]) -> io::Result<usize> {
+        self.file().write(from)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Seek for Scratch {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file().seek(to)
     }
 }
 impl Drop for Scratch {
@@ -734,6 +760,11 @@ impl Writer {
     }
 
     fn finalize_header(&mut self, mut header: Header) -> Result<ObjectRef> {
+        // The chunks were named by what the spool gave back. What the disk refused of it was read as it was before, once it had
+        // left memory, and only this says so. One that was punched as it was read has next to nothing left to flush.
+        if self.key.is_none() || self.dest.flushes() {
+            self.sync_spool()?;
+        }
         header.forget_paths();
         if let Dest::Upload { store, upload } = &self.dest {
             for object in header.objects() {
@@ -881,7 +912,7 @@ impl Writer {
 
     fn live(&mut self) -> Result<()> {
         if self.fence.is_none() {
-            return Err(bad("the writer has committed"));
+            return Err(bad("the writer has ended"));
         }
         if self.spool_reclaimed {
             return Err(bad(
@@ -1046,25 +1077,30 @@ impl Writer {
     /// Appends the pending journal lines once the bytes they name are durable: the journal
     /// never names a part a crash could lose.
     fn flush(&mut self) -> Result<()> {
-        let Some(journal) = self.journal.as_mut() else {
-            return Ok(());
-        };
-        if self.pending.is_empty() {
+        if self.journal.is_none() || self.pending.is_empty() {
             return Ok(());
         }
         let durable = self.dest.flushes();
         if durable {
-            self.spool
-                .sync_data()
-                .map_err(fail("sync", self.dir.join(SPOOL)))?;
+            self.sync_spool()?;
         }
         let path = self.dir.join(JOURNAL);
+        let journal = self.journal.as_mut().expect("a keyed writer journals");
         journal
             .write_all(&self.pending)
             .and_then(|()| if durable { journal.sync_data() } else { Ok(()) })
             .map_err(fail("write", path))?;
         self.pending.clear();
         self.unflushed = 0;
+        Ok(())
+    }
+
+    /// After a failure nothing of the spool is used or resumed: the next flush would succeed and vouch for these bytes too.
+    fn sync_spool(&mut self) -> Result<()> {
+        if let Err(error) = self.spool.sync_data() {
+            self.close();
+            return Err(fail("sync", self.dir.join(SPOOL))(error));
+        }
         Ok(())
     }
 
@@ -1807,6 +1843,21 @@ mod spool_reclaim_tests {
                 .contains("ephemeral writer spool was reclaimed during an interrupted commit"),
             "unexpected retry error: {err}"
         );
+    }
+
+    /// `/dev/zero` gives back what was put and can't be flushed, as after a write that the disk refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_spool_the_disk_refused_becomes_no_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_handle, store) = open_test_store(dir.path());
+        let zeros = vec![0; 32 * 1024];
+        let mut w = Writer::open(&store, None, None).unwrap();
+        write_two_chunk_model(&mut w, &zeros, &zeros);
+        w.spool = File::open("/dev/zero").unwrap();
+        let refused = w.commit().expect_err("the disk refused the spool").to_string();
+        assert!(refused.starts_with("sync "), "{refused}");
+        assert!(w.committed().is_none() && !w.dir.exists());
     }
 
     #[test]

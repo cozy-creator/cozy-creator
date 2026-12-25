@@ -5,20 +5,20 @@ use crate::project::{Project, RunStatus, Walk, audit_tests::sample_run, chat_wor
 use serde_json::{Value, json};
 
 /// Whose box it is, by its id's first digit: that of the lowest id keeps the name.
-const A: char = '0';
-const B: char = '7';
+pub(super) const A: char = '0';
+pub(super) const B: char = '7';
 const C: char = 'f';
 
 fn id_of(whose: char, n: u8) -> String {
     format!("project-{whose}{}", &format!("{n:02x}").repeat(16)[1..])
 }
 
-fn put_box(dir: &FsPath, id: String, name: &str, prompt: &str) {
+pub(super) fn put_box(dir: &FsPath, id: String, name: &str, prompt: &str) {
     let fields = vec![("kind".to_owned(), json!("image")), ("prompt".to_owned(), json!(prompt))];
     edit(dir, |_, written| written.boxes.push(Boxed { id, name: name.to_owned(), fields, at: None }));
 }
 
-fn hero(whose: char) -> String {
+pub(super) fn hero(whose: char) -> String {
     id_of(whose, 1)
 }
 
@@ -61,7 +61,7 @@ fn told(synced: &api::calcifer::project::VaultSyncResult) -> Vec<String> {
 }
 
 /// All of them reach `step` before any goes on: at `Listed` none sees what the others send, at `Merge` each merges what the others also do.
-async fn at_once(f: &Fixture, dirs: &[&PathBuf], step: Step) {
+pub(super) async fn at_once(f: &Fixture, dirs: &[&PathBuf], step: Step) {
     let holds: Vec<_> = dirs.iter().map(|dir| pause(dir, step)).collect();
     tokio::join!(futures_util::future::join_all(dirs.iter().map(|dir| f.sync(dir))), async {
         for hold in &holds {
@@ -417,6 +417,7 @@ async fn a_take_on_its_way_follows_a_rename_that_arrives() {
         f.replicas().await;
         let (api, project, b) = open(&f, &f.b);
         let key = id_of('c', 1);
+        project.folder.update_lock(|lock| assert_eq!(lock.number("first", "image"), 1)).unwrap();
         send(&project, &key, "first");
         match what {
             "swapped" => {
@@ -433,6 +434,9 @@ async fn a_take_on_its_way_follows_a_rename_that_arrives() {
         }
         f.sync(&f.a).await;
         f.sync_open(&b, &project).await.unwrap();
+        // Its number is still its own box's: the next one's is 2.
+        let name = project.folder.written().unwrap().boxes.iter().find(|held| held.id == one).map(|held| held.name.clone());
+        assert_eq!(name.map(|name| project.folder.lock().unwrap().asset(&name).unwrap().last_number()), (!what.starts_with("deleted")).then_some(1), "{what}");
         land(&api, &project, &key);
         settled(&f, &[&b, &f.a]).await;
         let held = takes(&f.a);

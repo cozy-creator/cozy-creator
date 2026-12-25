@@ -108,7 +108,8 @@ pub fn write_frame_bytes<W: std::io::Write>(mut writer: W, bytes: &[u8]) -> std:
 
 // --------------------------------------------------------------------------- Option B identity & protocol types
 
-/// Machine-global monotonic job identifier assigned by `Engine::NodeScheduler` (`cl-1443`).
+/// Machine-global monotonic job identifier assigned by `Engine::NodeScheduler` (`cl-1443`). Its text (`job-7`) is the
+/// `request_id` of every command, frame and reply between the engine and its workers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JobId(pub u64);
@@ -650,9 +651,6 @@ pub struct Invoke {
     /// caches (`cl-1416` / RB-3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
-    /// Machine-global job ID assigned by `Engine::NodeScheduler` (`cl-1443`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<JobId>,
     /// Monotonic attempt ID for fencing retries/preemption (`cl-1443` / `cl-1445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<AttemptId>,
@@ -687,10 +685,10 @@ pub struct Invoke {
     /// plan drift or verifier build error instead of logging in `ObserveOnly` mode.
     #[serde(default, skip_serializing_if = "is_false")]
     pub verify_plan: bool,
-    /// Optional host checkpoint file produced by a prior paused invocation (`cr-497`).
-    /// When `Some(path)`, rank 0 skips front-end encoding and resumes from `next_step`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_checkpoint: Option<PathBuf>,
+    /// Rank 0 goes on with a paused call (`cr-497`): the state it paused with immediately follows this frame via
+    /// `platform::shm::send_slab_fd`, and front-end encoding is skipped.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resume_checkpoint: bool,
 }
 
 /// Warm a loaded construction at `level`; with a `payload`, also prepare its entrypoint's program.
@@ -1101,17 +1099,13 @@ impl ResultRef {
     }
 }
 
-/// Compact step-boundary checkpoint emitted when `Outcome.terminal == "paused"` (`cr-497`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Where rank 0 paused when `Outcome.terminal == "paused"` (`cr-497`). The state to go on from immediately follows the frame via
+/// `platform::shm::send_slab_fd`: it's only ever in memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PausedCheckpoint {
-    pub path: PathBuf,
     pub next_step: u32,
     pub total_steps: u32,
-    /// Optional engine `BlobStore` digest (`sha256:<hex>`) for zero-copy `memfd`-backed
-    /// step checkpoints (`cl-1495` + `cr-497`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub blob_id: String,
 }
 
 /// An invocation's typed outcome: its terminal, origin, code and message.
@@ -2213,32 +2207,29 @@ mod tests {
             }) if request_id == "req-pause-legacy"
         ));
 
-        // `Invoke.resume_checkpoint` defaults to `None` (omitted on wire) and round-trips `Some(path)`.
+        // `Invoke.resume_checkpoint` defaults to false (omitted on wire) and round-trips.
         let inv_no_ckpt = Command::decode(
             br#"{"cmd":"invoke","request_id":"r-fresh","construction":"c","entrypoint":"e","spool":"/tmp/s"}"#,
         )
         .unwrap();
         match &inv_no_ckpt {
             Command::Invoke(inv) => {
-                assert_eq!(inv.resume_checkpoint, None);
+                assert!(!inv.resume_checkpoint);
                 assert!(!serde_json::to_string(&inv_no_ckpt).unwrap().contains("resume_checkpoint"));
             }
             other => panic!("expected Invoke, got {other:?}"),
         }
         let inv_with_ckpt = Command::decode(
-            br#"{"cmd":"invoke","request_id":"r-res","construction":"c","entrypoint":"e","spool":"/tmp/s","resume_checkpoint":"/tmp/s/step_checkpoint.bin"}"#,
+            br#"{"cmd":"invoke","request_id":"r-res","construction":"c","entrypoint":"e","spool":"/tmp/s","resume_checkpoint":true}"#,
         )
         .unwrap();
         match &inv_with_ckpt {
             Command::Invoke(inv) => {
-                assert_eq!(
-                    inv.resume_checkpoint,
-                    Some(PathBuf::from("/tmp/s/step_checkpoint.bin"))
-                );
+                assert!(inv.resume_checkpoint);
                 let reencoded = serde_json::to_vec(&inv_with_ckpt).unwrap();
                 assert!(matches!(
                     Command::decode(&reencoded).unwrap(),
-                    Command::Invoke(d) if d.resume_checkpoint == Some(PathBuf::from("/tmp/s/step_checkpoint.bin"))
+                    Command::Invoke(d) if d.resume_checkpoint
                 ));
             }
             other => panic!("expected Invoke, got {other:?}"),
@@ -2252,12 +2243,7 @@ mod tests {
             quiescent: true,
             outcome: Some(Outcome {
                 terminal: "paused".into(),
-                paused_checkpoint: Some(PausedCheckpoint {
-                    path: PathBuf::from("/tmp/spool/step_checkpoint.bin"),
-                    next_step: 3,
-                    total_steps: 20,
-                    blob_id: String::new(),
-                }),
+                paused_checkpoint: Some(PausedCheckpoint { next_step: 3, total_steps: 20 }),
                 ..Outcome::default()
             }),
             ..Frame::default()
@@ -2298,12 +2284,11 @@ mod tests {
 
         // Invoke carries Option B fields + resume_checkpoint cleanly with defaults for backward compatibility.
         let gang_invoke = Command::decode(
-            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","job_id":9,"attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368,"resume_checkpoint":"/tmp/ckpt.bin"}"#,
+            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368,"resume_checkpoint":true}"#,
         )
         .expect("decode gang invoke");
         match gang_invoke {
             Command::Invoke(inv) => {
-                assert_eq!(inv.job_id, Some(JobId(9)));
                 assert_eq!(inv.attempt_id, Some(AttemptId(2)));
                 assert_eq!(inv.scope_id, Some(ScopeId(3)));
                 assert_eq!(inv.worker_incarnation, 5);
@@ -2311,7 +2296,7 @@ mod tests {
                 assert_eq!(inv.group_generation, 7);
                 assert_eq!(inv.vram_budget, Some(25769803776));
                 assert_eq!(inv.host_ram_credit_bytes, Some(34359738368));
-                assert_eq!(inv.resume_checkpoint, Some(PathBuf::from("/tmp/ckpt.bin")));
+                assert!(inv.resume_checkpoint);
             }
             other => panic!("expected Invoke, got {other:?}"),
         }

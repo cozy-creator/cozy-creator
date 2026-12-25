@@ -187,6 +187,19 @@ pub(crate) fn is_mounted(provider: &Provider, view: &Path) -> Result<bool> {
     }
 }
 
+/// Takes a live view away. Says whether what was `serving` it had to be ended for that: never here.
+pub(crate) fn unmount_live(
+    provider: &Provider,
+    view: &Path,
+    _serving: Option<&mut Child>,
+) -> Result<bool> {
+    unmount_with_budget(provider, view, CONTROL_ACK).map(|()| false)
+}
+
+pub(crate) fn in_use(_view: &Path, _serving: u32) -> bool {
+    false
+}
+
 pub(crate) fn unmount_with_budget(
     provider: &Provider,
     view: &Path,
@@ -204,7 +217,17 @@ pub(crate) fn unmount_with_budget(
     Ok(())
 }
 
+pub(crate) fn mounted(_view: &Path) -> Result<bool> {
+    Ok(true)
+}
+
 pub(crate) fn detach_stale(_view: &Path) {}
+
+pub(crate) fn end_left(_view: &Path) -> Result<()> {
+    Err(Error::Unsupported(
+        "a view that isn't known by whom it's served can't be ended on Windows",
+    ))
+}
 
 pub(crate) fn detach_moved(_view: &Path) {}
 

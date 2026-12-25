@@ -1559,6 +1559,8 @@ fn a_walk_an_older_build_saved_is_read_whole() {
         for work in saved["walk"]["works"].as_object_mut().unwrap().values_mut() {
             work["waits"]["for"]["yes"]["wants"].as_object_mut().unwrap().remove("boxes");
         }
+        // Its counter of what it sent: the takes have those numbers themselves (cl-1573).
+        assert!(saved["walk"].as_object_mut().unwrap().remove("numbered").is_some());
         assert_eq!(serde_json::to_value(&walk).unwrap(), saved, "{build}");
     }
 }
@@ -1569,7 +1571,7 @@ fn the_rest_of_a_saved_walk_is_read_beside_what_cant_be() {
     let text = include_str!("walks/0.30.0-rc.299.json");
     let whole = serde_json::to_value(super::folder::WalkFile::read(text.into())).unwrap();
     for (part, key) in [
-        ("/pending", "9"), ("/walk/asks", ""), ("/walk/asked", "9"), ("/walk/renames", ""), ("/walk/numbered", "9"), ("/walk/runs", "9"), ("/walk/landing", ""), ("/walk/works", "9"),
+        ("/pending", "9"), ("/walk/asks", ""), ("/walk/asked", "9"), ("/walk/renames", ""), ("/walk/runs", "9"), ("/walk/landing", ""), ("/walk/works", "9"),
     ] {
         let mut saved: Value = serde_json::from_str(text).unwrap();
         let (within, name) = part.rsplit_once('/').unwrap();
@@ -1594,19 +1596,10 @@ fn the_rest_of_a_saved_walk_is_read_beside_what_cant_be() {
 /// The warning names the kind and place of a piece it can't read.
 #[test]
 fn the_warning_names_the_place_of_what_cant_be_read() {
-    #[derive(Clone, Default)]
-    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Lines {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().extend_from_slice(bytes); Ok(bytes.len()) }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-    }
-    let lines = Lines::default();
-    let to = lines.clone();
     let mut saved: Value = serde_json::from_str(include_str!("walks/0.30.0-rc.299.json")).unwrap();
     saved["pending"].as_object_mut().unwrap().values_mut().for_each(|pending| pending["version"]["turn"] = json!(MARK));
-    tracing::subscriber::with_default(tracing_subscriber::fmt().with_writer(move || to.clone()).with_max_level(tracing::Level::TRACE).finish(), || {
-        assert_eq!(super::folder::WalkFile::read(saved.to_string()).unread.len(), 1);
-    });
-    let said = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-    assert!(said.contains("Data at line 1, column ") && !said.contains(MARK), "{said}");
+    let error = serde_json::from_str::<super::folder::WalkFile>(&saved.to_string()).unwrap_err();
+    assert!(error.to_string().contains(MARK), "{error}");
+    let said = super::unparsed(&error);
+    assert!(said.starts_with("Data at line 1, column ") && !said.contains(MARK), "{said}");
 }

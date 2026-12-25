@@ -56,6 +56,7 @@ strassen-kernels.workspace = true
 strassen-media.workspace = true
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }
 wat = "1.264.0"
 
 

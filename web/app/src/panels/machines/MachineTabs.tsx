@@ -413,7 +413,7 @@ function Activity({
         </ul>
       )}
       <footer>
-        {readable ? <Checks machine={machine}>{details}</Checks> : <div className="checks">{locked && <span className="said">This project is locked. Unlock it to render here.</span>}{details}</div>}
+        {readable ? <Checks machine={machine}>{details}</Checks> : <div className="checks">{locked && <span className="said">Unlock this project to render here.</span>}{details}</div>}
       </footer>
     </m.div>
   )

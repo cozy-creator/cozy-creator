@@ -8,6 +8,7 @@
 //!   `MIN_RESIDENCY_MS`, `MAX_CONSECUTIVE_HIGH`, `EXPAND_HYSTERESIS_MS`),
 //! - warm-model & rank-0 stickiness.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -99,6 +100,8 @@ pub struct RunnableJob {
     /// What an idle GPU must have available for it now (`Core::asks`).
     pub free_vram_bytes: u64,
     pub per_rank_host_ram_bytes: u64,
+    /// Computer RAM it takes while it's paused, or would take.
+    pub paused_state_bytes: u64,
     pub shared_slab_key: Option<String>,
     pub shared_slab_bytes: u64,
     pub preferred_gpus: Vec<PhysicalGpuId>,
@@ -164,6 +167,8 @@ pub struct AllocationPlan {
     pub yields: Vec<YieldDecision>,
     pub dispatches: Vec<(JobId, Vec<PhysicalGpuId>)>,
     pub drains: BTreeMap<PhysicalGpuId, JobId>,
+    /// Waiting jobs that a GPU would have had if the computer had more RAM free.
+    pub short_of_ram: BTreeSet<JobId>,
     /// Jobs kept from another GPU by nothing but what the last join cost: whether it would load the model, and what
     /// that is estimated to cost.
     pub kept_by_cost: BTreeMap<JobId, (bool, u64)>,
@@ -269,7 +274,7 @@ pub fn plan_allocation(
     let mut gpu_owner: BTreeMap<PhysicalGpuId, JobId> = BTreeMap::new();
     let mut placed: BTreeSet<JobId> = BTreeSet::new();
     let mut placement_order: Vec<JobId> = Vec::new();
-    let mut host = HostAccounting::new(gpus, ctx);
+    let mut host = HostAccounting::new(gpus, jobs, ctx);
 
     // Step 1: Lock pinned running jobs, in-flight yielding jobs' live host RAM, and CommInit reservations.
     for job in jobs {
@@ -764,6 +769,9 @@ pub fn plan_allocation(
         }
     }
 
+    plan.short_of_ram = host.refused.take();
+    plan.short_of_ram.retain(|id| !placed.contains(id));
+
     // Copy soft drains from Step 2d/2e.
     for (g, (jid, _)) in drained_for_same_or_lower {
         plan.drains.entry(g).or_insert(jid);
@@ -841,18 +849,28 @@ enum ReclaimPolicy {
     AllowUpTo(Priority),
 }
 
+struct PausedState {
+    job: JobId,
+    bytes: u64,
+    /// While it still runs: its GPUs, and the RAM it keeps with them.
+    held: Option<(Vec<PhysicalGpuId>, u64)>,
+}
+
 struct HostAccounting {
     limit: u64,
     fixed: u64,
     fixed_slabs: BTreeSet<String>,
     idle_host: BTreeMap<PhysicalGpuId, u64>,
-    claimed_idle: BTreeSet<PhysicalGpuId>,
+    claimed: BTreeSet<PhysicalGpuId>,
     assigned_rank_bytes: BTreeMap<JobId, u64>,
     assigned_slabs: BTreeMap<String, u64>,
+    /// What each job without a GPU takes, or would take. It's never written out, so whoever displaces a job must leave room for it.
+    paused_states: Vec<PausedState>,
+    refused: RefCell<BTreeSet<JobId>>,
 }
 
 impl HostAccounting {
-    fn new(gpus: &[GpuSlot], ctx: &AllocationContext) -> Self {
+    fn new(gpus: &[GpuSlot], jobs: &[RunnableJob], ctx: &AllocationContext) -> Self {
         let idle_host = gpus
             .iter()
             .filter(|s| s.idle)
@@ -863,22 +881,46 @@ impl HostAccounting {
             fixed: ctx.fixed_host_ram_bytes,
             fixed_slabs: ctx.fixed_slabs.clone(),
             idle_host,
-            claimed_idle: BTreeSet::new(),
+            claimed: BTreeSet::new(),
             assigned_rank_bytes: BTreeMap::new(),
             assigned_slabs: BTreeMap::new(),
+            paused_states: jobs
+                .iter()
+                .filter(|j| j.paused_state_bytes > 0)
+                .map(|j| PausedState {
+                    job: j.id,
+                    bytes: j.paused_state_bytes,
+                    held: match &j.state {
+                        JobRunState::Running { current_gpus, .. } => {
+                            Some((current_gpus.clone(), j.per_rank_host_ram_bytes.saturating_mul(current_gpus.len() as u64)))
+                        }
+                        _ => None,
+                    },
+                })
+                .collect(),
+            refused: RefCell::default(),
         }
     }
 
-    fn current_committed(&self, extra_claimed_gpus: &[PhysicalGpuId]) -> u64 {
+    fn current_committed(&self, job: JobId, target: &[PhysicalGpuId]) -> u64 {
         let assigned: u64 = self.assigned_rank_bytes.values().copied().fold(0, u64::saturating_add);
         let slabs: u64 = self.assigned_slabs.values().copied().fold(0, u64::saturating_add);
         let unclaimed_idle: u64 = self
             .idle_host
             .iter()
-            .filter(|(g, _)| !self.claimed_idle.contains(*g) && !extra_claimed_gpus.contains(*g))
+            .filter(|(g, _)| !self.claimed.contains(*g) && !target.contains(*g))
             .map(|(_, b)| *b)
             .fold(0, u64::saturating_add);
-        self.fixed.saturating_add(assigned).saturating_add(slabs).saturating_add(unclaimed_idle)
+        let paused: u64 = self
+            .paused_states
+            .iter()
+            .filter(|state| state.job != job && !self.assigned_rank_bytes.contains_key(&state.job))
+            .map(|state| match &state.held {
+                Some((gpus, kept)) if !gpus.iter().any(|g| self.claimed.contains(g) || target.contains(g)) => state.bytes.min(*kept),
+                _ => state.bytes,
+            })
+            .fold(0, u64::saturating_add);
+        self.fixed.saturating_add(assigned).saturating_add(slabs).saturating_add(unclaimed_idle).saturating_add(paused)
     }
 
     fn slab_delta(&self, job: &RunnableJob) -> u64 {
@@ -898,7 +940,11 @@ impl HostAccounting {
             .per_rank_host_ram_bytes
             .saturating_mul(target.len() as u64)
             .saturating_add(self.slab_delta(job));
-        self.current_committed(target).saturating_add(need) <= self.limit
+        let fits = self.current_committed(job.id, target).saturating_add(need) <= self.limit;
+        if !fits {
+            self.refused.borrow_mut().insert(job.id);
+        }
+        fits
     }
 
     fn fits_delta(&self, job: &RunnableJob, current: &[PhysicalGpuId], target: &[PhysicalGpuId]) -> bool {
@@ -907,7 +953,7 @@ impl HostAccounting {
         }
         let extra_ranks = target.len().saturating_sub(current.len()) as u64;
         let extra_bytes = job.per_rank_host_ram_bytes.saturating_mul(extra_ranks);
-        self.current_committed(target).saturating_add(extra_bytes) <= self.limit
+        self.current_committed(job.id, target).saturating_add(extra_bytes) <= self.limit
     }
 
     fn commit(&mut self, job: &RunnableJob, target: &[PhysicalGpuId]) {
@@ -920,11 +966,7 @@ impl HostAccounting {
                 self.assigned_slabs.entry(k.clone()).or_insert(job.shared_slab_bytes);
             }
         }
-        for g in target {
-            if self.idle_host.contains_key(g) {
-                self.claimed_idle.insert(g.clone());
-            }
-        }
+        self.claimed.extend(target.iter().cloned());
     }
 
     fn commit_pinned(&mut self, job: &RunnableJob, target: &[PhysicalGpuId], gpu_by_id: &BTreeMap<PhysicalGpuId, &GpuSlot>) {
@@ -1624,6 +1666,7 @@ mod tests {
             per_rank_vram_bytes: 16 * GIB,
             free_vram_bytes: 16 * GIB,
             per_rank_host_ram_bytes: 4 * GIB,
+            paused_state_bytes: 0,
             shared_slab_key: None,
             shared_slab_bytes: 0,
             preferred_gpus: Vec::new(),
@@ -1784,6 +1827,43 @@ mod tests {
         let mut capped_ctx = ctx(1);
         capped_ctx.high_consecutive = MAX_CONSECUTIVE_HIGH;
         assert!(plan_allocation(&gpus, &[reg, high], &capped_ctx, Tick(100)).yields.is_empty());
+    }
+
+    #[test]
+    fn a_job_is_only_paused_with_room_for_its_state() {
+        let gpus = vec![slot(0, false, &[])];
+        let paused_for = |high_gib: u64, state_bytes: u64| {
+            let mut regular = running(1, Priority::Regular, vec![gpu(0)], vec![1], 15, 1_500);
+            regular.paused_state_bytes = state_bytes;
+            let mut high = queued(2, Priority::High, vec![1], 50);
+            high.per_rank_host_ram_bytes = high_gib * GIB;
+            let mut tight = ctx(1);
+            tight.host_budget_limit_bytes = 64 * GIB;
+            let plan = plan_allocation(&gpus, &[regular, high], &tight, Tick(100));
+            (plan.yields.len(), plan.short_of_ram.contains(&JobId(2)))
+        };
+        assert_eq!(paused_for(63, GIB), (1, false));
+        assert_eq!(paused_for(64, GIB), (0, true), "no room for the state: the job goes on running, the other waits for RAM");
+
+        // What two running jobs would take paused never costs one of them its GPU.
+        let two: Vec<RunnableJob> = [(1, 63 * GIB), (2, GIB / 2)]
+            .map(|(id, ram)| {
+                let mut job = running(id, Priority::Regular, vec![gpu(id as u32 - 1)], vec![1], 15, 1_500);
+                (job.per_rank_host_ram_bytes, job.paused_state_bytes) = (ram, GIB);
+                job
+            })
+            .into();
+        let mut tight = ctx(2);
+        tight.host_budget_limit_bytes = 63 * GIB + GIB / 2;
+        assert!(plan_allocation(&[slot(0, false, &[]), slot(1, false, &[])], &two, &tight, Tick(100)).yields.is_empty());
+
+        // Its own state never keeps a paused job from going on.
+        let mut paused = queued(1, Priority::Regular, vec![1], 10);
+        paused.state = JobRunState::Paused { next_step: 3, total_steps: 20, paused_at: Tick(50) };
+        (paused.per_rank_host_ram_bytes, paused.paused_state_bytes) = (64 * GIB, GIB);
+        let mut tight = ctx(1);
+        tight.host_budget_limit_bytes = 64 * GIB;
+        assert_eq!(plan_allocation(&[slot(0, true, &[])], &[paused], &tight, Tick(100)).dispatches.len(), 1);
     }
 
     #[test]

@@ -234,10 +234,10 @@ async fn a_stopped_answer_is_no_finished_one() {
     let lock = project.folder.lock().unwrap();
     let held = lock.asset("chat").unwrap();
     assert!(held.version(1).unwrap().stopped());
-    assert!(held.made_of("inputs-Hi", None).is_none());
+    assert!(held.made_of("inputs-Hi", None, None).is_none());
     drop(lock);
     land(&walk, &project, turn(4, 4, None, "Hi"), "Hello again.");
-    assert_eq!(project.folder.lock().unwrap().asset("chat").unwrap().made_of("inputs-Hi", None).map(|version| version.number), Some(4));
+    assert_eq!(project.folder.lock().unwrap().asset("chat").unwrap().made_of("inputs-Hi", None, None).map(|version| version.number), Some(4));
 }
 
 /// An answer whose machine died partway keeps the words it got to beside why it ended, and its chat goes on from them. It never stands
@@ -585,7 +585,6 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
         project.folder.update_walk(|walk| {
             let pending = walk.pending.get_mut(&key).unwrap();
             (pending.run, pending.ask, pending.take, pending.stopped) = (0, ask.to_owned(), Some(Box::new(take.clone())), stopped);
-            walk.walk.numbered.insert("chat".into(), pending.version.number);
             let mine = walk.walk.asks.iter_mut().find(|mine| mine.id == ask).unwrap();
             mine.sent.insert("chat".into());
             mine.takes.clear();
@@ -595,7 +594,7 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
     let mut keys = vec![];
     for (number, question) in [(1, "Recorded?"), (2, "Not recorded?")] {
         let ask = queued(&api, &project, asks(Some(question), None)).await;
-        let take = ask.takes[0].clone();
+        let take = folder::Take { number: number.into(), ..ask.takes[0].clone() };
         keys.push((noted(number, question, &ask.id, &take, false), take, ask.id));
     }
     let run = accept_run(&api.calcifer, &store, Some(project.id.clone()), v1::RunSpec::default(), &project.root, 5, &keys[0].0);
@@ -605,7 +604,6 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
     assert_eq!(walk.pending.keys().collect::<Vec<_>>(), [&keys[0].0]);
     let owed: Vec<_> = walk.walk.asks.iter().map(|ask| (ask.takes.clone(), ask.sent.len())).collect();
     assert_eq!(owed, [(vec![], 1), (vec![keys[1].1.clone()], 0)]);
-    assert_eq!(walk.walk.numbered["chat"], 1);
 
     // The recorded one has its number again (cl-1513), so a cancel reaches it.
     assert_eq!(walk.pending[&keys[0].0].run, number);

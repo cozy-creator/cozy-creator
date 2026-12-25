@@ -239,6 +239,7 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
         v1::node_cap::FINGERPRINT_AUTH_V1.into(),
         v1::node_cap::SEALED_VAULT_V1.into(),
         v1::node_cap::PACKAGE_V1.into(),
+        v1::node_cap::RC_BUILDS_V1.into(),
     ];
     if identity.vault_store.is_some() && identity.lifecycle.is_local() {
         capabilities.push(v1::node_cap::VAULT_SYNC.into());

@@ -619,13 +619,17 @@ fn check_operands(
     ulysses_rank: UlyssesRankConfig,
 ) -> Result<(), String> {
     match &node.op {
-        OpKind::RmsNorm { weight, .. } => {
+        OpKind::RmsNorm { weight, streams, .. } => {
             arity(ins, outs, 1, 1)?;
             same(ins[0], outs[0], "norm output")?;
-            let dim = *ins[0].shape.last().ok_or("rank-0 input")?;
+            let (&dim, rows) = ins[0].shape.split_last().ok_or("rank-0 input")?;
+            let whole = *streams > 0 && rows.iter().product::<usize>().is_multiple_of(*streams);
+            ensure(whole, || format!("rows {rows:?} aren't whole groups of {streams} streams"))?;
             if let Some(w) = weight {
                 if matches!(ins[0].dtype, DType::Bf16 | DType::F32) {
-                    check_dense_float_weight(w, dim)?;
+                    check_dense_float_weight(w, dim * streams)?;
+                } else if *streams != 1 {
+                    return Err(format!("no kernel norms {} with a weight for each stream", ins[0].dtype));
                 } else {
                     check_weight(w, ins[0].dtype, dim)?;
                 }

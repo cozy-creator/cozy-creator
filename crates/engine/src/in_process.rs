@@ -19,7 +19,7 @@ use ::api::{error::Error, machine as v1};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt as _};
 use platform::{
-    lock::{Held, Kind as LockKind, LockFile},
+    lock::{Held, LockFile},
     paths::Home,
     tail as logs,
 };
@@ -307,10 +307,7 @@ impl InProcessHost {
             let layout = grant.layout.clone();
             std::fs::create_dir_all(&layout.state)?;
             let agent_lock = LockFile::new(layout.state.join("agent.lock"));
-            let Some(agent_held) = agent_lock
-                .try_lock(LockKind::Exclusive)
-                .map_err(io::Error::other)?
-            else {
+            let Some(agent_held) = agent_lock.claim().map_err(io::Error::other)? else {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("another machine owns the root {}", layout.root.display()),
@@ -2444,6 +2441,7 @@ mod tests {
     };
     use ::api::machine::capability::MlDsa65Keypair;
     use base64::Engine as _;
+    use platform::lock::Kind as LockKind;
 
     fn test_machine(dir: &Path) -> InProcessMachine {
         let root = dir.join("root");
@@ -2947,7 +2945,7 @@ mod tests {
             let mut heads = vec![];
             let until = std::time::Instant::now() + Duration::from_secs(60);
             while !left.is_empty() {
-                let head = asked.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap_or_else(|_| panic!("the Hub was never asked for {left:?}"));
+                let head = asked.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap_or_else(|_| panic!("the Hub was never asked for {left:?}: {heads:?}"));
                 left.retain(|name| !head.contains(name));
                 heads.push(head);
             }
@@ -3001,15 +2999,45 @@ mod tests {
         let claims = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, claims);
         let signed = v1::HubAccess { origin: origin.clone(), capability: format!("_.{claims}._"), ..Default::default() };
         let signed_in = v1::RunSpec { hub: Some(signed.clone()), ..call("author/signed-in") };
+        // Prepared, but for its model's weights: it's in line, waiting for the Hub to grant them.
+        let runs = host.live().unwrap().runs.clone();
+        let waiting = {
+            use tensorfs::format::{Body, ClassRef, Component, Dtype, Header, Location, Tensor};
+            let tensor = Tensor { key: "w".into(), dtype: Dtype::F32, shape: vec![32, 32], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
+            let part = Component { name: "transformer".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
+            let header = Header::new(vec![tensorfs::format::ObjectRef::of(&[1; 4096])], None, vec![part], Default::default()).unwrap();
+            let store = runs.publisher.store();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            holds.lock().unwrap().extend([&header, &tree].map(|object| (object.sha256.clone(), object.length)));
+            crate::held_models::Pulled { model: "author/held".into(), release: "0.1.0".into(), lane: "bf16".into(), tree }.record(store).unwrap();
+            let card = serde_json::json!({"format": "cozy.package.interface/1", "application": "held:app", "entrypoints": [
+                {"name": "run", "accelerator": false, "models": [{"path": "run.models.model", "class": "Model", "components": ["transformer"]}]}]});
+            let (generation, runtime) = ("b".repeat(32), dir.path().join("cozy-runtime"));
+            std::fs::write(&runtime, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            let native = crate::native_executor::NativeExecutor::Strassen(runtime);
+            crate::published::publish_native_generation(runs.service.catalog.root(), &generation, "acme/held", "0.1.0", &card, "", &native).unwrap();
+            let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+            runs.service.engine.bind_installation(crate::journal::Installation {
+                actor: actor_id(machine.actor), alias: "held".into(), generation, package: "acme/held".into(), release: "0.1.0".into(), interface, ..Default::default()
+            }).unwrap();
+            v1::RunSpec {
+                source: Some(v1::Source::Installation("held".into())),
+                models: vec![v1::ModelChoice { parameter: "model".into(), manifest: header.id(), manifest_length: header.length, ..Default::default() }],
+                ..call("")
+            }
+        };
+        let with_token = || v1::RunSpec { providers: Some(v1::ProviderAccess { huggingface: "token".into(), ..Default::default() }), ..waiting.clone() };
         let sent = [
-            machine.submit_batch(batch(vec![("signed-in", signed_in), ("package", call("author/package")), ("model", model), ("upload", upload), ("canceled", call("author/canceled"))])).await.unwrap().0,
+            machine.submit_batch(batch(vec![("signed-in", signed_in), ("waiting", waiting.clone()), ("waiting-with-token", with_token()), ("canceled-in-line", waiting.clone()), ("package", call("author/package")), ("model", model), ("upload", upload), ("canceled", call("author/canceled"))])).await.unwrap().0,
             machine.with_private(project.clone(), token.clone()).submit_batch(batch(vec![("in-project", call("author/in-project"))])).await.unwrap().0,
         ];
         sent.into_iter().flatten().for_each(|run| drop(run.unwrap()));
         machine.cancel("canceled").await.unwrap();
         // What a run's functions read, ahead of their calls, has no stop of its own: weights from a provider, and a model that waits
         // for the Hub to grant the signed-in run's capability.
-        let runs = host.live().unwrap().runs.clone();
         let interface = serde_json::json!({"application": "demo:app", "entrypoints": [{"name": "run", "models": [
             {"path": "run.models.provided", "class": "Model"}, {"path": "run.models.signed_in", "class": "Model"}]}]});
         let ahead = crate::published::Request {
@@ -3037,7 +3065,22 @@ mod tests {
             let _ = runs.publisher.predicted(&runs.service, &ahead, None, None);
         });
         let preparing = ["author/package", "author/model", "author/in-project", "/author/upload/checkpoints"];
-        let _ = all_asked([&preparing[..], &["/provider/weights.safetensors"]].concat());
+        let comes = |machine: InProcessMachine, id: &'static str, state: &'static str| async move {
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let run = machine.runs(0, 10).await.unwrap().runs.into_iter().find(|run| run.id == id).unwrap();
+                if run.state == state {
+                    return;
+                }
+                assert!(["preparing", "queued"].contains(&run.state.as_str()) && std::time::Instant::now() < until, "{run:?}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        for id in ["waiting", "waiting-with-token", "canceled-in-line"] {
+            comes(machine.clone(), id, "queued").await;
+        }
+        machine.cancel("canceled-in-line").await.unwrap();
+        let _ = all_asked([&preparing[..], &["/provider/weights.safetensors", "/v1/models/grants"]].concat());
         stop(host);
         while asked.try_recv().is_ok() {}
         // Its run goes on at the next start, so no other program writes to the project until then.
@@ -3051,10 +3094,16 @@ mod tests {
         // Its project is asked for several times at once, and each run is still taken up once; the canceled one isn't.
         let listed = futures_util::future::join_all([&machine, &in_project, &in_project, &in_project].map(|of| of.runs(0, 10))).await;
         let runs: Vec<_> = listed.into_iter().flat_map(|list| list.unwrap().runs).collect();
-        let states: std::collections::BTreeMap<_, _> = runs.iter().map(|run| (run.id.as_str(), run.state.as_str())).collect();
-        let expected = [("canceled", "canceled"), ("in-project", "preparing"), ("model", "preparing"), ("package", "preparing"), ("signed-in", "needs_access"), ("upload", "preparing")];
+        let states: std::collections::BTreeMap<_, _> = runs.iter().filter(|run| !run.id.starts_with("waiting")).map(|run| (run.id.as_str(), run.state.as_str())).collect();
+        let expected = [("canceled", "canceled"), ("canceled-in-line", "canceled"), ("in-project", "preparing"), ("model", "preparing"), ("package", "preparing"), ("signed-in", "needs_access"), ("upload", "preparing")];
         assert_eq!(states, expected.into());
-        let mut heads = all_asked(preparing.to_vec());
+        let mut heads = all_asked([&preparing[..], &["/v1/models/grants"]].concat());
+        // In line, one that came with a token waits for its sender first, and both then wait for their weights again.
+        comes(machine.clone(), "waiting-with-token", "needs_access").await;
+        machine.submit_batch(batch(vec![("waiting-with-token", with_token())])).await.unwrap().0.into_iter().for_each(|run| drop(run.unwrap()));
+        for id in ["waiting-with-token", "waiting"] {
+            comes(machine.clone(), id, "queued").await;
+        }
         heads.extend(asked.try_iter());
         assert_eq!(preparing.map(|name| heads.iter().filter(|head| head.contains(name)).count()), [1; 4], "{heads:?}");
         assert!(!heads.iter().any(|head| head.contains("author/canceled")), "{heads:?}");

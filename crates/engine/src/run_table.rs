@@ -646,7 +646,7 @@ impl RunTable {
             (live.record.state == State::Running).then_some(live.record.started_at_ms);
         let out = f(live)?;
         if let Some(since) =
-            running_since.filter(|&s| s > 0 && live.record.state != State::Running)
+            running_since.filter(|&s| s > 0 && live.record.state != State::Running && live.record.started_at_ms > 0)
         {
             let now = crate::machine::lifecycle::now_ms().max(0) as u64;
             live.record.executed_ms += now.saturating_sub(since);
@@ -831,6 +831,28 @@ impl RunTable {
             })
             .map(|(_, v)| v.record.clone())
             .collect()
+    }
+
+    /// All active (`Starting | Running`) in-memory runs across every scope, ordered stably by
+    /// `(scope, root_seq, id)`.
+    pub(crate) fn active_all(&self) -> Vec<(Option<String>, Execution)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(Option<String>, Execution)> = inner
+            .runs
+            .iter()
+            .filter(|(_, v)| matches!(v.record.state, State::Starting | State::Running))
+            .map(|(k, v)| (k.scope.clone(), v.record.clone()))
+            .collect();
+        out.sort_by(|(sa, a), (sb, b)| {
+            sa.cmp(sb)
+                .then_with(|| a.root_seq().cmp(&b.root_seq()))
+                .then_with(|| {
+                    a.id.parse::<u64>()
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.id.parse::<u64>().unwrap_or(u64::MAX))
+                })
+        });
+        out
     }
 
     /// All non-terminal runs in `scope`.

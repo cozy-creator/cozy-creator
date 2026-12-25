@@ -2,6 +2,7 @@
 //!   vault-provider normal|crash-host <securefs> <artifacts>
 //!   vault-provider throughput <securefs> <artifacts> <bytes>   write, lock, unlock, read back: {write_MBps, read_MBps}
 //!   vault-provider controls <securefs> <artifacts>   an exited child's birth, then a mounted view's status read many times at once
+//!   vault-provider held-unmount <securefs> <artifacts>   Linux: locks while programs write, each unmount held up as by a slow disk
 #![forbid(unsafe_code)]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use project_mount::{MountOptions, Provider};
@@ -36,7 +37,7 @@ fn run() -> Result<(), Failure> {
         return Ok(());
     }
     let bytes = match (mode.as_str(), arguments.len()) {
-        ("normal" | "crash-host" | "mount" | "controls", 3) => None,
+        ("normal" | "crash-host" | "mount" | "controls" | "held-unmount" | "held-unmount-in", 3) => None,
         ("throughput", 4) => Some(
             arguments[3]
                 .to_str()
@@ -45,14 +46,22 @@ fn run() -> Result<(), Failure> {
                 .ok_or("throughput takes a positive byte count")?,
         ),
         _ => {
-            return Err("usage: vault-provider normal|crash-host|mount|controls <securefs> <artifacts> | throughput <securefs> <artifacts> <bytes>".into());
+            return Err("usage: vault-provider normal|crash-host|mount|controls|held-unmount <securefs> <artifacts> | throughput <securefs> <artifacts> <bytes>".into());
         }
     };
     let expected_helper = PathBuf::from(&arguments[1]);
     let artifacts = PathBuf::from(&arguments[2]);
     fs::create_dir_all(&artifacts)?;
     project_mount::set_diagnostics_log(Some(artifacts.join("provider.log")));
+    #[cfg(target_os = "linux")]
+    if mode == "held-unmount" {
+        return with_held_unmounts(&expected_helper, &artifacts);
+    }
     let provider = provider(&expected_helper, &artifacts)?;
+    #[cfg(target_os = "linux")]
+    if mode == "held-unmount-in" {
+        return held_unmounts(&provider, &artifacts);
+    }
     if let Some(bytes) = bytes {
         return throughput(&provider, &artifacts, bytes);
     }
@@ -693,6 +702,143 @@ fn controls(provider: &Provider, artifacts: &Path) -> Result<(), Failure> {
         None => Ok(()),
         Some(first) => Err(format!("{} of {calls} status reads failed; first: {first}", failures.len()).into()),
     }
+}
+
+/// How long each unmount of `held-unmount` is held up.
+#[cfg(target_os = "linux")]
+const HELD: Duration = Duration::from_secs(12);
+
+/// Runs [`held_unmounts`] with a `fusermount3` that takes [`HELD`] for an unmount, `before` the kernel does it or `after`, as the file
+/// `held` beside it says.
+#[cfg(target_os = "linux")]
+fn with_held_unmounts(helper: &Path, artifacts: &Path) -> Result<(), Failure> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = std::env::var("PATH")?;
+    let real = std::env::split_paths(&path)
+        .map(|at| at.join("fusermount3"))
+        .find(|at| at.is_file())
+        .ok_or("there's no fusermount3")?;
+    let programs = artifacts.join("programs");
+    fs::create_dir_all(&programs)?;
+    let (stand_in, real, held) = (programs.join("fusermount3"), real.display(), HELD.as_secs());
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = -u ] || exec {real} \"$@\"\nread -r when < \"${{0%/*}}/held\"\n[ \"$when\" = before ] && {{ sleep {held}; exec {real} \"$@\"; }}\n{real} \"$@\" || exit 1\n[ \"$when\" != after ] || sleep {held}\n"
+        ),
+    )?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let status = Command::new(std::env::current_exe()?)
+        .arg("held-unmount-in")
+        .args([helper, artifacts])
+        .env("PATH", format!("{}:{path}", programs.display()))
+        .status()?;
+    if status.success() { Ok(()) } else { Err("held-unmount failed".into()) }
+}
+
+/// A view goes well before an unmount that's held up is through, also with a program that keeps writing files in it, and has every write
+/// that program was told is done. One that has a file open keeps the view, and can go on. An owner's own mount is waited for.
+#[cfg(target_os = "linux")]
+fn held_unmounts(provider: &Provider, artifacts: &Path) -> Result<(), Failure> {
+    use std::{os::unix::fs::PermissionsExt as _, process::Stdio};
+    let backing = artifacts.join("encrypted");
+    let secret = new_secret()?;
+    provider.create(&backing, secret.as_bytes())?;
+    let mounts = artifacts.join("mounts");
+    platform::durable::private_dir(&mounts)?;
+    let hold = |when: &str| fs::write(artifacts.join("programs/held"), format!("{when}\n"));
+    let mount = |name: &str, session: bool| -> Result<_, Failure> {
+        let runtime = artifacts.join(name);
+        platform::durable::private_dir(&runtime)?;
+        let view = project_mount::view_path(&runtime)?;
+        let session = session.then(|| -> Result<_, Failure> {
+            let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let nonce = hex(name.as_bytes());
+            Ok(project_mount::SessionControl {
+                socket_path: project_mount::control_socket_path(&mounts, &nonce)?,
+                mount_nonce: nonce,
+                runtime,
+                record_path: mounts.join(format!("{name}.json")),
+                ctl_token: Zeroizing::new(hex(&new_secret()?.as_bytes()[..32])),
+                idle_timeout_s: 0,
+                idle_deadline_ms: None,
+                hard_deadline_ms: None,
+                systemd_scope: false,
+            })
+        });
+        let options = MountOptions { session: session.transpose()?, ..MountOptions::default() };
+        Ok((provider.mount(&backing, &view, secret.as_bytes(), options)?, view))
+    };
+    // Writes files until it's told to stop, and says each once that's closed.
+    let stop = artifacts.join("stop");
+    let writes = "n=0; until [ -e \"$2\" ] || [ $n = 6000 ]; do echo \"$n $1\" > \"$0/$1-$n\" && echo $n; n=$((n+1)); sleep 0.01; done 2> /dev/null";
+    // Has a file open, and says each line it wrote.
+    let keeps = "exec 3> \"$0/$1-kept\"; n=0; while echo $n >&3 && echo $n; do n=$((n+1)); sleep 0.01; done";
+    let start = |script: &str, view: &Path, name: &str| {
+        Command::new("sh").args(["-c", script]).arg(view).arg(name).arg(&stop).stdout(Stdio::piped()).spawn()
+    };
+    let mut results = Vec::new();
+    for when in ["before", "after"] {
+        eprintln!("provider fixture: a lock while files are written, held up {when} the unmount");
+        hold(when)?;
+        let (mut mounted, view) = mount(&format!("written-{when}"), true)?;
+        let writer = start(writes, &view, when)?;
+        std::thread::sleep(Duration::from_secs(1));
+        let (mut tries, mut began) = (1, Instant::now());
+        // A file open just then keeps the view: tried again, as Calcifer does.
+        while let Err(why) = mounted.try_unmount() {
+            if !matches!(why, project_mount::Error::Busy(_)) || tries == 50 {
+                return Err(why.into());
+            }
+            (tries, began) = (tries + 1, Instant::now());
+        }
+        let took = began.elapsed();
+        assert!(took < HELD * 3 / 4, "the lock waited {took:?} for the unmount");
+        assert!(fs::read(view.join(format!("{when}-0"))).is_err());
+        std::thread::sleep(Duration::from_secs(1));
+        fs::write(&stop, "")?;
+        let said = String::from_utf8(writer.wait_with_output()?.stdout)?;
+        fs::remove_file(&stop)?;
+        assert!(!said.is_empty());
+        // Nothing is written in the folder the view was mounted on, neither while it goes nor after.
+        while project_mount::mounted(&view)? {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        fs::set_permissions(&view, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(fs::read_dir(&view)?.count(), 0);
+        hold("none")?;
+        let (mut again, view) = mount(&format!("read-{when}"), true)?;
+        for n in said.lines() {
+            assert_eq!(fs::read_to_string(view.join(format!("{when}-{n}")))?, format!("{n} {when}\n"), "a write that was done is gone");
+        }
+
+        eprintln!("provider fixture: a lock while a file is open, held up {when} the unmount");
+        hold(when)?;
+        let mut keeper = start(keeps, &view, when)?;
+        std::thread::sleep(Duration::from_secs(1));
+        for _ in 0..2 {
+            assert!(matches!(again.try_unmount(), Err(project_mount::Error::Busy(_))), "a view with a file open in it stays");
+        }
+        assert!(again.is_mounted()? && keeper.try_wait()?.is_none());
+        keeper.kill()?;
+        let kept = String::from_utf8(keeper.wait_with_output()?.stdout)?;
+        hold("none")?;
+        let kept = kept.lines().count();
+        assert!(fs::read_to_string(view.join(format!("{when}-kept")))?.lines().count() >= kept && kept > 0);
+        again.finish()?;
+
+        eprintln!("provider fixture: an owner's own mount, held up {when} the unmount");
+        hold(when)?;
+        let (mut own, view) = mount(&format!("own-{when}"), false)?;
+        fs::write(view.join("own"), when)?;
+        let began = Instant::now();
+        own.finish()?;
+        assert!(when == "before" || began.elapsed() < HELD / 2, "a view that's gone isn't waited for");
+        assert!(fs::read(view.join("own")).is_err());
+        results.push(json!({"held": when, "lock_ms": took.as_millis() as u64, "tries": tries, "writes": said.lines().count(), "kept_open": kept}));
+    }
+    println!("{}", json!({"result":"pass","held_s":HELD.as_secs(),"locks":results}));
+    Ok(())
 }
 
 /// Writes `bytes` through a new encrypted view in 4 MiB chunks of a deterministic pattern, fsyncs, locks, unlocks and reads them

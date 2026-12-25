@@ -290,7 +290,7 @@ pub(crate) struct Execution {
     /// When the attempt started running (wall clock), and on which executor.
     #[serde(default)]
     pub started_at_ms: u64,
-    /// The run's own time running its callable, every ended attempt summed.
+    /// The run's own time running its callable, every ended attempt summed; none of one that went back before it computed anything.
     #[serde(default)]
     pub executed_ms: u64,
     /// The GPUs it took as it started: its plan's degree, or a deviceless root's lane.
@@ -2926,11 +2926,53 @@ impl Journal {
         Ok(())
     }
 
-    /// The runs started here and not ended, by their callers' ids: what a restart would end.
-    pub(crate) fn started(&self) -> io::Result<Vec<String>> {
-        let mut statement = self.connection.prepare("SELECT COALESCE(request_id, CAST(id AS TEXT)) FROM executions WHERE state IN ('starting','running') ORDER BY id").map_err(db_error)?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)?;
+    /// Active executions (`state IN ('starting','running')`, ordered by `id`) as `(id, caller_id)`
+    /// pairs: what a restart would end on an unscoped machine.
+    pub(crate) fn started_ids(&self) -> io::Result<Vec<(String, String)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT CAST(id AS TEXT), COALESCE(request_id, CAST(id AS TEXT)) FROM executions WHERE state IN ('starting','running') ORDER BY id")
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(db_error)?;
         rows.collect::<Result<_, _>>().map_err(db_error)
+    }
+
+    /// Active execution row IDs (`state IN ('starting','running')`, ordered by `id`) without
+    /// reading caller `request_id`s or payloads (used by sealed-vault update drain).
+    pub(crate) fn started_execution_ids(&self) -> io::Result<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT CAST(id AS TEXT) FROM executions WHERE state IN ('starting','running') ORDER BY id")
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)
+    }
+
+    /// A run that computed nothing prepares again, as what it was bound to and its models' fetch ended with the engine that had them:
+    /// whether it does. It needs its kept spec, which a child has none of, and no cancel.
+    pub(crate) fn prepare_again(&mut self, id: &str) -> io::Result<bool> {
+        let kept: bool = (self.connection)
+            .query_row("SELECT EXISTS(SELECT 1 FROM run_specs WHERE execution=?1)", [id], |row| row.get(0))
+            .map_err(db_error)?;
+        let mut again = false;
+        if !kept {
+            return Ok(again);
+        }
+        self.update_with(id, None, |record| {
+            again = !record.state.terminal() && !unprepared(record) && record.cancel_actor.is_none() && record.pending_completion.is_none();
+            if again {
+                (record.process, record.executor, record.progress) = (None, None, None);
+                (record.running_revision, record.starting_at_ms, record.started_at_ms) = (0, 0, 0);
+                record.state = State::Queued;
+                record.waiting_reason = Some(PREPARING.into());
+            }
+            Ok(again)
+        }, |tx, _| tx.execute("DELETE FROM triage WHERE execution=?1", [id]).map(drop).map_err(db_error))?;
+        Ok(again)
     }
 
     /// A preparing run waits for its access, kept with its spec.
@@ -3282,7 +3324,7 @@ pub(crate) const PREPARING: &str = "preparing";
 /// with the access that stays off disk.
 pub(crate) const NEEDS_ACCESS: &str = "needs_access";
 
-/// Not yet prepared: its spec is kept.
+/// Not yet prepared.
 fn unprepared(record: &Execution) -> bool {
     record.state == State::Queued && matches!(record.waiting_reason.as_deref(), Some(PREPARING | NEEDS_ACCESS))
 }
@@ -3845,10 +3887,9 @@ impl Journal {
             ));
         }
         let was_terminal = record.state.terminal();
-        let was_unprepared = unprepared(&record);
         let running_since = (record.state == State::Running).then_some(record.started_at_ms);
         let changed = change(&mut record)?;
-        if let Some(since) = running_since.filter(|&s| s > 0 && record.state != State::Running) {
+        if let Some(since) = running_since.filter(|&s| s > 0 && record.state != State::Running && record.started_at_ms > 0) {
             let now = timestamp().max(0) as u64;
             record.executed_ms += now.saturating_sub(since);
         }
@@ -3878,7 +3919,7 @@ impl Journal {
                 params![encoded_execution(&record)?, record.state.name(), timestamp(), id],
             )
             .map_err(db_error)?;
-            if was_unprepared && !unprepared(&record) {
+            if !was_terminal && record.state.terminal() {
                 tx.execute("DELETE FROM run_specs WHERE execution=?1", [id]).map_err(db_error)?;
             }
             // Its time is for later quotes: one that can't be kept never fails the run.
@@ -4073,17 +4114,13 @@ impl Journal {
         )?;
         Ok(appended.then_some(record.revision))
     }
-    pub(crate) fn calls(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// The execution's settled calls after sequence `after`, oldest first.
+    pub(crate) fn calls(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
-    pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// Its log lines, likewise.
+    pub(crate) fn logs(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
 
     /// What the execution's executor measured of its latest attempt (`run watch`).
@@ -4105,17 +4142,30 @@ impl Journal {
         }
     }
 
-    /// The execution's output log, oldest first.
-    pub(crate) fn products(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// Its outputs, likewise.
+    pub(crate) fn products(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
-    fn stored(&self, query: &str, id: &str) -> io::Result<Vec<StoredProduct>> {
+    /// Does `then` once, as this connection comes to read `table`.
+    #[cfg(test)]
+    pub(crate) fn as_it_reads(&mut self, table: &'static str, then: impl FnOnce() + Send + 'static) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let mut then = Some(then);
+        let hook = move |asked: AuthContext<'_>| {
+            if matches!(asked.action, AuthAction::Read { table_name, .. } if table_name == table) {
+                if let Some(then) = then.take() {
+                    then();
+                }
+            }
+            Authorization::Allow
+        };
+        self.connection.authorizer(Some(hook)).unwrap();
+    }
+    fn stored(&self, query: &str, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
         let mut statement = self.connection.prepare(query).map_err(db_error)?;
         let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
-        let rows = statement.query_map([id], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let rows = statement.query_map(params![id, after], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
         rows.filter_map(|row| {
             let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
                 Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
@@ -4696,7 +4746,7 @@ mod tests {
         let mut journal = Journal::open(&root).unwrap();
         let kept = journal.get(&id).unwrap();
         assert_eq!((kept.state, kept.submission.unwrap().preparation_id.as_str()), (State::Starting, "prepared"));
-        assert!(journal.logs(&id).unwrap().is_empty());
+        assert!(journal.logs(&id, 0).unwrap().is_empty());
         let again = journal.requeue_unstarted(&id).unwrap();
         assert_eq!(again.state, State::Queued);
         assert!(again.revision > told);

@@ -723,6 +723,7 @@ class Flux3KleinGenerateEditFrame(TypedDict, total=False):
     y: float
     w: float
     h: float
+    preserve_interior: bool
 
 
 class Flux3KleinGenerateRequest(TypedDict, total=False):
@@ -752,6 +753,7 @@ class Flux3KleinGenerateTurboEditFrame(TypedDict, total=False):
     y: float
     w: float
     h: float
+    preserve_interior: bool
 
 
 class Flux3KleinGenerateTurboRequest(TypedDict, total=False):
@@ -779,6 +781,7 @@ class Flux3KleinImageEditFrame(TypedDict, total=False):
     y: float
     w: float
     h: float
+    preserve_interior: bool
 
 
 class Flux3KleinImageRequest(TypedDict, total=False):
@@ -990,6 +993,7 @@ class MinimaxH3ImageGenerateEditFrame(TypedDict, total=False):
     y: float
     w: float
     h: float
+    preserve_interior: bool
 
 
 class MinimaxH3ImageGenerateRequest(TypedDict, total=False):
@@ -1024,6 +1028,7 @@ class PH3ImageGenerateEditFrame(TypedDict, total=False):
     y: float
     w: float
     h: float
+    preserve_interior: bool
 
 
 class PH3ImageGenerateRequest(TypedDict, total=False):
@@ -1084,6 +1089,7 @@ class QwenImage2GenerateEditFrame(TypedDict, total=False):
     y: float
     w: float
     h: float
+    preserve_interior: bool
 
 
 class QwenImage2GenerateRequest(TypedDict, total=False):
@@ -1101,6 +1107,7 @@ class QwenImage2GenerateTurboEditFrame(TypedDict, total=False):
     y: float
     w: float
     h: float
+    preserve_interior: bool
 
 
 class QwenImage2GenerateTurboRequest(TypedDict, total=False):
@@ -1118,6 +1125,7 @@ class QwenImage2ImageEditFrame(TypedDict, total=False):
     y: float
     w: float
     h: float
+    preserve_interior: bool
 
 
 class QwenImage2ImageRequest(TypedDict, total=False):

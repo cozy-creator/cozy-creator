@@ -465,6 +465,7 @@ fn node_weights<'a>(g: &OpGraph, n: &'a OpNode) -> AuthorResult<Vec<NodeWeight<'
             let d = match &n.op {
                 QkNormRope { head_dim, .. } => *head_dim,
                 GroupNorm { .. } | BatchNorm2d { .. } => in_dim(g, n, Some(1))?,
+                RmsNorm { streams, .. } => in_dim(g, n, None)? * streams,
                 _ => in_dim(g, n, None)?,
             };
             refs.into_iter()
@@ -663,6 +664,10 @@ mod tests {
         assert!(matches!(e, Err(AuthorError::WeightShapeMismatch { .. })));
         let e = derive(&[("1", &gf), ("2", &gi)]);
         assert!(matches!(e, Err(AuthorError::InvalidOp { .. })));
+
+        let of_two_streams = mk_res(&[("model", "norm.weight", &[16], Enc::F32)]);
+        let g = Net::record(&[("x", x)], &of_two_streams, |n, xs| n.rms_norm_with_weight("norm", "norm.weight", &[16], xs[0], 1e-6, false)).unwrap();
+        assert_eq!(derive(&[("g", &g)]).unwrap().weight("model", "norm.weight").unwrap().shape, [16]);
     }
 
     #[test]

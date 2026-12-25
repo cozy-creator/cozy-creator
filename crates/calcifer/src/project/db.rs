@@ -14,6 +14,7 @@ use api::{calcifer::project::VaultRenamed, error::{Error, Kind}};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, types::Value as Sql};
 use sha2::{Digest as _, Sha256};
 
+use crate::packages_store::PackagesStore;
 use super::{
     crdt,
     folder::{Asset, Ask, File, Lock, Measured, TOMBSTONE, Version, WalkFile},
@@ -153,6 +154,8 @@ pub(crate) struct Extra {
     pub answer: Option<(String, Said)>,
     /// `meta` rows set, or with none gone.
     pub meta: Vec<(String, Option<String>)>,
+    /// Whose tools mark which fields are prose (`crdt::Prose`).
+    pub packages: Option<Arc<PackagesStore>>,
 }
 
 /// A request's answer as its act says it: its status, and its JSON made at the revision and heads the act's commit leaves it at.
@@ -400,6 +403,7 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.pragma_update(None, "synchronous", synchronous).map_err(e)?;
     conn.pragma_update(None, "journal_mode", "WAL").map_err(e)?;
     conn.execute_batch(super::journal::UNSEEN_SCHEMA).map_err(e)?;
+    conn.execute_batch(super::journal::DRAFTS).map_err(e)?;
     conn.execute_batch(super::journal::PLACEMENTS).map_err(e)?;
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
     conn.execute_batch(super::journal::WORDS).map_err(e)?;
@@ -1020,6 +1024,7 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     let mut ops = doc.ops()?;
     ops.retain(|row| !extra.ops_gone.iter().any(|(uid, _)| uid == &row.uid) && !extra.ops.iter().any(|next| next.uid == row.uid));
     ops.extend(extra.ops.iter().cloned());
+    doc.packages = extra.packages.clone();
     doc.update_stored(before, after, &ops)?;
     if doc.doc.get_heads() != old_heads {
         // A fresh staged store's first populated document is its full baseline, not
