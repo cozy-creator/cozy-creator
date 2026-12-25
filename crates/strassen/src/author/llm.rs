@@ -7304,25 +7304,19 @@ fn keeps_latest<'r>(
     Ok(recorded.kept.iter().any(|k| k.keep == Keep::Latest))
 }
 
-fn publish_prefixes<'s, 'r: 's>(
+fn publish_prefix(
     host: &mut (dyn RequestHost + '_),
-    sessions: impl Iterator<Item = &'s Session<'r>>,
+    session: &Session<'_>,
     model: &'static Lm,
     config_digest: [u8; 32],
 ) -> AuthorResult<()> {
-    let authority_scope = host.authority_scope().map(str::to_owned);
-    let weights_rev = host.weights_revision();
-    let entries: Vec<_> = sessions
-        .filter(|s| s.reusable && s.consumed > 0)
-        .map(|s| {
-            let prefix = prefix_input(s, authority_scope.clone(), model, config_digest, weights_rev);
-            Ok((prefix, s.state.map(|t| Ok::<_, AuthorError>(t.handle_id()))?))
-        })
-        .collect::<AuthorResult<_>>()?;
-    if !entries.is_empty() {
-        host.llm_prefix_store(entries)?;
+    if !session.reusable || session.consumed == 0 {
+        return Ok(());
     }
-    Ok(())
+    let authority_scope = host.authority_scope().map(str::to_owned);
+    let prefix = prefix_input(session, authority_scope, model, config_digest, host.weights_revision());
+    let state = session.state.map(|t| Ok::<_, AuthorError>(t.handle_id()))?;
+    host.llm_prefix_store(vec![(prefix, state)])
 }
 
 fn prefix_input(
@@ -7461,9 +7455,10 @@ pub struct Room {
     pub target: usize,
 }
 
-/// The longest [`Room::target`], whatever the card has room for. A person shouldn't wait more than about half a minute until a chat
+/// The longest [`Room::target`], whatever the card has room for. A person shouldn't wait much more than half a minute until a chat
 /// is read again, as after a restart or another model's run. On an RTX 5090 that takes `qwen4-35b-a3b` 16 to 19 s with 101,000 tokens
-/// and 86 to 88 s with 194,000, and `qwen3.5-9b` 52 to 55 s with 200,000. Worked out between those, this many take 28 to 34 s.
+/// and 86 to 88 s with 194,000, and `qwen3.5-9b` 2.6 s with 18,000 and 52 to 55 s with 200,000. Worked out between those, this many
+/// take about 30 to 40 s.
 pub(crate) const LONGEST_CHAT: usize = 1 << 17;
 
 /// How long a conversation of `tokens` that `model` reads in `session` can get before it's refused.
@@ -7858,7 +7853,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         st: ActiveDecodeState<'_>,
         stop_reason: StopReason,
         out_events: &mut VecDeque<TextDelta>,
-        staged_prefixes: &[Session<'r>],
     ) -> AuthorResult<Generated> {
         let (text, parts) = st.stream_acc.finish(host, out_events);
         let end_us = st.gen_t0.elapsed().as_micros() as u64;
@@ -7877,8 +7871,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
             decode_steps: st.decode_steps,
         });
 
-        // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
-        // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
+        // An answer that its grammar refuses leaves nothing of what it said in the cache.
         if let Some(rules) = rules.filter(|_| stop_reason != StopReason::Cancelled) {
             rules.check(&text, || {
                 let (written, said) = (st.generated_tokens.len(), session.history.len());
@@ -7889,12 +7882,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         // state taken after one can never be resumed: the point before the answer is the one to keep.
         let resumable =
             !session.state.target.recurrent() || session.history.turn_boundaries().is_empty();
-        publish_prefixes(
-            host,
-            staged_prefixes.iter().chain(resumable.then_some(session)),
-            model,
-            st.config_digest,
-        )?;
+        if resumable {
+            publish_prefix(host, session, model, st.config_digest)?;
+        }
 
         Ok(Generated {
             usage: Usage {
@@ -8165,7 +8155,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let prefill_tokens = (full_n - cached_len) as u64;
                     let pinned_evicted_before = host.backend_residency_counters().1;
                     let prefill_t0 = Instant::now();
-                    let mut staged_prefixes = Vec::with_capacity(checkpoint_ends.len());
                     if drafting {
                         host.maybe_inject_speculative_repair_fault("draft_rows_oom")?;
                     }
@@ -8241,8 +8230,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                         next_logits = read.logits;
                         if end == room && end < full_n {
-                            // Hold the boundary privately through suffix execution and validation.
-                            staged_prefixes.push(self.session.shared_state());
+                            // Saved before the rest is read, so that the copy it's read in is the only state it has to have on
+                            // the card. These rows are the prompt's own, and right whatever fails after them.
+                            publish_prefix(host, self.session, model, config_digest)?;
                         }
                     }
                     let next_logits = next_logits.ok_or_else(|| AuthorError::InvalidOp {
@@ -8324,11 +8314,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             st,
                             StopReason::MaxTokens,
                             out_events,
-                            &staged_prefixes,
                         )?;
                         return Ok(Some(out));
                     }
-                    publish_prefixes(host, staged_prefixes.iter(), model, config_digest)?;
                     self.phase = GeneratePhase::Decoding(Box::new(st));
                     Ok(None)
                     };
@@ -9195,7 +9183,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         *st,
                         stop_reason,
                         out_events,
-                        &[],
                     )),
                     Ok(None) => {
                         if switch_to_lockstep {
