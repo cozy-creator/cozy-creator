@@ -49,6 +49,8 @@ pub enum ExecError {
         requested_bytes: u64,
         available_bytes: u64,
     },
+    #[error("{context} needs {requested_bytes} B of page-locked RAM; {used_bytes} of {limit_bytes} B are in use")]
+    OutOfPinnedRam { context: String, requested_bytes: usize, used_bytes: usize, limit_bytes: usize },
     #[error("unplanned allocation during Ready->Running window: {count} allocation(s) detected")]
     UnplannedAllocation { count: u64 },
     #[error("missing graph input value {0}")]
@@ -465,7 +467,8 @@ pub trait ExecBackend {
     /// Makes room for what `plan` lacked and for the weights it still has to load; more than 0 if anything left, so that
     /// it is tried again. The kept graphs go first, alone: a step down would drop them too. Then the longest idle
     /// tensors, none of them `in_use`, move to host memory: they cost one copy when next read, weights a read of their
-    /// file. Last, weights leave that the plan doesn't read. `peak` is the plan's with its outputs, `_lacked` what an
+    /// file. Last, weights leave that the plan doesn't read, or only those `of_other_models`, which it reads nothing of,
+    /// and then no tensor of the running request either. `peak` is the plan's with its outputs, `_lacked` what an
     /// allocation asked for and what it could have had (0: not known). No tensor and no weight leaves for a plan that is
     /// past the hard limit by itself.
     fn release_idle(
@@ -475,6 +478,7 @@ pub trait ExecBackend {
         _peak: u64,
         _lacked: (u64, u64),
         _in_use: &BTreeSet<u64>,
+        _of_other_models: bool,
     ) -> u64 {
         0
     }
@@ -1128,6 +1132,9 @@ pub struct StepDownReceipt {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OomStepDownRunner {
     pub allow_graph_capture: bool,
+    /// Only the first plan runs, and if it lacks memory the model's weights stay: the caller has something to give up
+    /// before them.
+    pub first_plan_only: bool,
 }
 
 impl OomStepDownRunner {
@@ -1136,6 +1143,7 @@ impl OomStepDownRunner {
     pub const fn new() -> Self {
         Self {
             allow_graph_capture: false,
+            first_plan_only: false,
         }
     }
 
@@ -1143,6 +1151,11 @@ impl OomStepDownRunner {
     #[inline]
     pub const fn with_graph_capture(mut self, allow_graph_capture: bool) -> Self {
         self.allow_graph_capture = allow_graph_capture;
+        self
+    }
+
+    pub const fn with_first_plan_only(mut self, first_plan_only: bool) -> Self {
+        self.first_plan_only = first_plan_only;
         self
     }
 
@@ -1203,7 +1216,7 @@ impl OomStepDownRunner {
             .iter()
             .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
             .collect();
-        let (out, receipt) = Self::run_inner(
+        let (out, receipt) = self.run_inner(
             graph,
             ladder,
             start_tier,
@@ -1276,7 +1289,7 @@ impl OomStepDownRunner {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
-        Self::run_inner(
+        self.run_inner(
             graph,
             ladder,
             start_tier,
@@ -1290,6 +1303,7 @@ impl OomStepDownRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn run_inner<B: ExecBackend>(
+        &self,
         graph: &OpGraph,
         ladder: &PlanLadder,
         start_tier: usize,
@@ -1329,7 +1343,7 @@ impl OomStepDownRunner {
                     matches!(binding, ExecOutputBinding::Device).then_some(*id)
                 });
                 let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
-                let freed = backend.release_idle(graph, plan, peak, lacked, &in_use);
+                let freed = backend.release_idle(graph, plan, peak, lacked, &in_use, self.first_plan_only);
                 if freed > 0 {
                     backend.drain_ephemeral_keep_pinned();
                 }
@@ -1377,10 +1391,13 @@ impl OomStepDownRunner {
                         peak_total_vram_bytes: plan.peak_total_vram_bytes,
                         outcome: StepDownOutcome::OutOfMemory { reason },
                     });
-                    if emptied || tier_index == last_tier {
+                    if emptied || tier_index == last_tier && !self.first_plan_only {
                         backend.drain_and_release_ephemeral();
                     } else {
                         backend.drain_ephemeral_keep_pinned();
+                    }
+                    if self.first_plan_only {
+                        break;
                     }
                 }
                 Err(non_oom) => {

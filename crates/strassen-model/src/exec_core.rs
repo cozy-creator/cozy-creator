@@ -77,7 +77,7 @@ impl ResidencyAtomics {
             Ordering::Release,
         );
         self.host_ram_tier_in_use.store(
-            sess.tensor_store().host_ram_tier_bytes() > 0,
+            sess.tensor_store().host_ram_tier_bytes() > 0 || sess.backend().keeps_experts_in_ram(),
             Ordering::Release,
         );
     }
@@ -720,10 +720,11 @@ impl ExecHostCore {
     }
 
     /// Whether this host keeps anything in host RAM besides GPU residency (`cr-514`):
-    /// offloaded chat prefix state, mounted LoRA adapters, or baked adapter weights.
+    /// offloaded chat prefix state, the experts of a mixture, mounted LoRA adapters, or baked adapter weights.
     pub fn keeps_host_ram(&self) -> bool {
         let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         session.tensor_store().host_ram_tier_bytes() > 0
+            || session.backend().keeps_experts_in_ram()
             || !self.store.adapter_names().is_empty()
             || self.baked_cache.stats().current_bytes > 0
     }

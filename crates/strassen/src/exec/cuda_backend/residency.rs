@@ -80,6 +80,14 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         self.entries.keys().any(|k| pred(k))
     }
 
+    /// Bytes of the weights that `plan` doesn't name, of the models it reads.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(super) fn bytes_beside<W>(&self, plan: &BTreeMap<WeightKey, W>) -> u64 {
+        let slots: BTreeSet<&str> = plan.keys().map(|(slot, _)| slot.as_str()).collect();
+        let beside = self.entries.iter().filter(|(key, _)| slots.contains(key.0.as_str()) && !plan.contains_key(*key));
+        beside.map(|(_, e)| e.bytes).sum()
+    }
+
     pub(super) fn insert(&mut self, key: WeightKey, buf: V, bytes: u64) {
         if self.entries.contains_key(&key) {
             self.retain(|old| old != &key);
@@ -430,15 +438,17 @@ mod tests {
         assert!(victims.contains(&wkey("q")) && victims.contains(&wkey("k")));
         // One that is still read keeps its whole slab.
         assert_eq!(cache.idle_victims(u64::MAX, |key| key.1 == "k"), BTreeSet::from([wkey("cold"), wkey("v")]));
+        cache.insert(("another model".to_owned(), "k".to_owned()), Arc::new(()), 64);
+        assert_eq!(cache.bytes_beside(&BTreeMap::from([(wkey("k"), ())])), 3 + 4 + 2);
     }
 
-    /// Three layers with a weight of `width` squared each, called `name`.0 to `name`.2, their plans and an input.
-    fn three_layers(name: &str, width: usize) -> (OpGraph, PlanLadder, BTreeMap<ValId, Vec<u8>>) {
+    /// Three layers with a weight of `width` squared each, `slot`'s `name`.0 to `name`.2, their plans and an input.
+    fn three_layers(slot: &str, name: &str, width: usize) -> (OpGraph, PlanLadder, BTreeMap<ValId, Vec<u8>>) {
         let mut gb = GraphBuilder::new();
         let mut x = gb.input("x", TensorDesc::contiguous([4, width], DType::F32));
         for b in 0..3 {
             let block = gb.block_enter(format!("block {b}"));
-            let w = WeightRef::new("model", format!("{name}.{b}"), 4 * (width * width) as u64, WeightEncoding::F32);
+            let w = WeightRef::new(slot, format!("{name}.{b}"), 4 * (width * width) as u64, WeightEncoding::F32);
             x = gb.linear(format!("linear {b}"), x, width, width, w, None, PrecisionReq::exact_dense());
             gb.block_exit(block);
         }
@@ -462,14 +472,15 @@ mod tests {
         be.set_retain_pinned_within_budget(true);
         for (name, b) in ["a", "b"].into_iter().flat_map(|name| (0..3).map(move |b| (name, b))) {
             be.insert_weight_f32("model", format!("{name}.{b}"), &vec![1.0; 256]);
+            be.insert_weight_f32("other", format!("{name}.{b}"), &vec![1.0; 256]);
         }
-        let (ga, la, ia) = three_layers("a", 16);
-        let (gb, lb, ib) = three_layers("b", 16);
+        let (ga, la, ia) = three_layers("model", "a", 16);
+        let (gb, lb, ib) = three_layers("model", "b", 16);
         OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
         // An error names one allocation. Room is made for all weights that the plan still has to load.
         let (whole, none) = (&lb.plans[0], BTreeSet::new());
         let peak = whole.peak_total_vram_bytes;
-        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &none), 3 * 1024);
+        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &none, false), 3 * 1024);
         OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
         OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
         assert_eq!(be.resident_pinned_weight_count(), 6);
@@ -477,7 +488,7 @@ mod tests {
         // Against a limit that the tensors in use pass by themselves no weight helps.
         let used = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap();
         be.config.oom_limit_bytes = Some(peak);
-        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &BTreeSet::from([used.id()])), 0);
+        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &BTreeSet::from([used.id()]), false), 0);
         be.config.oom_limit_bytes = None;
         be.release_tensor(&used).unwrap();
 
@@ -497,6 +508,35 @@ mod tests {
         assert_eq!(receipt.step_downs, 1);
         assert_eq!(be.resident_pinned_weight_count(), lb.plans[1].resident_weights(&gb).count());
         assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
+
+        // If the caller can give up something before weights, only those of other models leave, and no lower tier runs.
+        be.set_retain_pinned_within_budget(true);
+        let (go, lo, io) = three_layers("other", "a", 16);
+        for (g, l, i) in [(&ga, &la, &ia), (&go, &lo, &io), (&gb, &lb, &ib)] {
+            OomStepDownRunner::run(g, l, &mut be, i).unwrap();
+        }
+        assert_eq!(be.resident_pinned_weight_count(), 9);
+        let runner = OomStepDownRunner::new().with_first_plan_only(true);
+        let kept = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap();
+        be.running = BTreeSet::from([kept.id()]);
+        while be.resident_pinned_weight_count() > 6 {
+            let before = be.resident_pinned_weight_count();
+            be.inject_oom_once_at_node = Some(gb.blocks[2].enter_node);
+            runner.run_host(&gb, &lb, &mut be, &ib).unwrap();
+            assert!(be.resident_pinned_weight_count() < before);
+        }
+        be.inject_oom_once_at_node = Some(gb.blocks[2].enter_node);
+        let failed = runner.run_host(&gb, &lb, &mut be, &ib);
+        assert!(matches!(failed, Err(ExecError::LadderExhausted { attempted: 1, .. })));
+        assert_eq!(be.resident_pinned_weight_count(), 6);
+        assert!(!be.tensor_store.is_in_host_ram_tier(&kept).unwrap(), "what the request keeps stays too");
+        // Nor does it leave before the step, while the caller can give up something else.
+        be.config.oom_limit_bytes = Some(peak + 32);
+        be.enforce_persistent_host_ram_tier(peak, 0, &none).unwrap();
+        assert!(!be.tensor_store.is_in_host_ram_tier(&kept).unwrap());
+        be.running.clear();
+        be.enforce_persistent_host_ram_tier(peak, 0, &none).unwrap();
+        assert!(be.tensor_store.is_in_host_ram_tier(&kept).unwrap());
     }
 
     #[test]
@@ -509,7 +549,7 @@ mod tests {
             for b in 0..3 {
                 be.insert_weight_f32("model", format!("{name}.{b}"), &vec![0.001; 1 << 20]);
             }
-            let (graph, mut ladder, inputs) = three_layers(name, 1 << 10);
+            let (graph, mut ladder, inputs) = three_layers("model", name, 1 << 10);
             (graph, ladder.plans.remove(0), inputs)
         });
         let state = be.import_tensor(TensorDesc::contiguous([1, 1 << 20], DType::F32), &vec![0; WEIGHT as usize]).unwrap();

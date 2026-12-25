@@ -1373,6 +1373,26 @@ pub fn compile_plan_ladder_prepared_with_policy(
     plan_residency_ladder_with_policy(graph, &arena, hw_budget, policy)
 }
 
+/// The arena, the quantized activations, the decode scratch and the outputs of a step of `graph`, with all its weights
+/// on the card, whichever of `ladder`'s plans runs.
+pub(crate) fn resident_step_bytes(graph: &OpGraph, ladder: &PlanLadder) -> Result<[u64; 4], PlanError> {
+    let Some(plan) = ladder.plans.first() else { return Ok([0; 4]) };
+    let mut outputs = 0;
+    for value in graph.unique_outputs() {
+        // Small buffers share a page, in sizes that are powers of two.
+        outputs += match graph.value_desc(value).and_then(|desc| desc.byte_len().ok()).unwrap_or(0) {
+            small @ 0..=0x10_0000 => small.next_power_of_two(),
+            large => round_vmm_window(large)?,
+        };
+    }
+    Ok([
+        plan.arena.vmm_window_bytes,
+        round_vmm_window(required_quant_act_scratch_bytes(graph, &plan.arena))?,
+        round_vmm_window(full_resident_decode_scratch(graph, &plan.arena).total_bytes())?,
+        outputs,
+    ])
+}
+
 /// Policy controls bounding the residency ladder search space (`#5259` MF6c).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanSearchPolicy {
@@ -1431,6 +1451,18 @@ pub fn plan_residency_ladder_with_policy(
             graph.nodes.len()
         )));
     }
+    // Expert slots only make sense where they stay; with less memory a graph gets fewer of them.
+    let policy = if graph.expert_weights().any(|(_, _, slots)| slots.is_some()) {
+        PlanSearchPolicy {
+            allow_partial_resident_pin: false,
+            allow_double_buffered: false,
+            allow_single_slot: false,
+            allow_activation_striped: false,
+            ..policy
+        }
+    } else {
+        policy
+    };
 
     let cap = hw_budget.effective_cap_bytes();
     let pinned_non_block_vmm = round_vmm_window(graph.pinned_weight_bytes)?;
@@ -2982,5 +3014,29 @@ mod host_ram_tier_tests {
         let fit = plan_persistent_tensor_host_ram_tier(2 * GIB, 256 << 20, 2 * GIB, 6 * GIB);
         assert_eq!(fit.bytes_to_move_to_host_ram, 0);
         assert_eq!(fit.remaining_persistent_vram_budget, 6 * GIB - 2 * GIB - (256 << 20));
+    }
+
+    #[test]
+    fn a_step_takes_room_for_what_it_leaves() {
+        use crate::exec::graph::{DType, GraphBuilder, PrecisionReq, TensorDesc, WeightEncoding, WeightRef};
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous([3 << 14, 16], DType::F32));
+        for (name, columns) in [("wide", 16), ("narrow", 1)] {
+            let w = WeightRef::new("model", name, 16 * columns as u64 * 4, WeightEncoding::F32);
+            let y = gb.linear(name, x, 16, columns, w, None, PrecisionReq::exact_dense());
+            gb.mark_output(y);
+        }
+        let g = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
+        let [arena, .., outputs] = resident_step_bytes(&g, &ladder).unwrap();
+        assert_eq!(arena, ladder.plans[0].arena.vmm_window_bytes);
+        assert_eq!(outputs, (4 << 20) + (256 << 10), "3 MiB in whole pages, and 192 KiB in a shared one");
     }
 }
