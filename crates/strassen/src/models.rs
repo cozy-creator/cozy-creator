@@ -1,9 +1,9 @@
-//! Model architecture contract (`DitArchitecture`) and shared geometry/grouping types for
-//! Cozy's zero-Python Rust inference stack (`strassen::models`).
+//! Shared denoising geometry and weight-group residency types for Cozy's zero-Python Rust
+//! inference stack (`strassen::models`).
 //!
-//! `crates/strassen` stays 100% model-agnostic (like `libtorch`). Individual flagship topologies
-//! (`flux-2`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`, `sdxl`) live in `crates/models/*` and
-//! implement [`DitArchitecture`] without introducing any circular dependency into `strassen`.
+//! `crates/strassen` stays 100% model-agnostic (like `libtorch`). All model checkpoints carry
+//! explicit `cozytensors/2` `arch` tags, typed `config` JSON, and pack-time `GroupMeta` tables,
+//! eliminating the legacy `DitArchitecture` trait (`tfs-324` Phase 3).
 
 use serde::{Deserialize, Serialize};
 
@@ -122,41 +122,4 @@ pub enum BlockGroupKind {
     /// One DiT / transformer / UNet block mapped into its own stable-VA `varena` `Region` and
     /// executed by its own `CUgraphExec` (`graph_block[i]`).
     StreamedBlock,
-}
-
-/// Exact expected tensor declaration for checkpoint validation against `cozytensors/1`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExpectedTensor {
-    pub key: String,
-    pub shape: Vec<u64>,
-    /// Whether quantized lanes (`int8.convrot`, `fp8.rowwise`, `nvfp4`) may encode this tensor.
-    pub quantizable: bool,
-    /// Optional tensors (e.g., `guidance_embedder` absent on FLUX.2 Klein).
-    pub optional: bool,
-}
-
-/// Logical grouping of tensors into a `varena` `Region`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlockGroupSpec {
-    pub name: String,
-    pub kind: BlockGroupKind,
-    pub tensor_keys: Vec<String>,
-    /// Stage-scoped group mapped only during a transient stage
-    /// (e.g. hoisted `adaln_proj`, vision encoder, VAE) and evicted immediately afterward — NOT
-    /// permanently pinned during the denoise loop.
-    #[serde(default)]
-    pub stage_only: bool,
-}
-
-/// Architecture contract implemented by each flagship model crate under `crates/models/*`.
-pub trait DitArchitecture: Send + Sync {
-    /// Canonical model family identifier slug (e.g. `"flux2"`, `"minimax-h3"`, `"sdxl"`).
-    fn family(&self) -> &'static str;
-    fn variant_name(&self) -> String;
-    /// Primary denoiser component name in `cozytensors` (`"transformer"` for DiTs, `"unet"` for SDXL).
-    fn component_name(&self) -> &'static str;
-    /// Every expected tensor key and exact logical shape in `component_name()`.
-    fn expected_tensors(&self) -> Vec<ExpectedTensor>;
-    /// Partition of tensors into pinned shared regions and streamed per-block `CUgraphExec` units.
-    fn block_groups(&self) -> Vec<BlockGroupSpec>;
 }

@@ -16,39 +16,24 @@ use serde_json::Value as Json;
 use crate::format::{is_valid_arch, Component, Config, GGUF_VALUES};
 use crate::store::{Error, Result};
 
-// `cozy.*` architecture tags. The namespace is open: anybody's `<namespace>/<major>` is a tag too (`alice/my_dit/1`).
-pub(crate) const COZY_ARCH_FLUX3_KLEIN_DIT: &str = "cozy.flux_3_klein.dit/1";
-pub(crate) const COZY_ARCH_QWEN_IMAGE_2_DIT: &str = "cozy.qwen_image_2.dit/1";
-pub(crate) const COZY_ARCH_MINIMAX_H3_DIT: &str = "cozy.minimax_h3.dit/1";
-pub(crate) const COZY_ARCH_MINIMAX_H3_IMAGE_DIT: &str = "cozy.minimax_h3_image.dit/1";
-pub(crate) const COZY_ARCH_P_H3_IMAGE_DIT: &str = "cozy.p_h3_image.dit/1";
-pub(crate) const COZY_ARCH_P_H3_TEXT_CONNECTOR: &str = "cozy.p_h3_image.text_connector/1";
-pub(crate) const COZY_ARCH_MINIMAX_H3_VIDEO_VAE: &str = "cozy.minimax_h3.video_vae/1";
-pub(crate) const COZY_ARCH_MINIMAX_H3_VAE_ENCODER: &str = "cozy.minimax_h3.vae_encoder/1";
-pub(crate) const COZY_ARCH_MINIMAX_H3_AUDIO_VAE: &str = "cozy.minimax_h3.audio_vae/1";
-pub(crate) const COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER: &str = "cozy.minimax_h3.latent_upscaler/1";
-pub(crate) const COZY_ARCH_AUTOENCODER_KL: &str = "cozy.autoencoder_kl.vae/1";
-pub(crate) const COZY_ARCH_BIREFNET: &str = "cozy.birefnet/1";
-pub(crate) const COZY_ARCH_RELAYVSR_WAN: &str = "cozy.relayvsr.wan/1";
-pub(crate) const COZY_ARCH_RELAYVSR_FLASH: &str = "cozy.relayvsr.flash/1";
-pub(crate) const COZY_ARCH_SEEDVR2_DIT: &str = "cozy.seedvr2.dit/1";
-pub(crate) const COZY_ARCH_SEEDVR2_VAE: &str = "cozy.seedvr2.vae/1";
-pub(crate) const COZY_ARCH_SEEDVR2_CONDITIONING: &str = "cozy.seedvr2.conditioning/1";
-pub(crate) const COZY_ARCH_QWEN3_LM: &str = "cozy.qwen3.lm/1";
-pub(crate) const COZY_ARCH_QWEN3_VL_LM: &str = "cozy.qwen3_vl.lm/1";
-pub(crate) const COZY_ARCH_QWEN3_VL_VISION: &str = "cozy.qwen3_vl.vision/1";
-pub(crate) const COZY_ARCH_QWEN3_5_LM: &str = "cozy.qwen3_5.lm/1";
-pub(crate) const COZY_ARCH_QWEN4_LM: &str = "cozy.qwen4.lm/1";
-pub(crate) const COZY_ARCH_LORA: &str = "cozy.lora/1";
+// `cozy.*` architecture tags (single source of truth in `cozytensors::format` via `crate::format`).
+// The namespace is open: anybody's `<namespace>/<major>` is a tag too (`alice/my_dit/1`).
+pub(crate) use crate::format::{
+    COZY_ARCH_AUTOENCODER_KL, COZY_ARCH_BIREFNET, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_LORA,
+    COZY_ARCH_METADATA, COZY_ARCH_MINIMAX_H3_AUDIO_VAE, COZY_ARCH_MINIMAX_H3_DIT,
+    COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER,
+    COZY_ARCH_MINIMAX_H3_VAE_ENCODER, COZY_ARCH_MINIMAX_H3_VIDEO_VAE, COZY_ARCH_PROCESSOR,
+    COZY_ARCH_P_H3_IMAGE_DIT, COZY_ARCH_P_H3_TEXT_CONNECTOR, COZY_ARCH_QWEN3_5_LM,
+    COZY_ARCH_QWEN3_LM, COZY_ARCH_QWEN3_VL_LM, COZY_ARCH_QWEN3_VL_VISION, COZY_ARCH_QWEN4_LM,
+    COZY_ARCH_QWEN_IMAGE_2_DIT, COZY_ARCH_RELAYVSR_FLASH, COZY_ARCH_RELAYVSR_WAN,
+    COZY_ARCH_SCHEDULER, COZY_ARCH_SEEDVR2_CONDITIONING, COZY_ARCH_SEEDVR2_DIT,
+    COZY_ARCH_SEEDVR2_VAE, COZY_ARCH_TOKENIZER,
+};
 pub(crate) const COZY_ARCH_LOKR: &str = "cozy.lokr/1";
 pub(crate) const COZY_ARCH_HIDREAM_O1: &str = "cozy.hidream_o1.mm/1";
 pub(crate) const COZY_ARCH_HUNYUAN_IMAGE_3: &str = "cozy.hunyuan_image_3.mm/1";
 /// A model nothing here knows, stored as its source has it.
 pub(crate) const COZY_ARCH_UNRECOGNIZED: &str = "cozy.unrecognized/1";
-pub(crate) const COZY_ARCH_TOKENIZER: &str = "cozy.tokenizer/1";
-pub(crate) const COZY_ARCH_SCHEDULER: &str = "cozy.scheduler/1";
-pub(crate) const COZY_ARCH_PROCESSOR: &str = "cozy.processor/1";
-pub(crate) const COZY_ARCH_METADATA: &str = "cozy.metadata/1";
 
 pub(crate) fn bad(detail: impl Into<String>) -> Error {
     crate::format::Error::Invalid(detail.into()).into()

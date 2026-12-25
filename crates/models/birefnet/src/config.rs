@@ -598,6 +598,51 @@ impl BiRefNetConfig {
             .collect())
     }
 
+    /// Deserialize and validate [`BiRefNetConfig`] directly from a `cozytensors/2` component's
+    /// canonical typed `config` JSON, auditing that every required eval tensor is present.
+    pub fn from_config(component: &tensorfs::format::Component) -> Result<Self> {
+        let cfg: Self = component.config_as().map_err(|e| {
+            Error::Config(format!(
+                "invalid BiRefNetConfig in cozytensors/2 component {:?}: {e}",
+                component.name
+            ))
+        })?;
+        cfg.validate()?;
+        let audit = cfg.audit_checkpoint_keys(component.tensors.iter().map(|t| t.key.as_str()))?;
+        if !audit.missing_required.is_empty() {
+            return Err(Error::Config(format!(
+                "birefnet checkpoint is missing {} required eval tensors (first: {:?})",
+                audit.missing_required.len(),
+                audit.missing_required.first()
+            )));
+        }
+        Ok(cfg)
+    }
+
+    /// Resolve [`BiRefNetConfig`] from a `cozytensors/2` [`Header`], refusing legacy
+    /// `cozytensors/1` headers loudly and verifying the component's canonical `arch` tag.
+    pub fn from_v2_header(
+        header: &tensorfs::format::Header,
+        component_name: &str,
+    ) -> Result<Self> {
+        if !header.is_v2() {
+            return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+        }
+        let comp = header.component(component_name).ok_or_else(|| {
+            Error::Weights(format!(
+                "birefnet checkpoint missing component {component_name:?}"
+            ))
+        })?;
+        if header.component_arch(component_name) != Some(tensorfs::format::COZY_ARCH_BIREFNET) {
+            return Err(Error::Weights(format!(
+                "component {component_name:?} has arch {:?}, expected {:?}",
+                header.component_arch(component_name),
+                tensorfs::format::COZY_ARCH_BIREFNET
+            )));
+        }
+        Self::from_config(comp)
+    }
+
     /// Audit a checkpoint's key list against this configuration's canonical eval weight specs.
     ///
     /// Accepts either bare keys (`"bb.patch_embed.proj.weight"`) or `"model."`-prefixed keys.
@@ -636,123 +681,4 @@ impl BiRefNetConfig {
             unexpected_keys,
         })
     }
-}
-
-/// Structural heuristic identifying a `BiRefNet` (`Swin-L + ASPPDeformable + BiRefNetDecoder`)
-/// component.
-pub fn looks_like_birefnet_component(component: &tensorfs::format::Component) -> bool {
-    let has = |bare: &str| {
-        let prefixed = format!("{COMPONENT_NAME}.{bare}");
-        component
-            .tensors
-            .iter()
-            .any(|t| t.key == bare || t.key == prefixed)
-    };
-    has("bb.patch_embed.proj.weight")
-        && has("decoder.conv_out1.0.weight")
-        && has("decoder.decoder_block4.conv_in.weight")
-}
-
-/// Infer [`BiRefNetConfig`] and tensor key prefix (`""` or `"model."`) from a `cozytensors/1`
-/// component, auditing checkpoint keys against the canonical eval manifest.
-pub fn infer_birefnet_config_from_component(
-    component: &tensorfs::format::Component,
-) -> Result<(BiRefNetConfig, String)> {
-    let mut shapes = std::collections::BTreeMap::new();
-    for t in &component.tensors {
-        shapes.insert(
-            t.key.clone(),
-            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
-        );
-    }
-    let key_prefix = if shapes.contains_key("bb.patch_embed.proj.weight") {
-        String::new()
-    } else if shapes.contains_key("model.bb.patch_embed.proj.weight") {
-        "model.".to_owned()
-    } else {
-        return Err(Error::Config(
-            "birefnet component is missing bb.patch_embed.proj.weight".into(),
-        ));
-    };
-    let get = |bare: &str| -> Option<&[usize]> {
-        if key_prefix.is_empty() {
-            shapes.get(bare).map(Vec::as_slice)
-        } else {
-            shapes
-                .get(&format!("{key_prefix}{bare}"))
-                .map(Vec::as_slice)
-        }
-    };
-
-    let mut cfg = BiRefNetConfig::canonical_swin_l();
-    if let Some(pe) = get("bb.patch_embed.proj.weight")
-        && pe.len() == 4
-    {
-        cfg.embed_dim = pe[0];
-        cfg.in_channels = pe[1];
-        cfg.patch_size = pe[2];
-    }
-    if let Some(fc1) = get("bb.layers.0.blocks.0.mlp.fc1.weight")
-        && fc1.len() == 2
-        && cfg.embed_dim > 0
-    {
-        cfg.mlp_ratio = (fc1[0] as f64) / (cfg.embed_dim as f64);
-    }
-    for stage in 0..4 {
-        let mut depth = 0usize;
-        while get(&format!("bb.layers.{stage}.blocks.{depth}.norm1.weight")).is_some() {
-            depth += 1;
-        }
-        if depth > 0 {
-            cfg.depths[stage] = depth;
-        }
-        if let Some(rpb) =
-            get(&format!("bb.layers.{stage}.blocks.0.attn.relative_position_bias_table"))
-            && rpb.len() == 2
-        {
-            cfg.num_heads[stage] = rpb[1];
-            if stage == 0 {
-                let side = rpb[0].isqrt();
-                if side * side == rpb[0] && side >= 1 && (side + 1).is_multiple_of(2) {
-                    cfg.window_size = side.div_ceil(2);
-                }
-            }
-        }
-    }
-    if let Some(dec4) = get("decoder.decoder_block4.conv_in.weight")
-        && dec4.len() == 4
-    {
-        cfg.dec_inter_channels = dec4[0];
-    }
-    if let Some(aspp) =
-        get("decoder.decoder_block4.dec_att.aspp1.atrous_conv.regular_conv.weight")
-        && aspp.len() == 4
-    {
-        cfg.aspp_mid_channels = aspp[0];
-    }
-    if let Some(ipt) = get("decoder.ipt_blk1.conv1.weight")
-        && ipt.len() == 4
-    {
-        cfg.ipt_inter_channels = ipt[0];
-    }
-    if let Some(gdt) = get("decoder.gdt_convs_4.0.weight")
-        && gdt.len() == 4
-    {
-        cfg.gdt_channels = gdt[0];
-    }
-    // Scale input_size for non-canonical tiny test checkpoints when embed_dim < 64.
-    if cfg.embed_dim < 64 {
-        cfg.input_size = 32;
-    }
-
-    cfg.validate()?;
-    let audit = cfg.audit_checkpoint_keys(component.tensors.iter().map(|t| t.key.as_str()))?;
-    if !audit.missing_required.is_empty() {
-        return Err(Error::Config(format!(
-            "birefnet checkpoint is missing {} required eval tensors (first: {:?})",
-            audit.missing_required.len(),
-            audit.missing_required.first()
-        )));
-    }
-    Ok((cfg, key_prefix))
 }

@@ -95,7 +95,8 @@ The machine builds its `GpuConfig` at start (`serve.rs`) from its GPUs and `conf
   its release. A new executor's GPU is logged as `{"event": "place"}` in the memory log.
 - Memory observations, ended executors and placements are lines of the store's
   `logs/memory.log` (rotated once past 4 MiB), machine log `memory`
-  (`cozy machine logs <name> memory`; `local` names this computer's). Each call's own memory is
+  (`cozy machine logs <name> memory`; `local` names this computer's). This log and the engine's
+  name a run only by the machine's own number (`machine_number` in `cozy run show <run> --json`). Each call's own memory is
   the run's `memory` measurements (`cozy run watch`): the executor's Varena memory peaks and `stats`
   (bytes paged in per model per step, evictions with rung and reason, activation peaks per
   shape, leftover), which verification reads as `measurements.memory.stats`.

@@ -637,6 +637,11 @@ where
         AuthorError::Strassen(e) => e,
         other => strassen::Error::Runtime(other.to_string()),
     };
+    if !checkpoint.header().is_v2() {
+        return Err(strassen::Error::Weights(
+            tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        ));
+    }
     let comp = checkpoint.header().component(component).ok_or_else(|| {
         strassen::Error::Weights(format!("checkpoint missing component {component:?}"))
     })?;
@@ -909,7 +914,25 @@ mod tests {
             ],
             ..Default::default()
         };
-        let header = Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+        let groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: obj.length,
+            },
+        )]);
+        let header = Header::new_v2(
+            vec![obj],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: comp,
+                arch: "cozy.test.overlay/1".into(),
+                groups,
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; 2],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
         let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
         let ck = Arc::new(store.checkpoint_by_digest(&id.sha256).unwrap());
 

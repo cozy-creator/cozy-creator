@@ -30,12 +30,14 @@ use strassen_model::{
     align_checkpoint_tensors_on_store, decode_staged_video_rgb8, emit_mp4_video,
     resolve_prepared_or, resolve_work_dir,
 };
-use tensorfs::format::Dtype as CozyDtype;
+use tensorfs::format::{
+    COZY_ARCH_RELAYVSR_FLASH, Dtype as CozyDtype, V2_REQUIRED_ERROR,
+};
 use tensorfs::store::Checkpoint;
 
 use crate::config::{
     FLASH_COMPONENT_NAME, FRAME_STRIDE, FlashVsrConfig, RelayVsrConfig, WAN_COMPONENT_NAME,
-    WanVsrConfig, looks_like_flash_vsr_component, looks_like_wan_vsr_component,
+    WanVsrConfig,
 };
 use crate::pipeline::{
     MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, UpscaleOptions, upscale_rgb_frames_streaming,
@@ -306,44 +308,48 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
 // Pure-Rust Typed Preparation, Weight Mounting & Declarative `TypedEntrypointPackage`
 // ============================================================================
 
-/// Locate the FlashVSR component across the primary checkpoint and optional companion checkpoints.
+/// Locate the `cozy.relayvsr.flash/1` component across the primary checkpoint and optional
+/// companion checkpoints (refusing legacy `cozytensors/1` headers loudly).
 pub fn resolve_relayvsr_flash_component(
     primary_checkpoint: &Arc<Checkpoint>,
     flash_vsr_checkpoint: Option<&Arc<Checkpoint>>,
     extra_checkpoints: &[Arc<Checkpoint>],
 ) -> ModelResult<(Arc<Checkpoint>, String)> {
-    let find_flash = |ck: &Arc<Checkpoint>| -> Option<String> {
-        if let Some(c) = ck.header().component(FLASH_COMPONENT_NAME)
-            && looks_like_flash_vsr_component(c)
-        {
-            return Some(c.name.clone());
+    let find_flash = |ck: &Arc<Checkpoint>| -> ModelResult<Option<String>> {
+        if !ck.header().is_v2() {
+            return Err(ModelError::Weights(V2_REQUIRED_ERROR.into()));
         }
-        ck.header()
+        if let Some(c) = ck.header().component(FLASH_COMPONENT_NAME)
+            && ck.header().component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_FLASH)
+        {
+            return Ok(Some(c.name.clone()));
+        }
+        Ok(ck
+            .header()
             .components()
             .iter()
-            .find(|c| looks_like_flash_vsr_component(c))
-            .map(|c| c.name.clone())
+            .find(|c| ck.header().component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_FLASH))
+            .map(|c| c.name.clone()))
     };
     if let Some(fck) = flash_vsr_checkpoint {
-        let name = find_flash(fck).ok_or_else(|| {
-            ModelError::Weights(
-                "relayvsr flash binding does not contain a valid `flash` (FlashVSR) component"
-                    .into(),
-            )
+        let name = find_flash(fck)?.ok_or_else(|| {
+            ModelError::Weights(format!(
+                "relayvsr flash binding does not contain a `{COZY_ARCH_RELAYVSR_FLASH}` component"
+            ))
         })?;
         return Ok((Arc::clone(fck), name));
     }
-    if let Some(name) = find_flash(primary_checkpoint) {
+    if let Some(name) = find_flash(primary_checkpoint)? {
         return Ok((Arc::clone(primary_checkpoint), name));
     }
     for ck in extra_checkpoints {
-        if let Some(name) = find_flash(ck) {
+        if let Some(name) = find_flash(ck)? {
             return Ok((Arc::clone(ck), name));
         }
     }
-    Err(ModelError::Weights(
-        "relayvsr is missing required companion `flash` (FlashVSR) component in Load.models".into(),
-    ))
+    Err(ModelError::Weights(format!(
+        "relayvsr is missing required companion `{COZY_ARCH_RELAYVSR_FLASH}` component in Load.models"
+    )))
 }
 
 /// Mount both `wan` (834-tensor `WanVSR`) and `flash` (200-tensor `FlashVSR`) checkpoint
@@ -361,25 +367,7 @@ pub fn mount_relayvsr_checkpoints(
         .ok_or_else(|| {
             ModelError::Weights("relayvsr requires a bound `model` checkpoint".into())
         })?;
-    let wan_comp_name = primary
-        .header()
-        .component(WAN_COMPONENT_NAME)
-        .filter(|c| looks_like_wan_vsr_component(c))
-        .or_else(|| {
-            primary
-                .header()
-                .components()
-                .iter()
-                .find(|c| looks_like_wan_vsr_component(c))
-        })
-        .map(|c| c.name.clone())
-        .ok_or_else(|| {
-            ModelError::Weights("relayvsr checkpoint missing `wan` (WanVSR) component".into())
-        })?;
-    let wan_comp = primary
-        .component(&wan_comp_name)
-        .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let wan_cfg = WanVsrConfig::from_component(wan_comp)?;
+    let (wan_comp_name, wan_cfg) = WanVsrConfig::from_v2_header(primary.header())?;
 
     let all_ckpts = slots.all_checkpoints();
     let (flash_ck, flash_comp_name) =
@@ -387,7 +375,7 @@ pub fn mount_relayvsr_checkpoints(
     let flash_comp = flash_ck
         .component(&flash_comp_name)
         .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let flash_cfg = FlashVsrConfig::from_component(flash_comp)?;
+    let flash_cfg = FlashVsrConfig::from_config(flash_comp)?;
 
     let cfg = RelayVsrConfig {
         wan: wan_cfg,
@@ -470,6 +458,9 @@ fn relayvsr_mount_plan(weights: &WeightSlots) -> ModelResult<EntrypointMountPlan
         .ok_or_else(|| {
             ModelError::Weights("relayvsr requires a bound `model` checkpoint".into())
         })?;
+    if !primary.header().is_v2() {
+        return Err(ModelError::Weights(V2_REQUIRED_ERROR.into()));
+    }
     let mut warm_key = WarmSessionKeySpec::new().with_primary_sha(primary.id().sha256.clone());
     let all_ckpts = weights.all_checkpoints();
     if let Ok((flash_ck, flash_comp_name)) =

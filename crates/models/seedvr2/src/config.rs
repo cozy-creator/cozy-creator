@@ -5,7 +5,9 @@
 use serde::{Deserialize, Serialize};
 use strassen::prelude::DType;
 use strassen::{Error, Result};
-use tensorfs::format::Component;
+use tensorfs::format::{
+    COZY_ARCH_SEEDVR2_DIT, COZY_ARCH_SEEDVR2_VAE, Component, Header, V2_REQUIRED_ERROR,
+};
 
 /// Canonical architecture identifier (`model` component config `architecture`).
 pub const ARCHITECTURE_NAME: &str = "SeedVR2-7B";
@@ -28,30 +30,6 @@ pub const SEEDVR2_FIXED_TIMESTEP: f64 = 1000.0;
 
 /// Maximum DiT 2×2 patch tokens restored together in one temporal piece (matches upstream `PIECE`).
 pub const SEEDVR2_DIT_MAX_PIECE_TOKENS: usize = 131_072;
-
-fn component_tensor_shape<'a>(component: &'a Component, key: &str) -> Option<&'a [u64]> {
-    component
-        .tensors
-        .iter()
-        .find(|t| t.key == key)
-        .map(|t| t.shape.as_slice())
-}
-
-fn count_indexed_prefix(component: &Component, prefix: &str) -> Option<usize> {
-    let mut max_idx: Option<usize> = None;
-    for t in &component.tensors {
-        let Some(rest) = t.key.strip_prefix(prefix) else {
-            continue;
-        };
-        let Some((idx_str, _)) = rest.split_once('.') else {
-            continue;
-        };
-        if let Ok(idx) = idx_str.parse::<usize>() {
-            max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
-        }
-    }
-    max_idx.map(|m| m + 1)
-}
 
 /// Configuration for `NaDiT` (SeedVR2 7B Native-Resolution Diffusion Transformer, 1128 tensors).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -267,71 +245,46 @@ impl SeedVr2DitConfig {
         Ok(specs)
     }
 
-    /// Infer [`SeedVr2DitConfig`] from a `tensorfs` `dit` component (and optional `conditioning`
-    /// component for `text_tokens`).
-    pub fn from_component(dit: &Component, cond: Option<&Component>) -> Result<Self> {
-        let shape_of = |key: &str, rank: usize| -> Result<&[u64]> {
-            let s = component_tensor_shape(dit, key)
-                .ok_or_else(|| Error::Weights(format!("SeedVR2 dit missing tensor {key:?}")))?;
-            if s.len() != rank {
-                return Err(Error::Weights(format!(
-                    "SeedVR2 dit tensor {key:?} expected rank {rank}, got shape {s:?}"
-                )));
-            }
-            Ok(s)
-        };
-        let vid_in = shape_of("vid_in.proj.weight", 2)?;
-        let txt_in = shape_of("txt_in.weight", 2)?;
-        let emb_in = shape_of("emb_in.proj_in.weight", 2)?;
-        let emb_out = shape_of("emb_in.proj_out.weight", 2)?;
-        let norm_q = shape_of("blocks.0.attn.norm_q.vid.weight", 1)?;
-        let mlp_in = shape_of("blocks.0.mlp.vid.proj_in.weight", 2)?;
-        let vid_out = shape_of("vid_out.proj.weight", 2)?;
-        let num_layers = count_indexed_prefix(dit, "blocks.")
-            .ok_or_else(|| Error::Weights("SeedVR2 dit missing blocks.<i/> tensors".into()))?;
-
-        let vid_dim = vid_in[0] as usize;
-        let head_dim = norm_q[0] as usize;
-        let patch_area = 4usize; // patch_size = [1, 2, 2]
-        if !(vid_in[1] as usize).is_multiple_of(patch_area)
-            || !(vid_out[0] as usize).is_multiple_of(patch_area)
-        {
-            return Err(Error::Weights(format!(
-                "SeedVR2 dit patch dims not divisible by {patch_area}: vid_in={vid_in:?}, vid_out={vid_out:?}"
+    /// Deserialize and validate [`SeedVr2DitConfig`] from a `cozytensors/2` component's canonical
+    /// `config` map (`arch == cozy.seedvr2.dit/1`).
+    pub fn from_config(dit: &Component) -> Result<Self> {
+        if dit.config.is_empty() {
+            return Err(Error::Config(format!(
+                "SeedVR2 dit component '{}' has empty config; {V2_REQUIRED_ERROR}",
+                dit.name
             )));
         }
-        if vid_dim == 0 || !(mlp_in[0] as usize).is_multiple_of(vid_dim) {
-            return Err(Error::Weights(format!(
-                "SeedVR2 dit mlp_in {mlp_in:?} not divisible by vid_dim {vid_dim}"
-            )));
-        }
-        let heads = vid_dim / head_dim.max(1);
-        let vid_in_channels = (vid_in[1] as usize) / patch_area;
-        let vid_out_channels = (vid_out[0] as usize) / patch_area;
-        let rope_freq_count = component_tensor_shape(dit, "blocks.0.attn.rope.rope.freqs")
-            .and_then(|s| s.first().copied())
-            .map_or((head_dim / 2) / 6, |v| v as usize);
-        let text_tokens = cond
-            .and_then(|c| component_tensor_shape(c, "positive"))
-            .and_then(|s| s.first().copied())
-            .map_or(58, |v| v as usize);
-
-        let mut cfg = Self::canonical();
-        cfg.vid_in_channels = vid_in_channels;
-        cfg.vid_out_channels = vid_out_channels;
-        cfg.vid_dim = vid_dim;
-        cfg.txt_in_dim = txt_in[1] as usize;
-        cfg.txt_dim = txt_in[0] as usize;
-        cfg.sinusoidal_dim = emb_in[1] as usize;
-        cfg.emb_dim = emb_out[0] as usize;
-        cfg.heads = heads;
-        cfg.head_dim = head_dim;
-        cfg.expand_ratio = (mlp_in[0] as usize) / vid_dim.max(1);
-        cfg.num_layers = num_layers;
-        cfg.rope_freq_count = rope_freq_count;
-        cfg.text_tokens = text_tokens;
+        let cfg: Self = serde_json::from_value(serde_json::Value::Object(dit.config.clone()))
+            .map_err(|e| {
+                Error::Config(format!(
+                    "parse SeedVr2DitConfig from component '{}': {e}",
+                    dit.name
+                ))
+            })?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Locate the `cozy.seedvr2.dit/1` component in a `cozytensors/2` header and parse its config.
+    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
+        if !header.is_v2() {
+            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
+        }
+        let comp = header
+            .component(DIT_COMPONENT_NAME)
+            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_SEEDVR2_DIT))
+            .or_else(|| {
+                header
+                    .components()
+                    .iter()
+                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_SEEDVR2_DIT))
+            })
+            .ok_or_else(|| {
+                Error::Weights(format!(
+                    "checkpoint has no `{COZY_ARCH_SEEDVR2_DIT}` component"
+                ))
+            })?;
+        Ok((comp.name.clone(), Self::from_config(comp)?))
     }
 }
 
@@ -567,42 +520,46 @@ impl SeedVr2VaeConfig {
         Ok(specs)
     }
 
-    pub fn from_component(vae: &Component) -> Result<Self> {
-        let shape_of = |key: &str, rank: usize| -> Result<&[u64]> {
-            let s = component_tensor_shape(vae, key)
-                .ok_or_else(|| Error::Weights(format!("SeedVR2 vae missing tensor {key:?}")))?;
-            if s.len() != rank {
-                return Err(Error::Weights(format!(
-                    "SeedVR2 vae tensor {key:?} expected rank {rank}, got shape {s:?}"
-                )));
-            }
-            Ok(s)
-        };
-        let enc_in = shape_of("encoder.conv_in.weight", 5)?;
-        let enc_out = shape_of("encoder.conv_out.weight", 5)?;
-        let dec_in = shape_of("decoder.conv_in.weight", 5)?;
-        let dec_out = shape_of("decoder.conv_out.weight", 5)?;
-        let mut block_out_channels = [128usize; 4];
-        for (i, slot) in block_out_channels.iter_mut().enumerate() {
-            let w = shape_of(&format!("encoder.down_blocks.{i}.resnets.0.conv1.weight"), 5)?;
-            *slot = w[0] as usize;
-        }
-        let layers_per_block =
-            count_indexed_prefix(vae, "encoder.down_blocks.0.resnets.").unwrap_or(2);
-        let mut cfg = Self::canonical();
-        cfg.in_channels = enc_in[1] as usize;
-        cfg.out_channels = dec_out[0] as usize;
-        cfg.latent_channels = dec_in[1] as usize;
-        if enc_out[0] as usize != 2 * cfg.latent_channels {
+    /// Deserialize and validate [`SeedVr2VaeConfig`] from a `cozytensors/2` component's canonical
+    /// `config` map (`arch == cozy.seedvr2.vae/1`).
+    pub fn from_config(vae: &Component) -> Result<Self> {
+        if vae.config.is_empty() {
             return Err(Error::Config(format!(
-                "SeedVR2 vae encoder.conv_out {} != 2 * latent_channels {}",
-                enc_out[0], cfg.latent_channels
+                "SeedVR2 vae component '{}' has empty config; {V2_REQUIRED_ERROR}",
+                vae.name
             )));
         }
-        cfg.block_out_channels = block_out_channels;
-        cfg.layers_per_block = layers_per_block;
+        let cfg: Self = serde_json::from_value(serde_json::Value::Object(vae.config.clone()))
+            .map_err(|e| {
+                Error::Config(format!(
+                    "parse SeedVr2VaeConfig from component '{}': {e}",
+                    vae.name
+                ))
+            })?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Locate the `cozy.seedvr2.vae/1` component in a `cozytensors/2` header and parse its config.
+    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
+        if !header.is_v2() {
+            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
+        }
+        let comp = header
+            .component(VAE_COMPONENT_NAME)
+            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_SEEDVR2_VAE))
+            .or_else(|| {
+                header
+                    .components()
+                    .iter()
+                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_SEEDVR2_VAE))
+            })
+            .ok_or_else(|| {
+                Error::Weights(format!(
+                    "checkpoint has no `{COZY_ARCH_SEEDVR2_VAE}` component"
+                ))
+            })?;
+        Ok((comp.name.clone(), Self::from_config(comp)?))
     }
 }
 
@@ -639,27 +596,4 @@ impl SeedVr2Config {
         }
         Ok(())
     }
-}
-
-pub fn looks_like_seedvr2_dit_component(comp: &Component) -> bool {
-    let has = |k: &str| comp.tensors.iter().any(|t| t.key == k);
-    has("vid_in.proj.weight")
-        && has("txt_in.weight")
-        && has("emb_in.proj_out.weight")
-        && has("blocks.0.attn.proj_qkv.vid.weight")
-        && has("blocks.0.ada.vid.attn_shift")
-        && has("vid_out.proj.weight")
-}
-
-pub fn looks_like_seedvr2_vae_component(comp: &Component) -> bool {
-    let has = |k: &str| comp.tensors.iter().any(|t| t.key == k);
-    has("encoder.conv_in.weight")
-        && has("encoder.down_blocks.0.downsamplers.0.conv.weight")
-        && has("decoder.up_blocks.0.upsamplers.0.upscale_conv.weight")
-        && has("decoder.conv_out.weight")
-}
-
-pub fn looks_like_seedvr2_conditioning_component(comp: &Component) -> bool {
-    let has = |k: &str| comp.tensors.iter().any(|t| t.key == k);
-    has("positive") && comp.tensors.len() <= 4
 }

@@ -196,109 +196,59 @@ impl H3ViTDecoderConfig {
         }
     }
 
-    pub fn from_component(comp: &Component, mode: H3DecoderMode) -> Result<Self> {
+    /// Parse [`H3ViTDecoderConfig`] strictly from a `cozytensors/2` component's typed `config`
+    /// JSON overlaid onto `mode`'s baseline tiling/normalization defaults (zero tensor-shape
+    /// heuristics, `tfs-324` Phase 3).
+    pub fn from_config(comp: &Component, mode: H3DecoderMode) -> Result<Self> {
         let mut cfg = match mode {
             H3DecoderMode::Video3d => Self::video_3d(),
             H3DecoderMode::Image2d => Self::image_2d(),
             H3DecoderMode::PH3Image3d => Self::ph3_image_3d(),
         };
-        let json: serde_json::Value = comp
-            .config_as()
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = comp.config_as().map_err(|e| {
+            MinimaxH3Error::Config(format!(
+                "invalid H3ViTDecoderConfig JSON in cozytensors/2 component {:?}: {e}",
+                comp.name
+            ))
+        })?;
         let get_u = |ks: &[&str]| {
-            ks.iter().find_map(|k| json.get(*k).and_then(serde_json::Value::as_u64)).map(|v| v as usize)
+            ks.iter()
+                .find_map(|k| json.get(*k).and_then(serde_json::Value::as_u64))
+                .map(|v| v as usize)
         };
-        let get_f = |ks: &[&str]| ks.iter().find_map(|k| json.get(*k).and_then(serde_json::Value::as_f64));
+        let get_f = |ks: &[&str]| {
+            ks.iter()
+                .find_map(|k| json.get(*k).and_then(serde_json::Value::as_f64))
+        };
         let get_f32_vec = |k: &str| {
-            json.get(k).and_then(serde_json::Value::as_array).and_then(|arr| {
-                arr.iter().map(|v| v.as_f64().map(|x| x as f32)).collect::<Option<Vec<f32>>>()
-            })
+            json.get(k)
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_f64().map(|x| x as f32))
+                        .collect::<Option<Vec<f32>>>()
+                })
         };
 
         if let Some(v) = get_u(&["latent_channels"]) { cfg.latent_channels = v; }
         if let Some(v) = get_u(&["out_channels"]) { cfg.out_channels = v; }
-        if let Some(v) = get_u(&["decoder_num_layers", "num_layers"]) { cfg.num_layers = v; }
-        if let Some(v) = get_u(&["decoder_num_attention_heads", "num_attention_heads"]) { cfg.num_attention_heads = v; }
-        if let Some(v) = get_u(&["decoder_attention_head_dim", "attention_head_dim"]) { cfg.attention_head_dim = v; }
-        if let Some(v) = get_u(&["decoder_ffn_mult", "ffn_mult"]) { cfg.ffn_mult = v; }
-        if let Some(v) = get_u(&["decoder_num_register_tokens", "num_register_tokens"]) { cfg.num_register_tokens = v; }
-        if let Some(v) = get_f(&["decoder_rope_theta", "rope_theta"]) { cfg.rope_theta = v; }
-        if let Some(v) = get_f(&["decoder_rope_dim_ratio", "rope_dim_ratio"]) { cfg.rope_dim_ratio = v as f32; }
-        if let Some(v) = get_f(&["decoder_norm_eps", "norm_eps"]) { cfg.norm_eps = v as f32; }
-        if let Some(v) = get_u(&["spatial_compression_ratio", "patch_size_s"]) {
+        if let Some(v) = get_u(&["num_layers", "decoder_num_layers"]) { cfg.num_layers = v; }
+        if let Some(v) = get_u(&["num_attention_heads", "decoder_num_attention_heads"]) { cfg.num_attention_heads = v; }
+        if let Some(v) = get_u(&["attention_head_dim", "decoder_attention_head_dim"]) { cfg.attention_head_dim = v; }
+        if let Some(v) = get_u(&["ffn_mult", "decoder_ffn_mult"]) { cfg.ffn_mult = v; }
+        if let Some(v) = get_u(&["num_register_tokens", "decoder_num_register_tokens"]) { cfg.num_register_tokens = v; }
+        if let Some(v) = get_f(&["rope_theta", "decoder_rope_theta"]) { cfg.rope_theta = v; }
+        if let Some(v) = get_f(&["rope_dim_ratio", "decoder_rope_dim_ratio"]) { cfg.rope_dim_ratio = v as f32; }
+        if let Some(v) = get_f(&["norm_eps", "decoder_norm_eps"]) { cfg.norm_eps = v as f32; }
+        if let Some(v) = get_u(&["patch_size_s", "spatial_compression_ratio"]) {
             cfg.patch_size_s = v;
-        } else if let Some(factors) = json.get("spatial_downsample_factors").and_then(serde_json::Value::as_array)
-            && !factors.is_empty()
-            && let Some(prod) = factors.iter().try_fold(1usize, |acc, v| {
-                acc.checked_mul(usize::try_from(v.as_u64()?).ok()?)
-            })
-            && prod > 0
-        {
-            cfg.patch_size_s = prod;
         }
         if let Some(v) = get_u(&["patch_size_t"]) { cfg.patch_size_t = v; }
         if let Some(v) = get_u(&["clip_length"]) { cfg.clip_length = v; }
         if let Some(v) = get_u(&["token_drop"]) { cfg.token_drop = v; }
         if let Some(v) = get_f32_vec("latents_mean") { cfg.latents_mean = v; }
         if let Some(v) = get_f32_vec("latents_std") { cfg.latents_std = v; }
-
-        let (mut max_blk, mut proj_in_dim, mut proj_out_dims, mut ff_down_dims) = (None, None, None, None);
-        for t in &comp.tensors {
-            if t.key == "decoder.proj_in.weight" && t.shape.len() == 2 {
-                proj_in_dim = Some(t.shape[0] as usize);
-                cfg.latent_channels = t.shape[1] as usize;
-            } else if t.key == "decoder.proj_out.weight" && t.shape.len() == 2 {
-                proj_out_dims = Some((t.shape[0] as usize, t.shape[1] as usize));
-            } else if t.key == "decoder.register_tokens" {
-                if t.shape.len() == 3 { cfg.num_register_tokens = t.shape[1] as usize; }
-                else if t.shape.len() == 2 { cfg.num_register_tokens = t.shape[0] as usize; }
-            } else if let Some(rest) = t.key.strip_prefix("decoder.transformer_blocks.")
-                && let Some((idx_str, suffix)) = rest.split_once('.')
-                && let Ok(idx) = idx_str.parse::<usize>()
-            {
-                max_blk = Some(max_blk.map_or(idx, |m: usize| m.max(idx)));
-                if idx == 0 && suffix == "ff.net.2.weight" && t.shape.len() == 2 {
-                    ff_down_dims = Some((t.shape[0] as usize, t.shape[1] as usize));
-                }
-            }
-        }
-        if let Some(m) = max_blk { cfg.num_layers = m + 1; }
-        if let Some(dim) = proj_in_dim {
-            if cfg.attention_head_dim == 0 || !dim.is_multiple_of(cfg.attention_head_dim) {
-                return Err(MinimaxH3Error::Config(format!(
-                    "decoder.proj_in.weight dim ({dim}) not divisible by head_dim ({})",
-                    cfg.attention_head_dim
-                )));
-            }
-            cfg.num_attention_heads = dim / cfg.attention_head_dim;
-        }
-        if let Some((dim, ffn_dim)) = ff_down_dims && dim > 0 && ffn_dim.is_multiple_of(dim) {
-            cfg.ffn_mult = ffn_dim / dim;
-        }
         cfg.validate()?;
-
-        if let Some((out_dim, in_dim)) = proj_out_dims {
-            if in_dim != cfg.dim() {
-                return Err(MinimaxH3Error::Config(format!(
-                    "H3ViTDecoderConfig ({:?}): component `{}` decoder.proj_out.weight in_dim {in_dim} != expected {}",
-                    cfg.mode, comp.name, cfg.dim()
-                )));
-            }
-            let expected_out = cfg.proj_out_dim();
-            if out_dim != expected_out {
-                let per_frame = cfg.out_channels * cfg.patch_size_s * cfg.patch_size_s;
-                let inferred_pt = (per_frame > 0 && out_dim.is_multiple_of(per_frame)).then_some(out_dim / per_frame);
-                let hint = if cfg.mode == H3DecoderMode::Image2d && inferred_pt == Some(TEMPORAL_RATIO) {
-                    format!("; looks like a 3D `video_vae` checkpoint (patch_size_t = {TEMPORAL_RATIO}) was passed to H3DecoderMode::Image2d")
-                } else {
-                    String::new()
-                };
-                return Err(MinimaxH3Error::Config(format!(
-                    "H3ViTDecoderConfig ({:?}): component `{}` decoder.proj_out.weight out_dim {out_dim} != expected {expected_out}{hint}",
-                    cfg.mode, comp.name
-                )));
-            }
-        }
         Ok(cfg)
     }
 

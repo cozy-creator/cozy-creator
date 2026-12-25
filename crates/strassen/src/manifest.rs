@@ -11,7 +11,7 @@ use tensorfs::format::TableEntry;
 use tensorfs::store::Checkpoint;
 
 use crate::kernels::QuantLane;
-use crate::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
+use crate::models::BlockGroupKind;
 use crate::shape::DimVec;
 use crate::{DType, Error, Result};
 
@@ -58,32 +58,6 @@ pub struct WeightManifest {
 }
 
 impl WeightManifest {
-    /// Convert into legacy [`ExpectedTensor`] entries for `inspect_checkpoint` interop.
-    pub fn to_expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.weights
-            .iter()
-            .map(|w| ExpectedTensor {
-                key: w.key.clone(),
-                shape: w.shape.to_u64_vec(),
-                quantizable: w.quantizable,
-                optional: w.optional,
-            })
-            .collect()
-    }
-
-    /// Convert into legacy [`BlockGroupSpec`] entries for `DitArchitecture` interop.
-    pub fn to_block_group_specs(&self) -> Vec<BlockGroupSpec> {
-        self.groups
-            .iter()
-            .map(|g| BlockGroupSpec {
-                name: g.name.clone(),
-                kind: g.kind,
-                tensor_keys: g.weights.clone(),
-                stage_only: g.stage_only,
-            })
-            .collect()
-    }
-
     /// Total aligned bytes of all permanently pinned shared groups (excluding lazy `stage_only`
     /// stage groups that are only mapped on demand and evicted immediately after use).
     pub fn pinned_bytes(&self) -> u64 {
@@ -137,7 +111,62 @@ impl WeightManifest {
         label: &str,
         canonical: impl IntoIterator<Item = (&'a str, &'a [u64])>,
     ) -> Result<usize> {
-        verify_manifest_bijection(label, &self.to_expected_tensors(), canonical)
+        let mut expected_map: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for w in &self.weights {
+            if expected_map
+                .insert(w.key.as_str(), w.shape.to_u64_vec())
+                .is_some()
+            {
+                return Err(Error::Weights(format!(
+                    "{label} manifest has duplicate expected tensor key: {:?}",
+                    w.key
+                )));
+            }
+        }
+
+        let mut canonical_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
+        for (k, shape) in canonical {
+            if canonical_map.insert(k, shape).is_some() {
+                return Err(Error::Weights(format!(
+                    "{label} canonical manifest has duplicate tensor key: {k:?}"
+                )));
+            }
+        }
+
+        let missing: Vec<&str> = canonical_map
+            .keys()
+            .copied()
+            .filter(|k| !expected_map.contains_key(k))
+            .collect();
+        let extra: Vec<&str> = expected_map
+            .keys()
+            .copied()
+            .filter(|k| !canonical_map.contains_key(k))
+            .collect();
+        let mismatched: Vec<String> = canonical_map
+            .iter()
+            .filter_map(|(k, c_shape)| {
+                expected_map
+                    .get(k)
+                    .filter(|e_shape| e_shape.as_slice() != *c_shape)
+                    .map(|e_shape| format!("{k}: expected={e_shape:?} != canonical={c_shape:?}"))
+            })
+            .collect();
+
+        if !missing.is_empty() || !extra.is_empty() || !mismatched.is_empty() {
+            return Err(Error::Weights(format!(
+                "{label} manifest bijection failed (expected={}, canonical={}): missing={} ({:?}), extra={} ({:?}), mismatched={} ({:?})",
+                expected_map.len(),
+                canonical_map.len(),
+                missing.len(),
+                &missing[..missing.len().min(5)],
+                extra.len(),
+                &extra[..extra.len().min(5)],
+                mismatched.len(),
+                &mismatched[..mismatched.len().min(5)],
+            )));
+        }
+        Ok(expected_map.len())
     }
 
     /// The keys as a [`TensorNeedSet`], for downloading only what the network reads.
@@ -264,71 +293,4 @@ impl SideFileTable {
     pub fn replaced_patterns(&self) -> &[String] {
         self.entry.replaced_patterns()
     }
-}
-
-/// Verify an exact 1-to-1 bijection (unique keys AND exact shapes) between `expected` tensors
-/// (from [`DitArchitecture::expected_tensors`](crate::DitArchitecture::expected_tensors) or
-/// [`WeightManifest::to_expected_tensors`]) and a canonical `(key, shape)` reference iterable.
-/// Returns the number of verified tensors on success.
-pub fn verify_manifest_bijection<'a>(
-    label: &str,
-    expected: &[ExpectedTensor],
-    canonical: impl IntoIterator<Item = (&'a str, &'a [u64])>,
-) -> Result<usize> {
-    let mut expected_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for t in expected {
-        if expected_map
-            .insert(t.key.as_str(), t.shape.as_slice())
-            .is_some()
-        {
-            return Err(Error::Weights(format!(
-                "{label} manifest has duplicate expected tensor key: {:?}",
-                t.key
-            )));
-        }
-    }
-
-    let mut canonical_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for (k, shape) in canonical {
-        if canonical_map.insert(k, shape).is_some() {
-            return Err(Error::Weights(format!(
-                "{label} canonical manifest has duplicate tensor key: {k:?}"
-            )));
-        }
-    }
-
-    let missing: Vec<&str> = canonical_map
-        .keys()
-        .copied()
-        .filter(|k| !expected_map.contains_key(k))
-        .collect();
-    let extra: Vec<&str> = expected_map
-        .keys()
-        .copied()
-        .filter(|k| !canonical_map.contains_key(k))
-        .collect();
-    let mismatched: Vec<String> = canonical_map
-        .iter()
-        .filter_map(|(k, c_shape)| {
-            expected_map
-                .get(k)
-                .filter(|e_shape| *e_shape != c_shape)
-                .map(|e_shape| format!("{k}: expected={e_shape:?} != canonical={c_shape:?}"))
-        })
-        .collect();
-
-    if !missing.is_empty() || !extra.is_empty() || !mismatched.is_empty() {
-        return Err(Error::Weights(format!(
-            "{label} manifest bijection failed (expected={}, canonical={}): missing={} ({:?}), extra={} ({:?}), mismatched={} ({:?})",
-            expected_map.len(),
-            canonical_map.len(),
-            missing.len(),
-            &missing[..missing.len().min(5)],
-            extra.len(),
-            &extra[..extra.len().min(5)],
-            mismatched.len(),
-            &mismatched[..mismatched.len().min(5)],
-        )));
-    }
-    Ok(expected_map.len())
 }
