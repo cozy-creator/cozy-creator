@@ -28,7 +28,7 @@ pub use config::{
 };
 pub use entrypoints::{
     RelayVsrResolvedRequest, UPSCALE, UPSCALE_REGISTRATION, mount_relayvsr_checkpoints, package,
-    populate_synthetic_relayvsr_weights, resolve_relayvsr_flash_component,
+    resolve_relayvsr_flash_component,
 };
 pub use flash_vsr::{
     FlashCondition, FlashHistory, build_flash_rope, flash_condition_forward, flash_decode_forward,

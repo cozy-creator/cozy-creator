@@ -1612,4 +1612,97 @@ mod tests {
         assert!(masked[1].is_infinite() && masked[1].is_sign_negative());
         assert_eq!(&masked[2..5], &[1.5, -2.0, 0.25]);
     }
+
+    #[test]
+    fn qwen3_vl_hf_config_json_parses_real_2b_and_8b_schemas() {
+        let raw = br#"{
+            "vision_start_token_id": 151652,
+            "vision_end_token_id": 151653,
+            "image_token_id": 151655,
+            "video_token_id": 151656,
+            "tie_word_embeddings": true,
+            "text_config": {
+                "vocab_size": 151936,
+                "hidden_size": 2048,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "intermediate_size": 6144,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 5000000.0,
+                "rope_scaling": { "mrope_section": [24, 20, 20] }
+            },
+            "vision_config": {
+                "in_channels": 3,
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "spatial_merge_size": 2,
+                "hidden_size": 1024,
+                "out_hidden_size": 2048,
+                "depth": 24,
+                "num_heads": 16,
+                "intermediate_size": 4096,
+                "num_position_embeddings": 2304,
+                "deepstack_visual_indexes": [5, 11, 17],
+                "hidden_act": "gelu_pytorch_tanh"
+            }
+        }"#;
+        let cfg = Qwen3VlConfig::from_hf_config_json(raw).unwrap();
+        assert_eq!(cfg.layers, 28);
+        assert_eq!(cfg.hidden_size, 2048);
+        assert_eq!(cfg.mrope_sections, [24, 20, 20, 0]);
+        assert_eq!(cfg.deepstack_layers, 3);
+        assert!(cfg.tie_word_embeddings);
+        let vis = cfg.vision.as_ref().unwrap();
+        assert_eq!(vis.depth, 24);
+        assert_eq!(vis.deepstack_visual_indexes, vec![5, 11, 17]);
+        assert!(!vis.use_gelu_erf);
+    }
+
+    #[test]
+    fn video_timestamps_preserve_real_clip_duration_without_mrope_drift() {
+        let cfg = sample_vision_cfg();
+        let sample_fps_5min = 64.0_f64 / 300.0_f64;
+        let ts_5min: Vec<f64> = (0..64).map(|i| (i as f64) / sample_fps_5min).collect();
+        let info = MediaInfo {
+            kind: MediaKind::Video,
+            width: 32,
+            height: 32,
+            frames: 64,
+            fps: 24.0,
+            sample_fps: Some(2.0),
+            frame_times: ts_5min,
+            samples: 0,
+            sample_rate: 0,
+            channels: 3,
+        };
+        let pairs = sample_video_pairs(&info, 2.0).unwrap();
+        assert_eq!(pairs.len(), 32);
+        let last_pair = pairs.last().unwrap();
+        assert!(
+            last_pair.time_1 >= 295.0 && last_pair.formatted_timestamp == "<293.0 seconds>",
+            "5-minute pre-sampled video must preserve real timestamps near 300s (got {:?})",
+            last_pair
+        );
+
+        let layout = vl_layout_with_config(&cfg, &info).unwrap();
+        let mut span_count = 0usize;
+        for piece in &layout.pieces {
+            if let MediaPiece::Span {
+                source, positions, ..
+            } = piece
+            {
+                span_count += 1;
+                assert!(
+                    positions.temporal.iter().all(|&t| t == 0),
+                    "video pair {span_count} must have 0 relative M-RoPE temporal offset"
+                );
+                if span_count == 32 {
+                    assert!(source.times[1] >= 295.0);
+                }
+            }
+        }
+        assert_eq!(span_count, 32);
+    }
 }

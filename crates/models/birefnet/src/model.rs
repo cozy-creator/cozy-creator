@@ -472,7 +472,7 @@ pub fn birefnet_alpha_forward<'g>(
 }
 
 // ============================================================================
-// Declarative `CheckpointWeightStore` Mounting & Synthetic Weight Helpers
+// Declarative `CheckpointWeightStore` Mounting
 // ============================================================================
 
 /// Mount a TensorFS `cozytensors/1` BiRefNet checkpoint component into `store` under `slot`.
@@ -494,41 +494,6 @@ pub fn mount_birefnet_checkpoint(
         |k| !BiRefNetConfig::is_eval_unused_key(k),
         &specs,
     )
-}
-
-/// Populate deterministic synthetic BiRefNet weights into `store` under `slot` for fast offline
-/// CPU unit tests and opt-in CUDA parity controls.
-pub fn populate_synthetic_birefnet_weights(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    cfg: &BiRefNetConfig,
-    seed: u64,
-) -> Result<()> {
-    for (idx, (key, shape, dtype)) in cfg.weight_specs()?.into_iter().enumerate() {
-        let numel: usize = shape.iter().product();
-        let vals: Vec<f32> = if key.ends_with(".running_var") {
-            vec![1.0_f32; numel]
-        } else {
-            let s = seed.wrapping_mul(6364136223846793005).wrapping_add(idx as u64);
-            (0..numel)
-                .map(|i| {
-                    let h = s.wrapping_add((i as u64).wrapping_mul(1442695040888963407));
-                    (((h >> 16) % 97) as f32 - 48.0) * 0.005
-                })
-                .collect()
-        };
-        let res = match dtype {
-            DType::Bf16 => store.insert_bf16(slot, &key, shape, &vals),
-            DType::F32 => store.insert_f32(slot, &key, shape, &vals),
-            other => {
-                return Err(Error::Config(format!(
-                    "BiRefNet synthetic unsupported weight dtype {other}"
-                )));
-            }
-        };
-        res.map_err(|e| Error::Runtime(e.to_string()))?;
-    }
-    Ok(())
 }
 
 // ============================================================================
