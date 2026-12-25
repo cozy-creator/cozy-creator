@@ -2643,6 +2643,8 @@ impl Calcifer {
             on: vec![On::Machine(machine.to_owned())],
             placed: !run.pinned,
             hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+            // `Batch` would leave the prompt as typed while its machine is busy.
+            priority: run.spec.priority.max(::api::machine::Priority::Normal),
             ..Place::default()
         };
         let mut rewrite = Box::pin(api.enhancer.rewritten(&api, unwritten.rewriting.clone(), place, false, false));
