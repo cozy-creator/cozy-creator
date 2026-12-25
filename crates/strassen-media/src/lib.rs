@@ -94,9 +94,10 @@ pub use edit_preserve::{
     preserve_unchanged_rgba8_masked,
 };
 pub use fit::{
-    DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, clamp_aspect_dims, cover,
-    cover_within_aspect, fit_resampled_rgb8_frames, resample_frame_count_at_fps,
-    sample_uniform_video_frames, scaled_grid_size, video_canvas,
+    DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, cap_reference_video_size,
+    clamp_aspect_dims, cover, cover_within_aspect, fit_capped_reference_rgb8_frames,
+    fit_resampled_rgb8_frames, resample_frame_count_at_fps, sample_uniform_video_frames,
+    scaled_grid_size, video_canvas,
 };
 pub use image::{
     ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
