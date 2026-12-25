@@ -7405,7 +7405,7 @@ impl Walk {
             inputs,
             models,
             verify_plan: pending.take.as_ref().is_some_and(|take| take.verify_plan),
-            priority: pending.take.as_ref().map(folder::Take::priority).unwrap_or_default(),
+            priority: pending.take.as_ref().map(|take| take.priority()).unwrap_or_default(),
             ..Default::default()
         };
         // The request its machine was told it may get, if it was (cl-1123): it names that item, which made it ready.
