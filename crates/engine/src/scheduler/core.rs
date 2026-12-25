@@ -2959,23 +2959,25 @@ mod tests {
     /// that can't pause never.
     #[test]
     fn a_job_says_whether_it_pauses() {
-        let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
-        let _ = c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(20), ..job(1, Priority::Normal, "h3", vec![1]) }));
-        let mut at = |phase, remaining_ms| {
+        let render = |yieldable| {
+            let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
+            let _ = c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(20), yieldable, ..job(1, Priority::Normal, "h3", vec![1]) }));
+            c
+        };
+        let at = |c: &mut Core, phase, remaining_ms| {
             let _ = c.apply(Tick(11), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase, step_ms: Some(1_500), remaining_ms: Some(remaining_ms) });
             c.pauses(JobId(1))
         };
-        assert!(at(StagePhase::Encode, 30_000));
-        assert!(at(StagePhase::Denoise, 27_000));
-        assert!(!at(StagePhase::Denoise, 3_000));
-        assert!(!at(StagePhase::PeakDecode, 9_000));
-        let _ = at(StagePhase::Denoise, 27_000);
+        let mut c = render(true);
+        assert!(at(&mut c, StagePhase::Encode, 30_000));
+        assert!(at(&mut c, StagePhase::Denoise, 27_000));
         let _ = c.apply(Tick(12), Event::SubmitJob(job(2, Priority::Interactive, "q", vec![1])));
         assert!(c.is_job_yielding(JobId(1)) && c.pauses(JobId(1)));
 
-        let mut upscale = boot(1, PairwiseTopology::SingleGpu, 24, 64);
-        let _ = upscale.apply(Tick(10), Event::SubmitJob(JobSpec { yieldable: false, ..job(1, Priority::Normal, "upscale", vec![1]) }));
-        assert!(!upscale.pauses(JobId(1)));
+        let mut c = render(true);
+        assert!(!at(&mut c, StagePhase::Denoise, 3_000));
+        assert!(!at(&mut c, StagePhase::PeakDecode, 9_000));
+        assert!(!at(&mut render(false), StagePhase::Denoise, 27_000));
     }
 
     #[test]
