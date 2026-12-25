@@ -496,6 +496,8 @@ fn seed() -> u64 {
 struct Before {
     system: String,
     turns: Vec<Turn>,
+    /// The run it's kept by.
+    run: String,
 }
 
 /// The conversation the response `id` ended: what its run was asked, then its answer, one stopped partway too; what was left of it, if any of
@@ -513,7 +515,7 @@ fn previous(api: &Arc<Api>, store: &crate::project::ProjectStore, id: &str) -> R
         if answered {
             turns.push(answer(&by)?.1);
         }
-        return Ok(Before { system: window.system, turns });
+        return Ok(Before { system: window.system, turns, run: by });
     }
     let (row, answer) = answer(run)?;
     let asked: Map<String, Value> = row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).ok_or_else(gone)?;
@@ -528,7 +530,7 @@ fn previous(api: &Arc<Api>, store: &crate::project::ProjectStore, id: &str) -> R
     turns.extend(Some(Turn::of("user", &asked, "prompt")).filter(|turn| !turn.pieces.is_empty()));
     turns.push(answer);
     system.retain(|said| !said.is_empty());
-    Ok(Before { system: system.join("\n\n"), turns })
+    Ok(Before { system: system.join("\n\n"), turns, run: run.to_owned() })
 }
 
 /// What `run` answered, as a turn of the conversation. None: nothing.
@@ -548,6 +550,8 @@ struct Question {
     turns: Vec<Turn>,
     /// It asks for that to be summed up, and for no answer.
     compacts: bool,
+    /// The run that keeps what it goes on from.
+    after: Option<String>,
 }
 
 impl Question {
@@ -570,7 +574,7 @@ impl Question {
 fn question(api: &Arc<Api>, project: &str, asked: &Asked, before: Option<Before>) -> Result<Question, Refusal> {
     let mut system: Vec<String> = vec![];
     let mut compacts = false;
-    let (held, mut turns) = before.map_or_else(Default::default, |before| (before.system, before.turns));
+    let (held, mut turns, after) = before.map_or_else(Default::default, |before| (before.system, before.turns, Some(before.run)));
     // What was thought before the answer that follows it.
     let mut thought: Vec<String> = vec![];
     let plain;
@@ -655,7 +659,7 @@ fn question(api: &Arc<Api>, project: &str, asked: &Asked, before: Option<Before>
     }
     let own = system.join("\n\n");
     let system = instructions.chain(system).collect::<Vec<_>>().join("\n\n");
-    Ok(Question { system, own, turns, compacts })
+    Ok(Question { system, own, turns, compacts, after })
 }
 
 /// The turn `role` is speaking in, begun if the other side spoke last.
@@ -943,7 +947,7 @@ impl Conversation {
             let window = Window::of(&own, &turns);
             let (run, tail) = compacting::submitted(&api, &key, &self.call.asking(&turns).map_err(|refusal| refusal.0)?).await?;
             compacting::keep_going(&api, self.call.project(), &self.id, &window, &run.id).await?;
-            let question = Question { system: self.question.system.clone(), own, turns, compacts: false };
+            let question = Question { system: self.question.system.clone(), own, turns, compacts: false, after: self.question.after.clone() };
             Ok((window.written(), Self { id: self.id.clone(), call: self.call.clone(), key, question, at: self.at }, run, tail))
         };
         match again.await {
@@ -1013,7 +1017,10 @@ impl Answering {
             async move {
                 let item = async {
                     let (window, usage, by) = compacting::window_of(&api, &call, &key, &question.own, &question.turns).await?;
-                    compacting::keep(&api, call.project(), &id, &window, &by, false).await.map_err(Refusal)?;
+                    // Sent whole, with nothing to sum up, it has no run to belong to: its item is all there is of it.
+                    if let Some(by) = by.or(question.after) {
+                        compacting::keep(&api, call.project(), &id, &window, &by, false).await.map_err(Refusal)?;
+                    }
                     Ok::<_, Refusal>((window.written(), usage))
                 };
                 match item.await {
