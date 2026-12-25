@@ -5057,6 +5057,25 @@ mod tests {
         assert!(!said.contains(was.parent().unwrap().to_str().unwrap()), "{said}");
     }
 
+    /// A run that lacked memory is in the machine's log with which and how much, a project's as any other, and nothing its worker wrote.
+    #[test]
+    fn the_log_says_which_memory_a_run_lacked_and_nothing_else() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = executor_api::PhysicalGpuId::new("GPU-one");
+        let frame: executor_api::Frame = serde_json::from_value(serde_json::json!({
+            "reply": "invoke", "ok": true, "detail": "a red fox", "fields": { "path": "/home/ann/secret" },
+            "outcome": { "terminal": "failed", "origin": "runtime", "code": "host_out_of_memory", "message": "a red fox", "traceback": "/home/ann/secret" },
+            "short": { "memory": "ram", "at": "/home/ann/secret", "asked": 3 << 20, "free": 2 << 20, "limit": 9 << 20, "prompt": "a red fox" },
+        })).unwrap();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(crate::config::log_layer(dir.path()).unwrap()), || {
+            crate::private_io::out_of_memory("run-1", Some(&gpu), &frame.short.unwrap());
+        });
+        let said: String = fs::read_dir(dir.path()).unwrap().map(|file| fs::read_to_string(file.unwrap().path()).unwrap()).collect();
+        assert!(said.contains("RAM out of memory at other, asked 3 MiB, free 2 MiB, limit 9 MiB") && said.contains("run-1") && said.contains("GPU-one"), "{said}");
+        assert!(!said.contains("fox") && !said.contains("ann"), "{said}");
+    }
+
     /// Its folder went while a run of it went: it isn't gone once it's open where it moved to, before anything ran there and after.
     #[test]
     fn a_project_opened_where_it_moved_keeps_its_records() {

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
+use crate::{Memory, ShortAt, Shortage};
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{DType, WeightEncoding};
 use crate::adapter::{LoraDelta, LoraEpochDigest, LoraSet};
@@ -250,14 +251,18 @@ impl CacheInner {
                 })
                 .cloned();
             let Some(victim) = victim else {
+                let free = self.stats.max_bytes.saturating_sub(self.stats.current_bytes) as u64;
                 return Err(ExecError::OutOfMemory {
                     location: "baked weight cache: host buffers still in use".into(),
                     requested_bytes: len as u64,
-                    available_bytes: self
-                        .stats
-                        .max_bytes
-                        .saturating_sub(self.stats.current_bytes)
-                        as u64,
+                    available_bytes: free,
+                    short: Shortage {
+                        asked: Some(len as u64),
+                        free: Some(free),
+                        reserved: Some(self.stats.current_bytes as u64),
+                        limit: Some(self.stats.max_bytes as u64),
+                        ..Shortage::of(Memory::Ram, ShortAt::Lora)
+                    },
                 });
             };
             self.remove_key(&victim);
@@ -551,12 +556,14 @@ impl WeightAdapters {
                 location,
                 requested_bytes,
                 available_bytes,
+                short,
             } => ExecError::OutOfMemory {
                 location: format!(
                     "{location}, {what} (render a smaller or shorter output, or without the LoRA)"
                 ),
                 requested_bytes,
                 available_bytes,
+                short: Shortage { at: ShortAt::Lora, ..short },
             },
             ExecError::Unsupported { detail, .. } => ExecError::Unsupported {
                 context: what,

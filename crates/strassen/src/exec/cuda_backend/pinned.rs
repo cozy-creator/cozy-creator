@@ -201,11 +201,7 @@ mod tests {
                 |_| {
                     uploads += 1;
                     if uploads == 2 {
-                        return Err(ExecError::OutOfMemory {
-                            location: "upload".into(),
-                            requested_bytes: 16,
-                            available_bytes: 0,
-                        });
+                        return Err(ExecError::past_limit("upload".into(), 16, 0));
                     }
                     Ok(Rc::clone(&handle))
                 },
@@ -232,7 +228,7 @@ mod tests {
     #[test]
     fn what_was_whole_before_an_error_is_returned_too() {
         let missing: Vec<(Key, u64)> = weights().into_iter().map(|(key, w)| (key, w.bytes)).collect();
-        let full = || ExecError::OutOfMemory { location: "upload".into(), requested_bytes: 32, available_bytes: 0 };
+        let full = || ExecError::past_limit("upload".into(), 32, 0);
         let (staged, done) = stage_missing_payloads(
             &missing,
             |key| Ok(vec![0u8; missing.iter().find(|(k, _)| k == key).unwrap().1 as usize]),

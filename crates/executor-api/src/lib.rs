@@ -15,6 +15,8 @@ pub use cuda_fault::{
     CUDA_CONTEXT_POISONED_CODE, frame_cuda_poisoned_reason, is_frame_cuda_poisoned,
     is_sticky_cu_result, is_sticky_cuda_fault,
 };
+mod shortage;
+pub use shortage::{Memory, ShortAt, Shortage, whole_mib};
 mod staged_inputs;
 pub use staged_inputs::{
     INPUT_NOT_STAGED_CODE, StagedInputError, StagedInputs, parse_sha256_digest,
@@ -1265,6 +1267,9 @@ pub struct Frame {
     /// An `invoke` refused for want of GPU memory: the bytes its GPU must have free, with what the worker can give back, for it to start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_free_bytes: Option<u64>,
+    /// An `invoke` that lacked memory: which, and how much.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub short: Option<Shortage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_ref: Option<ResultRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

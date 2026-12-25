@@ -33,6 +33,8 @@ use crate::exec::tensor_store::{
     BoundExecOutput, BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding,
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::{Memory, ShortAt, Shortage};
+use executor_api::whole_mib;
 
 /// Typed execution failure surface.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -42,15 +44,18 @@ pub enum ExecError {
     #[error("schedule verification failed before execution: {0}")]
     CheckFailed(#[from] CheckError),
     #[error(
-        "out of memory at {location}: requested {requested_bytes} B, available {available_bytes} B"
+        "out of memory at {location}: requested {} MiB, available {} MiB",
+        whole_mib(*.requested_bytes) >> 20,
+        *.available_bytes >> 20
     )]
     OutOfMemory {
         location: String,
         requested_bytes: u64,
         available_bytes: u64,
+        short: Shortage,
     },
-    #[error("{context} needs {requested_bytes} B of page-locked RAM; {used_bytes} of {limit_bytes} B are in use")]
-    OutOfPinnedRam { context: String, requested_bytes: usize, used_bytes: usize, limit_bytes: usize },
+    #[error("{context} need page-locked RAM: {short}")]
+    OutOfPinnedRam { context: String, short: Shortage },
     #[error("unplanned allocation during Ready->Running window: {count} allocation(s) detected")]
     UnplannedAllocation { count: u64 },
     #[error("missing graph input value {0}")]
@@ -75,6 +80,7 @@ pub enum ExecError {
     LadderExhausted {
         attempted: usize,
         last_error: String,
+        short: Shortage,
     },
     #[error(
         "CUDA execution required at {context}, but backend target is {actual_target} ({detail})"
@@ -95,6 +101,80 @@ pub enum ExecError {
     InvalidTensorBinding { context: String, detail: String },
     #[error("unsupported execution configuration at {context}: {detail}")]
     Unsupported { context: String, detail: String },
+}
+
+impl ExecError {
+    /// `limit` has no room for the `requested_bytes` that `location` needs of the GPU's memory.
+    pub(crate) fn past_limit(location: String, requested_bytes: u64, limit: u64) -> Self {
+        let short = Shortage { asked: Some(requested_bytes), limit: Some(limit), ..Shortage::of(Memory::Gpu, ShortAt::Prepare) };
+        Self::OutOfMemory { location, requested_bytes, available_bytes: limit, short }
+    }
+
+    /// `budget` has no `bytes` of RAM left.
+    pub(crate) fn out_of_ram(at: ShortAt, location: impl Into<String>, bytes: usize, budget: &varena::PinnedHostBudget) -> Self {
+        let short = short_of_ram(at, bytes, budget);
+        Self::OutOfMemory { location: location.into(), requested_bytes: bytes as u64, available_bytes: short.free.unwrap_or(0), short }
+    }
+
+    /// Where it happened, unless the error knows that already.
+    pub(crate) fn at(mut self, place: ShortAt) -> Self {
+        if let Some(short) = self.short_mut().filter(|short| short.at == ShortAt::Other) {
+            short.at = place;
+        }
+        self
+    }
+
+    /// With what `backend` has to say of the memory that was short.
+    pub(crate) fn measured_by(mut self, backend: &impl ExecBackend) -> Self {
+        if let Some(short) = self.short_mut() {
+            *short = backend.measured(*short);
+        }
+        self
+    }
+
+    fn short_mut(&mut self) -> Option<&mut Shortage> {
+        match self {
+            Self::OutOfMemory { short, .. } | Self::OutOfPinnedRam { short, .. } | Self::LadderExhausted { short, .. } => Some(short),
+            _ => None,
+        }
+    }
+
+    pub fn out_of_memory(&self) -> Option<crate::OutOfMemory> {
+        match self {
+            Self::OutOfMemory { short, .. } | Self::OutOfPinnedRam { short, .. } | Self::LadderExhausted { short, .. } => {
+                Some(crate::OutOfMemory { short: *short, detail: self.to_string() })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What a backend's `err` at `location` is to a plan: one that lacks memory can step down.
+pub(crate) fn map_strassen_err(location: &str, requested_bytes: u64, err: crate::Error) -> ExecError {
+    let (location, requested_bytes, available_bytes, short) = match err {
+        crate::Error::Cancelled => return ExecError::Cancelled,
+        crate::Error::OutOfMemory(crate::OutOfMemory { short, detail }) => {
+            let asked = short.asked.or(Some(requested_bytes).filter(|&bytes| bytes > 0));
+            (format!("{location}: {detail}"), requested_bytes, 0, Shortage { asked, ..short })
+        }
+        crate::Error::ForeignMemoryPressure { requested_bytes, available_driver_bytes, .. } => {
+            let (asked, free) = (requested_bytes as u64, available_driver_bytes as u64);
+            let short = Shortage { asked: Some(asked), free: Some(free), others: true, ..Shortage::of(Memory::Gpu, ShortAt::Other) };
+            (location.to_owned(), asked, free, short)
+        }
+        other => return ExecError::Backend { context: location.to_owned(), detail: other.to_string() },
+    };
+    ExecError::OutOfMemory { location, requested_bytes, available_bytes, short }
+}
+
+pub(crate) fn short_of_ram(at: ShortAt, bytes: usize, budget: &varena::PinnedHostBudget) -> Shortage {
+    Shortage {
+        asked: Some(bytes as u64),
+        free: Some(budget.remaining_bytes() as u64),
+        reserved: Some(budget.used_bytes() as u64),
+        limit: Some(budget.limit_bytes() as u64),
+        ..Shortage::of(Memory::Ram, at)
+    }
 }
 
 /// Default maximum number of compiled plans retained in [`CompiledPlanCache`].
@@ -483,6 +563,11 @@ pub trait ExecBackend {
         0
     }
 
+    /// `short` with what this backend's GPU has free, holds and may hold, where `short` doesn't say.
+    fn measured(&self, short: Shortage) -> Shortage {
+        short
+    }
+
     /// Calibrate `base` with any per-GPU measured cost feedback bound to this backend (`cr-431`).
     fn calibrate_budget(
         &self,
@@ -751,8 +836,9 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
     // 3. Reset per-run transfer counters, provision physical backing, and pre-reserve surviving
     //    device output buffers (`Preparing -> Ready`).
     backend.begin_run_telemetry();
-    backend.prepare(graph, plan)?;
-    backend.prepare_device_outputs(graph, plan, output_bindings)?;
+    let lacked = |err: ExecError| err.at(ShortAt::Prepare);
+    backend.prepare(graph, plan).map_err(lacked)?;
+    backend.prepare_device_outputs(graph, plan, output_bindings).map_err(lacked)?;
 
     // 4. Sample Ready baseline BEFORE any input copy (`review-5400-exec` S4) and bind inputs.
     let allocs_before = backend.allocations_since_ready();
@@ -1351,6 +1437,7 @@ impl OomStepDownRunner {
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let mut attempts = Vec::with_capacity(ladder.plans.len());
         let mut last_oom = String::from("empty plan ladder");
+        let mut last_short = Shortage::of(Memory::Gpu, ShortAt::Prepare);
         let last_tier = ladder.plans.len().saturating_sub(1);
         let first_tier = start_tier.min(last_tier);
         // Whether all weights have left already.
@@ -1358,14 +1445,15 @@ impl OomStepDownRunner {
 
         for (tier_index, plan) in ladder.plans.iter().enumerate().skip(first_tier) {
             let attempt = |backend: &mut B| {
-                backend.execute_bound_plan(
+                let done = backend.execute_bound_plan(
                     graph,
                     plan,
                     inputs,
                     output_bindings,
                     build_ordered,
                     allow_graph_capture,
-                )
+                );
+                done.map_err(|err| err.at(ShortAt::Step))
             };
             let release = |backend: &mut B, lacked: (u64, u64)| {
                 let in_use = inputs
@@ -1387,9 +1475,10 @@ impl OomStepDownRunner {
             };
             let mut outcome = attempt_releasing(backend, attempt, release);
             // A lower tier begins with the weights that are there: most of them are its own too. All of them
-            // leave only if it lacks memory as well.
+            // leave only if it lacks memory as well, or if there is no lower one.
             let out_of_memory = matches!(outcome, Err(ExecError::OutOfMemory { .. }));
-            if out_of_memory && !emptied && tier_index > first_tier {
+            let last_try = tier_index == last_tier && !self.first_plan_only;
+            if out_of_memory && !emptied && (tier_index > first_tier || last_try) {
                 backend.drain_and_release_ephemeral();
                 emptied = true;
                 outcome = attempt_releasing(backend, attempt, release);
@@ -1416,18 +1505,22 @@ impl OomStepDownRunner {
                     location,
                     requested_bytes,
                     available_bytes,
+                    short,
                 }) => {
                     let reason = format!(
-                        "OOM at {location} (requested {requested_bytes} B > available {available_bytes} B)"
+                        "OOM at {location} (requested {} MiB, available {} MiB)",
+                        whole_mib(requested_bytes) >> 20,
+                        available_bytes >> 20
                     );
                     last_oom = reason.clone();
+                    last_short = backend.measured(short);
                     attempts.push(StepDownAttempt {
                         tier_index,
                         residency_mode: plan.residency_mode,
                         peak_total_vram_bytes: plan.peak_total_vram_bytes,
                         outcome: StepDownOutcome::OutOfMemory { reason },
                     });
-                    if emptied || tier_index == last_tier && !self.first_plan_only {
+                    if emptied {
                         backend.drain_and_release_ephemeral();
                     } else {
                         backend.drain_ephemeral_keep_pinned();
@@ -1437,6 +1530,7 @@ impl OomStepDownRunner {
                     }
                 }
                 Err(non_oom) => {
+                    let non_oom = non_oom.measured_by(backend);
                     backend.drain_ephemeral_keep_pinned();
                     return Err(non_oom);
                 }
@@ -1446,6 +1540,7 @@ impl OomStepDownRunner {
         Err(ExecError::LadderExhausted {
             attempted: attempts.len(),
             last_error: last_oom,
+            short: last_short,
         })
     }
 }
@@ -1773,11 +1868,8 @@ impl ExecBackend for CpuRefBackend {
         self.prepare_count = self.prepare_count.saturating_add(1);
         if let Some(limit) = self.fault_injector.oom_limit_bytes {
             if plan.peak_total_vram_bytes > limit {
-                return Err(ExecError::OutOfMemory {
-                    location: format!("prepare({:?})", plan.residency_mode),
-                    requested_bytes: plan.peak_total_vram_bytes,
-                    available_bytes: limit,
-                });
+                let location = format!("prepare({:?})", plan.residency_mode);
+                return Err(ExecError::past_limit(location, plan.peak_total_vram_bytes, limit));
             }
         }
 
@@ -1960,11 +2052,8 @@ impl ExecBackend for CpuRefBackend {
         weight_slot: Option<SlotRef>,
     ) -> Result<(), ExecError> {
         if self.fault_injector.inject_oom_once_at_node == Some(node.id) {
-            return Err(ExecError::OutOfMemory {
-                location: format!("execute_node({})", node.id),
-                requested_bytes: self.arena.len() as u64,
-                available_bytes: 0,
-            });
+            let full = crate::Error::OutOfMemory(crate::OutOfMemory::gpu("injected"));
+            return Err(map_strassen_err(&format!("execute_node({})", node.id), self.arena.len() as u64, full));
         }
         if self.fault_injector.inject_unplanned_alloc_at_node == Some(node.id) {
             self.total_device_allocations = self.total_device_allocations.saturating_add(1);
@@ -3584,6 +3673,23 @@ mod tests {
             OomStepDownRunner::run(&graph, &ladder, &mut be_c, &inputs).expect("step-down C");
         assert_eq!(receipt_c.winning_mode, db_plan.residency_mode);
         assert_eq!(out_c.outputs[&cur], ref_bytes);
+
+        // Case D: a step with a single plan is tried once more after everything idle has left.
+        let mut gb = GraphBuilder::new();
+        let desc = TensorDesc::contiguous(vec![4], DType::F32);
+        let x = gb.input("x", desc.clone());
+        let add = OpKind::Elementwise(ElementwiseOp::Add);
+        let sum = vec![("sum".to_owned(), desc)];
+        let sum = gb.push_op("sum", add, vec![x, x], sum, PrecisionReq::exact_dense(), &[], &[])[0];
+        gb.mark_output(sum);
+        let graph = gb.finish().unwrap();
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        assert_eq!(ladder.plans.len(), 1);
+        let mut be_d = CpuRefBackend::new();
+        be_d.fault_injector.inject_oom_once_at_node = Some(graph.nodes[0].id);
+        let inputs = BTreeMap::from([(x, vec![0; 16])]);
+        let (_, receipt_d) = OomStepDownRunner::run(&graph, &ladder, &mut be_d, &inputs).expect("second try D");
+        assert_eq!((receipt_d.step_downs, be_d.drain_count), (0, 1));
     }
 
     /// 1P Criterion #6: Impossible minimum viable floor (`min_floor > cap`) is refused upfront.
@@ -4540,6 +4646,7 @@ mod tests {
                         location: format!("allocation {freed}"),
                         requested_bytes: 100,
                         available_bytes: 36,
+                        short: Shortage::of(Memory::Gpu, ShortAt::Step),
                     }),
                     freed => Ok(freed),
                 },

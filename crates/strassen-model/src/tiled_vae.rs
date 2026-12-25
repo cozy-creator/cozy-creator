@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use strassen::prelude::*;
+use strassen::{Memory, OutOfMemory, ShortAt, Shortage};
 use strassen_media::tiling::{
     CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, blend_f32, concat_axis_f32,
     denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32, slice_axis_f32,
@@ -1353,7 +1354,10 @@ where
         if attempt >= oom.max_retries || (stepped.is_none() && relieved) {
             return match attempt_res {
                 Err(e) => Err(e),
-                Ok(_) if is_leader => Err(AuthorError::ResourceExhausted("peer rank exhausted VRAM OOM retries".into())),
+                Ok(_) if is_leader => Err(AuthorError::Strassen(strassen::Error::OutOfMemory(OutOfMemory {
+                    short: Shortage::of(Memory::Gpu, ShortAt::OtherGpu),
+                    detail: "peer rank exhausted VRAM OOM retries".into(),
+                }))),
                 Ok(_) => Err(AuthorError::Cancelled),
             };
         }
@@ -1717,7 +1721,7 @@ mod tests {
                 async |_, s, tiles, sh| {
                     s.0.push(sh[2] * 2);
                     if sh[2] > 8 {
-                        return Err(AuthorError::Exec(ExecError::OutOfMemory { location: "l1_oom".into(), requested_bytes: 512 << 20, available_bytes: 128 << 20 }));
+                        return Err(AuthorError::Exec(ExecError::OutOfMemory { location: "l1_oom".into(), requested_bytes: 512 << 20, available_bytes: 128 << 20, short: Shortage::of(Memory::Gpu, ShortAt::Step) }));
                     }
                     let (oh, ow) = (sh[2] * 2, sh[3] * 2);
                     let mut out = vec![0.0_f32; sh[0] * 3 * oh * ow];
@@ -1784,7 +1788,7 @@ mod tests {
                     async |_, s, tiles, sh| {
                         s.1.push(sh[0]);
                         if w == 4 && rank == 1 && oom_once.fetch_add(1, Ordering::SeqCst) == 0 {
-                            return Err(AuthorError::Exec(ExecError::OutOfMemory { location: "r1_oom".into(), requested_bytes: 512 << 20, available_bytes: 64 << 20 }));
+                            return Err(AuthorError::Exec(ExecError::OutOfMemory { location: "r1_oom".into(), requested_bytes: 512 << 20, available_bytes: 64 << 20, short: Shortage::of(Memory::Gpu, ShortAt::Step) }));
                         }
                         Ok(synthetic_decode_5d(tiles, sh, 2, 4))
                     },
@@ -1910,7 +1914,7 @@ mod tests {
                 |_, _| Ok(()),
                 async |_, _, tiles, sh| {
                     if rank == 1 && oom_once.fetch_add(1, Ordering::SeqCst) == 0 {
-                        return Err(AuthorError::Exec(ExecError::OutOfMemory { location: "r1_oom".into(), requested_bytes: 512 << 20, available_bytes: 64 << 20 }));
+                        return Err(AuthorError::Exec(ExecError::OutOfMemory { location: "r1_oom".into(), requested_bytes: 512 << 20, available_bytes: 64 << 20, short: Shortage::of(Memory::Gpu, ShortAt::Step) }));
                     }
                     Ok(synthetic_decode_5d(tiles, sh, 2, 4))
                 },

@@ -4491,6 +4491,7 @@ mod tests {
                                     location: "h3_vit_tile_window_1".into(),
                                     requested_bytes: 512 << 20,
                                     available_bytes: 128 << 20,
+                                    short: strassen::Shortage::of(strassen::Memory::Gpu, strassen::ShortAt::Step),
                                 }));
                             }
                             let ot = sh[2] * 4;
@@ -4573,6 +4574,7 @@ mod tests {
                 location: "h3_image_tile".to_owned(),
                 requested_bytes: 512 << 20,
                 available_bytes: 128 << 20,
+                short: strassen::Shortage::of(strassen::Memory::Gpu, strassen::ShortAt::Step),
             },
         ));
         let ae = oom.into_author_error("h3_image_vae_decode");
