@@ -6,7 +6,7 @@ exec((Path(__file__).with_name("enc_many.py")).read_text().split('\nfor side in 
 FOUR = {"rc": HOMES["rc"], "mine": HOMES["mine"], "rc2": Home("home-rc2", os.environ["COZY_RC"]), "mine2": Home("home-mine2", os.environ["COZY_MINE"])}; PS = {}
 for name, h in FOUR.items(): h.start(); installed(h, Project(h, f"{name}-first", True)); PS[name] = Project(h, f"{name}-plain", True)
 def cpu(h): f = open(f"/proc/{h.pid()}/stat").read().rsplit(")", 1)[1].split(); return (int(f[11]) + int(f[12])) * 1e3 / os.sysconf("SC_CLK_TCK")
-random.seed(1631); ROUNDS, N = 150, 10; took = {n: [] for n in FOUR}; all = {n: [] for n in FOUR}; bad = 0; before = {n: cpu(h) for n, h in FOUR.items()}
+random.seed(1631); ROUNDS, N = 120, 10; took = {n: [] for n in FOUR}; all = {n: [] for n in FOUR}; bad = 0; before = {n: cpu(h) for n, h in FOUR.items()}
 def sizes():
     out = []
     for n, p in PS.items():
