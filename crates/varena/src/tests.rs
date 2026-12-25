@@ -1907,6 +1907,8 @@ fn var048_shared_gpu_foreign_pressure_surfaces_typed_wait_not_oom() {
     // Foreign process suddenly takes 8 MiB on the shared 16 MiB GPU -> driver free drops to 2 MiB!
     backend.set_foreign_used_bytes(8 * MIB);
     assert_eq!(mgr.free_bytes(), 2 * MIB);
+    // The cap alone would have room for both.
+    assert_eq!([2, 5].map(|mib| mgr.shortfall_bytes(mib * MIB)), [0, 3 * MIB]);
 
     // 1. `alloc_persistent(4 MiB)` MUST return `Error::ForeignMemoryPressure`, NOT `OutOfMemory`!
     let err_p = mgr
