@@ -20,6 +20,7 @@ with sync_playwright() as pw:
             if not g.js("() => !!document.querySelector('.focus-viewport')"): break
         g.wait(500)
     def part(f):
+        if os.environ.get("ONLY") and f.__name__ not in os.environ["ONLY"].split("+"): return
         say("--", f.__name__)
         try: f()
         except Exception as e: check(f.__name__ + " ran", False, type(e).__name__, str(e)[:500]); g.shot(f"{tag}-broke-{f.__name__}"); esc()
