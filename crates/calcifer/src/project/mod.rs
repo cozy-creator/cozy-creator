@@ -4012,6 +4012,7 @@ async fn retry(
     crate::api::IdempotencyKey(key): crate::api::IdempotencyKey,
 ) -> Result<Response, Refusal> {
     let row = crate::api::find_scoped(&api, Some(&id), &run).await?;
+    let project = api.projects.get(&api, &id)?;
     let name = api.calcifer.run_name(&row);
     if row.state != crate::store::State::Settled {
         return Err(Refusal(Error::new(Kind::Conflict, "run_going", format!("{name} hasn't ended: nothing to retry")).next(format!("cozy run watch {name}"))));
@@ -4019,7 +4020,6 @@ async fn retry(
     if row.status == Some(RunStatus::Completed) {
         return Err(Refusal(Error::new(Kind::Conflict, "run_completed", format!("{name} completed: nothing to retry"))));
     }
-    let project = api.projects.get(&api, &id)?;
     let lock = project.folder.lock().map_err(Refusal)?;
     let made = lock.assets.values().find_map(|held| {
         let version = held.versions.iter().find(|version| (version.is_failed() || version.stopped()) && version.run == Some(row.number));
