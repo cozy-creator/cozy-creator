@@ -21,26 +21,20 @@ P
 """)
 subprocess.run(["sudo", "bash", "-c", f"mkdir -p /opt/fit && cp {T}/prepare /opt/fit/prepare && chmod -R a+rX /opt/small /opt/fit"], check=True)
 long = json.loads((here / "long-chat.json").read_text()); long["turns"] = [" ".join(say.split(" ")[:300]) for say in long["turns"]]; (here / "long-chat.json").write_text(json.dumps(long)) # A stand-in reads no more.
-# The summaries alone, as the shared session of 2026-12-25 runs them, on a machine nothing else ran on. A stand-in reads as long a chat only with a limit.
-phases = (here / "phases.txt").read_text(); (here / "phases.txt").write_text(phases.replace("s:9b:head", "s:9b:head:40GiB").replace("s:qwen4:head", "s:qwen4:head:40GiB"))
-t = time.time(); o = subprocess.run(["bash", here / "run.sh", "trial", T / "short", "14"], env={**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}", "PHASES": "setup summaries:9b:head:40GiB wordings:9b:head:40GiB summaries:qwen4:head:40GiB wordings:qwen4:head:40GiB"}, timeout=900)
-check("the summaries alone get to their end", o.returncode == 0 and "all done" in (T / "short/run.log").read_text(), o.returncode); say("minutes", round((time.time() - t) / 60, 1))
-for name in ("summaries-9b-head-40GiB", "summaries-qwen4-head-40GiB"):
-    at = T / "short/out" / name; talk = json.loads((at / "talk.json").read_text()) if (at / "talk.json").exists() else []
-    check(f"{name}: the chat, its summary and what was asked before and after it are home", len(talk) == len(long["turns"]) + 5 and all(one["said"]["status"] == "completed" for one in talk) and "## The summary" in (at / "talk.md").read_text() and json.loads((at / "summary.json").read_text())["summary"]["text"], [one["title"] for one in talk][-6:])
-for name, times in (("wordings-9b-head-40GiB", 10), ("wordings-qwen4-head-40GiB", 3)):
-    at = T / "short/out" / name / "tries.json"; tries = json.loads(at.read_text()) if at.exists() else []; say((T / "short/out" / f"{name}.txt").read_text()[-1500:])
-    check(f"{name}: both wordings, {times} times each, are home", sorted(one["wording"] for one in tries) == ["default"] * times + ["narrow"] * times and all(one["status"] == "completed" and one["text"] for one in tries), len(tries))
-if os.environ.get("ONLY_SUMMARIES", "yes") == "yes": subprocess.run(["cat", T / "short/out/summaries-9b-head-40GiB/talk.md"]); finish(); sys.exit()
-t = time.time(); o = subprocess.run(["bash", here / "run.sh", "trial", T / "damaged", "32"], env={**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}"}, timeout=2160)
-check("run.sh gets to its end", o.returncode == 0 and "all done" in (T / "damaged/run.log").read_text(), o.returncode); say("minutes", round((time.time() - t) / 60, 1))
-out = T / "damaged/out"
-for name in ("outgrown-9b-head-12GiB", "outgrown-qwen4-head-26GiB"): check(f"{name}: its summaries are home, whole", (out / f"summaries-{name}.txt").exists() and "cashew" in (out / f"summaries-{name}.txt").read_text())
-limited = next(check for check in json.loads((out / "outgrown-9b-head-12GiB/chat.json").read_text())["checks"] if check["number"] == 13)
-numbers = list(limited["numbers"].values()); check("the card's limit is lower than the model's, and a longer question is read", numbers and min(numbers) < max(numbers) and any(a["id"].endswith("more than the card has room for") and a["reply"]["text"] and not a["reply"].get("failure") for a in limited["answers"]), limited["numbers"])
-for name in ("outgrown-9b-head-12GiB", "outgrown-qwen4-head-26GiB"):
-    chats = json.loads((out / name / "chats.json").read_text()) if (out / name / "chats.json").exists() else {}; boxes = [chat for project in chats.values() for chat in project.values()]
-    check(f"{name}: its chats are home, whole", any(len(chat) > 10 and all(made["asked"] and (made["answer"] or made["failure"]) for made in chat.values()) and any(made["summed"] for made in chat.values()) for chat in boxes), {box: len(chat) for project in chats.values() for box, chat in project.items()})
-    check(f"{name}: and can be read", "Goes on from this summary" in ((out / name / "chats.md").read_text() if chats else ""))
-for name in ("plain-9b-head", "plain-9b-base"): check(f"{name}: it ran", (out / name / "chat.json").exists())
+# Both builds, each with its own engine, and the fault of 2026-12-25 put back: a home whose record names the other build's `cozy`.
+env = {**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}"}
+def go(at, minutes, phases): o = subprocess.run(["bash", here / "run.sh", "trial", T / at, minutes], env={**env, "PHASES": phases}, timeout=1500); return o.returncode == 0 and "all done" in (T / at / "run.log").read_text()
+t = time.time(); check("both builds get to their end", go("short", "20", "setup plain:9b:base::1 plain:9b:head::1 outgrown:qwen4:head:12GiB")); say("minutes", round((time.time() - t) / 60, 1))
+engine = lambda at: json.loads(at.read_text())["engine"].split()[-1] if at.exists() else None
+wants = {arm: subprocess.run([f"/opt/fit/{arm}/bin/cozy", "--version"], capture_output=True, text=True).stdout.split("+g")[-1].strip()[:8] for arm in ("head", "base")}; say(wants)
+for arm in ("base", "head"):
+    out = T / "short/out"; said = (out / f"plain-9b-{arm}--1.txt").read_text(); say(said[:1500])
+    check(f"{arm}: its report is home and names its own engine", (engine(out / f"plain-9b-{arm}--1/chat.json") or "").startswith(wants[arm]), engine(out / f"plain-9b-{arm}--1/chat.json"))
+    check(f"{arm}: the engine was checked before and after", said.count(f"the {arm}'s") == 2)
+check("the two builds differ", wants["head"] != wants["base"], wants)
+chats = json.loads((T / "short/out/outgrown-qwen4-head-12GiB/chats.json").read_text()); check("the long chat is home, with its summaries", any(made["summed"] for project in chats.values() for chat in project.values() for made in chat.values()))
+subprocess.run(["sudo", "bash", "-c", "pkill -9 -u fit-base; echo /opt/fit/head/bin/cozy > /home/fit-base/.cozy/installed; cat /home/fit-base/.cozy/installed"], check=True)
+check("run.sh goes on with a wrong record", go("wrong", "6", "plain:9b:base::1")); at = T / "wrong/out/plain-9b-base--1"
+said = (T / "wrong/out/plain-9b-base--1.txt").read_text(); say(said[-1500:]); counted = engine(at / "chat.json")
+check("a base with the head's engine isn't counted", ("WRONG ENGINE" in said and counted is None) or (counted or "").startswith(wants["base"]), counted)
 finish()
