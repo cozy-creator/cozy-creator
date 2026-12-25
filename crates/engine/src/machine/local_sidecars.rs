@@ -1116,33 +1116,40 @@ fn tidy_cuda_runtimes(dirs: &SidecarDirs, target: &str, pin: Option<&str>) {
     }
 }
 
-/// Up to 25 December 2026 a package's files lay beside the kernels, and one with its digest came last. A whole one gets its folder here,
-/// as links, so nothing is copied or fetched. With `remove` the files go then: the kernels look beside themselves first.
-fn move_flat_cuda_runtime(dirs: &SidecarDirs, target: &str, remove: bool) {
+/// Up to 25 December 2026 a package's files lay beside each version's kernels, and one with its digest came last. A whole one gets its
+/// folder here, as links, so nothing is copied or fetched. With `remove` this version's files go then: its kernels look beside themselves first.
+fn move_flat_cuda_runtime(dirs: &SidecarDirs, target: &str, pin: Option<&str>, remove: bool) {
     let nvidias = |name: &str| release::classify_strassen_file(name, true).is_ok() && release::classify_strassen_file(name, false).is_err();
     // Backups only stay from a replacement that was killed: then the files are of two packages.
     let backup = |name: &str| name.strip_prefix('.').and_then(|name| name.split_once(".prev-")).is_some_and(|(name, _)| nvidias(name));
-    let here: Vec<_> = fs::read_dir(&dirs.lib_dir).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-    let (files, backups): (Vec<_>, Vec<_>) = here.iter().filter(|name| nvidias(name) || backup(name)).partition(|name| nvidias(name));
-    let stamp = dirs.lib_dir.join(".cuda-runtime.sha256");
-    let digest = fs::read_to_string(&stamp).unwrap_or_default().trim().to_owned();
-    let package = dirs.cuda_runtimes[0].join(&digest);
-    let whole = is_valid_sha256_hex(&digest) && backups.is_empty() && missing_cuda_libs(&dirs.lib_dir, target).is_empty();
-    if whole && !package.exists() {
-        let moved = create_staging_dir(&dirs.cuda_runtimes[0], ".new").map_err(io::Error::other).and_then(|staged| {
-            let _cleanup = StagingCleanup(staged.clone());
-            files.iter().try_for_each(|name| fs::hard_link(dirs.lib_dir.join(name), staged.join(name)))?;
-            put_cuda_runtime(&staged, &package)
-        });
-        if let Err(err) = moved {
-            return tracing::warn!(target: crate::config::MACHINE, "NVIDIA's libraries can't move to {}: {err}", package.display());
+    let place = &dirs.cuda_runtimes[0];
+    let versions = place.parent().and_then(|versions| fs::read_dir(versions).ok()).into_iter().flatten().flatten().map(|entry| entry.path());
+    for from in std::iter::once(dirs.lib_dir.clone()).chain(versions.filter(|version| *version != dirs.lib_dir)) {
+        let ours = from == dirs.lib_dir;
+        let here: Vec<_> = fs::read_dir(&from).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        let (files, backups): (Vec<_>, Vec<_>) = here.iter().filter(|name| nvidias(name) || backup(name)).partition(|name| nvidias(name));
+        let stamp = from.join(".cuda-runtime.sha256");
+        let digest = fs::read_to_string(&stamp).unwrap_or_default().trim().to_owned();
+        let whole = is_valid_sha256_hex(&digest) && backups.is_empty() && missing_cuda_libs(&from, target).is_empty();
+        let wanted = ours || pin == Some(&digest) || cuda_runtime(dirs, target, None).is_none();
+        let package = place.join(&digest);
+        if whole && wanted && !package.exists() {
+            let moved = create_staging_dir(place, ".new").map_err(io::Error::other).and_then(|staged| {
+                let _cleanup = StagingCleanup(staged.clone());
+                files.iter().try_for_each(|name| fs::hard_link(from.join(name), staged.join(name)))?;
+                put_cuda_runtime(&staged, &package)
+            });
+            if let Err(err) = moved {
+                tracing::warn!(target: crate::config::MACHINE, "NVIDIA's libraries can't move to {}: {err}", package.display());
+                continue;
+            }
         }
-    }
-    if remove {
-        for name in files.iter().chain(&backups) {
-            let _ = fs::remove_file(dirs.lib_dir.join(name));
+        if remove && ours {
+            for name in files.iter().chain(&backups) {
+                let _ = fs::remove_file(from.join(name));
+            }
+            let _ = fs::remove_file(stamp);
         }
-        let _ = fs::remove_file(stamp);
     }
 }
 
@@ -1367,7 +1374,7 @@ pub(crate) fn ensure_on_boot(
     let pin = cuda_runtime_pin(&pins, release::TARGET).map(|pin| pin.sha256.as_str());
     tidy_cuda_runtimes(&dirs, release::TARGET, pin);
     // A build without pins can't fetch them again.
-    move_flat_cuda_runtime(&dirs, release::TARGET, pin.is_some());
+    move_flat_cuda_runtime(&dirs, release::TARGET, pin, pin.is_some());
     let download_url_override = ::api::env::environment()
         .get("COZY_DOWNLOAD_URL")
         .map(String::as_str);
@@ -1604,7 +1611,7 @@ fn provision_local_blocking(
     let pins = current_pins_report();
     tidy_cuda_runtimes(&dirs, release::TARGET, None);
     // An engine from before the move may still use them there.
-    move_flat_cuda_runtime(&dirs, release::TARGET, false);
+    move_flat_cuda_runtime(&dirs, release::TARGET, cuda_runtime_pin(&pins, release::TARGET).map(|pin| pin.sha256.as_str()), false);
     let completeness = check_completeness(&dirs, release::TARGET, &backend);
     let replace_runtime = opts.force || is_earlier_cuda_runtime(&dirs, release::TARGET, &pins);
     if completeness.is_complete() && !replace_runtime {
@@ -2513,7 +2520,7 @@ mod tests {
         let pins = runtime_pins(target, RUNTIME_URL, sha256_bytes(&bundle));
         transport.set_blob(RUNTIME_URL, bundle);
         tidy_cuda_runtimes(dirs, target, Some(&pins.pins[0].sha256));
-        move_flat_cuda_runtime(dirs, target, true);
+        move_flat_cuda_runtime(dirs, target, Some(&pins.pins[0].sha256), true);
         let staging = dirs.lib_dir.with_file_name("staging");
         provision_cuda_runtime(target, &GpuBackend::Cuda(vec![]), &pins, force, None, false, dirs, &staging, transport, |_, _| Ok(())).unwrap();
         pins
@@ -2608,24 +2615,29 @@ mod tests {
         assert!(quiet.downloads().is_empty());
     }
 
-    /// Up to 25 December 2026 a package lay beside the kernels. A whole one moves; one that a kill or cr-538 left in part goes.
+    /// Up to 25 December 2026 a package lay beside each version's kernels. A whole one moves; one that a kill or cr-538 left in part goes.
     #[test]
     fn a_package_beside_the_kernels_moves_or_is_fetched_again() {
         let target = "x86_64-unknown-linux-gnu";
-        for (state, whole) in [("whole", true), ("one part short", false), ("half replaced", false)] {
+        for state in ["whole", "another version's", "one part short", "half replaced"] {
             let tmp = tempfile::tempdir().unwrap();
-            let dirs = version(tmp.path(), "own");
-            put_flat(&dirs, "a", &CUDA_FILES[..if state == "one part short" { 4 } else { 6 }]);
+            let (dirs, earlier) = (version(tmp.path(), "v2"), version(tmp.path(), "v1"));
+            let from = if state == "another version's" { &earlier } else { &dirs };
+            put_flat(from, "a", &CUDA_FILES[..if state == "one part short" { 4 } else { 6 }]);
             if state == "half replaced" {
                 fs::write(dirs.lib_dir.join(".libcudnn.so.9.prev-0123"), "0").unwrap();
             }
+            let whole = !["one part short", "half replaced"].contains(&state);
             let online = MockTransport::new();
             let pins = start_with(&dirs, "b", false, &online);
             assert_eq!(online.downloads().is_empty(), whole, "{state}");
             let digest = if whole { "a".repeat(64) } else { pins.pins[0].sha256.clone() };
             assert_eq!(cuda_runtime(&dirs, target, Some(&pins.pins[0].sha256)), Some(dirs.cuda_runtimes[0].join(&digest)), "{state}");
             assert_eq!(names(&dirs.cuda_runtimes[0]), [digest], "{state}");
-            assert_eq!(names(&dirs.lib_dir), ["libstrassen_kernels_sm89.so"], "{state}");
+            // Another version's files are its own.
+            let left: &[&str] = if state == "another version's" { &[] } else { &["libstrassen_kernels_sm89.so"] };
+            assert_eq!(names(&dirs.lib_dir), left, "{state}");
+            assert_eq!(names(&earlier.lib_dir).len(), if state == "another version's" { 8 } else { 0 }, "{state}");
         }
     }
 
