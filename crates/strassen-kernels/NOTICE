@@ -23,22 +23,27 @@ NVIDIA permits redistribution of the CUDA runtime libraries as part of applicati
 that use the CUDA toolkit, provided that proper attribution is included.
 
 --------------------------------------------------------------------------------
-PyTorch
+NVIDIA cuBLAS, NVRTC and cuDNN
 --------------------------------------------------------------------------------
-Copyright (c) 2016-present, Meta Platforms, Inc. and PyTorch contributors
-License: BSD-3-Clause
-Website: https://pytorch.org/
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+License: NVIDIA CUDA Toolkit EULA (cuBLAS, NVRTC), NVIDIA cuDNN license (cuDNN)
+Website: https://developer.nvidia.com/cuda-toolkit, https://developer.nvidia.com/cudnn
 
-PyTorch is used as a runtime dependency for tensor operations.
+On a computer with an NVIDIA card, Cozy downloads these libraries and the CUDA Runtime
+library. They are under NVIDIA's licenses, not under Cozy's:
+https://docs.nvidia.com/cuda/eula/index.html and
+https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt
 
 --------------------------------------------------------------------------------
-nanobind
+cudnn-frontend
 --------------------------------------------------------------------------------
-Copyright (c) 2022 Wenzel Jakob <wenzel.jakob@epfl.ch>
-License: BSD-3-Clause
-Website: https://github.com/wjakob/nanobind
+Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+License: Apache-2.0, some files MIT
+Website: https://github.com/NVIDIA/cudnn-frontend
 
-nanobind is used at build time to create Python bindings for C++/CUDA code.
+This product includes software developed at NVIDIA CORPORATION (https://www.nvidia.com/).
+The kernel libraries contain its C++ headers and nlohmann/json, Copyright (c) 2013-2022
+Niels Lohmann, under the MIT license, whose text stands under ggml.
 
 --------------------------------------------------------------------------------
 FlashAttention
@@ -48,21 +53,6 @@ License: BSD-3-Clause
 Website: https://github.com/Dao-AILab/flash-attention
 
 The fixed-cache decode kernel uses FlashAttention 2.7.4.
-
---------------------------------------------------------------------------------
-PyTorch AO (torchao)
---------------------------------------------------------------------------------
-Copyright (c) Meta Platforms, Inc. and affiliates.
-License: BSD-3-Clause
-Website: https://github.com/pytorch/ao
-
-Portions of the following files are derived from PyTorch AO:
-
-- comfy_kitchen/backends/eager/quantization.py
-  Source: https://github.com/pytorch/ao/blob/main/torchao/prototype/mx_formats/nvfp4_tensor.py
-
-- comfy_kitchen/float_utils.py (_f32_to_floatx_unpacked, _floatx_unpacked_to_f32)
-  Source: https://github.com/pytorch/ao/blob/main/torchao/prototype/mx_formats/custom_cast.py
 
 BSD 3-Clause License:
 
@@ -119,6 +109,16 @@ gemm_base.cuh at 302e0e9): its tile shape, register pipeline, fragment layouts a
 block-scaled MMA call. The changes are stated in that file's header.
 
 --------------------------------------------------------------------------------
+vLLM
+--------------------------------------------------------------------------------
+Copyright contributors to the vLLM project
+License: Apache-2.0
+Website: https://github.com/vllm-project/vllm
+
+csrc/adapted/gemm_fp8_tma.cu, gemm_int8_tma.cu and gemm_int8_mma.cu adapt the tile shapes and
+their dispatch by row count from vLLM's scaled_mm kernels. The changes are stated in those files.
+
+--------------------------------------------------------------------------------
 SGLang
 --------------------------------------------------------------------------------
 Copyright 2023-2024 SGLang Team
@@ -139,3 +139,32 @@ Website: https://github.com/Comfy-Org/comfy-kitchen
 _kernels._conv builds comfy_kitchen/backends/cuda/ops/group_norm_pad3d.cu and
 ops/cutlass_conv3d_fp16.cu (comfy-kitchen #167) unmodified, from tag v0.2.40
 (f8b7e97a1418d2e529bd5405fbf86312be198ae6): csrc/conv/UPSTREAM.md.
+
+--------------------------------------------------------------------------------
+ggml
+--------------------------------------------------------------------------------
+Copyright (c) 2023-2026 The ggml authors
+License: MIT
+Website: https://github.com/ggml-org/llama.cpp
+
+The kernel libraries contain ggml's CUDA kernels, the Metal library its Metal kernels, at the
+commit in UPSTREAM-PINS.toml. ggml's processor kernels include llamafile's sgemm.cpp,
+Copyright 2024 Mozilla Foundation, under the same license:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

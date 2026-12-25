@@ -41,7 +41,7 @@ fn cacheable_module(path: &str) -> bool {
     path.starts_with("/node_modules/.vite/deps/") || path.starts_with("/src/")
 }
 pub(super) fn resource(path: &str) -> bool {
-    matches!(path, "/@react-refresh" | "/assets/NOTICES.txt")
+    path == "/@react-refresh"
         || ["/src/", "/node_modules/", "/@vite/", "/@id/", "/@fs/"].iter().any(|prefix| path.starts_with(prefix))
 }
 

@@ -170,6 +170,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("logout", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("whoami", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("completion", meta(Mutability::ReadOnly, Cost::None, false, false)),
+    ("licenses", meta(Mutability::ReadOnly, Cost::None, false, false)),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

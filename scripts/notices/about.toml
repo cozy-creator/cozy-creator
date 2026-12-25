@@ -1,0 +1,55 @@
+# The licenses a crate in `cozy` may have, for scripts/notices.sh; of several, a crate is taken under the first in this list.
+# A crate with none of them fails the build.
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# cargo-about doesn't recognise these crates' own files, which hold several licenses, and would print a blank form instead.
+[aws-lc-rs.clarify]
+license = "ISC AND (Apache-2.0 OR ISC)"
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
+
+[aws-lc-sys.clarify]
+license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+
+[libm.clarify]
+license = "MIT"
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+
+# These two ship no license file; this is their repository's. The script fills in @here@.
+[automerge.clarify]
+license = "MIT"
+[[automerge.clarify.files]]
+path = "@here@/automerge.txt"
+checksum = "7a06f577e39ec132eb8657abc3471f81f668ff3810a160db79b9b18a9568242b"
+
+[hexane.clarify]
+license = "MIT"
+[[hexane.clarify.files]]
+path = "@here@/automerge.txt"
+checksum = "7a06f577e39ec132eb8657abc3471f81f668ff3810a160db79b9b18a9568242b"
