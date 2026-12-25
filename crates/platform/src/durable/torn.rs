@@ -3,8 +3,8 @@
 //! before that block takes its place, in one step, once the database and its log are kept beside them as they were.
 //!
 //! That is done only where it is shown that nothing else is wrong: the disk has every byte of the encrypted log, every save before the
-//! first torn block is whole by its checksums, no later one is behind it, and nothing of what is lost is in the database. In every other
-//! case nothing is changed, and the error says what is wrong with which file.
+//! first torn block is whole by its checksums, no later one is behind it, and the database is as one of the saves left it, with no part
+//! of a lost one. In every other case nothing is changed, and the error says what is wrong with which file.
 use super::{FileAt as _, Mode as _, replace, sealed::Alone, space, sync_file};
 use rusqlite::ffi;
 use std::{
@@ -300,18 +300,22 @@ impl Log {
         }
         let torn = self.torn[0];
 
-        // What follows is lost. Of a page whose header is torn, a save may have ended with it, but the database has none of that save:
-        // SQLite copies only what is flushed, and the save after it can tear only its last page's end.
+        // What follows is lost. Of a page whose header is torn, a save may have ended with it, and nothing says which page of the database
+        // it is. If the database has it and none of the others, then all that is lost up to there is this page alone, so whether it comes
+        // from the log or the database, one of the saves left it so. With two such pages the later one may be there without the first.
         let (mut most, mut lost) = (0, pages.split_off(saved));
         // Whether all pages so far are of one save, so that the first end is its own.
-        let mut one = true;
+        let (mut one, mut hidden) = (true, false);
         for at in (at..self.bytes.len()).step_by(PAGE_HEADER + page) {
             let header = at..at + PAGE_HEADER;
             if header.end > self.bytes.len() {
                 break;
             }
             if self.is_torn(&header) {
-                (most, one) = (most + 1, false);
+                if hidden {
+                    return refused(torn, "more than one of its pages can't be identified");
+                }
+                (most, one, hidden) = (most + 1, false, true);
                 continue;
             }
             if self.word(at) == 0 || begins && self.bytes[at + 8..at + 16] != self.bytes[16..24] {
@@ -320,10 +324,7 @@ impl Log {
             }
             if self.word(at + 4) != 0 {
                 if !one {
-                    return refused(
-                        torn,
-                        "a later save is there, so not only the last one is damaged",
-                    );
+                    return refused(torn, "more than the last save may be damaged");
                 }
                 (most, one) = (most + 1, false);
             }

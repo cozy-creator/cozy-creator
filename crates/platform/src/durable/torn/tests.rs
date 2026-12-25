@@ -317,7 +317,7 @@ fn a_torn_block_costs_the_last_save_at_most() {
             let database = match try_open(&to) {
                 Ok(database) => database,
                 Err(_) if later && !own => {
-                    was.stays(&to, "a later save is there");
+                    was.stays(&to, "more than the last save may be damaged");
                     continue;
                 }
                 Err(why) => {
@@ -462,6 +462,75 @@ fn a_part_of_the_lost_save_in_the_database_is_seen() {
             "the database already has a part of what was being saved",
         );
     }
+}
+
+/// Whichever blocks of a log can't be read any more, and however much of it was copied before: a project opens only as one of its saves
+/// left it.
+#[test]
+fn it_opens_only_as_a_save_left_it() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("to.db");
+    let state = |database: &Connection| -> Vec<(i64, i64, i64)> {
+        found(database).unwrap();
+        let ask: Vec<_> = (0..5)
+            .map(|table| format!("SELECT {table}, k, save FROM t{table}"))
+            .collect();
+        let mut ask = database
+            .prepare(&(ask.join(" UNION ALL ") + " ORDER BY 1, 2"))
+            .unwrap();
+        let rows = ask.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    };
+    let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |most: u64| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random % most
+    };
+    let (mut opened, mut refused) = (0, 0);
+    for story in 0..150 {
+        let from = dir.path().join(format!("{story}.db"));
+        let writer = create(&from);
+        for table in 0..5 {
+            let new = format!("CREATE TABLE t{table}(k INTEGER PRIMARY KEY, save INTEGER)");
+            writer.execute_batch(&new).unwrap();
+        }
+        copy_all(&writer, "TRUNCATE").unwrap();
+        writer.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        // Mostly the whole log is in the database.
+        let copied = 20 - below(3) * below(4);
+        let mut states = vec![state(&writer)];
+        for save in 1..=20 {
+            let add = format!("INSERT OR REPLACE INTO t{} VALUES (?1, ?2)", below(5));
+            writer.execute(&add, (below(40) as i64, save)).unwrap();
+            states.push(state(&writer));
+            if save as u64 == copied {
+                copy_all(&writer, "PASSIVE").unwrap();
+            }
+        }
+        let (was, blocks) = (Was::of(&from), (end(&writer) - 1) / BLOCK + 1);
+        let many = 1 + below(blocks.min(12));
+        let first = [blocks - many, below(blocks - many + 1)][below(2) as usize];
+        was.put(&to);
+        tear(&to, first);
+        for (_, torn) in TORN.lock().unwrap().values_mut() {
+            torn.extend((first..first + many).map(|block| (block, ALWAYS)));
+        }
+        let Ok(database) = try_open(&to) else {
+            was.is(&to);
+            assert!(kept(&to).is_empty());
+            refused += 1;
+            continue;
+        };
+        opened += 1;
+        let now = state(&database);
+        let there = states.iter().rposition(|state| *state == now);
+        let there = there.unwrap_or_else(|| panic!("{many} blocks: no save left it so"));
+        assert!(20 - there <= kept(&to)[0].saves.unwrap() as usize);
+    }
+    assert!(opened > 0 && refused > 0, "{opened}, {refused}");
 }
 
 /// A read that fails for a moment, or for as long as the disk doesn't answer, costs nothing: only a block that the disk has, and the
