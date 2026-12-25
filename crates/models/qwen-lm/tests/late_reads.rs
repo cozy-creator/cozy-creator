@@ -132,14 +132,19 @@ fn workspace(g: &OpGraph, node: &OpNode) -> u64 {
 }
 
 /// A pass over `rows` tokens with room for `room`: its graph, its plan, and the plan it would have without late reads.
-fn planned(weights: &MemoryWeightResolver, rows: usize, room: usize) -> (OpGraph, CompiledPlan, CompiledPlan) {
+/// With `in_place` the state stays in its own buffers, as on a card, otherwise the arena has room for it too.
+fn planned(weights: &MemoryWeightResolver, rows: usize, room: usize, in_place: bool) -> (OpGraph, CompiledPlan, CompiledPlan) {
     let spec = RequestSpec::new(1, OperationId::new("test", "late_reads"), budget());
     let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
     let mut host = SessionRequestHost::new(&mut session)
         .with_resolver(weights)
         .with_slot_config("m", &config())
         .unwrap();
-    let graph = recorded_step(&mut host, "m", &qwen4::MODEL, rows, room).unwrap();
+    let mut graph = recorded_step(&mut host, "m", &qwen4::MODEL, rows, room).unwrap();
+    assert!(!graph.in_place.is_empty());
+    if !in_place {
+        graph.in_place.clear();
+    }
     let mut choices = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
     resolve_workspaces(&graph, &mut choices, |node, _| Ok(workspace(&graph, node))).unwrap();
     let plan = |arena: ArenaLayout| {
@@ -168,10 +173,11 @@ fn no_pass_over_a_prompt_writes_over_rows_it_still_reads() {
     let mut spoilt = Vec::new();
     // Short turns in long chats, and whole prompts.
     let turns: Vec<_> = (0..57).map(|_| { let rows = next(33, 1200); (rows, (rows + next(1000, 40000)).next_multiple_of(256)) }).collect();
-    for (rows, room) in turns.into_iter().chain([(123, 256), (510, 22528), (4096, 4096)]) {
-        let (graph, kept, ended) = planned(&weights, rows, room);
+    let shapes = turns.into_iter().chain([(123, 256), (510, 22528), (4096, 4096)]);
+    for ((rows, room), in_place) in shapes.flat_map(|shape| [(shape, true), (shape, false)]) {
+        let (graph, kept, ended) = planned(&weights, rows, room, in_place);
         let fused = &kept.segment_opts[0].plan.decode_fusions;
-        let case = format!("{rows} tokens, room for {room}");
+        let case = format!("{rows} tokens, room for {room}, state in place: {in_place}");
         assert_eq!(fused.fused_ssm_conv.len(), DELTA_NETS, "{case}");
         assert_eq!(fused.fused_sigmoid_gate.len(), LAYERS, "{case}");
         assert_eq!(fused.fused_gdn_decay_beta.len(), DELTA_NETS, "{case}");
@@ -190,7 +196,7 @@ fn no_pass_over_a_prompt_writes_over_rows_it_still_reads() {
             spoilt.push((case, ended.segment_opts[0].plan.decode_fusions.fused_ssm_conv.len()));
         }
     }
-    // Without the longer lives some of these shapes do lose rows, and the planner doesn't merge there.
+    // Without the longer lives some of these shapes do lose rows (none with the state in place), and the planner doesn't merge there.
     assert!(!spoilt.is_empty());
     assert!(spoilt.iter().all(|(_, merged)| *merged < DELTA_NETS), "{spoilt:?}");
 }
@@ -199,7 +205,7 @@ fn no_pass_over_a_prompt_writes_over_rows_it_still_reads() {
 fn one_token_at_a_time_loses_no_merge() {
     let weights = weights();
     for rows in [1, 3, 5] {
-        let (_, kept, ended) = planned(&weights, rows, 4096);
+        let (_, kept, ended) = planned(&weights, rows, 4096, false);
         let merges = |plan: &CompiledPlan| {
             let fused = &plan.segment_opts[0].plan.decode_fusions;
             let f32_values = fused.fused_gdn_decay_beta.values().filter(|d| d.act_dtype == DType::F32).count();
@@ -215,7 +221,7 @@ fn one_token_at_a_time_loses_no_merge() {
 
 #[test]
 fn a_plan_whose_convolution_writes_over_unread_rows_is_refused() {
-    let (graph, mut plan, _) = planned(&weights(), 510, 22528);
+    let (graph, mut plan, _) = planned(&weights(), 510, 22528, true);
     let (&at, _) = plan.segment_opts[0].plan.decode_fusions.fused_ssm_conv.first_key_value().unwrap();
     let place = plan.arena.value_slices[&graph.nodes[at].outputs[0]].offset;
     let fused = &mut plan.segment_opts[0].plan.decode_fusions.fused_ssm_conv;
