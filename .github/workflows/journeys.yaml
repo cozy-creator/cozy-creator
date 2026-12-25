@@ -54,6 +54,7 @@ jobs:
     runs-on: ${{ inputs.os }}
     timeout-minutes: 90
     steps:
+      - run: git config --global core.longpaths true
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.check }}
@@ -64,8 +65,10 @@ jobs:
           COMMAND: ${{ matrix.command }}
         run: |
           set -euo pipefail
-          bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
-          set -a; . "$GITHUB_ENV"; set +a
+          if [ "$RUNNER_OS" = Linux ]; then
+            bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+            set -a; . "$GITHUB_ENV"; set +a
+          fi
           mkdir -p web/app/dist && [ -f web/app/dist/index.html ] || echo '<!doctype html><title>x</title>' > web/app/dist/index.html
           bash -o pipefail -c "$COMMAND"
         shell: bash
