@@ -190,6 +190,14 @@ impl Store {
         self.read(|conn| Ok(conn.query_row(&format!("{KNOWN} WHERE id = ?1"), [id], known).optional()?)).map(|entry| entry.map(|entry| self.settled(entry)))
     }
 
+    /// Every known project's id and folder as the index has them, with no look at the folders (`known_projects` resolves each).
+    pub(crate) fn project_roots(&self) -> Result<Vec<(String, PathBuf)>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare("SELECT id, path FROM projects")?;
+            Ok(statement.query_map([], |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// When each project's deleted boxes are next due (`project::purge`), kept so a start opens only those: a project with none has
     /// nothing to purge until a box of it is deleted, or it opens (cl-1010).
     pub(crate) fn purge_due(&self) -> Result<Vec<(String, i64)>> {
@@ -381,10 +389,11 @@ impl Store {
         })
     }
 
-    /// The project `key` names here, now or before (cl-987).
+    /// The project `key` names here, now or before (cl-987): none of a locked one.
     pub(crate) fn key_owner(&self, key: &str) -> Result<Option<String>> {
-        self.read(|conn| Ok(conn.query_row("SELECT project_keys.id FROM project_keys JOIN projects ON projects.id = project_keys.id WHERE key = ?1",
-            [key], |row| row.get(0)).optional()?))
+        let owner: Option<(String, String)> = self.read(|conn| Ok(conn.query_row("SELECT projects.id, path FROM project_keys JOIN projects ON projects.id = project_keys.id WHERE key = ?1",
+            [key], |row| Ok((row.get(0)?, row.get(1)?))).optional()?))?;
+        Ok(owner.filter(|(_, path)| !crate::project::vault::locked_now(Path::new(path))).map(|(id, _)| id))
     }
 
     /// The keys project `id` had here, which name it still: oldest first.

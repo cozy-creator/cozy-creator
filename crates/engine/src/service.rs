@@ -952,7 +952,8 @@ impl Service {
                 let left = sent.left();
                 match self.engine.get_in_scope(&key) {
                     Ok(rec) => {
-                        if rec.cancel_actor.is_some() {
+                        // Each word to the scheduler wakes dispatch, and an end that is held leaves nothing to cancel.
+                        if rec.cancel_actor.is_some() && rec.pending_completion.is_none() {
                             pool.scheduler().cancel_job(sent.job, "canceled");
                         }
                         if rec.state.terminal() {
