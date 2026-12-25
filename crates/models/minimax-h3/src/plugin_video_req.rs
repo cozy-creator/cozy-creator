@@ -2113,11 +2113,11 @@ mod tests {
         assert_eq!(tokens(&req), 39_334);
 
         // An upscale pads the clip's 48 frames to 56, so 17 latent ones.
-        let input = UpscaleInput::from_wire_value(json!({ "video": { "file": "clip" }, "to": "768p" })).unwrap();
+        let input = UpscaleInput::from_wire_value(json!({ "video": { "file": "clip" } })).unwrap();
         let MinimaxH3PreparedRequest::Upscale(mut upscale) = prepare_upscale_request(&input).unwrap() else {
             panic!("expected an upscale");
         };
-        upscale.video = MediaSource::Staged(clip);
+        (upscale.video, upscale.resolution) = (MediaSource::Staged(clip), UpscaleResolution::R768p);
         let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry();
         assert_eq!(geometry.sequence_tokens, Some(17 * clip_rows as u32));
     }

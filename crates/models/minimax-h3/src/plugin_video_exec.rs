@@ -1412,14 +1412,16 @@ impl MinimaxH3Request {
         let pruning = H3CondOptConfig::for_profile(self.profile, 0).pcrg;
         // A clip in which little moves keeps fewer.
         let kept = |rows: usize| pruning.as_ref().map_or(rows, |p| p.most_kept(rows));
-        let sound = self.audio_mode.generates_audio();
 
         let plate = (self.guide_video.as_ref().filter(|_| self.retake.is_none()))
-            .map(|guide| H3GuideWindow::resolve(self.num_frames, guide.video_frames_at_24fps(), sound));
+            .map(|guide| {
+                let heard = self.should_encode_guide_audio();
+                H3GuideWindow::resolve(self.num_frames, guide.video_frames_at_24fps(), heard)
+            });
         let frames = plate.map_or(self.num_frames, |p| p.target_frames);
         let target =
             H3SequenceGeometry::build(self.width, self.height, frames, 128, Vec::new()).map_err(geometry)?;
-        let mut rows = target.total_tokens - if sound { 0 } else { target.audio_tokens };
+        let mut rows = target.total_tokens - if self.generate_audio { 0 } else { target.audio_tokens };
         if let Some(plate) = plate {
             rows += kept(plate.guide_video_latents as usize * target.rows_per_frame) + plate.guide_audio_rows;
         }
