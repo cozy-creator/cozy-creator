@@ -1406,8 +1406,13 @@ fn owing(api: &Api, entry: &crate::state::KnownProject) -> Option<crate::state::
 fn owes_work(root: &FsPath) -> bool {
     let Ok(view) = vault::view(root) else { return false };
     let asked = format!("SELECT EXISTS (SELECT 1 FROM runs WHERE state <> 'settled') OR EXISTS (SELECT 1 FROM outputs WHERE {}) OR EXISTS (SELECT 1 FROM walk)", crate::store::OWED);
-    let read = db::connect(&view.join(db::DB), true).ok().and_then(|conn| conn.query_row(&asked, [], |row| row.get(0)).ok());
-    read.unwrap_or_else(|| view.join(db::DB).exists())
+    let at = view.join(db::DB);
+    // A stop in the middle of a write left that: `connect` would take the write back, and this only looks.
+    if at.with_extension("db-journal").exists() {
+        return true;
+    }
+    let read = db::connect(&at, true).ok().and_then(|conn| conn.query_row(&asked, [], |row| row.get(0)).ok());
+    read.unwrap_or_else(|| at.exists())
 }
 
 /// Takes up what `store`'s project owed when the Calcifer before this one stopped.
