@@ -3642,11 +3642,20 @@ fn keep_card(generation: &Path, card: &Card) {
 
 /// The newest release of `org/name` at the Hub (a run naming none), by the one version ordering
 /// (`newest_by`): the newest final release, else the newest pre-release; yanked ones never.
+///
+/// When the Hub returns a package record with an empty `releases` list (`200 {"releases": []}` —
+/// package registered on Hub with zero published releases yet, not yanked), fall back to the
+/// embedded built-in release string if `org/name` is a built-in package (`cl-1496`).
 fn newest_release(catalog: &Catalog, org: &str, name: &str) -> Result<String, Failure> {
     let card = catalog
         .package(org, name)
         .map_err(|e| absent(e, "package_absent", &format!("the releases of {org}/{name} at {}", catalog.origin()),
             || format!("{org}/{name} is not published at {}: `cozy package ls {name}` lists what you can see", catalog.origin())))?;
+    if card.releases.is_empty() {
+        if let Some(builtin) = api::builtins::find(&format!("{org}/{name}")) {
+            return Ok(builtin.release.to_owned());
+        }
+    }
     let open = card.releases.iter().filter(|row| row.yanked != Some(true) && row.yanked_at.as_deref().is_none_or(str::is_empty));
     tensorfs::format::newest_by(open, |row| row.release.as_str())
         .map(|row| row.release.clone())
@@ -4252,6 +4261,79 @@ mod tests {
         // Transient errors & integrity refusals must never be swallowed.
         assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("release_changed", "tampered".into())).is_err());
         assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("catalog_read_failed", "timeout".into())).is_err());
+    }
+
+    #[test]
+    fn unpinned_builtin_resolves_when_hub_returns_empty_releases_list() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock hub");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let (status, body) = match path {
+                    "/v1/packages/_/qwen3.5" => (
+                        "200 OK",
+                        r#"{"package":{"org":"_","name":"qwen3.5"},"releases":[]}"#,
+                    ),
+                    "/v1/packages/_/qwen4" => (
+                        "200 OK",
+                        r#"{"package":{"org":"_","name":"qwen4"},"releases":[{"release":"0.1.0","yanked":true}]}"#,
+                    ),
+                    "/v1/packages/alice/empty-pkg" => (
+                        "200 OK",
+                        r#"{"package":{"org":"alice","name":"empty-pkg"},"releases":[]}"#,
+                    ),
+                    _ => ("404 Not Found", r#"{"error":"not_found"}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let source = hub::Source {
+            origin: format!("http://{addr}"),
+            ca_der: None,
+            capability: None,
+        };
+        let catalog = Catalog::new(&source).expect("mock catalog");
+        let expected_rel = api::builtins::find("_/qwen3.5").unwrap().release;
+
+        // 1. Live Hub returning `200 {"releases": []}` for built-in `_/qwen3.5` falls back cleanly
+        //    to its embedded release string and embedded interface card (cold-start `mode=official`).
+        let rel = newest_release(&catalog, "_", "qwen3.5")
+            .or_else(|err| builtin_fallback_release("_/qwen3.5", err))
+            .expect("empty Hub releases list for built-in _/qwen3.5 must fall back to embedded release");
+        assert_eq!(rel, expected_rel);
+        let card = hub_card(&catalog, "_/qwen3.5", &rel, "")
+            .or_else(|err| builtin_fallback_card("_/qwen3.5", &rel, "", err))
+            .expect("embedded card fallback must succeed for _/qwen3.5@0.9.0");
+        assert_eq!(card.interface["package"], json!("_/qwen3.5"));
+
+        // 2. Explicitly yanked Hub release MUST still fail loudly with `release_absent`.
+        let yanked = newest_release(&catalog, "_", "qwen4")
+            .or_else(|err| builtin_fallback_release("_/qwen4", err))
+            .expect_err("all-yanked Hub releases must not silently fall back");
+        assert_eq!(yanked.0, "release_absent");
+
+        // 3. Non-builtin package with `200 {"releases": []}` MUST still fail with `release_absent`.
+        let non_builtin = newest_release(&catalog, "alice", "empty-pkg")
+            .or_else(|err| builtin_fallback_release("alice/empty-pkg", err))
+            .expect_err("non-builtin empty releases list must fail with release_absent");
+        assert_eq!(non_builtin.0, "release_absent");
+
+        let _ = server.join();
     }
 
     #[test]

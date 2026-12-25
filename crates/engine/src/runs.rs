@@ -794,6 +794,36 @@ fn canonical_child_package(raw: &str) -> String {
         .unwrap_or(norm)
 }
 
+/// Choose the child `Source` for an in-process `.wasm` `child_package_call`: prefer an active
+/// local installation, otherwise use `Source::Release` defaulting empty/unpinned releases of
+/// built-in packages to their embedded release string (avoiding cold-start `release_absent`
+/// when Hub returns `200 {"releases": []}`).
+fn child_package_call_source(
+    matching_install: Option<Installation>,
+    package: &str,
+    release: Option<&str>,
+) -> Source {
+    match matching_install {
+        Some(inst) => Source::Installation(inst.alias),
+        None => {
+            let requested_release = release.map(str::trim).filter(|rel| !rel.is_empty());
+            let (effective_package, effective_release) = match requested_release {
+                Some(rel) => (package.to_owned(), rel.to_owned()),
+                None => match api::builtins::find(package) {
+                    Some(builtin) => (builtin.package.to_owned(), builtin.release.to_owned()),
+                    None => (package.to_owned(), String::new()),
+                },
+            };
+            Source::Release {
+                package: effective_package,
+                release: effective_release,
+                digest: String::new(),
+                card: String::new(),
+            }
+        }
+    }
+}
+
 impl Runs {
     /// Run `id`'s place in this machine's install and download lines (cl-905; Owner decision
     /// 2026-12-13), `rank` within it: a started run's call first, then each root in SRDF order when
@@ -3001,15 +3031,7 @@ impl Runs {
                         && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
                 })
             });
-        let source = match matching_install {
-            Some(inst) => Source::Installation(inst.alias),
-            None => Source::Release {
-                package: package.to_owned(),
-                release: release.unwrap_or_default().to_owned(),
-                digest: String::new(),
-                card: String::new(),
-            },
-        };
+        let source = child_package_call_source(matching_install, package, release);
 
         let canonical_pkg = canonical_child_package(package);
         let expected_schema_hash = (!parent.invocation.generation.is_empty())
@@ -3331,9 +3353,14 @@ impl Runs {
                 )
             })?;
             public_root(entry)?;
+            let effective_release = if compiled_caller.is_some() {
+                builtin.release.to_owned()
+            } else {
+                pinned_release.unwrap_or_else(|| builtin.release.to_owned())
+            };
             let src = Source::Release {
                 package: builtin.package.to_owned(),
-                release: if compiled_caller.is_some() { builtin.release.to_owned() } else { pinned_release.unwrap_or_default() },
+                release: effective_release,
                 digest: pinned_digest.unwrap_or_default(),
                 card: String::new(),
             };
@@ -5250,5 +5277,69 @@ mod model_need_tests {
             .err()
             .expect("depth > MAX_CHILD_DEPTH must be rejected loudly");
         assert_eq!(depth_err.code, "child_depth_exceeded");
+
+        // 6. Unpinned built-in child calls default `Source::Release.release` to the built-in's
+        //    embedded release string (both `child_spec` and `child_package_call_source`), avoiding
+        //    cold-start `release_absent` when Hub returns `200 {"releases": []}`.
+        let expected_klein_rel = api::builtins::find("_/flux.3-klein").unwrap().release;
+        let klein_spec = runs
+            .child_spec(
+                "alice",
+                &child_b.id,
+                &ChildTarget { package: "_/flux.3-klein".into(), ..Default::default() },
+                "image",
+                json!({ "prompt": "a fox" }),
+                vec![],
+                "d-klein-unpinned",
+                &[],
+            )
+            .expect("unpinned built-in child_spec must resolve cleanly");
+        match klein_spec.source {
+            Source::Release { package, release, .. } => {
+                assert_eq!(package, "_/flux.3-klein");
+                assert_eq!(release, expected_klein_rel);
+            }
+            _ => panic!("expected Source::Release for unpinned _/flux.3-klein child"),
+        }
+
+        match child_package_call_source(None, "_/flux.3-klein", None) {
+            Source::Release { package, release, .. } => {
+                assert_eq!(package, "_/flux.3-klein");
+                assert_eq!(release, expected_klein_rel);
+            }
+            _ => panic!("expected Source::Release for unpinned built-in child_package_call"),
+        }
+        match child_package_call_source(None, "flux.3-klein", Some("  ")) {
+            Source::Release { package, release, .. } => {
+                assert_eq!(package, "_/flux.3-klein");
+                assert_eq!(release, expected_klein_rel);
+            }
+            _ => panic!("expected blank release on built-in alias to default to embedded release"),
+        }
+        match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9")) {
+            Source::Release { package, release, .. } => {
+                assert_eq!(package, "_/flux.3-klein");
+                assert_eq!(release, "9.9.9");
+            }
+            _ => panic!("explicit pinned release must be preserved"),
+        }
+        match child_package_call_source(None, "acme/custom-pkg", None) {
+            Source::Release { package, release, .. } => {
+                assert_eq!(package, "acme/custom-pkg");
+                assert!(release.is_empty());
+            }
+            _ => panic!("non-builtin unpinned package must leave release empty for Hub lookup"),
+        }
+        match child_package_call_source(
+            Some(Installation {
+                alias: "inst-local".into(),
+                ..Default::default()
+            }),
+            "_/flux.3-klein",
+            None,
+        ) {
+            Source::Installation(alias) => assert_eq!(alias, "inst-local"),
+            _ => panic!("local installation must win over Source::Release"),
+        }
     }
 }
