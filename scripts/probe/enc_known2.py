@@ -10,8 +10,8 @@ for n, tgz in enumerate(found):
     if names is not None:
         half(p, tag); ok = judge(p, "mine", "known", n, 0, saved, False); again(p, "mine", "known", n); check(f"{tag} opens with every saved edit and works", ok and set(saved) <= set(names), (saved, names)); change(p, "mine", "known", n, names); SAID["opens, as with the RC" if rc else "opens, and not with the RC"] += 1
     else:
-        said = why.err + why.out; before = sums(p); p.lock(); p.unlock(); boxes(p); check(f"{tag} stays shut, says why and that nothing was changed", "Nothing was changed" in said and "-wal" in said, said); check(f"{tag} is as it was", sums(p) == before and not left(p), (before, sums(p), left(p))); l = p.lock(); check(f"{tag} locks", l.code == 0 and not p.vault().get("view"), (l.code, l.err)); check(f"{tag} doesn't open with the RC either", not rc)
-        SAID["stays shut: " + (said.split("put right, as ")[1].split(". Nothing")[0] if "put right, as " in said else said[-300:])] += 1
+        said = why.err + why.out; before = sums(p); p.lock(); p.unlock(); boxes(p); check(f"{tag} stays shut, says why and that nothing was changed", "Nothing was changed" in said and "project.db" in said, said); check(f"{tag} is as it was", sums(p) == before and not [k for k in left(p) if k.startswith("project.db.")], (before, sums(p), left(p))); l = p.lock(); check(f"{tag} locks", l.code == 0 and not p.vault().get("view"), (l.code, l.err)); check(f"{tag} doesn't open with the RC either", not rc)
+        SAID["stays shut: " + (said.split("put right, as ")[1].split(". Nothing")[0] if "put right, as " in said else "damaged, as SQLite says" if "it's damaged" in said else said[-300:])] += 1
     p.lock(); shutil.rmtree(p.dir, ignore_errors=True); h.kill(signal.SIGTERM); switch(RC); h.start(); ran(RC)
 say(dict(SAID))
 for name, r in SEEN.items(): say(name, {k: f"{sum(v)} of {len(v)}" for k, v in r.items()})

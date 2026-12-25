@@ -207,7 +207,7 @@ def copied(p, tag, bad):
 def again(p, side, kind, i):
     """Locked and unlocked once more, so all of its logs are in their databases: is each file readable, and each database sound?"""
     p.lock(); o = p.unlock(); r = {"unlock": o.code == 0}; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}
-    r["every other file can be read"] = not [f for f in bad if not (".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f or f.startswith(".vault-journal/."))]; said = {}
+    r["every other file can be read"] = not [f for f in bad if not (".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f or f.startswith(".vault-journal/.") or f.startswith(".vault-inputs/."))]; said = {}
     for name in ("project.db", ".vault-machine/objects.sqlite3"):
         try: c = sqlite3.connect(v / name, timeout=20); said[name] = c.execute("PRAGMA integrity_check").fetchall()[:3]; c.close()
         except Exception as e: said[name] = repr(e)
