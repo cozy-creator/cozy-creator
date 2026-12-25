@@ -2734,7 +2734,11 @@ export type ProjectViewport = { x: number, y: number, zoom: number, };
 /**
  * What reading a project said: of the asset or entity `name`, or of the project as a whole.
  */
-export type ProjectWarning = { name?: string | null, message: string, };
+export type ProjectWarning = { name?: string | null, message: string,
+/**
+ * What dismisses it (`DELETE /v1/projects/{id}/warnings/{warning}`), of one that stays until its person has seen it.
+ */
+id?: string | null, };
 
 /**
  * `GET /v1/projects`: the projects this computer's Calcifer has opened, last used first.
@@ -3497,6 +3501,10 @@ question?: string | null,
  * Prepare one Character Look in the project walker using this stable Look id.
  */
 character_look?: string | null,
+/**
+ * Render the selected edit by stable span ID, keeping the source outside the interval.
+ */
+video_span?: string | null,
 /**
  * What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
  */

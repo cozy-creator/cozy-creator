@@ -539,17 +539,20 @@ pub struct Warning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub message: String,
+    /// What dismisses it (`DELETE /v1/projects/{id}/warnings/{warning}`), of one that stays until its person has seen it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 impl Warning {
     /// A warning about the asset or entity `name`.
     pub fn of(name: &str, message: String) -> Self {
-        Self { name: Some(name.to_owned()), message }
+        Self { name: Some(name.to_owned()), message, id: None }
     }
 
     /// A warning about the project as a whole.
     pub fn of_project(message: String) -> Self {
-        Self { name: None, message }
+        Self { name: None, message, id: None }
     }
 }
 
@@ -1358,6 +1361,9 @@ pub struct Runs {
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_span: Option<String>,
     /// What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
