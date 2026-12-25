@@ -1137,7 +1137,17 @@ fn unpack_h3_denoise_plan(
     let mut ts = dplan.tensors.into_iter();
     let v_ht = ts.next().ok_or_else(|| invalid_op("unpack_h3_denoise_plan", "missing video_latents"))?;
     let a_ht = ts.next().ok_or_else(|| invalid_op("unpack_h3_denoise_plan", "missing audio_latents"))?;
-    let pos_blob = dplan.blobs.first().ok_or_else(|| invalid_op("unpack_h3_denoise_plan", "missing position_ids"))?;
+    let resumed_hs = ts.next();
+    if ts.next().is_some() {
+        return Err(invalid_op("unpack_h3_denoise_plan", "unexpected extra tensors in H3 denoise plan"));
+    }
+    if dplan.blobs.len() != 1 {
+        return Err(invalid_op(
+            "unpack_h3_denoise_plan",
+            format!("expected 1 position_ids blob, got {}", dplan.blobs.len()),
+        ));
+    }
+    let pos_blob = &dplan.blobs[0];
     if !pos_blob.len().is_multiple_of(24) {
         return Err(invalid_op("unpack_h3_denoise_plan", format!("position_ids {} B not multiple of 24", pos_blob.len())));
     }
@@ -1152,7 +1162,7 @@ fn unpack_h3_denoise_plan(
             f64::from_le_bytes(c[16..24].try_into().unwrap()),
         ])
         .collect();
-    Ok((plan, dplan.meta.clip_rows, dplan.meta.schedule, dplan.meta.start_step, ts.next()))
+    Ok((plan, dplan.meta.clip_rows, dplan.meta.schedule, dplan.meta.start_step, resumed_hs))
 }
 
 fn pack_h3_step_checkpoint(
@@ -4304,12 +4314,22 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
                 req.progress(step_idx + 1, total_steps, "denoising");
             }
             if is_distributed && step_idx + 1 < total_steps {
-                let r0 = is_leader.then(|| HostTensor::from_f32(&cur_rows, [cur_rows.len()]).map(|t| vec![t])).transpose()?;
+                let expected_len = latent_frames * frame_stride;
+                let r0 = is_leader
+                    .then(|| HostTensor::from_f32(&cur_rows, [expected_len]).map(|t| vec![t]))
+                    .transpose()?;
                 let synced = req.distributed().broadcast_tensors(r0)?;
                 if !is_leader {
-                    cur_rows = synced.into_iter().next()
-                        .ok_or_else(|| invalid_op("upscale_step_sync", "missing blended video_rows"))?
-                        .to_f32()?;
+                    if synced.len() != 1 || synced[0].shape() != [expected_len] {
+                        return Err(AuthorError::InvalidShape {
+                            op: "upscale_step_sync".into(),
+                            detail: format!(
+                                "unexpected synced video_rows shapes {:?} (expected [{expected_len}])",
+                                synced.iter().map(|t| t.shape()).collect::<Vec<_>>()
+                            ),
+                        });
+                    }
+                    cur_rows = synced[0].to_f32()?;
                 }
             }
             req.maybe_yield(step_idx, total_steps)?;

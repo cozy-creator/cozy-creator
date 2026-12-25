@@ -2047,6 +2047,7 @@ struct DistributedPlanWireHeader<M> {
 enum LeaderPrepWire<M> {
     Proceed(M),
     ShortCircuit,
+    LeaderPaused { next_step: usize, total_steps: usize },
     LeaderFailed(String),
 }
 
@@ -2103,6 +2104,19 @@ fn decode_distributed_plan<M: DeserializeOwned>(raw: &[u8]) -> AuthorResult<Dist
     let hdr_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4 B hdr len")) as usize;
     let header: DistributedPlanWireHeader<M> = serde_json::from_slice(take(&mut pos, hdr_len)?)
         .map_err(|e| dist_err("broadcast_plan", format!("deserialize plan header: {e}")))?;
+
+    let max_items = (raw.len() - pos) / 8;
+    if header.tensor_descs.len().checked_add(header.blob_count).is_none_or(|n| n > max_items) {
+        return Err(dist_err(
+            "broadcast_plan",
+            format!(
+                "header declares {} tensor(s) + {} blob(s) exceeding remaining {} B",
+                header.tensor_descs.len(),
+                header.blob_count,
+                raw.len() - pos
+            ),
+        ));
+    }
 
     let mut tensors = Vec::with_capacity(header.tensor_descs.len());
     for desc in header.tensor_descs {
@@ -2288,9 +2302,12 @@ impl<'r> Distributed<'_, 'r> {
     ///
     /// - Only rank 0 invokes `prepare(req)`.
     /// - `LeaderPrep::ShortCircuit(early)` broadcasts a skip tag so followers exit cleanly without
-    ///   entering `run`; non-cancel/non-pause leader `prepare` failures broadcast `LeaderFailed` so
-    ///   followers unblock immediately instead of stalling NCCL.
-    /// - `AuthorError::Cancelled` and `AuthorError::Paused` propagate with zero trailing NCCL calls.
+    ///   entering `run`; `AuthorError::Paused` in `prepare` broadcasts `LeaderPaused` so followers
+    ///   exit via `finish_paused(&[], next_step, total_steps)` without deadlocking NCCL; other
+    ///   non-cancel leader `prepare` failures broadcast `LeaderFailed` so followers exit cleanly
+    ///   with `AuthorError::Cancelled` (preserving rank 0's categorized error).
+    /// - Cancellation (`AuthorError::Cancelled` / `ExecError::Cancelled` / `Error::Cancelled`)
+    ///   propagates immediately with zero trailing NCCL calls.
     pub async fn leader_prepare_then_run<M, L, Out>(
         &mut self,
         prepare: impl AsyncFnOnce(&mut Request<'r>) -> AuthorResult<LeaderPrep<M, L, Out>>,
@@ -2335,7 +2352,17 @@ impl<'r> Distributed<'_, 'r> {
                     let _ = self.broadcast_plan(Some(DistributedPlan::new(LeaderPrepWire::<M>::ShortCircuit)))?;
                     Ok(DistributedRun::Leader(early))
                 }
-                Err(err @ (AuthorError::Cancelled | AuthorError::Paused { .. })) => Err(err),
+                Err(
+                    err @ (AuthorError::Cancelled
+                    | AuthorError::Exec(crate::exec::ExecError::Cancelled)
+                    | AuthorError::Strassen(crate::Error::Cancelled)),
+                ) => Err(err),
+                Err(err @ AuthorError::Paused { next_step, total_steps, .. }) => {
+                    let _ = self.broadcast_plan(Some(DistributedPlan::new(
+                        LeaderPrepWire::<M>::LeaderPaused { next_step, total_steps },
+                    )));
+                    Err(err)
+                }
                 Err(err) => {
                     let _ = self.broadcast_plan(Some(DistributedPlan::new(
                         LeaderPrepWire::<M>::LeaderFailed(err.to_string()),
@@ -2347,8 +2374,16 @@ impl<'r> Distributed<'_, 'r> {
             let received = self.broadcast_plan::<LeaderPrepWire<M>>(None)?;
             match received.meta {
                 LeaderPrepWire::ShortCircuit => Ok(DistributedRun::FollowerDone),
+                LeaderPrepWire::LeaderPaused { next_step, total_steps } => {
+                    self.0.finish_paused(&[], next_step, total_steps)?;
+                    Ok(DistributedRun::FollowerDone)
+                }
                 LeaderPrepWire::LeaderFailed(msg) => {
-                    Err(dist_err("leader_prepare_then_run", format!("rank 0 preparation failed: {msg}")))
+                    tracing::warn!(
+                        rank = rank_cfg.rank,
+                        "rank 0 preparation failed; exiting follower: {msg}"
+                    );
+                    Err(AuthorError::Cancelled)
                 }
                 LeaderPrepWire::Proceed(meta) => {
                     let plan = DistributedPlan { meta, tensors: received.tensors, blobs: received.blobs };
@@ -8547,6 +8582,15 @@ mod distributed_tests {
             bad[4 + hdr_len..4 + hdr_len + 8].copy_from_slice(&bad_len.to_le_bytes());
             assert!(decode_distributed_plan::<SampleMeta>(&bad).is_err());
         }
+        // Forged header with huge `blob_count` must fail BEFORE `Vec::with_capacity` OOMs.
+        let forged_hdr = format!(
+            r#"{{"meta":{{"tag":"dos","steps":1,"flags":[]}},"tensor_descs":[],"blob_count":{}}}"#,
+            usize::MAX
+        );
+        let mut forged = Vec::with_capacity(4 + forged_hdr.len());
+        forged.extend_from_slice(&(forged_hdr.len() as u32).to_le_bytes());
+        forged.extend_from_slice(forged_hdr.as_bytes());
+        assert!(decode_distributed_plan::<SampleMeta>(&forged).is_err());
     }
 
     #[test]
@@ -8588,7 +8632,7 @@ mod distributed_tests {
         assert_eq!(out[0].as_ref().unwrap(), &DistributedRun::Leader("passthrough".to_owned()));
         assert_eq!(out[1].as_ref().unwrap(), &DistributedRun::FollowerDone);
 
-        // 3. LeaderFailed (unblocks followers cleanly, preserves rank-0 error type)
+        // 3. LeaderFailed (unblocks followers cleanly with Cancelled, preserves rank-0 error type)
         let (out, _) = run_gang(2, None, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |_| -> AuthorResult<LeaderPrep<String, (), ()>> {
@@ -8598,7 +8642,7 @@ mod distributed_tests {
             ))
         });
         assert!(matches!(out[0], Err(AuthorError::MissingWeight { ref slot, .. }) if slot == "upscaler"));
-        assert!(matches!(out[1], Err(AuthorError::InvalidOp { ref detail, .. }) if detail.contains("upscaler")));
+        assert!(matches!(out[1], Err(AuthorError::Cancelled)));
 
         // 4. Paused inside shared run
         let tmp = tempfile::tempdir().unwrap();
@@ -8616,11 +8660,26 @@ mod distributed_tests {
         assert!(matches!(out[1], Err(AuthorError::Paused { checkpoint_path: None, next_step: 3, total_steps: 8 })));
         assert_eq!(std::fs::read(&ckpt_path).unwrap(), b"ckpt");
 
-        // 5. Cancelled and Paused inside rank-0 prepare emit ZERO trailing NCCL calls
-        for is_cancel in [true, false] {
+        // 5a. Paused inside rank-0 prepare broadcasts LeaderPaused so followers exit cleanly
+        let prep_ckpt_path = tmp.path().join("prep_step_checkpoint.bin");
+        let (out, _) = run_gang(2, Some(prep_ckpt_path.clone()), |_, req| {
+            block_on(req.distributed().leader_prepare_then_run(
+                async |req| -> AuthorResult<LeaderPrep<u32, (), ()>> {
+                    req.finish_paused(b"prep-ckpt", 1, 4)?;
+                    unreachable!("finish_paused returns Err(Paused)")
+                },
+                async |_, _, _| unreachable!("must not run"),
+            ))
+        });
+        assert!(matches!(out[0], Err(AuthorError::Paused { checkpoint_path: Some(_), next_step: 1, total_steps: 4 })));
+        assert!(matches!(out[1], Err(AuthorError::Paused { checkpoint_path: None, next_step: 1, total_steps: 4 })));
+        assert_eq!(std::fs::read(&prep_ckpt_path).unwrap(), b"prep-ckpt");
+
+        // 5b. All cancellation variants inside rank-0 prepare emit ZERO trailing NCCL calls
+        for kind in 0..3u8 {
             let bus = MockGangBus::new(2);
             let resolver = MemoryWeightResolver::new();
-            let (mut session, tok) = make_session(240);
+            let (mut session, tok) = make_session(240 + u64::from(kind));
             let mut host = MockGangHost::new(
                 SessionRequestHost::new(&mut session).with_resolver(&resolver),
                 0,
@@ -8630,21 +8689,24 @@ mod distributed_tests {
             let res = with_request(&mut host, |req| {
                 block_on(req.distributed().leader_prepare_then_run(
                     async |_| -> AuthorResult<LeaderPrep<u32, (), ()>> {
-                        if is_cancel {
-                            tok.cancel();
-                            Err(AuthorError::Cancelled)
-                        } else {
-                            Err(AuthorError::Paused { checkpoint_path: None, next_step: 1, total_steps: 4 })
+                        match kind {
+                            0 => {
+                                tok.cancel();
+                                Err(AuthorError::Cancelled)
+                            }
+                            1 => Err(AuthorError::Exec(crate::exec::ExecError::Cancelled)),
+                            _ => Err(AuthorError::Strassen(crate::Error::Cancelled)),
                         }
                     },
                     async |_, _, _| unreachable!("must not run"),
                 ))
             });
-            assert!(if is_cancel {
-                matches!(res, Err(AuthorError::Cancelled))
-            } else {
-                matches!(res, Err(AuthorError::Paused { next_step: 1, total_steps: 4, .. }))
-            });
+            assert!(matches!(
+                res,
+                Err(AuthorError::Cancelled
+                    | AuthorError::Exec(crate::exec::ExecError::Cancelled)
+                    | AuthorError::Strassen(crate::Error::Cancelled))
+            ));
             assert_eq!((bus.broadcast_calls.load(Ordering::SeqCst), bus.gather_calls.load(Ordering::SeqCst)), (0, 0));
         }
     }
