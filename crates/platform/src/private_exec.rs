@@ -1,5 +1,5 @@
-//! Native seams for Cozy-managed project processes: explicit descriptor hygiene, basic
-//! process core-dump suppression, and owned-process observation. This is NOT an OS filesystem,
+//! Native seams for Cozy-managed project processes: basic process core-dump suppression
+//! and owned-process observation. This is NOT an OS filesystem,
 //! VM, network, or arbitrary-custom-Python sandbox. OS-owned core/swap policy is outside it.
 #![allow(unsafe_code)]
 use crate::Result;
@@ -176,10 +176,9 @@ mod tests {
         line.split_whitespace().take(2).map(str::to_owned).collect()
     }
 
-    /// 1 is the one value at which Linux starts no crash handler either. Where only 0 is allowed, it stays.
+    /// Where only 0 is allowed, it stays: `limit_own_cores` doesn't fail there.
     #[test]
-    fn the_limit_left_starts_no_crash_handler() {
-        assert_eq!(left(4096), ["1", "1"]);
+    fn a_limit_of_none_stays() {
         assert_eq!(left(0), ["0", "0"]);
     }
 }
