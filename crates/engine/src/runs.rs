@@ -3961,7 +3961,7 @@ fn need_wanted_objects(
 mod model_need_tests {
     use super::*;
     use std::collections::BTreeMap;
-    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+    use tensorfs::format::{Body, ClassRef, Component, ComponentV2, Config, Dtype, GroupKind, GroupMeta, Header, Location, Tensor};
 
     /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
     fn local_package(dir: &std::path::Path, package: &str) -> Arc<Runs> {
@@ -3969,20 +3969,24 @@ mod model_need_tests {
         let (runs, pool) = read::lease_tests::test_runs_and_pool(dir);
         runs.service.configure_pool(pool).unwrap();
         let store = runs.publisher.store();
-        let chunk = store.put_bytes(&[0u8; 8 * 4096]).unwrap();
+        let chunk = store.put_bytes(&[0u8; 2 * 4096]).unwrap();
+        // Each part's tensors are in a chunk of its own.
         let hold = |name: &str, parts: &[(&str, &[(&str, u64, u64)])]| {
-            let mut offset = 0;
-            let components = parts.iter().map(|(part, tensors)| Component {
-                name: (*part).into(),
-                class: ClassRef::new("test", "1", "Weights"),
-                tensors: tensors.iter().map(|(key, rows, columns)| {
-                    offset += 4096;
-                    let at = Location { chunk: 0, offset: offset - 4096, length: rows * columns * 4 };
-                    Tensor { key: (*key).into(), dtype: Dtype::F32, shape: vec![*rows, *columns], body: Body::Data(at) }
-                }).collect(),
-                ..Default::default()
+            let components = (0..).zip(parts).map(|(chunk, (part, tensors))| ComponentV2 {
+                component: Component {
+                    name: (*part).into(),
+                    class: ClassRef::new("test", "1", "Weights"),
+                    tensors: (0..).zip(*tensors).map(|(n, (key, rows, columns))| {
+                        let at = Location { chunk, offset: n * 4096, length: rows * columns * 4 };
+                        Tensor { key: (*key).into(), dtype: Dtype::F32, shape: vec![*rows, *columns], body: Body::Data(at) }
+                    }).collect(),
+                    ..Default::default()
+                },
+                arch: "test.weights/1".into(),
+                groups: [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 2 * 4096 })].into(),
+                tensor_groups: vec![0; tensors.len()],
             }).collect();
-            let header = Header::new(vec![chunk.clone()], None, components, Default::default()).unwrap();
+            let header = Header::new_v2(vec![chunk.clone(); parts.len()], None, components, Default::default()).unwrap();
             let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             crate::storage::set_local(store, name, &header, &BTreeMap::new(), "bf16").unwrap();
         };
@@ -4224,7 +4228,8 @@ mod model_need_tests {
         let again = |name: &str, note: &str| {
             let mine = crate::storage::local(store, name).unwrap().unwrap();
             let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
-            let made = Header::new(read.chunks.clone(), None, read.components().to_vec(), [("made".to_owned(), note.into())].into()).unwrap();
+            let parts = read.components().iter().map(|part| read.component_v2(&part.name).unwrap()).collect();
+            let made = Header::new_v2(read.chunks.clone(), None, parts, [("made".to_owned(), note.into())].into()).unwrap();
             store.put_bytes(&made.to_cbor().unwrap()).unwrap()
         };
         let trunks = ["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"];
