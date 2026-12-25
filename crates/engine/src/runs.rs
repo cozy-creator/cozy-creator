@@ -930,7 +930,7 @@ impl Runs {
             Ok(_) if ahead && crate::ahead::guess(self.service.engine.run_name(id).sent_as()) => {
                 priority::prepare(crate::ahead::place(self.service.engine.run_name(id).sent_as()), false, rank)
             }
-            Ok(record) if ahead => priority::ahead(record.root_seq(), rank),
+            Ok(record) if ahead => priority::ahead(crate::run_table::turn(record.root_seq()), rank),
             Ok(record) => next(record.root_seq()),
             Err(_) => priority::BEHIND,
         }
@@ -1041,24 +1041,27 @@ impl Runs {
                 Err(refusal) => answers.push(Some(Err(refusal))),
             }
         }
-        // A list's items are sent again after a restart (Calcifer re-sends its lists): their acceptance needn't outlive a crash, so it
-        // isn't synced. Synced, it waited ~1 s for the disk while the machine downloaded at full speed (cl-1123, 44087750572).
-        let synced = !drafts.iter().all(|(_, id, ..)| crate::ahead::hidden(id));
-        let accepting = (drafts.iter_mut())
+        // A list's items are in memory only.
+        let (items, mut runs): (Vec<_>, Vec<_>) = drafts.into_iter().partition(|(_, id, ..)| crate::ahead::hidden(id));
+        let accepting = (runs.iter_mut())
             .map(|(_, id, spec, invocation, references)| crate::journal::Accepting {
                 id,
                 digest: &spec.digest,
                 invocation: std::mem::take(&mut **invocation),
                 objects: references,
-                // Nor is it kept for a restart: its list is sent again, and the start forgets it (`Journal::forget_lists`).
-                spec: if crate::ahead::hidden(id) { &[] } else { spec.journaled.as_slice() },
+                spec: spec.journaled.as_slice(),
             })
-            .collect();
-        let accepted = self.service.engine.accept_runs(actor, accepting, synced)?;
+            .collect::<Vec<_>>();
+        let mut accepted = match accepting.is_empty() {
+            true => vec![],
+            false => self.service.engine.accept_runs(actor, accepting, true)?,
+        };
+        accepted.extend(items.iter().map(|(_, id, spec, invocation, _)| self.service.engine.accept_item(actor, id, &spec.digest, (**invocation).clone())));
+        runs.extend(items);
         drop(custody);
         // One whose preparation can't start holds up none of the others, and waits for its project's next opening.
         let mut failed = None;
-        for ((at, _, spec, ..), accepted) in drafts.into_iter().zip(accepted) {
+        for ((at, _, spec, ..), accepted) in runs.into_iter().zip(accepted) {
             answers[at] = Some(match accepted {
                 Ok((record, new)) => {
                     if new {
@@ -2384,7 +2387,7 @@ impl Runs {
         let caller = self.service.engine.run_name(id);
         match crate::ahead::guess(caller.sent_as()) {
             true => crate::origin::priority::prepare(crate::ahead::place(caller.sent_as()), true, rank),
-            false => crate::origin::priority::guess(self.service.engine.get(id).map_or(u64::MAX, |record| record.root_seq()), rank),
+            false => crate::origin::priority::guess(self.service.engine.get(id).map_or(u64::MAX, |record| crate::run_table::turn(record.root_seq())), rank),
         }
     }
 
@@ -5279,77 +5282,12 @@ mod model_need_tests {
     }
 
     #[test]
-    fn upcoming_and_prepare_items_are_both_marked_background() {
-        let upcoming = format!("{}job-1", crate::ahead::UPCOMING);
-        let prepare = format!("{}guess-1", crate::ahead::PREPARE);
-        let real_run = "run-abc12345";
-        assert!(crate::ahead::hidden(&upcoming));
-        assert!(crate::ahead::hidden(&prepare));
-        assert!(!crate::ahead::hidden(real_run));
-
-        // Verify Journal::jobs() excludes background=true runs (both prepare and upcoming)
-        // while still counting real user runs.
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal = crate::journal::Journal::open(dir.path()).unwrap();
-        let inv = |id: &str| crate::journal::Invocation {
-            package: "pkg".into(),
-            entrypoint: "run".into(),
-            prepares: crate::ahead::hidden(id),
-            background: crate::ahead::hidden(id),
-            ..Default::default()
-        };
-        let accepted = journal
-            .accept_runs(
-                "actor-1",
-                vec![
-                    crate::journal::Accepting {
-                        id: &upcoming,
-                        digest: "d-upcoming",
-                        invocation: inv(&upcoming),
-                        objects: &[],
-                        spec: &[],
-                    },
-                    crate::journal::Accepting {
-                        id: &prepare,
-                        digest: "d-prepare",
-                        invocation: inv(&prepare),
-                        objects: &[],
-                        spec: &[],
-                    },
-                ],
-            )
-            .unwrap();
-        assert_eq!(accepted.len(), 2);
-        assert!(accepted[0].as_ref().unwrap().0.invocation.background);
-        assert!(accepted[1].as_ref().unwrap().0.invocation.background);
-        for (record, _) in accepted.iter().flatten() {
-            assert_eq!(record.invocation.priority(), api::machine::Priority::Batch);
-            let kept = serde_json::to_string(record).unwrap();
-            assert!(!kept.contains("batch"), "an engine from before cl-1607 can't read the word: {kept}");
-            let mut newer = serde_json::to_value(&record.invocation).unwrap();
-            newer["priority"] = "later".into();
-            assert_eq!(serde_json::from_value::<crate::journal::Invocation>(newer).unwrap().priority, api::machine::Priority::Normal, "a stored word it doesn't know");
-        }
-
-        let (working, ended_ms) = journal.jobs(0).unwrap();
-        assert!(!working, "background upcoming/prepare runs must not hold Lifecycle::working()");
-        assert_eq!(ended_ms, 0, "background upcoming/prepare runs must not advance ended_ms");
-
-        let real = journal
-            .accept_runs(
-                "actor-1",
-                vec![crate::journal::Accepting {
-                    id: real_run,
-                    digest: "d-real",
-                    invocation: inv(real_run),
-                    objects: &[],
-                    spec: &[],
-                }],
-            )
-            .unwrap();
-        assert!(!real[0].as_ref().unwrap().0.invocation.background);
-        let (working, _) = journal.jobs(0).unwrap();
-        assert!(working, "real user run must hold Lifecycle::working()");
+    fn what_nobody_asked_for_gives_way_and_an_unknown_priority_is_normal() {
+        let guess = crate::journal::Invocation { background: true, ..Default::default() };
+        assert_eq!(guess.priority(), api::machine::Priority::Batch);
+        let mut newer = serde_json::to_value(crate::journal::Invocation::default()).unwrap();
+        newer["priority"] = "later".into();
+        assert_eq!(serde_json::from_value::<crate::journal::Invocation>(newer).unwrap().priority, api::machine::Priority::Normal);
     }
 
     #[test]

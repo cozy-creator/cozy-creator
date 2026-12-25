@@ -770,9 +770,26 @@ impl Engine {
         parent: &Execution,
         waiting: Option<&str>,
     ) -> io::Result<(Execution, bool)> {
+        self.accept_in_memory(actor, request_id, digest, invocation, Some(parent), waiting)
+    }
+
+    /// Admits a list's item (`ahead`), in memory only: its caller sends its list again after a restart.
+    pub(crate) fn accept_item(&self, actor: &str, id: &str, digest: &str, invocation: Invocation) -> io::Result<(Execution, bool)> {
+        self.accept_in_memory(actor, id, digest, invocation, None, Some(crate::journal::PREPARING))
+    }
+
+    fn accept_in_memory(
+        &self,
+        actor: &str,
+        request_id: &str,
+        digest: &str,
+        invocation: Invocation,
+        parent: Option<&Execution>,
+        waiting: Option<&str>,
+    ) -> io::Result<(Execution, bool)> {
         let scope = self.current_vault_scope();
         let mut owned = self.owned.lock();
-        let (record, is_new) = self.run_table.accept_child(
+        let (record, is_new) = self.run_table.accept(
             scope.clone(),
             actor,
             request_id,
@@ -787,6 +804,22 @@ impl Engine {
         drop(owned);
         self.notify_activity();
         Ok((record, is_new))
+    }
+
+    /// Every list's item here, whoever's.
+    pub(crate) fn items(&self) -> Vec<crate::run_table::Item> {
+        self.run_table.items()
+    }
+
+    /// Forgets item `run`, unless the thread that prepares it hasn't ended.
+    pub(crate) fn forget_item(&self, run: &RunKey) -> bool {
+        if self.preparations.lock().unwrap().contains_key(run) {
+            return false;
+        }
+        self.run_table.remove(run);
+        self.blobs.release_owner(run.scope.as_deref(), &run.id);
+        self.triage_memory.lock().unwrap().remove(run);
+        true
     }
 
     pub(crate) fn is_ephemeral_child(&self, id: &str) -> bool {
@@ -1980,10 +2013,10 @@ impl Engine {
     pub(crate) fn append_coded_warning(&self, id: &str, code: &str, text: &str) -> io::Result<u64> {
         self.append_line(id, serde_json::json!({"level": "warning", "text": text, "code": code}))
     }
-    /// A list's item keeps none: nobody reads them, and it doesn't say whose it is (`private_io::said_openly`).
+    /// A run in memory only keeps none.
     fn append_line(&self, id: &str, line: serde_json::Value) -> io::Result<u64> {
         let key = self.run_key(id);
-        if self.run_table.is_ephemeral_child(&key) || crate::ahead::hidden(self.run_name(id).sent_as()) {
+        if self.run_table.is_ephemeral_child(&key) {
             return Ok(0);
         }
         let private = self.private_storage(id).ok().flatten();
@@ -2435,6 +2468,9 @@ impl Engine {
     /// Run `id` prepares again if it waited `needs_access` (one sender of its access wins).
     pub(crate) fn unpark(&self, id: &str) -> io::Result<bool> {
         let key = self.run_key(id);
+        if self.run_table.contains(&key) {
+            return Ok(false);
+        }
         let unparked = crate::private_journal::unit(true, || {
             let mut owned = self.owned.lock();
             let unparked = self.with_journal(|j| j.unpark(id))?;
@@ -2540,7 +2576,7 @@ impl Engine {
                 let mut working = false;
                 let mut ended = since;
                 for scope_id in vault.unlocked_scopes() {
-                    if self.run_table.has_nonterminal_in_scope(Some(scope_id.as_str())) {
+                    if self.run_table.has_job_in_scope(Some(scope_id.as_str())) {
                         working = true;
                     }
                     if let Ok((w, e)) = crate::sealed_vault::within_scope(scope_id.clone(), || {
@@ -2556,7 +2592,7 @@ impl Engine {
         let scope = self.current_vault_scope();
         let (journal_working, ended) = self.read_journal(|j| j.jobs(since))?;
         Ok((
-            journal_working || self.run_table.has_nonterminal_in_scope(scope.as_deref()),
+            journal_working || self.run_table.has_job_in_scope(scope.as_deref()),
             ended,
         ))
     }

@@ -1,6 +1,6 @@
 //! Greenfield in-memory `RunTable` and dedicated async background SQLite writer (`cl-1495`).
 //!
-//! Live executions, ephemeral child calls (`!invocation.parent.is_empty()`), in-flight progress,
+//! Live executions, ephemeral child calls (`!invocation.parent.is_empty()`), a list's items (`ahead`), in-flight progress,
 //! parent→child cancellation links, and direct `oneshot` completion waiters live strictly in memory
 //! inside [`RunTable`]. A top-level run's log lines, calls and measurements are written a moment later
 //! ([`Records`]), and before its end is.
@@ -379,6 +379,19 @@ impl PendingWaiters {
 }
 
 /// Live in-memory execution record managed by [`RunTable`] for ephemeral child runs.
+/// A list's item: whose it is, by the id its list has for it, and whether its run is over.
+pub(crate) struct Item {
+    pub run: RunKey,
+    pub actor: String,
+    pub id: String,
+    pub over: bool,
+}
+
+/// The place in line of the run numbered `seq` among those numbered in the same way: runs in memory have a range of their own.
+pub(crate) fn turn(seq: u64) -> u64 {
+    seq % FIRST_EPHEMERAL_CHILD_ID
+}
+
 pub(crate) struct LiveRun {
     pub record: Execution,
     /// True for child calls (`!record.invocation.parent.is_empty()`): zero SQLite rows/fsyncs.
@@ -474,31 +487,34 @@ impl RunTable {
     /// inherits `local_private`, `root`, and `family` from `parent`, and registers the child ID
     /// on `parent`'s `LiveRun.children` list for O(1) parent→child cancel propagation.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn accept_child(
+    /// Accepts a call of `parent`, or a list's item, which has none.
+    pub(crate) fn accept(
         &self,
         scope: Option<String>,
         actor: &str,
         request_id: &str,
         digest: &str,
         mut invocation: Invocation,
-        parent: &Execution,
+        parent: Option<&Execution>,
         waiting: Option<&str>,
     ) -> io::Result<(Execution, bool)> {
-        if invocation.local_private.as_ref().is_some_and(|child_scope| {
-            parent
-                .invocation
-                .local_private
-                .as_ref()
-                .is_none_or(|p| p.project_id != child_scope.project_id)
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "A sub-task cannot be moved to a different private workspace.",
-            ));
+        if let Some(parent) = parent {
+            if invocation.local_private.as_ref().is_some_and(|child_scope| {
+                parent
+                    .invocation
+                    .local_private
+                    .as_ref()
+                    .is_none_or(|p| p.project_id != child_scope.project_id)
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "A sub-task cannot be moved to a different private workspace.",
+                ));
+            }
+            invocation.local_private = parent.invocation.local_private.clone();
+            invocation.root = parent.root_seq().to_string();
+            invocation.family = parent.family().unwrap_or_default().into();
         }
-        invocation.local_private = parent.invocation.local_private.clone();
-        invocation.root = parent.root_seq().to_string();
-        invocation.family = parent.family().unwrap_or_default().into();
         let stored_req =
             crate::journal::stored_id(invocation.local_private.as_ref(), request_id);
         let pub_key = (scope.clone(), actor.to_owned(), stored_req);
@@ -580,12 +596,13 @@ impl RunTable {
         inner.by_public.insert(pub_key, key.clone());
         inner.runs.insert(key, LiveRun::new(record.clone(), true));
 
-        let parent_key = RunKey::new(scope, &parent.id);
-        inner
-            .children_by_parent
-            .entry(parent_key)
-            .or_default()
-            .push(id);
+        if let Some(parent) = parent {
+            inner
+                .children_by_parent
+                .entry(RunKey::new(scope, &parent.id))
+                .or_default()
+                .push(id);
+        }
         Ok((record, true))
     }
 
@@ -877,6 +894,23 @@ impl RunTable {
             .iter()
             .filter(|(k, v)| k.scope.as_deref() == scope && !v.record.state.terminal())
             .map(|(_, v)| v.record.clone())
+            .collect()
+    }
+
+    /// Whether a job in `scope` isn't over: a list's item is none (`Invocation::background`).
+    pub(crate) fn has_job_in_scope(&self, scope: Option<&str>) -> bool {
+        self.nonterminal_in_scope(scope).iter().any(|record| !record.invocation.background)
+    }
+
+    /// Every list's item here (`ahead`).
+    pub(crate) fn items(&self) -> Vec<Item> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.runs.iter())
+            .filter(|(_, live)| live.record.invocation.background)
+            .filter_map(|(key, live)| {
+                let sent = live.record.submission.as_ref()?;
+                Some(Item { run: key.clone(), actor: sent.actor.clone(), id: sent.request_id.clone(), over: live.record.state.terminal() })
+            })
             .collect()
     }
 

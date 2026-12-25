@@ -1576,6 +1576,11 @@ impl Journal {
         }
         commit(tx)?;
         // Its WAL is the engine's to empty, its status reader held off (`Engine::empty_wal`).
+        self.rewrite_owed()
+    }
+
+    /// The journal is rewritten (`compact`) unless it says it was since its rows were last deleted without it.
+    fn rewrite_owed(&self) -> io::Result<()> {
         let secure: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM machine_metadata WHERE key='secure_delete')", [], |row| row.get(0)).map_err(db_error)?;
         if !secure { self.compact() }
         Ok(())
@@ -1596,7 +1601,7 @@ impl Journal {
 
     /// The journal rewritten whole, its WAL emptied before and after: `secure_delete` zeroes a deleted cell, but not the older
     /// copies of its rows a build without it (0.24, 0.25) left in free space, which only a rewrite overwrites. Run after a
-    /// retirement, and at the one start that forgets an earlier build's list requests (`forget_lists`); atomic (a crash leaves the
+    /// retirement, and at the one start that erases an earlier build's list items (`forget_lists`); atomic (a crash leaves the
     /// journal as it was); its scratch copy stays in RAM. Once done,
     /// the journal holds no such copy and a lock's retirement no longer rewrites it.
     fn compact(&self) {
@@ -2775,35 +2780,24 @@ impl Journal {
         Ok((held, record.invocation.parent))
     }
 
-    /// A starting machine forgets its list items' runs (`ahead`: an upcoming job's, a guess's), every row of theirs, the WAL emptied
-    /// (cl-1123): their callers send their lists again, and an earlier build kept each one's request whole, an encrypted project's
-    /// draft too, outside its vault. `secure_delete` zeroes a deleted cell, not a copy of it a page's rebalancing left in free space:
-    /// a journal that held such a request is rewritten (`compact`), so none of its bytes stays in the file.
+    /// The rows an earlier build kept of its lists' items (`ahead`) go, and the journal is rewritten, by the next start if a stop cuts
+    /// that off: `secure_delete` zeroes a deleted cell, not a copy of it a page's rebalancing left in free space.
     pub(crate) fn forget_lists(&mut self) -> io::Result<()> {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-        let rows: Vec<(i64, String, bool)> = {
-            let mut statement = tx.prepare("SELECT id, invocation, EXISTS(SELECT 1 FROM run_specs WHERE execution=executions.id) FROM executions
-                WHERE substr(request_id,1,length(?1))=?1 OR substr(request_id,1,length(?2))=?2").map_err(db_error)?;
-            let rows = statement.query_map(params![crate::ahead::PREPARE, crate::ahead::UPCOMING], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(db_error)?;
+        let rows: Vec<i64> = {
+            let mut statement = tx.prepare("SELECT id FROM executions WHERE substr(request_id,1,length(?1))=?1 OR substr(request_id,1,length(?2))=?2").map_err(db_error)?;
+            let rows = statement.query_map(params![crate::ahead::PREPARE, crate::ahead::UPCOMING], |row| row.get(0)).map_err(db_error)?;
             rows.collect::<Result<_, _>>().map_err(db_error)?
         };
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let empty = |invocation: &str| serde_json::from_str::<Value>(invocation).is_ok_and(|value| value["input"].as_object().is_some_and(|input| input.is_empty()));
-        let requests = rows.iter().any(|(_, invocation, spec)| *spec || !empty(invocation.as_str()));
-        for (id, ..) in &rows {
-            delete_execution(&tx, *id)?;
-        }
-        commit(tx)?;
-        match requests {
-            true => self.compact(),
-            false => {
-                self.empty_wal();
+        if !rows.is_empty() {
+            for id in &rows {
+                delete_execution(&tx, *id)?;
             }
-        }
-        tracing::info!("{} list items' runs forgotten: their lists come again{}", rows.len(), if requests { "; the journal rewritten, as it held their requests" } else { "" });
-        Ok(())
+            tx.execute("DELETE FROM machine_metadata WHERE key='secure_delete'", []).map_err(db_error)?;
+            commit(tx)?;
+            tracing::info!("{} list items' rows of an earlier build erased", rows.len());
+        } else { drop(tx) }
+        self.rewrite_owed()
     }
 
     /// A restarted machine holds no preparation. A preparing run it kept the spec of prepares
@@ -3474,20 +3468,16 @@ impl Journal {
     /// Accepted history remains evidence of use even after every execution is terminal.
     /// Whether a job (any run asked of this machine: a call, a warm-up, an upload) is queued or
     /// running, and when the last one ended: `since` or later. One waiting for its sender's access
-    /// (`NEEDS_ACCESS`) is none: a sender that never comes back leaves the machine idle. Nor is a
-    /// caller's guess (`Invocation::background`, cl-1104): what a machine fetches in case it is asked
-    /// is no use of it.
+    /// (`NEEDS_ACCESS`) is none: a sender that never comes back leaves the machine idle.
     /// A record changed since `since` is the only one that can have stopped after it, so each
     /// sample reads only what changed.
     pub(crate) fn jobs(&self, since: i64) -> io::Result<(bool, i64)> {
         self.connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM executions WHERE state IN ('queued','starting','running')
-                   AND COALESCE(json_extract(record,'$.waiting_reason'),'')<>?2
-                   AND COALESCE(json_extract(record,'$.invocation.background'),0)=0),
+                   AND COALESCE(json_extract(record,'$.waiting_reason'),'')<>?2),
                  (SELECT MAX(json_extract(record,'$.finished_at_ms')) FROM executions
-                   WHERE updated_ms>=?1 AND state IN ('completed','failed','canceled')
-                   AND COALESCE(json_extract(record,'$.invocation.background'),0)=0)",
+                   WHERE updated_ms>=?1 AND state IN ('completed','failed','canceled'))",
                 params![since, NEEDS_ACCESS],
                 |row| Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?.unwrap_or(0).max(since))),
             )
@@ -4629,12 +4619,52 @@ fn ensure_root_times_memory_limit_column(conn: &Connection) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether any file of the journals under `dir` has `text` in its bytes, or as the numbers a record's bytes are written in (`Preparation`).
+#[cfg(test)]
+pub(crate) fn holds(dir: &Path, text: &str) -> bool {
+    fn read(dir: &Path, raw: &mut Vec<Vec<u8>>) {
+        for file in fs::read_dir(dir).unwrap().map(|file| file.unwrap()) {
+            if file.file_type().unwrap().is_dir() {
+                read(&file.path(), raw);
+            } else if file.file_name().to_string_lossy().starts_with("executions.sqlite3") {
+                raw.push(fs::read(file.path()).unwrap());
+            }
+        }
+    }
+    let mut raw = vec![];
+    read(dir, &mut raw);
+    assert!(!raw.is_empty());
+    let numbers = serde_json::to_string(text.as_bytes()).unwrap();
+    let forms = [text, numbers.trim_matches(['[', ']'])];
+    raw.iter().any(|file| forms.iter().any(|form| file.windows(form.len()).any(|bytes| bytes == form.as_bytes())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A power loss keeps a prefix of each database, not the same one: whichever fell behind, the run stands where its last flushed
     /// revision or its row says, and its next revision passes every one its observers had read.
+    /// What an earlier build wrote of its lists' items is in no byte of the journal once a start erased it.
+    #[test]
+    fn an_earlier_builds_list_items_leave_no_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        let items: Vec<String> = (0..300).map(|n| format!("{}{n}", if n % 2 == 0 { crate::ahead::PREPARE } else { crate::ahead::UPCOMING })).collect();
+        for id in &items {
+            let invocation = Invocation { package: "author/qz7sunflower".into(), entrypoint: "draw".into(), prepares: true, background: true, ..Default::default() };
+            journal.accept_runs("actor", vec![Accepting { id, digest: "sha256:1", invocation, objects: &[], spec: b"qz7sunflower" }]).unwrap();
+        }
+        let run = Accepting { id: "a-run", digest: "sha256:2", invocation: Invocation::default(), objects: &[], spec: &[] };
+        journal.accept_runs("actor", vec![run]).unwrap();
+        assert!(holds(dir.path(), "qz7sunflower"));
+        journal.forget_lists().unwrap();
+        assert!(!holds(dir.path(), "qz7sunflower"));
+        assert!(journal.get_public(Some("actor"), "a-run").is_ok());
+        drop(journal);
+        assert!(!holds(dir.path(), "qz7sunflower"));
+    }
+
     #[test]
     fn a_power_loss_costs_a_run_only_its_routine_revisions() {
         let dir = tempfile::tempdir().unwrap();
