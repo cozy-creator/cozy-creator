@@ -637,7 +637,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
         })
         .collect();
     // Its key is its machine's list's to give (`Lists::key`).
-    Ok(Ok((v1::Predicted { key: String::new(), spec, interface: None }, package.name.clone() + "/" + &renderer.function, key, files)))
+    Ok(Ok((v1::Predicted { key: String::new(), spec, interface: None, connected: encrypted }, package.name.clone() + "/" + &renderer.function, key, files)))
 }
 
 /// The digest `renderer`'s release must install (xs-196): the one this project's lock recorded at its first run of it, else its card's.

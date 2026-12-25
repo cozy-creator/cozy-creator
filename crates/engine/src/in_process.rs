@@ -2935,6 +2935,56 @@ mod tests {
         assert!(ran.status.success() && said.contains("1 passed"), "{said}");
     }
 
+    /// A list that names an item it named before means that one. After a restart each item is taken anew, whatever its earlier row said:
+    /// prepared once and not refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_sent_again_is_prepared_once_after_a_restart_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = |key: &str, connected| v1::Predicted {
+            key: key.into(),
+            connected,
+            // Its Hub can't be reached, so it's being prepared until it's dropped.
+            spec: v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Release(v1::Release { package: "author/package".into(), ..Default::default() })),
+                entrypoint: "run".into(),
+                payload: Some(v1::Json::parse(serde_json::json!({ "prompt": "a field" }).to_string()).unwrap()),
+                hub: Some(v1::HubAccess { origin: "https://hub.invalid".into(), ..Default::default() }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (upcoming, prepare) = (vec![item("job", true), item("other-job", false)], vec![item("guess", true), item("other-guess", false)]);
+        let mut rows = vec![];
+        for _ in 0..2 {
+            let host = InProcessMachine::boot_local(local_options(dir.path(), 19)).await.unwrap();
+            let (machine, runs) = (host.machine(), host.live().unwrap().runs.clone());
+            let mut before = vec![];
+            for _ in 0..2 {
+                machine.upcoming(v1::Upcoming { jobs: upcoming.clone() }).await.unwrap();
+                machine.prepare(v1::Prepare { items: prepare.clone() }).await.unwrap();
+                let until = std::time::Instant::now() + Duration::from_secs(20);
+                let now = loop {
+                    let ahead = machine.status().await.unwrap().ahead;
+                    let going = |run: &v1::RunState| run.number > 0 && matches!(run.state.as_str(), "queued" | "preparing") && run.reason.is_none();
+                    if ahead.len() == 4 && ahead.iter().all(going) {
+                        break ahead.into_iter().map(|run| (run.id, run.number)).collect::<Vec<_>>();
+                    }
+                    assert!(std::time::Instant::now() < until, "{ahead:?}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                assert!(before.is_empty() || before == now, "{before:?} {now:?}");
+                before = now;
+            }
+            assert_eq!(runs.live_ids(machine.actor).unwrap().len(), 4);
+            let id = format!("{}guess", crate::ahead::PREPARE);
+            rows.push(runs.service.engine.get_public(Some(&crate::runs::actor_id(machine.actor)), &id).unwrap().submission.unwrap().invocation_digest);
+            drop(runs);
+            stop(host);
+        }
+        assert_ne!(rows[0], rows[1]);
+    }
+
     #[ignore = "run by the_log_says_a_run_by_the_machines_own_number"]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runs_to_look_for() {
@@ -2982,7 +3032,7 @@ mod tests {
         let host = InProcessMachine::boot_local(options()).await.unwrap();
         let machine = host.machine();
         machine.put_objects(vec![(digest.clone(), LENGTH as u64, picture)]).await.unwrap();
-        machine.prepare(v1::Prepare { items: vec![v1::Predicted { key: key.clone(), spec: call("a field"), interface: None }] }).await.unwrap();
+        machine.prepare(v1::Prepare { items: vec![v1::Predicted { key: key.clone(), spec: call("a field"), ..Default::default() }] }).await.unwrap();
         says("can't connect", String::new()).await;
         let runs = [("same", predicted(call("a field"))), ("other", predicted(call("a forest"))), ("with-token", with_token)];
         let runs = runs.map(|(id, spec)| v1::RunRequest { id: format!("{MARK}-{id}"), spec }).to_vec();

@@ -83,6 +83,29 @@ static IDENTIFIED: LazyLock<Mutex<HashMap<String, serde_json::Value>>> = LazyLoc
 /// is guessed anew), and may reach this machine after the list does. Its request is kept `ADOPTABLE` for that call to adopt.
 static DROPPED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
 
+/// What one start of a machine keeps of its callers' lists in memory, beside this module's.
+pub(crate) struct Lists {
+    /// The items kept only while their caller lists them and follows this machine (`v1::Predicted::connected`), by their run's id: whose
+    /// each is, and the space its run is in. Once that's over, its run ends and its row goes (`forget`).
+    connected: Mutex<HashMap<String, (VerifiedActor, Option<String>)>>,
+    /// Made anew at each start (`digest`).
+    salt: String,
+}
+
+impl Default for Lists {
+    fn default() -> Self {
+        Self { connected: Mutex::default(), salt: crate::uuid::simple().to_string() }
+    }
+}
+
+impl Lists {
+    /// A list item's request in the journal: only this start of the machine can tell it by its digest, and none of these rows outlives it
+    /// (`Journal::forget_lists`).
+    pub(crate) fn digest(&self, request: &str) -> String {
+        format!("sha256:{}", tensorfs::sha256::hex_digest(format!("{}\0{request}", self.salt).as_bytes()))
+    }
+}
+
 /// How long a dropped item's request may still be adopted.
 const ADOPTABLE: Duration = Duration::from_secs(120);
 
@@ -225,6 +248,12 @@ pub(crate) fn extras(caller: &RunName) -> Stop {
     stop
 }
 
+/// Whether anything of list item `id`'s request is still in memory.
+#[cfg(test)]
+pub(crate) fn remembers(id: &str) -> bool {
+    lock(&PREDICTED).contains_key(id) || lock(&IDENTIFIED).contains_key(id)
+}
+
 /// A run of a list item's (an upcoming job's, a guess's): one the machine makes ready, and loads (cl-1123); never listed.
 pub(crate) fn hidden(id: &str) -> bool {
     id.starts_with(UPCOMING) || id.starts_with(PREPARE)
@@ -244,10 +273,13 @@ pub(crate) fn put(
     items: Vec<v1::Predicted>,
     admission: crate::machine::lifecycle::Admission,
 ) -> Result<(), Error> {
-    let mut identities = vec![];
+    let (mut identities, mut connected) = (vec![], vec![]);
     let requests: Vec<v1::RunRequest> = (items.into_iter())
-        .map(|v1::Predicted { key, spec, interface: _ }| {
+        .map(|v1::Predicted { key, spec, interface: _, connected: while_connected }| {
             let id = format!("{prefix}{key}");
+            if while_connected {
+                connected.push((id.clone(), (actor, crate::sealed_vault::current_scope())));
+            }
             identities.push((id.clone(), crate::runs::identity(spec.clone()).unwrap_or_default()));
             if let Some(value) = crate::runs::identity_value(spec.clone()) {
                 lock(&IDENTIFIED).insert(id.clone(), value);
@@ -266,47 +298,14 @@ pub(crate) fn put(
     let ids: Vec<String> = requests.iter().map(|request| request.id.clone()).collect();
     let list = (crate::runs::actor_id(actor), prefix);
     lock(&LISTED).insert(list.clone(), ids.clone());
+    // Only now that they're listed: `forget` takes the others away.
+    lock(&runs.service.engine.lists.connected).extend(connected);
     // A prepare list's order is its items' order in the download line (cl-1278).
     let moved = if prefix == PREPARE { placed(&ids) } else { vec![] };
-    // What no list names now loads no more (cl-1123).
-    if let Some(pool) = runs.service.pool() {
-        pool.unlist(&crate::runs::actor_id(actor));
-    }
-    // What no list names any more is weighed no more.
-    let named: Vec<String> = lock(&LISTED).values().flatten().cloned().collect();
-    lock(&NEEDS).retain(|id, _| named.contains(id));
-    lock(&PLACES).retain(|id, _| named.contains(id));
-    lock(&FETCHES).retain(|id, lined| {
-        lined.retain(|(fetch, _)| fetch.strong_count() > 0);
-        named.contains(id)
-    });
-    // What no list names now is adoptable a while yet (`DROPPED`).
-    let kept = {
-        let mut dropped = lock(&DROPPED);
-        let now = Instant::now();
-        for id in lock(&PREDICTED).keys().filter(|id| !named.contains(id)) {
-            dropped.entry(id.clone()).or_insert(now);
-        }
-        dropped.retain(|id, at| !named.contains(id) && at.elapsed() < ADOPTABLE);
-        dropped.keys().cloned().collect::<Vec<String>>()
-    };
-    {
-        let mut predicted = lock(&PREDICTED);
-        predicted.extend(identities);
-        predicted.retain(|id, _| named.contains(id) || kept.contains(id));
-    }
-    lock(&IDENTIFIED).retain(|id, _| named.contains(id) || kept.contains(id));
-    lock(&EXTRAS).retain(|id, (run, stop)| {
-        let named = named.contains(id);
-        if !named {
-            stop.cancel();
-            tracing::info!("list item {run} dropped: its extras stop downloading");
-        }
-        named
-    });
+    lock(&PREDICTED).extend(identities);
+    unlisted(runs, &list.0);
     {
         let mut planning = lock(&PLANNING);
-        planning.retain(|id, _| named.contains(id));
         for id in &ids {
             planning.entry(id.clone()).or_insert(None);
         }
@@ -331,6 +330,90 @@ pub(crate) fn put(
         })
         .map_err(|error| Error::internal("list_unadmitted", error.to_string()))?;
     Ok(())
+}
+
+/// `actor`'s lists changed: what no list names any more loads no more (cl-1123), and is weighed and kept no more.
+fn unlisted(runs: &Runs, actor: &str) {
+    if let Some(pool) = runs.service.pool() {
+        pool.unlist(actor);
+    }
+    let named: Vec<String> = lock(&LISTED).values().flatten().cloned().collect();
+    lock(&NEEDS).retain(|id, _| named.contains(id));
+    lock(&PLACES).retain(|id, _| named.contains(id));
+    lock(&FETCHES).retain(|id, lined| {
+        lined.retain(|(fetch, _)| fetch.strong_count() > 0);
+        named.contains(id)
+    });
+    // What no list names now is adoptable a while yet (`DROPPED`).
+    let kept = {
+        let mut dropped = lock(&DROPPED);
+        let now = Instant::now();
+        let connected = lock(&runs.service.engine.lists.connected);
+        for id in lock(&PREDICTED).keys().filter(|id| !named.contains(id) && !connected.contains_key(*id)) {
+            dropped.entry(id.clone()).or_insert(now);
+        }
+        drop(connected);
+        dropped.retain(|id, at| !named.contains(id) && at.elapsed() < ADOPTABLE);
+        dropped.keys().cloned().collect::<Vec<String>>()
+    };
+    lock(&PREDICTED).retain(|id, _| named.contains(id) || kept.contains(id));
+    lock(&IDENTIFIED).retain(|id, _| named.contains(id) || kept.contains(id));
+    lock(&EXTRAS).retain(|id, (run, stop)| {
+        let named = named.contains(id);
+        if !named {
+            stop.cancel();
+            tracing::info!("list item {run} dropped: its extras stop downloading");
+        }
+        named
+    });
+    lock(&PLANNING).retain(|id, _| named.contains(id));
+}
+
+/// The items kept only while their caller follows this machine go once it doesn't (`follows`, by its id): off their lists, and what
+/// prepares one stops.
+pub(crate) fn unfollowed(runs: &Runs, follows: impl Fn(&str) -> bool) {
+    let mut gone: HashMap<String, Vec<String>> = HashMap::new();
+    for (id, (actor, _)) in lock(&runs.service.engine.lists.connected).iter() {
+        let actor = crate::runs::actor_id(*actor);
+        if !follows(&actor) {
+            gone.entry(actor).or_default().push(id.clone());
+        }
+    }
+    if gone.is_empty() {
+        return;
+    }
+    for (actor, ids) in &gone {
+        lock(&LISTED).iter_mut().filter(|((of, _), _)| of == actor).for_each(|(_, listed)| listed.retain(|id| !ids.contains(id)));
+        lock(&HANDED).iter_mut().for_each(|handed| handed.dropped.retain(|id| !ids.contains(id)));
+        unlisted(runs, actor);
+    }
+    tracing::info!("{} list items dropped: their computers are gone", gone.values().map(Vec::len).sum::<usize>());
+    forget(runs);
+}
+
+/// Of the items kept only while they're listed, those on no list any more: a run that prepares one ends, and one that ended is erased.
+fn forget(runs: &Runs) {
+    let mut named: Vec<String> = lock(&LISTED).values().flatten().cloned().collect();
+    named.extend(lock(&HANDED).iter().flat_map(|handed| handed.dropped.clone()));
+    let over: Vec<_> = lock(&runs.service.engine.lists.connected).iter().filter(|(id, _)| !named.contains(id)).map(|(id, of)| (id.clone(), of.clone())).collect();
+    for (id, (actor, vault_scope)) in over {
+        let done = crate::sealed_vault::within_optional_scope(vault_scope, || match runs.live_ids(actor)?.contains(&id) {
+            // `ended` comes back for it.
+            true => runs.cancel(actor, &id).map(|_| false),
+            false => runs.purge_artifacts(actor, &id).map(|()| true),
+        });
+        match done {
+            Ok(true) => {
+                let mut connected = lock(&runs.service.engine.lists.connected);
+                // Listed again since, it's kept.
+                if !lock(&LISTED).values().flatten().any(|listed| *listed == id) {
+                    connected.remove(&id);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!("a list item nobody waits for couldn't be erased, and is tried again: {}", error.code),
+        }
+    }
 }
 
 /// List put `put`'s items admitted, one put at a time, unless a newer put of its list came since (which admits its own, and drops
@@ -418,7 +501,10 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
         }
         Err(error) => ids.iter().for_each(|id| refused(&mut *planning, id, &error)),
     }
+    drop(planning);
     tracing::info!("{prefix} list: {} items admitted in {} ms", ids.len(), began.elapsed().as_millis());
+    // What this list dropped, and what lost its caller while it was admitted.
+    forget(runs);
 }
 
 /// To `states` (the runs of `listed`), each listed item not yet admitted, `planning`; one its admission refused, failed and why.
@@ -450,6 +536,7 @@ pub(crate) fn ended(runs: &Runs, id: &str) {
     if hidden(id) {
         lock(&LINED).remove(id);
         settle(runs, |handed| handed.iter_mut().for_each(|handed| handed.waiting.retain(|waiting| waiting != id)));
+        forget(runs);
     }
 }
 

@@ -228,6 +228,7 @@ pub(crate) struct Engine {
     /// Projects whose folders were gone as a run of theirs was to be written, and whether a thread looks for each (`look_for_folders`):
     /// none of their runs is tried again until its folder is back.
     away: Mutex<HashMap<String, bool>>,
+    pub(crate) lists: crate::ahead::Lists,
     /// Projects currently draining async ops for retirement (`close_private_storage` / `erase_project`),
     /// preventing concurrent async journal ops from slipping past `flush_journal()` (`cl-1495`).
     retiring_projects: Mutex<HashSet<String>>,
@@ -506,6 +507,7 @@ impl Engine {
             private_roots: Mutex::default(),
             gone: Mutex::default(),
             away: Mutex::default(),
+            lists: crate::ahead::Lists::default(),
             retiring_projects: Mutex::default(),
             custody: Default::default(),
             active: Mutex::new(HashMap::new()),

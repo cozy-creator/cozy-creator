@@ -1847,7 +1847,7 @@ pub(crate) async fn prefetch_upcoming(
         jobs.push(v1::Predicted {
             key: format!("prefetch-{idx}-{slug}"),
             spec,
-            interface: None,
+            ..Default::default()
         });
         queued.push(item.to_owned());
     }

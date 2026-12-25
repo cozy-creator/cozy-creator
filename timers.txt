@@ -144,7 +144,7 @@ crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn | 
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn#2 | wait_timeout | poll_interval | n | condvar wake slice polling external cancel flag during unbounded wasm run
 crates/engine/src/activity.rs | listed | elapsed_cmp | UNSEEN | n | prune inactive client activity entries from UI listing
 crates/engine/src/ahead.rs | make_way | wait_timeout_while | LET_GO | e | post-cancel drain grace for speculative prepare tasks to release holds
-crates/engine/src/ahead.rs | put | elapsed_cmp | ADOPTABLE | n | speculative prepare entry adoptability cache window
+crates/engine/src/ahead.rs | unlisted | elapsed_cmp | ADOPTABLE | n | speculative prepare entry adoptability cache window
 crates/engine/src/api/cozy1.rs | session | tokio::sleep_until | dyn | c | session heartbeat / keepalive wake deadline
 crates/engine/src/api/server.rs | booting | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
 crates/engine/src/api/server.rs | serve_http | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion

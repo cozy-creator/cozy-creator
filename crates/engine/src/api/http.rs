@@ -17,7 +17,7 @@ use axum::{
         IntoResponse, Response,
     },
     routing::{delete, get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use api::error::{Envelope, Error};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -1174,6 +1174,7 @@ async fn mark_outputs_saved(
 async fn unlock_vault_scope(
     State(m): State<Machine>,
     Path(scope): Path<String>,
+    openers: Option<Extension<Arc<crate::sealed_vault::Openers>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Answer {
@@ -1201,6 +1202,10 @@ async fn unlock_vault_scope(
                     locked: false,
                 });
             };
+            // Held here too: the connection can end before this does.
+            if let Some(Extension(openers)) = &openers {
+                openers.add(vault, &actor);
+            }
             let resp = runs.open_scope(vault, &scope, key_bytes, &actor).map_err(|err| match err {
                 crate::sealed_vault::UnlockError::InvalidScope(msg) => Error::validation("invalid_project_scope", msg),
                 crate::sealed_vault::UnlockError::InvalidKey => Error::forbidden("vault_key_invalid", "the supplied key does not match this vault scope's keybag"),
@@ -2453,6 +2458,25 @@ mod tests {
         assert_eq!(asked(&mut app, &first).await, StatusCode::OK);
         assert!(locked().await);
 
+        // Opened over a connection with no stream: it's open as long as that lasts, also before its first request.
+        let opens = |over: &Arc<crate::sealed_vault::Openers>| {
+            let body = serde_json::to_vec(&v1::VaultUnlockRequest { key_b64: STANDARD.encode(KEY) }).unwrap();
+            let request = Request::post(format!("/v1/vault-scopes/{SCOPE}/unlock")).header(header::AUTHORIZATION, &first).extension(over.clone());
+            request.body(Body::from(body)).unwrap()
+        };
+        let connection = Arc::default();
+        assert_eq!(send(&mut app, opens(&connection)).await.status(), StatusCode::OK);
+        assert!(stays_open().await && asked(&mut app, &first).await == StatusCode::OK && stays_open().await);
+        drop(connection);
+        assert!(locked().await);
+        // The next one ends while it still opens the project.
+        let (mut opening, request) = (app.clone(), opens(&Arc::default()));
+        let opening = tokio::spawn(async move { send(&mut opening, request).await.status() });
+        tokio::task::yield_now().await;
+        opening.abort();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(locked().await);
+
         // A key the Hub no longer names, even if only for a moment.
         tokio::spawn(crate::sealed_vault::let_go_with_keys(vault.clone(), keys.clone()));
         let _following = follow(&mut app, &first).await;
@@ -2510,6 +2534,91 @@ mod tests {
         drop((first, second));
         let (_third, queue, warm) = follows().await;
         assert_eq!((queue, warm), told, "one that begins after the last one ended");
+    }
+
+    /// What a caller marks as kept while it's connected is dropped with its last Status stream, and with its list. The rest stays.
+    #[tokio::test]
+    async fn what_is_prepared_for_a_connected_computer_goes_with_it() {
+        const SCOPE: &str = "scratch:55555555555555555555555555555555";
+        let dir = tempfile::tempdir().unwrap();
+        let worker = "worker-connected-items";
+        let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x56; 32]).unwrap();
+        let actor = actor_id(VerifiedActor { public_key: key.verifying_key().actor_bytes(), owner: true, owns_machine: true });
+        let keys = crate::api::auth::Keys::fixed(vec![key.verifying_key()]);
+        let (mut app, runs) = test_router(dir.path(), worker, keys, api::config::EncryptObjects::Ephemeral);
+        let auth = machine_cap(&key, worker);
+        let body = serde_json::to_vec(&v1::VaultUnlockRequest { key_b64: STANDARD.encode([0x44; 32]) }).unwrap();
+        let request = Request::post(format!("/v1/vault-scopes/{SCOPE}/unlock")).header(header::AUTHORIZATION, &auth);
+        assert_eq!(send(&mut app, request.body(Body::from(body)).unwrap()).await.status(), StatusCode::OK);
+
+        // Their Hub can't be reached, so both are being prepared until they're dropped.
+        let spec = |prompt: &str| v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: "author/package".into(), ..Default::default() })),
+            entrypoint: "draw".into(),
+            payload: Some(v1::Json::parse(serde_json::json!({ "prompt": prompt }).to_string()).unwrap()),
+            hub: Some(v1::HubAccess { origin: "https://hub.invalid".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let connected = v1::Predicted { key: "connected".into(), spec: spec("a field"), connected: true, ..Default::default() };
+        let kept = v1::Predicted { key: "kept".into(), spec: spec("a forest"), ..Default::default() };
+        let ids = [&connected, &kept].map(|item| format!("{}{}", crate::ahead::PREPARE, item.key));
+        let mut listing = app.clone();
+        let mut lists = async |items: &[&v1::Predicted]| {
+            let body = serde_json::to_vec(&v1::Prepare { items: items.iter().map(|item| (*item).clone()).collect() }).unwrap();
+            let request = Request::put(path::PREPARE).header(header::AUTHORIZATION, &auth).header(v1::PROJECT_SCOPE, SCOPE);
+            assert_eq!(send(&mut listing, request.body(Body::from(body)).unwrap()).await.status(), StatusCode::ACCEPTED);
+        };
+        let mut following = app.clone();
+        let mut follows = async || {
+            let request = Request::get(path::STATUS).header(header::AUTHORIZATION, &auth).header(v1::PROJECT_SCOPE, SCOPE).header(header::ACCEPT, "text/event-stream");
+            let answer = send(&mut following, request.body(Body::empty()).unwrap()).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            answer
+        };
+        let record = |id: &str| crate::sealed_vault::within_scope(SCOPE.into(), || runs.service.engine.get_public(Some(&actor), id)).ok();
+        // Which of the two the machine has a run of that isn't over, and which it has nothing of.
+        let states = async |expected: [&str; 2]| {
+            let state = |id: &String| match record(id) {
+                Some(run) if !run.state.terminal() => "going",
+                Some(_) => "over",
+                None if crate::ahead::remembers(id) => "remembered",
+                None => "gone",
+            };
+            let mut found = [""; 2];
+            for _ in 0..1000 {
+                found = [state(&ids[0]), state(&ids[1])];
+                if found == expected { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(found, expected);
+        };
+
+        let (first, second) = (follows().await, follows().await);
+        lists(&[&connected, &kept]).await;
+        states(["going", "going"]).await;
+        // Its record tells nothing of its request.
+        let tensorfs = Some(v1::TensorFSOptions { endpoint: "https://hub.invalid".into(), ..Default::default() });
+        let request = crate::runs::identity(v1::RunSpec { kind: v1::RunKind::Warm, tensorfs, ..connected.spec.clone() }).unwrap();
+        assert_eq!(record(&ids[0]).unwrap().submission.unwrap().invocation_digest, runs.service.engine.lists.digest(&request));
+
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        states(["going", "going"]).await;
+        drop(second);
+        states(["gone", "going"]).await;
+        assert_eq!(crate::ahead::listed(&actor), [ids[1].clone()]);
+
+        // Connected again, it's sent again.
+        let _following = follows().await;
+        lists(&[&connected, &kept]).await;
+        states(["going", "going"]).await;
+        lists(&[&kept]).await;
+        assert!(!crate::ahead::remembers(&ids[0]), "its list dropped it");
+        states(["gone", "going"]).await;
+        lists(&[]).await;
+        states(["gone", "over"]).await;
+        assert!(crate::ahead::remembers(&ids[1]), "a call on its way may still be it");
     }
 
     #[tokio::test]
