@@ -1,6 +1,6 @@
 //! Pure typed `#[entrypoint]` + `req.sample` + `TypedEntrypointPackage` implementation for
 //! **MiniMax-H3-Image** (`_/minimax-h3-image`) on ONE unified host & weight store
-//! (ZERO `ModelPlugin`, ZERO `ModelSession`, ZERO raw request JSON, ZERO `PathBuf` smuggling!).
+//! (ZERO raw request JSON, ZERO `PathBuf` smuggling!).
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]

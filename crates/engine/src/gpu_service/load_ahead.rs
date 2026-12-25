@@ -200,7 +200,6 @@ impl Pool {
     /// Foreground calls are waiting: stop mismatched speculative staging and cancel mismatched
     /// background loads in `NodeScheduler`.
     pub(crate) fn yield_to(&self, waiting: &[String]) {
-        self.yield_queued_prewarm(waiting);
         for item in self.ahead.items.lock().unwrap().iter() {
             let staged = item.state.lock().unwrap().staged.clone();
             if let Some(stage) = staged.filter(|stage| !stage.ended() && !stage.stopped()) {

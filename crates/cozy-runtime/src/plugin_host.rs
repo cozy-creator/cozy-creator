@@ -1,6 +1,6 @@
 //! Pure `#[entrypoint]` `cozy-runtime` package host (`Owner decision 2026-12-22`, `cr-434`, `cr-444`).
 //!
-//! Legacy `ModelPlugin` and `ModelSession` are hard-cut deleted. Every built-in model package
+//! Every built-in model package
 //! registers an [`EntrypointPackage`] + `#[entrypoint]` [`OperationRegistration`]s and executes
 //! exclusively through [`HostAuthorSession::run_entrypoint`] + [`OperationRegistry`].
 
@@ -623,7 +623,7 @@ fn transformer_loader(source: TransformerSource<'_>) -> Option<TransformerLoader
     None
 }
 
-/// Bind declared primary transformer slots at prewarm and load.
+/// Bind declared primary transformer slots at load.
 pub(crate) struct DeclaredTransformer {
     spec: &'static ModelSpec,
     load: TransformerLoader,
@@ -1103,7 +1103,7 @@ impl WarmEntrypointSession {
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
-        self.host.engine().use_vmm_streaming()
+        self.host.engine().is_cuda()
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
@@ -1131,8 +1131,7 @@ impl WarmEntrypointSession {
         self.host.keeps_host_ram()
     }
 
-    /// Resident GPU weight bytes currently held by this session on `dev` (covering both
-    /// `LiveExecBackend` pinned weight tensors and `Engine` VMM weight regions).
+    /// Resident GPU weight bytes this session's `LiveExecBackend` holds on `dev`.
     #[cfg_attr(
         not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
         allow(dead_code)
@@ -1142,9 +1141,7 @@ impl WarmEntrypointSession {
         if eng.device_ordinal() != dev {
             return 0;
         }
-        self.host
-            .resident_pinned_bytes()
-            .saturating_add(eng.vmm_weight_vram_bytes())
+        self.host.resident_pinned_bytes()
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
@@ -2494,13 +2491,6 @@ impl PluginHost {
                             )
                         });
                 drop(env);
-                if let Err(err) = primary_engine.release_all_idle_run_leases() {
-                    tracing::warn!(
-                        package = spec.id,
-                        error = %err,
-                        "WarmEntrypointSession failed to release idle run leases"
-                    );
-                }
 
                 let io_err = progress_sink.take_io_error();
                 let cancelled = cancel_token.load(Ordering::Acquire)
