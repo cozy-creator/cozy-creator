@@ -519,7 +519,7 @@ impl DmaRingBackend for CudaDmaOps {
             .push_context(self.context)
             .map_err(|e| map_dma_err("dma_slot_ctx", bytes as u64, e))?;
         let Some(buf) =
-            PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&self.driver), bytes, budget)
+            PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&self.driver), bytes, budget, varena::PinnedFor::Needed)
                 .map_err(|e| map_dma_err("dma_slot_alloc", bytes as u64, e))?
         else {
             return Ok(None);

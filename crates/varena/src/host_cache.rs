@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::ledger::host as host_ledger;
 
@@ -94,11 +94,37 @@ pub fn live_host_admission_allows(bytes: usize) -> bool {
     host_admission_allows(host_ledger::admission(&now), bytes)
 }
 
+/// What page-locked RAM is for, in the order it's given out: a later kind gives way when an earlier one needs room, and
+/// none pushes out its own kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PinnedFor {
+    /// What has nowhere else to go: experts beside the card, tensors that had to leave it, the rings all copies pass through.
+    Needed,
+    /// Token tables read from RAM.
+    Tables,
+    /// Copies of weights that are on the disk too.
+    WeightCopies,
+}
+
+/// Holds page-locked RAM it can do without. Called without any of the budget's locks held.
+pub trait GivesBack: Send + Sync {
+    /// The most it could give back now. What someone is still reading may count, so less can come of it.
+    fn could_give(&self) -> usize;
+    /// Frees `bytes` or more if it can, what's of least use first.
+    fn give_back(&self, bytes: usize);
+}
+
 /// Atomic byte-budget tracker for pinned host memory.
-#[derive(Debug)]
 pub struct PinnedHostBudget {
     limit_bytes: AtomicUsize,
     used_bytes: AtomicUsize,
+    holders: Mutex<Vec<(PinnedFor, Weak<dyn GivesBack>)>>,
+}
+
+impl std::fmt::Debug for PinnedHostBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PinnedHostBudget({} of {} bytes)", self.used_bytes(), self.limit_bytes())
+    }
 }
 
 /// RAII reservation crediting `bytes` back to [`PinnedHostBudget`] on drop.
@@ -131,6 +157,59 @@ impl PinnedHostBudget {
         Arc::new(Self {
             limit_bytes: AtomicUsize::new(limit_bytes),
             used_bytes: AtomicUsize::new(0),
+            holders: Mutex::default(),
+        })
+    }
+
+    /// `holder` gives room back when an earlier kind needs it.
+    pub fn lend(&self, kind: PinnedFor, holder: Weak<dyn GivesBack>) {
+        let mut holders = self.holders.lock().unwrap_or_else(|e| e.into_inner());
+        holders.retain(|(_, h)| h.strong_count() > 0);
+        holders.push((kind, holder));
+    }
+
+    /// Who gives way to `kind`, the last kind first.
+    fn later_than(&self, kind: PinnedFor) -> Vec<Arc<dyn GivesBack>> {
+        let mut later: Vec<_> = {
+            let holders = self.holders.lock().unwrap_or_else(|e| e.into_inner());
+            holders.iter().filter(|(k, _)| *k > kind).filter_map(|(k, h)| Some((*k, h.upgrade()?))).collect()
+        };
+        later.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
+        later.into_iter().map(|(_, h)| h).collect()
+    }
+
+    /// Below zero while more is taken than the limit or the machine now allows.
+    fn free_now(&self) -> i64 {
+        let [limit, used] = [self.limit_bytes(), self.used_bytes()].map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+        (limit - used).min(host_ledger::admission(&host_ledger::budget()))
+    }
+
+    /// How much has to be given back before `bytes` are free.
+    pub fn missing(&self, bytes: usize) -> usize {
+        let missing = i64::try_from(bytes).unwrap_or(i64::MAX).saturating_sub(self.free_now());
+        usize::try_from(missing).unwrap_or(0)
+    }
+
+    /// The most [`Self::reserve`] could get: what's free, and what later kinds could give back. Takes nothing.
+    pub fn available(&self, kind: PinnedFor) -> usize {
+        let later = self.later_than(kind).iter().fold(0, |all, h| h.could_give().saturating_add(all));
+        usize::try_from(self.free_now().saturating_add(i64::try_from(later).unwrap_or(i64::MAX))).unwrap_or(0)
+    }
+
+    /// Reserves `bytes`. If they aren't free, later kinds give back what's missing, the last kind first; if even that
+    /// wouldn't be enough, nothing is given back.
+    pub fn reserve(
+        self: &Arc<Self>,
+        kind: PinnedFor,
+        bytes: usize,
+    ) -> Option<(PinnedHostReservation, host_ledger::HostPinReservation)> {
+        let got = self.try_reserve_live_for_alloc(bytes);
+        if got.is_some() || self.available(kind) < bytes {
+            return got;
+        }
+        self.later_than(kind).iter().find_map(|holder| {
+            holder.give_back(self.missing(bytes));
+            self.try_reserve_live_for_alloc(bytes)
         })
     }
 
@@ -199,7 +278,7 @@ impl PinnedHostBudget {
     }
 
     /// Reserve `bytes` against BOTH this budget AND the cross-process host pin reservation guard.
-    pub fn try_reserve_live_for_alloc(
+    fn try_reserve_live_for_alloc(
         self: &Arc<Self>,
         bytes: usize,
     ) -> Option<(PinnedHostReservation, host_ledger::HostPinReservation)> {
@@ -226,6 +305,64 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1024 * 1024;
+
+    /// Reservations of 1 MiB each, given back one by one.
+    struct Holder(Mutex<Vec<PinnedHostReservation>>);
+
+    impl Holder {
+        fn new(budget: &Arc<PinnedHostBudget>, kind: PinnedFor, mib: usize) -> Arc<Self> {
+            let holder = Arc::new(Self(Mutex::new((0..mib).map(|_| budget.try_reserve(MIB).unwrap()).collect())));
+            let lent: Arc<dyn GivesBack> = holder.clone();
+            budget.lend(kind, Arc::downgrade(&lent));
+            holder
+        }
+
+        fn mib(&self) -> usize {
+            self.could_give() / MIB
+        }
+    }
+
+    impl GivesBack for Holder {
+        fn could_give(&self) -> usize {
+            self.0.lock().unwrap().len() * MIB
+        }
+
+        fn give_back(&self, bytes: usize) {
+            let mut held = self.0.lock().unwrap();
+            let left = held.len().saturating_sub(bytes.div_ceil(MIB));
+            held.truncate(left);
+        }
+    }
+
+    #[test]
+    fn page_locked_ram_goes_to_the_earlier_kind_and_nothing_leaves_in_vain() {
+        let budget = PinnedHostBudget::with_limit(10 * MIB);
+        let tables = Holder::new(&budget, PinnedFor::Tables, 4);
+        let copies = Holder::new(&budget, PinnedFor::WeightCopies, 4);
+        let held = || (tables.mib(), copies.mib());
+        let available = |kind| budget.available(kind) / MIB;
+        assert_eq!([PinnedFor::Needed, PinnedFor::Tables, PinnedFor::WeightCopies].map(available), [10, 6, 2]);
+
+        // More than could ever be free: nobody gives anything back.
+        assert!(budget.reserve(PinnedFor::WeightCopies, 3 * MIB).is_none());
+        assert!(budget.reserve(PinnedFor::Tables, 7 * MIB).is_none());
+        assert!(budget.reserve(PinnedFor::Needed, 11 * MIB).is_none());
+        assert_eq!(held(), (4, 4));
+
+        // The last kind first, and only what's missing.
+        let table = budget.reserve(PinnedFor::Tables, 3 * MIB).unwrap();
+        assert_eq!(held(), (4, 3));
+        // With the limit now below what's taken, that comes back as well.
+        budget.set_limit_bytes(8 * MIB);
+        assert_eq!(available(PinnedFor::Needed), 5);
+        let expert = budget.reserve(PinnedFor::Needed, 4 * MIB).unwrap();
+        assert_eq!(held(), (1, 0));
+        assert_eq!((budget.used_bytes(), available(PinnedFor::Needed)), (8 * MIB, 1));
+
+        // A holder that's gone is neither asked nor counted.
+        drop((table, expert, tables));
+        assert_eq!((budget.used_bytes(), available(PinnedFor::Needed)), (0, 8));
+    }
 
     #[test]
     fn set_limit_bytes_enforces_updated_ceilings() {

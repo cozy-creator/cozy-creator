@@ -2518,8 +2518,9 @@ impl PinnedHostBuf {
         driver: Arc<CudaDriver>,
         bytes: usize,
         budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
+        kind: varena::PinnedFor,
     ) -> Result<Option<Self>> {
-        let Some((reservation, _host_pin)) = budget.try_reserve_live_for_alloc(bytes) else {
+        let Some((reservation, _host_pin)) = budget.reserve(kind, bytes) else {
             return Ok(None);
         };
         match Self::alloc_inner(driver, bytes, Some(reservation)) {
@@ -2644,8 +2645,12 @@ pub(crate) struct RamToLock {
 
 impl RamToLock {
     /// `None` if the budget or the machine has no room for `bytes`.
-    pub(crate) fn try_alloc(bytes: usize, budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>) -> Option<Self> {
-        let (reserved, _pin) = budget.try_reserve_live_for_alloc(bytes)?;
+    pub(crate) fn try_alloc(
+        bytes: usize,
+        budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
+        kind: varena::PinnedFor,
+    ) -> Option<Self> {
+        let (reserved, _pin) = budget.reserve(kind, bytes)?;
         Some(Self { ram: Ram::uninit(bytes)?, reserved, _pin })
     }
 
@@ -2935,8 +2940,9 @@ impl RawUninitPinnedHostBuf {
         driver: Arc<CudaDriver>,
         bytes: usize,
         budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
+        kind: varena::PinnedFor,
     ) -> Result<Option<Self>> {
-        let Some((reservation, _host_pin)) = budget.try_reserve_live_for_alloc(bytes) else {
+        let Some((reservation, _host_pin)) = budget.reserve(kind, bytes) else {
             return Ok(None);
         };
         let owner_device = driver.current_device();
@@ -3116,7 +3122,7 @@ impl<G> PinnedDtoHBatch<G> {
             return Ok(false);
         }
         let Some(raw) =
-            RawUninitPinnedHostBuf::try_alloc_budgeted(Arc::clone(&self.driver), bytes, budget)?
+            RawUninitPinnedHostBuf::try_alloc_budgeted(Arc::clone(&self.driver), bytes, budget, varena::PinnedFor::WeightCopies)?
         else {
             return Ok(false);
         };
@@ -3484,28 +3490,6 @@ impl CudaBlockGraphRuntime {
         PinnedHostBuf::alloc_zeroed(Arc::clone(&self.driver), bytes)
     }
 
-    /// Allocate a zeroed RAII page-locked host buffer bounded by the process-wide
-    /// [`crate::raw_weights::global_pinned_host_budget`], returning `Ok(None)` when capped.
-    pub fn try_alloc_pinned_host_zeroed_budgeted(
-        &self,
-        bytes: usize,
-    ) -> Result<Option<PinnedHostBuf>> {
-        self.try_alloc_pinned_host_zeroed_with_budget(
-            bytes,
-            crate::raw_weights::global_pinned_host_budget(),
-        )
-    }
-
-    /// Allocate a zeroed RAII page-locked host buffer bounded by `budget`, returning `Ok(None)`
-    /// when `budget` cannot accommodate `bytes`.
-    pub fn try_alloc_pinned_host_zeroed_with_budget(
-        &self,
-        bytes: usize,
-        budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
-    ) -> Result<Option<PinnedHostBuf>> {
-        PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&self.driver), bytes, budget)
-    }
-
     /// Fallibly allocate an uninitialized budgeted page-locked host buffer (`RS-9`) whose caller
     /// immediately overwrites every byte before exposing `&[u8]`.
     pub(crate) fn try_alloc_pinned_host_uninit_budgeted(
@@ -3517,6 +3501,7 @@ impl CudaBlockGraphRuntime {
             Arc::clone(&self.driver),
             bytes,
             crate::raw_weights::global_pinned_host_budget(),
+            varena::PinnedFor::WeightCopies,
         )
     }
 
@@ -10795,23 +10780,6 @@ pub mod varena_bridge {
             self.streaming_hint.load(Ordering::Acquire)
         }
 
-        /// Fallibly allocate a zero-initialized page-locked [`PinnedHostBuf`] bounded by
-        /// `global_pinned_host_budget()` and the live host-RAM admission safety floor.
-        ///
-        /// Pushes this upload context's retained primary CUDA context so `cuMemHostAlloc` succeeds
-        /// even when invoked from a `varena-ahead-*` background prefetch worker thread.
-        pub fn try_alloc_pinned_host_budgeted(&self, bytes: usize) -> Option<PinnedHostBuf> {
-            // SAFETY: `self.context` is a retained primary CUDA context valid for `self`'s lifetime.
-            let _ctx = unsafe { self.driver.ctx_push_current(self.context) }.ok()?;
-            PinnedHostBuf::try_alloc_zeroed_budgeted(
-                Arc::clone(&self.driver),
-                bytes,
-                crate::raw_weights::global_pinned_host_budget(),
-            )
-            .ok()
-            .flatten()
-        }
-
         /// Fallibly allocate an uninitialized page-locked [`RawUninitPinnedHostBuf`] (`RS-9`)
         /// bounded by `global_pinned_host_budget()` and the atomic cross-process host ledger
         /// (`RS-10`), avoiding wasted `write_bytes(0)` before a full fill.
@@ -10825,6 +10793,7 @@ pub mod varena_bridge {
                 Arc::clone(&self.driver),
                 bytes,
                 crate::raw_weights::global_pinned_host_budget(),
+                varena::PinnedFor::WeightCopies,
             )
             .ok()
             .flatten()

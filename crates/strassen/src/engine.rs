@@ -1763,20 +1763,8 @@ impl Engine {
                                 if bound.try_attach_existing_pool_pinned() {
                                     continue;
                                 }
-                                if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                        alloc_len,
-                                        bound.pinned_owner_tag(),
-                                    );
-                                    if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                                        break;
-                                    }
-                                }
-                                if pinned_budget.remaining_bytes() < alloc_len {
-                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                        alloc_len,
-                                        bound.pinned_owner_tag(),
-                                    );
+                                if !crate::raw_weights::make_room_for_copy(alloc_len, bound.pinned_owner_tag()) {
+                                    break;
                                 }
                                 let Some(pin) = bound.begin_d2h_capture_pin(cuda.copy_stream) else {
                                     continue;
@@ -1803,20 +1791,8 @@ impl Engine {
                                 let Some(alloc_len) = overlay.needs_pinned_host_capture() else {
                                     continue;
                                 };
-                                if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                        alloc_len,
-                                        None,
-                                    );
-                                    if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                                        break;
-                                    }
-                                }
-                                if pinned_budget.remaining_bytes() < alloc_len {
-                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                        alloc_len,
-                                        None,
-                                    );
+                                if !crate::raw_weights::make_room_for_copy(alloc_len, None) {
+                                    break;
                                 }
                                 let Some(raw_pin) = overlay.region.try_pin().ok().flatten() else {
                                     continue;

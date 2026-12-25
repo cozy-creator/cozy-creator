@@ -209,7 +209,7 @@ fn the_experts_in_ram_are_counted_until_the_model_goes() {
 fn reading_the_experts_stops_with_the_call() {
     let parts = [(LoadedWeightBytes::ReadonlyArc(Arc::new(vec![7u8; 64 * EXPERTS])), 64)];
     let budget = crate::raw_weights::GlobalPinnedHostBudget::with_limit(1 << 20);
-    let mut ram = RamToLock::try_alloc(128 * EXPERTS, &budget).unwrap();
+    let mut ram = RamToLock::try_alloc(128 * EXPERTS, &budget, varena::PinnedFor::Needed).unwrap();
     let mut read = |stopped: bool| {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(stopped));
         cancel::with_request_cancellation(flag, || fill(&parts, 128, ram.as_uninit()).map(|_| ()))

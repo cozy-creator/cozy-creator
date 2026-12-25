@@ -521,6 +521,9 @@ impl DeviceTensorStore {
         if let Some(res) = self.host_ram_budget.try_reserve(len) {
             return Ok(res);
         }
+        if let Some((res, _pin)) = self.host_ram_budget.reserve(varena::PinnedFor::Needed, len) {
+            return Ok(res);
+        }
         if let Some(reclaim) = self.host_ram_reclaim.as_ref() {
             loop {
                 let limit = self.host_ram_budget.limit_bytes();
@@ -1297,6 +1300,7 @@ impl DeviceTensorStore {
                                     cuda.driver_arc(),
                                     want,
                                     &self.host_ram_budget,
+                                    varena::PinnedFor::Needed,
                                 )
                             {
                                 *guard = Some(buf_pinned);

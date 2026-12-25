@@ -559,7 +559,7 @@ impl ReadBack {
     fn new(cuda: &CudaEngineInner, bytes: usize) -> Option<Self> {
         let (driver, context) = (cuda.driver_arc(), cuda.context_handle());
         let budget = varena::global_pinned_host_budget();
-        let pinned = PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&driver), bytes, budget);
+        let pinned = PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&driver), bytes, budget, varena::PinnedFor::Needed);
         Some(Self {
             pinned: pinned.ok().flatten()?,
             arrived: SyncEvent::new(Arc::clone(&driver), context).ok()?,
@@ -12504,7 +12504,7 @@ impl LiveExecBackend {
         }
         let mut rooms = graph.expert_rooms();
         rooms.retain(|k, _| required_pinned.contains_key(k) && !state.pinned.contains_key(k));
-        experts::make_way_in_ram(rooms.values().map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
+        experts::check_room_in_ram(rooms.values().map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
         let mut missing_keys: Vec<(WeightKey, u64)> = required_pinned
             .iter()
             .filter(|(k, _)| {

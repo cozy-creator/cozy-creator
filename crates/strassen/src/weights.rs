@@ -216,6 +216,8 @@ fn next_pinned_lru_gen() -> u64 {
 pub trait EvictablePinnedEntry: Send + Sync {
     /// Pinned bytes currently held by this slot (`0` when unpopulated or evicted).
     fn pinned_bytes(&self) -> usize;
+    /// Which allocation that is. Two slots can hold the same one.
+    fn pinned_address(&self) -> Option<usize>;
     /// Monotonic LRU touch generation (smaller = older = evicted first).
     fn last_used_gen(&self) -> u64;
     /// Owner/set identifier (e.g. model set name) used to prevent self-eviction thrashing and
@@ -262,11 +264,18 @@ pub trait PinnedBackingPayload: Clone + Send + Sync {
         true
     }
 
+    /// The pinned allocation this handle keeps alive.
+    fn address(&self) -> usize;
+
     /// Drop `self` and return exact bytes actually freed (never phantom bytes for shared slabs).
     fn drop_and_measure_freed(self, expected_bytes: usize) -> usize;
 }
 
 impl PinnedBackingPayload for Arc<PinnedHostReservation> {
+    fn address(&self) -> usize {
+        Arc::as_ptr(self) as usize
+    }
+
     fn is_sole_owner(&self) -> bool {
         Arc::strong_count(self) == 1
     }
@@ -344,6 +353,10 @@ impl<T: PinnedBackingPayload> EvictablePinnedEntry for EvictablePinnedSlot<T> {
         }
     }
 
+    fn pinned_address(&self) -> Option<usize> {
+        self.payload.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(T::address)
+    }
+
     fn last_used_gen(&self) -> u64 {
         self.last_used.load(Ordering::Acquire)
     }
@@ -400,10 +413,12 @@ impl PinnedSlabRegistry {
         live
     }
 
-    /// Total bytes currently pinned across all live registered evictable slots.
+    /// Total bytes currently pinned across all live registered evictable slots, each allocation once.
     pub fn total_pinned_bytes(&self) -> usize {
+        let mut seen = std::collections::BTreeSet::new();
         self.live_entries()
             .into_iter()
+            .filter(|e| e.pinned_address().is_some_and(|at| seen.insert(at)))
             .map(|e| e.pinned_bytes())
             .fold(0usize, usize::saturating_add)
     }
@@ -481,29 +496,40 @@ fn owner_matches_exclude(owner_tag: &str, exclude: &str) -> bool {
     false
 }
 
-static GLOBAL_PINNED_SLAB_REGISTRY: OnceLock<PinnedSlabRegistry> = OnceLock::new();
+impl varena::GivesBack for PinnedSlabRegistry {
+    fn could_give(&self) -> usize {
+        self.total_pinned_bytes()
+    }
 
-/// Process-wide singleton registry of evictable pinned host-RAM slabs attached to
-/// `DirectChunkSource`s.
+    fn give_back(&self, bytes: usize) {
+        // Of a slab in two slots, the first round frees one and the second the slab.
+        let freed = self.evict_to_fit(bytes, None);
+        self.evict_to_fit(bytes.saturating_sub(freed), None);
+    }
+}
+
+/// Process-wide registry of evictable pinned host-RAM slabs attached to `DirectChunkSource`s. They give way to whatever
+/// needs page-locked RAM more.
 pub fn global_pinned_slab_registry() -> &'static PinnedSlabRegistry {
-    GLOBAL_PINNED_SLAB_REGISTRY.get_or_init(PinnedSlabRegistry::new)
+    static REGISTRY: OnceLock<Arc<PinnedSlabRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let registry = Arc::new(PinnedSlabRegistry::new());
+        let lent: Arc<dyn varena::GivesBack> = registry.clone();
+        global_pinned_host_budget().lend(varena::PinnedFor::WeightCopies, Arc::downgrade(&lent));
+        registry
+    })
 }
 
-/// Evict least-recently-used demoted/streamed pinned host-RAM slabs until at least
-/// `target_free_bytes` have been released back to the OS and [`GlobalPinnedHostBudget`].
-pub fn evict_pinned_host_slabs_to_fit(target_free_bytes: usize) -> usize {
-    global_pinned_slab_registry().evict_to_fit(target_free_bytes, None)
+/// Whether a copy of weights finds `bytes` of page-locked RAM. Other models' copies go for it, those unused the longest
+/// first, but never `owner`'s.
+#[cfg(feature = "cuda")]
+pub(crate) fn make_room_for_copy(bytes: usize, owner: Option<&str>) -> bool {
+    let budget = global_pinned_host_budget();
+    let missing = budget.missing(bytes);
+    missing == 0 || (global_pinned_slab_registry().evict_to_fit(missing, owner) > 0 && budget.missing(bytes) == 0)
 }
 
-/// Same as [`evict_pinned_host_slabs_to_fit`], while protecting slabs belonging to `exclude_owner`.
-pub fn evict_pinned_host_slabs_to_fit_excluding(
-    target_free_bytes: usize,
-    exclude_owner: Option<&str>,
-) -> usize {
-    global_pinned_slab_registry().evict_to_fit(target_free_bytes, exclude_owner)
-}
-
-/// Same as [`evict_pinned_host_slabs_to_fit`], while protecting slabs matching any owner prefix
+/// Evict least-recently-used pinned slabs until `target_free_bytes` are free, while protecting slabs matching any owner prefix
 /// in `exclude_owners` (e.g. all checkpoint SHAs belonging to an incoming construction).
 pub fn evict_pinned_host_slabs_to_fit_excluding_any(
     target_free_bytes: usize,
@@ -730,6 +756,10 @@ impl<T: PinnedBackingPayload> EvictablePinnedEntry for SharedPinnedSlot<T> {
         }
     }
 
+    fn pinned_address(&self) -> Option<usize> {
+        self.payload.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(T::address)
+    }
+
     fn last_used_gen(&self) -> u64 {
         self.last_used.load(Ordering::Acquire)
     }
@@ -884,7 +914,7 @@ impl<T: PinnedBackingPayload + 'static> SharedPinnedHostWeightCache<T> {
     }
 
     /// Create a cache registering all slots in the process-wide [`global_pinned_slab_registry`],
-    /// so all host-RAM pressure trimmers (`evict_pinned_host_slabs_to_fit*`,
+    /// so [`GlobalPinnedHostBudget`] and all host-RAM pressure trimmers (`evict_pinned_host_slabs_to_fit*`,
     /// `trim_pinned_host_slabs_to_safety_floor*`) automatically evict stale entries in global LRU
     /// order.
     pub fn with_global_registry() -> Self {
@@ -3830,6 +3860,10 @@ pub mod varena_bind {
     }
 
     impl PinnedBackingPayload for CachedPinnedBacking {
+        fn address(&self) -> usize {
+            self.pinned_buf().as_ptr() as usize
+        }
+
         fn is_sole_owner(&self) -> bool {
             match self {
                 Self::Owned(buf) => Arc::strong_count(buf) == 1,
@@ -4291,22 +4325,9 @@ pub mod varena_bind {
                 // RAM only when the process-wide pinned host budget allows for maximum PCIe DMA.
                 if let Some(prepacked) = global_host_bytes_pool().get(&sha, alloc_len) {
                     if allow_pinned {
-                        let mut pinned_opt = runtime
-                            .try_alloc_pinned_host_uninit_budgeted(alloc_len)
-                            .ok()
-                            .flatten();
-                        if pinned_opt.is_none()
-                            && super::evict_pinned_host_slabs_to_fit_excluding(
-                                alloc_len,
-                                Some(owner_tag),
-                            ) > 0
-                        {
-                            pinned_opt = runtime
-                                .try_alloc_pinned_host_uninit_budgeted(alloc_len)
-                                .ok()
-                                .flatten();
-                        }
-                        if let Some(uninit_pinned) = pinned_opt {
+                        let pinned_opt = super::make_room_for_copy(alloc_len, Some(owner_tag))
+                            .then(|| runtime.try_alloc_pinned_host_uninit_budgeted(alloc_len).ok().flatten());
+                        if let Some(uninit_pinned) = pinned_opt.flatten() {
                             let pinned =
                                 uninit_pinned.copy_from_slice_and_init(prepacked.data())?;
                             return Ok::<PackedHostRegion, Error>(PackedHostRegion::Pinned(
@@ -4368,24 +4389,9 @@ pub mod varena_bind {
         owner_tag: &str,
         allow_pinned: bool,
     ) -> Result<(PackedHostRegion, u64)> {
-        let mut pinned_opt = if allow_pinned {
-            let mut p = runtime
-                .try_alloc_pinned_host_uninit_budgeted(alloc_len)
-                .ok()
-                .flatten();
-            if p.is_none()
-                && super::evict_pinned_host_slabs_to_fit_excluding(alloc_len, Some(owner_tag)) > 0
-            {
-                p = runtime
-                    .try_alloc_pinned_host_uninit_budgeted(alloc_len)
-                    .ok()
-                    .flatten();
-            }
-            p
-        } else {
-            None
-        };
-        if let Some(uninit_pinned) = pinned_opt.take() {
+        let pinned_opt = (allow_pinned && super::make_room_for_copy(alloc_len, Some(owner_tag)))
+            .then(|| runtime.try_alloc_pinned_host_uninit_budgeted(alloc_len).ok().flatten());
+        if let Some(uninit_pinned) = pinned_opt.flatten() {
             let (pinned, disk_bytes_read) = uninit_pinned.try_init_proven(|dst| {
                 super::pack_checkpoint_region_bytes_uninit(checkpoint, component, layout, dst)
             })?;
@@ -4488,20 +4494,9 @@ pub mod varena_bind {
                         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                             return Err(varena::Error::Busy);
                         }
-                        let mut pinned_opt = self
-                            .upload
-                            .try_alloc_pinned_host_uninit_budgeted(alloc_len);
-                        if pinned_opt.is_none()
-                            && super::evict_pinned_host_slabs_to_fit_excluding(
-                                alloc_len,
-                                Some(direct.capture.owner_tag.as_str()),
-                            ) > 0
-                        {
-                            pinned_opt = self
-                                .upload
-                                .try_alloc_pinned_host_uninit_budgeted(alloc_len);
-                        }
-                        if let Some(uninit_pinned) = pinned_opt {
+                        let pinned_opt = super::make_room_for_copy(alloc_len, Some(&direct.capture.owner_tag))
+                            .then(|| self.upload.try_alloc_pinned_host_uninit_budgeted(alloc_len));
+                        if let Some(uninit_pinned) = pinned_opt.flatten() {
                             let (mut pinned, ()) = uninit_pinned
                                 .try_init_proven(|dst| {
                                     let proof = direct
@@ -7855,6 +7850,30 @@ mod tests {
         // Active streaming (`!= FullResident`) promotes on first fill.
         assert!(should_promote_direct_fill(0, true));
         assert!(should_promote_direct_fill(1, true));
+    }
+
+    #[test]
+    fn idle_weight_copies_give_way_to_what_has_nowhere_else_to_go() {
+        let mib = 1024usize * 1024;
+        let budget = GlobalPinnedHostBudget::with_limit(20 * mib);
+        let registry = Arc::new(PinnedSlabRegistry::new());
+        budget.lend(varena::PinnedFor::WeightCopies, Arc::downgrade(&registry) as Weak<dyn varena::GivesBack>);
+        // 6 MiB in two slots, and 5 MiB in one of its own.
+        let slots = [6, 6, 5].map(|n| Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(format!("model:{n}"), n * mib)));
+        let twice = Arc::new(budget.try_reserve(6 * mib).unwrap());
+        for (slot, held) in slots.iter().zip([twice.clone(), twice, Arc::new(budget.try_reserve(5 * mib).unwrap())]) {
+            registry.register(Arc::downgrade(slot) as Weak<dyn EvictablePinnedEntry>);
+            slot.set(held);
+        }
+        assert_eq!((budget.used_bytes(), budget.available(varena::PinnedFor::Needed)), (11 * mib, 20 * mib));
+
+        assert!(budget.reserve(varena::PinnedFor::WeightCopies, 10 * mib).is_none(), "a copy pushes no other out");
+        assert!(budget.reserve(varena::PinnedFor::Needed, 21 * mib).is_none(), "nothing leaves for what can't fit");
+        assert_eq!(registry.total_pinned_bytes(), 11 * mib);
+
+        let experts = budget.reserve(varena::PinnedFor::Needed, 15 * mib).unwrap();
+        assert_eq!((registry.total_pinned_bytes(), budget.used_bytes()), (5 * mib, 20 * mib));
+        drop(experts);
     }
 
     #[test]
