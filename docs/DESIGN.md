@@ -8,7 +8,7 @@
 > - **D2 (Option B Multi-GPU & Single Host Budget — `cl-1443`–`1445`, `var-047`, `tfs-316`):** One zero-CUDA `Engine::NodeScheduler` + permanent per-GPU workers, on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`, and one node `HostMemoryBudget`.
 > - **D3 (Native LLM — `cr-401`, `cr-445`):** Pure-Rust `qwen-lm` through the Strassen Developer API over unmodified MIT `ggml-cuda` serving both LLMs and diffusion TEs, measured against stock `llama.cpp` + MTP as an external benchmark baseline (**5–10% parity band** per `model × GPU class × platform`). `cozy-llama` was deleted on 2026-12-22 (below).
 > - **D4 (Shippable Hardcut Order — `cr-419`, `cr-420`):** Land hardcut waves in compile-green order (`rc/0.30.0` compiles green on every commit) with targeted parity proofs before deleting replaced layers.
-> - **D5 (Verification & CI Retirement — `xs-274`, `xs-278`, `xs-279`):** Replace legacy `e2e/` and `release-gate/` workflows with 12 real user journeys (`J1`–`J7b`, `UI-1`–`UI-5`), the 13-row executable mutation gate, deterministic Rust invariant `#[cfg(test)]` suites (`3,368` tests across 4 shards on `push: rc/*`), `cozy-eval`, and the append-only benchmark ledger.
+> - **D5 (Verification & CI Retirement — `xs-274`, `xs-278`, `xs-279`):** Replace legacy `e2e/` and `release-gate/` workflows with 12 real user journeys (`J1`–`J7b`, `UI-1`–`UI-5`), deterministic Rust invariant `#[cfg(test)]` suites (`3,368` tests across 4 shards on `push: rc/*`), `cozy-eval`, and the append-only benchmark ledger.
 >
 > **Owner decision (2026-12-22): "you can just delete cozy-llama outright; that's the old llama.cpp linking behavior right? yeah you can just remove that. But we do still want to run llama.cpp as a benchmark to compare ourselves against, just like we do with comfyui"** — `crates/llm` (`cozy-llama`), its patched `llama.cpp` build pipeline, and every route to it are deleted. The native path answers for Qwen3, Qwen3.5, and Qwen4 (`qwen-lm`); any other LLM family, and an LLM text encoder with no native adapter, fails loudly before any GPU work with `llm_unavailable`; nothing silently skips a text encoder, substitutes zeros, or drops a judge score. Runtime-internal and Engine package discovery now flow through `engine::registry::Builtins` + `GET /v1/packages` (`cr-426` Step A+B, `#5526`); Calcifer still checks `api::builtins::servable` pending Step C. Stock `llama.cpp` remains only as an external benchmark baseline, like ComfyUI.
 >
@@ -38,7 +38,7 @@ This document is the single authoritative architectural reference for Cozy Creat
 5. [Single-Writer TensorFS & `.cozytensors` Storage](#5-single-writer-tensorfs--cozytensors-storage)
 6. [Option B Multi-GPU Scheduling, Preemption & NCCL](#6-option-b-multi-gpu-scheduling-preemption--nccl)
 7. [Unified Native Strassen LLM & Text-Encoder Architecture](#7-unified-native-strassen-llm--text-encoder-architecture)
-8. [Real End-to-End Verification, User Journeys, Mutation Gates & Measured Benchmarks](#8-real-end-to-end-verification-user-journeys-mutation-gates--measured-benchmarks)
+8. [Real End-to-End Verification, User Journeys & Measured Benchmarks](#8-real-end-to-end-verification-user-journeys--measured-benchmarks)
 9. [Developer Workflow, Pre-`v1.0` Versioning Policy & Release Operations](#9-developer-workflow-pre-v10-versioning-policy--release-operations)
 
 ---
@@ -87,7 +87,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 | **4** | **Per-GPU VRAM Management** | [`crates/varena`](../crates/varena/) (`GpuMemoryManager`) + [`gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) | One VMM allocator per physical GPU UUID; zero `cudaMalloc`/`cuMemAlloc` outside `varena` (`check-no-raw-cuda-alloc.sh`); 4-rung cost-ordered `reclaim()`; never OOM under a 6 GiB VRAM cap. |
 | **5** | **Checkpoint Storage** | [`crates/cozytensors`](../crates/cozytensors/) + [`crates/tensorfs`](../crates/tensorfs/) (`StoreWriter`) | Pure-Rust zero-`faer`/zero-`pulp` format with closed canonical `ExecLayout` at ingest; single-writer daemon store with crash-safe read-only worker leases and one machine `HostMemoryBudget`. |
 | **6** | **Multi-GPU Scheduling & Collectives** | [`Engine::NodeScheduler`](../crates/engine/src/scheduler/) + permanent per-GPU workers | Zero-CUDA deterministic `Core::apply` + SQLite WAL (`cozy machine replay`); on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`; runs shrink, pause and grow at step boundaries. |
-| **7** | **Verification & Quality Gates** | [`crates/cozy-journeys`](../crates/cozy-journeys/) + [`web/journeys`](../web/journeys/) + [`crates/cozy-eval`](../crates/cozy-eval/) | 12 real CLI/Playwright user journeys, 13-row executable mutation gate, deterministic Rust invariant `#[cfg(test)]` suites in `ci.yaml`, and append-only tracker benchmark ledger (`bench-judge`). |
+| **7** | **Verification & Quality Gates** | [`crates/cozy-journeys`](../crates/cozy-journeys/) + [`web/journeys`](../web/journeys/) + [`crates/cozy-eval`](../crates/cozy-eval/) | 12 real CLI/Playwright user journeys, deterministic Rust invariant `#[cfg(test)]` suites in `ci.yaml`, and append-only tracker benchmark ledger (`bench-judge`). |
 
 ### 1.2 Acyclic Crate Layering & Safety Boundaries
 
@@ -367,7 +367,7 @@ Cozy eliminated legacy separate `strassen-*` sidecar release channels in favor o
 
 1. **Content-Addressed Kernel Blobs:** [`scripts/kernel-input-hash.sh`](../scripts/kernel-input-hash.sh) hashes every kernel source (including `csrc/include/strassen_kernels_abi.h`), `UPSTREAM-PINS.toml`, `TOOLCHAIN-PINS.toml`, and `CMakeLists.txt` into a deterministic 12-hex digest (`<hash12>`, e.g. `b6f54c6054c4`). [`_build-kernels.yaml`](../.github/workflows/_build-kernels.yaml) skips compilation on a cache hit and otherwise publishes immutable, Sigstore-attested per-SM archives under tag **`kernel-blobs-<hash12>`** alongside `kernel-pins.toml`. Each CUDA target also gets a `cuda-runtime` pin: a `.tar.gz` of the pinned CUDA runtime, cuBLAS, NVRTC and cuDNN 9 libraries the sidecars load (`TOOLCHAIN-PINS.toml` `[cuda_runtime.*]`, packed by `scripts/bundle_cuda_runtime.sh`), so hosts with only the NVIDIA driver need no CUDA Toolkit or cuDNN. The Linux files load wherever `cozy` runs, from glibc 2.28 on (`cr-538`): the sidecars are built in NVIDIA's CUDA image for RHEL 8, NVIDIA's libraries are packed unmodified and with its licences, as those ask (the cuDNN trampoline opens NVRTC's builtins, which NVRTC looks up by name alone), each also linked under its full version, so that cuDNN, which opens its parts by that name, never takes one of the system's beside ours, and `scripts/check_linux_floor.sh` fails the build when a file needs more. An installed sidecar whose digest isn't the pinned one is replaced before a job runs. An earlier CUDA runtime still works, so no job waits for the new one: `cozy doctor --install-gpu` replaces it, or the start of a machine without jobs. One without `libcudnn_engines_tensor_ir`, as Cozy packed them until 25 December 2026, fails at the first attention, so it counts as missing: the next start replaces it, shows how far that is, and if it can't, no GPU job starts and the person reads why. What arrives is kept under its digest, so a download goes on where it was after a restart, by the engine or by the doctor.
 2. **Compile-Time `KERNEL_PINS` Embedding ([`pins.rs`](../crates/strassen-kernels/src/pins.rs)):** `rc-dev.yaml` and `cozy-publish.yaml` pass `COZY_KERNEL_PINS_FILE` with Cargo feature `strict-kernel-pins` (or `strict-kernel-pins-linux-x86_64`), baking exact SHA-256 digests, `SIDECAR_SCHEMA_HASH`, and blob URLs into the `cozy` executable.
-3. **Atomic Co-Install & Rollback (`cl-1446`):** Downloading or updating kernels for a host GPU verifies SHA-256, Sigstore attestation, and embedded `(built_sm, built_os)`, staging all required files into a sibling temporary directory before atomic rename. Missing or truncated companion blobs (`M16`) roll back without touching the active sidecar.
+3. **Atomic Co-Install & Rollback (`cl-1446`):** Downloading or updating kernels for a host GPU verifies SHA-256, Sigstore attestation, and embedded `(built_sm, built_os)`, staging all required files into a sibling temporary directory before atomic rename. Missing or truncated companion blobs roll back without touching the active sidecar.
 
 ### 3.5 Tier 2 External `.wasm` Packages & Data-Only Custom Kernels
 
@@ -404,7 +404,7 @@ Every GPU worker process owns **exactly one `varena::GpuMemoryManager`** per phy
 ```
 
 - **Atomic Reservation Transactions (`manager.rs`):** Every allocation reserves budget atomically before calling `cuMemCreate`/`cuMemMap`. If remaining headroom is insufficient, `GpuMemoryManager` runs its 4-rung `reclaim()` ladder while holding protection against reclaiming the caller's own active scratch (`ReclaimProtectGuard`) and forbidding recursive allocations inside hooks. On failure, partial reservations roll back cleanly.
-- **2 MiB VMM `ChunkSlabPool` (`chunk_slab.rs`):** Maps weight regions in 2 MiB CUDA VMM slabs. Duplicate weight chunks across models or LoRA variants deduplicate by `ChunkSha256`. A chunk undergoing an asynchronous H2D fill remains in exclusive writer state until its CUDA completion event is recorded; concurrent readers wait on that fence before accessing the slab (`M10`), and an aborted/errored fill cleanly releases ownership without poisoning waiting readers.
+- **2 MiB VMM `ChunkSlabPool` (`chunk_slab.rs`):** Maps weight regions in 2 MiB CUDA VMM slabs. Duplicate weight chunks across models or LoRA variants deduplicate by `ChunkSha256`. A chunk undergoing an asynchronous H2D fill remains in exclusive writer state until its CUDA completion event is recorded; concurrent readers wait on that fence before accessing the slab, and an aborted/errored fill cleanly releases ownership without poisoning waiting readers.
 - **Fixed-VA `ScratchArena` (`scratch.rs`):** Reserves a large contiguous virtual address window (`DEFAULT_SCRATCH_WINDOW_BYTES`) and backs active prefixes with 2 MiB VMM pages. Pinning the window via `ScratchFreezeGuard` / `ScratchUseGuard` keeps `ScratchArena::base_va` constant across captured CUDA graphs while allowing idle tail pages to be unmapped between steps or invocations.
 - **`PersistentPool` & Error Quarantine (`persistent.rs`):** Backs long-lived tensors (LLM KV caches, persistent LoRA deltas, cached embeddings). Freed buffers record stream fences (`cuEventRecord`) and remain unrecycled until `query_event`/`sync_event` reports completion. If **any** driver event call fails (`record_event`, `query_event`, `sync_event`), the allocation is **permanently quarantined** (`quarantined_bytes`, `quarantined_count`) — never recycled or unmapped while the GPU might still reference it (`var-045`, `var-046`).
 - **Persistent mapping reuse (var-049).** The manager may hand completed storage to a fresh allocation of the same class or rounded extent. Each handoff resets logical ownership and stream tracking. Callers still initialize all readable bytes. Idle physical bytes remain charged. An incompatible miss trims eligible idle mappings before growing the pool. Rung 1 releases enough full slabs or ranges to meet the shortfall. An explicit drain releases all eligible idle backing. A tensor above 1 MiB has one physical handle, since ranges are reused and released whole: mapping 54 MiB in 2 MiB handles took 3.25 ms, in one 0.13 (cr-519).
@@ -455,7 +455,7 @@ Every reclaim pass returns a structured `ReclaimReport` (`requested_bytes`, `rec
 
 ### 4.3 Hard 6 GiB VRAM Cap & Algorithmic Activation Striping
 
-Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory-limit 6GiB` with zero OOMs (`J6a`, `M06`):
+Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory-limit 6GiB` with zero OOMs (`J6a`):
 
 - **CUDA weight preparation.** The live executor reads each missing resident weight, checks its byte count and finishes its upload before loading another. New device buffers become visible together after every miss succeeds. A failed fill releases those buffers and preserves matching warm entries. This bounds the host payloads held by the upload loop. Source caches and per-weight decode scratch have separate costs.
 - **A plan pays for what it merges.** Merged decode steps need scratch beside the arena and small F32 or BF16 copies of some weights. A `FullResident` plan reserves both as `DecodeScratch`, inside its peak; without room for that it merges none of the steps that need them. In `prepare`, a larger scratch buffer kept from an earlier plan may use only what the current plan doesn't need, and a weight that was loaded without its copy is loaded again with it. So the same plan always rounds the same way, whatever ran before it or shares the GPU.
@@ -582,7 +582,7 @@ Cozy's "Option B" multi-GPU architecture cleanly isolates control-plane scheduli
 
 - **Lazy Arbitrary-Subset Gang Communicators:** Rather than binding all GPUs into one static world communicator at boot, `NodeScheduler` mints per-gang communicators (`CommKey`, monotonic `comm_generation`) on first use via `MintNcclUniqueId` -> `InitNcclComm`. Arbitrary disjoint GPU subsets run concurrently without cross-job synchronization.
 - **VMM Remap Protection (`var-047`, `crates/strassen/src/nccl_ffi.rs`):** Because `varena` dynamically unmaps and remaps 2 MiB CUDA VMM slabs, NCCL's graph/local buffer registration caches stale VA->PA translations and causes silent corruption or Xid faults. Engine's pre-`exec` worker launch seal (`SEALED_ENV_NAMES`) enforces **`NCCL_GRAPH_REGISTER=0`**, **`NCCL_LOCAL_REGISTER=0`**, and **`NCCL_RUNTIME_CONNECT=0`** unconditionally, while `NcclProcessRankComm` enforces the per-GPU live communicator cap (`LiveCommLimiter`) and debits NCCL communicator GPU memory via `ncclCommMemStats` (falling back cleanly to `cuMemGetInfo` delta / conservative estimate on older NCCL builds) directly into `GpuMemoryManager`.
-- **Single-Rank Reclaim & Fault Isolation (`M09`):** Each GPU runs in its own OS process with its own `GpuMemoryManager`. If a nonzero NCCL rank terminates mid-run, `NodeScheduler` issues `AbortNcclComm` to tear down only the affected gang cleanly while independent jobs on healthy GPUs continue to completion.
+- **Single-Rank Reclaim & Fault Isolation:** Each GPU runs in its own OS process with its own `GpuMemoryManager`. If a nonzero NCCL rank terminates mid-run, `NodeScheduler` issues `AbortNcclComm` to tear down only the affected gang cleanly while independent jobs on healthy GPUs continue to completion.
 
 ### 6.3 Unified Priority Scheduling, Gang Resizing & Step Checkpoints (`cr-497`)
 
@@ -591,7 +591,7 @@ Long background video renders never block interactive studio actions (`cozy rout
 1. Jobs are classified into **3 priority tiers** (`High`, `Regular`, `Flex`) by one pure deterministic allocator (`crates/engine/src/scheduler/allocate.rs`).
 2. When higher-priority work arrives or GPUs free up, `NodeScheduler` sends a single `Command::Yield` to rank 0. Rank 0 broadcasts a 1-byte decision to followers at the next denoising step boundary.
 3. Rank 0 hands the engine a tiny between-step checkpoint (latents, encodings, source pictures and the step's index, zero weights) as sealed shared memory right behind its reply, and ALL participating ranks exit `Invoke` cleanly (`terminal == "paused"`), immediately freeing the permanent workers for any incoming job (no parked threads, no standalone-borrower side paths).
-4. Interactive work executes directly on the contended machine (`J6b` verifies placement on the contended machine — `M07`, `M08`).
+4. Interactive work executes directly on the contended machine (`J6b` verifies placement on the contended machine).
 5. When GPUs become available (at the original width, a shrunk width, or an expanded width), `NodeScheduler` dispatches `Invoke { resume_checkpoint }` on rank 0 with the checkpoint behind it, which restores the step checkpoint, broadcasts to any resized gang, and finishes seamlessly with zero lost progress. Another GPU joins only when that saves more than it costs. The cost is what the last join measured for the model, apart for joins where every new GPU has it loaded and joins where at least one must load it; until there is one, an estimate. Each render that only a measured cost kept from a GPU moves that cost an eighth of the way to the estimate, so a slow join is forgotten.
 
 A paused run's state is kept in memory, never in a file. The engine alone holds it while the run is paused, and lets it go once the worker that goes on has it. It also goes when the run ends, is canceled, or the engine stops. It counts against the node's RAM budget, and the allocator pauses a run only where there is room for its state (`RunnableJob::paused_state_bytes`). The first time that is a fixed amount, from then on the size its state had. Without room the run goes on, and the more urgent one says it waits for free RAM.
@@ -701,7 +701,7 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
 
 ---
 
-## 8. Real End-to-End Verification, User Journeys, Mutation Gates & Measured Benchmarks
+## 8. Real End-to-End Verification, User Journeys & Measured Benchmarks
 
 > *Implemented across `xs-275`–`xs-279`, `xs-274` (Owner Decision D5).*
 
@@ -715,10 +715,10 @@ Cozy retired all 10 legacy CI/E2E/release-gate workflows (`e2e.yaml`, `rc-e2e.ya
 | **[`journeys.yaml`](../.github/workflows/journeys.yaml)** | Push (`rc/*`), nightly ($0 CPU), manual (`scope=gpu\|all`) | $0 CPU; fail-closed `usd_cap` GPU | Real CLI (`J1`, `J2`, `J7a`) + Playwright Canvas UI (`UI-1`, `UI-2`, `UI-5`) on every RC push/nightly; full GPU journeys (`J3`–`J7b`, `UI-3`, `UI-4`), `cozy-journeys bench-judge` (10% regression ceiling), canonical `receipt.json`, and verified `$0.00/hr` rental teardown on dispatch. |
 | **[`_build-kernels.yaml`](../.github/workflows/_build-kernels.yaml)** | Called by `rc-dev` / `cozy-publish` / manual | Build runners | Content-addressed per-SM builds -> immutable Sigstore-attested `kernel-blobs-<hash12>` + `kernel-pins.toml`. |
 | **[`rc-dev.yaml`](../.github/workflows/rc-dev.yaml)** + **[`dev-build.yaml`](../.github/workflows/dev-build.yaml)** | Push (`rc/*`) / manual | Free runners | Builds unified `cozy` (`rc-dev` profile, `strict-kernel-pins-linux-x86_64`), publishes Sigstore-attested rolling `rc-X.Y.Z` prerelease with atomic `SHA256SUMS` swap, creates immutable monotonic SemVer `vX.Y.Z-rc.N` tag. |
-| **[`cozy-publish.yaml`](../.github/workflows/cozy-publish.yaml)** + **[`cozy-attestations.yaml`](../.github/workflows/cozy-attestations.yaml)** + **[`cozy-promote.yaml`](../.github/workflows/cozy-promote.yaml)** | Manual release & promotion | Release runners | Multi-OS `cargo-dist` candidate archives -> Sigstore attestations -> fail-closed promotion requiring complete `J1–J7b` + `UI-1–UI-5` receipts matching the exact candidate digest (`M17`). |
+| **[`cozy-publish.yaml`](../.github/workflows/cozy-publish.yaml)** + **[`cozy-attestations.yaml`](../.github/workflows/cozy-attestations.yaml)** + **[`cozy-promote.yaml`](../.github/workflows/cozy-promote.yaml)** | Manual release & promotion | Release runners | Multi-OS `cargo-dist` candidate archives -> Sigstore attestations -> fail-closed promotion requiring complete `J1–J7b` + `UI-1–UI-5` receipts matching the exact candidate digest. |
 | **[`advisories.yaml`](../.github/workflows/advisories.yaml)** + **[`pages.yaml`](../.github/workflows/pages.yaml)** | Nightly / release | $0 | RustSec & yanked-crate `cargo deny` audit (`scripts/advisories.sh`) and site publishing. |
 
-### 8.2 Twelve Real User Journeys & 13-Row Executable Mutation Gate
+### 8.2 Twelve Real User Journeys
 
 Every journey executes the **real installed `cozy` binary**, live Calcifer/Engine daemons, real encrypted `project.db`/vault mounts, and real `strassen-media` pixel/audio/MP4 verification — zero mocks:
 
@@ -726,13 +726,13 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 |---|---|---|
 | **`J1`** | CPU | Encrypted `cozy new`, `vault_credential` refusal, recovery secret outside project, zero-plaintext canary on `cozy lock`, wrong-passphrase refusal, recovery-key unlock, passphrase rotation. |
 | **`J2`** | CPU | `cozy explain --guide/--schema/--catalog`, `doctor`, `config`, `diff` (`0/1/2` exit codes), multi-node DAG `apply`, stale-`rev` refusal, `place --grid`, offline `plan` blockers, `delete`/re-apply. |
-| **`J3`** | GPU | Multi-take image render (`--seed` distinct pixels + unknown-input refusal `M05`) -> edit (`<base.1>` aspect/delta/ref binding `M04`) -> upscale (`<edit_base.1>` strictly larger) -> `inspect`/`compare`. |
+| **`J3`** | GPU | Multi-take image render (`--seed` distinct pixels + unknown-input refusal) -> edit (`<base.1>` aspect/delta/ref binding) -> upscale (`<edit_base.1>` strictly larger) -> `inspect`/`compare`. |
 | **`J4`** | GPU | `qwen4/ask` strict JSON schema validation, `cozy route`, `cozy/auto` canvas render that passes the user's prompt through unchanged, `qwen4/caption` VLM verification. |
-| **`J5`** | GPU | Video+audio render (`minimax-h3/generate`), `strassen-media::Mp4Reader` multi-frame variance + motion + non-silent audio (`M11`), `cozy/edit` timeline cut + `.otio` companion (`M12`). |
-| **`J6a`** | GPU | RAII `--gpu-memory-limit 6GiB` cap: heavy DiT -> `qwen4/ask` -> second DiT through VAE decode; asserts peak & transient VRAM `<= cap`, and that no run ended for lack of GPU or machine memory (`M06`). |
-| **`J6b`** | Multi-GPU | Background video render enters denoising (`step >= 1`), 3 concurrent `RequestPriority::Interactive` `cozy route` calls execute on the contended machine; the video has every GPU, and its own progress shows that it paused for them and went on at the next step (`M07`, `M08`, `M14`). |
+| **`J5`** | GPU | Video+audio render (`minimax-h3/generate`), `strassen-media::Mp4Reader` multi-frame variance + motion + non-silent audio, `cozy/edit` timeline cut + `.otio` companion. |
+| **`J6a`** | GPU | RAII `--gpu-memory-limit 6GiB` cap: heavy DiT -> `qwen4/ask` -> second DiT through VAE decode; asserts peak & transient VRAM `<= cap`, and that no run ended for lack of GPU or machine memory. |
+| **`J6b`** | Multi-GPU | Background video render enters denoising (`step >= 1`), 3 concurrent `RequestPriority::Interactive` `cozy route` calls execute on the contended machine; the video has every GPU, and its own progress shows that it paused for them and went on at the next step. |
 | **`J7a`** | CPU | Machine lifecycle (`ls`/`show`/`logs`) + two-Calcifer zero-knowledge `VaultPeer` pairing (`share --tier vault` / `join` / `vault sync`), scanning peer disk for zero plaintext canary or media bytes. |
-| **`J7b`** | GPU | Live `cozy machine update --engine / --strassen` hot-swap + atomic kernel co-install rollback (`M13`, `M16`) verifying `engine_version`, git SHA, binary digest, and `SIDECAR_SCHEMA_HASH`. |
+| **`J7b`** | GPU | Live `cozy machine update --engine / --strassen` hot-swap verifying `engine_version`, git SHA, binary digest, and `SIDECAR_SCHEMA_HASH`. |
 | **`UI-1`** | Playwright CPU | Cold Start -> Encrypted Create -> Recovery Key Gate -> Clean PixiJS Board (zero console/5xx errors, step screenshots). |
 | **`UI-2`** | Playwright CPU | Human Board Authoring (ToolPanel drag, prompt, `<mention>`, collision settle, F2 rename, wheel zoom + pan, reload parity). |
 | **`UI-3`** | Playwright `@gpu` | Live Run + Takes UX & `cl-1390` Draft Invariant (real rendered pixel variance on canvas). |
@@ -764,24 +764,6 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 **A canceled render ends once its cancel is saved**, whether it was waiting for its tool, its files, a quote, or its prompt's rewrite. A cancel or a delete that can't be saved leaves it going. Two waits still hold it: once it's ready, for the others that go to a machine with it, and for a machine being rented that other boxes of its render still need. A rewrite lasts as long as one render waits for it, and its run is canceled with the last. The chat that asked for the render is told it was canceled, and goes on. A run already recorded ends as its machine says.
 
 **A run is there before its prompt is rewritten (`cl-1578`):** `cozy run` answers as soon as the run is recorded, with the words as asked. What the rewriter is to be asked is its `job`, sealed with the run in its project like the inputs. The run's own driver has it rewritten once the run's machine takes runs, puts the words into the run and only then sends it. So the run is listed, can be canceled (its rewrite ends with it) and is retried like any other; a client that leaves loses nothing, and after a stop the next Calcifer asks for the rewrite again. The rewrite runs where the run goes and rents nothing of its own. If that machine is lost, or takes no new runs by then, both go back to the queue, which leaves out a kept machine that is ending, unless the run was asked on it (`--on`): then both fail, as any run does. A rewrite that fails sends the words as asked, with a warning in the run's log. The run keeps the typed words beside the sent ones, and the rewriter it was asked with, as a take's run does: its page shows the rewritten words only to read, and Run again starts from the typed ones (`cl-1648`). A take in the Canvas has no run yet while its prompt is rewritten: it waits in its render, and a stop leaves it there (`cl-1628`).
-
-**Executable 13-Row Mutation Gate (`cozy-journeys verify-mutations`, `xs-278`):** Runs every production validator on a valid baseline (MUST PASS) and then injects all 13 concrete regression mutations (MUST FAIL — **13/13 killed in `<2s`**, pure Rust, `#![forbid(unsafe_code)]`):
-
-| Row | Journey | Injected Regression Mutation | Exact Production Validator |
-|---|---|---|---|
-| `M04` | `J3` | Swap two reference image bindings | `j3_image_chain` reference-role parity validator |
-| `M05` | `J3` | Ignore an advertised model input parameter | `j3_image_chain` input contract validator |
-| `M06` | `J6a` | Exceed VRAM limit briefly (transient spike > cap), or end a run with `device_out_of_memory` | `j6_gpu_stress` peak/transient VRAM telemetry validator |
-| `M07` | `J6b` | Disable interactive priority elevation | `j6_gpu_stress` preemption & priority validator |
-| `M08` | `J6b` | Route interactive call to another idle machine | `j6_gpu_stress` contended-machine placement validator |
-| `M09` | Gate only | Terminate a nonzero NCCL rank mid-gang | `j6_gpu_stress` gang abort + healthy-job survival validator |
-| `M11` | `J5` | Truncate final video frames or drop audio track | `media::verify_mp4` (`strassen-media::Mp4Reader`) |
-| `M12` | `J5` | Omit or corrupt companion `.otio` timeline | `j5_video_edit::validate_otio_companion` |
-| `M13` | `J7b` | Omit hot-swap version transition on target pod | `j7_machine_vault_peer::validate_hotswap_transition` |
-| `M14` | `J6b` | Restart controller after render accept (duplicate take risk) | `harness::validate_durable_render_idempotency` |
-| `M15` | `J3`/`J5` | Publish a take after mid-flight cancellation | `harness::validate_cancel_publication_race` |
-| `M16` | `J7b` | Drop second kernel blob mid-installation | `j7_machine_vault_peer::validate_atomic_coinstall_rollback` |
-| `M17` | Promote | Supply journey receipt from a mismatched RC candidate | `report::verify_promotion_receipts` (`cozy-promote.yaml`) |
 
 **Benchmark Ledger & `cozy-eval`:** `journeys.yaml` snapshots `cozy-creator/tracker:benchmarks/<SKU>/<YYYY-MM>.jsonl` (historical baseline templates and seeds are archived in [`docs/benchmarks/`](benchmarks/) alongside [`BENCHMARKS.md`](../BENCHMARKS.md)), runs `cozy-journeys bench-judge` (10% warm-latency regression ceiling), and appends verified rows. Dataset-backed VLM/CLIP/DINOv2/SSIM quality suites and head-to-head Cozy vs ComfyUI (8-bit vs 8-bit) benchmarks live in [`crates/cozy-eval`](../crates/cozy-eval/).
 
@@ -919,7 +901,7 @@ While the workspace is in `0.y.z`:
    - `cozy-publish.yaml` cuts multi-OS `cargo-dist` archives embedding `strict-kernel-pins` and verified `securefs` helpers, publishing a GitHub **prerelease candidate** alongside Sigstore attestations (`cozy-attestations.yaml`).
 3. **Qualification & Fail-Closed Promotion (`journeys.yaml` -> `cozy-promote.yaml`):**
    - Dispatch `journeys.yaml` with `scope=all` and `tag=vX.Y.Z` on real GPU hardware to verify the exact published candidate binary, produce canonical `receipt.json` covering all 12 journeys (`J1`–`J7b`, `UI-1`–`UI-5`), and pass `bench-judge`.
-   - `cozy-promote.yaml` verifies that every required cell succeeded against the exact candidate digest (`M17`) before promoting the prerelease to `latest`.
+   - `cozy-promote.yaml` verifies that every required cell succeeded against the exact candidate digest before promoting the prerelease to `latest`.
 
 ### 9.4 Release Cut & Promotion Reference Commands
 
@@ -929,7 +911,7 @@ While the workspace is in `0.y.z`:
 | **Step 1 — Kernel Blob Build** | `_build-kernels.yaml` (automatic on `rc-dev.yaml` / `cozy-publish.yaml`) | Immutable Sigstore-attested `kernel-blobs-<hash12>` + `kernel-pins.toml` |
 | **Step 2 — Candidate Build** | `gh workflow run cozy-publish.yaml --ref rc/X.Y.Z -f tag=vX.Y.Z` | Multi-OS `cargo-dist` prerelease archives embedding `strict-kernel-pins` + Sigstore bundles (`cozy-attestations.yaml`) |
 | **Step 3 — Real-GPU Qualification** | `gh workflow run journeys.yaml --ref rc/X.Y.Z -f scope=all -f tag=vX.Y.Z` | Canonical `receipt.json` (`J1`–`J7b`, `UI-1`–`UI-5`), screenshots, `bench-judge` PASS, verified `$0.00/hr` teardown |
-| **Step 4 — Fail-Closed Promotion** | `gh workflow run cozy-promote.yaml --ref rc/X.Y.Z -f tag=vX.Y.Z -f journeys_run=<run_id>` | Strict digest-matched receipt verification (`M17`) -> prerelease promoted to `latest` |
+| **Step 4 — Fail-Closed Promotion** | `gh workflow run cozy-promote.yaml --ref rc/X.Y.Z -f tag=vX.Y.Z -f journeys_run=<run_id>` | Strict digest-matched receipt verification -> prerelease promoted to `latest` |
 
 ### 9.5 Retired Legacy Documentation & Infrastructure Cross-Reference (`xs-274`)
 
@@ -941,7 +923,7 @@ For contributors consulting older tracker issues or commit messages, the followi
 | `docs/remote-development.md` | Section 9.1 of this document + `crates/cli/DEV.md` |
 | `docs/VERSIONING.md` | Section 9.2 of this document |
 | `docs/canvas-migration.md`, `docs/external-agent-trial.md` | PixiJS canvas live in `web/app`; agent journeys live in `crates/cozy-journeys` (`J2`) & `web/journeys` (`UI-1`–`UI-5`) |
-| `e2e/`, `release-gate/`, `web/app/tests/`, 10 legacy `.github/workflows/*` | `crates/cozy-journeys` (`J1`–`J7b` and the mutation gate), `web/journeys` (`UI-1`–`UI-5`), `crates/cozy-eval`, `ci.yaml` (incl. D5 unit tests), `journeys.yaml`, `docs/benchmarks/`, `scripts/ci/errexit-lint.sh` |
+| `e2e/`, `release-gate/`, `web/app/tests/`, 10 legacy `.github/workflows/*` | `crates/cozy-journeys` (`J1`–`J7b`), `web/journeys` (`UI-1`–`UI-5`), `crates/cozy-eval`, `ci.yaml` (incl. D5 unit tests), `journeys.yaml`, `docs/benchmarks/`, `scripts/ci/errexit-lint.sh` |
 
 ### Frame references
 
