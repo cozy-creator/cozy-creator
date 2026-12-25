@@ -812,6 +812,9 @@ pub(crate) async fn show(
         (record.waiting, record.progress, record.queue_position, record.gpu, record.gpu_width);
     (run.name, run.project, run.project_id, run.stalled) = (record.name, record.project, record.project_id, record.stalled);
     run.request = crate::runs::asked(&row);
+    if let Some(asked) = run.request.as_mut().filter(|_| row.kind == api::calcifer::Kind::Call) {
+        asked.prompt = api.calcifer.prompt(&row.id)?.asked;
+    }
     run.report = crate::runs::report::of(&run);
     Ok(Json(run))
 }

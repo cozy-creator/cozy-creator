@@ -3304,7 +3304,7 @@ input: { [key in string]: JsonValue },
 /**
  * Its integer seed, given or derived from its key.
  */
-seed?: number | null, };
+seed?: number | null, prompt?: AskedPrompt, };
 
 /**
  * One event of a run's stream.

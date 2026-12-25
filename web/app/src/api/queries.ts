@@ -164,11 +164,13 @@ export const runResultQuery = (client: Client, project: string, number: number) 
     staleTime: (query) => (query.state.data ? Number.POSITIVE_INFINITY : 0),
   })
 
-/** What only `?detail=full` says, read again when `settled` moves: its report comes once it ended. */
-export const runFullQuery = (client: Client, project: string, number: number, settled: number) =>
+/** What only `?detail=full` says, read again when `stage` moves: a queued run's prompt may still be rewritten, and its report comes once it
+ *  ended. What was read stands until then. */
+export const runFullQuery = (client: Client, project: string, number: number, stage: number) =>
   queryOptions({
-    queryKey: ["project-run", project, number, "full", settled],
+    queryKey: ["project-run", project, number, "full", stage],
     queryFn: ({ signal }) => client.runFull({ project, run: number }, signal),
+    placeholderData: (held, of) => (of?.queryKey[1] === project && of.queryKey[2] === number ? held : undefined),
   })
 
 export const machinesQuery = (client: Client) =>

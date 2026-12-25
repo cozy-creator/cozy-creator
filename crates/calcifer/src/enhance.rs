@@ -1012,6 +1012,20 @@ pub(crate) fn apply_enhanced_prompt_to_payload(
     }
 }
 
+/// The words `payload` holds in `field`, whether that's plain text or a prompt.
+fn words_in<'a>(payload: &'a Map<String, Value>, field: &str) -> &'a str {
+    let held = payload.get(field);
+    held.and_then(Value::as_str).or_else(|| held?.get("text")?.as_str()).unwrap_or_default()
+}
+
+/// The words of `typed` that `sent` holds others for, by field: what a run asked again starts from (cl-1648).
+pub(crate) fn typed_words(typed: &Map<String, Value>, sent: &Map<String, Value>) -> std::collections::BTreeMap<String, String> {
+    (sent.keys().map(|field| (field, words_in(typed, field))))
+        .filter(|&(field, words)| words != words_in(sent, field))
+        .map(|(field, words)| (field.clone(), words.to_owned()))
+        .collect()
+}
+
 fn slot_override_ref(made: &Map<String, Value>, slot_leaf: &str) -> Option<String> {
     let models = made.get("models")?.as_object()?;
     for (k, v) in models {
