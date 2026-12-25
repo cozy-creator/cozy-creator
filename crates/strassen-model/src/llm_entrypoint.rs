@@ -459,7 +459,8 @@ fn load_media_part(
 /// wire output metadata (`finish_reason`, `finish_reasons`, `items`, `arch`, `backend`, `usage`,
 /// optional `json`/`jsons`, and single-item `capacity_resource`/`capacity_retryable`). A single
 /// conversation also says its `context`: how many `tokens` it takes when its next question sends it
-/// again, and the `limit` it can grow to on this machine ([`Request::room`]).
+/// again, the `limit` past which it's refused on this machine, and the `target` to sum it up before
+/// ([`Request::room`]).
 ///
 /// Architecture lookup (`&'static Lm`, `resolve_reasoning`, `default_sampling`) happens strictly
 /// ONCE before the conversation loop — NEVER per token (`cr-470` zero-overhead hot-path invariant).
@@ -633,8 +634,8 @@ pub async fn run_llm_plan(
                 None => 0,
             };
             let tokens = prompt_tokens.len() + generated.tokens.len() - thought;
-            if let Some(limit) = req.room(&mut sess, model)? {
-                req.set_output_meta("context", json!({"tokens": tokens, "limit": limit}));
+            if let Some(room) = req.room(&mut sess, model)? {
+                req.set_output_meta("context", json!({"tokens": tokens, "limit": room.limit, "target": room.target}));
             }
         }
         if plan.conversations.len() == 1

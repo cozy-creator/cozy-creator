@@ -395,10 +395,9 @@ impl Asked {
         Ok(asked)
     }
 
-    /// The tokens past which its conversation is summed up, when it asks for that. None of its own: once it might not fit any more.
-    fn compacts_at(&self) -> Option<u64> {
-        let managed = self.context_management.as_ref()?.first()?;
-        Some(managed.compact_threshold.unwrap_or(u64::MAX))
+    /// The tokens past which its conversation is summed up, when it asks for that, if it names any.
+    fn compacts_at(&self) -> Option<Option<u64>> {
+        Some(self.context_management.as_ref()?.first()?.compact_threshold)
     }
 }
 
@@ -887,7 +886,7 @@ impl Said {
     }
 }
 
-/// A response's conversation, summed up once it passes `at` tokens or might not fit any more.
+/// A response's conversation, summed up once it's `long`.
 struct Conversation {
     /// The response's id, without `resp_`.
     id: String,
@@ -895,10 +894,16 @@ struct Conversation {
     /// Its run's key.
     key: String,
     question: Question,
-    at: u64,
+    /// The tokens its app named for that.
+    at: Option<u64>,
 }
 
 impl Conversation {
+    /// Past what its app named, up to what can be read; else as a chat is.
+    fn long(&self, room: Room) -> bool {
+        self.at.map_or_else(|| room.tight(), |at| room.tokens >= at || Room { target: room.limit, ..room }.tight())
+    }
+
     /// `run` answered it, and left it too long.
     async fn answered(self: Arc<Self>, api: Arc<Api>, run: Run) -> Worked {
         let turns: Vec<Turn> = self.question.turns.iter().cloned().chain(answer_of(&run)).collect();
@@ -1294,8 +1299,8 @@ impl Answering {
             self.say(json!({"type": "response.output_item.done", "output_index": at, "item": whole}));
             calls.drain(..).for_each(|call| self.call(&key, call));
         }
-        let long = Room::left(run.result.as_ref()).is_some_and(|room| room.tight() || self.managed.as_ref().is_some_and(|managed| room.tokens >= managed.at));
-        if let Some(managed) = self.managed.clone().filter(|_| long) {
+        let room = Room::left(run.result.as_ref());
+        if let Some(managed) = self.managed.clone().filter(|managed| room.is_some_and(|room| managed.long(room))) {
             (self.ended, self.last) = (false, Some((status, usage, incomplete_details)));
             self.work = Some(managed.answered(self.api.clone(), run.clone()).boxed());
             return;
