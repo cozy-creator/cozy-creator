@@ -186,9 +186,17 @@ impl Drop for Going {
         if let Some(run) = &self.1
             && let Err(e) = self.0.calcifer.cancel(run)
         {
-            tracing::warn!(%run, "canceling a summary no one waits for: {e}");
+            tracing::warn!(%run, "canceling a run no one waits for: {e}");
         }
     }
+}
+
+/// `keep`, of response `id`, which `run` is about to answer: without that it's canceled.
+pub(super) async fn keep_going(api: &Arc<Api>, project: &str, id: &str, window: &Window, run: &RunId) -> Result<(), Error> {
+    let mut going = Going(api.clone(), Some(run.clone()));
+    keep(api, project, id, window, run.as_str(), true).await?;
+    going.1 = None;
+    Ok(())
 }
 
 /// `ask`'s run under `key`, once it ended.
