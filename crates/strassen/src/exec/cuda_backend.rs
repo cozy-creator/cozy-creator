@@ -31855,6 +31855,7 @@ mod cr444_runtime_safety_tests {
 
     /// Lists shared by 8 tokens, up to the longest allowed, with as many rows open as Qwen4 reads or all of them, evenly
     /// spread: the case in which each step adds least to a sum in F16. So many tokens that a block adds up whole lists.
+    #[cfg(feature = "cuda")]
     #[test]
     fn a_sum_over_the_longest_list_keeps_its_size() {
         const DIM: usize = 256;
