@@ -3,8 +3,8 @@
 `gpu_service.rs` (`Pool`) coordinates published, cached GPU callables through retained
 native Rust `cozy-runtime` executors (`cozy __cozy_runtime`). Engine supplies model references
 and schedules GPU call permits. Each executor owns its CUDA/Metal context, digest-pinned Strassen
-kernel sidecars, and single-authority `varena::GpuMemoryManager` (weights, scratch arenas,
-persistent pools, and graph pools). Engine records measurements and observes exact process exits;
+kernel sidecars, and single-authority `varena::GpuMemoryManager` (its one pool, and
+graph pools). Engine records measurements and observes exact process exits;
 it decides no GPU bytes and has no Varena manager, GPU allocation custody or memory-admission queue. It ends an idle executor for GPU
 memory only when a core's ask went unanswered. Nothing ends an executor for a stall.
 Acceptance, journal, progress and output custody stay in `Engine`; scheduling stays in `service.rs`.

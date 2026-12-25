@@ -2,12 +2,12 @@
 //!
 //! Every GPU cache or workspace outside `varena`'s direct slabs (cuDNN scratch, cuBLAS workspace,
 //! `cuDeviceGraphMemTrim`, captured graphs, shared VAE caches, idle sidecars) registers a
-//! [`ReclaimHook`] so ZERO VRAM is invisible to the 4-rung [`crate::GpuMemoryManager::reclaim`]
+//! [`ReclaimHook`] so ZERO VRAM is invisible to the 3-rung [`crate::GpuMemoryManager::reclaim`]
 //! ladder.
 //!
 //! All hooks are invoked strictly **outside** `GpuMemoryManager`'s internal `state` Mutex so
-//! hooks may freely call back into `varena` (e.g. dropping `PersistentPool` buffers or releasing
-//! `WeightRegion`s) without risking deadlock.
+//! hooks may freely call back into `varena` (e.g. dropping `PersistentPool` buffers) without
+//! risking deadlock.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "cuda"), allow(dead_code))]
 
@@ -21,10 +21,9 @@ pub enum HookPriority {
     /// already-unreferenced zero-cost pools. MUST NEVER call `cuCtxSynchronize()` or drop live
     /// scratch / warm caches.
     ZeroCost = 0,
-    /// Rung 3 (only after cold weight eviction): e.g. cuDNN scratch, LoRA cache, engine ephemera,
-    /// captured graphs, shared VAE caches.
+    /// Rung 2: e.g. cuDNN scratch, LoRA cache, engine ephemera, captured graphs, shared VAE caches.
     WarmCache = 1,
-    /// Rung 4 (last resort, after individual pending-fence waits).
+    /// Rung 3 (last resort, after individual pending-fence waits).
     LastResort = 2,
 }
 

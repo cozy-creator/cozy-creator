@@ -1,6 +1,6 @@
 //! Single-authority GPU memory manager (`varena::GpuMemoryManager`) with 2 MiB VMM physical
-//! slabs, fixed-VA `ScratchArena`, `PersistentPool`, `ReclaimHook`s, ONE 4-rung `reclaim()`
-//! ladder, deterministic 4-regime `select_regime()`, and host-RAM `PinnedHostBudget`.
+//! slabs, `PersistentPool`, `ReclaimHook`s, ONE 3-rung `reclaim()` ladder, deterministic 4-regime
+//! `select_regime()`, and host-RAM `PinnedHostBudget`.
 #![deny(unsafe_code)]
 
 /// Typed `varena` errors and result alias.
@@ -9,9 +9,6 @@ pub use error::{Error, Result};
 
 /// Pure-CPU host-RAM budget & legacy cross-process ledger (available without `cuda`).
 pub mod ledger;
-
-/// Content-addressed SHA-256 physical VRAM & host-RAM slab deduplication.
-pub mod chunk_slab;
 
 /// Pinned host-RAM budget authority bounded by `min(70% RAM, RAM - os_floor)` and live
 /// `MemAvailable`/cgroup admission.
@@ -23,13 +20,12 @@ pub use host_cache::{
 };
 
 /// Deterministic 4-regime execution selector (`FullResident` / `DoubleBuffered` / `SingleBlock` /
-/// `TiledFallback`), physical-fit check, and lookahead residency classes (`PinClass` /
-/// `PrefixPinSummary`).
+/// `TiledFallback`) and physical-fit check.
 pub mod regime;
 pub use regime::{
     ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES,
-    PhysicalFloor, PinClass, PrefixPinSummary, RegimeDecision, RegimeInput, ResidencyPriority,
-    check_physical_fit_against, measured_usable_vram_bytes, select_regime,
+    PhysicalFloor, RegimeDecision, RegimeInput, check_physical_fit_against,
+    measured_usable_vram_bytes, select_regime,
 };
 
 /// External VRAM reclaim hook registry (`HookPriority::{ZeroCost, WarmCache, LastResort}`).
@@ -52,40 +48,21 @@ pub use backend::{
 #[cfg(feature = "cuda")]
 pub mod stream_tail;
 
-/// Fixed-VA 2 MiB VMM scratch arena per lane.
-#[cfg(feature = "cuda")]
-pub mod scratch;
-#[cfg(feature = "cuda")]
-pub use scratch::{
-    DEFAULT_SCRATCH_WINDOW_BYTES, ScratchArena, ScratchFreezeGuard, ScratchUseGuard,
-};
-
 /// 2 MiB VMM size-classed & dedicated persistent pool with stream-fenced `drop_on_stream`.
 #[cfg(feature = "cuda")]
 pub mod persistent;
 #[cfg(feature = "cuda")]
 pub use persistent::{PersistentPoolStats, SIZE_CLASSES};
 
-/// 2 MiB VMM weight regions, 3-state machine (`Unmapped | Mapped | Pinned`), `Source`, `Pin`,
-/// `Fill`, async `FillSession`, and Belady `LoopPlan`.
-#[cfg(feature = "cuda")]
-pub mod weights;
-#[cfg(feature = "cuda")]
-pub use weights::{
-    Fill, FillDestination, FillOwners, FillResource, FillRetirement, FillSession, FillTicket,
-    LoopPlan, Pin, Region, RegionState, Source, WeightRegion,
-};
-
-/// Single-authority per-GPU `GpuMemoryManager`, 4-rung `reclaim()`, capture/replay guards,
+/// Single-authority per-GPU `GpuMemoryManager`, 3-rung `reclaim()`, capture/replay guards,
 /// `OwnerHandle`, and `AdaptiveOp`.
 #[cfg(feature = "cuda")]
 pub mod manager;
 #[cfg(feature = "cuda")]
 pub use manager::{
     AdaptiveOp, CaptureGuard, ExternalVramKind, GpuMemoryManager, NcclPinnedRangeGuard,
-    OwnerHandle, ProtectedRegionsGuard, ReclaimProtect, ReclaimProtectGuard, ReclaimReport,
-    ReclaimRung, RegionId, ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats,
-    nvml_process_used_bytes, protect_reclaim_regions, run_adaptive,
+    OwnerHandle, ReclaimProtect, ReclaimProtectGuard, ReclaimReport, ReplayGuard, Stats,
+    WorkingScope, device_free_bytes, device_stats, nvml_process_used_bytes, run_adaptive,
 };
 
 #[cfg(all(test, feature = "cuda"))]

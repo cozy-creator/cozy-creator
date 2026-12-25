@@ -1,4 +1,4 @@
-//! Single-authority per-GPU [`GpuMemoryManager`] with ONE 4-rung `reclaim()` ladder.
+//! Single-authority per-GPU [`GpuMemoryManager`] with ONE 3-rung `reclaim()` ladder.
 //!
 //! Replaces all split-brain VRAM authorities (`vram_authority.rs`, `plan_vram_pressure_evictions`,
 //! legacy 16 MiB `working.rs`, `cooperative.rs` `/var/tmp` learned files, `cache_owner.rs`,
@@ -7,7 +7,7 @@
 
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -17,47 +17,13 @@ use crate::backend::{
     CudaBackend, VmmBackend, align_up, next_id, query_nvml_free_bytes,
     query_nvml_process_used_bytes,
 };
-use crate::chunk_slab::{ChunkSha256, ChunkSlabPool, SlabPoolStats};
 use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookGuard, HookPriority, HookRegistry, ReclaimHook};
 use crate::persistent::{Growth, PendingWaitEntry, PersistentPool, PersistentPoolStats};
 use crate::regime::{
-    FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, PinClass, PrefixPinSummary,
-    RegimeDecision, RegimeInput, select_regime as select_regime_pure,
+    FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeDecision, RegimeInput,
+    select_regime as select_regime_pure,
 };
-use crate::scratch::{ScratchArena, ScratchArenaCore};
-use crate::weights::{
-    ActiveLoopPlan, AheadWorker, LoopOrderTag, LoopPlan, RegionState, Source, WeightRegion,
-};
-
-/// Unique identifier for a [`WeightRegion`] on a [`GpuMemoryManager`].
-pub type RegionId = u64;
-
-/// Context describing which [`WeightRegion`] triggered a reclaim pass so `varena` can protect
-/// same-group [`PinClass::LoopPrefix`] blocks from intra-run `StreamTail` eviction while
-/// evicting `StreamTail` blocks in Belady cyclic / MRU ring order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReclaimRequestor {
-    pub(crate) region_id: RegionId,
-    pub(crate) pin_class: PinClass,
-    pub(crate) loop_group_id: Option<u64>,
-    pub(crate) loop_index: Option<usize>,
-}
-
-/// Victim selection scope for [`GpuMemoryManager::pick_next_weight_victim`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WeightVictimScope {
-    /// Rung 2 Pass 1 (zero GPU sync): all tiers with zero pending fences, excluding same-group
-    /// `LoopPrefix`.
-    IdleNonSelfPrefix,
-    /// Rung 2 Pass 2 (BEFORE Rung 3): active-loop fence pacing (`StreamTail`, then same-group
-    /// `LoopPrefix` back-to-front), syncing only the chosen victim's pending fences off-lock.
-    /// Leaves pending-fence `PinClass::Evictable` regions for Rung 4 Step C.
-    LoopPacingBeforeRung3,
-    /// Rung 4 Step C (last resort after Rung 3): all tiers including pending-fence
-    /// `PinClass::Evictable` and same-group `LoopPrefix`.
-    AllWithFenceWait,
-}
 
 /// Category of GPU VRAM residing outside `varena`'s own VMM slabs that is accounted against
 /// the single device-level capacity table (`var-047`, `var-048`).
@@ -76,11 +42,9 @@ pub enum ExternalVramKind {
 }
 
 /// Caller-scoped exclusions passed into `reclaim()` so an allocation or growth operation can
-/// NEVER reclaim its own live scratch arena or re-enter its own owner's destructive reclaim hooks.
+/// NEVER re-enter its own owner's destructive reclaim hooks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReclaimProtect {
-    /// Exclude this `ScratchArena::id()` from Rung 1 idle tail-trimming.
-    pub scratch_arena_id: Option<u64>,
     /// Exclude `ReclaimHook`s tagged with this `OwnerHandle::id()`.
     pub hook_owner_id: Option<u64>,
 }
@@ -88,18 +52,8 @@ pub struct ReclaimProtect {
 impl ReclaimProtect {
     /// No explicit exclusions.
     pub const NONE: Self = Self {
-        scratch_arena_id: None,
         hook_owner_id: None,
     };
-
-    /// Exclude one specific `ScratchArena` by id from Rung 1 reclaim.
-    #[inline]
-    pub const fn scratch_arena(id: u64) -> Self {
-        Self {
-            scratch_arena_id: Some(id),
-            hook_owner_id: None,
-        }
-    }
 
     /// Exclude `ReclaimHook`s belonging to `owner_id`.
     #[inline]
@@ -115,28 +69,11 @@ thread_local! {
     /// Thread-local stack of active [`ReclaimProtect`] scopes (e.g. an active engine excluding
     /// its own `WarmCache` hook during self-triggered allocations).
     static ACTIVE_RECLAIM_PROTECTS: RefCell<Vec<ReclaimProtect>> = const { RefCell::new(Vec::new()) };
-    /// Thread-local active sets of protected [`RegionId`]s excluded from Rung 2 & Rung 4 weight
-    /// eviction (e.g. incoming warm construction regions during pre-invoke `ensure_free_vram`).
-    static ACTIVE_PROTECTED_REGIONS: RefCell<Vec<(u64, HashSet<RegionId>)>> =
-        const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
 pub(crate) fn is_in_reclaim_hook() -> bool {
     IN_RECLAIM_HOOK_DEPTH.with(|d| d.get() > 0)
-}
-
-#[inline]
-fn is_scratch_arena_protected(arena_id: u64, explicit: ReclaimProtect) -> bool {
-    if explicit.scratch_arena_id == Some(arena_id) {
-        return true;
-    }
-    ACTIVE_RECLAIM_PROTECTS.with(|stack| {
-        stack
-            .borrow()
-            .iter()
-            .any(|p| p.scratch_arena_id == Some(arena_id))
-    })
 }
 
 #[inline]
@@ -147,22 +84,8 @@ fn is_hook_owner_protected(owner_id: Option<u64>, explicit: ReclaimProtect) -> b
     if explicit.hook_owner_id == Some(oid) {
         return true;
     }
-    ACTIVE_RECLAIM_PROTECTS.with(|stack| {
-        stack
-            .borrow()
-            .iter()
-            .any(|p| p.hook_owner_id == Some(oid))
-    })
-}
-
-#[inline]
-fn is_region_protected(region_id: RegionId) -> bool {
-    ACTIVE_PROTECTED_REGIONS.with(|stack| {
-        stack
-            .borrow()
-            .iter()
-            .any(|(_, set)| set.contains(&region_id))
-    })
+    ACTIVE_RECLAIM_PROTECTS
+        .with(|stack| stack.borrow().iter().any(|p| p.hook_owner_id == Some(oid)))
 }
 
 struct ReclaimHookScopeGuard;
@@ -180,8 +103,8 @@ impl Drop for ReclaimHookScopeGuard {
     }
 }
 
-/// RAII thread-local guard excluding a caller's `ScratchArena` and/or `ReclaimHook` owner from
-/// any `reclaim()` triggered on this thread until dropped.
+/// RAII thread-local guard excluding a caller's `ReclaimHook` owner from any `reclaim()` triggered
+/// on this thread until dropped.
 #[must_use = "dropping ReclaimProtectGuard immediately removes the reclaim protection"]
 pub struct ReclaimProtectGuard {
     _private: (),
@@ -199,40 +122,6 @@ impl Drop for ReclaimProtectGuard {
         ACTIVE_RECLAIM_PROTECTS.with(|stack| {
             let _ = stack.borrow_mut().pop();
         });
-    }
-}
-
-/// RAII thread-local guard excluding a set of [`RegionId`]s (e.g. an incoming construction's warm
-/// weight regions) from Rung 2 & Rung 4 weight eviction on the current thread until dropped.
-#[must_use = "dropping ProtectedRegionsGuard immediately removes weight-region reclaim protection"]
-pub struct ProtectedRegionsGuard {
-    guard_id: Option<u64>,
-}
-
-/// Push a thread-local [`ProtectedRegionsGuard`] excluding every region in `region_ids` from
-/// Rung 2 & Rung 4 eviction on the current thread until dropped.
-pub fn protect_reclaim_regions(region_ids: &[RegionId]) -> ProtectedRegionsGuard {
-    if region_ids.is_empty() {
-        return ProtectedRegionsGuard { guard_id: None };
-    }
-    let guard_id = next_id();
-    let set: HashSet<RegionId> = region_ids.iter().copied().collect();
-    ACTIVE_PROTECTED_REGIONS.with(|stack| stack.borrow_mut().push((guard_id, set)));
-    ProtectedRegionsGuard {
-        guard_id: Some(guard_id),
-    }
-}
-
-impl Drop for ProtectedRegionsGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.guard_id.take() {
-            ACTIVE_PROTECTED_REGIONS.with(|stack| {
-                let mut s = stack.borrow_mut();
-                if let Some(pos) = s.iter().rposition(|(gid, _)| *gid == id) {
-                    s.remove(pos);
-                }
-            });
-        }
     }
 }
 
@@ -254,17 +143,6 @@ impl<'a> VramReservation<'a> {
         bytes: usize,
         protect: ReclaimProtect,
     ) -> Result<u64> {
-        self.allocate_physical_slab_for_region(bytes, protect, None)
-    }
-
-    /// Region-aware variant of [`Self::allocate_physical_slab`] propagating [`ReclaimRequestor`]
-    /// so driver-OOM reclaim preserves same-group [`PinClass::LoopPrefix`] blocks.
-    pub(crate) fn allocate_physical_slab_for_region(
-        &mut self,
-        bytes: usize,
-        protect: ReclaimProtect,
-        requestor: Option<ReclaimRequestor>,
-    ) -> Result<u64> {
         self.manager.check_not_poisoned()?;
         if self.manager.is_capturing_for_stream_opt(self.stream) {
             return Err(Error::CaptureMap {
@@ -279,14 +157,9 @@ impl<'a> VramReservation<'a> {
         match self.manager.backend.create_physical(bytes) {
             Ok(h) => Ok(h),
             Err(err) if err.is_oom() => {
-                // Reclaim own idle weights/ephemera FIRST before surfacing ForeignMemoryPressure
-                // on a shared GPU so we never stall while hoarding reclaimable local slabs.
-                let _ = self.manager.reclaim_on_stream_opt_with_requestor(
-                    bytes,
-                    protect,
-                    self.stream,
-                    requestor,
-                )?;
+                // Reclaim own idle memory FIRST before surfacing ForeignMemoryPressure on a shared
+                // GPU so we never stall while hoarding reclaimable local slabs.
+                let _ = self.manager.reclaim_on_stream_opt(bytes, protect, self.stream)?;
                 match self.manager.backend.create_physical(bytes) {
                     Ok(h) => Ok(h),
                     Err(err2) if err2.is_oom() && self.manager.is_shared() => {
@@ -309,64 +182,6 @@ impl<'a> VramReservation<'a> {
         }
     }
 
-    /// Allocate ONE physical slab of `bytes` under this reservation without invoking `reclaim()`.
-    pub(crate) fn allocate_physical_slab_no_reclaim(&mut self, bytes: usize) -> Result<u64> {
-        self.manager.check_not_poisoned()?;
-        if self.manager.is_capturing_for_stream_opt(self.stream) {
-            return Err(Error::CaptureMap {
-                requested_bytes: bytes,
-            });
-        }
-        match self.manager.backend.create_physical(bytes) {
-            Ok(h) => Ok(h),
-            Err(err) if err.is_oom() && self.manager.is_shared() => {
-                let cap_rem = self
-                    .manager
-                    .cap_remaining_for_reserved_bytes(self.remaining_bytes);
-                if let Some(fp) = self.manager.check_foreign_pressure(
-                    bytes,
-                    cap_rem,
-                    self.remaining_bytes,
-                ) {
-                    return Err(fp);
-                }
-                Err(err)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    /// Atomically transfer `bytes` from pending reservation into committed `weight_resident_bytes`.
-    pub(crate) fn commit_to_weight(&mut self, bytes: usize) {
-        debug_assert!(
-            self.remaining_bytes >= bytes,
-            "VramReservation::commit_to_weight({bytes}) exceeded remaining {}",
-            self.remaining_bytes
-        );
-        let transfer = bytes.min(self.remaining_bytes);
-        self.remaining_bytes -= transfer;
-        // Increment committed BEFORE decrementing pending so `committed + pending` never dips.
-        self.manager.account_weight_add(bytes);
-        if transfer > 0 {
-            self.manager.account_pending_sub(transfer);
-        }
-    }
-
-    /// Atomically transfer `bytes` from pending reservation into committed `scratch_mapped_bytes`.
-    pub(crate) fn commit_to_scratch(&mut self, bytes: usize) {
-        debug_assert!(
-            self.remaining_bytes >= bytes,
-            "VramReservation::commit_to_scratch({bytes}) exceeded remaining {}",
-            self.remaining_bytes
-        );
-        let transfer = bytes.min(self.remaining_bytes);
-        self.remaining_bytes -= transfer;
-        self.manager.account_scratch_add(bytes);
-        if transfer > 0 {
-            self.manager.account_pending_sub(transfer);
-        }
-    }
-
     /// Atomically transfer `bytes` from pending reservation into committed `persistent_mapped_bytes`.
     pub(crate) fn commit_to_persistent(&mut self, bytes: usize) {
         debug_assert!(
@@ -376,6 +191,7 @@ impl<'a> VramReservation<'a> {
         );
         let transfer = bytes.min(self.remaining_bytes);
         self.remaining_bytes -= transfer;
+        // Increment committed BEFORE decrementing pending so `committed + pending` never dips.
         self.manager.account_persistent_add(bytes);
         if transfer > 0 {
             self.manager.account_pending_sub(transfer);
@@ -392,27 +208,10 @@ impl Drop for VramReservation<'_> {
     }
 }
 
-/// Which rung of [`GpuMemoryManager::reclaim`] satisfied (or terminated) a reclaim pass.
-///
-/// Ordered strictly by real cost (`var-048`):
-/// 1. `Rung1ZeroCost`: zero-sync poll of already-completed slabs/retirements + `ZeroCost` hooks
-///    (NO `ctx_synchronize()`, NO dropping live/idle scratch, NO clearing LoRA/cuDNN).
-/// 2. `Rung2ColdWeights`: evict unpinned already-idle cold `WeightRegion`s ordered furthest-ahead
-///    in queue first (`set_upcoming_region_order` / Belady `LoopPlan`, fallback LRU).
-/// 3. `Rung3IdleScratchAndEphemera`: trim idle unprotected `ScratchArena`s and release warm
-///    ephemera (`HookPriority::WarmCache`: LoRA cache, cuDNN scratch, shared VAE).
-/// 4. `Rung4FenceWaitAndRetry`: last-resort individual fence waits on reclaimable candidates
-///    (quarantining on error per `var-045`/`var-046`) + `LastResort` hooks. Never `ctx_synchronize()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ReclaimRung {
-    None = 0,
-    Rung1ZeroCost = 1,
-    Rung2ColdWeights = 2,
-    Rung3IdleScratchAndEphemera = 3,
-    Rung4FenceWaitAndRetry = 4,
-}
-
-/// Detailed breakdown returned by [`GpuMemoryManager::reclaim`].
+/// What one [`GpuMemoryManager::reclaim`] gave back. Its rungs, in the order of what they cost:
+/// 1. Without waiting: allocations whose last use is over, and `ZeroCost` hooks.
+/// 2. What the owners of `WarmCache` hooks keep (LoRA cache, cuDNN scratch, shared VAE).
+/// 3. Waits on single fences, then `LastResort` hooks. Never `ctx_synchronize()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReclaimReport {
     pub requested_bytes: usize,
@@ -420,22 +219,7 @@ pub struct ReclaimReport {
     pub rung1_bytes: usize,
     pub rung2_bytes: usize,
     pub rung3_bytes: usize,
-    pub rung4_bytes: usize,
-    pub evicted_regions: usize,
     pub rung_reached: u8,
-}
-
-impl ReclaimReport {
-    #[inline]
-    pub fn max_rung(&self) -> ReclaimRung {
-        match self.rung_reached {
-            1 => ReclaimRung::Rung1ZeroCost,
-            2 => ReclaimRung::Rung2ColdWeights,
-            3 => ReclaimRung::Rung3IdleScratchAndEphemera,
-            4 => ReclaimRung::Rung4FenceWaitAndRetry,
-            _ => ReclaimRung::None,
-        }
-    }
 }
 
 /// Live accounting snapshot for one [`GpuMemoryManager`].
@@ -455,44 +239,18 @@ pub struct Stats {
     pub external_vram_bytes: usize,
     pub vram_cap_bytes: Option<usize>,
     pub usable_capacity_bytes: usize,
-    /// Resident physical bytes across all `WeightRegion`s (deduplicated 2 MiB slabs).
-    pub weight_resident_bytes: usize,
-    /// Mapped physical bytes across all `ScratchArena`s.
-    pub scratch_mapped_bytes: usize,
     /// Mapped physical bytes across `PersistentPool` (2 MiB slabs + dedicated 2 MiB ranges).
     pub persistent_mapped_bytes: usize,
     /// Total physical VMM bytes tracked by this `GpuMemoryManager`.
     pub resident_bytes: usize,
     /// Advisory free bytes remaining under `usable_capacity_bytes` and live driver free VRAM.
     pub free_bytes: usize,
-    pub reserved_bytes: usize,
-    pub pinned_bytes: usize,
-    /// Total rounded physical bytes across live [`PinClass::LoopPrefix`] weight regions.
-    pub prefix_pinned_bytes: usize,
-    /// Total rounded physical bytes across live [`PinClass::StreamTail`] weight regions.
-    pub tail_streamed_bytes: usize,
-    pub regions: usize,
-    pub fills: u64,
-    pub filled_bytes: u64,
-    pub hits: u64,
-    /// Cumulative resident hits reusing an already-used weight region (across steps or warm requests).
-    pub warm_reuse_hits: u64,
-    pub evictions: u64,
     pub reclaimed_bytes: u64,
     pub poisoned: bool,
 }
 
 pub(crate) struct ManagerState {
     pub(crate) persistent: PersistentPool,
-    pub(crate) regions: BTreeMap<u64, Weak<WeightRegion>>,
-    pub(crate) scratch_arenas: BTreeMap<u64, Weak<ScratchArenaCore>>,
-    pub(crate) active_plan: Option<ActiveLoopPlan>,
-    /// Queue-level upcoming region priority hint (`region_id -> earliest_position`, where `0` is
-    /// needed soonest and larger indices are further ahead and evicted first in Rung 2).
-    pub(crate) upcoming_region_positions: HashMap<RegionId, usize>,
-    /// Persistent per-loop-group cursor (`group_id -> last_used_index`) updated on every region
-    /// use so Belady cyclic distance stays accurate even when no `LoopPlan` is actively armed.
-    pub(crate) last_group_cursor: HashMap<u64, usize>,
     pub(crate) vram_cap_bytes: Option<usize>,
 }
 
@@ -528,7 +286,7 @@ impl Drop for StreamVmmOpGuard<'_> {
     }
 }
 
-/// RAII guard for off-lock `PersistentPool` event synchronization in Rung 4.
+/// RAII guard for off-lock `PersistentPool` event synchronization in Rung 3.
 ///
 /// Marks every selected retirement with `waiters_in_flight += 1` under the pool lock before
 /// releasing it, preventing any concurrent `poll`/`trim` from finalizing, recycling, or unmapping
@@ -738,21 +496,11 @@ pub struct GpuMemoryManager {
     hooks: Arc<HookRegistry>,
     /// Keep the built-in `cuDeviceGraphMemTrim` ZeroCost hook alive for the manager's lifetime.
     _builtin_hooks: Mutex<Vec<HookGuard>>,
-    chunk_slabs: Arc<ChunkSlabPool<u64>>,
-    ahead: AheadWorker,
     capture_cv: (Mutex<CaptureState>, Condvar),
     has_deferred_persistent_frees: AtomicBool,
-    lru_seq: AtomicU64,
     room_epoch: AtomicU64,
-    weight_resident_bytes: AtomicUsize,
-    scratch_mapped_bytes: AtomicUsize,
     persistent_mapped_bytes: AtomicUsize,
     pending_reserved_bytes: AtomicUsize,
-    fills: AtomicU64,
-    filled_bytes: AtomicU64,
-    hits: AtomicU64,
-    warm_reuse_hits: AtomicU64,
-    evictions: AtomicU64,
     reclaimed_bytes: AtomicU64,
     poisoned: AtomicBool,
     poison_reason: Mutex<Option<String>>,
@@ -848,11 +596,6 @@ impl GpuMemoryManager {
                 shared_gpu: AtomicBool::new(false),
                 state: Mutex::new(ManagerState {
                     persistent: PersistentPool::new(gran),
-                    regions: BTreeMap::new(),
-                    scratch_arenas: BTreeMap::new(),
-                    active_plan: None,
-                    upcoming_region_positions: HashMap::new(),
-                    last_group_cursor: HashMap::new(),
                     vram_cap_bytes: None,
                 }),
                 reserve_lock: Mutex::new(()),
@@ -863,21 +606,11 @@ impl GpuMemoryManager {
                 nccl_pinned_count: AtomicUsize::new(0),
                 hooks,
                 _builtin_hooks: Mutex::new(vec![graph_trim_guard]),
-                chunk_slabs: Arc::new(ChunkSlabPool::new()),
-                ahead: AheadWorker::default(),
                 capture_cv: (Mutex::new(CaptureState::default()), Condvar::new()),
                 has_deferred_persistent_frees: AtomicBool::new(false),
-                lru_seq: AtomicU64::new(1),
                 room_epoch: AtomicU64::new(1),
-                weight_resident_bytes: AtomicUsize::new(0),
-                scratch_mapped_bytes: AtomicUsize::new(0),
                 persistent_mapped_bytes: AtomicUsize::new(0),
                 pending_reserved_bytes: AtomicUsize::new(0),
-                fills: AtomicU64::new(0),
-                filled_bytes: AtomicU64::new(0),
-                hits: AtomicU64::new(0),
-                warm_reuse_hits: AtomicU64::new(0),
-                evictions: AtomicU64::new(0),
                 reclaimed_bytes: AtomicU64::new(0),
                 poisoned: AtomicBool::new(false),
                 poison_reason: Mutex::new(None),
@@ -900,31 +633,6 @@ impl GpuMemoryManager {
     #[inline]
     pub fn granularity(&self) -> usize {
         self.backend.granularity()
-    }
-
-    #[inline]
-    pub(crate) fn backend(&self) -> Arc<dyn VmmBackend> {
-        Arc::clone(&self.backend)
-    }
-
-    #[inline]
-    pub(crate) fn chunk_slab_pool(&self) -> &Arc<ChunkSlabPool<u64>> {
-        &self.chunk_slabs
-    }
-
-    #[inline]
-    pub fn chunk_slab_stats(&self) -> SlabPoolStats {
-        self.chunk_slabs.stats()
-    }
-
-    #[inline]
-    pub(crate) fn ahead_worker(&self) -> &AheadWorker {
-        &self.ahead
-    }
-
-    #[inline]
-    pub(crate) fn next_lru_seq(&self) -> u64 {
-        self.lru_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     #[inline]
@@ -1062,12 +770,6 @@ impl GpuMemoryManager {
         ReclaimProtectGuard::push(protect)
     }
 
-    /// Push a thread-local [`ProtectedRegionsGuard`] excluding `region_ids` from Rung 2 & Rung 4
-    /// weight eviction on the current thread until dropped.
-    pub fn protect_regions(&self, region_ids: &[RegionId]) -> ProtectedRegionsGuard {
-        protect_reclaim_regions(region_ids)
-    }
-
     fn checked_atomic_sub(&self, counter: &AtomicUsize, bytes: usize, label: &'static str) {
         if bytes == 0 {
             return;
@@ -1087,27 +789,6 @@ impl GpuMemoryManager {
                 "varena {label} accounting underflow: attempted -{bytes} B from {cur} B"
             );
         }
-    }
-
-    #[inline]
-    pub(crate) fn account_weight_add(&self, bytes: usize) {
-        self.weight_resident_bytes
-            .fetch_add(bytes, Ordering::AcqRel);
-    }
-
-    #[inline]
-    pub(crate) fn account_weight_sub(&self, bytes: usize) {
-        self.checked_atomic_sub(&self.weight_resident_bytes, bytes, "weight_resident_bytes");
-    }
-
-    #[inline]
-    pub(crate) fn account_scratch_add(&self, bytes: usize) {
-        self.scratch_mapped_bytes.fetch_add(bytes, Ordering::AcqRel);
-    }
-
-    #[inline]
-    pub(crate) fn account_scratch_sub(&self, bytes: usize) {
-        self.checked_atomic_sub(&self.scratch_mapped_bytes, bytes, "scratch_mapped_bytes");
     }
 
     #[inline]
@@ -1137,20 +818,6 @@ impl GpuMemoryManager {
     #[cfg(test)]
     pub(crate) fn pending_reserved_bytes(&self) -> usize {
         self.pending_reserved_bytes.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub(crate) fn record_weight_hit(&self, is_warm_reuse: bool) {
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        if is_warm_reuse {
-            self.warm_reuse_hits.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn record_weight_fill(&self, bytes: u64) {
-        self.fills.fetch_add(1, Ordering::Relaxed);
-        self.filled_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Configure whether this GPU is shared with foreign processes (`var-048`).
@@ -1329,11 +996,7 @@ impl GpuMemoryManager {
         let measured = match live_free {
             Some(free_now) => {
                 let open_free = self.backend.nvml_free_at_open();
-                let vmm_mapped = self
-                    .weight_resident_bytes
-                    .load(Ordering::Acquire)
-                    .saturating_add(self.scratch_mapped_bytes.load(Ordering::Acquire))
-                    .saturating_add(self.persistent_mapped_bytes.load(Ordering::Acquire));
+                let vmm_mapped = self.persistent_mapped_bytes.load(Ordering::Acquire);
                 let non_baseline_external = {
                     let table = self
                         .external_vram_table
@@ -1461,9 +1124,8 @@ impl GpuMemoryManager {
     // NCCL-registered non-evictable page range protection (`var-047`)
     // -----------------------------------------------------------------------
 
-    /// Protect `[base_va .. base_va + bytes)` from unmapping by `reclaim()`, `trim_fast()`,
-    /// `trim_tail()`, `unmap_physical()`, `reclaim_regions()`, Pause, and Tier-2 suspend until
-    /// [`Self::unregister_nccl_pinned_range`] is called (`var-047`).
+    /// Protect `[base_va .. base_va + bytes)` from unmapping by `reclaim()`, `trim_fast()`, Pause,
+    /// and Tier-2 suspend until [`Self::unregister_nccl_pinned_range`] is called (`var-047`).
     pub fn register_nccl_pinned_range(&self, base_va: u64, bytes: usize) -> Result<u64> {
         if base_va == 0 || bytes == 0 {
             return Err(Error::Invalid(
@@ -1520,192 +1182,6 @@ impl GpuMemoryManager {
         })
     }
 
-    /// Highest byte offset inside `[arena_base_va .. arena_base_va + mapped_bytes)` covered by
-    /// any active NCCL-pinned range (`0` if none overlaps).
-    pub(crate) fn highest_nccl_pinned_end_offset(
-        &self,
-        arena_base_va: u64,
-        mapped_bytes: usize,
-    ) -> usize {
-        if mapped_bytes == 0 || self.nccl_pinned_count.load(Ordering::Acquire) == 0 {
-            return 0;
-        }
-        let arena_end = arena_base_va.saturating_add(mapped_bytes as u64);
-        let map = self
-            .nccl_pinned_ranges
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut max_end_offset = 0usize;
-        for &(r_start, r_len) in map.values() {
-            let r_end = r_start.saturating_add(r_len as u64);
-            if arena_base_va < r_end && r_start < arena_end {
-                let clamped_end = r_end.min(arena_end);
-                let off = usize::try_from(clamped_end.saturating_sub(arena_base_va))
-                    .unwrap_or(mapped_bytes);
-                if off > max_end_offset {
-                    max_end_offset = off;
-                }
-            }
-        }
-        max_end_offset
-    }
-
-    /// Declare upcoming queue region order for Rung 2 (`ColdWeights`) Belady eviction (`var-048`):
-    /// regions appearing earlier in `order` are needed soonest; regions appearing furthest ahead
-    /// in `order` are evicted first (after any completely unscheduled regions). Pass `&[]` to
-    /// clear the hint and fall back to active `LoopPlan` / LRU.
-    pub fn set_upcoming_region_order(&self, order: &[RegionId]) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.upcoming_region_positions.clear();
-        for (pos, &id) in order.iter().enumerate() {
-            st.upcoming_region_positions.entry(id).or_insert(pos);
-        }
-    }
-
-    /// Clear any previously declared upcoming region order hint.
-    pub fn clear_upcoming_region_order(&self) {
-        self.set_upcoming_region_order(&[]);
-    }
-
-    /// Request that an ordered block sequence `regions` keep a [`PinClass::LoopPrefix`] prefix
-    /// (`0..K`) resident and stream a [`PinClass::StreamTail`] tail (`K..N`) within
-    /// `budget_bytes` (reserving 1 streaming slot when `total > budget_bytes`).
-    ///
-    /// - If `sum(regions) <= budget_bytes`, ALL regions `0..N` are classified `LoopPrefix`
-    ///   (`full_resident = true`, `streamed_count = 0`).
-    /// - Otherwise, the largest prefix `0..K` such that `sum(0..K) + max(K..N) <= budget_bytes`.
-    /// - A request, not an override: varena stays the authority. A [`LoopPlan`] activation that
-    ///   finds the phase over its live budget recomputes the classes, and reclaim may still evict
-    ///   the prefix under pressure.
-    pub fn pin_loop_prefix(&self, regions: &[RegionId], budget_bytes: usize) -> PrefixPinSummary {
-        self.pin_loop_prefix_with_stream_slots(regions, budget_bytes, 1)
-    }
-
-    /// Same as [`Self::pin_loop_prefix`], reserving `stream_slots` concurrent streaming window
-    /// slots (`>= 1`, e.g. `2` for double-buffered async prefetch) whenever the full sequence
-    /// exceeds `budget_bytes`.
-    pub fn pin_loop_prefix_with_stream_slots(
-        &self,
-        regions: &[RegionId],
-        budget_bytes: usize,
-        stream_slots: usize,
-    ) -> PrefixPinSummary {
-        let resolved: Vec<Arc<WeightRegion>> = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen = HashSet::with_capacity(regions.len());
-            let mut out = Vec::with_capacity(regions.len());
-            for &id in regions {
-                if seen.insert(id)
-                    && let Some(reg) = st.regions.get(&id).and_then(Weak::upgrade)
-                {
-                    out.push(reg);
-                }
-            }
-            out
-        };
-        self.apply_loop_prefix_auto(next_id(), &resolved, budget_bytes, stream_slots)
-    }
-
-    /// Compute live weight budget available for automatic `LoopPlan` prefix partitioning:
-    /// `usable_capacity_bytes - scratch - persistent - other_resident_high_weights`. Other
-    /// constructions' prefixes are idle cache that yields to this phase, so are not subtracted.
-    pub(crate) fn auto_prefix_weight_budget_for(&self, phase_regions: &[Arc<WeightRegion>]) -> usize {
-        let phase_ids: HashSet<RegionId> = phase_regions.iter().map(|r| r.id()).collect();
-        let other_protected_bytes: usize = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.regions
-                .values()
-                .filter_map(Weak::upgrade)
-                .filter(|r| !phase_ids.contains(&r.id()) && r.holds_contents() && r.is_high())
-                .map(|r| r.rounded_bytes())
-                .fold(0usize, usize::saturating_add)
-        };
-        let scratch = self.scratch_mapped_bytes.load(Ordering::Acquire);
-        let persistent = self.persistent_mapped_bytes.load(Ordering::Acquire);
-        self.usable_capacity_bytes()
-            .saturating_sub(scratch)
-            .saturating_sub(persistent)
-            .saturating_sub(other_protected_bytes)
-    }
-
-    pub(crate) fn apply_loop_prefix_auto(
-        &self,
-        group_id: u64,
-        regions: &[Arc<WeightRegion>],
-        budget_bytes: usize,
-        stream_slots: usize,
-    ) -> PrefixPinSummary {
-        let n = regions.len();
-        if n == 0 {
-            return PrefixPinSummary::default();
-        }
-        let sizes: Vec<usize> = regions.iter().map(|r| r.rounded_bytes()).collect();
-        let total_bytes = sizes.iter().copied().fold(0usize, usize::saturating_add);
-
-        let (pinned_count, prefix_pinned_bytes, tail_streamed_bytes, reserved_window, full_resident) =
-            if total_bytes <= budget_bytes {
-                (n, total_bytes, 0usize, 0usize, true)
-            } else {
-                let slots = stream_slots.max(1);
-                // Precompute suffix maximum block size (`suffix_max[k] = max_{j >= k} sizes[j]`).
-                let mut suffix_max = vec![0usize; n + 1];
-                for i in (0..n).rev() {
-                    suffix_max[i] = suffix_max[i + 1].max(sizes[i]);
-                }
-                // Find maximum prefix `k < n` where `prefix_sum + slots * suffix_max[k] <= budget_bytes`.
-                // `suffix_max` shrinks as `k` grows, so a longer prefix can fit after a shorter one
-                // does not (a large shared region ahead of small blocks): scan until the prefix
-                // alone exceeds the budget.
-                let mut prefix_sum = 0usize;
-                let mut best_k = 0usize;
-                let mut best_prefix_bytes = 0usize;
-                let mut best_window = suffix_max[0].saturating_mul(slots);
-                for k in 0..n {
-                    let window = suffix_max[k].saturating_mul(slots);
-                    if prefix_sum.saturating_add(window) <= budget_bytes {
-                        best_k = k;
-                        best_prefix_bytes = prefix_sum;
-                        best_window = window;
-                    }
-                    prefix_sum = prefix_sum.saturating_add(sizes[k]);
-                    if prefix_sum > budget_bytes {
-                        break;
-                    }
-                }
-                (
-                    best_k,
-                    best_prefix_bytes,
-                    total_bytes.saturating_sub(best_prefix_bytes),
-                    best_window,
-                    false,
-                )
-            };
-
-        for (idx, reg) in regions.iter().enumerate() {
-            let class = if idx < pinned_count {
-                PinClass::LoopPrefix
-            } else {
-                PinClass::StreamTail
-            };
-            reg.set_pin_class_auto(class);
-            reg.set_loop_order_if_unset(LoopOrderTag {
-                group_id,
-                index: idx,
-                total: n,
-            });
-        }
-
-        PrefixPinSummary {
-            total_regions: n,
-            pinned_count,
-            streamed_count: n.saturating_sub(pinned_count),
-            prefix_pinned_bytes,
-            tail_streamed_bytes,
-            reserved_stream_window_bytes: reserved_window,
-            full_resident,
-        }
-    }
-
     /// Measured usable VRAM capacity available for VMM slabs on this GPU:
     /// `min(vram_cap, nvml_free_at_open) - safety_slack - own_external_vram_bytes`
     /// (covering `LibraryBaseline`, `ModuleCode`, `GraphExec`, `NcclComm`).
@@ -1715,12 +1191,10 @@ impl GpuMemoryManager {
     }
 
     /// Total physical VMM bytes currently mapped or reserved in-flight by this manager
-    /// (`weights + scratch + persistent + pending_reservations`).
+    /// (`persistent + pending_reservations`).
     pub fn tracked_resident_bytes(&self) -> usize {
-        self.weight_resident_bytes
+        self.persistent_mapped_bytes
             .load(Ordering::Acquire)
-            .saturating_add(self.scratch_mapped_bytes.load(Ordering::Acquire))
-            .saturating_add(self.persistent_mapped_bytes.load(Ordering::Acquire))
             .saturating_add(self.pending_reserved_bytes.load(Ordering::Acquire))
     }
 
@@ -1900,51 +1374,21 @@ impl GpuMemoryManager {
             .saturating_sub(self.hooks.reclaimable_bytes_beside(owner_id))
     }
 
-    /// Create a scoped [`OwnerHandle`] for creating and demoting one model's `WeightRegion`s.
+    /// Create a scoped [`OwnerHandle`], which names one engine's hooks.
     pub fn register_owner(self: &Arc<Self>, label: &'static str) -> OwnerHandle {
         OwnerHandle {
             manager: Arc::clone(self),
             owner_id: next_id(),
             label,
-            regions: Mutex::new(Vec::new()),
         }
     }
 
-    /// Reserve a stable-VA 2 MiB [`WeightRegion`] with optional SHA-256 physical slab dedup.
-    pub fn weight_region(
-        self: &Arc<Self>,
-        bytes: usize,
-        source: Arc<dyn Source>,
-        label: Option<&str>,
-        content_sha: Option<ChunkSha256>,
-    ) -> Result<Arc<WeightRegion>> {
-        WeightRegion::new(Arc::clone(self), bytes, source, label, content_sha)
-    }
-
-    /// Reserve a fixed-VA 2 MiB [`ScratchArena`] (`0` -> default 64 GiB VA window).
-    pub fn scratch_arena(self: &Arc<Self>, reserve_bytes: usize) -> Result<ScratchArena> {
-        ScratchArena::reserve(self, reserve_bytes)
-    }
-
-    /// Reserve a fixed-VA 2 MiB [`ScratchArena`] bound to `stream` for per-stream capture isolation
-    /// (`var-048`).
-    pub fn scratch_arena_on_stream(
-        self: &Arc<Self>,
-        reserve_bytes: usize,
-        stream: u64,
-    ) -> Result<ScratchArena> {
-        ScratchArena::reserve_on_stream(self, reserve_bytes, stream)
-    }
-
     /// Enter per-stream CUDA Graph capture mode on `stream` (`var-048`):
-    /// 1. Marks `stream` pending capture so no new VMM maps can begin on `stream` and no new
-    ///    lookahead prefetches are queued.
-    /// 2. Stops and **joins** any active background lookahead worker (`AheadWorker::stop_and_wait_all`)
-    ///    so zero background maps remain in flight when capture starts.
-    /// 3. Waits for any in-flight replay or VMM map on `stream` to settle (`in_flight_maps[stream] == 0`),
+    /// 1. Marks `stream` pending capture so no new VMM maps can begin on `stream`.
+    /// 2. Waits for any in-flight replay or VMM map on `stream` to settle (`in_flight_maps[stream] == 0`),
     ///    closing the TOCTOU gap completely.
-    /// 4. Marks ONLY `stream` capturing — sibling streams on the same GPU remain free to run
-    ///    `use_on`, scratch growth, and persistent allocations without [`Error::CaptureMap`].
+    /// 3. Marks ONLY `stream` capturing — sibling streams on the same GPU remain free to allocate
+    ///    without [`Error::CaptureMap`].
     pub fn enter_capture(self: &Arc<Self>, stream: u64) -> Result<CaptureGuard> {
         struct PendingRollback<'a> {
             mgr: &'a GpuMemoryManager,
@@ -1978,10 +1422,6 @@ impl GpuMemoryManager {
             stream,
             armed: true,
         };
-
-        // Join/drain any active background lookahead worker BEFORE capture begins so zero maps
-        // remain in flight!
-        self.ahead.stop_and_wait_all();
 
         let (lock, cv) = &self.capture_cv;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2329,7 +1769,7 @@ impl GpuMemoryManager {
     }
 
     // -----------------------------------------------------------------------
-    // Atomic VRAM reservation transaction + ONE cost-ordered 4-rung `reclaim()` ladder
+    // Atomic VRAM reservation transaction + ONE cost-ordered 3-rung `reclaim()` ladder
     // -----------------------------------------------------------------------
 
     /// Atomically reserve `bytes` of physical VRAM capacity against committed VMM + pending +
@@ -2384,33 +1824,17 @@ impl GpuMemoryManager {
     }
 
     /// Atomically reserve `bytes` of physical VRAM capacity, running the protected cost-ordered
-    /// 4-rung `reclaim()` ladder for the exact shortfall whenever local cap headroom OR shared-GPU
-    /// driver free memory is insufficient (reclaiming own idle weights FIRST before surfacing
+    /// `reclaim()` ladder for the exact shortfall whenever local cap headroom OR shared-GPU
+    /// driver free memory is insufficient (reclaiming own idle memory FIRST before surfacing
     /// [`Error::ForeignMemoryPressure`]).
+    ///
+    /// The live device ceiling is read again (`refresh_device_ceiling`) before anything is
+    /// reclaimed, so that memory another process gave back is used first.
     pub(crate) fn reserve_vram_with_reclaim_on_stream(
         &self,
         bytes: usize,
         protect: ReclaimProtect,
         stream: Option<u64>,
-    ) -> Result<VramReservation<'_>> {
-        self.reserve_vram_with_reclaim_on_stream_for_region(bytes, protect, stream, None)
-    }
-
-    /// Region-aware variant of [`Self::reserve_vram_with_reclaim_on_stream`]:
-    /// 1. Attempts the zero-syscall fast path (`try_reserve_vram_no_reclaim_on_stream`).
-    /// 2. If fast-path admission fails with `Error::Exhausted`, FIRST refreshes the live device
-    ///    ceiling (`refresh_device_ceiling`) and retries once BEFORE running `reclaim()` so freed
-    ///    non-varena allocations (e.g. another process's freed VRAM or cuDNN/DeviceBuf
-    ///    ephemera that previously latched `unaccounted_external_bytes`) NEVER trigger unnecessary
-    ///    evictions when physical VRAM is free!
-    /// 3. Passes `requestor` into the 4-rung `reclaim()` ladder so `StreamTail` refills evict
-    ///    sibling `StreamTail` victims in ring order without touching same-group `LoopPrefix`!
-    pub(crate) fn reserve_vram_with_reclaim_on_stream_for_region(
-        &self,
-        bytes: usize,
-        protect: ReclaimProtect,
-        stream: Option<u64>,
-        requestor: Option<ReclaimRequestor>,
     ) -> Result<VramReservation<'_>> {
         self.check_not_poisoned()?;
         if self.is_capturing_for_stream_opt(stream) {
@@ -2450,7 +1874,7 @@ impl GpuMemoryManager {
             Err(err) if err.is_oom() => {
                 // Refresh live `unaccounted_external_bytes` strictly outside `reserve_lock`
                 // BEFORE evicting anything: recovers VRAM freed by external sidecars/caches
-                // with zero unnecessary weight evictions!
+                // without giving back anything of our own.
                 self.refresh_device_ceiling();
                 match self.try_reserve_vram_no_reclaim_on_stream(bytes, stream) {
                     Ok(res) => return Ok(res),
@@ -2474,9 +1898,7 @@ impl GpuMemoryManager {
             let resident_peak = resident_before.max(self.tracked_resident_bytes());
             let usable_floor = usable_before.min(self.usable_capacity_bytes());
             let shortfall = shortfall_for(&last_err);
-            let rep = self.reclaim_on_stream_opt_with_requestor(
-                shortfall, protect, stream, requestor,
-            )?;
+            let rep = self.reclaim_on_stream_opt(shortfall, protect, stream)?;
             let resident_after = self.tracked_resident_bytes();
             let usable_after = self.usable_capacity_bytes();
             let made_progress = rep.reclaimed_bytes > 0
@@ -2496,7 +1918,7 @@ impl GpuMemoryManager {
         Err(last_err)
     }
 
-    /// Run `f()`; if it fails with an OOM error, run the 4-rung [`Self::reclaim`] for
+    /// Run `f()`; if it fails with an OOM error, run [`Self::reclaim`] for
     /// `requested_bytes` and retry once. Foreign-process pressure (`ForeignMemoryPressure`) is
     /// NOT treated as OOM and propagates immediately as a typed wait signal.
     pub fn acquire_with_reclaim<T>(
@@ -2540,10 +1962,9 @@ impl GpuMemoryManager {
         }
     }
 
-    /// Run **Rung 1 only** (`<1 ms`, zero-sync, zero device stall, zero weight eviction,
-    /// zero warm-cache drop):
-    /// poll already-completed `PersistentPool` events + unmap empty 2 MiB slabs + poll completed
-    /// `WeightRegion` fences + invoke `HookPriority::ZeroCost` hooks off-lock.
+    /// Run **Rung 1 only** (`<1 ms`, zero-sync, zero device stall, zero warm-cache drop):
+    /// poll already-completed `PersistentPool` events + unmap empty 2 MiB slabs + invoke
+    /// `HookPriority::ZeroCost` hooks off-lock.
     pub fn trim_fast(&self) -> Result<usize> {
         self.trim_fast_on_stream_opt(None)
     }
@@ -2578,9 +1999,8 @@ impl GpuMemoryManager {
     }
 
     /// Wait directly on pending stream-fenced `PersistentPool` retirements strictly off-lock and
-    /// unmap their completed slabs WITHOUT running Rung 2 weight eviction or Rung 3 scratch /
-    /// warm-cache hooks (preserving sibling models' scratch arenas, cuDNN workspaces, and VAE
-    /// caches).
+    /// unmap their completed slabs WITHOUT running Rung 2's warm-cache hooks (preserving sibling
+    /// models' LoRA caches, cuDNN workspaces, and VAE caches).
     ///
     /// Never calls `ctx_synchronize()`. Any fence error permanently quarantines the affected slab,
     /// poisons the manager, and propagates `Err(...)` (`var-045`).
@@ -2616,24 +2036,20 @@ impl GpuMemoryManager {
         Ok(freed)
     }
 
-    /// **ONE cost-ordered 4-rung `reclaim()` ladder** for `target_bytes`:
-    /// - **Rung 1 (`Rung1ZeroCost`)**: non-blocking poll of already-completed `PersistentPool`
-    ///   slabs & `WeightRegion` fences + `HookPriority::ZeroCost` hooks (`cuDeviceGraphMemTrim`).
-    ///   Zero `ctx_synchronize()`, zero scratch trim, zero LoRA/cuDNN drop.
-    /// - **Rung 2 (`Rung2ColdWeights`)**: evict unpinned already-idle cold `WeightRegion`s
-    ///   ordered furthest-ahead-in-queue first (`set_upcoming_region_order` / `LoopPlan` / LRU),
-    ///   skipping NCCL-registered regions (`var-047`). Keeps live scratch, LoRA cache & cuDNN intact.
-    /// - **Rung 3 (`Rung3IdleScratchAndEphemera`)**: only if cold weights did not satisfy
-    ///   `target_bytes`, tail-trim idle unprotected `ScratchArena`s (never unmapping live or
-    ///   NCCL-pinned pages) and run `HookPriority::WarmCache` hooks (LoRA cache / cuDNN / VAE).
-    /// - **Rung 4 (`Rung4FenceWaitAndRetry`)**: last resort — sync individual pending fences of
-    ///   reclaimable candidate slabs/regions off-lock (quarantining on error per `var-045`/`var-046`),
-    ///   then `HookPriority::LastResort` hooks. Never calls `ctx_synchronize()`.
+    /// **ONE cost-ordered 3-rung `reclaim()` ladder** for `target_bytes`:
+    /// - **Rung 1**: non-blocking poll of already-completed `PersistentPool` slabs +
+    ///   `HookPriority::ZeroCost` hooks (`cuDeviceGraphMemTrim`). Zero `ctx_synchronize()`, zero
+    ///   LoRA/cuDNN drop.
+    /// - **Rung 2**: `HookPriority::WarmCache` hooks (LoRA cache / cuDNN / VAE), one owner after
+    ///   the other until `target_bytes` are back.
+    /// - **Rung 3**: last resort — sync individual pending fences of retired allocations off-lock
+    ///   (quarantining on error per `var-045`/`var-046`), then `HookPriority::LastResort` hooks.
+    ///   Never calls `ctx_synchronize()`.
     pub fn reclaim(&self, target_bytes: usize) -> Result<ReclaimReport> {
         self.reclaim_with_protect(target_bytes, ReclaimProtect::NONE)
     }
 
-    /// Run the cost-ordered 4-rung `reclaim()` ladder while explicitly excluding `protect`.
+    /// Run the `reclaim()` ladder while explicitly excluding `protect`.
     pub fn reclaim_with_protect(
         &self,
         target_bytes: usize,
@@ -2643,8 +2059,8 @@ impl GpuMemoryManager {
     }
 
     /// Stream-scoped `reclaim()` (`var-048`): refuses with [`Error::CaptureMap`] ONLY if `stream`
-    /// itself is capturing. If a sibling stream is capturing, safely skips capturing streams'
-    /// scratch arenas and pending events while reclaiming cold weights and idle slabs for `stream`.
+    /// itself is capturing. If a sibling stream is capturing, skips its pending events while
+    /// reclaiming idle slabs for `stream`.
     pub fn reclaim_on_stream(
         &self,
         target_bytes: usize,
@@ -2659,16 +2075,6 @@ impl GpuMemoryManager {
         target_bytes: usize,
         protect: ReclaimProtect,
         stream: Option<u64>,
-    ) -> Result<ReclaimReport> {
-        self.reclaim_on_stream_opt_with_requestor(target_bytes, protect, stream, None)
-    }
-
-    pub(crate) fn reclaim_on_stream_opt_with_requestor(
-        &self,
-        target_bytes: usize,
-        protect: ReclaimProtect,
-        stream: Option<u64>,
-        requestor: Option<ReclaimRequestor>,
     ) -> Result<ReclaimReport> {
         self.check_not_poisoned()?;
         if self.is_capturing_for_stream_opt(stream) {
@@ -2693,7 +2099,6 @@ impl GpuMemoryManager {
         // ------------------------------------------------------------------
         // Rung 1 (ZeroCost, zero-sync, zero device stall):
         //   - poll completed PersistentPool events + unmap empty 2 MiB slabs
-        //   - poll completed WeightRegion producer/consumer events (non-blocking)
         //   - HookPriority::ZeroCost hooks strictly OFF-LOCK (e.g. cuDeviceGraphMemTrim)
         // ------------------------------------------------------------------
         report.rung_reached = 1;
@@ -2706,50 +2111,23 @@ impl GpuMemoryManager {
         }
 
         // ------------------------------------------------------------------
-        // Rung 2 (ColdWeights — persistent PinClass + Belady ring eviction):
-        //   - Pass 1 (zero sync): evict unpinned idle regions in strict tier order:
-        //       Evictable (unscheduled -> upcoming) -> StreamTail (ring/Belady/MRU) ->
-        //       active LoopPlan Evictable -> cross-model LoopPrefix (NEVER same-group LoopPrefix!)
-        //   - Pass 2 (BEFORE Rung 3): active-loop fence pacing — `StreamTail` (ring/Belady/MRU)
-        //       and, last, same-group `LoopPrefix` back-to-front (syncing only the chosen victim's
-        //       events off-lock). Leaves pending-fence `PinClass::Evictable` regions for Rung 4
-        //       Step C so Rung 3 WarmCache hooks and Rung 4 persistent fence waits run first.
-        //       Evicting a loop weight never invalidates a captured graph; Rung 3 can.
-        // ------------------------------------------------------------------
-        report.rung_reached = 2;
-        let rem2 = target_bytes.saturating_sub(report.reclaimed_bytes);
-        let (r2_bytes, evicted2) = self.run_rung2_cold_weights(rem2, requestor)?;
-        report.rung2_bytes = r2_bytes;
-        report.evicted_regions = report.evicted_regions.saturating_add(evicted2);
-        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(r2_bytes);
-        if report.reclaimed_bytes >= target_bytes {
-            self.reclaimed_bytes
-                .fetch_add(report.reclaimed_bytes as u64, Ordering::Relaxed);
-            return Ok(report);
-        }
-
-        // ------------------------------------------------------------------
-        // Rung 3 (IdleScratchAndEphemera):
-        //   - only if cold weights did not satisfy target_bytes:
-        //   - trim idle unprotected ScratchArenas (live scratch protected by ScratchUseGuard;
-        //     NCCL-pinned ranges protected by `var-047`; capturing streams skipped)
+        // Rung 2 (what warm owners keep):
         //   - invoke HookPriority::WarmCache hooks strictly OFF-LOCK (LoRA cache / cuDNN / VAE)
         //   - non-blocking poll of any PersistentPool frees released by WarmCache hooks
         // ------------------------------------------------------------------
-        report.rung_reached = 3;
-        let rem3 = target_bytes.saturating_sub(report.reclaimed_bytes);
-        let scratch = self.run_rung3_idle_scratch_and_ephemera(rem3, protect, &excluded_streams)?;
+        report.rung_reached = 2;
+        let rem2 = target_bytes.saturating_sub(report.reclaimed_bytes);
         let mut warm = self.hooks.snapshot(HookPriority::WarmCache);
         warm.retain(|h| !is_hook_owner_protected(h.owner_id(), protect));
         warm.reverse();
         let remaining = if target_bytes == usize::MAX {
             target_bytes
         } else {
-            rem3.saturating_sub(scratch)
+            rem2
         };
-        let released = self.reclaim_warm_owners(&mut warm, remaining, &excluded_streams, false)?;
-        report.rung3_bytes = scratch.saturating_add(released);
-        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(report.rung3_bytes);
+        report.rung2_bytes =
+            self.reclaim_warm_owners(&mut warm, remaining, &excluded_streams, false)?;
+        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(report.rung2_bytes);
         if report.reclaimed_bytes >= target_bytes {
             self.reclaimed_bytes
                 .fetch_add(report.reclaimed_bytes as u64, Ordering::Relaxed);
@@ -2757,26 +2135,21 @@ impl GpuMemoryManager {
         }
 
         // ------------------------------------------------------------------
-        // Rung 4 (FenceWaitAndRetry — last resort, NEVER `ctx_synchronize()`):
-        //   - sync ONLY individual pending fences of reclaimable PersistentPool slabs &
-        //     candidate WeightRegions strictly OFF-LOCK (propagating fence errors -> quarantine!)
-        //   - retries weight eviction across all tiers (including pending-fence `Evictable` and
-        //     same-group `LoopPrefix`) after Rung 3 / Step A released persistent buffers and pins
+        // Rung 3 (last resort, NEVER `ctx_synchronize()`):
+        //   - sync ONLY individual pending fences of reclaimable PersistentPool slabs strictly
+        //     OFF-LOCK (propagating fence errors -> quarantine!)
         //   - invoke HookPriority::LastResort hooks strictly OFF-LOCK
         // ------------------------------------------------------------------
-        report.rung_reached = 4;
-        let rem4 = target_bytes.saturating_sub(report.reclaimed_bytes);
-        let (r4_bytes, evicted4) = self.run_rung4_fence_wait_and_retry(
-            rem4,
+        report.rung_reached = 3;
+        let rem3 = target_bytes.saturating_sub(report.reclaimed_bytes);
+        report.rung3_bytes = self.run_rung3_fence_waits_and_last_resort(
+            rem3,
             &mut warm,
             target_bytes == usize::MAX,
             protect,
             &excluded_streams,
-            requestor,
         )?;
-        report.rung4_bytes = r4_bytes;
-        report.evicted_regions = report.evicted_regions.saturating_add(evicted4);
-        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(r4_bytes);
+        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(report.rung3_bytes);
 
         if report.reclaimed_bytes > 0 {
             self.reclaimed_bytes
@@ -2791,43 +2164,17 @@ impl GpuMemoryManager {
         protect: ReclaimProtect,
         excluded_streams: &HashSet<u64>,
     ) -> Result<usize> {
-        let (mut freed, mut first_err, live_regions) = {
+        let (mut freed, err) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let (pool_freed, pool_err) =
                 self.poll_persistent_up_to_locked(&mut st, excluded_streams, target_bytes);
             if pool_freed > 0 {
                 self.account_persistent_sub(pool_freed);
             }
-
-            let mut regions = Vec::new();
-            st.regions.retain(|_, w| match w.upgrade() {
-                Some(r) => {
-                    regions.push(r);
-                    true
-                }
-                None => false,
-            });
-            (pool_freed, pool_err, regions)
+            (pool_freed, pool_err)
         };
-        if let Some(ref err) = first_err {
-            self.mark_poisoned(err);
-        }
-
-        // Non-blocking poll of async fill retirements AND consumer events strictly off-lock
-        // so already-completed regions become immediately evictable in Rung 2 with zero sync!
-        for r in &live_regions {
-            if let Err(err) = r.poll_pending_retire()
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-            if let Err(err) = r.poll_consumer_events()
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        if let Some(err) = first_err {
+        if let Some(err) = err {
+            self.mark_poisoned(&err);
             return Err(err);
         }
 
@@ -2839,141 +2186,6 @@ impl GpuMemoryManager {
                 self.refresh_device_ceiling();
             }
         }
-        Ok(freed)
-    }
-
-    fn evict_weight_victim(&self, region: &Arc<WeightRegion>) -> usize {
-        // Off-lock D2H capture into host RAM if `evict_capture_needed` is set.
-        if region.evict_capture_needed() {
-            let Some(temp_pin) = region.try_pin_for_evict_capture() else {
-                return 0;
-            };
-            let cap_res = region.source.capture_before_evict(&temp_pin);
-            drop(temp_pin);
-            match cap_res {
-                Ok(()) => {
-                    region.set_evict_capture_needed(false);
-                }
-                Err(_) => {
-                    // Preserve `evict_capture_needed` and keep resident; try next victim.
-                    return 0;
-                }
-            }
-        }
-        region.unmap_if_unpinned_and_clear()
-    }
-
-    fn run_rung2_cold_weights(
-        &self,
-        target_bytes: usize,
-        requestor: Option<ReclaimRequestor>,
-    ) -> Result<(usize, usize)> {
-        let mut freed = 0usize;
-        let mut evicted = 0usize;
-        let mut skipped: BTreeSet<u64> = BTreeSet::new();
-
-        // Pass 1 (zero GPU sync): evict already-idle cold weights in strict 5-tier priority
-        // order (Evictable -> StreamTail -> active LoopPlan Evictable -> cross-model LoopPrefix),
-        // NEVER evicting same-group `LoopPrefix` blocks!
-        while freed < target_bytes {
-            let victim = self.pick_next_weight_victim(
-                &skipped,
-                WeightVictimScope::IdleNonSelfPrefix,
-                requestor,
-            );
-            let Some(region) = victim else {
-                break;
-            };
-            skipped.insert(region.id());
-
-            let released = self.evict_weight_victim(&region);
-            if released > 0 {
-                freed = freed.saturating_add(released);
-                evicted += 1;
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        // Pass 2 (BEFORE Rung 3): active-loop fence pacing — when CUDA Graph replay races ahead
-        // of the GPU, every `StreamTail` candidate still has a pending consumer event; sync ONLY
-        // the chosen victim's events off-lock. Same-group `LoopPrefix` goes last, back-to-front,
-        // so lookahead or activation growth shrinks the prefix instead of trimming scratch /
-        // firing WarmCache hooks (Rung 3). Pending-fence `PinClass::Evictable` regions stay
-        // deferred to Rung 4 Step C so WarmCache persistent frees are waited on first.
-        while freed < target_bytes {
-            let victim = self.pick_next_weight_victim(
-                &skipped,
-                WeightVictimScope::LoopPacingBeforeRung3,
-                requestor,
-            );
-            let Some(region) = victim else {
-                break;
-            };
-            skipped.insert(region.id());
-
-            region.sync_pending_fences_off_lock()?;
-            let released = self.evict_weight_victim(&region);
-            if released > 0 {
-                freed = freed.saturating_add(released);
-                evicted += 1;
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        Ok((freed, evicted))
-    }
-
-    fn run_rung3_idle_scratch_and_ephemera(
-        &self,
-        target_bytes: usize,
-        protect: ReclaimProtect,
-        excluded_streams: &HashSet<u64>,
-    ) -> Result<usize> {
-        let mut freed = 0usize;
-
-        // Step A: snapshot idle, unprotected ScratchArenas not bound to a capturing stream.
-        let idle_arenas: Vec<(u64, Arc<ScratchArenaCore>)> = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut arenas = Vec::new();
-            st.scratch_arenas.retain(|_, w| match w.upgrade() {
-                Some(a) => {
-                    if !is_scratch_arena_protected(a.id, protect)
-                        && !excluded_streams.contains(&a.stream())
-                        && a.is_idle_and_unfrozen()
-                        && a.mapped_bytes() > 0
-                    {
-                        arenas.push((a.generation(), a));
-                    }
-                    true
-                }
-                None => false,
-            });
-            arenas
-        };
-
-        // Tail-trim idle, unprotected ScratchArenas strictly off-lock (each arena rechecks
-        // idleness, generation, capture state, and NCCL-pinned VA ranges under its own lock!).
-        let gran = self.granularity();
-        for (expected_gen, arena) in idle_arenas {
-            if freed >= target_bytes {
-                break;
-            }
-            if is_scratch_arena_protected(arena.id, protect) {
-                continue;
-            }
-            let rem = target_bytes.saturating_sub(freed);
-            let mapped = arena.mapped_bytes();
-            let keep = if rem >= mapped {
-                0
-            } else {
-                let trim_req = align_up(rem, gran).unwrap_or(mapped);
-                mapped.saturating_sub(trim_req)
-            };
-            if let Ok(n) = arena.trim_tail_if_idle(keep, expected_gen) {
-                freed = freed.saturating_add(n);
-            }
-        }
-
         Ok(freed)
     }
 
@@ -3039,7 +2251,7 @@ impl GpuMemoryManager {
                 hooks.push(hook);
             }
             // Never suppress another victim just because some pending buffers
-            // have a large logical size. Wait in rung 4, then check real credit.
+            // have a large logical size. Wait in rung 3, then check real credit.
             if waiting {
                 if !allow_wait {
                     break;
@@ -3135,50 +2347,26 @@ impl GpuMemoryManager {
         Ok(total_freed)
     }
 
-    fn run_rung4_fence_wait_and_retry(
+    fn run_rung3_fence_waits_and_last_resort(
         &self,
         target_bytes: usize,
         warm: &mut Vec<Arc<dyn ReclaimHook>>,
         full: bool,
         protect: ReclaimProtect,
         excluded_streams: &HashSet<u64>,
-        requestor: Option<ReclaimRequestor>,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<usize> {
         let mut freed = self.sync_pending_persistent_off_lock(target_bytes, excluded_streams)?;
         if freed < target_bytes && !warm.is_empty() {
-            let remaining = if full { usize::MAX } else { target_bytes - freed };
+            let remaining = if full {
+                usize::MAX
+            } else {
+                target_bytes - freed
+            };
             let n = self.reclaim_warm_owners(warm, remaining, excluded_streams, true)?;
             freed = freed.saturating_add(n);
         }
-        let mut evicted = 0usize;
 
-        // Step C: if still short, sync ONLY individual pending fences of candidate unpinned
-        // WeightRegions across all 5 tiers (including pending-fence `Evictable` and same-group
-        // `LoopPrefix` after Rung 3 / Step A released persistent buffers and pins).
-        let mut skipped: BTreeSet<u64> = BTreeSet::new();
-        while freed < target_bytes {
-            let victim = self.pick_next_weight_victim(
-                &skipped,
-                WeightVictimScope::AllWithFenceWait,
-                requestor,
-            );
-            let Some(region) = victim else {
-                break;
-            };
-            skipped.insert(region.id());
-
-            // Sync ONLY this victim's pending fences strictly off-lock (`var-045`/`var-048`).
-            region.sync_pending_fences_off_lock()?;
-
-            let released = self.evict_weight_victim(&region);
-            if released > 0 {
-                freed = freed.saturating_add(released);
-                evicted += 1;
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        // Step D (STRICTLY OFF-LOCK): invoke HookPriority::LastResort hooks if still short.
+        // STRICTLY OFF-LOCK: invoke HookPriority::LastResort hooks if still short.
         if freed < target_bytes {
             let rem = target_bytes.saturating_sub(freed);
             let hook_freed = self.run_hooks_off_lock(HookPriority::LastResort, rem, protect);
@@ -3205,250 +2393,7 @@ impl GpuMemoryManager {
             }
         }
 
-        Ok((freed, evicted))
-    }
-
-    /// Pick the single lowest-value evictable `WeightRegion` candidate using persistent
-    /// [`PinClass`] residency tiers so Belady-optimal prefix retention and tail ring eviction
-    /// hold even when no [`LoopPlan`] is actively armed:
-    /// - Skips `Pinned`, `Unmapped`, `filling`, `evicting`, `quarantined`, NCCL-registered
-    ///   regions (`var-047`), thread-local protected regions, and `requestor.region_id`.
-    /// - `scope == IdleNonSelfPrefix` (Rung 2 Pass 1): skips regions with pending fences and skips
-    ///   same-group `LoopPrefix`.
-    /// - `scope == LoopPacingBeforeRung3` (Rung 2 Pass 2): selects `StreamTail` and, last,
-    ///   same-group `LoopPrefix` back-to-front (with or without pending fences), leaving
-    ///   pending-fence `PinClass::Evictable` regions for Rung 4 Step C.
-    /// - `scope == AllWithFenceWait` (Rung 4 Step C): all tiers including pending-fence
-    ///   `PinClass::Evictable` and same-group `LoopPrefix`.
-    /// - Eviction tier order (evicted FIRST -> LAST):
-    ///   0. Unscheduled `PinClass::Evictable` (outside active `LoopPlan` and
-    ///      `upcoming_region_positions`) -> normal before `high_priority`, oldest LRU first.
-    ///   1. Scheduled `PinClass::Evictable` in `upcoming_region_positions` -> furthest-ahead in
-    ///      queue first (largest index), tie-broken by oldest LRU.
-    ///   2. `PinClass::StreamTail` -> furthest cyclic Belady distance (from active `LoopPlan`,
-    ///      `requestor.loop_index`, or persistent `last_group_cursor`), fallback **MRU** (largest
-    ///      `last_used_seq` first — mathematically Belady-optimal on cyclic scans!).
-    ///   3. Active `LoopPlan` unclassified `PinClass::Evictable` -> furthest cyclic Belady
-    ///      distance first, tie-broken by oldest LRU.
-    ///   4. `PinClass::LoopPrefix` -> **IMMUNE** to intra-run eviction from a sibling
-    ///      `StreamTail` / same-group requestor in Rung 2 Pass 1; eligible back-to-front in
-    ///      Rung 2 Pass 2 (before Rung 3) and Rung 4 Step C. Cross-model switches and explicit
-    ///      `reclaim()` evict other groups' `LoopPrefix` back-to-front (highest `loop_index` first
-    ///      so `0, 1, 2...` stay resident longest).
-    /// - Classes rank only for the live working set: regions in the active plan's phase or in the
-    ///   requestor's loop group. Every other region ranks as `Evictable` (idle cache).
-    fn pick_next_weight_victim(
-        &self,
-        skipped: &BTreeSet<u64>,
-        scope: WeightVictimScope,
-        requestor: Option<ReclaimRequestor>,
-    ) -> Option<Arc<WeightRegion>> {
-        let allow_pending_fences = !matches!(scope, WeightVictimScope::IdleNonSelfPrefix);
-        let allow_same_group_prefix = !matches!(scope, WeightVictimScope::IdleNonSelfPrefix);
-        let (plan_info, upcoming_positions, group_cursors, candidates): (
-            Option<(Arc<LoopPlan>, usize, usize)>,
-            HashMap<RegionId, usize>,
-            HashMap<u64, usize>,
-            Vec<Arc<WeightRegion>>,
-        ) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let plan_info = st
-                .active_plan
-                .as_ref()
-                .and_then(|ap| ap.plan.upgrade().map(|p| (p, ap.phase_idx, ap.cursor)));
-            let upcoming = st.upcoming_region_positions.clone();
-            let cursors = st.last_group_cursor.clone();
-            let mut regs = Vec::new();
-            st.regions.retain(|&id, w| match w.upgrade() {
-                Some(r) => {
-                    if !skipped.contains(&id) {
-                        regs.push(r);
-                    }
-                    true
-                }
-                None => false,
-            });
-            (plan_info, upcoming, cursors, regs)
-        };
-
-        let cyclic_dist_from_order = |order: LoopOrderTag| -> Option<usize> {
-            if order.total == 0 {
-                return None;
-            }
-            let cur = requestor
-                .filter(|req| req.loop_group_id == Some(order.group_id))
-                .and_then(|req| req.loop_index)
-                .or_else(|| group_cursors.get(&order.group_id).copied())?;
-            let dist = if order.index > cur {
-                order.index - cur
-            } else {
-                order.total - cur + order.index
-            };
-            Some(dist)
-        };
-
-        let mut best_unscheduled: Option<(bool, u64, Arc<WeightRegion>)> = None;
-        let mut best_upcoming: Option<(bool, usize, u64, Arc<WeightRegion>)> = None;
-        // (has_cyclic_dist, dist, lru_mru, reg)
-        let mut best_stream_tail: Option<(bool, usize, u64, Arc<WeightRegion>)> = None;
-        let mut best_in_plan: Option<(bool, usize, u64, Arc<WeightRegion>)> = None;
-        // (same_group, high, loop_index_or_dist, lru, reg)
-        let mut best_loop_prefix: Option<(bool, bool, usize, u64, Arc<WeightRegion>)> = None;
-
-        for reg in candidates {
-            if requestor.is_some_and(|req| req.region_id == reg.id()) {
-                continue;
-            }
-            if reg.is_nccl_registered() || is_region_protected(reg.id()) {
-                continue;
-            }
-            let pin_class = reg.pin_class();
-            let (eligible, lru, loop_order) = {
-                let inner = reg.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let basic = inner.state == RegionState::Mapped
-                    && inner.pin_count == 0
-                    && !inner.filling
-                    && !inner.evicting
-                    && !inner.quarantined;
-                (basic, inner.last_used_seq, inner.loop_order)
-            };
-            if !eligible {
-                continue;
-            }
-            if !allow_pending_fences && reg.has_pending_fences() {
-                continue;
-            }
-            let high = reg.is_high();
-            let in_plan = plan_info.as_ref().is_some_and(|(plan, phase_idx, _)| {
-                plan.position_of(*phase_idx, reg.id()).is_some()
-            });
-            let same_group = requestor.is_some_and(|req| {
-                let same_explicit_group = req.loop_group_id.is_some()
-                    && loop_order.is_some_and(|o| Some(o.group_id) == req.loop_group_id);
-                let manual_tail_vs_prefix = req.pin_class == PinClass::StreamTail
-                    && req.loop_group_id.is_none()
-                    && loop_order.is_none();
-                same_explicit_group || manual_tail_vs_prefix
-            });
-            // Idle or queued constructions keep their blocks resident, but as reclaimable cache:
-            // only the live working set (active plan, or the requestor's loop) ranks by class.
-            let class = if in_plan || same_group {
-                pin_class
-            } else {
-                PinClass::Evictable
-            };
-            if matches!(scope, WeightVictimScope::LoopPacingBeforeRung3)
-                && class != PinClass::StreamTail
-                && !(class == PinClass::LoopPrefix && same_group)
-            {
-                continue;
-            }
-
-            match class {
-                PinClass::StreamTail => {
-                    let dist_opt = plan_info
-                        .as_ref()
-                        .and_then(|(plan, phase_idx, cursor)| {
-                            plan.cyclic_distance(*phase_idx, *cursor, reg.id())
-                        })
-                        .or_else(|| loop_order.and_then(&cyclic_dist_from_order));
-                    let (has_dist, dist) = match dist_opt {
-                        Some(d) => (true, d),
-                        None => (false, 0),
-                    };
-                    // Evict furthest cyclic next-use first; tie-break (or fallback without order)
-                    // by MRU (`lru > best_lru`), which is Belady-optimal on cyclic scans!
-                    let better = match &best_stream_tail {
-                        None => true,
-                        Some((best_has, best_dist, best_lru, _)) => {
-                            (has_dist && !*best_has)
-                                || (has_dist == *best_has
-                                    && (dist > *best_dist
-                                        || (dist == *best_dist && lru > *best_lru)))
-                        }
-                    };
-                    if better {
-                        best_stream_tail = Some((has_dist, dist, lru, reg));
-                    }
-                }
-                PinClass::LoopPrefix => {
-                    if same_group && !allow_same_group_prefix {
-                        continue;
-                    }
-                    // Evict other groups first, then normal before `high_priority`, then highest
-                    // prefix index (back of prefix first so blocks `0, 1, 2...` survive longest!),
-                    // tie-broken by oldest LRU.
-                    let pref_idx = loop_order.map_or(0, |o| o.index);
-                    let better = match &best_loop_prefix {
-                        None => true,
-                        Some((best_same, best_high, best_idx, best_lru, _)) => {
-                            (!same_group && *best_same)
-                                || (same_group == *best_same
-                                    && ((!high && *best_high)
-                                        || (high == *best_high
-                                            && (pref_idx > *best_idx
-                                                || (pref_idx == *best_idx && lru < *best_lru)))))
-                        }
-                    };
-                    if better {
-                        best_loop_prefix = Some((same_group, high, pref_idx, lru, reg));
-                    }
-                }
-                PinClass::Evictable => {
-                    if let Some((ref plan, phase_idx, cursor)) = plan_info
-                        && let Some(dist) = plan.cyclic_distance(phase_idx, cursor, reg.id())
-                    {
-                        let better = match &best_in_plan {
-                            None => true,
-                            Some((best_high, best_dist, best_lru, _)) => {
-                                (!high && *best_high)
-                                    || (high == *best_high
-                                        && (dist > *best_dist
-                                            || (dist == *best_dist && lru < *best_lru)))
-                            }
-                        };
-                        if better {
-                            best_in_plan = Some((high, dist, lru, reg));
-                        }
-                    } else if let Some(&queue_pos) = upcoming_positions.get(&reg.id()) {
-                        let better = match &best_upcoming {
-                            None => true,
-                            Some((best_high, best_pos, best_lru, _)) => {
-                                (!high && *best_high)
-                                    || (high == *best_high
-                                        && (queue_pos > *best_pos
-                                            || (queue_pos == *best_pos && lru < *best_lru)))
-                            }
-                        };
-                        if better {
-                            best_upcoming = Some((high, queue_pos, lru, reg));
-                        }
-                    } else {
-                        let better = match &best_unscheduled {
-                            None => true,
-                            Some((best_high, best_lru, _)) => {
-                                (!high && *best_high) || (high == *best_high && lru < *best_lru)
-                            }
-                        };
-                        if better {
-                            best_unscheduled = Some((high, lru, reg));
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some((_, _, reg)) = best_unscheduled {
-            Some(reg)
-        } else if let Some((_, _, _, reg)) = best_upcoming {
-            Some(reg)
-        } else if let Some((_, _, _, reg)) = best_stream_tail {
-            Some(reg)
-        } else if let Some((_, _, _, reg)) = best_in_plan {
-            Some(reg)
-        } else {
-            best_loop_prefix.map(|(_, _, _, _, reg)| reg)
-        }
+        Ok(freed)
     }
 
     fn run_hooks_off_lock(
@@ -3477,221 +2422,12 @@ impl GpuMemoryManager {
         freed
     }
 
-    /// Targeted owner-scoped eviction of ONLY the regions listed in `region_ids`, leaving every
-    /// sibling model's resident regions and every NCCL-registered region (`var-047`) untouched!
-    pub fn reclaim_regions(&self, region_ids: &[u64], sync_fences: bool) -> Result<usize> {
-        self.reclaim_regions_on_stream_opt(region_ids, sync_fences, None)
-    }
-
-    /// Stream-scoped variant of [`Self::reclaim_regions`]: refuses with [`Error::CaptureMap`]
-    /// ONLY if `stream` itself is capturing, allowing a non-capturing lane to demote its own
-    /// idle regions while a sibling lane is capturing (`var-048`).
-    pub fn reclaim_regions_on_stream(
-        &self,
-        region_ids: &[u64],
-        sync_fences: bool,
-        stream: u64,
-    ) -> Result<usize> {
-        self.reclaim_regions_on_stream_opt(region_ids, sync_fences, Some(stream))
-    }
-
-    fn reclaim_regions_on_stream_opt(
-        &self,
-        region_ids: &[u64],
-        sync_fences: bool,
-        stream: Option<u64>,
-    ) -> Result<usize> {
-        self.check_not_poisoned()?;
-        if self.is_capturing_for_stream_opt(stream) {
-            return Err(Error::CaptureMap { requested_bytes: 0 });
-        }
-        if region_ids.is_empty() {
-            return Ok(0);
-        }
-        let _vmm_guard = stream
-            .map(|s| self.begin_stream_vmm_op(s, 0))
-            .transpose()?;
-        let id_set: BTreeSet<u64> = region_ids.iter().copied().collect();
-        self.ahead.stop_and_wait_for_ids(&id_set);
-
-        let targets: Vec<Arc<WeightRegion>> = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            id_set
-                .iter()
-                .filter_map(|id| st.regions.get(id).and_then(Weak::upgrade))
-                .collect()
-        };
-
-        let mut freed = 0usize;
-        for region in targets {
-            if region.is_nccl_registered() {
-                continue;
-            }
-            if sync_fences {
-                region.sync_pending_fences_off_lock()?;
-            } else {
-                region.poll_pending_retire()?;
-                region.poll_consumer_events()?;
-                if region.has_pending_fences() {
-                    continue;
-                }
-            }
-            if region.evict_capture_needed() {
-                let Some(temp_pin) = region.try_pin_for_evict_capture() else {
-                    continue;
-                };
-                let cap_res = region.source.capture_before_evict(&temp_pin);
-                drop(temp_pin);
-                match cap_res {
-                    Ok(()) => region.set_evict_capture_needed(false),
-                    Err(_) => continue,
-                }
-            }
-            let released = region.unmap_if_unpinned_and_clear();
-            if released > 0 {
-                freed = freed.saturating_add(released);
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        if freed > 0 {
-            self.reclaimed_bytes
-                .fetch_add(freed as u64, Ordering::Relaxed);
-        }
-        Ok(freed)
-    }
-
-    pub(crate) fn reclaim_single_region(&self, region_id: u64, sync_fences: bool) -> Result<usize> {
-        self.reclaim_regions(&[region_id], sync_fences)
-    }
-
-    // -----------------------------------------------------------------------
-    // Internal registration & LoopPlan coordination
-    // -----------------------------------------------------------------------
-
-    pub(crate) fn register_weight_region(&self, region: &Arc<WeightRegion>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.regions.insert(region.id(), Arc::downgrade(region));
-    }
-
-    pub(crate) fn register_scratch_arena(&self, arena: &Arc<ScratchArenaCore>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.scratch_arenas.insert(arena.id, Arc::downgrade(arena));
-    }
-
-    pub(crate) fn activate_loop_plan(&self, plan: &Arc<LoopPlan>, phase_idx: usize) -> Result<()> {
-        if self.is_any_stream_capturing() {
-            return Err(Error::CaptureActive);
-        }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prior) = st.active_plan.as_ref() {
-            if prior.id != plan.id() && prior.plan.strong_count() != 0 {
-                return Err(Error::Invalid("another LoopPlan is active on this GPU"));
-            }
-            if prior.id == plan.id() && prior.phase_idx == phase_idx {
-                return Ok(());
-            }
-        }
-        st.active_plan = Some(ActiveLoopPlan {
-            id: plan.id(),
-            plan: Arc::downgrade(plan),
-            phase_idx,
-            cursor: 0,
-        });
-        Ok(())
-    }
-
-    pub(crate) fn deactivate_loop_plan(&self, plan_id: u64) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active_plan.as_ref().is_some_and(|ap| ap.id == plan_id) {
-            st.active_plan = None;
-        }
-    }
-
-    pub(crate) fn is_loop_plan_active(&self, plan_id: u64) -> bool {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.active_plan.as_ref().is_some_and(|ap| ap.id == plan_id)
-    }
-
-    pub(crate) fn yield_ahead_to(&self, region: &Arc<WeightRegion>) {
-        self.ahead.yield_to(region);
-    }
-
-    pub(crate) fn notify_region_used(&self, region: &Arc<WeightRegion>) -> Result<()> {
-        let loop_order = region.loop_order();
-        let capturing = self.is_any_stream_capturing_or_pending();
-        let upcoming = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(order) = loop_order {
-                st.last_group_cursor.insert(order.group_id, order.index);
-            }
-            if capturing {
-                return Ok(());
-            }
-            let Some(ref mut ap) = st.active_plan else {
-                return Ok(());
-            };
-            let Some(plan) = ap.plan.upgrade() else {
-                st.active_plan = None;
-                return Ok(());
-            };
-            if let Some(pos) = plan.position_of(ap.phase_idx, region.id()) {
-                ap.cursor = pos;
-                plan.next_upcoming_after(ap.phase_idx, region.id())
-                    .map(|(_, next)| next)
-            } else {
-                None
-            }
-        };
-        if let Some(next) = upcoming
-            && !next.holds_contents()
-            && next.source.ahead()
-        {
-            self.ahead.schedule(self.device_ordinal(), next, false);
-        }
-        Ok(())
-    }
-
     /// Point-in-time statistics snapshot.
     pub fn stats(&self) -> Stats {
-        let (persistent_mapped, vram_cap, live_regions) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let pm = st.persistent.mapped_bytes();
-            let cap = st.vram_cap_bytes;
-            let mut live = Vec::new();
-            st.regions.retain(|_, w| match w.upgrade() {
-                Some(r) => {
-                    live.push(r);
-                    true
-                }
-                None => false,
-            });
-            (pm, cap, live)
+        let (persistent_mapped, vram_cap) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.persistent.mapped_bytes(), st.vram_cap_bytes)
         };
-        let mut reserved_bytes = 0usize;
-        let mut pinned_bytes = 0usize;
-        let mut prefix_pinned_bytes = 0usize;
-        let mut tail_streamed_bytes = 0usize;
-        for r in &live_regions {
-            let rb = r.rounded_bytes();
-            reserved_bytes = reserved_bytes.saturating_add(rb);
-            if r.state() == RegionState::Pinned || r.is_nccl_registered() {
-                pinned_bytes = pinned_bytes.saturating_add(rb);
-            }
-            match r.pin_class() {
-                PinClass::LoopPrefix => {
-                    prefix_pinned_bytes = prefix_pinned_bytes.saturating_add(rb);
-                }
-                PinClass::StreamTail => {
-                    tail_streamed_bytes = tail_streamed_bytes.saturating_add(rb);
-                }
-                PinClass::Evictable => {}
-            }
-        }
-        let weight_resident = self.weight_resident_bytes.load(Ordering::Acquire);
-        let scratch_mapped = self.scratch_mapped_bytes.load(Ordering::Acquire);
-        let resident = weight_resident
-            .saturating_add(scratch_mapped)
-            .saturating_add(persistent_mapped);
         let free = self.free_bytes();
         let usable = self.usable_capacity_bytes();
         Stats {
@@ -3704,21 +2440,9 @@ impl GpuMemoryManager {
             external_vram_bytes: self.external_vram_bytes(),
             vram_cap_bytes: vram_cap,
             usable_capacity_bytes: usable,
-            weight_resident_bytes: weight_resident,
-            scratch_mapped_bytes: scratch_mapped,
             persistent_mapped_bytes: persistent_mapped,
-            resident_bytes: resident,
+            resident_bytes: persistent_mapped,
             free_bytes: free,
-            reserved_bytes,
-            pinned_bytes,
-            prefix_pinned_bytes,
-            tail_streamed_bytes,
-            regions: live_regions.len(),
-            fills: self.fills.load(Ordering::Relaxed),
-            filled_bytes: self.filled_bytes.load(Ordering::Relaxed),
-            hits: self.hits.load(Ordering::Relaxed),
-            warm_reuse_hits: self.warm_reuse_hits.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
             reclaimed_bytes: self.reclaimed_bytes.load(Ordering::Relaxed),
             poisoned: self.poisoned.load(Ordering::Acquire),
         }
@@ -3886,7 +2610,6 @@ pub struct OwnerHandle {
     manager: Arc<GpuMemoryManager>,
     owner_id: u64,
     label: &'static str,
-    regions: Mutex<Vec<Weak<WeightRegion>>>,
 }
 
 impl OwnerHandle {
@@ -3905,36 +2628,6 @@ impl OwnerHandle {
         &self.manager
     }
 
-    /// Reserve a stable-VA 2 MiB [`WeightRegion`] owned by this handle.
-    pub fn weight_region(
-        &self,
-        bytes: usize,
-        source: Arc<dyn Source>,
-        content_sha: Option<ChunkSha256>,
-    ) -> Result<Arc<WeightRegion>> {
-        let region = self
-            .manager
-            .weight_region(bytes, source, Some(self.label), content_sha)?;
-        let mut guard = self.regions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|w| w.strong_count() > 0);
-        guard.push(Arc::downgrade(&region));
-        Ok(region)
-    }
-
-    /// Live region IDs owned strictly by this handle.
-    pub fn region_ids(&self) -> Vec<u64> {
-        let mut guard = self.regions.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ids = Vec::with_capacity(guard.len());
-        guard.retain(|w| match w.upgrade() {
-            Some(r) => {
-                ids.push(r.id());
-                true
-            }
-            None => false,
-        });
-        ids
-    }
-
     /// Open a lexical working scope bound to `stream`.
     pub fn working_scope(&self, stream: u64) -> WorkingScope<'_> {
         WorkingScope {
@@ -3947,19 +2640,6 @@ impl OwnerHandle {
     /// any `reclaim()` triggered on the current thread while held.
     pub fn protect_reclaim(&self) -> ReclaimProtectGuard {
         ReclaimProtectGuard::push(ReclaimProtect::NONE.with_hook_owner(self.owner_id))
-    }
-
-    /// Demote ONLY this owner's idle `WeightRegion` physical pages, leaving sibling owners untouched.
-    pub fn demote_to_host(&self) -> Result<usize> {
-        let ids = self.region_ids();
-        self.manager.reclaim_regions(&ids, true)
-    }
-
-    /// Stream-scoped variant of [`Self::demote_to_host`]: refuses with [`Error::CaptureMap`]
-    /// ONLY if `stream` itself is capturing (`var-048`).
-    pub fn demote_to_host_on_stream(&self, stream: u64) -> Result<usize> {
-        let ids = self.region_ids();
-        self.manager.reclaim_regions_on_stream(&ids, true, stream)
     }
 }
 

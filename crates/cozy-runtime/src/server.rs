@@ -4654,7 +4654,7 @@ impl ExecutorSession {
     }
 
     /// Single-authority pre-invoke VRAM relief: delegates Strassen weight/scratch reclamation to
-    /// `varena::GpuMemoryManager::ensure_free_vram` (exact aligned shortfall, Rungs 1–4, zero
+    /// `varena::GpuMemoryManager::ensure_free_vram` (exact aligned shortfall, Rungs 1–3, zero
     /// manual sibling loops), falling back to external/non-varena caches (idle Ulysses follower
     /// cache) ONLY if live free VRAM remains short.
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -7499,15 +7499,8 @@ fn finalize_spool_result(
 #[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 struct VarenaStatSnap {
-    fills: u64,
-    filled_bytes: u64,
-    hits: u64,
-    evictions: u64,
     reclaimed_bytes: u64,
     resident_bytes: usize,
-    reserved_bytes: usize,
-    event_waits: u64,
-    context_joins: u64,
 }
 
 fn first_device_ordinal(devices: &str) -> Option<i32> {
@@ -7533,15 +7526,8 @@ fn snapshot_varena_device_stats(devices: &str) -> Vec<(i32, VarenaStatSnap)> {
             out.push((
                 dev,
                 VarenaStatSnap {
-                    fills: st.fills,
-                    filled_bytes: st.filled_bytes,
-                    hits: st.hits,
-                    evictions: st.evictions,
                     reclaimed_bytes: st.reclaimed_bytes,
                     resident_bytes: st.resident_bytes,
-                    reserved_bytes: st.reserved_bytes,
-                    event_waits: 0,
-                    context_joins: 0,
                 },
             ));
         }
@@ -7674,19 +7660,11 @@ fn attach_invoke_telemetry(
             .find(|(d, _)| *d == dev)
             .map(|(_, s)| *s)
             .unwrap_or_default();
-        let d_fills = after.fills.saturating_sub(before.fills);
-        let d_filled_bytes = after.filled_bytes.saturating_sub(before.filled_bytes);
-        let d_hits = after.hits.saturating_sub(before.hits);
-        let d_evictions = after.evictions.saturating_sub(before.evictions);
         let d_reclaimed = after.reclaimed_bytes.saturating_sub(before.reclaimed_bytes);
-        let d_waits = after.event_waits.saturating_sub(before.event_waits);
-        let d_joins = after.context_joins.saturating_sub(before.context_joins);
         let text = format!(
-            "gpu={dev} fills={d_fills} filled_mib={:.1} hits={d_hits} evictions={d_evictions} reclaimed_mib={:.1} resident_mib={:.1} reserved_mib={:.1} waits={d_waits} joins={d_joins}",
-            d_filled_bytes as f64 / (1024.0 * 1024.0),
+            "gpu={dev} reclaimed_mib={:.1} resident_mib={:.1}",
             d_reclaimed as f64 / (1024.0 * 1024.0),
             after.resident_bytes as f64 / (1024.0 * 1024.0),
-            after.reserved_bytes as f64 / (1024.0 * 1024.0),
         );
         if !varena_summary.is_empty() {
             varena_summary.push_str("; ");
@@ -7698,29 +7676,15 @@ fn attach_invoke_telemetry(
             "fields": {
                 "component": family,
                 "gpu": dev,
-                "fills": d_fills,
-                "filled_bytes": d_filled_bytes,
-                "hits": d_hits,
-                "evictions": d_evictions,
                 "reclaimed_bytes": d_reclaimed,
                 "resident_bytes": after.resident_bytes,
-                "reserved_bytes": after.reserved_bytes,
-                "event_waits": d_waits,
-                "context_joins": d_joins,
             }
         }));
         residency_notes.insert(
             format!("varena_gpu_{dev}"),
             json!({
-                "fills": d_fills,
-                "filled_bytes": d_filled_bytes,
-                "hits": d_hits,
-                "evictions": d_evictions,
                 "reclaimed_bytes": d_reclaimed,
                 "resident_bytes": after.resident_bytes,
-                "reserved_bytes": after.reserved_bytes,
-                "event_waits": d_waits,
-                "context_joins": d_joins,
             }),
         );
     }
@@ -7932,7 +7896,7 @@ fn resolve_live_sm_arch(
 pub(crate) fn reclaim_gpu_idle(device: i32) {
     #[cfg(feature = "cuda")]
     {
-        let _ = crate::gpu_residency::reclaim_device_vram(device);
+        let _ = crate::gpu_residency::reclaim_pending_persistent_vram(device);
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -10006,30 +9970,15 @@ fn is_llm_application(app: &str) -> bool {
 /// Compute disjoint `(varena_reclaimable_bytes, varena_pinned_bytes)` reported to
 /// `Engine::NodeScheduler` (`cl-1443`).
 ///
-/// - When `quiescent == true` (between invokes), `Command::Release` drops all loaded runners
-///   (v1 `WeightRegion`s — both streamed and pinned — plus `strassen::exec::CudaExecBackend`
-///   `PersistentPool` / `ScratchArena` VMM allocations), so all live `varena` resident bytes
-///   (`weight_resident_bytes + persistent_and_scratch_bytes`, excluding quarantined slabs) are
-///   reported as reclaimable and `varena_pinned_bytes` is `0` (keeping the two buckets strictly
-///   disjoint for `vram_shortfall_on_gpu` under `--vram-cap`).
-/// - Mid-invoke (`quiescent == false`, including Tier-2 yield/restore), `pinned_bytes` plus
-///   active `persistent_and_scratch_bytes` remain excluded from reclaimable VRAM (reported in
-///   `varena_pinned_bytes` so `--vram-cap` accounts full worker VMM residency).
+/// - When `quiescent == true` (between invokes), `Command::Release` drops all loaded runners, so
+///   all live `varena` resident bytes (excluding quarantined slabs) are reported as reclaimable
+///   and `varena_pinned_bytes` is `0` (keeping the two buckets strictly disjoint for
+///   `vram_shortfall_on_gpu` under `--vram-cap`).
+/// - Mid-invoke (`quiescent == false`, including Tier-2 yield/restore), they are reported in
+///   `varena_pinned_bytes` so `--vram-cap` accounts full worker VMM residency.
 #[cfg(any(test, feature = "cuda"))]
-fn compute_reported_reclaimable_and_pinned_vram(
-    weight_resident_bytes: u64,
-    pinned_bytes: u64,
-    persistent_and_scratch_bytes: u64,
-    quiescent: bool,
-) -> (u64, u64) {
-    if quiescent {
-        (weight_resident_bytes.saturating_add(persistent_and_scratch_bytes), 0)
-    } else {
-        (
-            weight_resident_bytes.saturating_sub(pinned_bytes),
-            pinned_bytes.saturating_add(persistent_and_scratch_bytes),
-        )
-    }
+fn compute_reported_reclaimable_and_pinned_vram(resident_bytes: u64, quiescent: bool) -> (u64, u64) {
+    if quiescent { (resident_bytes, 0) } else { (0, resident_bytes) }
 }
 
 /// The models a session has loaded, for all who report where each of them is now: the session, and each chat's thread
@@ -10113,22 +10062,11 @@ fn device_memory(worker_state: &WorkerState, primary_dev: i32, quiescent: bool) 
         let quarantined = mgr
             .as_ref()
             .map_or(0u64, |m| m.persistent_stats().quarantined_bytes as u64);
-        let (weight_res, pin, persistent_and_scratch) = match stats {
-            Some(st) if !poisoned => (
-                st.weight_resident_bytes as u64,
-                st.pinned_bytes as u64,
-                (st.persistent_mapped_bytes as u64)
-                    .saturating_sub(quarantined)
-                    .saturating_add(st.scratch_mapped_bytes as u64),
-            ),
-            _ => (0, 0, 0),
+        let resident = match stats {
+            Some(st) if !poisoned => (st.resident_bytes as u64).saturating_sub(quarantined),
+            _ => 0,
         };
-        let (rec, rep_pin) = compute_reported_reclaimable_and_pinned_vram(
-            weight_res,
-            pin,
-            persistent_and_scratch,
-            quiescent,
-        );
+        let (rec, rep_pin) = compute_reported_reclaimable_and_pinned_vram(resident, quiescent);
         (free, rec, rep_pin, poisoned)
     }
     #[cfg(not(feature = "cuda"))]
@@ -10849,7 +10787,7 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
 ///
 /// Paul's rule: cached weights stay resident until memory is actually needed. This hook verifies
 /// the CUDA context is not poisoned, drains ONLY completed / pending stream-fenced ephemeral Rung-1
-/// `PersistentPool` slabs (NEVER invoking Rung-2 weight eviction on an unpressured park), and emits
+/// `PersistentPool` slabs (NEVER invoking Rung-2 warm-cache hooks on an unpressured park), and emits
 /// a fresh `ResidencyReport` ahead of `gpu_release` so the scheduler observes truthful live
 /// physical free VRAM alongside retained warm models.
 fn prepare_gpu_park_release(
@@ -16658,41 +16596,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[test]
     fn residency_report_folds_pinned_into_reclaimable_only_when_quiescent() {
-        const GIB_U64: u64 = 1024 * 1024 * 1024;
-        const MIB_U64: u64 = 1024 * 1024;
-        // Quiescent: pinned weights fold into reclaimable and reported pinned = 0 (disjoint for
-        // `--vram-cap`).
-        assert_eq!(
-            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, 0, true),
-            (2 * GIB_U64, 0)
-        );
-        // Mid-invoke: pinned bytes stay separate so Tier-2 borrowing never overcounts.
-        assert_eq!(
-            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, 0, false),
-            (2 * GIB_U64 - (512 << 20), 512 << 20)
-        );
-        // CudaExecBackend PersistentPool residency (e.g. 160 MiB v1 weights + 10,110 MiB
-        // persistent VMM on a 12 GiB GPU with 1.7 GiB NVML free): quiescent reports all
-        // 10,270 MiB reclaimable so warm GPU reuse and eviction work; mid-invoke keeps
-        // persistent VMM non-reclaimable in pinned_bytes so Tier-1/Tier-2 never overcount.
-        assert_eq!(
-            compute_reported_reclaimable_and_pinned_vram(
-                160 * MIB_U64,
-                0,
-                10_110 * MIB_U64,
-                true,
-            ),
-            (10_270 * MIB_U64, 0)
-        );
-        assert_eq!(
-            compute_reported_reclaimable_and_pinned_vram(
-                160 * MIB_U64,
-                0,
-                10_110 * MIB_U64,
-                false,
-            ),
-            (160 * MIB_U64, 10_110 * MIB_U64)
-        );
+        const RESIDENT: u64 = 10_110 << 20;
+        // Quiescent, all of it can go, so warm GPU reuse and eviction work; mid-invoke none of it
+        // can, so Tier-1/Tier-2 never overcount.
+        assert_eq!(compute_reported_reclaimable_and_pinned_vram(RESIDENT, true), (RESIDENT, 0));
+        assert_eq!(compute_reported_reclaimable_and_pinned_vram(RESIDENT, false), (0, RESIDENT));
     }
 
     #[test]

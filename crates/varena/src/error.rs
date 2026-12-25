@@ -40,20 +40,10 @@ pub enum Error {
     Cuda { operation: &'static str, code: i32 },
     /// Device is poisoned; reservations are retained for safety.
     Poisoned(String),
-    /// Region is already being filled by another thread or worker.
-    Busy,
-    /// Residency changes are forbidden during CUDA graph capture.
-    CaptureActive,
     /// Invalid argument or state transition.
     Invalid(&'static str),
     /// CUDA VMM or driver feature unavailable on this host/device.
     Unsupported(String),
-    /// Source fill or D2H capture failure.
-    Source {
-        status: i32,
-        detail: String,
-        bytes: u64,
-    },
 }
 
 impl Error {
@@ -154,14 +144,8 @@ impl fmt::Display for Error {
                 write!(f, "CUDA driver failure in {operation}: CUresult {code}")
             }
             Self::Poisoned(reason) => write!(f, "device poisoned; reservations retained: {reason}"),
-            Self::Busy => write!(f, "region is already being filled"),
-            Self::CaptureActive => write!(
-                f,
-                "residency changes are forbidden during CUDA graph capture"
-            ),
             Self::Invalid(msg) => write!(f, "invalid varena operation: {msg}"),
             Self::Unsupported(msg) => write!(f, "CUDA VMM unavailable: {msg}"),
-            Self::Source { detail, .. } => write!(f, "{detail}"),
         }
     }
 }

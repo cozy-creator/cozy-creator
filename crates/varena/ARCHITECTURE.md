@@ -1,7 +1,7 @@
 # Varena Architecture & Crate Boundary
 
-> For the complete Strassen v1 memory architecture (pool topology, 4-rung `reclaim()` ladder,
-> `ChunkSlabPool` dedup state machine, and 6 GiB VRAM cap), see
+> For the complete Strassen v1 memory architecture (the pool, 3-rung `reclaim()` ladder,
+> and 6 GiB VRAM cap), see
 > [`docs/DESIGN.md` §4](../../docs/DESIGN.md#4-unified-vram-management-varenagpumemorymanager).
 
 ## Crate Separation Inside One Monorepo
@@ -28,7 +28,7 @@ default; GPU crates opt into `cuda` or `metal` explicitly:
 |---|---|---|
 | `crates/engine` | `default-features = false` (pure CPU) | Reads cross-process `varena::ledger` & host budget without loading CUDA/NVML |
 | `crates/strassen-model` | `default-features = false` (pure CPU, `#![forbid(unsafe_code)]`) | Acyclic model trait surface (`regime`, `host_cache`, `hooks`, `error`) |
-| `crates/strassen` | `cuda` (`varena/cuda`) or `metal` (`varena/metal`) | `GpuMemoryManager`, `ScratchArena`, `PersistentPool`, `WeightRegion`, `ChunkSlabPool` |
+| `crates/strassen` | `cuda` (`varena/cuda`) or `metal` (`varena/metal`) | `GpuMemoryManager`, `PersistentPool`, `ReclaimHook`s |
 | `crates/cozy-runtime` | `cuda` (`varena/cuda`) or `metal` (`varena/metal`) | Single per-GPU `GpuMemoryManager` host + `gpu_residency.rs` `ReclaimHook`s |
 | `crates/tensorfs` / `crates/cozytensors` | None | Pure-CPU CAS storage, `.cozytensors` format, durable read-only worker leases, and `HostMemoryBudget` |
 
@@ -43,16 +43,16 @@ Control Plane & Storage (CPU-only, zero CUDA / zero libcuda / zero NVML)
                                 ▼
              ┌──────────────────────────────────────────────┐
              │  varena pure-CPU core                        │
-             │  ledger · host_cache · chunk_slab · regime   │
-             │  hooks · error                               │
+             │  ledger · host_cache · regime · hooks        │
+             │  error                                       │
              └──────────────────────┬───────────────────────┘
                                     │ features = ["cuda"] | ["metal"]
                                     ▼
 GPU Execution (native Rust inside the same cozy-creator Cargo workspace)
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  varena GPU core                                                           │
-│  GpuMemoryManager (4-rung reclaim) · ScratchArena · PersistentPool         │
-│  WeightRegion (+ FillDestination) · backend (CUDA VMM) · metal             │
+│  GpuMemoryManager (3-rung reclaim) · PersistentPool                        │
+│  backend (CUDA VMM) · metal                                                │
 │   ▲                                                                        │
 │   ├─ strassen + strassen-kernels (digest-pinned C++20/CUDA/Metal sidecars) │
 │   ├─ strassen-model + crates/models/* (100% #![forbid(unsafe_code)])       │
@@ -68,9 +68,9 @@ The legacy Python-era split-brain allocator layers have all been retired:
   `varena` with `default-features = false`; `libloading`, `nvml-wrapper`, and CUDA VMM are strictly
   gated behind `features = ["cuda"]` (and Metal behind `features = ["metal"]`).
 - **Decoupled `tensorfs` from CUDA and `varena`:** `crates/tensorfs` dropped its `cuda` feature and
-  `dep:varena`; device fills flow through `varena::weights::FillDestination` on the GPU side.
+  `dep:varena`; `strassen` carries weights to the card (`exec/dma_stage.rs`).
 - **Retired Python-era bindings and heuristics:** Deleted `crates/tensorfs-py` (PyO3 bindings),
   legacy `working.rs` / `working/split.rs` / `working/escape.rs`, `cooperative.rs` (`/var/tmp` learned
   driver files), and `cache_owner.rs`, replacing them with the single-authority per-GPU
-  `GpuMemoryManager`, deterministic 4-regime `select_regime()`, fixed-VA `ScratchArena`,
-  error-quarantining `PersistentPool`, and `ChunkSlabPool` SHA-256 deduplication (`var-043`–`var-051`).
+  `GpuMemoryManager`, deterministic 4-regime `select_regime()`, and error-quarantining
+  `PersistentPool` (`var-043`–`var-051`).

@@ -21,7 +21,8 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use crate::chunk_slab::ChunkSha256;
+/// SHA-256 digest of a chunk's bytes.
+pub type ChunkSha256 = [u8; 32];
 
 /// Metal buffer offset / size alignment (256 bytes satisfies macOS constant & shader buffer rules).
 pub const METAL_BUFFER_ALIGN: usize = 256;

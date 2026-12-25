@@ -644,7 +644,7 @@ pub(crate) fn reclaim_vram_for_vae_decode(engine: &Engine, min_free_bytes: u64, 
             if min_free_bytes > 0 {
                 let _ = crate::gpu_residency::ensure_free_vram(dev, min_free_bytes);
             } else if force {
-                let _ = crate::gpu_residency::reclaim_device_vram(dev);
+                let _ = crate::gpu_residency::reclaim_pending_persistent_vram(dev);
             }
         }
     }

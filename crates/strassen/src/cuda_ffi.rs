@@ -3308,7 +3308,7 @@ impl CudaBlockGraphRuntime {
         if dst == 0 || src == 0 {
             return Err(Error::Kernel("null device pointer in dtod_on_compute".into()));
         }
-        // SAFETY: Non-null device addresses supplied by owned `DeviceBuf` / pinned `varena::Region`.
+        // SAFETY: Non-null device addresses supplied by owned `DeviceBuf`s.
         unsafe {
             self.driver
                 .memcpy_dtod_async(dst, src, bytes, self.compute_stream)

@@ -4,7 +4,7 @@
 //! All `unsafe` CUDA Driver FFI is strictly isolated inside `CudaBackend`.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_int, c_uchar, c_uint, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -78,23 +78,8 @@ pub trait VmmBackend: Send + Sync + 'static {
     /// Destroy an event handle created by [`Self::record_event`].
     fn destroy_event(&self, event: u64) -> Result<()>;
 
-    /// Order `stream` to wait on `event` on the GPU (zero host stall).
-    fn stream_wait_event(&self, stream: u64, event: u64) -> Result<()>;
-
     /// Returns `true` if `stream` is currently undergoing CUDA Graph capture.
     fn stream_is_capturing(&self, stream: u64) -> Result<bool>;
-
-    /// Synchronize the primary CUDA context.
-    fn ctx_synchronize(&self) -> Result<()>;
-
-    /// Synchronous D2H copy from mapped device VA into host slice on `stream`.
-    fn copy_dtoh_sync(&self, dst: &mut [u8], src_va: u64, stream: u64) -> Result<()>;
-
-    /// Synchronous H2D copy from host slice into mapped device VA on `stream`.
-    fn copy_htod_sync(&self, dst_va: u64, src: &[u8], stream: u64) -> Result<()>;
-
-    /// Asynchronous device memset on `stream`.
-    fn memset_async(&self, dst_va: u64, value: u8, bytes: usize, stream: u64) -> Result<()>;
 
     /// Query live `(free_bytes, total_bytes)` on the device.
     fn mem_info(&self) -> Result<(usize, usize)>;
@@ -148,7 +133,6 @@ type Retain = unsafe extern "system" fn(*mut Context, c_int) -> Status;
 type ReleaseCtx = unsafe extern "system" fn(c_int) -> Status;
 type Push = unsafe extern "system" fn(Context) -> Status;
 type Pop = unsafe extern "system" fn(*mut Context) -> Status;
-type Synchronize = unsafe extern "system" fn() -> Status;
 type Granularity =
     unsafe extern "system" fn(*mut usize, *const AllocationProperties, c_int) -> Status;
 type Reserve = unsafe extern "system" fn(*mut Pointer, usize, usize, Pointer, u64) -> Status;
@@ -159,13 +143,9 @@ type Map = unsafe extern "system" fn(Pointer, usize, usize, Handle, u64) -> Stat
 type SetAccess = unsafe extern "system" fn(Pointer, usize, *const Access, usize) -> Status;
 type Unmap = unsafe extern "system" fn(Pointer, usize) -> Status;
 type Release = unsafe extern "system" fn(Handle) -> Status;
-type CopyHostAsync = unsafe extern "system" fn(Pointer, *const c_void, usize, Object) -> Status;
-type CopyToHostAsync = unsafe extern "system" fn(*mut c_void, Pointer, usize, Object) -> Status;
-type MemsetD8Async = unsafe extern "system" fn(Pointer, c_uchar, usize, Object) -> Status;
 type EventCreate = unsafe extern "system" fn(*mut Object, c_uint) -> Status;
 type EventRecord = unsafe extern "system" fn(Object, Object) -> Status;
 type EventOp = unsafe extern "system" fn(Object) -> Status;
-type StreamWaitEvent = unsafe extern "system" fn(Object, Object, c_uint) -> Status;
 type IsCapturing = unsafe extern "system" fn(Object, *mut c_int) -> Status;
 type MemoryInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> Status;
 type DeviceGraphMemTrim = unsafe extern "system" fn(c_int) -> Status;
@@ -411,7 +391,6 @@ struct CudaSymbols {
     release_ctx: ReleaseCtx,
     push: Push,
     pop: Pop,
-    synchronize: Synchronize,
     granularity: Granularity,
     reserve: Reserve,
     address_free: AddressFree,
@@ -420,16 +399,11 @@ struct CudaSymbols {
     set_access: SetAccess,
     unmap: Unmap,
     release: Release,
-    copy_host_async: CopyHostAsync,
-    copy_to_host_async: CopyToHostAsync,
-    memset_d8_async: MemsetD8Async,
-    stream_synchronize: EventOp,
     event_create: EventCreate,
     event_record: EventRecord,
     event_query: EventOp,
     event_synchronize: EventOp,
     event_destroy: EventOp,
-    stream_wait_event: StreamWaitEvent,
     is_capturing: IsCapturing,
     memory_info: MemoryInfo,
     device_graph_mem_trim: Option<DeviceGraphMemTrim>,
@@ -474,7 +448,6 @@ fn load_cuda_symbols() -> Result<&'static CudaSymbols> {
             release_ctx: sym!("cuDevicePrimaryCtxRelease_v2", ReleaseCtx),
             push: sym!("cuCtxPushCurrent_v2", Push),
             pop: sym!("cuCtxPopCurrent_v2", Pop),
-            synchronize: sym!("cuCtxSynchronize", Synchronize),
             granularity: sym!("cuMemGetAllocationGranularity", Granularity),
             reserve: sym!("cuMemAddressReserve", Reserve),
             address_free: sym!("cuMemAddressFree", AddressFree),
@@ -483,16 +456,11 @@ fn load_cuda_symbols() -> Result<&'static CudaSymbols> {
             set_access: sym!("cuMemSetAccess", SetAccess),
             unmap: sym!("cuMemUnmap", Unmap),
             release: sym!("cuMemRelease", Release),
-            copy_host_async: sym!("cuMemcpyHtoDAsync_v2", CopyHostAsync),
-            copy_to_host_async: sym!("cuMemcpyDtoHAsync_v2", CopyToHostAsync),
-            memset_d8_async: sym!("cuMemsetD8Async", MemsetD8Async),
-            stream_synchronize: sym!("cuStreamSynchronize", EventOp),
             event_create: sym!("cuEventCreate", EventCreate),
             event_record: sym!("cuEventRecord", EventRecord),
             event_query: sym!("cuEventQuery", EventOp),
             event_synchronize: sym!("cuEventSynchronize", EventOp),
             event_destroy: sym!("cuEventDestroy_v2", EventOp),
-            stream_wait_event: sym!("cuStreamWaitEvent", StreamWaitEvent),
             is_capturing: sym!("cuStreamIsCapturing", IsCapturing),
             memory_info: sym!("cuMemGetInfo_v2", MemoryInfo),
             device_graph_mem_trim,
@@ -754,13 +722,6 @@ impl VmmBackend for CudaBackend {
         })
     }
 
-    fn stream_wait_event(&self, stream: u64, event: u64) -> Result<()> {
-        let _ctx = self.push_ctx()?;
-        check_status("cuStreamWaitEvent", other_work(stream, || unsafe {
-            (self.syms.stream_wait_event)(stream as usize as Object, event as usize as Object, 0)
-        }))
-    }
-
     fn stream_is_capturing(&self, stream: u64) -> Result<bool> {
         let _ctx = self.push_ctx()?;
         let mut status: c_int = 0;
@@ -768,49 +729,6 @@ impl VmmBackend for CudaBackend {
             (self.syms.is_capturing)(stream as usize as Object, &mut status)
         })?;
         Ok(status != 0)
-    }
-
-    fn ctx_synchronize(&self) -> Result<()> {
-        let _ctx = self.push_ctx()?;
-        check_status("cuCtxSynchronize", unsafe { (self.syms.synchronize)() })
-    }
-
-    fn copy_dtoh_sync(&self, dst: &mut [u8], src_va: u64, stream: u64) -> Result<()> {
-        if dst.is_empty() {
-            return Ok(());
-        }
-        let _ctx = self.push_ctx()?;
-        let stream_obj = stream as usize as Object;
-        check_status("cuMemcpyDtoHAsync_v2", other_work(stream, || unsafe {
-            (self.syms.copy_to_host_async)(dst.as_mut_ptr().cast(), src_va, dst.len(), stream_obj)
-        }))?;
-        check_status("cuStreamSynchronize", unsafe {
-            (self.syms.stream_synchronize)(stream_obj)
-        })
-    }
-
-    fn copy_htod_sync(&self, dst_va: u64, src: &[u8], stream: u64) -> Result<()> {
-        if src.is_empty() {
-            return Ok(());
-        }
-        let _ctx = self.push_ctx()?;
-        let stream_obj = stream as usize as Object;
-        check_status("cuMemcpyHtoDAsync_v2", other_work(stream, || unsafe {
-            (self.syms.copy_host_async)(dst_va, src.as_ptr().cast(), src.len(), stream_obj)
-        }))?;
-        check_status("cuStreamSynchronize", unsafe {
-            (self.syms.stream_synchronize)(stream_obj)
-        })
-    }
-
-    fn memset_async(&self, dst_va: u64, value: u8, bytes: usize, stream: u64) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        let _ctx = self.push_ctx()?;
-        check_status("cuMemsetD8Async", other_work(stream, || unsafe {
-            (self.syms.memset_d8_async)(dst_va, value, bytes, stream as usize as Object)
-        }))
     }
 
     fn mem_info(&self) -> Result<(usize, usize)> {
@@ -863,10 +781,7 @@ pub(crate) mod mock {
         foreign_used_bytes: usize,
         graph_mem_trim_calls: usize,
         sync_event_calls: usize,
-        ctx_synchronize_calls: usize,
-        dtoh_calls: usize,
         unmap_counts: HashMap<u64, usize>,
-        stream_wait_events: Vec<(u64, u64)>,
         fail_next_record_event: Option<Error>,
         fail_next_query_event: Option<Error>,
         fail_next_sync_event: Option<Error>,
@@ -911,10 +826,7 @@ pub(crate) mod mock {
                     foreign_used_bytes: 0,
                     graph_mem_trim_calls: 0,
                     sync_event_calls: 0,
-                    ctx_synchronize_calls: 0,
-                    dtoh_calls: 0,
                     unmap_counts: HashMap::new(),
-                    stream_wait_events: Vec::new(),
                     fail_next_record_event: None,
                     fail_next_query_event: None,
                     fail_next_sync_event: None,
@@ -956,21 +868,12 @@ pub(crate) mod mock {
             self.state.lock().unwrap().graph_mem_trim_calls
         }
 
-        #[allow(dead_code)]
-        pub(crate) fn dtoh_calls(&self) -> usize {
-            self.state.lock().unwrap().dtoh_calls
-        }
-
         pub(crate) fn unmap_count(&self, va: u64) -> usize {
             *self.state.lock().unwrap().unmap_counts.get(&va).unwrap_or(&0)
         }
 
         pub(crate) fn is_mapped(&self, va: u64) -> bool {
             self.state.lock().unwrap().mapped_ranges.contains_key(&va)
-        }
-
-        pub(crate) fn stream_wait_events(&self) -> Vec<(u64, u64)> {
-            self.state.lock().unwrap().stream_wait_events.clone()
         }
 
         pub(crate) fn set_event_complete(&self, event: u64, complete: bool) {
@@ -1015,10 +918,6 @@ pub(crate) mod mock {
 
         pub(crate) fn set_foreign_used_bytes(&self, bytes: usize) {
             self.state.lock().unwrap().foreign_used_bytes = bytes;
-        }
-
-        pub(crate) fn ctx_synchronize_calls(&self) -> usize {
-            self.state.lock().unwrap().ctx_synchronize_calls
         }
 
         pub(crate) fn create_physical_calls(&self) -> usize {
@@ -1177,49 +1076,8 @@ pub(crate) mod mock {
             Ok(())
         }
 
-        fn stream_wait_event(&self, stream: u64, event: u64) -> Result<()> {
-            self.state
-                .lock()
-                .unwrap()
-                .stream_wait_events
-                .push((stream, event));
-            Ok(())
-        }
-
         fn stream_is_capturing(&self, _stream: u64) -> Result<bool> {
             Ok(false)
-        }
-
-        fn ctx_synchronize(&self) -> Result<()> {
-            let mut st = self.state.lock().unwrap();
-            st.ctx_synchronize_calls += 1;
-            for done in st.events.values_mut() {
-                *done = true;
-            }
-            Ok(())
-        }
-
-        fn copy_dtoh_sync(&self, dst: &mut [u8], _src_va: u64, _stream: u64) -> Result<()> {
-            let mut st = self.state.lock().unwrap();
-            st.dtoh_calls += 1;
-            for (i, b) in dst.iter_mut().enumerate() {
-                *b = (i & 0xff) as u8;
-            }
-            Ok(())
-        }
-
-        fn copy_htod_sync(&self, _dst_va: u64, _src: &[u8], _stream: u64) -> Result<()> {
-            Ok(())
-        }
-
-        fn memset_async(
-            &self,
-            _dst_va: u64,
-            _value: u8,
-            _bytes: usize,
-            _stream: u64,
-        ) -> Result<()> {
-            Ok(())
         }
 
         fn mem_info(&self) -> Result<(usize, usize)> {
@@ -1253,7 +1111,7 @@ pub(crate) mod mock {
     }
 }
 
-/// Process-wide monotonic identity generator for regions, plans, arenas, and owners.
+/// Process-wide monotonic identity generator for owners and NCCL registrations.
 pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)

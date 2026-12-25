@@ -84,7 +84,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 | **1** | **Model Schemas & Catalog** | [`crates/cozy-plugin-spec`](../crates/cozy-plugin-spec/) + [`crates/cozy-model-catalog`](../crates/cozy-model-catalog/) (`ALL_SPECS`) | Each package declares typed Rust inputs once. The generated catalog exports static `ModelSpec` values without GPU dependencies. |
 | **2** | **Model Execution** | [`crates/strassen-model`](../crates/strassen-model/) (`TypedEntrypointPackage`) + [`PluginHost`](../crates/cozy-runtime/src/plugin_host.rs) | Acyclic `#![forbid(unsafe_code)]` package contract with zero `cozy-runtime` dependency (§2.2); every servable model is a registered package (§2.5) and runs on `strassen`'s one engine. |
 | **3** | **GPU Kernel ABI & Delivery** | [`crates/strassen-kernels`](../crates/strassen-kernels/) (`csrc/include/strassen_kernels_abi.h` -> `abi.rs`/`kernel_table.hpp` + `KERNEL_PINS`) | 252 typed ops codegen-locked by 64-bit `SIDECAR_SCHEMA_HASH` + `(built_sm, built_os)` + embedded `StrassenKernelManifest` via sole `kernel_table` export (ABI v4); 6 precision-isolated CMake/Ninja OBJECT targets; isolated `csrc/ptx/`; Sigstore-attested `kernel-blobs-<hash12>`. |
-| **4** | **Per-GPU VRAM Management** | [`crates/varena`](../crates/varena/) (`GpuMemoryManager`) + [`gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) | One VMM allocator per physical GPU UUID; zero `cudaMalloc`/`cuMemAlloc` outside `varena` (`check-no-raw-cuda-alloc.sh`); 4-rung cost-ordered `reclaim()`; never OOM under a 6 GiB VRAM cap. |
+| **4** | **Per-GPU VRAM Management** | [`crates/varena`](../crates/varena/) (`GpuMemoryManager`) + [`gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) | One VMM allocator per physical GPU UUID; zero `cudaMalloc`/`cuMemAlloc` outside `varena` (`check-no-raw-cuda-alloc.sh`); 3-rung cost-ordered `reclaim()`; never OOM under a 6 GiB VRAM cap. |
 | **5** | **Checkpoint Storage** | [`crates/cozytensors`](../crates/cozytensors/) + [`crates/tensorfs`](../crates/tensorfs/) (`StoreWriter`) | Pure-Rust zero-`faer`/zero-`pulp` format with closed canonical `ExecLayout` at ingest; single-writer daemon store with crash-safe read-only worker leases and one machine `HostMemoryBudget`. |
 | **6** | **Multi-GPU Scheduling & Collectives** | [`Engine::NodeScheduler`](../crates/engine/src/scheduler/) + permanent per-GPU workers | Zero-CUDA deterministic `Core::apply` + SQLite WAL (`cozy machine replay`); on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`; runs shrink, pause and grow at step boundaries. |
 | **7** | **Verification & Quality Gates** | [`crates/cozy-journeys`](../crates/cozy-journeys/) + [`web/journeys`](../web/journeys/) + [`crates/cozy-eval`](../crates/cozy-eval/) | 12 real CLI/Playwright user journeys, deterministic Rust invariant `#[cfg(test)]` suites in `ci.yaml`, and append-only tracker benchmark ledger (`bench-judge`). |
@@ -385,59 +385,42 @@ Third-party extensions are strictly sandboxed and never load host native shared 
 
 Every GPU worker process owns **exactly one `varena::GpuMemoryManager`** per physical GPU. Device identity is anchored to NVIDIA's immutable 16-byte `CUuuid` formatted as NVML UUID (`format_cuda_uuid` in `crates/varena/src/backend.rs`), eliminating ordinal-shift bugs across `CUDA_VISIBLE_DEVICES` and multi-GPU gangs.
 
-### 4.1 Pool Topology, Atomic Reservation & Content-Addressed Dedup
+### 4.1 One Pool & Atomic Reservation
 
 ```text
                ┌──────────────────────────────────────────────────────────┐
                │       varena::GpuMemoryManager (1 per physical GPU)      │
                │   Hard Cap = min(physical_vram, --gpu-memory-limit)      │
                │   Atomic Reservation Tx + External Debits (NCCL, cuDNN)  │
-               └──────┬─────────────────────┬──────────────────────┬──────┘
-                      │                     │                      │
-                      ▼                     ▼                      ▼
-         ┌──────────────────────┐ ┌─────────────────────┐ ┌──────────────────────┐
-         │    ChunkSlabPool     │ │    ScratchArena     │ │    PersistentPool    │
-         │  2 MiB VMM physical  │ │ Fixed-VA bump slab  │ │ KV caches, adapters  │
-         │  SHA-256 chunk dedup │ │ Graph-safe VA base  │ │ Event-fenced retires │
-         │  Fence-gated ready   │ │ RAII Freeze / Use   │ │ Quarantine on error  │
-         └──────────────────────┘ └─────────────────────┘ └──────────────────────┘
+               └─────────────────────────────┬────────────────────────────┘
+                                             ▼
+                 ┌──────────────────────────────────────────────────────┐
+                 │                    PersistentPool                    │
+                 │  2 MiB VMM slabs for small buffers, a range of its   │
+                 │  own above 1 MiB: weights, arenas, KV caches         │
+                 │  Event-fenced retires · quarantine on error          │
+                 └──────────────────────────────────────────────────────┘
 ```
 
-- **Atomic Reservation Transactions (`manager.rs`):** Every allocation reserves budget atomically before calling `cuMemCreate`/`cuMemMap`. If remaining headroom is insufficient, `GpuMemoryManager` runs its 4-rung `reclaim()` ladder while holding protection against reclaiming the caller's own active scratch (`ReclaimProtectGuard`) and forbidding recursive allocations inside hooks. On failure, partial reservations roll back cleanly.
-- **2 MiB VMM `ChunkSlabPool` (`chunk_slab.rs`):** Maps weight regions in 2 MiB CUDA VMM slabs. Duplicate weight chunks across models or LoRA variants deduplicate by `ChunkSha256`. A chunk undergoing an asynchronous H2D fill remains in exclusive writer state until its CUDA completion event is recorded; concurrent readers wait on that fence before accessing the slab, and an aborted/errored fill cleanly releases ownership without poisoning waiting readers.
-- **Fixed-VA `ScratchArena` (`scratch.rs`):** Reserves a large contiguous virtual address window (`DEFAULT_SCRATCH_WINDOW_BYTES`) and backs active prefixes with 2 MiB VMM pages. Pinning the window via `ScratchFreezeGuard` / `ScratchUseGuard` keeps `ScratchArena::base_va` constant across captured CUDA graphs while allowing idle tail pages to be unmapped between steps or invocations.
-- **`PersistentPool` & Error Quarantine (`persistent.rs`):** Backs long-lived tensors (LLM KV caches, persistent LoRA deltas, cached embeddings). Freed buffers record stream fences (`cuEventRecord`) and remain unrecycled until `query_event`/`sync_event` reports completion. If **any** driver event call fails (`record_event`, `query_event`, `sync_event`), the allocation is **permanently quarantined** (`quarantined_bytes`, `quarantined_count`) — never recycled or unmapped while the GPU might still reference it (`var-045`, `var-046`).
+- **Atomic Reservation Transactions (`manager.rs`):** Every allocation reserves budget atomically before calling `cuMemCreate`/`cuMemMap`. If remaining headroom is insufficient, `GpuMemoryManager` runs its 3-rung `reclaim()` ladder, without the hooks of owners that protect themselves (`ReclaimProtectGuard`) and with recursive allocations inside hooks forbidden. On failure, partial reservations roll back cleanly.
+- **`PersistentPool` & Error Quarantine (`persistent.rs`):** Backs all that lies on the card: weights, the arena of a plan, LLM KV caches, LoRA deltas, cached embeddings. Freed buffers record stream fences (`cuEventRecord`) and remain unrecycled until `query_event`/`sync_event` reports completion. If **any** driver event call fails (`record_event`, `query_event`, `sync_event`), the allocation is **permanently quarantined** (`quarantined_bytes`, `quarantined_count`) — never recycled or unmapped while the GPU might still reference it (`var-045`, `var-046`).
 - **Persistent mapping reuse (var-049).** The manager may hand completed storage to a fresh allocation of the same class or rounded extent. Each handoff resets logical ownership and stream tracking. Callers still initialize all readable bytes. Idle physical bytes remain charged. An incompatible miss trims eligible idle mappings before growing the pool. Rung 1 releases enough full slabs or ranges to meet the shortfall. An explicit drain releases all eligible idle backing. A tensor above 1 MiB has one physical handle, since ranges are reused and released whole: mapping 54 MiB in 2 MiB handles took 3.25 ms, in one 0.13 (cr-519).
 - **Persistent allocations that grow (cr-531).** An allocation may reserve more addresses than it maps (`alloc_persistent_to_grow`) and map more behind itself later (`grow_persistent`). Only mapped bytes are charged. Freed, it gives back all of them, and addresses it reserved ahead never hold memory.
 - **External Library Debiting:** NCCL communicators (`ncclCommMemStats` / `cuMemGetInfo` delta) and transient cuDNN workspaces (`TransientCudnnScratch`) debit against `GpuMemoryManager`'s unified budget so external driver libraries cannot push process VRAM past the configured cap.
 
-```text
-ChunkSlabPool Content-Addressed Dedup State Machine (per ChunkSha256):
-
-  [Absent] ──(reserve tx + claim writer)──▶ [Filling(writer_stream, ready_event)]
-                                                 │            │
-                      (H2D ok + record_event) ───┘            └─── (H2D fail / drop / event error)
-                             ▼                                            ▼
-                     [Ready(refcount >= 1)]                [Aborted] (release writer) OR
-                      • Readers reuse slab                 [Quarantined] (if fence errored;
-                        after cuStreamWaitEvent              physical slab never recycled!)
-                      • Refcount 0 -> Cold LRU / Belady eviction candidate
-```
-
 **Re-Entrancy & Self-Eviction Protection (`ReclaimProtectGuard`):**
-- While allocating or growing a caller's own `ScratchArena`, the thread enters a `ReclaimProtectGuard` carrying `(protected_arena_id, protected_owner_id)`. Rung 3 skips any protected arena and any `ReclaimHook` owned by `protected_owner_id`, preventing self-eviction mid-kernel-setup.
+- While an engine makes room for itself, the thread holds a `ReclaimProtectGuard` with its owner ID. `reclaim()` skips every `ReclaimHook` of that owner, preventing self-eviction mid-kernel-setup.
 - A thread-local re-entrancy depth counter (`ReclaimHookScopeGuard`) rejects recursive `varena` GPU allocations invoked from inside a `ReclaimHook::reclaim` callback (`"recursive varena allocation inside ReclaimHook is forbidden"`), eliminating re-entrant lock deadlocks and unbounded reclaim spirals.
 
-### 4.2 Four-Rung Cost-Ordered `reclaim()` Ladder (`var-048`)
+### 4.2 Three-Rung Cost-Ordered `reclaim()` Ladder (`var-048`)
 
 All runtime VRAM reclamation hooks (shared VAE, warm caches, cuDNN scratch, captured graphs) register with `GpuMemoryManager::register_hook` via [`crates/cozy-runtime/src/gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) so `GpuMemoryManager::reclaim()` acts as the sole reclamation authority per GPU. Each rung runs in strictly increasing latency cost and **never calls `cuCtxSynchronize()`**:
 
-| Rung | `ReclaimRung` Variant | Operations Executed | Reclaim Cost |
-|---|---|---|---|
-| **1** | `Rung1ZeroCost` | Zero-sync poll of already-completed slab/persistent retirements + `HookPriority::ZeroCost` hooks. Drops no live scratch, graphs, or caches. | ~0 µs |
-| **2** | `Rung2ColdWeights` | Evict unpinned idle cold `WeightRegion`s ordered **furthest-ahead in the upcoming queue first** (Belady optimal via `set_upcoming_region_order` / `LoopPlan`, fallback LRU). | Future H2D re-stream |
-| **3** | `Rung3IdleScratchAndEphemera` | Trim idle unprotected `ScratchArena` tails (respecting thread-local `ReclaimProtectGuard`) and fire `HookPriority::WarmCache` hooks (captured graphs, cuDNN scratch, cuBLAS workspace, LoRA cache, shared VAE). | Graph recapture / cache warm |
-| **4** | `Rung4FenceWaitAndRetry` | Targeted waits on individual in-flight retirement fences (quarantining on any fence error) + `HookPriority::LastResort` hooks. Still never calls `ctx_synchronize()`. | Individual stream wait |
+| Rung | Operations Executed | Reclaim Cost |
+|---|---|---|
+| **1** | Zero-sync poll of already-completed retirements + `HookPriority::ZeroCost` hooks. Drops no live scratch, graphs, or caches. | ~0 µs |
+| **2** | `HookPriority::WarmCache` hooks, one owner after the other: what sessions keep between runs (scratch, captured graphs, cached weights), cuDNN scratch, cuBLAS workspace, LoRA cache, shared VAE. | Graph recapture / H2D again |
+| **3** | Targeted waits on individual in-flight retirement fences (quarantining on any fence error) + `HookPriority::LastResort` hooks. Still never calls `ctx_synchronize()`. | Individual stream wait |
 
 A warm session retires only enough unused storage to cover the remaining request. It releases scratch first, then cached LLM prefixes, then whole cold weight allocations. A shared slab stays resident until its final owner drops it. The manager polls completed retirements between sessions. Pending fences can defer further eviction, but only confirmed physical releases count toward the grant. Explicit full drains retain their previous semantics (var-050).
 
@@ -451,7 +434,7 @@ A warm session retires only enough unused storage to cover the remaining request
 
 **A limit on thinking (`cr-482`):** `reasoning_effort` sets about how many tokens a language model may think: 512 at `minimal`, 1,024 at `low`, 4,096 at `medium` (also when only `thinking` is asked for), 16,384 at `high`, or half of `max_tokens` if that is less; `xhigh` has no limit. At the end of the line that reaches the limit (or an eighth past it), the shared answer loop says Qwen's own early-stop sentence for the model and closes the thought, and the model answers from what it has; cut within a number, a thought left a wrong one that the model then answered with. A model whose template states an effort still states it.
 
-Every reclaim pass returns a structured `ReclaimReport` (`requested_bytes`, `reclaimed_bytes`, `rung1_bytes..rung4_bytes`, `evicted_regions`, `rung_reached`) surfaced into worker telemetry and `J6a` cap audits.
+Every reclaim pass returns a structured `ReclaimReport` (`requested_bytes`, `reclaimed_bytes`, `rung1_bytes..rung3_bytes`, `rung_reached`) surfaced into worker telemetry and `J6a` cap audits.
 
 ### 4.3 Hard 6 GiB VRAM Cap & Algorithmic Activation Striping
 
@@ -459,7 +442,7 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
 
 - **CUDA weight preparation.** The live executor reads each missing resident weight, checks its byte count and finishes its upload before loading another. New device buffers become visible together after every miss succeeds. A failed fill releases those buffers and preserves matching warm entries. This bounds the host payloads held by the upload loop. Source caches and per-weight decode scratch have separate costs.
 - **A plan pays for what it merges.** Merged decode steps need scratch beside the arena and small F32 or BF16 copies of some weights. A `FullResident` plan reserves both as `DecodeScratch`, inside its peak; without room for that it merges none of the steps that need them. In `prepare`, a larger scratch buffer kept from an earlier plan may use only what the current plan doesn't need, and a weight that was loaded without its copy is loaded again with it. So the same plan always rounds the same way, whatever ran before it or shares the GPU.
-- **Layer-Granular VMM Streaming:** Multi-billion-parameter checkpoints (including 121.9 GiB `ltx-2.5` video weights) stream block-by-block through pinned host staging while Rung 2 immediately reclaims finished blocks behind the active layer.
+- **Layer-Granular VMM Streaming:** Multi-billion-parameter checkpoints (including 121.9 GiB `ltx-2.5` video weights) stream block-by-block through pinned host staging into the slots of the plan (§2.4), which the blocks use in turn.
 - **Algorithmic Activation Striping (`ec13cc33c3`):** Long 15-second video renders (`minimax-h3`) previously exceeded 6 GiB from DiT intermediate activations alone. In the `ActivationStriped` tier (§2.4), Strassen partitions frame/token activations into exact stripes through norm, MLP, and attention projections, cutting peak activation VRAM by **-72% to -82%** with bit-for-bit mathematical equivalence.
 - **Co-Tenancy Headroom:** Before transitioning between diffusion text encoding, DiT denoising and VAE decode, registered ephemeral pools trim cleanly so a 6 GiB GPU runs `DiT -> VAE` back-to-back without fragmentation or OOM.
 

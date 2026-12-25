@@ -6,7 +6,7 @@ plus sandboxed `.wasm` plugins (`cozy-wasm-host`) run in native Rust `cozy-runti
 (`cozy __cozy_runtime`). TensorFS is a library embedded in Engine (`StoreWriter`, sole local store writer)
 and opened read-only inside Runtime; it is not a separate daemon. Engine has no CUDA context: executors own
 device contexts, digest-pinned Strassen kernel sidecars, and single-authority `varena::GpuMemoryManager`
-allocators (weights, fixed-VA scratch arenas, persistent pools, and graph pools). Engine reads GPU availability
+allocators (its one pool, and graph pools). Engine reads GPU availability
 and ends an idle executor when a core's ask for memory went unanswered; it owns no GPU chunks, lease listener,
 page-revocation policy or shared derived-weight cache.
 
@@ -16,7 +16,7 @@ Model loading spans storage, host memory budgets and executor GPU memory:
 | --- | --- | --- |
 | Stored weight bytes and metadata | Use TensorFS `StoreWriter` to acquire/retain manifests, headers, assets and tensor objects; register durable read-only worker leases; bind available data to the selected model components | Open verified `.cozytensors` checkpoints read-only, inspect canonical `ExecLayout` headers, and construct native Rust Strassen / `qwen-lm` model sessions |
 | Shared host memory & staging | Coordinate node-wide `HostMemoryBudget` across downloads, decompression, and worker pinned host staging | Read verified checkpoint chunks through TensorFS and manage pinned host staging within `PinnedHostBudget` |
-| GPU-resident tensor storage | Schedule with `Engine::NodeScheduler` and GPU permits; offload whole idle executors; retain measurements and observe exact process exit | Allocate all GPU memory through `varena::GpuMemoryManager` (zero raw `cudaMalloc`), stream/dedup weight slabs via `ChunkSlabPool`, manage CUDA graphs, and trim via 4-rung `reclaim()` |
+| GPU-resident tensor storage | Schedule with `Engine::NodeScheduler` and GPU permits; offload whole idle executors; retain measurements and observe exact process exit | Allocate all GPU memory through `varena::GpuMemoryManager` (zero raw `cudaMalloc`), stream weights, manage CUDA graphs, and trim via 3-rung `reclaim()` |
 
 Separate executors never share raw GPU weight allocations across processes. Final Invoke figures update per-GPU
 measurement books; they guide placement and host growth, not a second admission queue. A model source carries access to selected weight

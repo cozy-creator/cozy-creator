@@ -58,7 +58,7 @@ check_pattern \
 if [ -n "$violations" ]; then
   echo "::error::Raw CUDA allocation escape hatch detected outside crates/varena/src/backend.rs:" >&2
   printf '%s\n' "$violations" >&2
-  echo "Route all GPU allocations through crates/varena (WorkingScope, StableScratch, OwnerHandle::weight_region)." >&2
+  echo "Route all GPU allocations through crates/varena (DeviceBuf, GpuMemoryManager::alloc_persistent)." >&2
   exit 1
 fi
 

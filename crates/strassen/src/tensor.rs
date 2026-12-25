@@ -1,7 +1,7 @@
 //! Ergonomic PyTorch-like tensor metadata & zero-copy device view wrappers (`strassen::tensor`).
 //!
 //! Provides [`DType`], [`Shape`], [`TensorView`], and (under `--features cuda`) [`DeviceTensor`]
-//! over `DeviceBuf` and `varena::Region` stable virtual addresses, supporting zero-copy
+//! over `DeviceBuf` stable virtual addresses, supporting zero-copy
 //! `.narrow()`, `.view()`, `.chunk()`, and `.byte_len()` without any `unsafe` code.
 
 use std::fmt;
@@ -237,7 +237,7 @@ impl From<&[usize]> for Shape {
 }
 
 /// Non-owning zero-copy descriptor over a contiguous GPU device virtual address (`u64`)
-/// backed by a [`crate::cuda_ffi::DeviceBuf`] or a pinned `varena::Region`.
+/// backed by a [`crate::cuda_ffi::DeviceBuf`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorView {
     ptr: u64,
@@ -439,32 +439,6 @@ impl DeviceTensor {
             shape,
             byte_len,
         })
-    }
-
-    /// Create a zero-copy [`TensorView`] inside a `varena::Region` at `byte_offset`.
-    pub fn view_in_region(
-        region: &varena::Region,
-        byte_offset: usize,
-        dtype: DType,
-        shape: impl Into<Shape>,
-    ) -> Result<TensorView> {
-        let shape = shape.into();
-        let byte_len = shape.byte_len(dtype)?;
-        let end = byte_offset
-            .checked_add(byte_len)
-            .ok_or_else(|| Error::Config("region tensor offset overflow".into()))?;
-        if end > region.len() {
-            return Err(Error::Config(format!(
-                "tensor {:?} {dtype} at [{byte_offset}..{end}) exceeds varena::Region size {}",
-                shape.dims(),
-                region.len()
-            )));
-        }
-        let ptr = region
-            .ptr()
-            .checked_add(byte_offset as u64)
-            .ok_or_else(|| Error::Config("varena::Region VA overflow".into()))?;
-        TensorView::new(ptr, dtype, shape)
     }
 
     /// Borrow as a zero-copy [`TensorView`].

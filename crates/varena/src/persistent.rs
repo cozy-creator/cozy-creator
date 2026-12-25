@@ -10,7 +10,7 @@
 //!   charged until trim, pressure, or a miss returns it to CUDA before expanding the pool.
 //! - **Stream-fenced `drop_on_stream(ptr, stream)`**: records a `CUevent` on `stream` (plus any
 //!   extra streams registered via `record_stream(ptr, stream)`) so Rung 1 polls non-blockingly
-//!   and Rung 2 synchronizes pending events strictly **off-lock** before unmapping!
+//!   and Rung 3 synchronizes pending events strictly **off-lock** before unmapping!
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +25,7 @@ use crate::error::{Error, Result};
 /// Guarantees:
 /// - `backend.destroy_event(handle)` executes **exclusively** in `Drop` once the last holder
 ///   releases its `Arc<TrackedEvent>` — eliminating use-after-destroy races between off-lock
-///   `sync_event` / `query_event` / `stream_wait_event` and concurrent completion polling.
+///   `sync_event` / `query_event` and concurrent completion polling.
 /// - Sticky failure semantics: once any driver operation fails (or an off-lock waiter unwinds
 ///   before reconciling), `failed` becomes permanently `true` and wins over any prior or
 ///   concurrent `completed` poll.
@@ -118,21 +118,6 @@ impl TrackedEvent {
         match self.backend.sync_event(self.handle) {
             Ok(()) => {
                 self.completed.store(true, Ordering::Release);
-                if let Some(err) = self.sticky_error() {
-                    return Err(err);
-                }
-                Ok(())
-            }
-            Err(err) => Err(self.record_failure(err)),
-        }
-    }
-
-    pub(crate) fn stream_wait(&self, stream: u64) -> Result<()> {
-        if self.check_ready_or_fault()? {
-            return Ok(());
-        }
-        match self.backend.stream_wait_event(stream, self.handle) {
-            Ok(()) => {
                 if let Some(err) = self.sticky_error() {
                     return Err(err);
                 }
@@ -295,7 +280,7 @@ pub struct PersistentPoolStats {
 
 /// Internal state of the 2 MiB [`PersistentPool`], protected by `GpuMemoryManager`'s state lock.
 ///
-/// NOTE: Never calls `backend.sync_event(...)` while locked! Rung 4 checks out pending
+/// NOTE: Never calls `backend.sync_event(...)` while locked! Rung 3 checks out pending
 /// retirements via [`Self::begin_pending_waits_excluding`] (incrementing `waiters_in_flight`
 /// under lock), synchronizes them strictly off-lock, then reconciles via
 /// [`Self::reconcile_pending_waits`] (or [`Self::abort_pending_waits`] on unwind).
@@ -626,7 +611,7 @@ impl PersistentPool {
     }
 
     /// Stream-fenced free: records a `CUevent` on `stream` (and any extra recorded streams)
-    /// and queues the allocation for completion polling (Rung 1) or off-lock sync (Rung 4).
+    /// and queues the allocation for completion polling (Rung 1) or off-lock sync (Rung 3).
     ///
     /// Any stream currently undergoing CUDA Graph capture is recorded in `deferred_streams`
     /// without calling `record_event` (avoiding `CUDA_ERROR_CAPTURED_EVENT` / poisoning) and
@@ -848,7 +833,7 @@ impl PersistentPool {
         })
     }
 
-    /// **Rung 4 (step A, under lock)**: select pending retirements covering up to `target_bytes`
+    /// **Rung 3 (step A, under lock)**: select pending retirements covering up to `target_bytes`
     /// of guaranteed-releasable physical backing (excluding capturing/deferred streams, failed
     /// entries, NCCL-pinned ranges, and `skip_ids`) and mark every selected retirement with
     /// `waiters_in_flight += 1` BEFORE releasing the pool lock.
@@ -949,7 +934,7 @@ impl PersistentPool {
         dropped_events
     }
 
-    /// **Rung 4 (step C, re-locked after off-lock sync)** & **Rung 1 poll**:
+    /// **Rung 3 (step C, re-locked after off-lock sync)** & **Rung 1 poll**:
     /// - Decrements `waiters_in_flight` for every entry in `waited_ids`.
     /// - Latches `failed = true` and permanently quarantines any entry whose wait failed, whose
     ///   `TrackedEvent` carries a sticky failure, or whose `query()` fails. Failure permanently

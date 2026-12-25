@@ -1517,7 +1517,7 @@ impl RankState {
         }
     }
 
-    /// Non-blocking Rung 3 VRAM-only reclaim: frees ONLY stream-fenced `DeviceBuf`s (`workspaces`
+    /// Non-blocking Rung 2 VRAM-only reclaim: frees ONLY stream-fenced `DeviceBuf`s (`workspaces`
     /// and `host_transfer_scratch.device_buf`) without touching `OwnedStream` (`comm_stream`) or
     /// calling `cuStreamSynchronize` / `cuMemFreeHost`.
     fn clear_idle_device_buffers_nonblocking(&mut self) -> usize {
@@ -1577,7 +1577,7 @@ impl NcclCliqueState {
         }
     }
 
-    fn reclaim_idle_device_buffers_rung3(&self) -> usize {
+    fn reclaim_idle_device_buffers(&self) -> usize {
         if self.active_invokes.load(Ordering::Acquire) > 0 {
             return 0;
         }
@@ -1591,7 +1591,7 @@ impl NcclCliqueState {
         self.workspace_bytes
             .store(rank.total_device_bytes(), Ordering::Release);
         // DeviceBuf drops enqueue stream-fenced PersistentPool retirements; varena credits actual
-        // slabs once their retirement fences complete without blocking in Rung 3.
+        // slabs once their retirement fences complete without blocking in Rung 2.
         0
     }
 
@@ -1629,7 +1629,7 @@ impl NcclCliqueState {
             move |_target_bytes| {
                 weak_reclaim
                     .upgrade()
-                    .map_or(0, |c| c.reclaim_idle_device_buffers_rung3())
+                    .map_or(0, |c| c.reclaim_idle_device_buffers())
             },
         );
         let prev = self
@@ -1660,7 +1660,7 @@ impl Drop for NcclCliqueState {
     }
 }
 
-/// RAII lease marking a [`ProcessGroup`] as actively executing an invoke so its Rung 3 `varena`
+/// RAII lease marking a [`ProcessGroup`] as actively executing an invoke so its Rung 2 `varena`
 /// `WarmCache` reclaim hook never tears down live Ulysses workspaces mid-invoke (`cr-469`).
 pub struct ProcessGroupInvokeGuard {
     active_invokes: Arc<AtomicUsize>,
@@ -1756,7 +1756,7 @@ impl ProcessGroup {
         Ok(Arc::new(Self { world_size, rank, comm_generation, ordered_physical_ranks, active_invokes: Arc::new(AtomicUsize::new(0)), clique: Some(clique) }))
     }
 
-    /// Acquire an RAII invoke lease pinning cached Ulysses workspaces against Rung 3 `varena`
+    /// Acquire an RAII invoke lease pinning cached Ulysses workspaces against Rung 2 `varena`
     /// `WarmCache` reclamation while an invoke is actively executing on this [`ProcessGroup`].
     pub fn enter_invoke(&self) -> ProcessGroupInvokeGuard {
         self.active_invokes.fetch_add(1, Ordering::AcqRel);

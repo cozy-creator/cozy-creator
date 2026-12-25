@@ -3,7 +3,7 @@
 //!
 //! **Single VRAM authority (`var-043`):** `varena::GpuMemoryManager` is the sole authority for
 //! VRAM budgets, 2 MiB VMM allocations, `ReclaimHook`s (cuDNN scratch, `cuDeviceGraphMemTrim`,
-//! captured graphs), and the 4-rung
+//! captured graphs), and the 3-rung
 //! `reclaim()` ladder. This module holds ONLY node-wide multi-GPU model residency metadata
 //! (for `TePlacementRouter`, `Map` replies, and multi-GPU Ulysses gang reservations) and thin
 //! calls straight into `varena::GpuMemoryManager`.
@@ -1057,7 +1057,7 @@ pub(crate) fn reclaim_after_eviction(gpu_id: i32) -> u64 {
 
 /// Wait directly on any pending stream-fenced `PersistentPool` retirements after a zero-sync
 /// `trim_fast()`, unmapping freshly-dropped `CudaExecBackend` `DeviceBuf` slabs without invoking
-/// Rung-2 weight eviction or Rung-3 scratch / cuDNN / VAE warm-cache hooks.
+/// Rung-2 warm-cache hooks (cached weights / cuDNN / VAE).
 #[cfg(feature = "cuda")]
 fn try_reclaim_pending_persistent_on_manager(
     mgr: &varena::GpuMemoryManager,
@@ -1071,8 +1071,8 @@ fn try_reclaim_pending_persistent_on_manager(
 }
 
 /// Fallible Rung-1 ephemeral VRAM drain on `gpu_id`: runs zero-sync `trim_fast()` and waits
-/// directly on pending stream-fenced `PersistentPool` retirements WITHOUT evicting cached Rung-2
-/// weights or Rung-3 scratch / cuDNN / VAE warm-cache hooks (`GEMINI-NEXT-11` §4 #5).
+/// directly on pending stream-fenced `PersistentPool` retirements WITHOUT invoking Rung-2
+/// warm-cache hooks (cached weights / cuDNN / VAE, `GEMINI-NEXT-11` §4 #5).
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 pub(crate) fn try_reclaim_pending_persistent_vram(gpu_id: i32) -> varena::Result<u64> {
     #[cfg(feature = "cuda")]
@@ -1104,53 +1104,6 @@ pub(crate) fn reclaim_pending_persistent_vram(gpu_id: i32) -> u64 {
                 error = %err,
                 "varena pending persistent fence reclaim failed"
             );
-            0
-        }
-    }
-}
-
-/// Fallible bounded idle reclaim on `gpu_id` for explicit unload/quiesce paths without issuing a
-/// blind `reclaim(usize::MAX)` sweep that smashes cuDNN workspaces and captured CUDA graphs:
-/// 1. Runs Rung-1 zero-sync `trim_fast()` (completed `PersistentPool` frees + graph mempool).
-/// 2. If pending `PersistentPool` stream-fenced frees remain (e.g. just-dropped `CudaExecBackend`
-///    `DeviceBuf` slabs), waits directly on those individual fences off-lock via
-///    `sync_pending_persistent_fences()` followed by `trim_fast()` without triggering Rung 3's
-///    scratch / cuDNN / VAE hooks.
-/// 3. If unpinned resident weight bytes remain, runs shortfall-bounded `reclaim(unpinned_weights)`
-///    so Rung 2 evicts only idle unpinned weights without needlessly reaching Rung 3's cuDNN hook.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn try_reclaim_device_vram(gpu_id: i32) -> varena::Result<u64> {
-    #[cfg(feature = "cuda")]
-    {
-        if gpu_id < 0 {
-            return Ok(0);
-        }
-        let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
-            return Ok(0);
-        };
-        let mut freed = try_reclaim_pending_persistent_on_manager(&mgr)?;
-        let st = mgr.stats();
-        let unpinned_weights = st.weight_resident_bytes.saturating_sub(st.pinned_bytes);
-        if unpinned_weights > 0 {
-            let report = mgr.reclaim(unpinned_weights)?;
-            freed = freed.saturating_add(report.reclaimed_bytes as u64);
-        }
-        Ok(freed)
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = gpu_id;
-        Ok(0)
-    }
-}
-
-/// Compatibility wrapper for [`try_reclaim_device_vram`] logging any `varena::Error`.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
-    match try_reclaim_device_vram(gpu_id) {
-        Ok(freed) => freed,
-        Err(err) => {
-            tracing::warn!(gpu_id, error = %err, "varena idle reclaim failed");
             0
         }
     }
@@ -1358,12 +1311,7 @@ mod tests {
             fn query_event(&self, _event: u64) -> varena::Result<bool> { Ok(true) }
             fn sync_event(&self, _event: u64) -> varena::Result<()> { Ok(()) }
             fn destroy_event(&self, _event: u64) -> varena::Result<()> { Ok(()) }
-            fn stream_wait_event(&self, _stream: u64, _event: u64) -> varena::Result<()> { Ok(()) }
             fn stream_is_capturing(&self, _stream: u64) -> varena::Result<bool> { Ok(false) }
-            fn ctx_synchronize(&self) -> varena::Result<()> { Ok(()) }
-            fn copy_dtoh_sync(&self, _dst: &mut [u8], _src_va: u64, _stream: u64) -> varena::Result<()> { Ok(()) }
-            fn copy_htod_sync(&self, _dst_va: u64, _src: &[u8], _stream: u64) -> varena::Result<()> { Ok(()) }
-            fn memset_async(&self, _dst_va: u64, _value: u8, _bytes: usize, _stream: u64) -> varena::Result<()> { Ok(()) }
             fn mem_info(&self) -> varena::Result<(usize, usize)> {
                 let used = self.foreign_used.saturating_add(self.local_used.load(Ordering::Acquire));
                 Ok((self.total.saturating_sub(used), self.total))
