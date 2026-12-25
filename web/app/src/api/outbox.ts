@@ -120,7 +120,7 @@ export class Outbox {
     this.blocked.add(project)
     const error = new ApiError(423, { kind: "conflict", code: "project_locked", message: "The project was locked before this change was saved" })
     const discarded = new Set([...this.queue, ...this.active.keys()].filter((action) => action.project === project))
-    const files = [...discarded].filter((action) => action.brings).length
+    const files = [...discarded].filter((action) => action.brings && action.until).length
     if (files) this.missing.set(project, (this.missing.get(project) ?? 0) + files)
     this.queue = this.queue.filter((action) => !discarded.has(action))
     for (const action of discarded) {
