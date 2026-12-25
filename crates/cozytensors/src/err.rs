@@ -253,7 +253,21 @@ fn quota_or_space(error: &std::io::Error) -> bool {
 
 /// Whether the disk itself failed, or something around it.
 pub fn io_code(error: &std::io::Error) -> Code {
-    #[cfg(unix)]
+    // Linux says what its block layer calls the failure. An NVMe drive's write fault, and one that only reads any more, are ENODATA.
+    // Not ETIMEDOUT, which the network gives too.
+    #[cfg(target_os = "linux")]
+    let disk = matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EIO
+                | libc::ENODATA
+                | libc::EREMOTEIO
+                | libc::EILSEQ
+                | libc::ENOLINK
+                | libc::ENODEV
+        )
+    );
+    #[cfg(all(unix, not(target_os = "linux")))]
     let disk = error.raw_os_error() == Some(libc::EIO);
     // ERROR_CRC, ERROR_WRITE_FAULT, ERROR_READ_FAULT, ERROR_IO_DEVICE
     #[cfg(not(unix))]
@@ -288,5 +302,24 @@ pub fn classify_io(what: impl AsRef<str>, e: impl Into<std::io::Error>) -> Refus
             _ => io_code(&e),
         },
         detail: format!("{}: {e}", what.as_ref()),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failing_drive_is_told_from_the_network_and_a_full_disk() {
+        let code = |number| classify_io("a", std::io::Error::from_raw_os_error(number)).code;
+        // EIO, ENODEV, EROFS, ENODATA, ENOLINK, EILSEQ, EREMOTEIO
+        for number in [5, 19, 30, 61, 67, 84, 121] {
+            assert_eq!(code(number), Code::DISK_FAILED, "{number}");
+        }
+        // ECONNRESET, ETIMEDOUT
+        for number in [104, 110] {
+            assert_eq!(code(number), Code::IO_FAILED, "{number}");
+        }
+        assert_eq!(code(28), Code::CAPACITY_EXHAUSTED);
     }
 }
