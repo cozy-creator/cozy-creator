@@ -4,8 +4,8 @@
 //!
 //! What an edit changed is read off its writes as they're made: a box added or gone (its fields), its fields (each as it was and is), a
 //! canvas row, a take discarded, brought back or joined, a rename. A step back puts each back. What isn't as the edit left it any more, as
-//! after a sync, stays as it is, but for a text, a list or a map: the edit's own part is taken out of it, and the rest stays. An edit with
-//! nothing left to take back is passed over. One asked for by its id is refused then, or while a later edit of the same thing stands. A
+//! after a sync, stays as it is; of a list or a map, that's each item or entry by itself, and a text may have other words around it. An edit
+//! with nothing left to take back is passed over. One asked for by its id is refused then, or while a later edit of the same thing stands. A
 //! render is never undone, and nothing here rents or ends a machine.
 //!
 //! An entry is named by its `uid`, the same on every computer. Its `number` only puts the entries in order: two computers that edit apart
@@ -370,10 +370,11 @@ impl<'a> Now<'a> {
                         let now = at.and_then(|at| self.written.boxes[at].get(field)).cloned().unwrap_or_default();
                         let (found, wanted) = way.ends(before, after);
                         if now != *found {
-                            let Some(is) = stepped(&prose, field, found, wanted, &now).filter(|is| *is != now) else {
+                            let is = super::crdt::taken_back(&prose, field, found, wanted, &now);
+                            if is == now {
                                 stayed.push(field.clone());
                                 return false;
-                            };
+                            }
                             (*found, *wanted) = (now, is);
                         }
                         true
@@ -469,23 +470,6 @@ impl<'a> Now<'a> {
     fn told(&self) -> History {
         History { entries: vec![], undo: self.undo_head().map(|entry| entry.uid.clone()), redo: self.redo_head().map(|entry| entry.uid.clone()) }
     }
-}
-
-/// `now` in `field` with the step from `found` to `wanted` made in it, and its other words and items as they are. None for what has no parts.
-fn stepped(prose: &super::crdt::Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Option<Value> {
-    if now == wanted {
-        return None;
-    }
-    // A field that isn't there is an empty one.
-    let none = match now {
-        Value::String(_) => Value::String(String::new()),
-        Value::Array(_) => Value::Array(vec![]),
-        Value::Object(_) => Value::Object(Map::new()),
-        _ => return None,
-    };
-    let or_none = |value: &Value| if value.is_null() { none.clone() } else { value.clone() };
-    let is = super::crdt::together(prose, field, &or_none(found), &or_none(wanted), now)?;
-    Some(if is == none && wanted.is_null() { Value::Null } else { is })
 }
 
 /// The boxes `entry` itself puts back going `way`.

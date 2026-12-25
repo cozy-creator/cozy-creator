@@ -101,7 +101,7 @@ An entry is a native history-map record with a permanent `uid`; `id` is a local 
 The writes record their changes as they're made; the act composes them (consecutive changes of one thing fold, a rename is all its
 own) and writes the entry in the same transaction. A request sharing a `Cozy-Edit` with a standing entry joins it. Undo and redo put each
 change back, all in one transaction: refused part way, nothing moved. What isn't as the entry left it any more stays ("`name`'s `field`
-changed since"), but for a text, a list or a map, where the entry's own part is taken out of what's there. The last 200 entries are kept. History is loaded only from
+changed since"): each item of a list and each entry of a map by itself, and a text unless all of it still stands in one piece. The last 200 entries are kept. History is loaded only from
 the current native CRDT document; physical `.history.json` files are never imported.
 
 ## Keys

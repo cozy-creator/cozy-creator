@@ -1622,27 +1622,48 @@ fn alike(was: &Value, is: &Value) -> bool {
     }
 }
 
-/// `one` and `other`, each made from `from` in `field`, as a merge puts them together. None unless all are prose, lists or maps alike.
-pub(super) fn together(prose: &Prose, field: &str, from: &Value, one: &Value, other: &Value) -> Option<Value> {
-    if from.is_string() && !prose.has(field) {
-        return None;
+/// `now` in `field` with the step from `found` to `wanted` taken where all is still as `found` has it: a whole text, an entry of a map, an item of a
+/// list. What was changed since stays, and so does a text with something new inside it.
+pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
+    let fits = |value: &Value| value.is_null() || alike(value, now);
+    let items = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let named = |item: &Value| item.get("id").or(item.get("ref")).is_some();
+    match (now, found, wanted) {
+        _ if now == found => wanted.clone(),
+        (Value::String(text), Value::String(mine), Value::String(was)) if prose.has(field) => {
+            // In a field that was empty before, another computer can have written the same words. And it can have put back what both took out.
+            let unsure = was.is_empty() || text.find(mine) != text.rfind(mine) || was.contains(mine) && text.contains(was);
+            if unsure { now.clone() } else { text.replace(mine, was).into() }
+        }
+        (Value::Object(held), ..) if fits(found) && fits(wanted) => {
+            let mut is = held.clone();
+            for key in [found, wanted].into_iter().filter_map(Value::as_object).flat_map(serde_json::Map::keys) {
+                let at = |of: &Value| of.get(key).cloned().unwrap_or_default();
+                match taken_back(prose, key, &at(found), &at(wanted), &at(now)) {
+                    Value::Null => is.remove(key),
+                    value => is.insert(key.clone(), value),
+                };
+            }
+            is.into()
+        }
+        (Value::Array(held), ..) if fits(found) && fits(wanted) => {
+            let (found, wanted) = (items(found), items(wanted));
+            let made = same_items(&wanted, &found);
+            let stands = |(item, mine): (&Value, Option<usize>)| match (mine.and_then(|mine| made[mine]), mine.is_some_and(|mine| found[mine] == *item)) {
+                (was, true) => was.map(|was| (Some(was), wanted[was].clone())),
+                (was, false) => Some((was, item.clone())),
+            };
+            let mut is: Vec<_> = held.iter().zip(same_items(&found, held)).filter_map(stands).collect();
+            for (at, item) in wanted.iter().enumerate().filter(|(at, _)| !made.contains(&Some(*at))) {
+                if !is.iter().any(|(was, held)| was.is_none() && (held == item || named(item) && alike(held, item))) {
+                    let after = is.iter().rposition(|(was, _)| was.is_some_and(|was| was < at)).map_or(0, |last| last + 1);
+                    is.insert(after, (Some(at), item.clone()));
+                }
+            }
+            is.into_iter().map(|(_, item)| item).collect()
+        }
+        _ => now.clone(),
     }
-    let kind = |value: &Value| (!value.is_null() && !value.is_boolean() && !value.is_number()).then(|| std::mem::discriminant(value));
-    if kind(from)? != kind(one)? || kind(from)? != kind(other)? {
-        return None;
-    }
-    let merged = || -> Result<Value, Error> {
-        let mut doc = AutoCommit::new().with_actor(ActorId::from([0]));
-        put_node(&mut doc, &ROOT, Prop::from(field), None, from, false, prose)?;
-        doc.commit();
-        let mut theirs = doc.fork().with_actor(ActorId::from([1]));
-        put_node(&mut theirs, &ROOT, Prop::from(field), Some(from), other, false, prose)?;
-        put_node(&mut doc, &ROOT, Prop::from(field), Some(from), one, false, prose)?;
-        doc.merge(&mut theirs).map_err(invalid)?;
-        let (value, object) = doc.get(ROOT, field).map_err(invalid)?.ok_or_else(|| invalid("no merged value"))?;
-        materialize(&doc, &object, value, "", None)
-    };
-    merged().ok()
 }
 
 /// What turns `from` into `to`, in code points: where they first differ, how much of `from` goes, and what comes in its place.

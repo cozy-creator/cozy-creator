@@ -62,6 +62,67 @@ async fn words_that_both_replaced_come_back_from_each() {
     assert_eq!((none, again, all), (&json!("xx"), one, &merged));
 }
 
+/// B writes before and after the words that A changes. A's Undo gives A's old words back in their place, between B's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_puts_words_back_between_another_computers() {
+    for (on_a, merged) in [("a fox on a pier", "at dusk, a fox on a pier, in rain"), ("a blue fox on a pier", "at dusk, a blue fox on a pier, in rain")] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.boxes[0].set("description", json!("a red fox on a pier"));
+        });
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        let on_b = ["at dusk, a red fox on a pier", "at dusk, a red fox on a pier, in rain"].map(|words| json!({"description": words}));
+        // Two more edits before it, so that A's is the next to undo.
+        let on_a = [json!({"seed": 1}), json!({"seed": 2}), json!({"description": on_a})];
+        for (of, edits) in [(&b, &on_b[..]), (&a, &on_a[..])] {
+            for fields in edits {
+                assert_eq!(ask("PATCH", of, "assets/one", json!({"fields": fields})).await.0, 200);
+            }
+        }
+        for of in [&a, &b, &a] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        let words = || names::opened(&a.1).written.boxes[0].get("description").cloned().unwrap();
+        assert_eq!(words(), merged);
+        for (way, right) in [("undo", "at dusk, a red fox on a pier, in rain"), ("redo", merged)] {
+            assert_eq!(ask("POST", &a, &format!("history/{way}"), json!({})).await.0, 200);
+            assert_eq!(words(), right, "{way}");
+        }
+    }
+}
+
+/// What a step from `found` to `wanted` makes of what's there now: all that is still as `found` has it goes back, and nothing else moves.
+#[test]
+fn only_what_is_still_as_it_was_left_goes_back() {
+    use crate::project::crdt::{Prose, taken_back};
+    let tool = json!("qwen-image-2/image");
+    let prose = Prose::of(Some(&tool), None);
+    let lora = |items: &[(&str, f64)]| Value::from_iter(items.iter().map(|(name, strength)| json!({"ref": name, "strength": strength})));
+    for (field, found, wanted, now, right) in [
+        ("description", json!("a fox on a pier"), json!("a red fox on a pier"), json!("at dusk, a fox on a pier, in rain"), json!("at dusk, a red fox on a pier, in rain")),
+        ("description", json!("a blue fox"), json!("a red fox"), json!("at dusk, a blue fox, in rain"), json!("at dusk, a red fox, in rain")),
+        ("description", json!("a fox on a pier"), json!("a red fox on a pier"), json!("a fox on a long pier"), json!("a fox on a long pier")),
+        ("description", json!("ha"), json!("ho"), json!("haha"), json!("haha")),
+        ("description", json!("a photo of a fox"), json!(null), json!("a photo of a harbour"), json!("a photo of a harbour")),
+        ("description", json!("a fox"), json!("a fox!"), json!("at dusk, a fox!"), json!("at dusk, a fox!")),
+        ("description", json!("a fox"), json!(null), json!("a fox at night"), json!("a fox at night")),
+        ("description", json!(null), json!("a fox"), json!("a boat"), json!("a boat")),
+        ("aspect_ratio", json!("4:3"), json!("1:1"), json!("4:3:1"), json!("4:3:1")),
+        ("lora", lora(&[("a", 0.5), ("b", 0.5)]), lora(&[("a", 1.0), ("b", 1.0)]), lora(&[("a", 0.5), ("b", 0.8)]), lora(&[("a", 1.0), ("b", 0.8)])),
+        ("lora", lora(&[("a", 1.0), ("c", 1.0)]), lora(&[("a", 1.0), ("b", 1.0), ("c", 1.0)]), lora(&[("x", 1.0), ("a", 0.8), ("c", 1.0), ("y", 1.0)]), lora(&[("x", 1.0), ("a", 0.8), ("b", 1.0), ("c", 1.0), ("y", 1.0)])),
+        ("lora", lora(&[("a", 1.0), ("b", 1.0)]), json!(null), lora(&[("a", 1.0), ("b", 0.8)]), lora(&[("b", 0.8)])),
+        ("lora", json!([]), lora(&[("a", 1.0)]), lora(&[("a", 0.8)]), lora(&[("a", 0.8)])),
+        ("images", json!(["<a>"]), json!(["<a>", "<a>"]), json!(["<a>", "<b>"]), json!(["<a>", "<a>", "<b>"])),
+        ("images", json!(["<a>", "<b>"]), json!(["<c>", "<d>"]), json!(["<a>", "<e>"]), json!(["<c>", "<e>"])),
+        ("map", json!({"x": 2, "y": 2, "z": 2}), json!({"x": 1, "y": 1}), json!({"x": 2, "y": 3, "z": 2, "of": "B"}), json!({"x": 1, "y": 3, "of": "B"})),
+        ("map", json!({"ref": "a", "strength": 1}), json!({"ref": "b", "strength": 1}), json!({"ref": "a", "strength": 2}), json!({"ref": "a", "strength": 2})),
+    ] {
+        assert_eq!(taken_back(&prose, field, &found, &wanted, &now), right, "{field}: {found} to {wanted}, now {now}");
+    }
+}
+
 const RATIOS: [&str; 5] = ["16:9", "1:1", "4:3", "4:5", "9:16"];
 
 fn loras(refs: &[&str]) -> Value {
@@ -206,7 +267,7 @@ impl Dice {
     }
 }
 
-/// One edit of any kind on `of`, `letter` its own.
+/// One edit of any kind on `of`, `letter` and the three after it its own.
 async fn any_edit(of: &Computer, dice: &mut Dice, letter: char, files: &[String]) {
     let is = names::opened(&of.1);
     let own: Vec<_> = is.written.boxes.iter().filter(|held| held.name != "shelf").collect();
@@ -221,8 +282,13 @@ async fn any_edit(of: &Computer, dice: &mut Dice, letter: char, files: &[String]
     let words: Vec<char> = held.get("description").and_then(Value::as_str).unwrap_or_default().chars().collect();
     let items = held.get("lora").and_then(Value::as_array).cloned().unwrap_or_default();
     let takes: Vec<u32> = is.lock.asset(&held.name).map(|held| held.versions.iter().map(|version| version.number).collect()).unwrap_or_default();
-    match dice.roll(16) {
-        0..=3 => {
+    match dice.roll(18) {
+        // Around all that's there, as one edit.
+        0 => {
+            let [before, after] = [0, 1].map(|n| char::from_u32(letter as u32 + n).unwrap());
+            set("description", json!(format!("{before}{}{after}", words.iter().collect::<String>()))).await;
+        }
+        1..=3 => {
             let mut to = words;
             to.insert(dice.roll(to.len() + 1), letter);
             set("description", json!(to.iter().collect::<String>())).await;
@@ -232,7 +298,7 @@ async fn any_edit(of: &Computer, dice: &mut Dice, letter: char, files: &[String]
             to.remove(dice.roll(to.len()));
             set("description", json!(to.iter().collect::<String>())).await;
         }
-        6 => set("description", json!(format!("{letter} instead"))).await,
+        6 => set("description", json!((letter..).take(4).collect::<String>())).await,
         7 => set("description", Value::Null).await,
         8 => set("seed", json!(dice.roll(4))).await,
         9 => set("aspect_ratio", json!(RATIOS[dice.roll(5)])).await,
@@ -246,18 +312,28 @@ async fn any_edit(of: &Computer, dice: &mut Dice, letter: char, files: &[String]
             to.remove(dice.roll(to.len()));
             set("lora", json!(to)).await;
         }
-        12 => drop(ask("POST", of, &format!("{at}/versions"), json!({"source": files[dice.roll(files.len())]})).await),
-        13 if !takes.is_empty() => drop(ask("DELETE", of, &format!("{at}/versions/{}", takes[dice.roll(takes.len())]), Value::Null).await),
-        14 => drop(ask("DELETE", of, &at, Value::Null).await),
+        kind @ 12..=13 if !items.is_empty() => {
+            let mut to = items;
+            let strength = [0.2, 0.4, 0.6, 0.8][dice.roll(4)];
+            let (first, many) = if kind == 12 { (0, to.len()) } else { (dice.roll(to.len()), 1) };
+            to[first..first + many].iter_mut().for_each(|item| item["strength"] = json!(strength));
+            set("lora", json!(to)).await;
+        }
+        14 => drop(ask("POST", of, &format!("{at}/versions"), json!({"source": files[dice.roll(files.len())]})).await),
+        15 if !takes.is_empty() => drop(ask("DELETE", of, &format!("{at}/versions/{}", takes[dice.roll(takes.len())]), Value::Null).await),
+        16 => drop(ask("DELETE", of, &at, Value::Null).await),
         _ => drop(ask("POST", of, "rename", json!({"from": held.name, "to": format!("name_{}", letter as u32 - 0x4E00)})).await),
     }
 }
 
-/// What an entry brought and took out, as the computer it was made on saw it.
+/// What an entry brought and took out, and each value it changed, as it was and as it left it: as the computer it was made on saw it.
 #[derive(Default)]
 struct Own {
     brought: BTreeSet<String>,
     took: BTreeSet<String>,
+    set: BTreeMap<String, (Value, Value)>,
+    /// The text of each box before.
+    texts: BTreeMap<String, String>,
     /// It deleted a box, and with it all that was in it.
     whole: bool,
 }
@@ -271,16 +347,63 @@ fn cut(seen: &BTreeMap<String, Value>) -> Option<String> {
     seen.values().find(|held| !whole(held)).map(|held| format!("cut: {}", held["fields"]))
 }
 
-/// Undo of one entry brings back only what that entry took out, and takes out only what it brought. With a box that comes back comes what's
-/// in it, but for what an edit that stands took out of it.
+/// Each value that goes back whole or not at all: the numbers and choices of each box, and of each of its list's items.
+fn values(seen: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    let of = |(id, held): (&String, &Value)| {
+        let fields = &held["fields"];
+        let items = fields["lora"].as_array().into_iter().flatten().map(|item| (format!("{id} {}", item["ref"]), item["strength"].clone()));
+        ["seed", "aspect_ratio"].map(|field| (format!("{id} {field}"), fields[field].clone())).into_iter().chain(items).collect::<Vec<_>>()
+    };
+    seen.iter().flat_map(of).collect()
+}
+
+/// The values in both that differ, as they are in `was` and in `is`.
+fn changed(was: &BTreeMap<String, Value>, is: &BTreeMap<String, Value>) -> BTreeMap<String, (Value, Value)> {
+    let is = values(is);
+    values(was).into_iter().filter_map(|(what, old)| is.get(&what).filter(|new| **new != old).cloned().map(|new| (what, (old, new)))).collect()
+}
+
+fn text(held: &Value) -> &str {
+    held["fields"]["description"].as_str().unwrap_or_default()
+}
+
+/// Whether no letter is there twice, as when a merge keeps two versions of one text.
+fn once(text: &str) -> bool {
+    text.chars().collect::<BTreeSet<_>>().len() == text.chars().count()
+}
+
+/// Whether the letters that `one` and `other` share stand in another order. A letter that is there twice has no one place.
+fn reordered(one: &str, other: &str) -> bool {
+    let shared = |of: &str, with: &str| of.chars().filter(|letter| with.contains(*letter)).collect::<String>();
+    let (one, other) = (shared(one, other), shared(other, one));
+    once(&one) && once(&other) && one != other
+}
+
+/// The letters of a box's text and the items of its list without `these`, in order.
+fn rest(held: &Value, these: &BTreeSet<String>) -> (String, Vec<String>) {
+    let other = |letter: &char| !these.contains(&letter.to_string());
+    let items = held["fields"]["lora"].as_array().into_iter().flatten().map(|item| item["ref"].to_string());
+    (text(held).chars().filter(other).collect(), items.filter(|name| name.chars().all(|letter| other(&letter))).collect())
+}
+
+/// Undo of one entry brings back only what that entry took out, and takes out only what it brought. All else stays, in its order. With a box that comes back comes what's
+/// in it, but for what an edit that stands took out of it, unless Undo of another edit has put that back.
 fn wrong_step(entry: &str, (was, is): (&BTreeMap<String, Value>, &BTreeMap<String, Value>), own: &BTreeMap<String, Own>, stands: &BTreeSet<String>) -> Option<String> {
     let none = Own::default();
     let made = own.get(entry).unwrap_or(&none);
-    let taken_out = |piece: &str| own.iter().any(|(by, held)| by != entry && !held.whole && stands.contains(by) && held.took.contains(piece));
+    let took = |piece: &str, standing: bool| own.iter().any(|(by, held)| by != entry && !held.whole && stands.contains(by) == standing && held.took.contains(piece));
+    let taken_out = |piece: &str| took(piece, true) && !took(piece, false);
     let (before, after) = (pieces(was), pieces(is));
     let came: Vec<_> = after.difference(&before).filter(|piece| !made.took.contains(*piece) && (is.len() <= was.len() || taken_out(piece))).collect();
     let lost: Vec<_> = before.difference(&after).filter(|piece| is.len() >= was.len() && !made.brought.contains(*piece)).collect();
-    (!came.is_empty() || !lost.is_empty()).then(|| format!("came {came:?} lost {lost:?}"))
+    let set: Vec<_> = changed(was, is).into_iter().filter(|(what, (old, new))| made.set.get(what) != Some(&(new.clone(), old.clone()))).collect();
+    // What another computer put back already may come a second time where both had replaced it, or where the whole text is there twice. Not where both took it out.
+    let twice = |held: &Value| if made.brought.is_empty() && once(text(held)) { BTreeSet::new() } else { &made.brought | &made.took };
+    let moved: Vec<_> = was.iter().filter_map(|(id, held)| Some((rest(held, &twice(held)), rest(is.get(id)?, &made.took)))).filter(|(old, new)| old != new).collect();
+    let texts = is.iter().filter_map(|(id, held)| Some((made.texts.get(id)?, text(was.get(id)?), text(held))));
+    let place: Vec<_> = texts.filter(|(old, then, new)| reordered(old, new) && !reordered(old, then)).collect();
+    (!came.is_empty() || !lost.is_empty() || !set.is_empty() || !moved.is_empty() || !place.is_empty())
+        .then(|| format!("came {came:?} lost {lost:?} set {set:?} moved {moved:?} place {place:?}"))
 }
 
 /// One project, two or three computers, `seed`'s edits and syncs. What went wrong, if anything did.
@@ -290,7 +413,7 @@ async fn run(seed: u64) -> Vec<String> {
     edit(&f.a, |_, written| {
         written.stamp_vocab();
         written.boxes[0].set("tool", json!("qwen-image-2/image"));
-        written.boxes[0].set("description", json!("start."));
+        written.boxes[0].set("description", json!("\u{4F10}\u{4F11}\u{4F12}\u{4F13}"));
         written.boxes[0].set("seed", json!(9));
         written.boxes[0].set("aspect_ratio", json!(RATIOS[0]));
         written.boxes[0].set("lora", loras(&["x/\u{4F00}", "x/\u{4F01}", "x/\u{4F02}"]));
@@ -312,11 +435,20 @@ async fn run(seed: u64) -> Vec<String> {
         let (was, before) = (seen(of), history(of).await);
         match dice.roll(12) {
             0..=6 => {
-                any_edit(of, &mut dice, char::from_u32(0x4E00 + step).unwrap(), &files).await;
+                any_edit(of, &mut dice, char::from_u32(0x4E00 + 4 * step).unwrap(), &files).await;
                 let (is, now) = (seen(of), history(of).await);
                 if let Some(made) = now.entries.first().filter(|made| before.entries.iter().all(|held| held.id != made.id)) {
                     let (old, new) = (pieces(&was), pieces(&is));
-                    own.insert(made.id.clone(), Own { brought: new.difference(&old).cloned().collect(), took: old.difference(&new).cloned().collect(), whole: is.len() < was.len() });
+                    own.insert(
+                        made.id.clone(),
+                        Own {
+                            brought: new.difference(&old).cloned().collect(),
+                            took: old.difference(&new).cloned().collect(),
+                            set: changed(&was, &is),
+                            texts: was.iter().map(|(id, held)| (id.clone(), text(held).into())).collect(),
+                            whole: is.len() < was.len(),
+                        },
+                    );
                 }
             }
             7 => drop(ask("POST", of, "history/undo", json!({})).await),
@@ -389,9 +521,8 @@ async fn run(seed: u64) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undo_and_redo_after_any_edits_and_syncs() {
     let mut wrong = BTreeMap::new();
-    // Of 256, some that also caught mistakes in this rule's own code: takes that a sync renumbered, a box that was there under another name,
-    // and boxes that both computers deleted.
-    for seed in [22, 64, 86, 142, 151, 164, 193, 195] {
+    // Of 256, some that went wrong with the merge that was here before.
+    for seed in [2, 56, 60, 79, 87, 112, 113, 118] {
         let found = run(seed).await;
         if !found.is_empty() {
             wrong.insert(seed, found);
