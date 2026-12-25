@@ -104,7 +104,7 @@ pub(crate) fn inspect(
     if probe.frame_count.is_some_and(|n| n > MAX_FRAMES as u64) {
         return Err(format!("Use at most {MAX_FRAMES} source frames."));
     }
-    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
 
     // One 48x32 RGB thumbnail per decoded picture. Read one extra to detect overflow
     // even when the container omits or under-reports frame count (under 16 MiB raw).
@@ -112,14 +112,14 @@ pub(crate) fn inspect(
         .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
         .output()
         .map_err(|e| format!("Cannot run ffmpeg: {e}"))?;
-    let chunks = output.stdout.chunks_exact(48 * 32 * 3);
+    let (chunks, remainder) = output.stdout.as_chunks::<{ 48 * 32 * 3 }>();
     if !output.status.success()
         || !(1..=MAX_FRAMES).contains(&chunks.len())
-        || !chunks.remainder().is_empty()
+        || !remainder.is_empty()
     {
         return Err(format!("Expected 1 to {MAX_FRAMES} frames."));
     }
-    let frames: Vec<_> = chunks.collect();
+    let frames: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
     let total_frames =
         u32::try_from(frames.len()).map_err(|_| "Decoded frame count overflow.".to_owned())?;
     let mut times = Mp4Reader::video_frame_times(&path).map_err(|e| e.to_string())?;
@@ -186,8 +186,8 @@ pub(crate) fn inspect(
             return Err(format!("FFmpeg still extraction failed ({status})."));
         }
         for (i, dest) in shots.iter().flat_map(|s| &s.stills).enumerate() {
-            // Linking within the same directory tree avoids overwriting an existing output.
-            fs::hard_link(tmp.path().join(format!("still-{i:03}.png")), dest)
+            // Moving within the same directory tree stays atomic and portable across filesystems.
+            fs::rename(tmp.path().join(format!("still-{i:03}.png")), dest)
                 .map_err(|e| format!("Cannot save {}: {e}", dest.display()))?;
         }
     }

@@ -35,6 +35,9 @@ pub(crate) struct CastSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedBrief {
     pub(crate) instruction: String,
+    /// Mention-redacted copy safe for `cozy run _/qwen4/ask`: `<Edit:...>` -> `[source_video]`,
+    /// `<Character...>` / `<Face:...>` -> `[slot_N]`, with zero `<` or `>` characters.
+    pub(crate) redacted_instruction: String,
     pub(crate) source: Option<SourceRef>,
     pub(crate) slots: Vec<CastSlot>,
 }
@@ -189,19 +192,31 @@ fn parse_character_inner(inner: &str) -> Result<(String, Option<String>, Scope),
     Ok((actor, look, Scope::Full))
 }
 
-/// Extract every `<...>` mention token in `text`, rejecting empty `<>` or unclosed mention-like `<...`.
-fn scan_mentions(text: &str) -> Result<Vec<&str>, String> {
+struct ScannedMention<'a> {
+    start: usize,
+    end: usize,
+    inner: &'a str,
+}
+
+/// Extract every `<...>` mention token with byte offsets in `text`, rejecting empty `<>` or unclosed mention-like `<...`.
+fn scan_mentions(text: &str) -> Result<Vec<ScannedMention<'_>>, String> {
     let mut found = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('<') {
-        let after = &rest[open + 1..];
+    let mut cursor = 0;
+    while let Some(rel_open) = text[cursor..].find('<') {
+        let open = cursor + rel_open;
+        let after = &text[open + 1..];
         match after.find(['<', '>', '\n']) {
             Some(0) if after.as_bytes()[0] == b'>' => {
                 return Err("Empty `<>` mention in brief.".into());
             }
             Some(end) if after.as_bytes()[end] == b'>' => {
-                found.push(&after[..end]);
-                rest = &after[end + 1..];
+                let close = open + 1 + end;
+                found.push(ScannedMention {
+                    start: open,
+                    end: close + 1,
+                    inner: &after[..end],
+                });
+                cursor = close + 1;
             }
             Some(end) => {
                 let fragment = &after[..end];
@@ -212,7 +227,7 @@ fn scan_mentions(text: &str) -> Result<Vec<&str>, String> {
                 {
                     return Err(format!("Unclosed mention `<{fragment}` in brief."));
                 }
-                rest = &after[end..];
+                cursor = open + 1 + end;
             }
             None => {
                 if after
@@ -229,6 +244,10 @@ fn scan_mentions(text: &str) -> Result<Vec<&str>, String> {
     Ok(found)
 }
 
+fn sanitize_literal_segment(segment: &str) -> String {
+    segment.replace('<', "(").replace('>', ")")
+}
+
 /// Parse and strictly validate a natural-language brief containing `<Edit:VideoNode>` (optional)
 /// and 1 to 4 distinct `<Character>` / `<Character.Look>` / `<Face:Character>` / `<Face:Character.Look>` tags.
 pub(crate) fn parse_brief(instruction: &str) -> Result<ParsedBrief, String> {
@@ -240,8 +259,12 @@ pub(crate) fn parse_brief(instruction: &str) -> Result<ParsedBrief, String> {
     let mut source: Option<SourceRef> = None;
     let mut slots: Vec<CastSlot> = Vec::new();
     let mut seen_actors: BTreeMap<String, (Scope, String, String)> = BTreeMap::new();
+    let mut redacted = String::with_capacity(instruction.len());
+    let mut last_end = 0;
 
-    for raw in tokens {
+    for token in tokens {
+        redacted.push_str(&sanitize_literal_segment(&instruction[last_end..token.start]));
+        let raw = token.inner;
         let trimmed = raw.trim();
         if trimmed != raw || trimmed.is_empty() {
             return Err(format!("Malformed mention `<{raw}>`: remove surrounding spaces."));
@@ -254,6 +277,8 @@ pub(crate) fn parse_brief(instruction: &str) -> Result<ParsedBrief, String> {
                 return Err("Specify at most one `<Edit:VideoNode>` source mention.".into());
             }
             source = Some(parsed_src);
+            redacted.push_str("[source_video]");
+            last_end = token.end;
             continue;
         }
         let (character, look, scope) = parse_character_inner(raw)?;
@@ -281,6 +306,8 @@ pub(crate) fn parse_brief(instruction: &str) -> Result<ParsedBrief, String> {
         let tag = format_character_tag(&character, look.as_deref(), scope);
         seen_actors.insert(actor_key, (scope, look_key, tag.clone()));
         let id = slot_id(slots.len());
+        redacted.push_str(&format!("[{id}]"));
+        last_end = token.end;
         slots.push(CastSlot {
             id,
             character,
@@ -289,6 +316,7 @@ pub(crate) fn parse_brief(instruction: &str) -> Result<ParsedBrief, String> {
             tag,
         });
     }
+    redacted.push_str(&sanitize_literal_segment(&instruction[last_end..]));
 
     if let Some(src) = &source {
         let src_key = name_key(&src.node);
@@ -309,6 +337,7 @@ pub(crate) fn parse_brief(instruction: &str) -> Result<ParsedBrief, String> {
 
     Ok(ParsedBrief {
         instruction: instruction.to_owned(),
+        redacted_instruction: redacted,
         source,
         slots,
     })

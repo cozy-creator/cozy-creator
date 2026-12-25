@@ -69,8 +69,9 @@ struct ResolvedSource {
 fn validate_machine(raw: &str) -> Result<String, String> {
     // The CLI folds machine names before submission. Verify the same spelling on return.
     let on = raw.to_ascii_lowercase();
-    if on.trim().is_empty()
-        || on.trim() != on
+    if on.is_empty()
+        || on.starts_with('-')
+        || on.chars().any(char::is_whitespace)
         || on.contains([',', ':'])
         || matches!(on.as_str(), "any" | "new")
     {
@@ -112,7 +113,7 @@ fn run_qwen4_ask(
         .stdout
         .split(|&b| b == b'\n')
         .rev()
-        .find(|s| !s.is_empty())
+        .find(|s| !s.trim_ascii().is_empty())
         .and_then(|line| serde_json::from_slice::<Value>(line).ok())
         .ok_or_else(|| {
             format!(
@@ -163,33 +164,23 @@ fn resolve_source(
     if let Some(path) = local_video {
         let local_sha = sha256_file(path)?;
         if let Some(node_ref) = declared_node.as_ref().or(apply_target) {
-            if apply_target.is_some() {
-                let resolved = fetch_video_node(&node_ref.node, node_ref.version)?;
-                if resolved.sha256 != local_sha {
-                    return Err(format!(
-                        "Local file {} ({local_sha}) does not match pinned take {} of `{}` ({}).",
-                        path.display(),
-                        resolved.take_number,
-                        resolved.canonical_name,
-                        resolved.sha256
-                    ));
-                }
-                return Ok(ResolvedSource {
-                    path: path.to_path_buf(),
-                    sha256: resolved.sha256,
-                    take_id: resolved.take_id,
-                    node: Some(resolved.canonical_name),
-                    take_number: Some(resolved.take_number),
-                    node_rev: Some(resolved.rev),
-                });
+            let resolved = fetch_video_node(&node_ref.node, node_ref.version)?;
+            if resolved.sha256 != local_sha {
+                return Err(format!(
+                    "Local file {} ({local_sha}) does not match pinned take {} of `{}` ({}).",
+                    path.display(),
+                    resolved.take_number,
+                    resolved.canonical_name,
+                    resolved.sha256
+                ));
             }
             return Ok(ResolvedSource {
                 path: path.to_path_buf(),
-                sha256: local_sha,
-                take_id: None,
-                node: Some(node_ref.node.clone()),
-                take_number: node_ref.version,
-                node_rev: None,
+                sha256: resolved.sha256,
+                take_id: resolved.take_id,
+                node: Some(resolved.canonical_name),
+                take_number: Some(resolved.take_number),
+                node_rev: Some(resolved.rev),
             });
         }
         return Ok(ResolvedSource {
@@ -221,6 +212,25 @@ fn resolve_source(
         take_number: Some(resolved.take_number),
         node_rev: Some(resolved.rev),
     })
+}
+
+fn build_applied_next_commands(canonical_target: &str, planned: &plan::TimelinePlan) -> Vec<String> {
+    let mut cmds = vec![format!("cozy get {canonical_target}")];
+    let is_24fps = u64::from(planned.video_timeline.fps.num)
+        == u64::from(planned.video_timeline.fps.den) * 24;
+    if !planned.has_unresolved_review_shots
+        && let [span] = planned.video_timeline.generate.as_slice()
+        && !span.prompt.trim().is_empty()
+        && is_24fps
+        && (120..=360).contains(&(span.end.saturating_sub(span.start)))
+    {
+        cmds.push(format!("cozy plan {canonical_target}"));
+        cmds.push(format!(
+            "cozy render {canonical_target} --video-span {} --on <machine>",
+            span.id
+        ));
+    }
+    cmds
 }
 
 fn run(args: Args) -> Result<Value, String> {
@@ -264,6 +274,19 @@ fn run(args: Args) -> Result<Value, String> {
         video_node_ref.as_ref(),
         apply_target_ref.as_ref(),
     )?;
+
+    // Validate `--apply <TargetNode>` before incurring any FFmpeg work or paid Qwen4 calls.
+    let validated_apply_target = if let Some(target_ref) = apply_target_ref {
+        let pair = match (&source.node, &source.node_rev) {
+            (Some(src_name), Some(src_rev)) if name_key(src_name) == name_key(&target_ref.node) => {
+                (src_name.clone(), src_rev.clone())
+            }
+            _ => fetch_target_video_node_rev(&target_ref.node)?,
+        };
+        Some(pair)
+    } else {
+        None
+    };
 
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let media = cuts::inspect(&source.path, dir.path(), !args.cuts_only)?;
@@ -384,29 +407,9 @@ fn run(args: Args) -> Result<Value, String> {
         reports,
     )?;
 
-    let applied = if let Some(target_ref) = apply_target_ref {
-        let (canonical_target, target_rev) = match (&source.node, &source.node_rev) {
-            (Some(src_name), Some(src_rev)) if name_key(src_name) == name_key(&target_ref.node) => {
-                (src_name.clone(), src_rev.clone())
-            }
-            _ => fetch_target_video_node_rev(&target_ref.node)?,
-        };
+    let applied = if let Some((canonical_target, target_rev)) = validated_apply_target {
         let receipt = apply_timeline_draft(&canonical_target, &target_rev, &planned.video_timeline)?;
-        let next_cmds: Vec<String> = std::iter::once(format!("cozy plan {canonical_target}"))
-            .chain(
-                planned
-                    .video_timeline
-                    .generate
-                    .iter()
-                    .filter(|s| !s.prompt.trim().is_empty())
-                    .map(|s| {
-                        format!(
-                            "cozy render {canonical_target} --video-span {} --on <machine>",
-                            s.id
-                        )
-                    }),
-            )
-            .collect();
+        let next_cmds = build_applied_next_commands(&canonical_target, &planned);
         Some(json!({
             "node": canonical_target,
             "applied": true,
@@ -1034,5 +1037,186 @@ mod tests {
         );
         assert!(cuts::reduce_rate(0, 1).is_err());
         assert!(cuts::reduce_rate(24, 0).is_err());
+
+        assert_eq!(validate_machine("Brioche").unwrap(), "brioche");
+        for bad_machine in ["", "-x", "--help", "gpu 1", "gpu\t1", "any", "new", "a,b", "a:b"] {
+            assert!(
+                validate_machine(bad_machine).is_err(),
+                "expected machine error for {bad_machine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn brief_extraction_request_strips_all_angle_brackets_for_qwen4_binder() {
+        let parsed = parse_brief(
+            "<Edit:Video1> replace the woman with sunglasses with <Character1> and the blue-haired woman with <Face:Character2.Winter>, keeping her outfit (under < 5s).",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.redacted_instruction,
+            "[source_video] replace the woman with sunglasses with [slot_1] and the blue-haired woman with [slot_2], keeping her outfit (under ( 5s)."
+        );
+
+        let (payload, schema) = brief_extraction_request(&parsed);
+        assert_eq!(payload["slots"]["slot_1"], json!({ "scope": "full" }));
+        assert_eq!(payload["slots"]["slot_2"], json!({ "scope": "face_only" }));
+        assert!(payload["slots"]["slot_1"].get("tag").is_none());
+        assert!(payload["slots"]["slot_2"].get("tag").is_none());
+
+        for wire in [
+            payload.to_string(),
+            schema.to_string(),
+            include_str!("brief_extract.txt").to_owned(),
+            include_str!("evidence.txt").to_owned(),
+        ] {
+            assert!(
+                !wire.contains(['<', '>']),
+                "found angle bracket in Qwen4 request surface: {wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn hardening_invariants_notes_contradictory_absent_non24fps_and_next_cmds() {
+        let parsed =
+            parse_brief("<Edit:Video1> replace the woman with sunglasses with <Character1>.")
+                .unwrap();
+
+        // Brief notes containing `<...>` are sanitized and preserved, never silently dropped.
+        let validated = validate_brief_extraction(
+            &parsed.slots,
+            json!({
+                "slots": {
+                    "slot_1": {
+                        "source_cue": "woman with sunglasses",
+                        "exceptions": "",
+                        "ambiguous": false
+                    }
+                },
+                "global_edit": "moody rain",
+                "notes": "Verify <Character1> continuity across cuts"
+            }),
+        )
+        .unwrap();
+        assert!(
+            validated
+                .review_notes
+                .iter()
+                .any(|n| n == "Brief note: Verify Character1 continuity across cuts")
+        );
+
+        let shots = three_shots_24fps();
+
+        // Contradictory `"absent"` row carrying non-empty visible_cue/action must flag Review.
+        let contradictory = build_timeline_plan(
+            Rate { num: 24, den: 1 },
+            144,
+            SAMPLE_SHA.into(),
+            None,
+            &validated,
+            &shots[..1],
+            vec![(
+                None,
+                Some(json!({
+                    "performers": {
+                        "slot_1": {
+                            "status": "absent",
+                            "visible_cue": "woman in sunglasses",
+                            "action": ""
+                        }
+                    },
+                    "scene": "Street"
+                })),
+            )],
+        )
+        .unwrap();
+        assert!(contradictory.has_unresolved_review_shots);
+        assert_eq!(contradictory.shots[0].proposal, Proposal::Review);
+        assert_eq!(contradictory.video_timeline.generate[0].id, "shot-1-review");
+        assert!(contradictory.video_timeline.generate[0].prompt.is_empty());
+        assert_eq!(
+            build_applied_next_commands("Video1", &contradictory),
+            vec!["cozy get Video1"]
+        );
+
+        // Global edit with absent actors records provisional sampled-absence warning,
+        // non-24fps warning is emitted ONCE at timeline level, and multi-span timelines
+        // surface the single-span limit and omit `cozy render` from `applied.next`.
+        let absent = json!({
+            "performers": {
+                "slot_1": { "status": "absent", "visible_cue": "", "action": "" }
+            },
+            "scene": "Empty street"
+        });
+        let multi_30fps = build_timeline_plan(
+            Rate { num: 30, den: 1 },
+            432,
+            SAMPLE_SHA.into(),
+            None,
+            &validated,
+            &shots,
+            vec![
+                (None, Some(absent.clone())),
+                (None, Some(absent.clone())),
+                (None, Some(absent)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(multi_30fps.video_timeline.generate.len(), 3);
+        assert!(
+            multi_30fps.shots[0]
+                .review_warnings
+                .iter()
+                .any(|w| w.contains("provisional"))
+        );
+        let non24_count = multi_30fps
+            .review_notes
+            .iter()
+            .filter(|n| n.contains("30/1 fps"))
+            .count();
+        assert_eq!(non24_count, 1);
+        assert!(
+            multi_30fps
+                .review_notes
+                .iter()
+                .any(|n| n.contains("single-interval H3 executor"))
+        );
+        assert_eq!(
+            build_applied_next_commands("Video1", &multi_30fps),
+            vec!["cozy get Video1"]
+        );
+
+        // Single clean 24fps span (144 frames in 120..=360) emits get + plan + render.
+        let single_ok = build_timeline_plan(
+            Rate { num: 24, den: 1 },
+            144,
+            SAMPLE_SHA.into(),
+            None,
+            &validated,
+            &shots[..1],
+            vec![(
+                None,
+                Some(json!({
+                    "performers": {
+                        "slot_1": {
+                            "status": "seen",
+                            "visible_cue": "woman in dark sunglasses",
+                            "action": "walks across street"
+                        }
+                    },
+                    "scene": "Sunny sidewalk"
+                })),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            build_applied_next_commands("Video1", &single_ok),
+            vec![
+                "cozy get Video1",
+                "cozy plan Video1",
+                "cozy render Video1 --video-span shot-1 --on <machine>",
+            ]
+        );
     }
 }

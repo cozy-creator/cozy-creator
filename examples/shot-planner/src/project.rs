@@ -172,7 +172,7 @@ pub(crate) fn fetch_video_node(
     version: Option<u32>,
 ) -> Result<ResolvedVideoNode, String> {
     let output = Command::new("cozy")
-        .args(["get", node_name, "--takes", "--json"])
+        .args(["get", "--takes", "--json", "--", node_name])
         .output()
         .map_err(|e| format!("Could not run `cozy get`: {e}"))?;
     if !output.status.success() {
@@ -197,7 +197,7 @@ pub(crate) fn fetch_video_node(
 /// a different video node than the source clip.
 pub(crate) fn fetch_target_video_node_rev(node_name: &str) -> Result<(String, String), String> {
     let output = Command::new("cozy")
-        .args(["get", node_name, "--json"])
+        .args(["get", "--json", "--", node_name])
         .output()
         .map_err(|e| format!("Could not run `cozy get`: {e}"))?;
     if !output.status.success() {
@@ -268,10 +268,11 @@ pub(crate) fn apply_timeline_draft(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not run `cozy apply`: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&bytes)
-            .map_err(|e| format!("Failed writing to `cozy apply` stdin: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(&bytes)
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(format!("Failed writing to `cozy apply` stdin: {e}"));
     }
     let output = child
         .wait_with_output()

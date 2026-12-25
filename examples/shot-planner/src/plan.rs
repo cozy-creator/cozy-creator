@@ -130,6 +130,8 @@ struct ShotReport {
 }
 
 /// Build `(prompt_payload, json_schema)` for structured brief extraction via `_/qwen4/ask`.
+/// Uses the mention-redacted instruction (`[source_video]`, `[slot_N]`) and omits raw `<...>`
+/// tags so Calcifer's prompt binder never sees Character/Edit mentions on a text-only Qwen4 call.
 pub(crate) fn brief_extraction_request(brief: &ParsedBrief) -> (Value, Value) {
     let mut locked_slots = json!({});
     let mut slot_schemas = json!({});
@@ -137,7 +139,6 @@ pub(crate) fn brief_extraction_request(brief: &ParsedBrief) -> (Value, Value) {
 
     for slot in &brief.slots {
         locked_slots[slot.id.as_str()] = json!({
-            "tag": slot.tag,
             "scope": slot.scope,
         });
         slot_schemas[slot.id.as_str()] = json!({
@@ -154,7 +155,7 @@ pub(crate) fn brief_extraction_request(brief: &ParsedBrief) -> (Value, Value) {
     }
 
     let payload = json!({
-        "instruction": brief.instruction,
+        "instruction": brief.redacted_instruction,
         "slots": locked_slots,
     });
     let schema = json!({
@@ -192,9 +193,9 @@ pub(crate) fn validate_brief_extraction(
     }
     let global_edit = (!global_edit_raw.is_empty()).then_some(global_edit_raw);
 
-    let notes_raw = collapse_ws(&parsed.notes);
-    if !notes_raw.is_empty() && !notes_raw.contains(['<', '>']) {
-        review_notes.push(format!("Brief note: {notes_raw}"));
+    let notes_clean = collapse_ws(&parsed.notes.replace(['<', '>'], ""));
+    if !notes_clean.is_empty() {
+        review_notes.push(format!("Brief note: {notes_clean}"));
     }
 
     let mut roles = Vec::with_capacity(slots.len());
@@ -584,7 +585,21 @@ fn evaluate_shot(
                 }
                 visible.push((role, action_clean));
             }
-            "absent" => {}
+            "absent" => {
+                if !cue_clean.is_empty() || !action_clean.is_empty() {
+                    uncertain = true;
+                    if !cue_clean.is_empty() {
+                        obs.visible_cue = Some(cue_clean);
+                    }
+                    if !action_clean.is_empty() {
+                        obs.action = Some(action_clean);
+                    }
+                    review_warnings.push(format!(
+                        "Shot {}: performer {} ({}) was marked absent but included non-empty visible_cue/action; review required.",
+                        shot.shot, role.slot.id, role.slot.tag
+                    ));
+                }
+            }
             "ambiguous" => {
                 uncertain = true;
                 review_warnings.push(format!(
@@ -691,6 +706,16 @@ fn evaluate_shot(
         ));
     }
 
+    if visible.is_empty() && !brief.roles.is_empty() {
+        review_warnings.push(format!(
+            "Shot {} [{}, {}) detected no named performer in {} sampled frame(s) (applying global edit only); sampled absence is provisional — review clip for brief entrances before rendering.",
+            shot.shot,
+            shot.first,
+            shot.end,
+            shot.sample_frames.len()
+        ));
+    }
+
     let span_frames = shot.end - shot.first;
     let is_24fps = u64::from(fps.num) == u64::from(fps.den) * 24;
     if is_24fps && !(120..=360).contains(&span_frames) {
@@ -698,11 +723,6 @@ fn evaluate_shot(
             "Shot {} is {span_frames} frames ({:.2}s); single-interval H3 edit currently accepts 5–15 s (120–360 frames) at 24 fps.",
             shot.shot,
             shot.end_s - shot.start_s
-        ));
-    } else if !is_24fps {
-        review_warnings.push(format!(
-            "Source frame rate is {}/{} fps; H3 timeline execution currently requires 24 fps.",
-            fps.num, fps.den
         ));
     }
 
@@ -767,6 +787,19 @@ pub(crate) fn build_timeline_plan(
             generate.push(span);
         }
         decisions.push(decision);
+    }
+
+    if !generate.is_empty() && u64::from(fps.num) != u64::from(fps.den) * 24 {
+        review_notes.push(format!(
+            "Source frame rate is {}/{} fps; H3 timeline execution currently requires 24 fps.",
+            fps.num, fps.den
+        ));
+    }
+    if generate.len() > 1 {
+        review_notes.push(format!(
+            "Timeline contains {} Generate spans; Calcifer's current single-interval H3 executor (`cozy render <Video> --video-span <id>`) supports 1 span of 5–15 s (120–360 frames) at 24 fps at a time. Review or isolate one span before rendering.",
+            generate.len()
+        ));
     }
 
     let video_timeline = Timeline {

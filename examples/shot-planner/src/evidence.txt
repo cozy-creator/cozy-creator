@@ -6,4 +6,4 @@ For a unique match use `seen`. Give a short `visible_cue` distinguishing the ORI
 
 For `scene`, give one concise factual sentence describing the shot's framing, setting, lighting, and visible camera motion (including notable bystanders or background details to preserve).
 
-Do not invent names, offscreen events, or exact times. Never use angle brackets `<` or `>` anywhere in your JSON values. State only what is visible.
+Do not invent names, offscreen events, or exact times. Never use angle brackets (less-than or greater-than signs) anywhere in your JSON values. State only what is visible.

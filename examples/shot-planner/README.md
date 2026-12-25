@@ -42,4 +42,4 @@ Add `--global-edit '...'` for a video-wide style/background/lighting edit that a
 - **`review`**: emitted as an empty-prompt draft span (`shot-N-review`, `prompt: ""`) so it is visible on the timeline, passes `Timeline::validate()`, and is blocked by `Timeline::plan()` from silently skipping or executing until the editor edits or deletes it.
 - Mixed-scope shots (full + `Face:` in the same shot) keep both assignments intact and record an explicit review warning.
 
-After inspecting or editing the draft in Canvas or YAML, preview and render individual spans explicitly via `cozy plan <VideoNode>` and `cozy render <VideoNode> --video-span <span-id> --on <machine>`.
+After inspecting or editing the draft in Canvas or with `cozy get <VideoNode>`, preview and render an approved span explicitly via `cozy plan <VideoNode>` and `cozy render <VideoNode> --video-span <span-id> --on <machine>`. Calcifer's current single-interval H3 executor renders one 5–15 s (120–360 frames) span at 24 fps at a time; multi-span drafts should be reviewed or isolated in Canvas/YAML before rendering.
