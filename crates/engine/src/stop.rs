@@ -75,11 +75,13 @@ impl Stop {
             notified.await;
         }
     }
-    /// What `work` answers; none once stopped.
+    /// What `work` answers; none once stopped, also when the answer is there at the same moment. For work that a stop may cut
+    /// short anywhere: what it has done by then is found again by whoever asks next.
     pub(crate) async fn unless<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
         tokio::select! {
-            answer = work => Some(answer),
+            biased;
             () = self.cancelled() => None,
+            answer = work => Some(answer),
         }
     }
     /// `wake` runs on a cancel while the returned guard lives: a wait on another condition (a condvar of its own) looks at
@@ -93,5 +95,20 @@ impl Stop {
     /// The flag and its wake, as TensorFS's import takes them (`tensorfs::import::Access`): it waits on them, not a timer.
     pub(crate) fn flag(&self) -> (Arc<AtomicBool>, Arc<tokio::sync::Notify>) {
         (self.0.cancelled.clone(), self.0.notify.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_goes_before_an_answer_of_the_same_moment() {
+        let stop = Stop::default();
+        assert_eq!(stop.unless(async { 1 }).await, Some(1));
+        stop.cancel();
+        for _ in 0..64 {
+            assert_eq!(stop.unless(async { 1 }).await, None);
+        }
     }
 }
