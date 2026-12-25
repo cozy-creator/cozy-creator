@@ -1182,6 +1182,12 @@ fn a_model_is_never_taken_for_one_it_resembles() {
     ];
     let qwen3 = [&llama[..], &["self_attn.k_norm", "self_attn.q_norm"]].concat();
     let gemma = [&qwen3[..], &["pre_feedforward_layernorm", "post_feedforward_layernorm"]].concat();
+    let dense = |n: &&str| !n.starts_with("mlp.");
+    let with = |names: &[&'static str], experts: &[&'static str]| [&names.iter().copied().filter(dense).collect::<Vec<_>>()[..], experts].concat();
+    let banks = with(&qwen3, &["mlp.gate", "mlp.experts.gate_up_proj", "mlp.experts.down_proj"]);
+    let each = with(&qwen3, &["mlp.gate", "mlp.experts.0.down_proj", "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj"]);
+    let gemma_experts = [&gemma[..], &["experts.gate_up_proj", "experts.down_proj", "router.proj"]].concat();
+    let gguf = ["attn_q", "ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].map(|n| format!("blk.0.{n}.weight"));
     let heads = ["x_embedder.proj1.weight", "t_embedder1.mlp.0.weight", "final_layer2.linear.weight"].map(str::to_owned);
     let hidream = [block("model.language_model.", &qwen3), heads.map(|k| format!("model.{k}")).to_vec()].concat();
     let lokr = ["blocks.0.attn.gate.lokr_w1", "blocks.0.attn.gate.lokr_w2"].map(str::to_owned).to_vec();
@@ -1192,6 +1198,14 @@ fn a_model_is_never_taken_for_one_it_resembles() {
         ("a declared model with Qwen3's names", "ToyForCausalLM", "toy", block("model.", &qwen3), None),
         ("a Qwen3 classifier", "Qwen3ForSequenceClassification", "qwen3", block("model.", &qwen3), None),
         ("Gemma 4", "Gemma4ForConditionalGeneration", "gemma4", block("model.language_model.", &gemma), Some("cozy.gemma4.lm/1")),
+        // A mixture of experts, whatever it declares.
+        ("Gemma 4 26B-A4B", "Gemma4ForConditionalGeneration", "gemma4", block("model.language_model.", &gemma_experts), Some("cozy.gemma4_moe.lm/1")),
+        ("Qwen3 30B-A3B", "Qwen3MoeForCausalLM", "qwen3_moe", block("model.", &each), Some("cozy.qwen3_moe.lm/1")),
+        ("Qwen3-VL 30B-A3B", "Qwen3VLMoeForConditionalGeneration", "qwen3_vl_moe", block("model.language_model.", &banks), Some("cozy.qwen3_vl_moe.lm/1")),
+        ("Qwen3.6 35B-A3B", "Qwen3_5MoeForConditionalGeneration", "qwen3_5_moe", block("model.language_model.", &banks), Some("cozy.qwen3_5_moe.lm/1")),
+        ("its GGUF", "", "qwen35moe", gguf.to_vec(), Some("cozy.qwen3_5_moe.lm/1")),
+        ("Qwen3.6 27B", "Qwen3_5ForConditionalGeneration", "qwen3_5", block("model.language_model.", &qwen3), Some(COZY_ARCH_QWEN3_5_LM)),
+        ("Qwen4, which has no plain model", "Qwen4MoeForConditionalGeneration", "qwen4_moe", block("model.language_model.", &banks), Some(COZY_ARCH_QWEN4_LM)),
         ("Qwen2.5-VL", "Qwen2_5_VLForConditionalGeneration", "qwen2_5_vl", block("model.", &llama), Some("cozy.qwen2_5_vl.lm/1")),
         ("HiDream-O1", "Qwen3VLForConditionalGeneration", "qwen3_vl", hidream, Some(COZY_ARCH_HIDREAM_O1)),
         ("a LoKr", "", "", lokr, Some(COZY_ARCH_LOKR)),

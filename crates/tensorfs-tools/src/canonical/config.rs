@@ -13,7 +13,7 @@ pub(crate) fn synthesize_config_for_arch(
     comp: &Component,
     effective_cfg: &Config,
 ) -> Result<Config> {
-    match arch {
+    match detect::without_experts(arch) {
         COZY_ARCH_FLUX3_KLEIN_DIT => Ok(synth_flux3_klein_config(comp)),
         COZY_ARCH_QWEN_IMAGE_2_DIT => Ok(synth_qwen_image_2_config(comp, effective_cfg)),
         COZY_ARCH_MINIMAX_H3_DIT => Ok(synth_minimax_h3_dit_config(comp, false)),
@@ -1506,18 +1506,14 @@ pub(super) fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -
         .unwrap_or_else(|| !shapes.contains_key("output.weight"));
     let num_experts = cfg_u64(text_cfg, &["num_experts"]).or_else(|| gguf_u64("expert_count"));
 
-    let model_type = match arch {
+    let without = detect::without_experts(arch);
+    let model_type = match without {
         COZY_ARCH_QWEN4_LM => "qwen4",
-        COZY_ARCH_QWEN3_5_LM => {
-            if num_experts.is_some() {
-                "qwen3_5_moe"
-            } else {
-                "qwen3_5"
-            }
-        }
+        COZY_ARCH_QWEN3_5_LM => "qwen3_5",
         COZY_ARCH_QWEN3_VL_LM => "qwen3_vl",
         _ => "qwen3",
     };
+    let model_type = if without == arch { model_type.to_owned() } else { format!("{model_type}_moe") };
 
     let mut out = Config::new();
     out.insert("cozy_canonical".into(), json!(true));
