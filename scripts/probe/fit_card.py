@@ -7,7 +7,7 @@ script(T / "nvidia-smi", 'case "$*" in *"-l 1"*) while :; do echo "now, 1234, 50
 subprocess.run(["sudo", "install", "-m755", T / "nvidia-smi", "/usr/local/bin/nvidia-smi"], check=True)
 # A rental has no systemd, whose service would end with each login here.
 script(T / "systemctl", "exit 1\n"); subprocess.run(["sudo", "install", "-m755", T / "systemctl", "/usr/local/bin/systemctl"], check=True)
-subprocess.run(["sudo", "bash", "-c", "mkdir -p /usr/local/lib/cozy/strassen && touch /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so && echo x > /usr/local/lib/cozy/strassen/other.so"], check=True)
+subprocess.run(["sudo", "bash", "-c", "mkdir -p /usr/local/lib/cozy/strassen /opt/joint/joint/lib/cozy/strassen && touch /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so && cd /opt/joint/joint/lib/cozy/strassen && touch libstrassen_kernels_sm120.so libcudnn_engines_tensor_ir.so.9 && echo x > other.so"], check=True)
 builds = (here / "builds.txt").read_text().replace(" run 0 ", f" run {run} "); (here / "builds.txt").write_text(builds); say(builds)
 (here / "models.txt").write_text("9b journeys/small/ask\nqwen4 journeys/small/ask\n")
 # The stand-in's package, put where the script asks for one before it installs models.

@@ -19,11 +19,14 @@ signed() { curl -sS -o /dev/null -w '%{redirect_url}' -H "Accept: $2" -K - "$1" 
 run() { signed "https://api.github.com/repos/$R/actions/artifacts/$(gh api "repos/$R/actions/runs/$1/artifacts?per_page=100" --jq "[.artifacts[]|select(.name==\"$2\" and .expired==false)][0].id")/zip" application/json; }
 asset() { signed "$(gh api "repos/$R/releases/tags/$1" --jq ".assets[]|select(.name==\"$2\").url")" application/octet-stream; }
 setup() {
-    local t; t=$(mktemp); { echo 'set -euo pipefail; F=/opt/fit; D=$(mktemp -d); S=/usr/local/lib/cozy/strassen; mkdir -p $F'
+    local t; t=$(mktemp); { echo 'set -euo pipefail; F=/opt/fit; D=$(mktemp -d); mkdir -p $F'
         echo 'id fit >/dev/null 2>&1 || useradd -m -s /bin/bash fit'
         grep -v '^#' builds.txt | while read -r name kind from what; do u=$("$kind" "$from" "$what"); case $u in https://*) echo "curl -fsS --retry 3 -o \$D/$name.zip '$u' &";; *) echo "no link for $name" >&2; exit 1;; esac; done
         echo 'wait'
         cat <<'S'
+# All of cuDNN has to be there (cr-538): from the others' package if the image has an older one.
+for S in /usr/local/lib/cozy/strassen /opt/joint/lib/cozy/strassen /opt/joint/*/lib/cozy/strassen ""; do [ ! -e "$S/libcudnn_engines_tensor_ir.so.9" ] || break; done
+[ -n "$S" ] || { echo "no folder with all of cuDNN"; exit 1; }; echo "libraries from $S"
 for arm in head base; do
     rm -rf $F/$arm; mkdir -p $F/$arm/bin $F/$arm/lib/cozy; python3 -I -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" $D/$arm.zip $F/$arm/bin; chmod 755 $F/$arm/bin/*
     cp -al $S $F/$arm/lib/cozy/; rm -f $F/$arm/lib/cozy/strassen/libstrassen_kernels_sm120.so; install -m755 $D/kernels.zip $F/$arm/lib/cozy/strassen/libstrassen_kernels_sm120.so
