@@ -1524,7 +1524,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: undefined, viewed: undefined, continuing: undefined, continuingFps: undefined },
+            ui: { ...cur.ui, hereWords: undefined, timelineOpen: undefined, viewed: undefined, continuing: undefined, continuingFps: undefined },
           }))
         } else {
           this.notify(key)
@@ -3586,7 +3586,7 @@ export class CanvasStore {
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(wasPreview ? { characterPreview: undefined } : {}),
-      ...(backToDraft ? { hereWords: true } : {}),
+      ...(backToDraft ? { hereWords: true, timelineOpen: undefined } : {}),
       ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {

@@ -284,6 +284,8 @@ const CardBody = memo(function CardBody({
     inspectedTakeEligible,
   )
 
+  const timelineKey = `${name}:${showing ?? ""}:${shownSha ?? ""}:${view?.ui.timelineOpen ? 1 : 0}`
+
   useEffect(() => {
     if (showing !== undefined && unseen?.includes(showing)) store.markSeen(name, showing)
   }, [store, name, showing, unseen])
@@ -293,6 +295,9 @@ const CardBody = memo(function CardBody({
   useEffect(() => {
     setCropping(false)
   }, [name, showing, shownSha])
+  useEffect(() => {
+    setSourcePreviewFor(null)
+  }, [timelineKey])
 
   if (!view) return null
 
@@ -325,7 +330,6 @@ const CardBody = memo(function CardBody({
     hasRefs: focusRefs.length > 0,
   })
 
-  const timelineKey = `${name}:${showing ?? ""}:${shownSha ?? ""}:${view.ui.timelineOpen ? 1 : 0}`
   const inspectSource = sourcePreviewFor === timelineKey
   const setInspectSource = (open: boolean) => setSourcePreviewFor(open ? timelineKey : null)
   const timeline = videoView(view, vm.plays, inspectSource)

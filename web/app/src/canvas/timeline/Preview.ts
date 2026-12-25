@@ -294,9 +294,11 @@ export class Preview {
         video.videoHeight > 0,
     )
     const frozen = this.still
+    const kept = this.kept.get()
     const hasStill = Boolean(
       frozen &&
-        this.kept.get()?.path === place.clip.path &&
+        kept?.path === place.clip.path &&
+        (isStill(place.clip) || Math.abs(kept.at - timeOf(place, this.frame.get(), this.fps)) <= 1.5 / this.fps) &&
         frozen.width > 0 &&
         frozen.height > 0,
     )

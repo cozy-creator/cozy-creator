@@ -509,10 +509,14 @@ function Frames({
         onChange={(e) => setText(e.currentTarget.value)}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
+            e.preventDefault()
+            e.stopPropagation()
             canceled.current = true
             setText(String(value))
             e.currentTarget.blur()
           } else if (e.key === "Enter") {
+            e.preventDefault()
+            e.stopPropagation()
             e.currentTarget.blur()
           }
         }}
