@@ -37,7 +37,7 @@ use strassen::exec::{
 };
 use strassen::prelude::{DType, HostImage, RationalFps, TensorDesc, VideoSpec};
 use strassen::tokenizer::Tokenizer;
-use strassen_media::image::decode_image_file_rgba;
+use strassen_media::image::{decode_image_file_rgba, probe_file};
 use strassen_media::mux::Mp4Reader;
 use strassen_media::resize::fit_resize_rgba8_lanczos;
 
@@ -183,8 +183,21 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
     }
 }
 
-/// How many staged pictures are decoded side by side: each holds a whole photo's pixels.
+/// How many staged pictures are decoded side by side, and their pixels in all: each pixel takes up to 8 bytes meanwhile.
 const PICTURES_AT_ONCE: usize = 4;
+const PIXELS_AT_ONCE: u64 = 50_000_000;
+
+/// How many of `images`, from the first, are decoded side by side. Always one: a picture too large, or of no known size, goes alone.
+fn side_by_side(images: &[&StagedMediaRegistration]) -> usize {
+    let mut room = PIXELS_AT_ONCE;
+    let fit = images.iter().take(PICTURES_AT_ONCE).take_while(|staged| {
+        let pixels = probe_file(&staged.path).map(|header| u64::from(header.width) * u64::from(header.height));
+        let left = pixels.and_then(|pixels| room.checked_sub(pixels));
+        room = left.unwrap_or(0);
+        left.is_some()
+    });
+    fit.count().max(1)
+}
 
 /// Stage declared images as RGBA8 (with optional premultiplied-alpha Lanczos3 max-edge resize)
 /// and videos (with real `ffprobe` source FPS + per-frame `frame_times`) into the caller-owned
@@ -202,7 +215,13 @@ pub(crate) fn stage_entrypoint_media_into_store(
         .iter()
         .filter(|staged| staged.media_type.is_empty() || staged.media_type.starts_with("image/"))
         .collect();
-    for some in images.chunks(PICTURES_AT_ONCE) {
+    let mut rest = images.as_slice();
+    while !rest.is_empty() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ModelError::Cancelled);
+        }
+        let (some, later) = rest.split_at(side_by_side(rest));
+        rest = later;
         let decoded: Vec<_> = std::thread::scope(|scope| {
             let each: Vec<_> = some
                 .iter()

@@ -166,7 +166,7 @@ opt-level = 2
 [profile.dev.package.argon2]
 opt-level = 3
 
-# Every pixel of a picture passes through it: unoptimized, shrinking a 12-megapixel photo took 2.2 s instead of 0.4 (cr-571).
+# Every pixel of a picture passes through it: unoptimized, shrinking a 12-megapixel photo took 1.2 to 2 s (cr-571).
 [profile.dev.package.strassen-media]
 opt-level = 2
 
