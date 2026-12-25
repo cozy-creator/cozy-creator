@@ -90,6 +90,10 @@ const SELECTION_PLAIN: &[OrderSpec] = &[
     OrderSpec { bits: None, decode: false, when: None, lanes: &["fp16", "bf16"] },
 ];
 
+/// Of lanes that rank alike, the Hub takes one that holds any of these after the others, whatever its size, and by the last one it
+/// holds. Both keep less of the model than Q4_K.
+const SELECTION_LAST: &[&str] = &["ggml.q4_1", "ggml.q4_0"];
+
 /// Parses a CUDA compute capability string (`"8.0"`, `"8.9"`, `"10.3a"`, `"sm90"`, `"sm_120"`)
 /// into its numeric SM code (`major * 10 + minor`), returning `None` for non-CUDA identifiers.
 fn parse_cuda_sm_code(compute_cap: &str) -> Option<u32> {
@@ -309,6 +313,8 @@ pub fn render_selection_json() -> String {
     };
     emit_order_rows(&mut out, "order", SELECTION_ORDER);
     emit_order_rows(&mut out, "plain", SELECTION_PLAIN);
+    let last: Vec<String> = SELECTION_LAST.iter().map(|kind| format!("\"{kind}\"")).collect();
+    writeln!(out, " \"last\": [{}],", last.join(", ")).unwrap();
 
     writeln!(out, " \"schemes\": [").unwrap();
     let mut schemes: Vec<String> = ExecLayout::schemes().map(|scheme| format!("\"{scheme}\"")).collect();
@@ -672,5 +678,8 @@ mod tests {
         let listed: std::collections::BTreeSet<&str> = parsed["schemes"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
         assert_eq!(listed, crate::ExecLayout::schemes().collect());
         assert!(listed.iter().all(|scheme| family(scheme).1 > 0), "{listed:?}");
+        // Q4_K before Q4_1 before Q4_0. What each loses in perplexity by llama.cpp's own list (`llama-quantize --help`, Llama 3 8B):
+        // Q4_K_M 0.18, Q4_K_S 0.27, Q4_1 0.45, Q4_0 0.47.
+        assert_eq!(parsed["last"], serde_json::json!(["ggml.q4_1", "ggml.q4_0"]));
     }
 }

@@ -62,6 +62,7 @@
   {"when": "bf16", "lanes": ["bf16", "fp16"]},
   {"lanes": ["fp16", "bf16"]}
  ],
+ "last": ["ggml.q4_1", "ggml.q4_0"],
  "schemes": [
   "fp8.rowwise", "fp8.tensorwise", "ggml.q4_0", "ggml.q4_1", "ggml.q4_k", "ggml.q5_0",
   "ggml.q5_1", "ggml.q5_k", "ggml.q6_k", "ggml.q8_0", "int8.convrot", "nvfp4",
