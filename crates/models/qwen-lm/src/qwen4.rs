@@ -1432,11 +1432,11 @@ pub fn draft_forward<'g>(
     project_qwen4_out(o, p, h_head, Some(carry), &c)
 }
 
-/// Of the 35B in Q4_K, the median of 12 answers of 300 tokens on an RTX 5090 (cr-575); drafted, 304 of 370 answers were
-/// right, undrafted 306 (cr-503). No other size or precision was measured.
+/// Of the 35B in Q4_K as measured on an RTX 5090, the most of stories, code and a chat (cr-575); drafted, 304 of 370 answers
+/// were right, undrafted 306 (cr-503). No other size or precision was measured.
 fn round_cost(facts: &SlotFacts) -> Option<f64> {
     let config = facts.config::<Qwen4Config>().ok()?;
-    ((config.hidden_size, config.trunk_layers, facts.encoding()?) == (2048, 40, WeightEncoding::GgmlQ4K)).then_some(1.86)
+    ((config.hidden_size, config.trunk_layers, facts.encoding()?) == (2048, 40, WeightEncoding::GgmlQ4K)).then_some(1.61)
 }
 
 /// Exported linked Qwen-4 (`qwen4exp`) [`Lm`] model (HC + host-resident PLE + GDN sigmoid + QSA +
