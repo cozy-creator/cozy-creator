@@ -351,7 +351,8 @@ fn extract_v2_header_group_layout(
             tensorfs::format::GroupKind::StageOnly if group_id == GROUP_STAGE_LM_HEAD => {
                 pinned = pinned.saturating_add(meta.aligned_bytes);
             }
-            // Vision tower, MTP draft, AdaLN tables, grafted LoRAs: only some passes read them.
+            // A vision tower, a draft head, H3's refiner: read in passes of their own. AdaLN: tables read on the host, or
+            // a projection smaller than the least working memory.
             tensorfs::format::GroupKind::StageOnly => {}
         }
     }
@@ -18131,9 +18132,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         }
     }
 
-    /// A language model with one tensor of the given size in each of its groups.
+    /// A language model with one tensor of the given size in each of its groups, and a picture encoder of 3 GiB beside it.
     fn language_model_header(groups: &[(u32, u64)]) -> Header {
-        use tensorfs::format::{COZY_ARCH_QWEN3_5_LM, ComponentV2, GroupMeta};
+        use tensorfs::format::{COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_VL_VISION, ComponentV2, GroupMeta};
 
         let mut chunks = Vec::new();
         let mut tensors = Vec::new();
@@ -18168,7 +18169,28 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 .collect(),
             tensor_groups: groups.iter().map(|&(group, _)| group).collect(),
         };
-        Header::new_v2(chunks, None, vec![model], Metadata::new()).unwrap()
+        let bytes = 3 << 30;
+        let encoder = ComponentV2 {
+            component: Component {
+                name: "mmproj".into(),
+                class: ClassRef::new("transformers", "5", "Qwen3VLVisionModel"),
+                tensors: vec![Tensor {
+                    key: "v.patch_embd.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![1024, bytes / 2048],
+                    body: Body::Data(Location { chunk: chunks.len() as u64, offset: 0, length: bytes }),
+                }],
+                ..Default::default()
+            },
+            arch: COZY_ARCH_QWEN3_VL_VISION.into(),
+            groups: BTreeMap::from([(
+                GROUP_STAGE_VISION,
+                GroupMeta { kind: group_kind_for_id(GROUP_STAGE_VISION), aligned_bytes: bytes },
+            )]),
+            tensor_groups: vec![GROUP_STAGE_VISION],
+        };
+        chunks.push(ObjectRef::new("e".repeat(64), bytes).unwrap());
+        Header::new_v2(chunks, None, vec![model, encoder], Metadata::new()).unwrap()
     }
 
     #[test]
@@ -18230,7 +18252,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(!full(embeddings_and_blocks), "the LM head has no room");
         assert!(!full(embeddings_and_blocks + head), "the vision tower and the draft head have no room");
         assert!(!full(all - 2 * MIB));
-        assert!(full(all));
+        assert!(full(all), "the picture encoder is a model of its own");
 
         // The least a pass can run with holds the head beside one block, and nothing that it doesn't read.
         let least = table + head + block + spec.min_activation_bytes;
