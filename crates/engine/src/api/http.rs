@@ -2538,6 +2538,7 @@ mod tests {
 
     /// What a caller marks as kept while it's connected is dropped with its last Status stream, and with its list. The rest stays.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Only a list's own thread waits for it.
     async fn what_is_prepared_for_a_connected_computer_goes_with_it() {
         const SCOPE: &str = "scratch:55555555555555555555555555555555";
         let dir = tempfile::tempdir().unwrap();
@@ -2593,6 +2594,21 @@ mod tests {
             }
             assert_eq!(found, expected);
         };
+
+        // With no stream, it goes once its list is taken.
+        lists(&[&connected, &kept]).await;
+        states(["gone", "going"]).await;
+        assert_eq!(crate::ahead::listed(&actor), [ids[1].clone()]);
+        // So it does where its computer goes before the machine has its run.
+        let (only, held) = (follows().await, crate::ahead::admits_none());
+        lists(&[&connected, &kept]).await;
+        assert!(crate::ahead::remembers(&ids[0]));
+        drop(only);
+        states(["gone", "going"]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        states(["gone", "going"]).await;
 
         let (first, second) = (follows().await, follows().await);
         lists(&[&connected, &kept]).await;

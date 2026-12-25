@@ -106,6 +106,9 @@ impl Lists {
     }
 }
 
+/// Held by the one list being admitted (`admit`).
+static ADMITTING: Mutex<()> = Mutex::new(());
+
 /// How long a dropped item's request may still be adopted.
 const ADOPTABLE: Duration = Duration::from_secs(120);
 
@@ -248,6 +251,12 @@ pub(crate) fn extras(caller: &RunName) -> Stop {
     stop
 }
 
+/// No list is admitted while this is held.
+#[cfg(test)]
+pub(crate) fn admits_none() -> std::sync::MutexGuard<'static, ()> {
+    lock(&ADMITTING)
+}
+
 /// Whether anything of list item `id`'s request is still in memory.
 #[cfg(test)]
 pub(crate) fn remembers(id: &str) -> bool {
@@ -273,17 +282,15 @@ pub(crate) fn put(
     items: Vec<v1::Predicted>,
     admission: crate::machine::lifecycle::Admission,
 ) -> Result<(), Error> {
-    let (mut identities, mut connected) = (vec![], vec![]);
+    let (mut identities, mut values, mut marked) = (vec![], vec![], vec![]);
     let requests: Vec<v1::RunRequest> = (items.into_iter())
         .map(|v1::Predicted { key, spec, interface: _, connected: while_connected }| {
             let id = format!("{prefix}{key}");
             if while_connected {
-                connected.push((id.clone(), (actor, crate::sealed_vault::current_scope())));
+                marked.push((id.clone(), (actor, crate::sealed_vault::current_scope())));
             }
             identities.push((id.clone(), crate::runs::identity(spec.clone()).unwrap_or_default()));
-            if let Some(value) = crate::runs::identity_value(spec.clone()) {
-                lock(&IDENTIFIED).insert(id.clone(), value);
-            }
+            values.extend(crate::runs::identity_value(spec.clone()).map(|value| (id.clone(), value)));
             // Its Hub's transport for TensorFS too, as a run's spec carries it.
             let tensorfs = spec.tensorfs.clone().or_else(|| {
                 (spec.hub.as_ref().filter(|hub| !hub.origin.is_empty()))
@@ -297,12 +304,16 @@ pub(crate) fn put(
         .collect();
     let ids: Vec<String> = requests.iter().map(|request| request.id.clone()).collect();
     let list = (crate::runs::actor_id(actor), prefix);
-    lock(&LISTED).insert(list.clone(), ids.clone());
-    // Only now that they're listed: `forget` takes the others away.
-    lock(&runs.service.engine.lists.connected).extend(connected);
+    {
+        // In one step for `unfollowed` and `unlisted`.
+        let mut connected = lock(&runs.service.engine.lists.connected);
+        lock(&LISTED).insert(list.clone(), ids.clone());
+        connected.extend(marked.iter().cloned());
+        lock(&PREDICTED).extend(identities);
+        lock(&IDENTIFIED).extend(values);
+    }
     // A prepare list's order is its items' order in the download line (cl-1278).
     let moved = if prefix == PREPARE { placed(&ids) } else { vec![] };
-    lock(&PREDICTED).extend(identities);
     unlisted(runs, &list.0);
     {
         let mut planning = lock(&PLANNING);
@@ -324,7 +335,10 @@ pub(crate) fn put(
         .spawn(move || {
             crate::sealed_vault::within_optional_scope(vault_scope, || {
                 crate::private_io::within(private, || {
-                    admit(&runs, actor, list, put, requests, ids, moved, admission)
+                    admit(&runs, actor, list, put, requests, ids, moved, admission);
+                    // One that lost its caller before its run was accepted was forgotten too early (`forget`).
+                    lock(&runs.service.engine.lists.connected).extend(marked);
+                    unfollowed(&runs);
                 })
             })
         })
@@ -337,27 +351,25 @@ fn unlisted(runs: &Runs, actor: &str) {
     if let Some(pool) = runs.service.pool() {
         pool.unlist(actor);
     }
-    let named: Vec<String> = lock(&LISTED).values().flatten().cloned().collect();
+    // What no list names now is adoptable a while yet (`DROPPED`).
+    let named: Vec<String> = {
+        let connected = lock(&runs.service.engine.lists.connected);
+        let named = lock(&LISTED).values().flatten().cloned().collect::<Vec<_>>();
+        let (mut dropped, mut predicted, now) = (lock(&DROPPED), lock(&PREDICTED), Instant::now());
+        for id in predicted.keys().filter(|id| !named.contains(id) && !connected.contains_key(*id)) {
+            dropped.entry(id.clone()).or_insert(now);
+        }
+        dropped.retain(|id, at| !named.contains(id) && at.elapsed() < ADOPTABLE);
+        predicted.retain(|id, _| named.contains(id) || dropped.contains_key(id));
+        lock(&IDENTIFIED).retain(|id, _| named.contains(id) || dropped.contains_key(id));
+        named
+    };
     lock(&NEEDS).retain(|id, _| named.contains(id));
     lock(&PLACES).retain(|id, _| named.contains(id));
     lock(&FETCHES).retain(|id, lined| {
         lined.retain(|(fetch, _)| fetch.strong_count() > 0);
         named.contains(id)
     });
-    // What no list names now is adoptable a while yet (`DROPPED`).
-    let kept = {
-        let mut dropped = lock(&DROPPED);
-        let now = Instant::now();
-        let connected = lock(&runs.service.engine.lists.connected);
-        for id in lock(&PREDICTED).keys().filter(|id| !named.contains(id) && !connected.contains_key(*id)) {
-            dropped.entry(id.clone()).or_insert(now);
-        }
-        drop(connected);
-        dropped.retain(|id, at| !named.contains(id) && at.elapsed() < ADOPTABLE);
-        dropped.keys().cloned().collect::<Vec<String>>()
-    };
-    lock(&PREDICTED).retain(|id, _| named.contains(id) || kept.contains(id));
-    lock(&IDENTIFIED).retain(|id, _| named.contains(id) || kept.contains(id));
     lock(&EXTRAS).retain(|id, (run, stop)| {
         let named = named.contains(id);
         if !named {
@@ -369,25 +381,32 @@ fn unlisted(runs: &Runs, actor: &str) {
     lock(&PLANNING).retain(|id, _| named.contains(id));
 }
 
-/// The items kept only while their caller follows this machine go once it doesn't (`follows`, by its id): off their lists, and what
-/// prepares one stops.
-pub(crate) fn unfollowed(runs: &Runs, follows: impl Fn(&str) -> bool) {
-    let mut gone: HashMap<String, Vec<String>> = HashMap::new();
-    for (id, (actor, _)) in lock(&runs.service.engine.lists.connected).iter() {
-        let actor = crate::runs::actor_id(*actor);
-        if !follows(&actor) {
-            gone.entry(actor).or_default().push(id.clone());
+/// The items kept only while their caller follows this machine go once it doesn't: off their lists, and what prepares one stops. So does
+/// what `forget` couldn't erase before.
+pub(crate) fn unfollowed(runs: &Runs) {
+    let vault = runs.service.engine.sealed_vault();
+    let (mut gone, mut off) = (HashMap::<String, Vec<String>>::new(), 0);
+    {
+        let connected = lock(&runs.service.engine.lists.connected);
+        for (id, (actor, _)) in connected.iter() {
+            let actor = crate::runs::actor_id(*actor);
+            if vault.is_some_and(|vault| !vault.follows(&actor)) {
+                gone.entry(actor).or_default().push(id.clone());
+            }
+        }
+        for ((actor, _), listed) in lock(&LISTED).iter_mut() {
+            off += listed.len();
+            listed.retain(|id| gone.get(actor).is_none_or(|ids| !ids.contains(id)));
+            off -= listed.len();
         }
     }
-    if gone.is_empty() {
-        return;
-    }
     for (actor, ids) in &gone {
-        lock(&LISTED).iter_mut().filter(|((of, _), _)| of == actor).for_each(|(_, listed)| listed.retain(|id| !ids.contains(id)));
         lock(&HANDED).iter_mut().for_each(|handed| handed.dropped.retain(|id| !ids.contains(id)));
         unlisted(runs, actor);
     }
-    tracing::info!("{} list items dropped: their computers are gone", gone.values().map(Vec::len).sum::<usize>());
+    if off > 0 {
+        tracing::info!("{off} list items dropped: their computers are gone");
+    }
     forget(runs);
 }
 
@@ -421,7 +440,6 @@ fn forget(runs: &Runs) {
 /// lined where they stand now first, whatever came since.
 #[allow(clippy::too_many_arguments)]
 fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests: Vec<v1::RunRequest>, ids: Vec<String>, moved: Vec<String>, admission: crate::machine::lifecycle::Admission) {
-    static ADMITTING: Mutex<()> = Mutex::new(());
     let _one = lock(&ADMITTING);
     moved.iter().for_each(|id| again(runs, actor, id));
     if lock(&PUTS).get(&list) != Some(&put) {
@@ -503,8 +521,6 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
     }
     drop(planning);
     tracing::info!("{prefix} list: {} items admitted in {} ms", ids.len(), began.elapsed().as_millis());
-    // What this list dropped, and what lost its caller while it was admitted.
-    forget(runs);
 }
 
 /// To `states` (the runs of `listed`), each listed item not yet admitted, `planning`; one its admission refused, failed and why.

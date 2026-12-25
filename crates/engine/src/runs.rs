@@ -218,7 +218,7 @@ impl Runs {
     /// what still goes on in it.
     pub(crate) fn lock_unused(&self, lifecycle: &crate::machine::lifecycle::Lifecycle) -> bool {
         let Some(vault) = self.service.engine.sealed_vault() else { return false };
-        crate::ahead::unfollowed(self, |actor| vault.follows(actor));
+        crate::ahead::unfollowed(self);
         let (unused, mut waits) = vault.unused_scopes();
         for scope in unused {
             waits |= !self.lock_if_unused(&scope, lifecycle).unwrap_or_else(|error| {
