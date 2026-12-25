@@ -10,7 +10,7 @@
 use std::hash::{BuildHasher as _, RandomState};
 use std::time::{Duration, Instant};
 
-use super::net::{shown, unnamed, Client, GetError, HeaderMap};
+use super::net::{shown, site, Client, GetError, HeaderMap};
 use super::token::TokenProvider;
 use crate::err::{Code, Refusal};
 
@@ -120,6 +120,13 @@ impl Backoff {
         Some((pause, format!("{why}; attempt {}/{} in {wait} s", self.made, self.attempts)))
     }
 
+    /// A failed attempt at `url` as a log has it, whose next is in `pause`: the site and its answer's status (none: no whole answer came),
+    /// never what was asked for or what was said of it.
+    pub(crate) fn retried(&self, url: &str, status: Option<u16>, pause: Duration) -> String {
+        let answer = status.map_or("no whole answer".to_owned(), |status| status.to_string());
+        format!("{}: {answer}; attempt {}/{} in {:.1} s", site(url), self.made, self.attempts, pause.as_secs_f64())
+    }
+
     /// The last failure's line once it's given up: `<why>, after 2 attempts in 62 s`.
     pub fn spent(&self, why: &str) -> String {
         format!("{why}, after {} attempts in {} s", self.total_made, self.began.elapsed().as_secs())
@@ -146,16 +153,16 @@ pub(crate) async fn get(
     loop {
         attempts_made += 1;
         let from = at;
-        let (why, wait) = match attempt(client, url, headers, provider, &mut at, through, sink, attempts_made >= 2).await {
+        let Weather { status, why, wait } = match attempt(client, url, headers, provider, &mut at, through, sink, attempts_made >= 2).await {
             Ok(Ok(done)) => return Ok(done),
-            Ok(Err((why, wait))) => (why, wait),
-            Err(GetError::Exchange(refusal)) if transient(&refusal) => (refusal.detail, None),
+            Ok(Err(weather)) => weather,
+            Err(GetError::Exchange(refusal)) if transient(&refusal) => refusal.into(),
             Err(error) => return Err(error),
         };
         let moved = at > from;
-        match backoff.again(&why, moved, wait) {
-            Some((pause, line)) => {
-                tracing::info!(at, "{}", unnamed(&line, url));
+        match backoff.after(moved, wait) {
+            Some(pause) => {
+                tracing::info!(at, "{}", backoff.retried(url, status, pause));
                 tokio::time::sleep(pause).await;
             }
             None => {
@@ -166,7 +173,20 @@ pub(crate) async fn get(
     }
 }
 
-type Tried = Result<Result<HeaderMap, u16>, (String, Option<Duration>)>;
+/// Why an attempt may go better later: its answer's status, if it had one, and the wait it stated.
+pub(crate) struct Weather {
+    pub status: Option<u16>,
+    pub why: String,
+    pub wait: Option<Duration>,
+}
+
+impl From<Refusal> for Weather {
+    fn from(refusal: Refusal) -> Weather {
+        Weather { status: None, why: refusal.detail, wait: None }
+    }
+}
+
+type Tried = Result<Result<HeaderMap, u16>, Weather>;
 
 async fn attempt(
     client: &Client,
@@ -191,7 +211,7 @@ async fn attempt(
     match status {
         _ if weather(status) => {
             let wait = answer.stated_wait();
-            return Ok(Err((format!("GET {}: {status} {}", shown(url), answer.said().await), wait)));
+            return Ok(Err(Weather { status: Some(status), why: format!("GET {}: {status} {}", shown(url), answer.said().await), wait }));
         }
         200 if through.is_none() => *at = 0,
         206 if answer.content_range().is_some_and(|(first, _)| first == *at) => {}
@@ -204,7 +224,7 @@ async fn attempt(
                 *at += frame.len() as u64;
             }
             Ok(None) => return Ok(Ok(Ok(answer.response.headers().clone()))),
-            Err(refusal) => return Ok(Err((format!("GET {}: {}", shown(url), refusal.detail), None))),
+            Err(refusal) => return Ok(Err(Weather { status: None, why: format!("GET {}: {}", shown(url), refusal.detail), wait: None })),
         }
     }
 }

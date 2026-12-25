@@ -136,11 +136,7 @@ pub(crate) fn effective_priority(
     if caps.is_some_and(|c| c.is_interactive()) {
         api::machine::RequestPriority::Interactive
     } else {
-        tracing::warn!(
-            package,
-            entrypoint,
-            "downgrading interactive priority request on non-interactive entrypoint to background (cl-1414 SC-10)"
-        );
+        tracing::warn!("a run asks for interactive priority, but its function isn't an interactive one: it goes to the background (cl-1414 SC-10)");
         api::machine::RequestPriority::Background
     }
 }

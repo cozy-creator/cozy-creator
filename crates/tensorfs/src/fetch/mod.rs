@@ -38,6 +38,7 @@ use crate::err::{refuse, Code, Refusal, Result};
 use crate::format::{self, Header, ObjectRef, Tree};
 pub use ask::{Backoff, ATTEMPTS};
 pub use download::{install_received, installing, starting, sustained, Fetching, Installing, Phase, Starting, Sustained, BACKGROUND, EMERGENCY, SOFTWARE};
+use ask::Weather;
 use download::{Shared, Task};
 
 /// Checks `url` against the one address predicate (scheme, shape, DNS resolution, IP classes),
@@ -71,13 +72,13 @@ pub async fn length_pinned(url: &str, roots: Option<&[u8]>) -> Result<u64> {
     };
     let mut backoff = Backoff::transfer();
     loop {
-        let (why, wait) = match length_asked(&client, url).await {
+        let Weather { status, why, wait } = match length_asked(&client, url).await {
             Ok(length) => return length,
             Err(weather) => weather,
         };
-        match backoff.again(&why, false, wait) {
-            Some((pause, line)) => {
-                tracing::info!("{}", net::unnamed(&line, url));
+        match backoff.after(false, wait) {
+            Some(pause) => {
+                tracing::info!("{}", backoff.retried(url, status, pause));
                 tokio::time::sleep(pause).await;
             }
             None => return Err(Refusal { code: Code::HUB_UNREACHABLE, detail: backoff.spent(&why) }),
@@ -88,11 +89,11 @@ pub async fn length_pinned(url: &str, roots: Option<&[u8]>) -> Result<u64> {
 /// [`length_pinned`] asked once, for a caller that goes on without the file: with no network it says so at once.
 pub async fn length_pinned_now(url: &str) -> Result<u64> {
     let policy = SourcePolicy { any_host: true, max_redirects: 5, ..Default::default() };
-    length_asked(&Client::new(policy), url).await.unwrap_or_else(|(why, _)| Err(Refusal { code: Code::HUB_UNREACHABLE, detail: why }))
+    length_asked(&Client::new(policy), url).await.unwrap_or_else(|weather| Err(Refusal { code: Code::HUB_UNREACHABLE, detail: weather.why }))
 }
 
-/// One ask for the length; or why it may answer later, and the wait it states.
-async fn length_asked(client: &Client, url: &str) -> std::result::Result<Result<u64>, (String, Option<std::time::Duration>)> {
+/// One ask for the length; or why it may answer later.
+async fn length_asked(client: &Client, url: &str) -> std::result::Result<Result<u64>, Weather> {
     let display_url = net::shown(url);
     match client.get_authorized(url, &[("range".into(), "bytes=0-0".into())], None).await {
         Ok(answer) if !ask::weather(answer.status()) => {
@@ -104,8 +105,8 @@ async fn length_asked(client: &Client, url: &str) -> std::result::Result<Result<
             };
             Ok(length.ok_or_else(|| Refusal { code: Code::ORIGIN_REFUSED, detail: format!("{display_url}: HTTP {} with no length", answer.status()) }))
         }
-        Ok(answer) => Err((format!("{display_url}: HTTP {}", answer.status()), answer.stated_wait())),
-        Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => Err((refusal.detail, None)),
+        Ok(answer) => Err(Weather { status: Some(answer.status()), why: format!("{display_url}: HTTP {}", answer.status()), wait: answer.stated_wait() }),
+        Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => Err(refusal.into()),
         Err(error) => Ok(Err(error.refusal())),
     }
 }

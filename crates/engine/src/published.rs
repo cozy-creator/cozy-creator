@@ -1781,18 +1781,12 @@ impl Publisher {
         };
         match service.uninstall(actor, earlier) {
             Ok((gone, bytes, _)) if !gone.is_empty() => tracing::info!(
-                "package {} {}: replaced {} earlier installation(s), {} freed",
-                installed.package,
-                installed.release,
+                "a package's installation replaced {} earlier one(s), {} freed",
                 gone.len(),
                 crate::reclaim::size(bytes)
             ),
             Ok(_) => {}
-            Err(error) => tracing::warn!(
-                "package {} {}: its earlier installations stay: {error}",
-                installed.package,
-                installed.release
-            ),
+            Err(error) => tracing::warn!("a package's earlier installations stay: {error}"),
         }
         Ok(installed)
     }
