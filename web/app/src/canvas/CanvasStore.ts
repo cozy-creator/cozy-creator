@@ -752,6 +752,7 @@ export class CanvasStore {
         this.patchUiById(id, {
           here: undefined,
           hereWords: undefined,
+          timelineOpen: undefined,
           characterLook: undefined,
           characterDraft: undefined,
           characterPreview: undefined,
@@ -1392,7 +1393,7 @@ export class CanvasStore {
       this.updateRecord(id, (cur) => ({
         ...cur,
         render: clearWatchOverlay(cur.render),
-        ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
+        ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
       }))
       return created.draft
     }
@@ -1429,7 +1430,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
+      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
     }))
     return created.draft
   }
@@ -1447,6 +1448,7 @@ export class CanvasStore {
     if (!target) return
     const onDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     if (onDraft && curState.activeDraftId === draftId) {
+      if (rec.ui.timelineOpen) this.patchUiById(id, { timelineOpen: undefined })
       this.focusing = key
       return
     }
@@ -1464,7 +1466,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
+      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
     }))
   }
 
@@ -1502,7 +1504,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
+            ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
           }))
         } else {
           this.notify(key)
@@ -1522,7 +1524,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: undefined, viewed: undefined, continuing: undefined, continuingFps: undefined },
+            ui: { ...cur.ui, hereWords: undefined, timelineOpen: undefined, viewed: undefined, continuing: undefined, continuingFps: undefined },
           }))
         } else {
           this.notify(key)
@@ -1548,6 +1550,7 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: true,
+        timelineOpen: undefined,
         ...(alreadyOnDraft ? {} : { continuing: undefined, continuingFps: undefined }),
       },
     }))
@@ -2962,6 +2965,7 @@ export class CanvasStore {
         ui: {
           ...cur.ui,
           hereWords: true,
+          timelineOpen: undefined,
           continuing: cut ? { take: `<${cur.localName}.${number}>`, out_frame: cut } : undefined,
           continuingFps: fps,
         },
@@ -2990,6 +2994,7 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: true,
+        timelineOpen: undefined,
         continuing: { take: `<${mentionFrom(cur.localName, from, number)}>`, out_frame: end },
         continuingFps: fps,
       },
@@ -3037,6 +3042,7 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: words || undefined,
+        timelineOpen: undefined,
         viewed: undefined,
         ...(asset.fields?.character ? { characterDraft: false } : {}),
       },
@@ -3184,17 +3190,18 @@ export class CanvasStore {
     if (!rec || !asset) return
     const key = rec.localName
     const id = rec.id
-    if (!also.take) this.sayLeftOut(key, asset)
-    if (!also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
-    const wasEditingDraft = Boolean(rec.ui.hereWords) && !watched(rec)
+    // A timeline render owns the selected interval, independently of a draft prompt or pickup.
+    if (!also.videoSpan && !also.take) this.sayLeftOut(key, asset)
+    if (!also.videoSpan && !also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
+    const wasEditingDraft = !also.videoSpan && Boolean(rec.ui.hereWords) && !watched(rec)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
     const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
 
     const take = also.take ?? newTakeId()
-    if (!also.take) this.aims.set(id, take)
+    if (!also.videoSpan && !also.take) this.aims.set(id, take)
     also = { ...also, take }
 
-    const local = madeHere(asset.tool)
+    const local = !also.videoSpan && madeHere(asset.tool)
     const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
     const saved = this.save(key)
     if (!on.length) {
@@ -3267,6 +3274,7 @@ export class CanvasStore {
                 pickup: also.pickup,
                 takes: [take],
                 character_look: also.characterLook,
+                video_span: also.videoSpan,
                 ...(also.agreed ? { agreed: also.agreed } : {}),
                 question: also.question,
                 returned: also.returned,
@@ -3290,7 +3298,7 @@ export class CanvasStore {
   async renderQuote(name: string, on: string, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.save(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { character_look: also.characterLook, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { character_look: also.characterLook, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
@@ -3578,7 +3586,7 @@ export class CanvasStore {
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(wasPreview ? { characterPreview: undefined } : {}),
-      ...(backToDraft ? { hereWords: true } : {}),
+      ...(backToDraft ? { hereWords: true, timelineOpen: undefined } : {}),
       ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {

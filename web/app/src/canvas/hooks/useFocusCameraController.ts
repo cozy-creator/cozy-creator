@@ -154,6 +154,7 @@ export function useFocusCameraController({
       store.patchUi(held.name, {
         here: undefined,
         hereWords: undefined,
+        timelineOpen: undefined,
         characterLook: undefined,
         characterDraft: undefined,
         characterPreview: undefined,
@@ -181,6 +182,7 @@ export function useFocusCameraController({
             store.patchUi(cmd.name, {
               here: undefined,
               hereWords: undefined,
+              timelineOpen: undefined,
               characterLook: undefined,
               characterDraft: undefined,
               characterPreview: undefined,
