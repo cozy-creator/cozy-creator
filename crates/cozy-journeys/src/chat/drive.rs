@@ -666,7 +666,7 @@ impl<'a> ChatBox<'a> {
         };
         let mut said = Said {
             number: answer["number"].as_u64().unwrap_or_default(),
-            summary: answer["summary"].as_str().map(str::to_owned),
+            summary: answer["summary"]["text"].as_str().map(str::to_owned),
             ..Said::default()
         };
         if let Some(run) = answer["run"].as_u64() {
