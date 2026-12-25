@@ -16,7 +16,7 @@ use strassen::prelude::*;
 use strassen::QuantLane;
 use strassen_media::edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
-    prepare_edit_frame_with_options,
+    crop_edit_frame_overlap_rgb8, prepare_edit_frame_with_options,
 };
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
@@ -83,6 +83,7 @@ pub(crate) fn apply_h3_edit_frame(
     target_height: u32,
     vae_grid: u32,
     fill: OutpaintFill,
+    allow_outpaint_padding: bool,
 ) -> strassen::Result<(Option<Vec<u8>>, Option<(u32, u32, u32, u32)>)> {
     let Some(frame) = edit_frame else {
         return Ok((None, None));
@@ -91,6 +92,14 @@ pub(crate) fn apply_h3_edit_frame(
     if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
         && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, target_width, target_height))
     {
+        if frame.has_outpaint() && !allow_outpaint_padding {
+            // Multi-ref or prompt-driven interior edit (`cr-584`): crop cleanly to the source
+            // overlap with ZERO smeared padding, ZERO outpaint mask, and ZERO latent lock.
+            let (ov_rgb, ov_w, ov_h) = crop_edit_frame_overlap_rgb8(rgb0, *w0, *h0, &frame)
+                .map_err(strassen::Error::Config)?;
+            (*w0, *h0, *rgb0) = (ov_w, ov_h, ov_rgb);
+            return Ok((None, None));
+        }
         let p = prepare_edit_frame_with_options(
             rgb0, *w0, *h0, &frame, target_width, target_height, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
         )

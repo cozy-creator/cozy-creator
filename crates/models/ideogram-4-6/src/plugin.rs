@@ -27,8 +27,8 @@ use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeConfig};
 use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_inherited_canvas_aspect,
+    EditFrame, aspect_ratio_mismatches, crop_edit_frame_overlap_rgb8, is_pure_outpaint,
+    outpaint_paste_allowed, prepare_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_media::image::RgbImage;
 use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
@@ -217,12 +217,7 @@ fn convert_catalog_edit_frame(
     let Some(f) = frame else {
         return Ok(None);
     };
-    let ef = EditFrame {
-        x: f.x,
-        y: f.y,
-        w: f.w,
-        h: f.h,
-    };
+    let ef = EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior);
     ef.validate().map_err(ModelError::InvalidInput)?;
     Ok(Some(ef))
 }
@@ -626,8 +621,15 @@ impl Ideogram46Plugin {
             )));
         }
 
-        let outpaint_mask =
-            apply_explicit_edit_frame(&mut ref_images, req.edit_frame, effective_w, effective_h)?;
+        let interior_preserve =
+            is_pure_outpaint(req.edit_frame, &req.prompt_text, ref_images.len());
+        let outpaint_mask = apply_explicit_edit_frame(
+            &mut ref_images,
+            req.edit_frame,
+            effective_w,
+            effective_h,
+            interior_preserve,
+        )?;
 
         let mask_gray: Option<(Vec<u8>, usize, usize)> = match (req.mask.as_ref(), outpaint_mask) {
             (Some(m), Some(om)) => {
@@ -1080,6 +1082,7 @@ fn apply_explicit_edit_frame(
     edit_frame: Option<EditFrame>,
     effective_w: u32,
     effective_h: u32,
+    allow_interior_lock: bool,
 ) -> Result<Option<Vec<u8>>> {
     let Some(effective_frame) = edit_frame else {
         return Ok(None);
@@ -1091,16 +1094,26 @@ fn apply_explicit_edit_frame(
     if effective_frame.is_identity() && !aspect_ratio_mismatches(rw, rh, effective_w, effective_h) {
         return Ok(None);
     }
+    if effective_frame.has_outpaint() && !allow_interior_lock {
+        let (ov_rgb, ov_w, ov_h) =
+            crop_edit_frame_overlap_rgb8(&ref0.data, rw, rh, &effective_frame)
+                .map_err(ModelError::InvalidInput)?;
+        *ref0 = RgbImage::new(ov_w as usize, ov_h as usize, ov_rgb)
+            .map_err(|e| ModelError::Execution(format!("reference image: {e}")))?;
+        return Ok(None);
+    }
     let prepared = prepare_edit_frame(&ref0.data, rw, rh, &effective_frame, effective_w, effective_h)
         .map_err(ModelError::InvalidInput)?;
-    let outpaint_mask = if outpaint_paste_allowed(
-        prepared.mask_gray.as_deref(),
-        &effective_frame,
-        rw,
-        rh,
-        effective_w,
-        effective_h,
-    ) {
+    let outpaint_mask = if allow_interior_lock
+        && outpaint_paste_allowed(
+            prepared.mask_gray.as_deref(),
+            &effective_frame,
+            rw,
+            rh,
+            effective_w,
+            effective_h,
+        )
+    {
         prepared.mask_gray
     } else {
         None
