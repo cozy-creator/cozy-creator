@@ -657,6 +657,11 @@ fn db_file(dir: &FsPath) -> Option<(u64, u64)> {
     }
 }
 
+/// What kind of piece of a record can't be read, and where it is.
+pub(crate) fn unparsed(error: &serde_json::Error) -> String {
+    format!("{:?} at line {}, column {}", error.classify(), error.line(), error.column())
+}
+
 /// Where a run of the project in `dir` lands its outputs.
 pub(crate) fn landing(dir: &FsPath) -> PathBuf {
     vault::logical(dir).join(folder::RUNS)
@@ -2820,10 +2825,10 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Refused while a run that only what's unread of the walk may know of is going, or its file has yet to land.
-fn kept_landed(api: &Api, project: &Project) -> Result<(), Refusal> {
+/// What's unread of the walk. Refused while a run that only that may know of is going, or its file has yet to land.
+fn kept_landed(api: &Api, project: &Project) -> Result<Vec<Value>, Refusal> {
     let walk = project.folder.walk_now().map_err(Refusal)?;
-    if walk.unread.is_empty() { return Ok(()); }
+    if walk.unread.is_empty() { return Ok(vec![]); }
     let store = api.calcifer.project_store(&project.id)?;
     // In this order: a run owes its files here before it settles.
     let going = store.unsettled()?.into_iter().chain(store.exports_owed()?.into_iter().map(|(id, _)| id));
@@ -2834,7 +2839,7 @@ fn kept_landed(api: &Api, project: &Project) -> Result<(), Refusal> {
         let said = format!("Run {run} started before Cozy lost its record of what was rendering, and what it makes isn't here yet. Wait for it to finish, or cancel it.");
         return Err(Refusal(Error::new(Kind::Conflict, "project_busy", said).next(format!("cozy run watch {run}"))));
     }
-    Ok(())
+    Ok(walk.unread.clone())
 }
 
 /// `DELETE /v1/projects/{id}/warnings/{warning}`: its person has seen it. No file goes with it.
@@ -2844,8 +2849,8 @@ async fn dismiss(State(api): State<Arc<Api>>, Path((id, warning)): Path<(String,
         return Err(Refusal(Error::new(Kind::NotFound, "warning_unknown", "This project has no such warning to dismiss.")));
     }
     blocking(|| {
-        kept_landed(&api, &project)?;
-        project.folder.dismiss_unread().map_err(Refusal)
+        let landed = kept_landed(&api, &project)?;
+        project.folder.dismiss_unread(&landed).map_err(Refusal)
     })?;
     Ok(Json(json!({})))
 }
@@ -4045,7 +4050,7 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
         for (key, pending) in &mut walk.pending {
             if pending.run > 0 && wanted(&pending.asset, pending.job_of(key)) {
                 // The worker may have settled while Calcifer still owes local assembly.
-                if pending.take.as_ref().is_some_and(|take| take.video_span.is_some()) {
+                if pending.interval().is_some() {
                     pending.stopped = true;
                 }
                 running.push(pending.run);
@@ -7619,7 +7624,7 @@ impl Walk {
         let landed = async {
             let Some(run) = self.host.sent(&key)? else { return Ok(None) };
             let interval = self.folder().walk_now()?.pending.get(&key)
-                .and_then(|pending| pending.take.as_ref()).is_some_and(|take| take.video_span.is_some());
+                .is_some_and(|pending| pending.interval().is_some());
             // A generated interval is intermediate footage. Only the locally assembled
             // movie may become a take or be used by a downstream request.
             let ended = if interval { self.host.wait(&run.id).await? } else { self.host.ended(&run.id).await? };
@@ -7800,7 +7805,7 @@ impl Walk {
         // Every file the run saved, by its output's name (a list's items as `<name>-<n>`).
         let (mut saved, mut stayed, mut coming, mut away) = (Files::new(), Files::new(), false, vec![]);
         let mut metadata = folder::Metadata::new();
-        let interval = pending.take.as_ref().and_then(|t| t.video_span.as_deref());
+        let interval = pending.interval();
         if let Some(span) = interval {
             if pending.stopped || run.cancel_requested {
                 return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled before assembly."));

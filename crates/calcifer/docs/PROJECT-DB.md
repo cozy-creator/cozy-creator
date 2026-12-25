@@ -28,7 +28,7 @@ an `edited-*` side copy. The retained version's media and timeline stay in `file
 |---|---|
 | `crdt_document(id, format, snapshot, heads)` | The complete native Automerge snapshot and causal heads; logical schema 1 |
 | `crdt_changes(hash, seq, actor, bytes)` | Original immutable native changes, keyed by native change hash |
-| `meta(key, value)` | `seq`: the revision, one more per committed transaction; `format`: 1; `id` and `name`, the project's identity (cl-819); `board`: the board its last render ended on, and whose (a copy's or another Calcifer's isn't shown); `rows_at`: the document's heads and stream length the rows were written at, and their digest; `conflicts`: the document's concurrent alternatives; `walk_unread`: a saved `walk` that couldn't be read, as it was, and whose it was (cl-1544) |
+| `meta(key, value)` | `seq`: the revision, one more per committed transaction; `format`: 1; `id` and `name`, the project's identity (cl-819); `board`: the board its last render ended on, and whose (a copy's or another Calcifer's isn't shown); `rows_at`: the document's heads and stream length the rows were written at, and their digest; `conflicts`: the document's concurrent alternatives; `walk_unread`: whose `walk` it was, and what of it couldn't be read, as it was: each piece `{at, was}`, or the whole text if none could be. The rest goes on (cl-1544) |
 | `head(key, value)` | A top-level section other than `assets` (`defaults`), as JSON |
 | `boxes(key, name, ord, id)` | One box: its name key, its name as written, its place in the list, its permanent id |
 | `fields(box, ord, field, value)` | One field of a box, as JSON (`tool`, `approved`, `description`, `models`, `lora`, every input) |
