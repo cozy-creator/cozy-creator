@@ -297,6 +297,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
       if (typing(event.target) || !data) return
       const { store, flow, placer, pointer, visibleCentre, selectOnly } = latest.current
       const own = ownCopy(store, data)
+      if (own?.length === 0) return event.preventDefault()
       const files = [...data.files].filter((file) => file.type.startsWith("image/"))
       if (!own && !files.length) return
       event.preventDefault()
