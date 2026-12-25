@@ -6,7 +6,7 @@
 //! first torn block is whole by its checksums, no later one is behind it, and the database is as one of the saves left it, with no part
 //! of a lost one. In every other case nothing is changed, and the error says what is wrong with which file. One case is left out: a block
 //! that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the later of two
-//! lost saves (`Log::cut`). So can two in a row, in a log that an earlier build wrote, if no whole save is left in it.
+//! lost saves (`Log::cut`). So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
 use super::{FileAt as _, Mode as _, replace, sealed::Alone, space, sync_file};
 use rusqlite::ffi;
 use std::{
@@ -336,6 +336,9 @@ impl Log {
             // may still be another.
             let end = torn_here || own(at) && self.word(at + 4) != 0;
             let torn_before = once && self.is_torn(&(at - step..at - page));
+            if once && twice.is_none() && !torn_here && !torn_before {
+                twice = Some(end && self.alike(at, step));
+            }
             let same = torn_before
                 || twice == Some(true) && (torn_here || self.words(at) == self.words(at - step));
             let again = once && end && twice != Some(false) && same;
@@ -394,6 +397,16 @@ impl Log {
             }
         }
         Ok(Some((ends, most)))
+    }
+
+    /// Whether the page at `at` begins as the one before it, as far as its first block goes and both can be read.
+    fn alike(&self, at: usize, step: usize) -> bool {
+        let same = |at: usize| {
+            let either = [at - step, at].map(|at| (self.bytes[at], self.is_torn(&(at..at + 1))));
+            either[0].0 == either[1].0 || either.iter().any(|(_, torn)| *torn)
+        };
+        let end = (at + step).min((at + 1).next_multiple_of(BLOCK));
+        (at..at + 8).chain(at + PAGE_HEADER..end).all(same)
     }
 
     /// Whether the page at `at` is of this log and whole. One that lost its end is given it back, if an older one in the log, or the one in
