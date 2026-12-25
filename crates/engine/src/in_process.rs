@@ -2959,7 +2959,7 @@ mod tests {
         for _ in 0..2 {
             let host = InProcessMachine::boot_local(local_options(dir.path(), 19)).await.unwrap();
             let (machine, runs) = (host.machine(), host.live().unwrap().runs.clone());
-            let mut before = vec![];
+            let mut before = std::collections::BTreeMap::new();
             for _ in 0..2 {
                 machine.upcoming(v1::Upcoming { jobs: upcoming.clone() }).await.unwrap();
                 machine.prepare(v1::Prepare { items: prepare.clone() }).await.unwrap();
@@ -2968,7 +2968,7 @@ mod tests {
                     let ahead = machine.status().await.unwrap().ahead;
                     let going = |run: &v1::RunState| run.number > 0 && matches!(run.state.as_str(), "queued" | "preparing") && run.reason.is_none();
                     if ahead.len() == 4 && ahead.iter().all(going) {
-                        break ahead.into_iter().map(|run| (run.id, run.number)).collect::<Vec<_>>();
+                        break ahead.into_iter().map(|run| (run.id, run.number)).collect::<std::collections::BTreeMap<_, _>>();
                     }
                     assert!(std::time::Instant::now() < until, "{ahead:?}");
                     tokio::time::sleep(Duration::from_millis(20)).await;
