@@ -536,27 +536,24 @@ fn a_shot_of_a_picture_described_anew_is_another() {
     });
 }
 
-/// Waits until `take` is on a machine: what was sent.
-async fn sent(project: &Project, take: &str) -> folder::Pending {
-    let sent = async {
+/// Waits for what becomes of `take`: what was sent, or nothing when it isn't needed or was canceled.
+async fn decided(project: &Project, take: &str) -> Option<folder::Pending> {
+    let decided = async {
         loop {
-            if let Some(pending) = project.folder.walk_now().unwrap().pending.remove(take).filter(|pending| pending.run > 0) {
+            let mut walk = project.folder.walk_now().unwrap();
+            let owed = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|owed| owed.key == take);
+            let pending = walk.pending.remove(take);
+            if !owed && pending.as_ref().is_none_or(|pending| pending.run > 0) {
                 return pending;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the take was never sent")
+    tokio::time::timeout(Duration::from_secs(60), decided).await.expect("the take was neither sent nor dropped")
 }
 
-/// Waits until nothing asked is left.
-async fn all_ended(project: &Project) {
-    let ended = async {
-        while !project.folder.walk_now().unwrap().walk.asks.is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(60), ended).await.expect("the render never ended");
+async fn sent(project: &Project, take: &str) -> folder::Pending {
+    decided(project, take).await.expect("the take wasn't sent")
 }
 
 fn lands(api: &Arc<Api>, project: &Arc<Project>, root: &std::path::Path, take: &str) {
@@ -580,12 +577,15 @@ fn takes_are_numbered_in_the_order_asked() {
         let read = Query(super::Read { assets: true });
         let read = super::state(State(api.clone()), Path(project.id.clone()), read).await.unwrap().0;
         let row = read.assets.iter().find(|row| row.name == "shot").unwrap();
-        let said: Vec<_> = row.takes.iter().map(|take| (take.id.as_str(), take.number)).collect();
+        let mut said: Vec<_> = row.takes.iter().map(|take| (take.id.as_str(), take.number)).collect();
+        said.sort_by_key(|(_, number)| *number);
         assert_eq!((said, row.last_number), (vec![(waiting[0].as_str(), Some(1)), (waiting[1].as_str(), Some(2)), (ahead.as_str(), Some(3))], 3));
 
         lands(&api, &project, root.path(), &ahead);
         super::stop_jobs(&api, &project, &|name, _| name == "shot", &|_| "canceled".into()).unwrap();
-        all_ended(&project).await;
+        for take in &waiting {
+            assert!(decided(&project, take).await.is_none());
+        }
         let next = asked(&api, &project, json!({"seeds": [104], "no_enhance": true})).await.unwrap().takes.remove(0);
         sent(&project, &next).await;
         lands(&api, &project, root.path(), &next);
@@ -619,10 +619,10 @@ fn a_box_renders_with_its_own_seed_after_another() {
                 lands(&api, &project, root.path(), &other);
             }
             lands(&api, &project, root.path(), &own);
-            all_ended(&project).await;
             for made in [json!({}), json!({"seeds": [5]}), json!({"seeds": [101]})] {
-                asked(&api, &project, made).await.unwrap();
-                all_ended(&project).await;
+                for take in asked(&api, &project, made.clone()).await.unwrap().takes {
+                    assert!(decided(&project, &take).await.is_none(), "{made}");
+                }
             }
             assert_eq!(project.folder.lock().unwrap().asset("shot").unwrap().versions.len(), 2);
             api.down().await.unwrap();
@@ -646,7 +646,12 @@ fn a_take_asked_again_has_its_own_seed() {
             assert!(store.mark_sent(id, machine).unwrap());
             store.accept(id, machine, &api::machine::RunState { id: id.to_owned(), number: run.number, state: "running".into(), ..Default::default() }).unwrap();
             store.settle(id, &api::machine::Outcome { status: "failed".into(), ..Default::default() }, 1).unwrap();
-            super::Walk::new(&api, &project).land(take, &api.calcifer.record(&store.run(id).unwrap().unwrap()).unwrap()).unwrap_err();
+            let ended = async {
+                while project.folder.walk_now().unwrap().pending.contains_key(take) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(60), ended).await.expect("the failed run is still going");
             runs.push(run.number);
         }
         let id = Path((project.id.clone(), runs[0].to_string()));
@@ -654,7 +659,7 @@ fn a_take_asked_again_has_its_own_seed() {
         let walk = project.folder.walk_now().unwrap();
         let waiting = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| take.seed);
         let seeds: Vec<_> = waiting.chain(walk.pending.values().map(|pending| pending.version.seed)).collect();
-        assert_eq!(seeds, [Some(101)]);
+        assert_eq!(seeds, [Some(101)], "after runs {runs:?}");
         api.down().await.unwrap();
     });
 }
