@@ -86,12 +86,18 @@ ELSEWHERE = """(() => { const real = window.fetch; window.fetch = async (...aske
   return new Response(JSON.stringify({ ...(await answer.json()), local_usable: false }), { status: answer.status, headers: { 'Content-Type': 'application/json' } })
 } })()"""
 
+# Who takes the caret, and when: every focus() with where it was called from, every focus that lands, every key.
+FOCUSES = """(() => { const log = window.focuses = [], at = () => Math.round(performance.now()), called = (e) => e?.getAttribute ? `${e.tagName}.${e.className} ${e.getAttribute('aria-label') ?? ''}` : String(e)
+  const real = HTMLElement.prototype.focus; HTMLElement.prototype.focus = function (...a) { log.push([at(), 'focus()', called(this), new Error().stack.split('\\n').slice(2, 7).map((l) => l.trim()).join(' < ')]); return real.apply(this, a) }
+  for (const kind of ['focusin', 'keydown', 'mousedown']) window.addEventListener(kind, (e) => log.push([at(), kind, called(e.target), e.key ?? '']), true)
+})()"""
+
 class Page:
     """The real page, with a real mouse and keyboard: every step is a screenshot, and everything it says is wrong is kept."""
     def __init__(s, pw, home, tag):
         s.home, s.tag, s.bad, s.shots = home, tag, [], 0
         s.b = pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); s.page = page = s.b.new_page(viewport=dict(width=1440, height=1000)); page.set_default_timeout(20000)
-        page.add_init_script(ELSEWHERE); page.on("console", lambda m: m.type == "error" and s.bad.append(f"console: {m.text[:300]} {(m.location or {}).get('url', '')}"))
+        page.add_init_script(ELSEWHERE); page.add_init_script(FOCUSES); page.on("console", lambda m: m.type == "error" and s.bad.append(f"console: {m.text[:300]} {(m.location or {}).get('url', '')}"))
         page.on("pageerror", lambda e: s.bad.append(f"page: {e}"[:400])); page.on("response", lambda r: r.status >= 400 and s.bad.append(f"{r.status} {r.request.method} {r.url} {(r.request.post_data or '')[:200]}"))
     def renders_here(s, here): s.page.evaluate("(here) => here ? sessionStorage.removeItem('renders-nothing') : sessionStorage.setItem('renders-nothing', '1')", here); s.page.goto(s.url); s.page.reload(); s.page.locator(".canvas-root").wait_for(timeout=30000); s.ready()
     def open(s, p, at=""):
@@ -192,7 +198,7 @@ with sync_playwright() as pw:
     applied(p, 'chat:\n  kind: text\n  journeys/asks/chat:\n    prompt: ""\n    tools: {functions: [render]}\n', h); g.page.reload(); g.ready()
     for step in (focused, formed, listed_machines, chatted):
         try: step(g, p)
-        except Exception as e: g.shot("broke"); check(f"{step.__name__}: got to the end", False, f"{type(e).__name__}: {e}\n{g.page.url}\n{g.page.inner_text('body')[:2500]}\n{g.bad}"); g.bad.clear()
+        except Exception as e: g.shot("broke"); [say("   ", *f) for f in g.page.evaluate("() => window.focuses.slice(-60)")]; check(f"{step.__name__}: got to the end", False, f"{type(e).__name__}: {e}\n{g.page.url}\n{g.page.inner_text('body')[:2500]}\n{g.bad}"); g.bad.clear()
     g.b.close()
     out = Home("home-out", os.environ["COZY_MINE"]); (out.dir / ".cozy").mkdir(exist_ok=True); (out.dir / ".cozy/config.toml").write_text(f'hub_url = "{HUB}"\n'); out.start(); q = Project(out, "signed-out", plain=True); applied(q, SHOT, out); g = Page(pw, out, "signed-out")
     try:
