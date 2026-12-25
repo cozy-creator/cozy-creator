@@ -320,7 +320,14 @@ pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str, 
             continue;
         }
         let fresh = !*open;
-        let keep = |records: Arc<Records>| if fresh && unfinished()? { records.keep() } else { Ok(()) };
+        let keep = |records: Arc<Records>| {
+            if fresh && unfinished()? {
+                records.keep()?;
+                // Its last run may have ended, and let go, just before there was anything to let go.
+                if !unfinished()? { records.let_go(); }
+            }
+            Ok(())
+        };
         if let Err(error) = scope.records().and_then(keep) {
             if fresh && crate::project_objects::held_open(&error) {
                 VERIFIED.lock().unwrap().retain(|_, now| !Arc::ptr_eq(now, &scope));

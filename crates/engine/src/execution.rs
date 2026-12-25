@@ -3558,7 +3558,8 @@ impl Engine {
     }
 
     /// `record` as written, the caller holding no lock of the engine's. If it ended and is a root, its outcome is made now, from what
-    /// this machine holds now, before other programs may write to its project's records (`Journal::said`).
+    /// this machine holds now, before other programs may write to its project's records (`Journal::said`). The scheduler's own thread does
+    /// this for a run it refuses, so the outcome of a run without a result may wait neither for that thread nor for another run.
     fn ended(&self, record: &Execution) {
         if !record.state.terminal() {
             return;

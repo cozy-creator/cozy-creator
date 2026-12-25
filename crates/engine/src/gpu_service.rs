@@ -10468,7 +10468,7 @@ mod option_b_pool_tests {
         fn asks(&self, id: &str, generation: &str) -> String {
             let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: generation.into(), gpus: 1, degree: 1, ..Default::default() };
             let engine = &self.service.engine;
-            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes())), invocation, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
             engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
         }
         /// The monitor read the GPU: what is free there, and what other programs hold if the driver tells.
@@ -10986,6 +10986,40 @@ mod option_b_pool_tests {
             let recorded = || engine.calls(&run).unwrap().len() == 1;
             assert!((0..100).any(|_| recorded() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
         }
+    }
+
+    /// cl-1518: the scheduler's own thread ends a run that it refuses, and waits there for no other run's outcome, whose maker may be waiting
+    /// for the scheduler.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_run_waits_for_no_other_runs_outcome() {
+        let machine = OneGpu::new();
+        let service = &machine.service;
+        let origin = crate::origin::Machine::new(crate::storage::open(&machine.dir.path().join("models")).unwrap(), None).unwrap();
+        let runs = Arc::new(crate::runs::Runs {
+            objects: Arc::new(crate::objects::Objects::new(service.engine.clone())), publisher: crate::published::Publisher::new(origin), service: service.clone(),
+            own_hub: None, contexts: Default::default(), projection: Default::default(), wasm_memo: Default::default(), need_fetches: Default::default(),
+        });
+        let makes = Arc::downgrade(&runs);
+        service.engine.on_settled(Box::new(move |record| if let Some(runs) = makes.upgrade() { runs.settled(record) }));
+        let answer = machine.answers.lock().unwrap();
+        let running = machine.asks("running", OneGpu::GENERATION);
+        machine.comes_to(&running, State::Running);
+        let refused = machine.asks("refused", OneGpu::GENERATION);
+        let job = loop {
+            if let Some(job) = service.job(&service.engine.run_key(&refused)) { break job }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        runs.projection.at(&service.engine.run_key(&running), || {
+            let pool = service.pool().unwrap();
+            pool.scheduler().plan_failed(job, "no live GPU can serve width 1");
+            let (answers, answered) = std::sync::mpsc::channel();
+            std::thread::spawn(move || answers.send(pool.scheduler().release_constructions_outcome(1, &[], "test")));
+            assert!(answered.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "the scheduler waits for another run's outcome");
+        });
+        machine.comes_to(&refused, State::Failed);
+        assert!(service.engine.public_terminal(&refused).unwrap().is_some());
+        drop(answer);
     }
 
     /// cl-1564: a run's end waits for what the run was told before it, also when there's room for the end alone.

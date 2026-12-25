@@ -550,7 +550,9 @@ impl Runs {
         }
     }
     fn terminal(&self, record: &Execution) -> Result<stored::LogPage, Error> {
-        let _guard = self.projection.lock().unwrap();
+        self.projection.at(&self.service.engine.run_key(&record.id), || self.make_terminal(record))
+    }
+    fn make_terminal(&self, record: &Execution) -> Result<stored::LogPage, Error> {
         if let Some(held) = self
             .service
             .engine
