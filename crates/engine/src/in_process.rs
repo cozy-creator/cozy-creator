@@ -2137,6 +2137,7 @@ pub struct VaultPeerServer {
     worker_id: String,
     cert_pin: [u8; 32],
     vaults_dir: PathBuf,
+    keybag_tag: Arc<std::sync::Mutex<Option<Option<&'static str>>>>,
     task: tokio::task::AbortHandle,
 }
 
@@ -2194,7 +2195,20 @@ impl VaultPeerServer {
             &vaults_dir,
             quota_bytes,
         )?);
-        let router = crate::api::vault::router_for_peer(authority, lifecycle, Some(store));
+        let keybag_tag = Arc::new(std::sync::Mutex::new(None::<Option<&'static str>>));
+        let given = Arc::clone(&keybag_tag);
+        let router = crate::api::vault::router_for_peer(authority, lifecycle, Some(store)).layer(
+            axum::middleware::map_response(move |mut response: axum::response::Response| {
+                if let Some(tag) = *given.lock().expect("keybag tag") {
+                    let headers = response.headers_mut();
+                    match (headers.remove(axum::http::header::ETAG), tag) {
+                        (Some(_), Some(tag)) => { headers.insert(axum::http::header::ETAG, axum::http::HeaderValue::from_static(tag)); }
+                        _ => {}
+                    }
+                }
+                std::future::ready(response)
+            }),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -2224,8 +2238,14 @@ impl VaultPeerServer {
             worker_id: fingerprint,
             cert_pin,
             vaults_dir,
+            keybag_tag,
             task,
         })
+    }
+
+    /// The `ETag` it gives keybags from now on: `Some(None)` for none, as an Engine too old to compare them.
+    pub fn give_keybag_tag(&self, tag: Option<Option<&'static str>>) {
+        *self.keybag_tag.lock().expect("keybag tag") = tag;
     }
 
     pub fn address(&self) -> &str {

@@ -395,3 +395,147 @@ async fn a_passphrase_changed_as_a_sync_begins_is_the_one_it_sends() {
     assert!(owner.clone_with(("passphrase", NEW)).await.is_ok());
     assert_eq!(owner.clone_with(("passphrase", OLD)).await, Err("vault_unlock_failed".into()));
 }
+
+/// Two computers, each with a change to another slot, sync at once: the copy has both changes, and what they replaced opens nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn computers_that_sync_at_once_keep_each_others_keys() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let owner = Owner::with_content().await;
+    owner.sync().await;
+    let mut other = OtherDevice::clone_of(&owner, OLD).await;
+    let recovery = other.change(|keybag, secret| keybag.replace_recovery(secret).unwrap().expose().to_owned());
+    owner.change(json!({"action": "passphrase", "passphrase": NEW})).await;
+    // The other has read the copy's keybag as this one replaces it.
+    let read = pause(&other.dir, Step::Held);
+    let (theirs, ours) = tokio::join!(other.sync(&owner), async {
+        read.arrived.notified().await;
+        let ours = owner.sync().await["keys"].clone();
+        read.resume.notify_one();
+        ours
+    });
+    assert_eq!((ours, theirs), (current(), keys("different", "current")));
+    assert!(owner.clone_with(("passphrase", NEW)).await.is_ok() && owner.clone_with(("recovery_secret", &recovery)).await.is_ok());
+    assert_eq!(owner.clone_with(("passphrase", OLD)).await, Err("vault_unlock_failed".into()));
+}
+
+/// Its passphrase changed twice since a third computer read it, the second time by one that never had the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_sync_puts_no_replaced_passphrase_back() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let owner = Owner::with_content().await;
+    owner.sync().await;
+    let mut slow = OtherDevice::clone_of(&owner, OLD).await;
+    let dir = owner.f.home.path().join("slow-device");
+    fs::rename(&slow.dir, &dir).unwrap();
+    slow.dir = dir;
+    slow.change(|keybag, secret| { keybag.replace_recovery(secret).unwrap(); });
+    let read = pause(&slow.dir, Step::Held);
+    let (theirs, ()) = tokio::join!(slow.sync(&owner), async {
+        read.arrived.notified().await;
+        owner.change(json!({"action": "passphrase", "passphrase": NEW})).await;
+        owner.sync().await;
+        OtherDevice::clone_of(&owner, NEW).await.change_and_sync(&owner, "the third passphrase").await;
+        read.resume.notify_one();
+    });
+    assert_eq!(theirs, keys("different", "current"));
+    assert!(owner.clone_with(("passphrase", "the third passphrase")).await.is_ok());
+    for replaced in [OLD, NEW] {
+        assert_eq!(owner.clone_with(("passphrase", replaced)).await, Err("vault_unlock_failed".into()));
+    }
+}
+
+/// The same unencrypted project on two computers, encrypted on each: the machine's copy stays that of the one whose keybag came
+/// first, however their syncs meet. The other is told, and sends nothing there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_encrypted_on_two_computers_keeps_the_first_ones_copy() {
+    for meet in [None, Some(Step::Held), Some(Step::Listed)] {
+        let f = Fixture::new().await;
+        write_media(&f.a, "png", MEDIA);
+        let id = f.created.keybag.project_id();
+        make_project(&f.b, id, "Film", &[("one", "theirs")]);
+        let theirs = Keybag::create(id, SecretString::from(NEW.to_owned())).unwrap();
+        let (our_raw, their_raw) = (f.created.keybag.to_bytes().unwrap(), theirs.keybag.to_bytes().unwrap());
+        let their_keys = Arc::new(SyncKeys::derive(&theirs.secret).unwrap());
+        let first = || sync_project_dir(&f.a, f.keys(), &our_raw, "nas", &f.client);
+        let second = || sync_project_dir(&f.b, their_keys.clone(), &their_raw, "nas", &f.client);
+        let refused = match meet {
+            None => {
+                first().await.unwrap();
+                second().await
+            }
+            // The second looked before the first one's keybag was there.
+            Some(Step::Held) => {
+                let looked = pause(&f.b, Step::Held);
+                tokio::join!(second(), async { looked.arrived.notified().await; first().await.unwrap(); looked.resume.notify_one(); }).0
+            }
+            // The first one's keybag is there, its content isn't yet.
+            Some(step) => {
+                let began = pause(&f.a, step);
+                let (ours, theirs) = tokio::join!(first(), async { began.arrived.notified().await; let theirs = second().await; began.resume.notify_one(); theirs });
+                ours.unwrap();
+                theirs
+            }
+        }.unwrap_err();
+        assert!(refused.code == "vault_copy_other_key" && refused.message.contains("nas"), "{}: {}", refused.code, refused.message);
+        assert_eq!(second().await.unwrap_err().code, "vault_copy_other_key");
+        assert_eq!(first().await.unwrap().pushed_deltas, 0);
+        let copy = f.home.path().join("copy");
+        f.clone_to(&copy).await;
+        assert_eq!((box_prompts(&copy), scan_local_media(&copy).unwrap().len()), (box_prompts(&f.a), 1));
+
+        // Another machine takes the second one's.
+        let other = Fixture::new().await;
+        assert!(sync_project_dir(&f.b, their_keys.clone(), &their_raw, "other", &other.client).await.unwrap().pushed_deltas > 0);
+    }
+}
+
+/// Two computers with one key, and no copy yet, send their first keybag at once: the later one keeps the other's passphrase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_first_keybags_at_once_make_one_copy() {
+    let f = Fixture::new().await;
+    make_project(&f.b, f.created.keybag.project_id(), "Film", &[("one", "theirs")]);
+    let mut changed = f.created.keybag.clone();
+    changed.change_passphrase(&f.created.secret, SecretString::from(NEW.to_owned())).unwrap();
+    keybag_replaced(&f.b, &f.created.keybag, &changed).unwrap();
+    let (our_raw, their_raw) = (f.created.keybag.to_bytes().unwrap(), changed.to_bytes().unwrap());
+    let looked = pause(&f.a, Step::Held);
+    let (ours, theirs) = tokio::join!(sync_project_dir(&f.a, f.keys(), &our_raw, "nas", &f.client), async {
+        looked.arrived.notified().await;
+        let theirs = sync_project_dir(&f.b, f.keys(), &their_raw, "nas", &f.client).await.unwrap();
+        looked.resume.notify_one();
+        theirs
+    });
+    assert_eq!((json!(ours.unwrap().keys), json!(theirs.keys)), (keys("different", "current"), current()));
+    let opens = async |passphrase: &str| fetch_and_unlock_keybag(&f.client, "nas", &f.keys().vault_id(), Credential::Passphrase(SecretString::from(passphrase.to_owned()))).await.map(drop).map_err(|why| why.code.clone());
+    assert_eq!((opens(NEW).await, opens(PASSWORD).await), (Ok(()), Err("vault_unlock_failed".into())));
+}
+
+/// A machine that can't compare keybags is to be updated: nothing goes on there until it is. One whose answers never match ends the sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_that_cannot_compare_keybags_is_refused() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let owner = Owner::with_content().await;
+    let tag = |tag| owner.f.peer.give_keybag_tag(tag);
+    let refused = async |code: &str| {
+        let (status, said) = owner.post(&format!("/v1/projects/{}/vault/sync", owner.vault.id), json!({"machine": "nas"})).await;
+        assert_eq!((status, &said["error"]["code"]), (409, &json!(code)), "{said}");
+        said["error"].to_string()
+    };
+    tag(Some(None));
+    assert!(refused("vault_keybag_unsupported").await.contains("Update Cozy on nas"));
+    assert_eq!(owner.f.client.list_vaults().await.unwrap().vaults[0].latest_seq, 0, "no content went there");
+    tag(None);
+    assert_eq!(owner.sync().await["keys"], current());
+
+    owner.change(json!({"action": "passphrase", "passphrase": NEW})).await;
+    let content = owner.content();
+    tag(Some(None));
+    refused("vault_keybag_unsupported").await;
+    tag(Some(Some("\"another\"")));
+    refused("vault_keybag_changed").await;
+    assert_eq!(owner.content(), content);
+    assert!(owner.clone_with(("passphrase", OLD)).await.is_ok(), "the copy's keybag is as it was");
+    tag(None);
+    assert_eq!(owner.sync().await["keys"], current());
+    assert!(owner.clone_with(("passphrase", NEW)).await.is_ok());
+}

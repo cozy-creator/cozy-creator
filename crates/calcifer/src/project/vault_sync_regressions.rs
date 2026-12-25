@@ -17,6 +17,7 @@ const MEDIA: &[u8] = b"shared media";
 pub(crate) enum Step {
     CloneLog,
     Asked,
+    Held,
     Listed,
     Merge,
 }
@@ -1001,7 +1002,7 @@ async fn pulling_legacy_v1_envelope_imports_lock_assets_once_into_crdt() {
 
     // Publish keybag + encrypted blobs + a genuine legacy version = 1 envelope directly to the peer.
     f.client
-        .put_vault_keybag(&vault_id, f.created.keybag.to_bytes().unwrap())
+        .put_vault_keybag(&vault_id, f.created.keybag.to_bytes().unwrap(), None)
         .await
         .unwrap();
     for (sha, ext) in [(&sha1, "png"), (&sha2, "png")] {

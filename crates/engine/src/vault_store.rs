@@ -42,6 +42,11 @@ pub(crate) struct VaultStore {
     conn: Mutex<Connection>,
 }
 
+/// What a keybag is known by, quoted as an `ETag` is.
+pub(crate) fn keybag_tag(raw_json: &[u8]) -> String {
+    format!("\"{}\"", api::ids::Digest::of(raw_json))
+}
+
 impl VaultStore {
     /// Opens or initializes the vault store strictly under `root` with a `quota_bytes` ceiling.
     pub(crate) fn open(root: &Path, quota_bytes: u64) -> io::Result<Self> {
@@ -156,12 +161,13 @@ impl VaultStore {
         })
     }
 
-    /// Initial keybag or rewrap. A non-empty log needs an atomic replacement snapshot
-    /// to rotate, including when the request comes from an older controller.
+    /// Initial keybag or rewrap, in place of the one whose [`keybag_tag`] is `replaces` (`None`: of none). A non-empty log needs an
+    /// atomic replacement snapshot to rotate, including when the request comes from an older controller.
     pub(crate) fn put_keybag(
         &self,
         vault_id: &str,
         raw_json: &[u8],
+        replaces: Option<&str>,
     ) -> Result<VaultKeybagAck, Error> {
         validate_hex64("vault_id", vault_id)?;
         let generation = keybag_generation(raw_json)?;
@@ -203,6 +209,12 @@ impl VaultStore {
             }
             None => 0,
         };
+        if self.held_keybag(&tx, vault_id)?.map(|raw| keybag_tag(&raw)).as_deref() != replaces {
+            return Err(Error::conflict(
+                "vault_keybag_changed",
+                "Another computer changed this backup's keys meanwhile. Sync again.",
+            ));
+        }
 
         let used = total_used_bytes(&tx)?;
         check_quota(used, old_bytes, new_bytes, self.quota_bytes)?;
@@ -235,8 +247,13 @@ impl VaultStore {
     /// Reads the stored encrypted keybag JSON bytes for `vault_id`.
     pub(crate) fn get_keybag(&self, vault_id: &str) -> Result<Vec<u8>, Error> {
         validate_hex64("vault_id", vault_id)?;
-        let path = self.vault_dir(vault_id).join("keybag.json");
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.held_keybag(&conn, vault_id)?.ok_or_else(|| {
+            Error::not_found("vault_keybag_not_found", "no keybag is stored for this vault")
+        })
+    }
+
+    fn held_keybag(&self, conn: &Connection, vault_id: &str) -> Result<Option<Vec<u8>>, Error> {
         // Prior stores kept the keybag in a file. Keep it readable until the first
         // transactional write. New keybags and generation pointers share one WAL.
         if let Some(raw) = conn
@@ -248,7 +265,7 @@ impl VaultStore {
             .optional()
             .map_err(sqlite_err)?
         {
-            return Ok(raw);
+            return Ok(Some(raw));
         }
         let has_keybag: Option<i64> = conn
             .query_row(
@@ -259,17 +276,11 @@ impl VaultStore {
             .optional()
             .map_err(sqlite_err)?;
         if has_keybag.unwrap_or(0) <= 0 {
-            return Err(Error::not_found(
-                "vault_keybag_not_found",
-                "no keybag is stored for this vault",
-            ));
+            return Ok(None);
         }
-        match fs::read(&path) {
-            Ok(bytes) => Ok(bytes),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Err(Error::not_found(
-                "vault_keybag_not_found",
-                "no keybag is stored for this vault",
-            )),
+        match fs::read(self.vault_dir(vault_id).join("keybag.json")) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(io_err(err)),
         }
     }
@@ -1165,29 +1176,36 @@ mod tests {
         let vault_id = hex_id(0x11);
 
         let g1 = keybag_json(1, "slot-v1");
-        let ack1 = store.put_keybag(&vault_id, &g1).unwrap();
+        let ack1 = store.put_keybag(&vault_id, &g1, None).unwrap();
         assert_eq!(ack1.generation, 1);
         assert_eq!(store.get_keybag(&vault_id).unwrap(), g1);
 
         // Same generation replacement (e.g. passphrase change) succeeds.
         let g1_rewrap = keybag_json(1, "slot-v1-rewrapped");
-        store.put_keybag(&vault_id, &g1_rewrap).unwrap();
+        store.put_keybag(&vault_id, &g1_rewrap, Some(&keybag_tag(&g1))).unwrap();
+        assert_eq!(store.get_keybag(&vault_id).unwrap(), g1_rewrap);
+
+        // One made from a keybag that was replaced since, or from none, replaces nothing.
+        for replaces in [Some(keybag_tag(&g1)), None] {
+            let late = store.put_keybag(&vault_id, &keybag_json(1, "late"), replaces.as_deref()).unwrap_err();
+            assert_eq!((late.code.as_str(), late.http_status()), ("vault_keybag_changed", 409));
+        }
         assert_eq!(store.get_keybag(&vault_id).unwrap(), g1_rewrap);
 
         // Advancing to generation 2 succeeds.
         let g2 = keybag_json(2, "slot-v2");
-        let ack2 = store.put_keybag(&vault_id, &g2).unwrap();
+        let ack2 = store.put_keybag(&vault_id, &g2, Some(&keybag_tag(&g1_rewrap))).unwrap();
         assert_eq!(ack2.generation, 2);
         assert_eq!(store.get_keybag(&vault_id).unwrap(), g2);
 
         // Downgrading back to generation 1 is strictly refused.
-        let downgrade = store.put_keybag(&vault_id, &g1).unwrap_err();
+        let downgrade = store.put_keybag(&vault_id, &g1, None).unwrap_err();
         assert_eq!(downgrade.code, "vault_generation_downgrade");
         assert_eq!(downgrade.http_status(), 409);
 
         // Generation 0 is refused.
         let zero = store
-            .put_keybag(&vault_id, &keybag_json(0, "zero"))
+            .put_keybag(&vault_id, &keybag_json(0, "zero"), None)
             .unwrap_err();
         assert_eq!(zero.code, "vault_invalid_generation");
         assert_eq!(zero.http_status(), 400);
@@ -1249,7 +1267,7 @@ mod tests {
         let b2 = hex_id(0xa2);
         let b3 = hex_id(0xa3);
 
-        store.put_keybag(&vault_id, &keybag_json(1, "g1")).unwrap();
+        store.put_keybag(&vault_id, &keybag_json(1, "g1"), None).unwrap();
         store
             .append_log(&vault_id, &test_envelope(0x10, 1, &[1u8; 24]))
             .unwrap();
@@ -1276,7 +1294,7 @@ mod tests {
         // A bare keybag switch must not invalidate a published backup.
         assert_eq!(
             store
-                .put_keybag(&vault_id, &keybag_json(2, "g2"))
+                .put_keybag(&vault_id, &keybag_json(2, "g2"), None)
                 .unwrap_err()
                 .code,
             "vault_snapshot_required"
@@ -1394,7 +1412,7 @@ mod tests {
         let vault_id = hex_id(0x44);
 
         store
-            .put_keybag(&vault_id, &keybag_json(1, "small"))
+            .put_keybag(&vault_id, &keybag_json(1, "small"), None)
             .unwrap();
         store
             .put_blob(&vault_id, &hex_id(0xb1), Some(1), &[7u8; 300])
@@ -1409,7 +1427,7 @@ mod tests {
 
         // Rotating and purging gen 1 frees quota so the new blob fits.
         store
-            .put_keybag(&vault_id, &keybag_json(2, "small"))
+            .put_keybag(&vault_id, &keybag_json(2, "small"), Some(&keybag_tag(&keybag_json(1, "small"))))
             .unwrap();
         store.delete_generation(&vault_id, 1).unwrap();
         store
@@ -1440,7 +1458,7 @@ mod tests {
 
         let keybag = keybag_json(1, "small");
         let kb_len = keybag.len() as u64;
-        store.put_keybag(&vault_id, &keybag).unwrap();
+        store.put_keybag(&vault_id, &keybag, None).unwrap();
         store.put_blob(&vault_id, &b1, None, &[1u8; 400]).unwrap();
 
         // Replacing b1 credits its existing 400 bytes; uploading a distinct b2 does not.
@@ -1474,7 +1492,7 @@ mod tests {
 
         {
             let store = VaultStore::open(&root, DEFAULT_QUOTA_BYTES).unwrap();
-            store.put_keybag(&vault_id, &keybag_json(1, "g1")).unwrap();
+            store.put_keybag(&vault_id, &keybag_json(1, "g1"), None).unwrap();
             store
                 .put_blob(&vault_id, &b1, Some(1), b"CZVB1-committed")
                 .unwrap();
