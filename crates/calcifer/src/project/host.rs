@@ -402,6 +402,24 @@ impl Host {
         calcifer.record(&self.journal().ok()?.run_by_number(number).ok()??).ok()
     }
 
+    /// Run `id` of any project, as its record says now.
+    pub(crate) fn any(&self, id: &RunId) -> Option<Run> {
+        self.api.calcifer.run_now(id)
+    }
+
+    /// That one once it ended, or is gone.
+    pub(crate) async fn any_ended(&self, id: &RunId) {
+        let mut tail = self.api.calcifer.subscribe();
+        while self.any(id).is_some_and(|run| !matches!(run.status, RunStatus::Completed | RunStatus::Failed | RunStatus::Canceled)) {
+            crate::Calcifer::moved(&mut tail, id).await;
+        }
+    }
+
+    /// Whether run `id` was sent behind everything anyone asked for.
+    pub(crate) fn speculative(&self, id: &RunId) -> bool {
+        self.journal().and_then(|store| store.run(id.as_str())).ok().flatten().is_some_and(|row| row.spec.priority.is_speculative())
+    }
+
     /// The run once it ended and each output landed here or failed to.
     pub(crate) async fn wait(&self, id: &RunId) -> Result<Run, Error> {
         self.until(id, |run| !run.output.iter().any(OutputItem::owed)).await
