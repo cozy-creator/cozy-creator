@@ -25,7 +25,7 @@ const { Outbox } = await import("../src/api/outbox.ts")
 
 const settle = () => new Promise((done) => setImmediate(done))
 
-describe("Outbox: only what has to do with an upload waits for it", () => {
+describe("Outbox: what waits for an upload", () => {
   let outbox, sent, refused
   beforeEach(() => {
     outbox = new Outbox()
@@ -40,38 +40,67 @@ describe("Outbox: only what has to do with an upload waits for it", () => {
     return held
   }
 
-  it("lets the rest go on, and keeps the order of what changes or needs the same", async () => {
+  it("lets words and moves go on, and keeps the order around a render", async () => {
     const video = upload("video", ["a"])
     add("words in c", ["c"])
-    add("render c, with a and b", [], { needs: ["c", "a", "b"] })
-    add("render d, with b", [], { needs: ["d", "b"] })
-    add("more words in c", ["c"])
+    add("a's name in c", [], { after: ["c", "a"] })
     add("move", undefined)
-    add("a of another project", ["a"], { project: "q" })
+    add("words in a", ["a"])
     await settle()
-    assert.deepEqual(sent, ["words in c", "render d, with b", "move", "a of another project"])
-    assert.equal(outbox.owed.get().count, 3)
+    assert.deepEqual(sent.splice(0), ["words in c", "move"])
+    add("render d", [], { uses: ["d"] })
+    add("words in d", ["d"])
+    add("what's selected", undefined, { view: "selection" })
+    add("cancel", [], { atOnce: true })
+    add("render in another project", [], { uses: ["a"], project: "q" })
+    await settle()
+    assert.deepEqual(sent.splice(0), ["what's selected", "cancel", "render in another project"])
+    assert.equal(outbox.owed.get().count, 5)
     video.resolve()
     await settle()
-    assert.deepEqual(sent.slice(4), ["video", "render c, with a and b", "more words in c"])
+    assert.deepEqual(sent, ["video", "a's name in c", "words in a", "render d", "words in d"])
     assert.equal(outbox.quiet.get(), true)
   })
 
-  it("refuses what needs a file that won't come, and what waits for one when its project closes", async () => {
-    const port = outbox.scoped(() => "p", "p")
-    const video = upload("video", ["a"], { refused: () => port.giveUp(new Error(), ["a"]) })
-    add("render with a", [], { needs: ["a"] })
+  it("renders nothing without a file that won't come, whichever was asked after it", async () => {
+    const [video, another] = [upload("video", ["a"], { brings: "video" }), upload("another", ["b"], { brings: "another" })]
+    let why
+    add("render d", [], { uses: ["d"], refused: (error) => (why = error.message) })
     add("words after a", [], { after: ["a"] })
+    const later = upload("later", ["c"], { brings: "later" })
+    later.reject(new Error("no room"))
+    await settle()
+    assert.deepEqual([refused.splice(0), why, sent], [["later"], undefined, []], "it was asked before that one")
     video.reject(new Error("no room"))
     await settle()
-    assert.deepEqual([refused, sent], [["render with a"], ["words after a"]])
-    upload("another", ["b"])
-    add("render with b", ["c"], { needs: ["b"] })
+    assert.deepEqual([refused, why, sent], [["video"], "video wasn't saved", ["words after a"]])
+    another.resolve()
+  })
+
+  it("never sends a render that's taken back, and none that waits when its project closes", async () => {
+    const port = outbox.scoped(() => "p", "p")
+    const video = upload("video", ["a"])
+    add("render c", [], { uses: ["c", "take 1"] })
+    add("render d", [], { uses: ["d", "take 2"] })
     add("words in c", ["c"])
-    add("render d", [], { needs: ["d"] })
+    assert.deepEqual([port.giveUp(new Error(), "take 1"), port.giveUp(new Error(), "take 1"), refused], [true, false, ["render c"]])
+    await settle()
+    assert.deepEqual(sent, [])
     port.giveUp(new Error())
     await settle()
-    assert.deepEqual([refused.slice(1), sent.slice(1)], [["render with b"], ["render d", "words in c"]])
+    assert.deepEqual([refused, sent], [["render c", "render d"], ["words in c"]])
+    video.resolve()
+  })
+
+  it("gives what's being made its new name before anything says it", async () => {
+    const video = upload("video", ["a"])
+    add("a's name in c", [], { after: ["c", "a"] })
+    add("render c", [], { uses: ["c"] })
+    add("first name", ["a"], { naming: true })
+    add("second name", ["a"], { naming: true })
+    video.resolve()
+    await settle()
+    assert.deepEqual(sent, ["video", "first name", "second name", "a's name in c", "render c"])
   })
 
   it("sends the bytes again when Calcifer no longer holds them", async () => {
@@ -85,17 +114,17 @@ describe("Outbox: only what has to do with an upload waits for it", () => {
       },
     })
     add("rename a", ["a"])
-    add("render b", ["b"])
+    add("words in b", ["b"])
     await settle()
-    assert.deepEqual(sent, ["render b"])
+    assert.deepEqual(sent, ["words in b"])
     again.resolve()
     await settle()
-    assert.deepEqual([sent, refused], [["render b", "video", "rename a"], []])
+    assert.deepEqual([sent, refused], [["words in b", "video", "rename a"], []])
   })
 
   it("sends nothing of a project that was locked", async () => {
     const video = upload("video", ["a"])
-    add("render with a", [], { needs: ["a"] })
+    add("render with a", [], { uses: ["a"] })
     outbox.discardProject("p")
     video.resolve()
     await settle()

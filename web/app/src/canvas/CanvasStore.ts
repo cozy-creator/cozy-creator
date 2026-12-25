@@ -2,7 +2,7 @@ import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
 import { ApiError, type Client, type CropAssetResponse, type Write } from "../api/client"
-import { type Action, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
+import { type Action, FILE_NOT_SAVED, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
 import { newerRun } from "../api/queries"
 import { isProjectRetired, projectRetired } from "../api/transport"
@@ -399,6 +399,8 @@ interface Saying {
 /** Whether `body` changes any field. */
 const saysAny = (body: AssetPatch) => Object.keys({ ...body.fields, ...body.typed?.fields }).length > 0
 
+/** A render its person canceled before it was sent: nothing went wrong. */
+const CANCELED = new ApiError(409, { kind: "conflict", code: "canceled", message: "Canceled before it was sent" })
 /** An upload its person took back: nothing went wrong. */
 const tookBack = (error: unknown) => error instanceof DOMException && error.name === "AbortError"
 /** How often a file goes again because Calcifer, started anew say, had let it go before its box was made. */
@@ -854,8 +856,8 @@ export class CanvasStore {
 
   async prepareClose() {
     if (this.retired) return
-    // A file may take longer than the project stays open. What was typed after what waits for it goes now.
-    this.outbox.giveUp(new ApiError(409, { kind: "conflict", code: "file_not_saved", message: "The project closed before its files were saved" }))
+    // A file may take longer than the project stays open: what waits for it isn't sent, and what was typed since goes now.
+    this.outbox.giveUp(new ApiError(409, { kind: "conflict", code: FILE_NOT_SAVED, message: "The project closed before its files were saved" }))
     const saved = await Promise.all([...this.byLocalName.keys()].map((name) => this.save(name)))
     this.sendMoves()
     if (saved.some((ok) => !ok)) throw new Error("A canvas edit still needs attention")
@@ -3098,6 +3100,7 @@ export class CanvasStore {
     if (!from) return
     const key = rec.localName
     const { viewed } = rec.ui
+    const version = number === undefined ? undefined : this.numberOf(rec, number)
     const cut: PageFile = { of: { sha256: from.sha256, path: from.path, number: number ?? shownOf(rec)?.number ?? 1 }, rect }
     const here = this.files.add(cut)
     const { number: next, row } = nextTake({ ...rec, asset }, { ...from, ...size, sha256: here, path: "", display_aspect: undefined })
@@ -3105,17 +3108,18 @@ export class CanvasStore {
     this.over<CropAssetResponse>(
       key,
       (now) => ({ ...row(now), version: next, approved: next, pinned: true }),
-      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(number === undefined ? {} : { version: number }), ...rect }, write),
+      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(version && { version: version() }), ...rect }, write),
       "crop",
       edit,
       {
+        brings: `The crop of ${key}`,
         adds: next,
         done: (answer) => {
           this.takeSaved(rec.id, next, cut, answer.version)
           saved?.()
         },
         refused: () => {
-          this.takeLost(rec.id, next, here, `The crop of ${key}`)
+          this.takeLost(rec.id, next, here)
           this.view(key, viewed)
         },
       },
@@ -3382,10 +3386,29 @@ export class CanvasStore {
     }
   }
 
+  /** The question `take` asked wasn't sent, as a file isn't there: it's back where it was written, before what was written since. */
+  private unasked(id: NodeId, take: string, question: string, error: ApiError) {
+    const rec = this.getById(id)
+    const field = rec && this.chatOf(rec.localName)?.field
+    if (!field) return
+    const { chat } = rec.ui
+    const asked = chat?.sent?.find((one) => one.take === take)
+    const back = (since: string) => [question, since].filter((words) => words.trim()).join("\n\n")
+    const editing = chat?.editing && { ...chat.editing, typed: back(chat.editing.typed) }
+    this.patchUiById(id, { chat: { ...chat, editing, sent: chat?.sent?.filter((one) => one !== asked), ...(chat?.end === take && { end: asked?.after }) } })
+    if (!editing) this.setDraft(rec.localName, field, back(String(valueIn(rec, field) ?? "")))
+    this.note(`Couldn't ask ${rec.localName}`, error)
+  }
+
   /** Keeps why the question `take` asked wasn't sent, with it. */
   private notAsked(id: NodeId, take: string, failure: ErrorBody) {
     const chat = this.getById(id)?.ui.chat
     if (chat) this.patchUiById(id, { chat: { ...chat, sent: chat.sent?.map((one) => (one.take === take ? { ...one, failure } : one)) } })
+  }
+
+  /** Whether box `name`'s words are with Calcifer, and every name that waited for a box or take. */
+  ready(name: string): Promise<boolean> {
+    return Promise.all([this.save(name), ...this.owed.values()]).then((all) => all.every(Boolean))
   }
 
   run(name: string, also: Also = {}) {
@@ -3407,9 +3430,7 @@ export class CanvasStore {
 
     const local = !also.videoSpan && madeHere(asset.tool)
     const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
-    const typed = this.save(key)
-    const needs = this.needsOf(id)
-    const saved = Promise.all([typed, ...needs.flatMap((thing) => this.owed.get(`${id} ${thing}`) ?? [])]).then((all) => all.every(Boolean))
+    const saved = this.ready(key)
     if (!on.length) {
       this.updateRecord(id, (cur) => ({
         ...cur,
@@ -3468,29 +3489,33 @@ export class CanvasStore {
       }))
     }
     const once = `take-${crypto.randomUUID()}`
+    const saying = this.saying(id, { pickup: also.pickup, question: also.question })
+    let asks: Pick<Also, "pickup" | "question"> | undefined
     this.act(id, {
       changes: [],
-      needs,
-      send: async (served, write) =>
-        (await saved)
+      uses: [id, take],
+      send: async (served, write) => {
+        asks ??= this.goingOut(saying)
+        return (await saved)
           ? this.client.render(
               this.projectId!,
               [served],
               local || also.on ? on : [],
               once,
               {
-                pickup: also.pickup,
+                pickup: asks.pickup,
                 takes: [take],
                 character_look: also.characterLook,
                 video_span: also.videoSpan,
                 gpus: also.gpus,
                 ...(also.agreed ? { agreed: also.agreed } : {}),
-                question: also.question,
+                question: asks.question,
                 returned: also.returned,
               },
               write.once,
             )
-          : null,
+          : null
+      },
       done: (answer) => {
         settle(answer ? nextProjectOrder() : undefined)
         if (!answer && also.question !== undefined) this.notAsked(id, take, { kind: "conflict", code: "not_saved", message: "This box's settings couldn't be saved, so the question wasn't sent." })
@@ -3498,7 +3523,11 @@ export class CanvasStore {
       },
       refused: (error) => {
         settle()
+        if (this.getById(id)?.ui.characterPreview === take) this.patchUiById(id, { characterPreview: undefined })
+        asks ??= this.goingOut(saying)
+        if (error === CANCELED) return
         if (also.question === undefined) return this.note(`Couldn't render ${name}`, error)
+        if (asks.question && error instanceof ApiError && error.body.code === FILE_NOT_SAVED) return this.unasked(id, take, asks.question, error)
         this.notAsked(id, take, error instanceof ApiError ? error.body : { kind: "unavailable", code: "not_sent", message: "Cozy couldn't be reached, so the question wasn't sent." })
       },
     })
@@ -3506,7 +3535,7 @@ export class CanvasStore {
 
   async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
-    if (!rec || !this.projectId || !(await this.save(rec.localName))) throw new Error(`${name} isn't saved yet`)
+    if (!rec || !this.projectId || !(await this.ready(rec.localName))) throw new Error(`${name} isn't saved yet`)
     return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
@@ -3595,7 +3624,7 @@ export class CanvasStore {
     const once = `join-${crypto.randomUUID()}`
     this.act(id, {
       changes: [],
-      needs: this.needsOf(id),
+      uses: [id],
       send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, {}, write.once),
       done: (answer) => {
         settle(answer ? nextProjectOrder() : undefined)
@@ -3603,7 +3632,7 @@ export class CanvasStore {
       },
       refused: (error) => {
         settle()
-        this.note(`Couldn't put ${name}'s video together`, error)
+        if (error !== CANCELED) this.note(`Couldn't put ${name}'s video together`, error)
       },
     })
   }
@@ -3713,7 +3742,7 @@ export class CanvasStore {
     send: (served: string, write: Write, show: (row: Partial<Asset>) => void) => Promise<T | null>,
     what: string,
     edit: string | undefined,
-    then?: Pick<Action, "until" | "changes"> & { adds?: number; done?(answer: T): void; refused?(error: unknown): void; gone?(): void },
+    then?: Pick<Action, "until" | "changes" | "brings" | "atOnce"> & { adds?: number; done?(answer: T): void; refused?(error: unknown): void; gone?(): void },
   ) {
     const rec = this.get(name)
     if (!rec?.asset) return
@@ -3726,6 +3755,8 @@ export class CanvasStore {
       changes: then?.changes ?? [takesOf(id)],
       send: (served, write) => send(served, write, show),
       until: then?.until,
+      brings: then?.brings,
+      atOnce: then?.atOnce,
       edit,
       done: (answer) => {
         if (!answer) return void (edit && this.history.forget(edit))
@@ -3952,7 +3983,7 @@ export class CanvasStore {
     let note = 0
     const undo = () => {
       dismiss(note)
-      this.takeLost(id, number, here, what)
+      this.takeLost(id, number, here)
       const now = this.getById(id)
       if (now?.ui.viewed === number) this.view(now.localName, viewed)
     }
@@ -3964,6 +3995,7 @@ export class CanvasStore {
       edit,
       {
         until: this.uploading(here, edit, async (signal, again) => { source = await bytes(signal, again) }),
+        brings: what,
         adds: number,
         done: (answer) => {
           this.files.saved(here, source)
@@ -3990,15 +4022,10 @@ export class CanvasStore {
     if (as !== number) this.sayOtherwise((mention, said) => (said?.id === id && said.number === number ? mention.replace(`.${number}`, `.${as}`) : mention))
   }
 
-  /** Take `number` won't be: no box says it, and what needs it is refused. */
-  private takeLost(id: NodeId, number: number, here: string, what: string) {
+  /** Take `number` won't be: no box says it. */
+  private takeLost(id: NodeId, number: number, here: string) {
     this.sayOtherwise((mention, said) => (said?.id === id && said.number === number ? null : mention))
     this.files.drop(here)
-    this.wontCome([takesOf(id)], what)
-  }
-
-  private wontCome(things: string[], what: string) {
-    this.outbox.giveUp(new ApiError(409, { kind: "conflict", code: "file_not_saved", message: `${what} wasn't saved` }), things)
   }
 
   /** What `bytes` brings to Calcifer for `edit`, shown from here meanwhile. It can be taken back until it's all there. */
@@ -4331,12 +4358,13 @@ export class CanvasStore {
     })
   }
 
+  /** Cancels are never held up by an upload, and a render that waits for one is never sent. */
   cancelTake(name: string, take: Taking) {
     const rec = this.get(name)
     const asset = rec?.asset
     const project = this.projectId
     if (!rec || !asset || !project) return
-    if (take.id && suppressedTakesOf(rec).has(take.id)) return
+    if (take.id && (suppressedTakesOf(rec).has(take.id) || this.outbox.giveUp(CANCELED, take.id))) return
     const id = rec.id
     // A chat's answer by its take: that also stops what it calls for, and offers to go on (cl-1486).
     const run = take.id && this.chatOf(name) ? undefined : take.run
@@ -4387,6 +4415,8 @@ export class CanvasStore {
       run !== undefined ? `cancel run ${this.runName(run)} of` : "cancel a take of",
       undefined,
       {
+        changes: [],
+        atOnce: true,
         done: (answer) => {
           if (answer.id && typeof answer.number === "number" && answer.status) this.applyRun(answer as Run)
         },
@@ -4446,7 +4476,10 @@ export class CanvasStore {
       ...(optimisticRun ? { run: optimisticRun } : {}),
     }))
 
+    this.outbox.giveUp(CANCELED, id)
     this.act(id, {
+      changes: [],
+      atOnce: true,
       send: (served, write) => this.client.cancelRender(this.projectId!, [served], write.once),
       done: (answer) => {
         const canceled =
@@ -4775,7 +4808,7 @@ export class CanvasStore {
     return Object.fromEntries(Object.entries(fields).map(([field, value]) => [field, this.goes(id, field, value)])) as AssetPatch["fields"]
   }
 
-  /** What was left out of `fields` as they went is said once each box or take it names is there, before anything that needs it goes. */
+  /** What was left out of `fields` as they went is said once each box or take it names is there. */
   oweNames(id: NodeId, fields: Record<string, unknown>, edit: string) {
     for (const thing of new Set(this.comingIn(fields, id))) {
       const key = `${id} ${thing}`
@@ -4792,6 +4825,18 @@ export class CanvasStore {
       void said.then(() => {
         if (this.owed.get(key) === said) this.owed.delete(key)
       })
+    }
+  }
+
+  /** Calcifer has called box `from` `to` since the words still owed were written: what isn't merged with what it has says so too. */
+  private owedAs(from: string, to: string) {
+    for (const [id, fields] of this.unsaid) {
+      for (const [field, left] of fields) {
+        const typed = this.typedFrom.get(id)
+        if (typeof left.full === "string" && typed?.has(field)) continue
+        left.full = mentionsMoved(left.full, new Map([[nameKey(from), to]]))
+        typed?.delete(field)
+      }
     }
   }
 
@@ -4834,8 +4879,10 @@ export class CanvasStore {
     })
   }
 
-  /** What boxes say that Calcifer hasn't heard yet, with each mention as `to` says it: null, and it's gone. */
-  private sayOtherwise(to: (mention: string, said: ReturnType<CanvasStore["mentionOf"]> & { id?: NodeId } | null) => string | null) {
+  /** What boxes say that Calcifer hasn't heard yet, with each mention as `to` says it: null, and it's gone. `renamed` makes it so, before any of it
+   *  is kept. */
+  private sayOtherwise(to: (mention: string, said: ReturnType<CanvasStore["mentionOf"]> & { id?: NodeId } | null) => string | null, renamed = () => {}) {
+    const then: (() => void)[] = []
     for (const { id, localName } of [...this.activeRecords()]) {
       const change = (value: unknown) =>
         mentionsSaid(value, (mention) => {
@@ -4847,26 +4894,44 @@ export class CanvasStore {
       if (words && !(same(all(words.sentFields), words.sentFields) && same(all(words.fieldDrafts), words.fieldDrafts))) {
         this.changeWords(id, ({ sentFields, fieldDrafts }) => ({ sentFields: all(sentFields), fieldDrafts: all(fieldDrafts) }))
         this.syncActiveDraftFromLive(id)
-        this.keepWords(id)
-        this.reshape(localName)
+        then.push(() => {
+          this.keepWords(id)
+          this.reshape(this.getById(id)!.localName)
+        })
       }
       const takes = this.draftTakes.get(id)
       if (takes?.drafts.some(({ fields }) => !same(all(fields), fields))) {
         this.draftTakes.set(id, { ...takes, drafts: takes.drafts.map((draft) => ({ ...draft, fields: all(draft.fields) })) })
         for (const sent of this.heldDrafts(id).owed) if (sent.draft) sent.draft = { ...sent.draft, fields: all(sent.draft.fields) as Draft["fields"] }
-        void this.keepDrafts(id)
-        this.notify(localName)
+        then.push(() => {
+          void this.keepDrafts(id)
+          this.notify(this.getById(id)!.localName)
+        })
+      }
+      const { waiting, continuing, chat } = this.getById(id)!.ui
+      const asked = chat?.sent?.map((one) => ({ ...one, asked: { ...one.asked, text: one.asked.text && String(change(one.asked.text) ?? "") } }))
+      if (asked && !same(asked, chat!.sent)) this.patchUiById(id, { chat: { ...chat, sent: asked } })
+      if (continuing && !same(change(continuing), continuing)) this.patchUiById(id, { continuing: change(continuing) as typeof continuing })
+      if (waiting && !same(change(waiting), waiting)) {
+        // It waits for a computer to be picked: a question goes back where it was written if a file it names won't come.
+        const { question, ...rest } = change(waiting) as Also
+        const lost = waiting.question !== undefined && mentionsIn(question ?? "").length < mentionsIn(waiting.question).length
+        this.patchUiById(id, lost ? { waiting: undefined, newOpen: undefined } : { waiting: { ...rest, question } })
+        if (lost) then.push(() => this.unasked(id, rest.take!, question ?? "", new ApiError(409, { kind: "conflict", code: FILE_NOT_SAVED, message: "A file it names wasn't saved" })))
       }
       for (const left of this.unsaid.get(id)?.values() ?? []) left.full = change(left.full)
       for (const saying of this.sayings) if (saying.id === id) saying.fields = all(saying.fields)
     }
+    renamed()
+    for (const keep of then) keep()
   }
 
   /** Box `id`, which Calcifer may not have yet, is called `to`: so say the others that name it. */
   private callOtherwise(id: NodeId, to: string, ours: boolean) {
+    const was = this.byLocalName.get(to)
+    if (was && was !== id && isCreatingUnacked(this.getById(was))) this.callOtherwise(was, this.nameFor(to), true)
     const renamed = new Map([[nameKey(this.getById(id)!.localName), to]])
-    this.sayOtherwise((mention, said) => (said?.id === id ? String(mentionsMoved(`<${mention}>`, renamed)).slice(1, -1) : mention))
-    this.renameLocalRecord(id, to, ours)
+    this.sayOtherwise((mention, said) => (said?.id === id ? String(mentionsMoved(`<${mention}>`, renamed)).slice(1, -1) : mention), () => this.renameLocalRecord(id, to, ours))
   }
 
   private typedAnswered(
@@ -6680,13 +6745,6 @@ export class CanvasStore {
     this.outbox.add(inTurn)
   }
 
-  /** What using box `id` as it is takes (`Action.needs`): it, and what its words, slots and clips name. */
-  private needsOf(id: NodeId): string[] {
-    const rec = this.getById(id)
-    const named = textsIn(rec && valuesOf(rec)).flatMap(mentionsIn).flatMap((mention) => this.byLocalName.get(this.mentionOf(mention, rec!.localName)?.name ?? "") ?? [])
-    return [...new Set([id, ...named])].flatMap(bothOf)
-  }
-
   private heardOf(id: NodeId, served: string, signal: AbortSignal, refusal: unknown): Promise<void> {
     const cur = this.getById(id)
     if (!cur || (cur.serverName ?? cur.localName) !== served) return Promise.resolve()
@@ -6818,8 +6876,8 @@ export class CanvasStore {
     let digest = ""
     const named = boxes[0].spec.naming && new Promise<string>((done) => this.naming.set(placed[0].id, done))
     this.outbox.add<{ made: T[]; kept?: Record<string, Card | null> }>({
-      changes: placed.flatMap(({ id }) => bothOf(id)),
-      needs: copied.length ? copied.flatMap(bothOf) : undefined,
+      changes: [...placed.map(({ id }) => id), ...copied].flatMap(bothOf),
+      brings: placed[0].name,
       edit: by,
       until: bytes && this.uploading(here, by, async (signal, again) => {
         const [sent, name] = await Promise.all([bytes(signal, again), named])
@@ -6889,11 +6947,10 @@ export class CanvasStore {
       refused: (error) => {
         this.arriving.delete(hexOf(digest))
         if (bytes) this.files.drop(here)
-        for (const { id, name } of placed) {
+        for (const { id } of placed) {
           this.naming.delete(id)
           const cur = this.getById(id)
           this.sayOtherwise((mention, said) => (said?.id === id ? null : mention))
-          this.wontCome([id], cur?.localName ?? name)
           if (!cur) continue
           for (const note of this.attachedTo(cur.localName)) this.detachNote(note)
           this.serverRows?.delete(cur.localName)
@@ -7149,10 +7206,12 @@ export class CanvasStore {
       baseRev: rec.serverAsset?.etag ?? null,
     })
     // Calcifer changes what it has of the others; it has none that name a box it doesn't have.
-    if (isCreatingUnacked(rec)) this.callOtherwise(id, free, true)
+    const naming = isCreatingUnacked(rec)
+    if (naming) this.callOtherwise(id, free, true)
     else this.renameLocalRecord(id, free, true)
 
     this.act(id, {
+      naming,
       send: (served, write) => this.client.rename(this.projectId!, served, free, write),
       edit,
       done: () => {
@@ -7163,6 +7222,7 @@ export class CanvasStore {
           serverName: free,
         })
         this.keepWords(id)
+        if (!naming) this.owedAs(from, free)
       },
       landed: (error) => (error.status === 404 ? { from, to: free, versions: 0 } : undefined),
       refused: (error) => {
@@ -7181,9 +7241,7 @@ export class CanvasStore {
           (eff): eff is Extract<OverlayEffect, { type: "revert_local_name" }> => eff.type === "revert_local_name",
         )
         const after = this.getById(id)
-        if (revertEffect && after && after.localName !== revertEffect.toName) {
-          this.renameLocalRecord(id, revertEffect.toName, true)
-        }
+        if (revertEffect && after && after.localName !== revertEffect.toName) this.callOtherwise(id, revertEffect.toName, true)
         if (this.state && this.serverRows && this.viewport) this.reconcile()
       },
     })
