@@ -947,6 +947,11 @@ impl PlanLadder {
         self.rungs.len() - 1
     }
 
+    /// What a run by the plan at `at` copies onto the card: every block that doesn't stay.
+    pub(crate) fn streamed_bytes(&self, at: usize) -> u64 {
+        staying_order(&self.block_vmm_bytes).iter().skip(self.rungs[at].0.resident).sum()
+    }
+
     /// The first plan that needs at most `bytes`, or the last.
     pub(crate) fn largest_within(&self, bytes: u64) -> usize {
         self.rungs.iter().position(|(rung, _)| rung.peak_total <= bytes).unwrap_or(self.last())

@@ -37,7 +37,7 @@ use crate::exec::dma_stage::PinnedDmaConfig;
 use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing, UploadSource};
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
-use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan_inner, gelu_erf, map_strassen_err};
+use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, Stays, execute_plan_inner, gelu_erf, map_strassen_err};
 use crate::exec::expert_slots::{ExpertLayer, ROOM};
 #[cfg(feature = "cuda")]
 use crate::exec::expert_slots::{ExpertSlots, RunMark, SlotTable};
@@ -1480,7 +1480,7 @@ pub struct LiveExecBackend {
     /// session (e.g. `forward_prefix` -> `forward_step` -> `vae_decode`) whenever VRAM budget fits.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     retain_pinned_within_budget: bool,
-    /// Tensors of the running request, which stay on the card while experts can make way for its steps.
+    /// Tensors of the running requests, which stay on the card while experts or blocks can make way for a step.
     pub(crate) running: BTreeSet<u64>,
     // Fields drop in declaration order. Every live `DeviceBuf` in `cuda_state` and `tensor_store`
     // records its final event on an engine stream, so release them before dropping `engine` (`#5369`).
@@ -1801,9 +1801,27 @@ impl LiveExecBackend {
         self.cpu_pinned.contains_key(key)
     }
 
-    /// Whether all weights stay where they are when a step needs `bytes` beside them, as `prepare` decides it.
-    pub(crate) fn weights_stay_beside(&self, bytes: u64) -> bool {
-        !self.retain_pinned_within_budget || self.beyond_limit(bytes) == 0
+    /// Whether the weights that steps from `step` on have read stay where they are when another, which reads `needed`,
+    /// takes `bytes` beside them. `prepare` lets those go first that were unread longest.
+    pub(crate) fn weights_stay_beside(&self, bytes: u64, step: u64, needed: &BTreeSet<WeightKey>) -> bool {
+        let lacking = self.beyond_limit(bytes);
+        if !self.retain_pinned_within_budget || lacking == 0 {
+            return true;
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return lacking <= state.pinned.unread_since(step, needed);
+        }
+        lacking <= self.cpu_pinned.unread_since(step, needed)
+    }
+
+    /// The last step prepared.
+    pub(crate) fn last_step(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return state.pinned.step();
+        }
+        self.cpu_pinned.step()
     }
 
     /// How much `bytes` more would be past the limit, beside the weights and tensors on the device. That much of the
@@ -1976,16 +1994,15 @@ impl LiveExecBackend {
     }
 
     /// Live state in host memory would cross the bus at every step. So as long as the GPU has no `len` bytes for what
-    /// `make` does, others leave first: idle tensors but `in_use`, then the working memory and the graphs that the next
-    /// step makes again, then weights, unread longest first. Those of the models that the last step read leave only if
-    /// host memory has no room for the state either.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    /// `make` does, others leave first: idle tensors, then the working memory and the graphs that the next step makes
+    /// again, then weights, unread longest first, and last what other running requests keep. `in_use` stays.
     fn making_room<T>(
         &mut self,
         len: u64,
         in_use: &BTreeSet<u64>,
         mut make: impl FnMut(&mut Self) -> crate::Result<T>,
     ) -> crate::Result<T> {
+        let mut stay: BTreeSet<u64> = in_use.union(&self.running).copied().collect();
         let mut moved = false;
         loop {
             let tried = make(self);
@@ -1993,7 +2010,7 @@ impl LiveExecBackend {
                 return tried;
             }
             if !std::mem::replace(&mut moved, true) {
-                if let Err(error) = self.move_idle_tensors(len, &BTreeSet::new(), in_use, &mut 0) {
+                if let Err(error) = self.move_idle_tensors(len, &BTreeSet::new(), &stay, &mut 0) {
                     tracing::warn!("idle tensors stay on the GPU: {error}");
                 }
                 continue;
@@ -2005,28 +2022,19 @@ impl LiveExecBackend {
             }
             // Beside tensors that pass the limit by themselves, no weight helps.
             let tensors = self.tensor_store.resident_tensor_bytes().saturating_add(len);
-            if self.memory_limit().is_some_and(|limit| tensors > limit) {
+            if self.memory_limit().is_none_or(|limit| tensors <= limit) {
+                let freed = self.idle_weights_leave(lacking, |_| false);
+                if freed > 0 {
+                    tracing::info!("{freed} B of weights left the card, as {len} B of live state had no room");
+                    continue;
+                }
+            }
+            if stay.len() == in_use.len() {
                 return tried;
             }
-            let stay = match self.tensor_store.has_host_ram_for(len) {
-                true => self.slots_read_last(),
-                false => BTreeSet::new(),
-            };
-            let freed = self.idle_weights_leave(lacking, |(slot, _)| stay.contains(slot));
-            if freed == 0 {
-                return tried;
-            }
-            tracing::info!("{freed} B of weights left the card, as {len} B of live state had no room");
+            stay.clone_from(in_use);
+            moved = false;
         }
-    }
-
-    /// The models whose weights the last step read.
-    fn slots_read_last(&self) -> BTreeSet<String> {
-        #[cfg(feature = "cuda")]
-        if let Some(state) = self.cuda_state.as_ref() {
-            return state.pinned.slots_read_last();
-        }
-        self.cpu_pinned.slots_read_last()
     }
 
     /// Weights leave, unread longest first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
@@ -3859,6 +3867,8 @@ impl LiveExecBackend {
             compute_ms = format_args!("{compute_ms:.1}"),
             cap_delta = self.stats.cuda_graphlet_captures.saturating_sub(cap_before),
             rep_delta = self.stats.cuda_graphlet_replays.saturating_sub(rep_before),
+            state_in_ram_mib = self.stats.host_ram_tier_bytes >> 20,
+            state_copied_mib = self.stats.host_to_device_input_bytes_last_run >> 20,
             "strassen::cuda streaming step breakdown"
         );
         let (host_outputs, device_outputs, ordered_outputs) =
@@ -9034,6 +9044,7 @@ impl ExecBackend for LiveExecBackend {
                 location: "prepare".to_owned(),
                 requested_bytes: 1,
                 available_bytes: 0,
+                short: Shortage::of(Memory::Gpu, ShortAt::Prepare),
             });
         }
         #[cfg(feature = "cuda")]
@@ -9851,8 +9862,12 @@ impl ExecBackend for LiveExecBackend {
         self.drain_ephemeral_internal(false, usize::MAX);
     }
 
-    fn room_beside(&self, in_use: &BTreeSet<u64>) -> Option<u64> {
-        Some(self.memory_limit()?.saturating_sub(self.tensor_store.bytes_of(in_use)))
+    fn room(&self) -> Option<u64> {
+        self.room_for_model()
+    }
+
+    fn kept_bytes(&self, in_use: &BTreeSet<u64>) -> u64 {
+        self.tensor_store.bytes_of(&in_use.union(&self.running).copied().collect())
     }
 
     fn release_idle(
@@ -9862,7 +9877,7 @@ impl ExecBackend for LiveExecBackend {
         peak: u64,
         (requested, available): (u64, u64),
         in_use: &BTreeSet<u64>,
-        of_other_models: bool,
+        stays: Stays,
     ) -> u64 {
         // On a card without a limit of its own, what the driver took for graphs lowers it.
         #[cfg(feature = "cuda")]
@@ -9889,7 +9904,7 @@ impl ExecBackend for LiveExecBackend {
         };
         let mut moved = 0;
         let mut in_use = in_use.clone();
-        if of_other_models {
+        if stays != Stays::Nothing {
             in_use.extend(&self.running);
         }
         if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), &in_use, &mut moved) {
@@ -9899,10 +9914,11 @@ impl ExecBackend for LiveExecBackend {
         if moved >= lacking || past_limit(peak.saturating_add(self.tensor_store.resident_tensor_bytes())) {
             return moved;
         }
-        let stays = |key: &WeightKey| {
+        let of_its_model = |key: &WeightKey| {
             let mut of_its_slot = read.range((key.0.clone(), String::new())..);
-            read.contains_key(key) || of_other_models && of_its_slot.next().is_some_and(|((slot, _), _)| *slot == key.0)
+            stays == Stays::RunningAndModel && of_its_slot.next().is_some_and(|((slot, _), _)| *slot == key.0)
         };
+        let stays = |key: &WeightKey| read.contains_key(key) || of_its_model(key);
         moved + self.idle_weights_leave(lacking - moved, stays)
     }
 
@@ -10502,6 +10518,9 @@ impl LiveExecBackend {
             {
                 self.enforce_persistent_host_ram_tier(0, declared, &BTreeSet::new())?;
             }
+            if !self.engine.is_cuda() {
+                self.make_room_for_state(declared);
+            }
         }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
@@ -10554,6 +10573,53 @@ impl LiveExecBackend {
             .insert_cpu_resident(desc, vec![0u8; byte_len])?;
         self.sync_tensor_store_stats();
         Ok(handle)
+    }
+
+    /// [`Self::with_room_for_state`] without a card, which would say itself that it's full. False if it stays full.
+    fn make_room_for_state(&mut self, bytes: u64) -> bool {
+        let there_is_room = |be: &mut Self| {
+            let working = be.resident_pinned_bytes().saturating_add(be.allocated_arena_bytes() as u64);
+            let held = be.tensor_store.resident_tensor_bytes().saturating_add(working);
+            match be.memory_limit() {
+                Some(limit) if held.saturating_add(bytes) > limit => {
+                    let full = format!("{held} B held, {bytes} B more pass the limit of {limit} B");
+                    Err(Error::OutOfMemory(crate::OutOfMemory::gpu(full)))
+                }
+                _ => Ok(()),
+            }
+        };
+        self.making_room(bytes, &BTreeSet::new(), there_is_room).is_ok()
+    }
+
+    /// Brings state back that had to leave the device, with addresses for `reserve` bytes. False if there's no room.
+    pub(crate) fn bring_back(
+        &mut self,
+        handle: &DeviceTensorId,
+        #[allow(unused_variables)] reserve: u64,
+    ) -> Result<bool, ExecError> {
+        if !self.tensor_store.is_in_host_ram_tier(handle)? {
+            return Ok(true);
+        }
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let engine = Arc::clone(&self.engine);
+            let failed = |e| map_strassen_err("bring_back", handle.byte_len(), e);
+            let cuda = engine.cuda_inner().map_err(failed)?;
+            let buf = match self.alloc_state(handle.byte_len().max(256) as usize, reserve as usize) {
+                Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }) => return Ok(false),
+                buf => buf.map_err(failed)?,
+            };
+            let _exec_guard = cuda.lock_exec_stream();
+            self.tensor_store.restore_from_host_ram_cuda(cuda, handle, buf)?;
+            self.sync_tensor_store_stats();
+            return Ok(true);
+        }
+        if !self.make_room_for_state(handle.byte_len()) {
+            return Ok(false);
+        }
+        self.tensor_store.restore_from_host_ram_cpu(handle)?;
+        self.sync_tensor_store_stats();
+        Ok(true)
     }
 
     /// Takes pinned weights off the card, and with them the captured graphs that read them. Returns the bytes freed.
@@ -29686,7 +29752,7 @@ mod cr444_runtime_safety_tests {
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let release = |be: &mut LiveExecBackend, peak, lacked| {
-            be.release_idle(&g, ladder.primary().unwrap(), peak, lacked, &in_use, false)
+            be.release_idle(&g, ladder.primary().unwrap(), peak, lacked, &in_use, Stays::Running)
         };
         assert_eq!(release(&mut be, 257, (1, 0)), 0);
         assert_eq!(release(&mut be, 65, (256, 255)), 64);
@@ -29746,7 +29812,7 @@ mod cr444_runtime_safety_tests {
 
         // One block more isn't worth another plan, two are.
         let four_less = run(whole - 4 * BLOCK, None, None).2;
-        assert_eq!(run(whole - 3 * BLOCK, Some(four_less), None).2, four_less);
+        assert_eq!(run(whole - 3 * BLOCK, Some(four_less), None).2.rung, four_less.rung);
         assert_eq!(run(whole - 2 * BLOCK, Some(four_less), None).2.rung, four_less.rung - 2);
 
         // What lacked without a word of how much costs one block, and isn't tried again.
@@ -29754,6 +29820,16 @@ mod cr444_runtime_safety_tests {
         assert_eq!((kept, step_downs), (blocks - 4, 1));
         assert_eq!(lacked.rung, fit.rung + 1);
         assert_eq!(run(whole, Some(lacked), None), (blocks - 4, 0, lacked));
+        // Until as much more is free.
+        assert_eq!(run(whole + lacked.lacked_bytes, Some(lacked), None).0, blocks);
+
+        // Several tries in one step: what a smaller plan keeps isn't loaded again.
+        run(whole + tensor, None, None);
+        let loaded = be.stats().pinned_bytes_uploaded_total;
+        be.inject_oom_above = Some((ladder.peak(5), u32::MAX));
+        let (_, receipt) = OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new()).unwrap();
+        assert_eq!((receipt.step_downs, receipt.fit.rung), (3, 6));
+        assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
     }
 
     /// `cr-491`: a step's in-place state left the GPU to make room for that same step, on the path

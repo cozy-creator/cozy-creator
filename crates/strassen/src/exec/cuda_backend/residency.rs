@@ -106,11 +106,15 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         self.entries.get_mut(key).map(|entry| entry.last_read = self.steps).is_some()
     }
 
-    pub(super) fn slots_read_last(&self) -> BTreeSet<String> {
-        // Some steps read no weights.
-        let last = self.entries.values().map(|entry| entry.last_read).max();
-        let read = self.entries.iter().filter(|(_, entry)| Some(entry.last_read) == last);
-        read.map(|((slot, _), _)| slot.clone()).collect()
+    /// The last step prepared.
+    pub(super) fn step(&self) -> u64 {
+        self.steps
+    }
+
+    /// Bytes of the weights that can leave, that no step from `step` on has read and `needed` doesn't name.
+    pub(super) fn unread_since(&self, step: u64, needed: &BTreeSet<WeightKey>) -> u64 {
+        let unread = self.idle_victims(u64::MAX, |key| self.entries[key].last_read >= step || needed.contains(key));
+        unread.iter().map(|key| self.entries[key].bytes).sum()
     }
 
     // A slab remains allocated until the last slice drops. Retire all its keys in one
@@ -387,7 +391,7 @@ mod tests {
     use crate::SmArch;
     use crate::author::{MemoryWeightResolver, Net};
     use crate::exec::cuda_backend::LiveExecBackend;
-    use crate::exec::executor::{ExecBackend, ExecError, OomStepDownRunner, execute_plan};
+    use crate::exec::executor::{ExecBackend, ExecError, OomStepDownRunner, Stays, execute_plan};
     use crate::exec::graph::{DType, GraphBuilder, OpGraph, PrecisionReq, TensorDesc, ValId, WeightEncoding, WeightRef};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{HardwareBudget, PlanLadder, compile_plan_ladder};
@@ -476,16 +480,6 @@ mod tests {
         (g, ladder, inputs)
     }
 
-    fn without_weights() -> (OpGraph, PlanLadder, BTreeMap<ValId, Vec<u8>>) {
-        let g = Net::record(&[("x", TensorDesc::contiguous([4, 16], DType::F32))], &MemoryWeightResolver::new(), |net, ins| {
-            net.scale(ins[0], 2.0)
-        })
-        .unwrap();
-        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget()).unwrap();
-        let inputs = BTreeMap::from([(g.inputs[0], vec![0u8; 256])]);
-        (g, ladder, inputs)
-    }
-
     #[test]
     fn a_step_that_lacks_memory_gives_back_unread_weights_and_keeps_its_own() {
         let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
@@ -500,7 +494,7 @@ mod tests {
         // An error names one allocation. Room is made for all weights that the plan still has to load.
         let (whole, none) = (lb.primary().unwrap(), BTreeSet::new());
         let peak = whole.peak_total_vram_bytes;
-        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &none, false), 3 * 1024);
+        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &none, Stays::Running), 3 * 1024);
         OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
         OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
         assert_eq!(be.resident_pinned_weight_count(), 6);
@@ -508,7 +502,7 @@ mod tests {
         // Against a limit that the tensors in use pass by themselves no weight helps.
         let used = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap();
         be.config.oom_limit_bytes = Some(peak);
-        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &BTreeSet::from([used.id()]), false), 0);
+        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &BTreeSet::from([used.id()]), Stays::Running), 0);
         be.config.oom_limit_bytes = None;
         be.release_tensor(&used).unwrap();
 
@@ -561,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn weights_leave_before_live_state_does_and_a_running_models_only_before_an_error() {
+    fn weights_leave_before_live_state_does_and_a_running_chats_leaves_last() {
         let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
         be.set_retain_pinned_within_budget(true);
         let steps = [("other", "a"), ("model", "a"), ("model", "b")].map(|(slot, name)| {
@@ -576,41 +570,36 @@ mod tests {
         // All working memory leaves before a weight does.
         let without_scratch = be.making_room(1024, &BTreeSet::new(), |be| match be.idle_scratch_bytes() {
             0 => Ok(be.resident_pinned_weight_count()),
-            held => Err(crate::Error::OutOfMemory(format!("{held} B of scratch"))),
+            held => Err(crate::Error::OutOfMemory(crate::OutOfMemory::gpu(format!("{held} B of scratch")))),
         });
         assert_eq!(without_scratch.unwrap(), 9);
         // A card that has room once only so many weights are on it.
-        let state_beside = |be: &mut LiveExecBackend, weights: usize| {
-            be.making_room(1024, &BTreeSet::new(), |be| match be.resident_pinned_weight_count() {
-                held if held > weights => Err(crate::Error::OutOfMemory(format!("{held} weights"))),
+        let state_beside = |be: &mut LiveExecBackend, weights: usize, in_use: &BTreeSet<u64>| {
+            be.making_room(1024, in_use, |be| match be.resident_pinned_weight_count() {
+                held if held > weights => Err(crate::Error::OutOfMemory(crate::OutOfMemory::gpu(format!("{held} weights")))),
                 held => Ok(held),
             })
         };
-        be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(1024 + 64));
-        assert_eq!(state_beside(&mut be, 7).unwrap(), 7);
-        // A step without weights doesn't change which model ran last.
-        let (graph, ladder, input) = without_weights();
-        OomStepDownRunner::run(&graph, &ladder, &mut be, &input).unwrap();
-        assert!(state_beside(&mut be, 5).is_err(), "it goes to host memory, which has room");
-        assert_eq!(be.resident_pinned_weight_count(), 6);
-
-        // Now host memory has none, and an idle tensor stays where it is.
-        be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(0));
-        let idle = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap();
-        assert_eq!(state_beside(&mut be, 4).unwrap(), 4);
-        assert!(!be.tensor_store.is_in_host_ram_tier(&idle).unwrap());
-        // The last step's own weights are the last to go.
+        let chat = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap();
+        be.running = BTreeSet::from([chat.id()]);
+        assert_eq!(state_beside(&mut be, 4, &BTreeSet::new()).unwrap(), 4);
+        assert!(!be.tensor_store.is_in_host_ram_tier(&chat).unwrap());
+        // Of the weights, the last step's own are the last to go.
         let loaded = be.stats().pinned_bytes_uploaded_total;
         let (graph, ladder, inputs) = &steps[2];
         OomStepDownRunner::run(graph, ladder, &mut be, inputs).unwrap();
         assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
-        // None goes for state that the limit has no room for beside the tensors there are.
+        // None goes for state that the limit has no room for beside the tensors that stay.
         be.config.oom_limit_bytes = Some(1024 + 63);
-        assert!(state_beside(&mut be, 0).is_err());
+        assert!(state_beside(&mut be, 0, &BTreeSet::from([chat.id()])).is_err());
         assert_eq!(be.resident_pinned_weight_count(), 4);
         be.config.oom_limit_bytes = None;
-        assert_eq!(state_beside(&mut be, 0).unwrap(), 0);
-        be.release_tensor(&idle).unwrap();
+        let without_chat = be.making_room(1024, &BTreeSet::new(), |be| match be.tensor_store.is_in_host_ram_tier(&chat) {
+            Ok(true) => Ok(be.resident_pinned_weight_count()),
+            _ => Err(crate::Error::OutOfMemory(crate::OutOfMemory::gpu("the chat is still there"))),
+        });
+        assert_eq!(without_chat.unwrap(), 0);
+        be.release_tensor(&chat).unwrap();
     }
 
     #[test]

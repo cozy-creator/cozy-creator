@@ -23,6 +23,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Instant;
 
 use serde_json::Value;
 use strassen::Engine;
@@ -703,6 +704,7 @@ struct WorkerLoopState {
 }
 
 struct ActiveTask<'r> {
+    arrived: Instant,
     cancel: Arc<AtomicBool>,
     lane: LaneState,
     reply_tx: mpsc::Sender<Result<LlmWorkerOutcome>>,
@@ -713,6 +715,17 @@ struct ActiveTask<'r> {
     graph_caps_start: u64,
     graph_reps_start: u64,
     fut: Pin<Box<dyn Future<Output = AuthorResult<Value>> + 'r>>,
+}
+
+/// Chats take turns, unless the card can't hold the state of all: then it would be copied for every token, so the one
+/// that came first goes on to its end. One that is canceled doesn't wait.
+fn next_task<'r>(active: &mut VecDeque<ActiveTask<'r>>, all_fit: bool) -> Option<ActiveTask<'r>> {
+    if all_fit {
+        return active.pop_front();
+    }
+    let canceled = active.iter().position(|task| task.cancel.load(Ordering::Acquire));
+    let next = canceled.or_else(|| (0..active.len()).min_by_key(|&at| active[at].arrived));
+    active.remove(next?)
 }
 
 fn accumulate_llm_stats(dst: &mut LlmRuntimeStats, delta: LlmRuntimeStats) {
@@ -849,6 +862,7 @@ fn admit_job<'r>(
         ..LaneState::new(cancel_token)
     };
     Some(ActiveTask {
+        arrived: Instant::now(),
         cancel: job.cancel,
         lane,
         reply_tx,
@@ -981,7 +995,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                 }
                 active_counter.store(active.len(), Ordering::Release);
 
-                while let Some(mut task) = active.pop_front() {
+                while let Some(mut task) = next_task(&mut active, pool.with_host_mut(|h| h.running_chats_fit())) {
                     // Drain any newly arrived concurrent requests or out-of-band controls between
                     // EVERY single token step so concurrent chats interleave immediately!
                     while let Ok(cmd) = cmd_rx.try_recv() {

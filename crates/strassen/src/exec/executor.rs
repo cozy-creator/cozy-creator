@@ -540,18 +540,22 @@ pub trait ExecBackend {
         self.drain_and_release_ephemeral();
     }
 
-    /// How much a plan and its outputs may take beside the tensors `in_use`; the others can leave. `None`: no limit.
-    fn room_beside(&self, _in_use: &BTreeSet<u64>) -> Option<u64> {
+    /// What the model may hold just now, with its weights and all tensors. `None`: no limit.
+    fn room(&self) -> Option<u64> {
         None
+    }
+
+    /// What of [`Self::room`] stays taken beside a step that uses the tensors `in_use`.
+    fn kept_bytes(&self, _in_use: &BTreeSet<u64>) -> u64 {
+        0
     }
 
     /// Makes room for what `plan` lacked and for the weights it still has to load; more than 0 if anything left, so that
     /// it is tried again. The kept graphs go first, alone: a step down would drop them too. Then the longest idle
     /// tensors, none of them `in_use`, move to host memory: they cost one copy when next read, weights a read of their
-    /// file. Last, weights leave that the plan doesn't read, or only those `of_other_models`, which it reads nothing of,
-    /// and then no tensor of the running request either. `peak` is the plan's with its outputs, `_lacked` what an
-    /// allocation asked for and what it could have had (0: not known). No tensor and no weight leaves for a plan that is
-    /// past the hard limit by itself.
+    /// file. Last, weights leave that the plan doesn't read, or only those of other models. `stays` says what else has to
+    /// stay. `peak` is the plan's with its outputs, `_lacked` what an allocation asked for and what it could have had
+    /// (0: not known). No tensor and no weight leaves for a plan that is past the hard limit by itself.
     fn release_idle(
         &mut self,
         _graph: &OpGraph,
@@ -559,7 +563,7 @@ pub trait ExecBackend {
         _peak: u64,
         _lacked: (u64, u64),
         _in_use: &BTreeSet<u64>,
-        _of_other_models: bool,
+        _stays: Stays,
     ) -> u64 {
         0
     }
@@ -1212,8 +1216,20 @@ pub struct StepDownReceipt {
 pub struct Fit {
     /// Which of the ladder's plans ran.
     pub rung: usize,
-    /// How much less there was than [`ExecBackend::room_beside`] says.
+    /// How much less there was than it seemed. It counts until that much more is free.
     pub lacked_bytes: u64,
+    /// [`ExecBackend::room`] after the run.
+    pub room_bytes: u64,
+}
+
+/// What stays when [`ExecBackend::release_idle`] makes room, beside the tensors the step uses and the plan's weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stays {
+    Nothing,
+    /// The tensors of all running requests.
+    Running,
+    /// Those, and all weights of the step's model: the caller has something to give up before them.
+    RunningAndModel,
 }
 
 /// Runs the ladder's largest plan that fits beside the tensors the step uses. If memory lacks nevertheless, at
@@ -1231,6 +1247,8 @@ pub struct OomStepDownRunner {
     /// Only the ladder's first plan runs, and if it lacks memory the model's weights stay: the caller has something to
     /// give up before them.
     pub first_plan_only: bool,
+    /// What stays free beside the step for the ones after it.
+    pub keep_free: u64,
 }
 
 impl OomStepDownRunner {
@@ -1241,6 +1259,7 @@ impl OomStepDownRunner {
             allow_graph_capture: false,
             last: None,
             first_plan_only: false,
+            keep_free: 0,
         }
     }
 
@@ -1260,6 +1279,11 @@ impl OomStepDownRunner {
 
     pub const fn with_first_plan_only(mut self, first_plan_only: bool) -> Self {
         self.first_plan_only = first_plan_only;
+        self
+    }
+
+    pub const fn keeping_free(mut self, bytes: u64) -> Self {
+        self.keep_free = bytes;
         self
     }
 
@@ -1349,16 +1373,20 @@ impl OomStepDownRunner {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> usize {
-        let room = backend.room_beside(&tensors_of(inputs)).unwrap_or(u64::MAX);
-        self.start(ladder, room.saturating_sub(surviving_bytes(graph, output_bindings)))
+        let kept = backend.kept_bytes(&tensors_of(inputs)).saturating_add(surviving_bytes(graph, output_bindings));
+        self.start(ladder, backend.room().unwrap_or(u64::MAX), kept.saturating_add(self.keep_free)).0
     }
 
-    fn start(&self, ladder: &PlanLadder, room: u64) -> usize {
-        if self.first_plan_only {
-            return 0;
-        }
-        let lacked = self.last.map_or(0, |last| last.lacked_bytes);
-        ladder.start(room.saturating_sub(lacked), self.last.map(|last| last.rung))
+    /// The plan to begin with in `room` of which `kept` is taken, and what is known to lack.
+    pub(crate) fn start(&self, ladder: &PlanLadder, room: u64, kept: u64) -> (usize, u64) {
+        let left = room.saturating_sub(kept);
+        let lacked = self.last.filter(|last| room < last.room_bytes.saturating_add(last.lacked_bytes));
+        let lacked = lacked.map_or(0, |last| last.lacked_bytes);
+        let rung = match self.first_plan_only {
+            true => 0,
+            false => ladder.start(left.saturating_sub(lacked), self.last.map(|last| last.rung)),
+        };
+        (rung, lacked)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1373,13 +1401,10 @@ impl OomStepDownRunner {
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let in_use = tensors_of(inputs);
         let surviving = surviving_bytes(graph, output_bindings);
-        let room = backend.room_beside(&in_use).unwrap_or(u64::MAX).saturating_sub(surviving);
-        let mut lacked_bytes = self.last.map_or(0, |last| last.lacked_bytes);
-        let first = self.start(ladder, room);
-        let mut rung = first;
+        let kept = backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
+        let room = backend.room().unwrap_or(u64::MAX);
+        let (mut rung, mut lacked_bytes) = self.start(ladder, room, kept);
         let mut attempts = Vec::new();
-        // Whether all weights have left already.
-        let mut emptied = false;
 
         loop {
             let plan = ladder.plan(rung)?;
@@ -1394,9 +1419,15 @@ impl OomStepDownRunner {
                 );
                 done.map_err(|err| err.at(ShortAt::Step))
             };
+            let last_try = !self.first_plan_only && rung == ladder.last();
+            let stays = match last_try {
+                _ if self.first_plan_only => Stays::RunningAndModel,
+                true => Stays::Nothing,
+                false => Stays::Running,
+            };
             let release = |backend: &mut B, lacked: (u64, u64)| {
                 let peak = plan.peak_total_vram_bytes.saturating_add(surviving);
-                let freed = backend.release_idle(graph, plan, peak, lacked, &in_use, self.first_plan_only);
+                let freed = backend.release_idle(graph, plan, peak, lacked, &in_use, stays);
                 if freed > 0 {
                     backend.drain_ephemeral_keep_pinned();
                 }
@@ -1404,19 +1435,18 @@ impl OomStepDownRunner {
             };
             let mut outcome = attempt_releasing(backend, attempt, release);
             // A smaller plan begins with the weights that are there: most of them are its own too. All of them
-            // leave only if it lacks memory as well, or if there is no smaller one.
-            let out_of_memory = matches!(outcome, Err(ExecError::OutOfMemory { .. }));
-            let last_try = rung == ladder.last() && !self.first_plan_only;
-            if out_of_memory && !emptied && (rung > first || last_try) {
+            // leave only before the smallest gives up.
+            if last_try && matches!(outcome, Err(ExecError::OutOfMemory { .. })) {
                 backend.drain_and_release_ephemeral();
-                emptied = true;
                 outcome = attempt_releasing(backend, attempt, release);
             }
             let (location, requested_bytes, available_bytes, short) = match outcome {
                 Ok(output) => {
                     let step_downs = attempts.len();
+                    let room_bytes = backend.room().unwrap_or(u64::MAX);
                     if step_downs > 0 {
-                        lacked_bytes = room.saturating_sub(plan.peak_total_vram_bytes);
+                        let seemed = room_bytes.min(room).saturating_sub(kept);
+                        lacked_bytes = seemed.saturating_sub(plan.peak_total_vram_bytes);
                     }
                     attempts.push(StepDownAttempt {
                         tier_index: rung,
@@ -1431,7 +1461,7 @@ impl OomStepDownRunner {
                             winning_mode: plan.residency_mode,
                             step_downs,
                             attempts,
-                            fit: Fit { rung, lacked_bytes },
+                            fit: Fit { rung, lacked_bytes, room_bytes },
                         },
                     ));
                 }
@@ -1459,7 +1489,7 @@ impl OomStepDownRunner {
             };
             let ends = self.first_plan_only || next <= rung;
             let short = backend.measured(short);
-            if emptied || ends && !self.first_plan_only {
+            if ends && !self.first_plan_only {
                 backend.drain_and_release_ephemeral();
             } else {
                 backend.drain_ephemeral_keep_pinned();
@@ -1479,7 +1509,7 @@ impl OomStepDownRunner {
     }
 }
 
-fn tensors_of(inputs: &BTreeMap<ValId, ExecInput<'_>>) -> BTreeSet<u64> {
+pub(crate) fn tensors_of(inputs: &BTreeMap<ValId, ExecInput<'_>>) -> BTreeSet<u64> {
     let handles = inputs.values().filter_map(|input| match input {
         ExecInput::Host(_) => None,
         ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => Some(handle.id()),
@@ -1487,7 +1517,7 @@ fn tensors_of(inputs: &BTreeMap<ValId, ExecInput<'_>>) -> BTreeSet<u64> {
     handles.collect()
 }
 
-fn surviving_bytes(graph: &OpGraph, bindings: &BTreeMap<ValId, ExecOutputBinding>) -> u64 {
+pub(crate) fn surviving_bytes(graph: &OpGraph, bindings: &BTreeMap<ValId, ExecOutputBinding>) -> u64 {
     let on_device = |(id, binding): (&ValId, &ExecOutputBinding)| {
         matches!(binding, ExecOutputBinding::Device).then_some(*id)
     };
@@ -3630,7 +3660,7 @@ mod tests {
         gb.mark_output(sum);
         let graph = gb.finish().unwrap();
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
-        assert_eq!(ladder.plans().unwrap().len(), 1);
+        assert_eq!(ladder.last(), 0);
         let mut be_d = CpuRefBackend::new();
         be_d.fault_injector.inject_oom_once_at_node = Some(graph.nodes[0].id);
         let inputs = BTreeMap::from([(x, vec![0; 16])]);

@@ -37,7 +37,7 @@ use crate::exec::GraphFingerprint;
 use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
 use crate::author::host_tensor::HostTensor;
 use crate::author::llm::{
-    CachedPrefixEntry, Chat, DetokenizeOpts, FastGraphInput, GenerateOptions, Generating,
+    CachedPrefixEntry, Chat, DetokenizeOpts, Drafted, FastGraphInput, GenerateOptions, Generating,
     LlmPrefixQuery, LlmRuntimeStats, LlmStatEvent, Lm, ModelState, Session, TextDelta, Tokens,
     execute_encode_text, render_chat_template, start_generate,
 };
@@ -1364,8 +1364,13 @@ pub trait RequestHost {
     fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
         None
     }
-    /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now.
-    fn may_have_room_now(&self) -> bool {
+    /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now, if room `is_kept`
+    /// for it or not.
+    fn may_have_room_now(&self, _is_kept: bool) -> bool {
+        true
+    }
+    /// Whether the state of all running chats stayed on the device beside the last step of a language model.
+    fn running_chats_fit(&self) -> bool {
         true
     }
     /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
@@ -1373,9 +1378,13 @@ pub trait RequestHost {
     fn is_handle_host_spilled(&self, _handle_id: u64) -> bool {
         false
     }
+    /// Brings values back that had to leave the device, if there's room for all of these beside a language model's step.
+    /// Each gets addresses for so many bytes.
+    fn bring_back(&mut self, _state: &[(u64, u64)]) -> AuthorResult<()> {
+        Ok(())
+    }
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
     /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
-    /// With `keep_weights` it's refused as out of memory if weights would have to leave the device for it.
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -1384,7 +1393,7 @@ pub trait RequestHost {
         _first_to_host: bool,
         _allow_graph_capture: bool,
         _next: Option<usize>,
-        _keep_weights: bool,
+        _drafted: Drafted<'_>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::run_lm_graph".into(),
@@ -7053,7 +7062,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             true,
             None,
-            false,
+            Drafted::No,
             self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();
@@ -7198,8 +7207,17 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.insert_recorded_lm_graph(key, graph);
     }
 
-    fn may_have_room_now(&self) -> bool {
-        self.session.may_have_room_now()
+    fn may_have_room_now(&self, is_kept: bool) -> bool {
+        self.session.may_have_room_now(is_kept)
+    }
+
+    fn running_chats_fit(&self) -> bool {
+        self.session.running_fit()
+    }
+
+    fn bring_back(&mut self, state: &[(u64, u64)]) -> AuthorResult<()> {
+        let state = state.iter().filter_map(|(id, reserve)| Some((self.handles.get(id)?.clone(), *reserve)));
+        self.session.bring_back(&state.collect::<Vec<_>>())
     }
 
     #[allow(private_interfaces)]
@@ -7210,7 +7228,7 @@ impl RequestHost for SessionRequestHost<'_> {
         first_to_host: bool,
         allow_graph_capture: bool,
         next: Option<usize>,
-        keep_weights: bool,
+        drafted: Drafted<'_>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
@@ -7233,7 +7251,7 @@ impl RequestHost for SessionRequestHost<'_> {
             };
             input_map.insert(val_id, exec_in);
         }
-        self.session.experts_make_way_for(self.handles.values().map(DeviceTensorId::id));
+        self.session.keep_running(self.handles.values().map(DeviceTensorId::id));
         let to_host = graph.outputs.first().filter(|_| first_to_host);
         let output_bindings = graph
             .unique_outputs()
@@ -7249,10 +7267,9 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             allow_graph_capture,
             next,
-            keep_weights,
+            drafted,
             self.encoder_parent.as_deref_mut(),
         )?;
-        self.session.note_lm_step();
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;
         let d2h = st.device_to_host_output_bytes_last_run;

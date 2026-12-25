@@ -264,10 +264,15 @@ static NO_ROWS: Lm = model!(copied, false);
 const HEAVY: usize = 8 << 20;
 const HEAVY_BYTES: u64 = 4 * HEAVY as u64;
 
+/// Each block of [`STACKED`], and its draft head, reads a weight of so many values.
+const LAYER: usize = 2 << 20;
+const LAYER_BYTES: u64 = 4 * LAYER as u64;
+const LAYERS: usize = 8;
+
 /// `x`, for which all of a large weight of zeros must be there.
-fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str) -> AuthorResult<Value<'g>> {
+fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str, values: usize) -> AuthorResult<Value<'g>> {
     let shape = o.shape(x)?;
-    let zeros = o.weight_tensor(weight, &[HEAVY], DType::F32)?;
+    let zeros = o.weight_tensor(weight, &[values], DType::F32)?;
     let zeros = o.slice(zeros, 0, 0, shape.iter().product())?;
     o.add(o.cast(x, DType::F32)?, o.reshape(zeros, shape)?)
 }
@@ -275,13 +280,34 @@ fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str) -> AuthorResult<Value<'g
 /// A model and a draft head that each read a large weight of their own.
 static BOTH_HEAVY: Lm = Lm {
     forward: |o, t, p, kv| {
-        let x = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy")?;
+        let x = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy", HEAVY)?;
         out(o, block(o, x, p, kv, average, true)?, p, "lm_head")
     },
     media: None,
     draft: Some(Draft {
         run: |o, t, target, p, kv| {
-            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_head")?;
+            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_head", HEAVY)?;
+            let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
+            out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
+        },
+        mode: DraftMode::ShiftedOwnKv,
+    }),
+    chat_dialect: None,
+};
+
+/// A model of several blocks that can be copied in one by one, and a draft head of the size of one.
+static STACKED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let mut x = t.embed(o, "token_embd", 1.0)?;
+        for i in 0..LAYERS {
+            x = o.block(i, "layers", |b| weighed(b, x, "heavy", LAYER))?;
+        }
+        out(o, block(o, x, p, kv, average, true)?, p, "lm_head")
+    },
+    media: None,
+    draft: Some(Draft {
+        run: |o, t, target, p, kv| {
+            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_layer", LAYER)?;
             let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
             out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
         },
@@ -882,6 +908,41 @@ fn a_draft_head_without_room_pushes_no_weights_out() {
                 assert!(got.usage.drafted > 0, "there is room now");
             }
         }
+    }
+}
+
+/// Once blocks took all the room, the draft head never got any, and a forced answer went on undrafted.
+#[test]
+fn a_forced_draft_head_keeps_its_room() {
+    let (store, names) = weights();
+    let layers = (0..LAYERS).map(|i| format!("layers.{i}.heavy"));
+    for weight in layers.chain(["heavy_layer".to_owned()]) {
+        store.insert_f32("m", &weight, [LAYER], &vec![0.0; LAYER]).unwrap();
+    }
+    let ask = |session: &mut AuthorSession, limit: Option<u64>, policy| {
+        session.backend_mut().config_mut().oom_limit_bytes = limit;
+        let mut host = host_of(session, &store, &names);
+        let answer = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&STACKED, req, &mut s, [2, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12], 12, policy).unwrap()
+        });
+        (answer.tokens, answer.usage.drafted > 0, host.take_warnings().len())
+    };
+    for engine in engines() {
+        let mut session = session_with(engine, &store);
+        let (said, drafted, _) = ask(&mut session, None, DraftPolicy::Auto);
+        assert!(drafted);
+        // With room for what a chat keeps, but not for the head.
+        let all_blocks = session.peak_plan_vram_bytes() + LAYER_BYTES / 4;
+        for _ in 0..2 {
+            let before = session.stats().streamed_bytes_h2d_total;
+            assert_eq!(ask(&mut session, Some(all_blocks), DraftPolicy::Auto), (said.clone(), false, 0));
+            assert_eq!(session.stats().streamed_bytes_h2d_total, before, "every block stays");
+        }
+        for limit in [all_blocks, all_blocks, all_blocks - 4 * LAYER_BYTES] {
+            assert_eq!(ask(&mut session, Some(limit), DraftPolicy::Force(2)), (said.clone(), true, 0));
+        }
+        assert_eq!(ask(&mut session, None, DraftPolicy::Auto), (said, true, 0));
     }
 }
 
