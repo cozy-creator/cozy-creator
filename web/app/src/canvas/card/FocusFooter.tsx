@@ -115,6 +115,19 @@ function usdPerHour(micros: number): string {
   return `$${(micros / 1_000_000).toFixed(2)}/h`
 }
 
+/** Whether `<Status>` has a live recovery or stall notice to display even outside an expanded draft footer. */
+export function hasStatusNotice(view: NodeRecord, will: string | null | undefined): boolean {
+  if (will) return true
+  const asset = view.asset
+  if (!asset) return false
+  return Boolean(
+    view.ui.waiting ||
+      (asset.standing === "making" && view.run?.stalled) ||
+      view.ui.noRoom ||
+      view.ui.noGpu,
+  )
+}
+
 /** What it says under its media: how far an import or a run is, and what's wrong and what to do about it. Never a hash. */
 export function Status({ view, name }: { view: NodeRecord; name: string }) {
   const store = useCanvasStore()
@@ -240,13 +253,17 @@ export function FocusControlsRow({
 /** Focus bottom footer (`.here-under`): slow-run notice, parameter controls, take chip, and render status.
  *  Renders a fragment so `.here-under` stays a direct grid child of `.card.focus-card`. */
 export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord; vm: CardViewModel }) {
+  const store = useCanvasStore()
+  const standaloneStatus = !vm.showUnder && !vm.isCropping && Boolean(view.asset) && hasStatusNotice(view, store.nameWillBe(name))
+  const showStandalone = vm.showStandaloneSlowNotice || standaloneStatus
   return (
     <>
-      {/* Slow here, opened from Render's row where nothing else is under the box (cl-1004). */}
-      {vm.showStandaloneSlowNotice && (
+      {/* Slow here or run-status recovery when nothing else sits under the box (cl-1004, cl-1340). */}
+      {showStandalone && (
         <div className="here-under canvas-control">
           <div className="here-all">
-            <SlowNotice name={name} view={view} />
+            {vm.showStandaloneSlowNotice && <SlowNotice name={name} view={view} />}
+            {standaloneStatus && <Status view={view} name={name} />}
           </div>
         </div>
       )}
