@@ -290,7 +290,11 @@ pub(crate) fn root(descriptor: &LocalPrivateStorage) -> io::Result<PathBuf> {
 
 fn area(verified: &LocalPrivateStorage) -> io::Result<PathBuf> {
     let area = verified.view_root.join(AREA);
-    fs::create_dir_all(&area)?;
+    // Never the project's own folder: one that was moved away stays away.
+    match fs::create_dir(&area) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
     platform::durable::set_mode(&area, 0o700)?;
     Ok(area)
 }
@@ -567,4 +571,21 @@ pub(crate) fn check_model_source(source: &str) -> io::Result<()> {
             "local model-weight imports are unavailable in encrypted project execution"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_that_was_moved_away_is_not_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (was, now) = (dir.path().join("was"), dir.path().join("now"));
+        let storage = LocalPrivateStorage { project_id: "p".into(), generation: 1, view_root: was.clone(), ordinary: true };
+        fs::create_dir(&was).unwrap();
+        assert_eq!([(); 2].map(|()| area(&storage).unwrap()), [(); 2].map(|()| was.join(AREA)));
+        fs::rename(&was, &now).unwrap();
+        assert_eq!(area(&storage).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!was.exists());
+    }
 }
