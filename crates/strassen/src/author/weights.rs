@@ -2910,8 +2910,8 @@ fn collect_op_weights<'a>(
             }
         }
         OpKind::RmsNorm {
-            weight: Some(w), ..
-        } => out.push((w, vec![in0().last().copied().unwrap_or(0)])),
+            weight: Some(w), streams, ..
+        } => out.push((w, vec![in0().last().copied().unwrap_or(0) * streams])),
         OpKind::LayerNorm { weight, bias, .. } => {
             let d = in0().last().copied().unwrap_or(0);
             if let Some(w) = weight {

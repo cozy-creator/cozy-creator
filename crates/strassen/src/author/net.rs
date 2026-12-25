@@ -1508,6 +1508,7 @@ impl<'p> Net<'p> {
                 eps: CanonicalF32::new(eps),
                 weight: None,
                 zero_centered: false,
+                streams: 1,
             },
             vec![x.id],
             vec![(format!("{op_name}.out"), x_desc)],
@@ -1550,9 +1551,10 @@ impl<'p> Net<'p> {
         self.rms_norm_with_weight_ext(name, &format!("{name}.weight"), &[dim], x, eps, true)
     }
 
-    /// Weighted RMSNorm resolving an explicit `weight_key` and checkpoint `weight_shape`
-    /// whose element count equals the normalized trailing dimension `dim` (e.g., Qwen-Image
-    /// VAE's `"{name}.gamma"` stored as `[C, 1, 1, 1]` or `[C, 1, 1]`).
+    /// Weighted RMSNorm resolving an explicit `weight_key` and checkpoint `weight_shape`, whose
+    /// elements cover `x`'s last axis (e.g., Qwen-Image VAE's `"{name}.gamma"` stored as
+    /// `[C, 1, 1, 1]` or `[C, 1, 1]`) or its last few: for `x: [tokens, streams, dim]` a weight of
+    /// `streams * dim` has a part for each stream. Rows are normalized one by one either way.
     pub fn rms_norm_with_weight(
         &self,
         name: &str,
@@ -1560,8 +1562,9 @@ impl<'p> Net<'p> {
         weight_shape: &[usize],
         x: Value<'p>,
         eps: f32,
+        zero_centered: bool,
     ) -> AuthorResult<Value<'p>> {
-        self.rms_norm_with_weight_ext(name, weight_key, weight_shape, x, eps, false)
+        self.rms_norm_with_weight_ext(name, weight_key, weight_shape, x, eps, zero_centered)
     }
 
     fn rms_norm_with_weight_ext(
@@ -1583,11 +1586,16 @@ impl<'p> Net<'p> {
                 detail: "rms_norm_with_weight requires rank >= 1 input".to_owned(),
             })?;
         let w_numel = checked_shape_numel(weight_shape, &op_name)?;
-        if w_numel != dim {
+        let covers = x_desc.shape.iter().rev().scan(1, |n: &mut usize, d| {
+            *n = n.saturating_mul(*d);
+            Some(*n)
+        });
+        if dim == 0 || !covers.into_iter().any(|n| n == w_numel) {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
                 detail: format!(
-                    "rms_norm_with_weight '{weight_key}' shape {weight_shape:?} ({w_numel} elems) != normalized dim {dim}"
+                    "rms_norm_with_weight '{weight_key}' shape {weight_shape:?} ({w_numel} elems) covers none of the last axes of {:?}",
+                    x_desc.shape
                 ),
             });
         }
@@ -1601,6 +1609,7 @@ impl<'p> Net<'p> {
                 eps: CanonicalF32::new(eps),
                 weight: Some(weight),
                 zero_centered,
+                streams: w_numel / dim,
             },
             vec![x.id],
             vec![(format!("{op_name}.out"), x_desc)],

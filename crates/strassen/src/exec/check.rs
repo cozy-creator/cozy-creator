@@ -3070,7 +3070,7 @@ fn verify_decode_fusions(
         let sub = format!("fused_rmsnorm_q8_1[{op_norm}]");
         claim_anchor(op_norm, &sub)?;
         let (n_norm, _, ins_n, outs_n, _, _) = compute_at(op_norm, &sub)?;
-        let OpKind::RmsNorm { weight, .. } = &n_norm.op else {
+        let OpKind::RmsNorm { weight, streams: 1, .. } = &n_norm.op else {
             return Err(err(&sub, "anchor is not RmsNorm".to_owned()));
         };
         if let Some(w) = weight

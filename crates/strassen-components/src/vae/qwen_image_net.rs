@@ -1166,9 +1166,9 @@ fn rms_norm_c<'g>(
     let nhwc = ops.permute(x, &[0, 2, 3, 1])?;
     let key = format!("{name}.gamma");
     let normed = if images {
-        ops.rms_norm_with_weight(name, &key, &[c, 1, 1], nhwc, eps)?
+        ops.rms_norm_with_weight(name, &key, &[c, 1, 1], nhwc, eps, false)?
     } else {
-        ops.rms_norm_with_weight(name, &key, &[c, 1, 1, 1], nhwc, eps)?
+        ops.rms_norm_with_weight(name, &key, &[c, 1, 1, 1], nhwc, eps, false)?
     };
     ops.permute(normed, &[0, 3, 1, 2])
 }

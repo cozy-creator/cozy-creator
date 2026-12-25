@@ -5316,6 +5316,7 @@ impl LiveExecBackend {
                 eps,
                 weight,
                 zero_centered,
+                ..
             } = &node.op
             else {
                 unreachable!();
@@ -5931,6 +5932,7 @@ impl LiveExecBackend {
             eps,
             weight,
             zero_centered,
+            ..
         } = &node.op
         else {
             unreachable!();
@@ -12071,12 +12073,12 @@ impl LiveExecBackend {
                 _ => {
                     let mixed_rms_norm = graph.node(*node_id).is_some_and(|n| {
                         if let OpKind::RmsNorm {
-                            weight: Some(w), ..
+                            weight: Some(w), streams, ..
                         } = &n.op
                             && let Some(in_desc) =
                                 n.inputs.first().and_then(|&v| graph.value_desc(v))
                         {
-                            weight_dtype(w).ok() != Some(in_desc.dtype)
+                            *streams > 1 || weight_dtype(w).ok() != Some(in_desc.dtype)
                         } else {
                             false
                         }
@@ -13337,6 +13339,7 @@ impl LiveExecBackend {
                 eps,
                 weight,
                 zero_centered,
+                streams,
             } => {
                 let in_desc = input_descs[0];
                 let dim = *in_desc.shape.last().ok_or_else(|| ExecError::Backend {
@@ -13352,10 +13355,35 @@ impl LiveExecBackend {
                     Some(w) => Some(resolve_cuda_weight_ptr(state, w, weight_slot)?),
                     None => None,
                 };
-                if let (Some(&x_f32), Some(&out_f32)) = (
-                    state.f32_val_ptrs.get(&input_slices[0].0),
-                    state.f32_val_ptrs.get(&output_slices[0].0),
-                ) {
+                // Reads a weight of another dtype than the rows', and one with a part for each stream.
+                let norm_by_streams = |x_ptr, out_ptr, x_dt: DType, w: &WeightRef| {
+                    if rows == 0 {
+                        return Ok(());
+                    }
+                    let refused = |detail: String| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA RmsNorm {detail}"),
+                    };
+                    let ggml = |dt: DType| GgmlType::from_dtype(dt).ok_or_else(|| refused(format!("unsupported dtype {dt}")));
+                    let (x_ty, w_ty) = (ggml(x_dt)?.as_raw(), ggml(weight_dtype(w)?)?.as_raw());
+                    let tokens = i32::try_from(rows as usize / streams).map_err(|_| refused(format!("rows={rows} exceeds i32")))?;
+                    cuda.ops()
+                        .ggml_grouped_rms_norm_q8_1(
+                            x_ptr, x_ty, w_ptr, w_ty, eps.to_f32(), *zero_centered, tokens, *streams as i32, dim as i32, 0, None,
+                            Some(out_ptr), x_ty, stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                };
+                let in_f32 = state.f32_val_ptrs.get(&input_slices[0].0).copied().zip(state.f32_val_ptrs.get(&output_slices[0].0).copied());
+                if let Some(w) = weight
+                    && *streams > 1
+                {
+                    return match in_f32 {
+                        Some((x, out)) => norm_by_streams(x, out, DType::F32, w),
+                        None => norm_by_streams(in_ptr(0)?, ptr_of(&output_slices[0].1)?, in_desc.dtype, w),
+                    };
+                }
+                if let Some((x_f32, out_f32)) = in_f32 {
                     let f32_w_ptr = match weight {
                         Some(w) if weight_dtype(w).ok() != Some(DType::F32) => state
                             .pinned
@@ -13476,43 +13504,7 @@ impl LiveExecBackend {
                                 .map_err(|e| map_strassen_err(&node.name, 0, e));
                         }
                     }
-                    let w_dt = weight_dtype(w)?;
-                    let x_ty = GgmlType::from_dtype(in_desc.dtype).ok_or_else(|| {
-                        ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: format!(
-                                "CUDA mixed-dtype RmsNorm unsupported act dtype {}",
-                                in_desc.dtype
-                            ),
-                        }
-                    })?;
-                    let w_ty = GgmlType::from_dtype(w_dt).ok_or_else(|| ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!("CUDA mixed-dtype RmsNorm unsupported weight dtype {w_dt}"),
-                    })?;
-                    let rows_i32 = i32::try_from(rows).map_err(|_| ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!("CUDA mixed-dtype RmsNorm rows={rows} exceeds i32"),
-                    })?;
-                    return cuda
-                        .ops()
-                        .ggml_grouped_rms_norm_q8_1(
-                            x_ptr,
-                            x_ty.as_raw(),
-                            w_ptr,
-                            w_ty.as_raw(),
-                            eps.to_f32(),
-                            *zero_centered,
-                            rows_i32,
-                            1,
-                            dim as i32,
-                            0,
-                            None,
-                            Some(out_ptr),
-                            x_ty.as_raw(),
-                            stream,
-                        )
-                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                    return norm_by_streams(x_ptr, out_ptr, in_desc.dtype, w);
                 }
                 match in_desc.dtype {
                     DType::Bf16 => {
@@ -23450,6 +23442,7 @@ impl LiveExecBackend {
                 eps,
                 weight,
                 zero_centered,
+                streams,
             } => {
                 let in_desc = input_descs[0];
                 let out_desc = output_descs[0];
@@ -23492,7 +23485,7 @@ impl LiveExecBackend {
                             read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?;
                         let scale = match &w_pair {
                             Some((wb, wdt)) => {
-                                let raw = read_elem_f32(wb, 0, c, *wdt)?;
+                                let raw = read_elem_f32(wb, 0, (r % streams) * dim + c, *wdt)?;
                                 if *zero_centered { 1.0_f32 + raw } else { raw }
                             }
                             None => 1.0_f32,
