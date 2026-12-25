@@ -1,8 +1,8 @@
 //! A response's conversation summed up (cl-1543), as the Responses API has it: on its own once it passes `context_management`'s
 //! `compact_threshold`, or asked for by a `compaction_trigger` or at `responses/compact`. The function that answers it writes the summary
-//! (`compaction`), in runs of their own beside the response's, whose keys begin with its own, so that `previous_response_id` finds them.
-//! What's left of the conversation is a `compaction` item, which stands for everything before it in the next request's `input`. It is
-//! encoded, not encrypted: it holds only what the app said and was answered.
+//! (`compaction`), in runs of their own beside the response's. What's left of the conversation is a `compaction` item, which stands for
+//! everything before it in the next request's `input`. It is encoded, not encrypted: it holds only what the app said and was answered.
+//! The project keeps the same by the response's id, for a request that names that as `previous_response_id`.
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
 use ::api::{
@@ -19,13 +19,9 @@ use tokio::sync::broadcast;
 use super::{Call, Turn, answers};
 use crate::{
     api::{Api, Refusal},
-    compaction::{self, Compacted, Room, Talk},
+    compaction::{self, Compacted, Room, Scale, Summary, Talk},
     store::RunJournal,
 };
-
-/// What follows a response's own key in those of the runs that sum its conversation up, and of the one that answers it then.
-const SUMS: &str = "-sum-";
-const ANSWERS: &str = "-next";
 
 /// What a `compaction` item holds.
 #[derive(Default, Deserialize, Serialize)]
@@ -33,17 +29,20 @@ pub(super) struct Window {
     /// What system and developer messages said.
     #[serde(default)]
     pub system: String,
-    /// As a function with a prompt reads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<Summary>,
+    /// What came after that, as a function with a prompt reads them.
     messages: Vec<Map<String, Value>>,
 }
 
 impl Window {
     pub(super) fn of(system: &str, turns: &[Turn]) -> Self {
-        let messages = turns.iter().map(|turn| match turn.prompted() {
+        let summary = turns.first().and_then(|turn| turn.summary.clone());
+        let messages = turns.iter().filter(|turn| turn.summary.is_none()).map(|turn| match turn.prompted() {
             Value::Object(message) => message,
             _ => Map::new(),
         });
-        Self { system: system.to_owned(), messages: messages.collect() }
+        Self { system: system.to_owned(), messages: messages.collect(), summary }
     }
 
     pub(super) fn written(&self) -> String {
@@ -55,7 +54,7 @@ impl Window {
     }
 
     pub(super) fn turns(&self) -> Vec<Turn> {
-        self.messages.iter().map(Turn::from_message).collect()
+        self.summary.iter().map(opening).chain(self.messages.iter().map(Turn::from_message)).collect()
     }
 }
 
@@ -63,24 +62,49 @@ impl Window {
 pub(super) struct Summed {
     pub turns: Vec<Turn>,
     pub usage: Value,
+    /// That run.
+    pub by: String,
 }
 
-/// `turns` with a summary in place of the older ones, asked of the function `input` calls (`compaction::compact`). None: there's nothing
+fn opening(summary: &Summary) -> Turn {
+    Turn { role: "user", summary: Some(summary.clone()), ..Turn::default() }
+}
+
+/// As the function `call` calls reads them.
+fn messages(call: &Call, turns: &[Turn]) -> Vec<Value> {
+    turns.iter().map(|turn| if call.prompt.is_some() { turn.prompted() } else { turn.message() }).collect()
+}
+
+/// `turns` with a summary in place of the older ones, asked of the function `call` calls (`compaction::compact`). None: there's nothing
 /// older. `room`: how long it is by a run that counted it, with the question `next` if there's one.
-async fn summed<'a>(input: &'a Map<String, Value>, prompt: Option<&'a str>, max_tokens: bool, turns: &[Turn], room: Option<Room>, next: Option<&Turn>, run: &'a Ask<'a>) -> Result<Option<Vec<Turn>>, Error> {
-    let message = |turn: &Turn| if prompt.is_some() { turn.prompted() } else { turn.message() };
-    let mut messages: Vec<Value> = turns.iter().map(message).collect();
-    // A call is read with what it returned.
-    for call in turns.last().into_iter().flat_map(|last| &last.calls) {
-        messages.push(json!({"role": "tool", "call": call["id"], "text": "It hasn't returned yet."}));
-    }
-    let asked = turns.iter().rev().find(|turn| turn.role == "user" && !turn.opens());
-    let room = room.unwrap_or_else(|| Room::guessed(&messages));
-    let talk = Talk { input, prompt, max_tokens, messages, asked: asked.map(Turn::words).unwrap_or_default(), room, next: next.map(message), reads: room.limit };
+async fn summed<'a>(call: &'a Call, turns: &[Turn], room: Option<Room>, next: Option<&Turn>, run: &'a Ask<'a>) -> Result<Option<Vec<Turn>>, Error> {
+    let (messages, next) = (messages(call, turns), messages(call, next.map(std::slice::from_ref).unwrap_or_default()));
+    let scale = match room {
+        Some(room) => Scale::new(&call.input, messages.iter().chain(&next), room.tokens),
+        None => Scale::guessed(&call.input, &messages),
+    };
+    let limit = room.map_or(compaction::UNKNOWN, |room| room.limit);
+    let talk = Talk {
+        input: &call.input,
+        prompt: call.prompt.as_deref(),
+        max_tokens: call.has("max_tokens"),
+        messages,
+        earlier: turns.first().and_then(|turn| turn.summary.clone()),
+        asked: turns.iter().rev().find(|turn| turn.role == "user" && turn.summary.is_none()).map(Turn::prompt),
+        scale,
+        next: scale.part(&next),
+        limit,
+        reads: limit,
+    };
     let Some(Compacted { summary, from }) = compaction::compact(talk, run).await? else { return Ok(None) };
-    let opening = summary.opening("");
-    let opening = Turn::from_message(opening.as_object().expect("a message is an object"));
-    Ok(Some(std::iter::once(opening).chain(turns.iter().skip(from).cloned()).collect()))
+    Ok(Some(std::iter::once(opening(&summary)).chain(turns.iter().skip(from).cloned()).collect()))
+}
+
+/// Why `turns` with the question `next`, refused at `room`, can't be made to fit.
+pub(super) fn too_long(call: &Call, turns: &[Turn], next: Option<&Turn>, room: Room) -> Error {
+    let (messages, next) = (messages(call, turns), messages(call, next.map(std::slice::from_ref).unwrap_or_default()));
+    let returned = messages.iter().rposition(|message| message["role"] != "tool").map_or(0, |at| at + 1);
+    Scale::new(&call.input, messages.iter().chain(&next), room.tokens).too_long(room.limit, next.first(), &messages[returned..])
 }
 
 type Ask<'a> = dyn Fn(Map<String, Value>) -> BoxFuture<'a, Result<Value, Error>> + Send + Sync + 'a;
@@ -102,52 +126,43 @@ fn answered(run: &Run) -> Result<Value, Error> {
 
 /// `turns` of the response under `key` summed up, in runs of their own. `room` and `next`: as `summed`'s.
 pub(super) async fn sum_up(api: &Arc<Api>, call: &Call, key: &str, turns: &[Turn], room: Option<Room>, next: Option<&Turn>) -> Result<Option<Summed>, Error> {
-    let (nth, usage) = (AtomicUsize::new(0), std::sync::Mutex::new(Value::Null));
+    let (nth, last) = (AtomicUsize::new(0), std::sync::Mutex::new((Value::Null, String::new())));
     let run = |input: Map<String, Value>| {
-        let key = format!("{key}{SUMS}{}", nth.fetch_add(1, Ordering::Relaxed));
-        let usage = &usage;
+        let key = format!("{key}-sum-{}", nth.fetch_add(1, Ordering::Relaxed));
+        let last = &last;
         async move {
             let run = ran(api, &key, call.with(input)).await?;
-            *usage.lock().expect("usage lock") = super::extract_response_metadata(run.result.as_ref()).0;
+            *last.lock().expect("summary lock") = (super::extract_response_metadata(run.result.as_ref()).0, run.id.to_string());
             answered(&run)
         }
         .boxed()
     };
-    let turns = summed(&call.input, call.prompt.as_deref(), call.has("max_tokens"), turns, room, next, &run).await?;
-    let usage = usage.lock().expect("usage lock").take();
-    Ok(turns.map(|turns| Summed { turns, usage }))
+    let turns = summed(call, turns, room, next, &run).await?;
+    let (usage, by) = std::mem::take(&mut *last.lock().expect("summary lock"));
+    Ok(turns.map(|turns| Summed { turns, usage, by }))
 }
 
-/// The key of the run that answers the response under `key`, once its model refused it as too long and it was summed up.
-pub(super) fn next_key(key: &str) -> String {
-    format!("{key}{ANSWERS}")
+/// What a project keeps of a response whose conversation was summed up, by its id.
+#[derive(Deserialize, Serialize)]
+struct Kept {
+    window: Window,
+    /// The answer comes after that, in the run it's kept by.
+    answered: bool,
 }
 
-/// What was left of `turns`, the conversation up to the answer of the response under `key`, when it was summed up after that: worked out
-/// again from the runs that did. None: it wasn't.
-pub(super) fn summed_before(api: &Api, store: &crate::project::ProjectStore, key: &str, asked: &Map<String, Value>, system: &str, turns: &[Turn], room: Option<Room>) -> Option<Vec<Turn>> {
-    let held = |n: usize| store.keyed(&format!("{key}{SUMS}{n}")).ok().flatten();
-    held(0)?;
-    let mut input = asked.clone();
-    let messages = input.remove("messages").unwrap_or_default();
-    // A function with a prompt reads it, and each message, as text and what that names.
-    let prompt = input.remove("prompt").unwrap_or_else(|| messages[0]["text"].clone()).is_object().then_some("prompt");
-    if !system.is_empty() {
-        input.insert("system".into(), system.into());
-    }
-    let nth = AtomicUsize::new(0);
-    let run = |input: Map<String, Value>| {
-        let row = held(nth.fetch_add(1, Ordering::Relaxed));
-        // One that summed up other messages than it would now says nothing of these.
-        let count = |input: &Map<String, Value>| input.get("messages").and_then(Value::as_array).map(Vec::len);
-        let result = row
-            .filter(|row| row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).is_some_and(|sent: Map<String, Value>| count(&sent) == count(&input)))
-            .and_then(|row| api.calcifer.record(&row).ok())
-            .ok_or_else(|| Error::new(Kind::NotFound, compaction::FAILED, "that summary isn't there"))
-            .and_then(|run| answered(&run));
-        std::future::ready(result).boxed()
-    };
-    summed(&input, prompt, false, turns, room, None, &run).now_or_never()?.ok()?
+/// The conversation of response `id`, as it goes on from there, is `window`, with run `by`'s answer after it if that `answered` it. It's kept
+/// as long as that run.
+pub(super) async fn keep(api: &Arc<Api>, project: &str, id: &str, window: &Window, by: &str, answered: bool) -> Result<(), Error> {
+    let store = api.projects.store(api, project).await?;
+    let held = json!({"window": window, "answered": answered}).to_string();
+    store.keep_response(id, by, &held).map_err(|error| Error::new(Kind::Unavailable, "project_journal", error.to_string()))
+}
+
+/// What `keep` kept of response `id`: the run, the window, and whether that run's answer comes after it.
+pub(super) fn kept(store: &crate::project::ProjectStore, id: &str) -> Option<(String, Window, bool)> {
+    let (by, held) = store.response(id).ok()??;
+    let Kept { window, answered } = serde_json::from_str(&held).ok()?;
+    Some((by, window, answered))
 }
 
 /// The run of `ask` under `key`, submitted, and what's said of it from there. One Calcifer first prepares for (an update of a
@@ -160,13 +175,8 @@ pub(super) async fn submitted(api: &Arc<Api>, key: &str, ask: &RunRequest) -> Re
             return Ok((submitted.run, tail));
         }
         // Its failure is the answer: asked again, it would only install again.
-        crate::vlm::wait_for_preparing_run(&submitted.run, &mut tail, &mut api.stop_signal(), None, |run| record(api, run)).await?;
+        crate::vlm::wait_for_preparing_run(&submitted.run, &mut tail, &mut api.stop_signal(), None, |run| api.calcifer.run_now(run)).await?;
     }
-}
-
-pub(super) fn record(api: &Api, run: &RunId) -> Option<Run> {
-    let row = api.calcifer.run_store(run.as_str()).and_then(|store| Ok(store.run(run.as_str())?)).ok().flatten()?;
-    api.calcifer.record(&row).ok()
 }
 
 /// A run someone waits for: canceled if they leave before it ends.
@@ -207,16 +217,16 @@ async fn ran(api: &Arc<Api>, key: &str, ask: RunRequest) -> Result<Run, Error> {
     }
 }
 
-/// `POST /v1/projects/{id}/openai/responses/compact`'s answer, or a `compaction_trigger`'s: the item that stands for all of `turns`.
-pub(super) async fn item_of(api: &Arc<Api>, call: &Call, key: &str, system: &str, turns: &[Turn]) -> Result<(String, Value), Refusal> {
+/// `POST /v1/projects/{id}/openai/responses/compact`'s answer, or a `compaction_trigger`'s: what stands for all of `turns`, what the last run
+/// that summed it up used, and that run.
+pub(super) async fn window_of(api: &Arc<Api>, call: &Call, key: &str, system: &str, turns: &[Turn]) -> Result<(Window, Value, String), Refusal> {
     if turns.is_empty() {
         return Err(super::invalid("input_empty", "There's nothing to sum up: the request has no messages."));
     }
-    let summed = sum_up(api, call, key, turns, None, None).await.map_err(Refusal)?;
-    let (turns, usage) = match &summed {
-        Some(Summed { turns, usage }) => (turns.as_slice(), usage.clone()),
+    let (turns, usage, by) = match sum_up(api, call, key, turns, None, None).await.map_err(Refusal)? {
+        Some(Summed { turns, usage, by }) => (turns, usage, by),
         // As short as it gets.
-        None => (turns, json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})),
+        None => (turns.to_vec(), json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}), String::new()),
     };
-    Ok((Window::of(system, turns).written(), usage))
+    Ok((Window::of(system, &turns), usage, by))
 }

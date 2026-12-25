@@ -47,8 +47,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 
-use crate::{api::{Api, Refusal}, compaction::{self, Room}, store::RunJournal};
-use compacting::{Summed, Window, record};
+use crate::{api::{Api, Refusal}, compaction::{self, Room, Summary}, store::RunJournal};
+use compacting::{Summed, Window};
 use functions::Offered;
 
 /// Its routes, as `api::router` names them: a program there can't know the bearer, so `loopback::admitted` doesn't ask it for one.
@@ -241,6 +241,8 @@ struct Turn {
     calls: Vec<Value>,
     /// The id of the call a `tool` turn answers.
     call: String,
+    /// It's what the conversation begins with in place of its older messages.
+    summary: Option<Summary>,
 }
 
 impl Turn {
@@ -271,7 +273,7 @@ impl Turn {
         pieces.extend(words.get(from..).filter(|words| !words.is_empty()).map(|words| Piece::Words(words.to_owned())));
         let own = |field: &str| message.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
         let calls = message.get("calls").and_then(Value::as_array).cloned().unwrap_or_default();
-        Self { role, thinking: own("thinking"), pieces, calls, call: own("call") }
+        Self { role, thinking: own("thinking"), pieces, calls, call: own("call"), summary: None }
     }
 
     /// The turn one of a function's `messages` was, a `system` one aside.
@@ -282,11 +284,6 @@ impl Turn {
             _ => "user",
         };
         Self::of(role, message, "text")
-    }
-
-    /// Whether it's the summary the conversation begins with.
-    fn opens(&self) -> bool {
-        self.pieces.iter().any(|piece| matches!(piece, Piece::Words(words) if compaction::opens(words)))
     }
 
     /// It as a prompt says it: its words, each file mentioned where it stands (`<image_1>`, or the next number its words don't say
@@ -321,6 +318,9 @@ impl Turn {
 
     /// It as one of the `messages` of a function with a prompt.
     fn prompted(&self) -> Value {
+        if let Some(summary) = &self.summary {
+            return summary.opening("");
+        }
         let mut message = json!({"role": self.role, "text": self.prompt(), "thinking": self.thinking});
         self.called(message.as_object_mut().expect("an object was just made"));
         message
@@ -359,6 +359,9 @@ impl Turn {
 
     /// It as one of a function's `messages`.
     fn message(&self) -> Value {
+        if let Some(summary) = &self.summary {
+            return Self::from_message(summary.opening("").as_object().expect("a message is an object")).message();
+        }
         let mut message = Map::new();
         message.insert("role".into(), Value::from(self.role));
         message.insert("text".into(), Value::from(self.words()));
@@ -437,7 +440,11 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, Path(project): Path<Stri
             question.asks()?;
             let call = call(&api, &project, &asked, question.system.clone()).await?;
             let (run, tail) = compacting::submitted(&api, &key, &call.asking(&question.turns)?).await.map_err(Refusal)?;
-            let managed = asked.compacts_at().map(|at| Arc::new(Conversation { call, key, question, at }));
+            let id = run.id.to_string();
+            if question.turns[0].summary.is_some() {
+                compacting::keep(&api, &project, &id, &Window::of(&question.own, &question.turns), &id, true).await.map_err(Refusal)?;
+            }
+            let managed = asked.compacts_at().map(|at| Arc::new(Conversation { id, call, key, question, at }));
             Answering::new(&api, &asked, run, tail, managed)
         };
         if asked.stream == Some(true) {
@@ -460,12 +467,12 @@ pub(crate) async fn compact(State(api): State<Arc<Api>>, Path(project): Path<Str
         let (project, question) = conversation(&api, &within, &asked).await?;
         let call = call(&api, &project, &asked, question.system.clone()).await?;
         let id = hex::encode(random());
-        let (content, usage) = compacting::item_of(&api, &call, &format!("responses-{id}"), &question.own, &question.turns).await?;
+        let (window, usage, _) = compacting::window_of(&api, &call, &format!("responses-{id}"), &question.own, &question.turns).await?;
         Ok(Json(json!({
             "id": format!("resp_{id}"),
             "object": "response.compaction",
             "created_at": crate::store::now_ms() / 1000,
-            "output": [{"type": "compaction", "id": format!("cmp_{id}"), "encrypted_content": content}],
+            "output": [{"type": "compaction", "id": format!("cmp_{id}"), "encrypted_content": window.written()}],
             "usage": usage,
             "safety_identifier": null,
         }))
@@ -491,19 +498,24 @@ struct Before {
     turns: Vec<Turn>,
 }
 
-/// The conversation the response `id` ended: what its run was asked, then its answer, one stopped partway too; what's left of it, if it was
-/// summed up. Only a run of the project asked in, `store`: another's words, an encrypted one's among them, never go into this one's record.
+/// The conversation the response `id` ended: what its run was asked, then its answer, one stopped partway too; what was left of it, if any of
+/// it was summed up (`compacting::keep`). Only a run of the project asked in, `store`: another's words, an encrypted one's among them, never go into this one's record.
 fn previous(api: &Arc<Api>, store: &crate::project::ProjectStore, id: &str) -> Result<Before, Refusal> {
     let gone = || Refusal(Error::new(Kind::NotFound, "previous_response_not_found", format!("This project has no answered response {id}.")).remedy("Ask at the address of the project it was answered in, or send the whole conversation in `input`: after a compaction, its `compaction` item."));
     let run = id.strip_prefix("resp_").ok_or_else(gone)?;
-    let mut row = store.run(run).ok().flatten().ok_or_else(gone)?;
-    let mut key = store.key(run).ok().flatten().unwrap_or_default();
-    // Refused as too long, it was asked again.
-    let next = compacting::next_key(&key);
-    if let Some(answered) = store.keyed(&next).ok().flatten() {
-        (row, key) = (answered, next);
+    let answer = |run: &str| -> Result<(crate::store::RunRow, Turn), Refusal> {
+        let row = store.run(run).ok().flatten().ok_or_else(gone)?;
+        let answer = answer_of(&api.calcifer.record(&row)?).ok_or_else(gone)?;
+        Ok((row, answer))
+    };
+    if let Some((by, window, answered)) = compacting::kept(store, run) {
+        let mut turns = window.turns();
+        if answered {
+            turns.push(answer(&by)?.1);
+        }
+        return Ok(Before { system: window.system, turns });
     }
-    let record = api.calcifer.record(&row)?;
+    let (row, answer) = answer(run)?;
     let asked: Map<String, Value> = row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).ok_or_else(gone)?;
     let mut system: Vec<String> = asked.get("system").and_then(Value::as_str).map(str::to_owned).into_iter().collect();
     let mut turns = vec![];
@@ -514,18 +526,16 @@ fn previous(api: &Arc<Api>, store: &crate::project::ProjectStore, id: &str) -> R
         }
     }
     turns.extend(Some(Turn::of("user", &asked, "prompt")).filter(|turn| !turn.pieces.is_empty()));
-    turns.push(answer_of(&record).ok_or_else(gone)?);
+    turns.push(answer);
     system.retain(|said| !said.is_empty());
-    let system = system.join("\n\n");
-    let turns = compacting::summed_before(api, store, &key, &asked, &system, &turns, Room::left(record.result.as_ref())).unwrap_or(turns);
-    Ok(Before { system, turns })
+    Ok(Before { system: system.join("\n\n"), turns })
 }
 
 /// What `run` answered, as a turn of the conversation. None: nothing.
 fn answer_of(run: &Run) -> Option<Turn> {
     let (calls, thinking) = called(run.result.as_ref(), run.id.as_str());
     let answer = answers(run.result.as_ref()).into_iter().map(|(_, text)| text).find(|text| !text.trim().is_empty());
-    (answer.is_some() || !calls.is_empty()).then(|| Turn { role: "assistant", thinking, pieces: answer.into_iter().map(Piece::Words).collect(), calls, call: String::new() })
+    (answer.is_some() || !calls.is_empty()).then(|| Turn { role: "assistant", thinking, pieces: answer.into_iter().map(Piece::Words).collect(), calls, ..Turn::default() })
 }
 
 /// What a request asks.
@@ -549,7 +559,7 @@ impl Question {
         if last.role == "assistant" {
             return Err(invalid("unsupported_input", "The last item must be a user's message, or what a function returned: Cozy's models answer it, and don't go on with an answer."));
         }
-        if last.role == "user" && (last.opens() || !last.pieces.iter().any(|piece| match piece { Piece::Words(words) => !words.trim().is_empty(), Piece::File { .. } => true })) {
+        if last.role == "user" && (last.summary.is_some() || !last.pieces.iter().any(|piece| match piece { Piece::Words(words) => !words.trim().is_empty(), Piece::File { .. } => true })) {
             return Err(invalid("input_empty", "The request asks nothing: its last user message is empty."));
         }
         Ok(())
@@ -650,7 +660,7 @@ fn question(api: &Arc<Api>, project: &str, asked: &Asked, before: Option<Before>
 
 /// The turn `role` is speaking in, begun if the other side spoke last.
 fn turn_of<'a>(turns: &'a mut Vec<Turn>, role: &'static str) -> &'a mut Turn {
-    if turns.last().is_none_or(|turn| turn.role != role || turn.opens()) {
+    if turns.last().is_none_or(|turn| turn.role != role || turn.summary.is_some()) {
         turns.push(Turn { role, ..Turn::default() });
     }
     turns.last_mut().expect("a turn was just made")
@@ -700,6 +710,11 @@ struct Call {
 }
 
 impl Call {
+    /// The project it's asked in, by its id.
+    fn project(&self) -> &str {
+        self.run.project.as_deref().unwrap_or_default()
+    }
+
     fn has(&self, name: &str) -> bool {
         self.fields.iter().any(|field| field == name)
     }
@@ -874,6 +889,8 @@ impl Said {
 
 /// A response's conversation, summed up once it passes `at` tokens or might not fit any more.
 struct Conversation {
+    /// The response's id, without `resp_`.
+    id: String,
     call: Call,
     /// Its run's key.
     key: String,
@@ -885,8 +902,14 @@ impl Conversation {
     /// `run` answered it, and left it too long.
     async fn answered(self: Arc<Self>, api: Arc<Api>, run: Run) -> Worked {
         let turns: Vec<Turn> = self.question.turns.iter().cloned().chain(answer_of(&run)).collect();
-        match compacting::sum_up(&api, &self.call, &self.key, &turns, Room::left(run.result.as_ref()), None).await {
-            Ok(summed) => Worked { item: summed.map(|summed| Window::of(&self.question.own, &summed.turns).written()), ..Worked::default() },
+        let summed = async {
+            let Some(Summed { turns, by, .. }) = compacting::sum_up(&api, &self.call, &self.key, &turns, Room::left(run.result.as_ref()), None).await? else { return Ok::<_, Error>(None) };
+            let window = Window::of(&self.question.own, &turns);
+            compacting::keep(&api, self.call.project(), &self.id, &window, &by, false).await?;
+            Ok(Some(window.written()))
+        };
+        match summed.await {
+            Ok(item) => Worked { item, ..Worked::default() },
             Err(failed) => Worked { failed: Some(failed), ..Worked::default() },
         }
     }
@@ -898,16 +921,18 @@ impl Conversation {
             // What a function returned stays with its call.
             let (asked, earlier) = turns.split_last().filter(|(last, _)| last.role == "user").map_or((None, &turns[..]), |(last, earlier)| (Some(last), earlier));
             let summed = compacting::sum_up(&api, &self.call, &self.key, earlier, Some(room), asked).await?;
-            let Some(Summed { turns, .. }) = summed else { return Err(Error::new(Kind::Validation, compaction::TOO_LONG, "nothing in it is older than its last question")) };
+            let Some(Summed { turns, .. }) = summed else { return Err(compacting::too_long(&self.call, earlier, asked, room)) };
             let turns: Vec<Turn> = turns.into_iter().chain(asked.cloned()).collect();
-            let (own, key) = (self.question.own.clone(), compacting::next_key(&self.key));
-            let item = Window::of(&own, &turns).written();
+            let (own, key) = (self.question.own.clone(), format!("{}-next", self.key));
+            let window = Window::of(&own, &turns);
             let (run, tail) = compacting::submitted(&api, &key, &self.call.asking(&turns).map_err(|refusal| refusal.0)?).await?;
+            compacting::keep(&api, self.call.project(), &self.id, &window, run.id.as_str(), true).await?;
             let question = Question { system: self.question.system.clone(), own, turns, compacts: false };
-            Ok((item, Self { call: self.call.clone(), key, question, at: self.at }, run, tail))
+            Ok((window.written(), Self { id: self.id.clone(), call: self.call.clone(), key, question, at: self.at }, run, tail))
         };
         match again.await {
             Ok((item, conversation, run, tail)) => Worked { item: Some(item), next: Some((Arc::new(conversation), run, tail)), ..Worked::default() },
+            Err(error) if error.code == compaction::TOO_LONG => Worked { failed: Some(error), ..Worked::default() },
             Err(error) => {
                 let said = format!("This conversation is {} tokens and its model reads {} at most. Cozy couldn't sum it up: {}.", room.tokens, room.limit, crate::project::inner(&error.message));
                 Worked { failed: Some(Error::new(Kind::Validation, compaction::TOO_LONG, said)), ..Worked::default() }
@@ -967,10 +992,15 @@ impl Answering {
     fn compacting(api: &Arc<Api>, asked: &Asked, call: Call, key: String, question: Question) -> Self {
         let mut answering = Self::begun(api, asked, hex::encode(random()), crate::store::now_ms() / 1000, api.calcifer.subscribe());
         answering.compaction();
-        let api = api.clone();
+        let (api, id) = (api.clone(), answering.id.clone());
         answering.work = Some(
             async move {
-                match compacting::item_of(&api, &call, &key, &question.own, &question.turns).await {
+                let item = async {
+                    let (window, usage, by) = compacting::window_of(&api, &call, &key, &question.own, &question.turns).await?;
+                    compacting::keep(&api, call.project(), &id, &window, &by, false).await.map_err(Refusal)?;
+                    Ok::<_, Refusal>((window.written(), usage))
+                };
+                match item.await {
                     Ok((item, usage)) => Worked { item: Some(item), usage, ..Worked::default() },
                     Err(Refusal(failed)) => Worked { failed: Some(failed), ..Worked::default() },
                 }
