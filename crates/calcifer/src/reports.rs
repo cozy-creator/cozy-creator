@@ -24,7 +24,7 @@ use api::{
 use ::api::hub::{
     Client, Credential,
     types::{
-        ReportedFailure, ReportedGpu, ReportedMemory, ReportedModel, ReportedSize, ReportedSoftware, ReportedTiming, RunReport,
+        ReportedFailure, ReportedGpu, ReportedModel, ReportedSize, ReportedSoftware, ReportedTiming, RunReport,
         RunReports,
     },
 };
@@ -287,10 +287,6 @@ fn report(row: &RunRow, outcome: &v1::Outcome, frame: Option<&v1::StatusFrame>) 
         main.map(|(_, steps)| steps)
     });
     let peak = measured["memory"]["driver"].as_array().into_iter().flatten().filter_map(|gpu| gpu["peak_bytes"].as_u64()).max();
-    let stats = &measured["memory"]["stats"];
-    let count = |value: &Value| value.as_u64();
-    let ooms = [count(&stats["working_allocator"]["ooms"]), count(&stats["swallowed_ooms"])];
-    let paged: u64 = stats["moved"].as_object().into_iter().flatten().filter(|(origin, _)| *origin != "bake").filter_map(|(_, moved)| moved["bytes"].as_u64()).sum();
     let gpu = frame.and_then(|frame| {
         let first = frame.gpus.first()?;
         let name = if outcome.gpu.is_empty() { first.name.clone() } else { outcome.gpu.clone() };
@@ -363,11 +359,6 @@ fn report(row: &RunRow, outcome: &v1::Outcome, frame: Option<&v1::StatusFrame>) 
             steady_ms: steps.map(|s| s.steady_ms),
             warm,
             peak_vram_gib: peak.map(|bytes| (bytes as f64 / GIB * 10.0).round() / 10.0),
-        },
-        memory: ReportedMemory {
-            retries: count(&stats["retries"]),
-            ooms: ooms.iter().any(Option::is_some).then(|| ooms.iter().flatten().sum()),
-            paged_gib: (paged > 0).then(|| (paged as f64 / GIB * 10.0).round() / 10.0),
         },
         kernels,
         slow: warnings.iter().any(|code| code == SLOW_RUN),
