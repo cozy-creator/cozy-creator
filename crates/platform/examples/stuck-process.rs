@@ -2,14 +2,15 @@
 //! it's killed. It waits as a `vfork` does, for a child that never gets on.
 #[cfg(target_os = "linux")]
 fn main() {
+    let parent = std::process::id();
     let flags = libc::c_long::from(libc::CLONE_VFORK | libc::SIGCHLD);
-    // SAFETY: the child has memory of its own, as with `fork`, and only waits for its parent's end.
+    // SAFETY: the child has memory of its own, as with `fork` in a process of one thread, and only waits for its parent's end.
     unsafe {
         if libc::syscall(libc::SYS_clone, flags, 0_usize, 0_usize, 0_usize, 0_usize) == 0 {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            loop {
+            while matches!(platform::process::die_with_parent(parent), Ok(true)) {
                 libc::pause();
             }
+            libc::_exit(1);
         }
     }
 }
