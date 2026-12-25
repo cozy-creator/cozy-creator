@@ -4,7 +4,7 @@ import re, signal
 h = Home(); kind = os.environ["KIND"]; proj = W/"projects"/("plainp" if kind == "plain" else "sealed"); d = W/"media"; names = "window.__i().names()"; profile = W/f"profile-{kind}"
 FAILS = []
 def check(what, ok, *more):
-    print("CHECK", "ok  " if ok else "FAIL", kind, what, *more, flush=True)
+    print("CHECK", "ok  " if ok else "FAIL", kind, what, *[str(m)[:1600] for m in more], flush=True)
     if not ok: FAILS.append(what); pending("then")
 PAGES_REQS = []
 def pending(when):
@@ -54,7 +54,7 @@ with sync_playwright() as pw:
     def dbl(name): at = found(name); g.p.mouse.dblclick(at["x"], at["y"]); g.wait(2200)
     def ns(): return g.js(f"() => {names}")
     def text(sel="body"): return g.js("(s) => document.querySelector(s)?.innerText ?? ''", sel)
-    def writes(n): return [(r["m"], r["u"].split("?")[0].split("/", 3)[-1][-60:], r["body"][:120]) for r in g.reqs[n:] if r["m"] not in ("GET", "HEAD") and not r["u"].split("?")[0].endswith(("/vault", "/focus", "/held", "/estimate", "/read"))]
+    def writes(n): return [(r["m"], r["u"].split("?")[0].split("/", 3)[-1][-60:], r["body"]) for r in g.reqs[n:] if r["m"] not in ("GET", "HEAD") and not r["u"].split("?")[0].endswith(("/vault", "/focus", "/held", "/estimate", "/read"))]
     def part(f):
         say("--", f.__name__); 
         try: f()
@@ -179,7 +179,7 @@ with sync_playwright() as pw:
     def renamed_after():
         """The dropped file's card renamed after Render was pressed; and another card the same words name, renamed too."""
         make(pier="<pic2> at a pier"); hold(); n = len(g.reqs); new = dropped(fresh("drop1k.png", "ra"), on="pier"); render("pier"); found(new[0]); called(new[0], f"gull{kind}"); g.wait(900); check("the page calls it so at once", f"gull{kind}" in ns(), ns()); let_go(); check("the render goes once it's called that, and the words say so", soon(lambda: len(rendered(n)) == 1) and order(n, ("imports", ""), ("rename", "gull"), ("assets/pier", "gull"), ("runs", "pier")), [w[1:] for w in writes(n)]); check("and Calcifer has it so", said("pier") == f"<pic2> at a pier <gull{kind}>" and asset(f"gull{kind}") is not None and asset(new[0]) is None, said("pier")); g.shot(f"{kind}-19-renamed")
-        hold(); new = dropped(fresh("drop1k2.png", "ra"), on="pier"); found("pic2"); called("pic2", f"sea{kind}"); check("another card is renamed meanwhile", soon(lambda: asset(f"sea{kind}") is not None), ns()); let_go(); check("the words name both as they're called now", soon(lambda: said("pier").count("<") == 3), said("pier")) and None; g.wait(1500); check("once each", said("pier") == f"<sea{kind}> at a pier <gull{kind}> <{new[0]}>", said("pier")); called(f"sea{kind}", "pic2"); soon(lambda: asset("pic2") is not None)
+        hold(); new = dropped(fresh("drop1k2.png", "ra"), on="pier"); found("pic2"); called("pic2", f"sea{kind}"); check("another card is renamed meanwhile", soon(lambda: asset(f"sea{kind}") is not None), ns()); let_go(); check("the words name both as they're called now", soon(lambda: said("pier").count("<") == 3), said("pier")) and None; g.wait(1500); check("once each", said("pier") == f"<sea{kind}> at a pier <gull{kind}> <{new[0]}>", said("pier")); called(f"sea{kind}", "pic2"); print("called back", soon(lambda: asset("pic2") is not None), text()[-300:].replace("\n", " | "))
     def two_of_a_name():
         """Two files of one name dropped together, while something else at Calcifer takes that name."""
         make(quay="a quay"); two = []
@@ -193,7 +193,7 @@ with sync_playwright() as pw:
         if g.p.locator(".chat-send[aria-label=Stop]").count(): g.p.locator(".chat-send[aria-label=Stop]").first.click(); g.wait(900)
     def asks_first():
         """Words typed behind a waiting render: the browser asks before they're lost, and nothing of them is in its storage in an encrypted project."""
-        make(mill="a mill"); hold(); dropped(fresh("drop1k.png", "af")); render("mill"); types("mill", " in thick fog"); g.wait(1500); check("words typed behind a waiting render wait with it", "fog" not in said("mill"), said("mill")); kept = g.js("async () => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, await caches.keys(), (await indexedDB.databases()).map((d) => d.name)])"); check("the browser's storage has them only in a plain project", ("fog" in kept) == (kind == "plain"), kept[:300]); ASKED.clear(); g.p.reload(); g.ready(); g.wait(2500); check("reloaded, the browser asks first", ASKED == ["beforeunload"], ASKED); print("the words after it", said("mill")); check("a plain project has the words again", kind == "sealed" or soon(lambda: "fog" in said("mill")), said("mill")); check("and nothing was rendered", (asset("mill") or {}).get("versions") == 0 and not (asset("mill") or {}).get("takes"), {k: (asset("mill") or {}).get(k) for k in ("versions", "takes", "making")}); g.shot(f"{kind}-22-reloaded")
+        make(mill="a mill"); hold(); dropped(fresh("drop1k.png", "af")); render("mill"); types("mill", " in thick fog"); g.wait(1500); check("words typed behind a waiting render wait with it", "fog" not in said("mill"), said("mill")); kept = g.js("async () => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, await caches.keys(), (await indexedDB.databases()).map((d) => d.name)])"); check("the browser's storage has them only in a plain project", ("fog" in kept) == (kind == "plain"), kept[:300]); ASKED.clear(); g.p.reload(); g.ready(); g.wait(2500); check("reloaded, the browser asks first", ASKED == ["beforeunload"], ASKED); check("and the words are there: the page sent them as it went", soon(lambda: "fog" in said("mill")), said("mill")); check("and nothing was rendered", (asset("mill") or {}).get("versions") == 0 and not (asset("mill") or {}).get("takes"), {k: (asset("mill") or {}).get(k) for k in ("versions", "takes", "making")}); g.shot(f"{kind}-22-reloaded")
     def how_long():
         """How long a render waits, from its press to its way to Calcifer: with nothing on its way, and right after a file was dropped."""
         tag = os.environ.get("PAGE", "x"); film = W/"media"/"gb.mp4"
