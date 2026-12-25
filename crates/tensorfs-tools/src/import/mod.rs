@@ -1114,8 +1114,8 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     for h in &unrecognized {
         let (name, class) = (&h.comp.name, &h.comp.class.name);
         progress(&format!(
-            "warning: {name}{} is no model this version knows, so it's stored as it is ({COZY_ARCH_UNRECOGNIZED}), and only code \
-             that reads its own names can use it. If you know what it is, import it again and name it: --arch \
+            "warning: this version doesn't know what {name:?}{} is, so it's stored as it is ({COZY_ARCH_UNRECOGNIZED}), and only \
+             code that reads its own names can use it. If you know, import it again and say so: --arch \
              {name}=<namespace>/<major>, such as --arch {name}=alice/my_dit/1",
             if class.is_empty() { String::new() } else { format!(" ({class})") },
         ), 0, 0);
