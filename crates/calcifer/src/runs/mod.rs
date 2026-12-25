@@ -1864,12 +1864,7 @@ pub(crate) async fn prefetch_upcoming(
                     .unwrap_or_default();
                 v1::RunSpec {
                     kind: v1::RunKind::Warm,
-                    source: Some(v1::Source::Release(v1::Release {
-                        package,
-                        release: card.release.clone(),
-                        digest: card.digest().unwrap_or_default().to_owned(),
-                        card: String::new(),
-                    })),
+                    source: Some(v1::Source::Release(v1::Release::of(&package, &card.release, card.digest().unwrap_or_default()))),
                     entrypoint,
                     lane: lane.clone(),
                     ..Default::default()

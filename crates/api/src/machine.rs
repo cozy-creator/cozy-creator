@@ -907,6 +907,34 @@ pub struct Release {
     pub card: String,
 }
 
+impl Release {
+    /// `package` at `release`, whose files have `digest`. A built-in is only its package, as Cozy writes it: a machine runs its own
+    /// Cozy's, whatever version it is on (cl-1615).
+    pub fn of(package: &str, release: &str, digest: &str) -> Self {
+        match crate::builtins::find(package) {
+            Some(own) => Self { package: own.package.to_owned(), ..Default::default() },
+            None => Self { package: package.to_owned(), release: release.to_owned(), digest: digest.to_owned(), card: String::new() },
+        }
+    }
+
+    /// `org/name[@release]`.
+    pub fn name(&self) -> String {
+        self.at(&self.package)
+    }
+
+    /// `org/name/function[@release]`, as a run of it is named.
+    pub fn function(&self, function: &str) -> String {
+        self.at(&format!("{}/{function}", self.package))
+    }
+
+    fn at(&self, path: &str) -> String {
+        match self.release.as_str() {
+            "" => path.to_owned(),
+            release => format!("{path}@{release}"),
+        }
+    }
+}
+
 /// Local code: `manifest` names a JSON object written with `PUT /v1/objects`:
 /// `{package: "local/<dist>", release, python_requires, python_version, callees: {distribution:
 /// package}}` and its code, by content. The project is installed editable from `files: [{name,

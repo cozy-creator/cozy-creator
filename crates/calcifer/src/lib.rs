@@ -2472,6 +2472,22 @@ impl Calcifer {
         self.machines().and_then(|machines| machines.gpu(machine)).unwrap_or_default()
     }
 
+    /// The Cozy `machine` runs, its build too, as it last said.
+    fn cozy_on(&self, machine: &str) -> Option<String> {
+        self.machines()?.frame(machine).map(|frame| frame.node.version).filter(|version| !version.is_empty())
+    }
+
+    /// `machine`'s `reason` as this computer says it: a machine names itself `<machine>` in the commands its refusal names, and one of
+    /// a built-in's request by another Cozy names both versions.
+    fn said_by(&self, run: &RunRow, machine: &str, reason: &mut Reason) {
+        reason.message = reason.message.replace("<machine>", machine);
+        reason.next.iter_mut().for_each(|next| *next = next.replace("<machine>", machine));
+        if let (Some(builtin), Some(version)) = (run.builtin(), self.cozy_on(machine)) {
+            let peer = matches!(self.store.machine(machine), Ok(Some(row)) if row.trust == store::Trust::Peer);
+            update::other_version(&builtin.package, machine, &version, peer, reason);
+        }
+    }
+
     /// Effective per-GPU VRAM cap on `machine`, as its latest Status reported (`0`: uncapped or unknown).
     fn memory_limit_of(&self, machine: &str) -> u64 {
         self.machines()
@@ -2916,7 +2932,7 @@ impl Calcifer {
                     pause.wait(wake, Some(&mut changed)).await;
                 }
                 Err(Stop::Refused(mut reason)) => {
-                    reason.message = reason.message.replace("<machine>", &name);
+                    self.said_by(&run, &name, &mut reason);
                     match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
                         Ok(events) => self.publish(id, events),
                         Err(e) => warn!(run = %id, "{e}"),
@@ -3628,6 +3644,7 @@ impl Calcifer {
                     }
                     if state.started_at_ms > 0 {
                         batch.started_at_ms = Some(state.started_at_ms as i64);
+                        batch.cozy = self.cozy_on(machine).map(|version| version.split('+').next().unwrap_or_default().to_owned());
                         if let Some(clock) = lock(&self.live).get_mut(id).and_then(|live| live.clock.as_mut()) {
                             clock.started(state.started_at_ms as f64);
                         }
@@ -3675,10 +3692,8 @@ impl Calcifer {
                                     .and_then(|frame| frame_gpu_width(&frame, id.as_str()))
                             });
                         }
-                        // A machine names itself `<machine>` in the commands its refusal names: this computer's name for it.
                         if let Some(reason) = outcome.reason.as_mut() {
-                            reason.message = reason.message.replace("<machine>", machine);
-                            reason.next.iter_mut().for_each(|next| *next = next.replace("<machine>", machine));
+                            self.said_by(&row, machine, reason);
                         }
                     }
                     let received = Instant::now();

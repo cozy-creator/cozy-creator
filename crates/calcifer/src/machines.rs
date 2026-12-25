@@ -3652,8 +3652,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             .iter()
             .map(|item| wire::WarmItem {
                 source: match &item.source {
-                    Some(v1::WarmSource::Release(r)) if r.release.is_empty() => r.package.clone(),
-                    Some(v1::WarmSource::Release(r)) => format!("{}@{}", r.package, r.release),
+                    Some(v1::WarmSource::Release(r)) => r.name(),
                     Some(v1::WarmSource::Installation(id)) => id.clone(),
                     None => String::new(),
                 },
