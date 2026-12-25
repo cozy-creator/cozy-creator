@@ -18,6 +18,8 @@ use super::{
 pub const NO_GPU: &str = "no_gpu";
 /// Why a machine with fewer GPUs in service than explicitly requested isn't quoted (`quote`): a `Quote::refusal`'s code.
 pub const INSUFFICIENT_GPUS: &str = "insufficient_gpus";
+/// Why a machine isn't quoted that has too little memory for the files of an encrypted project's run (`quote`): a `Quote::refusal`'s code.
+pub const MEMORY_SMALL: &str = "machine_memory_small";
 /// Effective PCIe Host-RAM -> GPU-VRAM reload bandwidth (bytes per ms, ~16 GB/s) charged when a
 /// model is demoted to `"host"` rather than resident in GPU VRAM (`"gpu"`, `#4474`).
 pub const PCIE_HOST_RELOAD_BYTES_PER_MS: f64 = 16_000_000.0;
@@ -750,6 +752,13 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
             asked.push((None, quote));
             continue;
         }
+        if let Some(room) = frame.files_memory_bytes.filter(|room| job.files_bytes > *room) {
+            let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / 1e9);
+            let said = format!("it has room for {} of an encrypted project's files, which it keeps only in memory, and this run needs up to {}", gb(room), gb(job.files_bytes));
+            quote.refusal = refused(MEMORY_SMALL, said);
+            asked.push((None, quote));
+            continue;
+        }
         // What a run ahead brings is not fetched twice. Its weights where the disk has no room for them beside what comes ahead of
         // them, after all the store could free (cl-1175, Paul 11-17: "stop them from trying to download models they cannot fit"): never
         // sent there, so none of them starts to download. Judged by what the machine lands before the run, never by what a run read.
@@ -935,6 +944,19 @@ mod tests {
         assert_eq!(q2.len(), 1);
         assert!(q2[0].fits);
         assert_eq!(q2[0].width, 2);
+    }
+
+    /// cl-1585: only a machine that keeps an encrypted project's files in memory says how much room it has for them.
+    #[test]
+    fn a_machine_with_too_little_memory_for_a_runs_files_is_not_quoted() {
+        let refs = References::default();
+        let machine = |room| StatusFrame { files_memory_bytes: room, ..frame_with_gpus(1, 1, &[]) };
+        let asks = |files_bytes| [EstimateJob { files_bytes, ..sample_job(0) }];
+        for (room, files, fits) in [(Some(64 << 20), 512 << 20, false), (Some(0), 1, false), (Some(512 << 20), 512 << 20, true), (Some(0), 0, true), (None, 512 << 20, true)] {
+            let quoted = quote(&machine(room), 1_000, &asks(files), &refs).remove(0);
+            assert_eq!(quoted.fits, fits, "{room:?} {files}");
+            assert_eq!(quoted.refusal.map(|refusal| refusal.code), (!fits).then(|| MEMORY_SMALL.to_owned()));
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub use pack::{
     PlanTopology, Placed, PlannedPlacement, Scaling, pack, plan_queue,
 };
 pub use quote::{
-    Fetch, HISTORY, INSUFFICIENT_GPUS, Line, Machine, NO_GPU, PCIE_HOST_RELOAD_BYTES_PER_MS, Time,
+    Fetch, HISTORY, INSUFFICIENT_GPUS, Line, MEMORY_SMALL, Machine, NO_GPU, PCIE_HOST_RELOAD_BYTES_PER_MS, Time,
     busy_ms, card_memory, fetch_ms, learn_reads, quote, time, timed_as, timed_name,
 };
 pub use width::{

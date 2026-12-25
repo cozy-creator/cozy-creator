@@ -103,7 +103,7 @@ use api::{
     machine as v1,
     calcifer::project::{
         Approve, Approved, Asked, Asset as Row, Cancel, Cancelled, Cut, File as Listing, Import, Imported, Job, JobState, Known, Machines as ProjectMachines, AppearanceKept as ProjectAppearance, Moved as ProjectMoved, Name as ProjectName, MainFile, Open, Opened,
-        NoGpu, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
+        NoMachine, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
         TakeNow, Unused, VersionPrefix, Warning as ProjectWarning,
     },
 };
@@ -3999,9 +3999,9 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let job = &graph.jobs[id];
         let run = runs.get(job.key.as_str()).copied();
         let held = walker.unable.get(&job.key);
-        let no_room = held.filter(|offer| !offer.no_gpu()).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
-        let no_gpu = held.filter(|offer| offer.no_gpu()).map(|offer| NoGpu { line: placement::no_gpu_line(offer, "render") });
-        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_gpu }
+        let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
+        let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
+        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine }
     };
     graph.open_jobs().into_iter().map(row).collect()
 }
@@ -4692,8 +4692,23 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         interface.callables.iter().find(|callable| callable.name == renderer.function).is_some_and(|callable| interface.needs_gpu(callable))
     });
     let scope = crate::private_io::of_path(dir).ok().flatten();
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, gpu, on, scope, source: None, cost, preferred_machines: vec![] };
+    let files_bytes = match scope.as_ref().is_some_and(|scope| !scope.storage.ordinary) {
+        true => {
+            let request = request.unwrap_or_default();
+            let read = asked.map(|(asking, _)| asking.reads(dir, &request)).unwrap_or_default();
+            files_bytes(&package, &renderer.function, &request, read)
+        }
+        false => 0,
+    };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, gpu, on, scope, source: None, cost, preferred_machines: vec![] };
     Ok((job, package))
+}
+
+/// `placement::Job::files_bytes` of a run of an encrypted project: `function` of `package` with `request`, whose files are `read` (the
+/// media type and size of each).
+fn files_bytes<'a>(package: &Package, function: &str, request: &Value, read: impl IntoIterator<Item = (&'a str, u64)>) -> u64 {
+    let function = api::interface::entrypoint(package.document(), function);
+    function.and_then(|function| api::output_capacity::files(function, request, read).ok()).unwrap_or(0)
 }
 
 /// A project's boxes as their renders would ask their functions, read once (cl-1103): what each one's needs rules read, so a machine is
@@ -4726,6 +4741,19 @@ impl Asking {
     /// rendered yet as its kind, and no pickup (only a gesture makes one). None: it has no such box, or `package` no such function.
     pub(super) fn request(&self, name: &str, package: &Package, function: &str) -> Option<Value> {
         self.with_call(name, package, function, |call| Value::Object(binder::foreseen(&call)))
+    }
+
+    /// The files of the project at `dir` that `request` names, which are there: the media type and size of each.
+    fn reads(&self, dir: &FsPath, request: &Value) -> Vec<(&'static str, u64)> {
+        match request {
+            Value::Object(fields) => fields.values().flat_map(|value| self.reads(dir, value)).collect(),
+            Value::Array(items) => items.iter().flat_map(|value| self.reads(dir, value)).collect(),
+            Value::String(text) => {
+                let path = self.lock.files.get(text).map(|file| dir.join(&file.path));
+                path.and_then(|path| Some((media_type(&path), std::fs::metadata(&path).ok()?.len()))).into_iter().collect()
+            }
+            _ => vec![],
+        }
     }
 
     /// Keep the canvas estimate and the read-only render plan on the same authoring snapshot and binder.
@@ -8600,6 +8628,10 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         models,
         size: cost.as_ref().map_or_else(|| v1::JobSize::of(&payload), |cost| cost.size.clone()),
         gpus: row.spec.gpus,
+        files_bytes: match (&read, row.project_root.as_deref().is_some_and(vault::encrypted)) {
+            (Some(read), true) => files_bytes(read, function, &payload, row.spec.inputs.iter().map(|input| (input.media_type.as_str(), input.length))),
+            _ => 0,
+        },
         gpu,
         on: set.to_vec(),
         scope: None,
@@ -8630,10 +8662,11 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 }
 
 /// Where `cozy run` of `read`'s `function` goes among `set` (Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
-/// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103). Also each copy's
+/// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103), and in an
+/// encrypted project what its `files` and outputs take where they're kept in memory (`Job::files_bytes`). Also each copy's
 /// offers, and a line for each machine that didn't answer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request).await;
@@ -8647,8 +8680,9 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
         }
         None => None,
     };
+    let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, files_bytes, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;

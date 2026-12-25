@@ -1828,7 +1828,7 @@ impl Runs {
             return warm_result(json!({}), models);
         }
         if self.service.engine.files_in_memory() && self.service.engine.memory_root().is_none() {
-            return Err(refused("machine_memory_small", crate::output_capacity::NO_ROOM));
+            return Err(refused("machine_memory_small", api::output_capacity::NO_ROOM));
         }
         // A warm run naming no entrypoint installs its code, then makes its choices present.
         let install_only = spec.warm && spec.entrypoint.is_empty();

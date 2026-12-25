@@ -286,8 +286,15 @@ pub(crate) struct Held {
     serving: u32,
     nvlink: bool,
     interconnect: Option<v1::InterconnectClass>,
+    files_memory: Option<u64>,
     /// The caller's lists' runs (`ahead`), never among `runs`: their states, and their downloads in its activity.
     ahead: Vec<v1::RunState>,
+}
+
+/// `StatusFrame::files_memory_bytes`.
+fn files_memory(service: &crate::service::Service) -> Option<u64> {
+    service.engine.sealed_vault()?;
+    service.pool().map(|pool| pool.files_room())
 }
 
 async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<Held, Error> {
@@ -324,6 +331,7 @@ fn read_held(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, id
             serving: service.pool().map_or(0, |pool| pool.serving_width() as u32),
             nvlink: service.pool().is_some_and(|pool| pool.hardware_class().1),
             interconnect: service.pool().map(|pool| pool.interconnect()),
+            files_memory: files_memory(service),
             ahead: Vec::new(),
             runs: Vec::new(),
             environments: Vec::new(),
@@ -375,6 +383,7 @@ fn read_held(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, id
         serving: service.pool().map_or(0, |pool| pool.serving_width() as u32),
         nvlink: service.pool().is_some_and(|pool| pool.hardware_class().1),
         interconnect: service.pool().map(|pool| pool.interconnect()),
+        files_memory: files_memory(service),
         ahead: {
             let listed = crate::ahead::listed(&reader);
             let mut states = listed.iter().filter_map(|id| runs.listed_state(actor, id).ok()).collect();
@@ -500,7 +509,7 @@ fn picture(
     resident: Vec<v1::Resident>,
     overlays: &std::collections::BTreeMap<executor_api::PhysicalGpuId, crate::scheduler::types::GpuStatusOverlay>,
 ) -> v1::StatusFrame {
-    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, mut ahead } = held;
+    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, files_memory, mut ahead } = held;
     let (updates, lifecycle) = (&identity.updates, &identity.lifecycle);
     let activity = crate::activity::listed(|id| runs.iter().any(|run| run.id == id) || ahead.iter().any(|own| own.id == id));
     crate::ahead::progress(&mut ahead, &activity);
@@ -616,6 +625,7 @@ fn picture(
         serving_gpus: serving,
         nvlink,
         interconnect,
+        files_memory_bytes: files_memory,
         ahead,
         ..base
     }
