@@ -65,6 +65,7 @@ crates/calcifer/src/project/mod.rs | heard_of | elapsed_cmp | HEARD_FOR | n | ca
 crates/calcifer/src/project/purge.rs | start | tokio::timeout | wait | d | wake purge loop when next undo/retention deadline arrives
 crates/calcifer/src/project/vault.rs | create_new | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before locking new vault
 crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | post-unmount retry window to clean up runtime folder
+crates/calcifer/src/project/vault.rs | end_moved | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before ending a moved project's view
 crates/calcifer/src/project/vault.rs | force_close | tokio::timeout | FORCE_ASK | e | bounded ask to close handles during forced vault lock
 crates/calcifer/src/project/vault.rs | lock_lapsed | instant_deadline | LOCK_FORCE | e | grace bound after vault lock deadline lapses
 crates/calcifer/src/project/vault.rs | lock_lapsed#2 | instant_deadline | LOCK_LAPSED_SLICE | n | poll slice while checking lapsed vault lock
@@ -82,7 +83,6 @@ crates/calcifer/src/project/vault.rs | relocate#2 | instant_deadline | LOCK_DRAI
 crates/calcifer/src/project/vault.rs | sync_supervisor | elapsed_cmp | 5s | n | periodic vault sync supervisor cadence
 crates/calcifer/src/project/vault.rs | try_transition | instant_deadline | LOCK_DRAIN | e | vault gate transition drain bound
 crates/calcifer/src/project/vault_operation.rs | Progress::report | elapsed_cmp | 250ms | n | UI progress report throttle interval
-crates/calcifer/src/project/vault_operation.rs | expire | elapsed_cmp | RESULT_LIFETIME | n | in-memory completed vault-operation status retention TTL
 crates/calcifer/src/rc.rs | Rc::now | elapsed_cmp | FRESH | n | RC update manifest cache freshness TTL
 crates/calcifer/src/rc.rs | Read::now | elapsed_cmp | FRESH | n | RC update read cache freshness TTL
 crates/calcifer/src/rc.rs | client | read_timeout | read_silence | a | per-call RC download read silence bound (resets on every byte)
@@ -124,7 +124,6 @@ crates/cli/src/update.rs | offer | tokio::timeout | 3s | a | best-effort daily C
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case | timeout | timeout | b | caller-configured cozy-eval fal.ai HTTP request timeout
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case#2 | timeout | dl_timeout | b | caller-configured cozy-eval fal.ai media download timeout
 crates/cozy-eval/src/bench/runners.rs | PromptRewriter::connect | timeout | timeout | b | caller-configured cozy-eval Calcifer scratch project open timeout
-crates/cozy-eval/src/bench/runners.rs | PromptRewriter::rewrite | timeout | timeout | b | caller-configured cozy-eval Calcifer prompt rewrite SSE timeout
 crates/cozy-eval/src/bench/serve.rs | handle_connection | tokio::timeout | 10s | a | per-connection HTTP request read silence bound for local cozy-eval report server
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | elapsed_cmp | 250ms | n | liveness sampling cadence while running ffprobe/ffmpeg metric helper
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | recv_timeout | 2s | e | pipe drain grace after ffmpeg/ffprobe exits
@@ -132,7 +131,7 @@ crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#2 | recv_timeout | 2s |
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#3 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#4 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
 crates/cozy-eval/src/metrics/vlm_judge.rs | HttpVlmJudge::complete | timeout | timeout | b | cozy-eval VLM judge HTTP request timeout (120 s per call)
-crates/cozy-eval/src/prompt_expander.rs | CalciferRewriteHttpClient::render_arm3_box_scoped_with_rewriter | instant_deadline | timeout_secs | b | caller-configured cozy-eval prompt rewriter budget
+crates/cozy-eval/src/prompt_expander.rs | CalciferRewriteHttpClient::render_box | instant_deadline | timeout_secs | b | caller-configured cozy-eval box render budget
 crates/cozy-eval/src/prompt_expander.rs | build_calcifer_http_client | timeout | timeout | b | caller-configured cozy-eval Calcifer HTTP client timeout
 crates/cozy-eval/src/runner.rs | run_command_with_timeout | elapsed_cmp | 250ms | n | liveness sampling cadence while running eval command
 crates/cozy-eval/src/runner.rs | run_command_with_timeout | recv_timeout | 2s | e | pipe drain grace after eval command exits
@@ -140,11 +139,12 @@ crates/cozy-eval/src/runner.rs | run_command_with_timeout#2 | recv_timeout | 2s 
 crates/cozy-eval/src/runner.rs | run_command_with_timeout#3 | recv_timeout | 250ms | n | sampling cadence slice for eval command output
 crates/cozy-eval/src/runner.rs | run_command_with_timeout#4 | recv_timeout | 250ms | n | sampling cadence slice for eval command output
 crates/cozy-journeys/src/harness.rs | http_client | timeout | 15s | a | per-request HTTP timeout when verifying live Calcifer project page responds HTTP 200
+crates/cozy-runtime/src/child_dispatch.rs | IpcChildDispatcher::submit_wire | recv_timeout | 50ms | n | wake backstop to observe external raw AtomicBool cancel flag while awaiting multiplexed child completion
 crates/cozy-runtime/src/model_need.rs | InFlight::wait | wait_timeout | 15ms | n | condvar wake slice to observe cancellation while awaiting model fetch
 crates/cozy-runtime/src/model_need.rs | IpcObjectFetcher::run_rpc | recv_timeout | 15ms | n | channel wake slice to observe cancellation while awaiting engine object RPC
 crates/cozy-runtime/src/quantize.rs | execute | recv_timeout | 250ms | n | sampling cadence slice forwarding quantization progress frames
+crates/cozy-runtime/src/server.rs | with_worker_state::await_pending_child | wait_timeout | wait_dur | b | condvar wake slice observing cancellation or optional caller deadline while awaiting PendingChild
 crates/cozy-runtime/src/server.rs | with_worker_state::on_invoke_wasm | instant_deadline | d | b | caller-supplied Invoke.deadline_s bound on wasm execution
-crates/cozy-runtime/src/server.rs | with_worker_state::recv_answer_for_seq | recv_timeout | timeout | b | caller/IPC-supplied answer wait slice
 crates/cozy-runtime/src/stage_memo.rs | StageMemoIpcTransport::send_request | recv_timeout | IPC_POLL_INTERVAL | n | channel wake slice to observe cancellation while awaiting stage memo IPC answer
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn | wait_timeout | wait_dur | b | sleep until optional caller-supplied wasm execution deadline or cancel poll slice
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn#2 | wait_timeout | poll_interval | n | condvar wake slice polling external cancel flag during unbounded wasm run
@@ -154,6 +154,7 @@ crates/engine/src/ahead.rs | put | elapsed_cmp | ADOPTABLE | n | speculative pre
 crates/engine/src/api/cozy1.rs | session | tokio::sleep_until | dyn | c | session heartbeat / keepalive wake deadline
 crates/engine/src/api/server.rs | booting | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
 crates/engine/src/api/server.rs | serve_http | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
+crates/engine/src/device_executor.rs | DeviceExecutor::connect | set_write_timeout | WORKER_WRITE_TIMEOUT | a | single-call worker IPC socket write silence bound preventing stalled worker deadlock
 crates/engine/src/device_executor.rs | DeviceExecutor::exchange_inner | set_read_timeout | sample_interval | n | IPC read slice to wake and sample executor liveness meters (never kills on slice)
 crates/engine/src/device_executor.rs | DeviceExecutor::exchange_observed | set_read_timeout | None | n | restore blocking socket read after observed exchange
 crates/engine/src/execution.rs | Engine::accept_runs | elapsed_cmp | 100ms | n | status frame coalescing cadence on run acceptance
@@ -167,8 +168,11 @@ crates/engine/src/hub.rs | Capability::current | tokio::timeout_at | until | a |
 crates/engine/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::granted | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::renew | wait_timeout | wait | c | sleep until next Hub capability lease renewal window
-crates/engine/src/journal.rs | Journal::accept_now | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
+crates/engine/src/in_process.rs | InProcessHost::shutdown | wait_timeout | STORE_RELEASE_DRAIN | e | post-stop drain grace for lingering in-process store handles without self-deadlocking on owner.lock
+crates/engine/src/journal.rs | Journal::accept_runs | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
 crates/engine/src/journal.rs | Journal::open_reader | busy_timeout | 5s | a | per-statement SQLite busy_timeout for journal reader
+crates/engine/src/journal.rs | Journal::writable | busy_timeout | ZERO | a | disable SQLite busy_timeout while asking whether a run's record takes a write
+crates/engine/src/journal.rs | Journal::writable#2 | busy_timeout | wait | a | restore SQLite busy_timeout after asking
 crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | connect_timeout | CONNECT_TIMEOUT | a | per-call sidecar download TCP/TLS connect bound
 crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | read_timeout | read_silence | a | per-call sidecar download read silence bound (resets on every byte)
 crates/engine/src/machine/local_sidecars.rs | SidecarHealer::ensure_ready_inner | elapsed_cmp | dyn | e | retry backoff window after failed sidecar download
@@ -180,7 +184,7 @@ crates/engine/src/machine/speed.rs | first_download | tokio::timeout | GAP | d |
 crates/engine/src/machine/ssh.rs | sessions | elapsed_cmp | 10s | n | SSH session status cache TTL
 crates/engine/src/memory.rs | Running::wait_interval_or_stopped | wait_timeout_while | duration | n | interruptible sleep slice for memory monitor
 crates/engine/src/process.rs | reap | elapsed_cmp | 1s | e | TERM-to-KILL grace while reaping stopped child process
-crates/engine/src/project_objects.rs | open | busy_timeout | 30s | a | per-statement SQLite busy_timeout for project object store
+crates/engine/src/project_objects.rs | Records::open | busy_timeout | 30s | a | per-statement SQLite busy_timeout for project object store
 crates/engine/src/published.rs | Publisher::resolve_by | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
 crates/engine/src/published.rs | keep_answer | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
 crates/engine/src/published.rs | Publisher::structure | recv_timeout | SAY_AHEAD | n | progress cadence while resolving package structure
@@ -190,13 +194,13 @@ crates/engine/src/reclaim.rs | wait_asked_or_stopped | wait_timeout_while | most
 crates/engine/src/runs.rs | Runs::prepare | elapsed_cmp | 250ms | n | progress frame throttle during run preparation
 crates/engine/src/runs.rs | Runs::publish | elapsed_cmp | 250ms | n | progress frame throttle during output publish
 crates/engine/src/runs/read.rs | Runs::log_page | instant_deadline | LOOK_AGAIN | n | how long a quiet run's log is waited on before its record is read again
+crates/engine/src/scheduler/shell.rs | Reactor::on_worker_spawned | set_write_timeout | WORKER_WRITE_TIMEOUT | a | single-call worker IPC socket write silence bound preventing reactor deadlock on stalled worker
 crates/engine/src/sealed_vault.rs | SealedVaultManager::open | wait_timeout_while | JOURNAL_COALESCE_INTERVAL | n | background coalescing window batching dirty sealed journal flushes
 crates/engine/src/service.rs | Service::free_executor_holds | instant_deadline | RELEASE_WAIT | e | brief post-shutdown grace for stopped executors to release store holds
 crates/engine/src/service.rs | Service::reclaim_loop | elapsed_cmp | SWEEP_EVERY | n | periodic reclaim loop cadence
 crates/engine/src/stage.rs | Stage::resident | elapsed_cmp | dyn | n | staging status progress reporting cadence
 crates/engine/src/stop.rs | Stop::sleep | wait_timeout_while | pause | n | interruptible sleep helper waking immediately on Stop
 crates/engine/src/vault_store.rs | VaultStore::open | busy_timeout | 30s | a | per-statement SQLite busy_timeout for vault store
-crates/engine/src/workflows.rs | WorkflowManager::launch_with_dispatcher | instant_deadline | dyn | b | optional caller-specified workflow timeout_s deadline
 crates/platform/src/contain/scope.rs | end_members | elapsed_cmp | dyn | e | TERM-to-KILL / D-state stillness window after deciding to end scope
 crates/platform/src/contain/scope.rs | wait_empty | elapsed_cmp | SAMPLE | n | sampling cadence while monitoring exiting scope members
 crates/platform/src/contain/scope.rs | wait_empty#2 | elapsed_cmp | dyn | e | D-state stillness confirmation window (platform::contain::STALL)
@@ -235,11 +239,6 @@ crates/project-mount/src/lib.rs | supervise | recv_timeout | STARTUP_SAMPLE | n 
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired | elapsed_cmp | limit | b | user-configured vault idle session lock timeout
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired#2 | elapsed_cmp | limit | b | user-configured vault maximum session lock timeout
 crates/strassen-model/src/author_host.rs | VramHighWaterMonitor::start | wait_timeout | dur | n | periodic VRAM high-water sampling cadence (50 ms cuMemGetInfo) during active request execution
-crates/strassen/src/yield_gate.rs | StepYieldGate::drive_cross_process_step_pause | wait_timeout | 20ms | n | condvar wake slice observing cancel/phase transitions during cross-process gang pause
-crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang | wait_timeout | 50ms | n | condvar wake slice awaiting prior gang resume completion or cancellation
-crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#2 | wait_timeout | 20ms | n | condvar wake slice awaiting gang step-boundary barrier consensus or cancellation
-crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#3 | wait_timeout | 20ms | n | condvar wake slice awaiting gang suspend completion and resume trigger
-crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#4 | wait_timeout | 20ms | n | condvar wake slice awaiting gang resume commit across peer ranks
 crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_slow | wait_timeout | 50ms | n | condvar wake slice awaiting single-rank yield resume or cancellation
 crates/tensorfs-tools/src/bin/tfs/main.rs | run | elapsed_cmp | 2s | n | tfs CLI transfer progress display throttle
 crates/tensorfs-tools/src/bin/tfs/repack.rs | run | elapsed_cmp | 2s | n | tfs repack CLI progress display throttle
@@ -251,4 +250,5 @@ crates/tensorfs/src/fetch/grant.rs | unrouted | elapsed_cmp | UNROUTED | n | sho
 crates/tensorfs/src/fetch/net.rs | Answer::frame | tokio::timeout | STALL | a | per-frame body read silence bound (range retries from held bytes)
 crates/tensorfs/src/fetch/net.rs | http | connect_timeout | CONNECT | a | per-call TCP/TLS connect silence bound
 crates/tensorfs/src/session/load.rs | LoadTicket::wait_until | tokio::sleep_until | dyn | n | ticket backoff wake sleep
+crates/tensorfs/src/store/writer.rs | OwnerRelease::wait_timeout | wait_timeout_while | timeout | b | caller-supplied bounded drain wait for in-process owner.lock release
 crates/varena/src/ledger/table.rs | Table::serve | instant_deadline | CADENCE | n | VRAM ledger table periodic publish cadence

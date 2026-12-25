@@ -572,7 +572,7 @@ mod tests {
             "wasm": {
                 "url": "https://cdn.tensorhub.com/acme/demo/1.0.0/module.wasm",
                 "sha256": sha,
-                "wit_version": "cozy:plugin@0.2.0"
+                "wit_version": "cozy:package@0.3.0"
             }
         });
         let parsed: PackageRelease = serde_json::from_value(raw_top).unwrap();
@@ -794,7 +794,7 @@ mod tests {
 
     #[test]
     fn non_package_v1_card_never_clobbers_embedded_package_v1_builtin() {
-        let builtin = crate::builtins::find("_/flux-2").expect("flux-2 builtin");
+        let builtin = crate::builtins::find("_/flux.3-klein").expect("flux.3-klein builtin");
         let embedded = Card::from_builtin(builtin);
         let embedded_prompt_spec = embedded
             .interface
@@ -806,14 +806,14 @@ mod tests {
                 crate::interface::Type::Prompt(spec) => Some(spec.clone()),
                 _ => None,
             })
-            .expect("embedded flux-2 must declare PromptSpec");
+            .expect("embedded flux.3-klein must declare PromptSpec");
         assert!(
             !embedded_prompt_spec.labels.is_empty(),
-            "embedded flux-2 PromptSpec must have label rules"
+            "embedded flux.3-klein PromptSpec must have label rules"
         );
         assert!(
             !embedded.interface.prompting.is_empty(),
-            "embedded flux-2 must declare prompting profiles"
+            "embedded flux.3-klein must declare prompting metadata"
         );
 
         // Even a much higher version non-`cozy.package/1` card must NOT override the embedded

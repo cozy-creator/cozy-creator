@@ -25,9 +25,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::panic::resume_unwind;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
     BlockId, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
     TensorDesc, ValId, WeightRef,
@@ -37,7 +40,7 @@ use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
 use crate::exec::schedule_opt::{
-    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, plan_analyzed_range,
+    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, late_reads, plan_analyzed_range,
     required_quant_act_scratch_bytes,
 };
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
@@ -96,6 +99,14 @@ pub struct ArenaSlice {
 }
 
 impl ArenaSlice {
+    /// Where the slices of a graph's `in_place` inputs start: past any arena, each with bytes of its own.
+    const OUTSIDE: u64 = 1 << 60;
+
+    /// Whether this isn't in the arena, but where the owner of an `in_place` input holds it.
+    pub const fn is_outside(&self) -> bool {
+        self.offset >= Self::OUTSIDE
+    }
+
     /// Checked exclusive end offset (`offset + len`).
     pub fn end(&self) -> Result<u64, PlanError> {
         self.offset
@@ -150,6 +161,29 @@ struct AllocItem {
     last_use: usize,
 }
 
+/// The largest value kept for its views: a copy of so little costs its launch, not its bytes.
+const KEPT_FOR_VIEWS_BYTES: u64 = 64 << 10;
+
+/// How many bytes into its input the output of `node` already lies: a `Slice` in one piece, or an
+/// `Expand` that repeats nothing. (`Expand` to two axes is how modulation reaches its segments.)
+pub(crate) fn view_offset(graph: &OpGraph, node: &OpNode) -> Option<u64> {
+    let input = graph.value_desc(*node.inputs.first()?)?;
+    let output = graph.value_desc(*node.outputs.first()?)?;
+    match &node.op {
+        OpKind::Expand { target_shape } => (target_shape.len() != 2
+            && input.dtype == output.dtype
+            && input.numel().ok()? == output.numel().ok()?)
+        .then_some(0),
+        OpKind::Slice { axis, start, .. } => {
+            let row: usize = input.shape[*axis + 1..].iter().product();
+            let offset = (start * row * input.dtype.byte_size()) as u64;
+            (input.shape[..*axis].iter().all(|&n| n == 1) && offset.is_multiple_of(256))
+                .then_some(offset)
+        }
+        _ => None,
+    }
+}
+
 /// Allocate checked, aligned, non-overlapping static arena offsets for every value and per-op
 /// workspace slice in `graph` (`ggml_gallocr`-style liveness pass with D2 checked alignment).
 pub fn allocate_arena(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
@@ -163,21 +197,30 @@ pub fn allocate_arena_with_base(
     base_va: u64,
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
-    let mut value_byte_lens = BTreeMap::new();
-    for val in &graph.values {
-        let len = val
-            .desc
-            .byte_len()
-            .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
-        value_byte_lens.insert(val.id, len);
-    }
-    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens, base_va, align_bytes)
+    let lens = value_byte_lens(graph)?;
+    allocate_arena_from_byte_lens(graph, choices, &lens, &late_reads(graph), base_va, align_bytes)
+}
+
+/// The arena as it would be if every value were done with when the graph is done with it: what
+/// tests of merged steps compare with.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn allocate_arena_without_late_reads(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
+    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens(graph)?, &[], 0, DEFAULT_TENSOR_ALIGN_BYTES)
+}
+
+fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
+    graph
+        .values
+        .iter()
+        .map(|val| Ok((val.id, val.desc.byte_len().map_err(|e| PlanError::InvalidGraph(e.to_string()))?)))
+        .collect()
 }
 
 fn allocate_arena_from_byte_lens(
     graph: &OpGraph,
     choices: &[KernelChoice],
     value_byte_lens: &BTreeMap<ValId, u64>,
+    late_reads: &[(ValId, usize)],
     base_va: u64,
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
@@ -252,6 +295,13 @@ fn allocate_arena_from_byte_lens(
                         root_iv.1 = root_iv.1.max(out_end);
                     }
                 }
+            }
+        }
+        // Merged steps read some values later than the graph does; the arena keeps those until then.
+        for &(val, until) in late_reads {
+            let root = resolve_alias_root(val, &alias_of);
+            if let Some(iv) = intervals.get_mut(&root) {
+                iv.1 = iv.1.max(until);
             }
         }
         // Pass 2: Last-use in-place `QkNormRope` aliases (safe iff root and all its Reshape views
@@ -335,72 +385,23 @@ fn allocate_arena_from_byte_lens(
                 }
             }
         }
-        // Preserve `h` (`[rows, 2*ff]`) liveness through `mlp_out` for Pass A fused SwiGLU
-        // (`Linear(Int8, 2*ff) -> Slice(0..ff) + Slice(ff..2*ff) -> SiluMul -> Linear(Int8, ff)`)
-        // so decreasing-size interval packing never aliases `mlp_out`'s output onto `h`.
-        let mut val_producer_idx: std::collections::BTreeMap<ValId, usize> =
-            std::collections::BTreeMap::new();
-        for (idx, node) in graph.nodes.iter().enumerate() {
-            for &out in &node.outputs {
-                val_producer_idx.insert(out, idx);
-            }
-        }
-        for (idx, node) in graph.nodes.iter().enumerate() {
-            let OpKind::Linear {
-                in_features: ff,
-                weight: w_out,
-                ..
-            } = &node.op
-            else {
+        // A small value stays until the last reader of what is cut out of it, so that Pass D of
+        // `schedule_opt` can have that read where it lies. Backwards, for a view of a view.
+        for node in graph.nodes.iter().rev() {
+            if view_offset(graph, node).is_none() {
                 continue;
-            };
-            let ff = *ff;
-            if ff == 0
-                || !ff.is_multiple_of(256)
-                || ff > 32_768
-                || w_out.encoding != crate::exec::graph::WeightEncoding::Int8
+            }
+            let root = resolve_alias_root(node.inputs[0], &alias_of);
+            if value_byte_lens
+                .get(&root)
+                .is_none_or(|&len| len > KEPT_FOR_VIEWS_BYTES)
             {
                 continue;
             }
-            let Some(&act_val) = node.inputs.first() else {
-                continue;
-            };
-            let Some(&silu_idx) = val_producer_idx.get(&act_val) else {
-                continue;
-            };
-            let silu_node = &graph.nodes[silu_idx];
-            if !matches!(silu_node.op, OpKind::SiluMul) || silu_node.inputs.len() != 2 {
-                continue;
-            }
-            let (Some(&s0_idx), Some(&s1_idx)) = (
-                val_producer_idx.get(&silu_node.inputs[0]),
-                val_producer_idx.get(&silu_node.inputs[1]),
-            ) else {
-                continue;
-            };
-            let (n0, n1) = (&graph.nodes[s0_idx], &graph.nodes[s1_idx]);
-            if let (
-                OpKind::Slice {
-                    axis: 1,
-                    start: 0,
-                    len: l0,
-                },
-                OpKind::Slice {
-                    axis: 1,
-                    start: s1,
-                    len: l1,
-                },
-            ) = (&n0.op, &n1.op)
-                && *l0 == ff
-                && *s1 == ff
-                && *l1 == ff
-                && n0.inputs.first() == n1.inputs.first()
-                && let Some(&h_val) = n0.inputs.first()
+            if let Some(&(_, out_end)) = intervals.get(&node.outputs[0])
+                && let Some(root_iv) = intervals.get_mut(&root)
             {
-                let root = resolve_alias_root(h_val, &alias_of);
-                if let Some(iv) = intervals.get_mut(&root) {
-                    iv.1 = iv.1.max(idx);
-                }
+                root_iv.1 = root_iv.1.max(out_end);
             }
         }
     }
@@ -410,7 +411,7 @@ fn allocate_arena_from_byte_lens(
     let mut peak_workspace_bytes: u64 = 0;
 
     for val in &graph.values {
-        if alias_of.contains_key(&val.id) {
+        if alias_of.contains_key(&val.id) || graph.in_place.contains(&val.id) {
             continue;
         }
         let len = value_byte_lens.get(&val.id).copied().ok_or_else(|| {
@@ -566,6 +567,17 @@ fn allocate_arena_from_byte_lens(
         }
         ws.offset = best.1;
         ws.len *= (best.0 / ws.len).min(rows.unwrap_or(1).max(1) as u64);
+    }
+
+    let mut outside = ArenaSlice::OUTSIDE;
+    for &val in &graph.in_place {
+        let len = value_byte_lens.get(&val).copied().ok_or_else(|| {
+            PlanError::InvalidGraph(format!("missing byte length for value {val}"))
+        })?;
+        let (first_def, last_use) = intervals.get(&val).copied().unwrap_or((0, 0));
+        let slice = ArenaSlice { offset: outside, len, align: align_bytes, first_def, last_use };
+        outside = align_up_checked(slice.end()?, align_bytes)?;
+        value_slices.insert(val, slice);
     }
 
     // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place
@@ -811,9 +823,40 @@ pub struct CompiledPlan {
     #[serde(default)]
     pub segment_opts: Vec<SegmentOptEntry>,
     pub schedule: Vec<ScheduleOp>,
+    #[serde(skip)]
+    pub verified: Verified,
+}
+
+/// The receipt of a plan's first [`verify_schedule`], kept with the plan so that running it again
+/// doesn't check it again. A clone starts unchecked, since clones are what get edited.
+#[derive(Debug, Default)]
+pub struct Verified(OnceLock<CheckReceipt>);
+
+impl Clone for Verified {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Verified {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl CompiledPlan {
+    /// [`verify_schedule`] for a plan about to run on `graph`: the full check the first time, its
+    /// receipt after that. The check reads only the graph and the plan, and neither changes.
+    pub fn verify(&self, graph: &OpGraph) -> Result<CheckReceipt, CheckError> {
+        if graph.fingerprint == self.graph_fingerprint
+            && let Some(receipt) = self.verified.0.get()
+        {
+            return Ok(receipt.clone());
+        }
+        let receipt = verify_schedule(graph, self)?;
+        Ok(self.verified.0.get_or_init(|| receipt).clone())
+    }
+
     /// Look up the planner-verified [`ScheduleOptPlan`] for a contiguous `ComputeRun` range
     /// `[start_op..end_op)`.
     pub fn segment_opt(&self, start_op: usize, end_op: usize) -> Option<&ScheduleOptPlan> {
@@ -1022,6 +1065,7 @@ fn allocate_tiled_arena(
         graph,
         &tiled_choices,
         &tiled_byte_lens,
+        &late_reads(graph),
         untiled_arena.base_va,
         untiled_arena.align_bytes,
     )?;
@@ -1481,7 +1525,12 @@ pub fn plan_residency_ladder_with_policy(
         "arena + pinned + explicit_slots + ulysses_comm",
     )?;
 
-    let mut plans: Vec<CompiledPlan> = Vec::new();
+    // The arena a rung runs in: striped rungs have one each.
+    let arena_of = |striped: Option<usize>| match striped {
+        None => (arena, None),
+        Some(at) => (&tiled_candidates[at].1, Some(tiled_candidates[at].2.as_slice())),
+    };
+    let mut tiers: Vec<Tier> = Vec::new();
     let mut seen_modes: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
     let mut candidates_evaluated: usize = 0;
 
@@ -1491,8 +1540,7 @@ pub fn plan_residency_ladder_with_policy(
     let mut try_push_tier = |mode: ResidencyMode,
                              pinned_prefix: usize,
                              ring_slots: usize,
-                             tier_arena: &ArenaLayout,
-                             tiles: Option<&[RowTile]>|
+                             striped: Option<usize>|
      -> Result<Option<u64>, PlanError> {
         if super::cancel::requested() { return Err(PlanError::Cancelled); }
         if candidates_evaluated >= policy.max_candidates {
@@ -1512,6 +1560,7 @@ pub fn plan_residency_ladder_with_policy(
             return Ok(None);
         }
         candidates_evaluated = candidates_evaluated.saturating_add(1);
+        let (tier_arena, tiles) = arena_of(striped);
 
         let max_tail_vmm = block_vmm_bytes
             .iter()
@@ -1548,9 +1597,7 @@ pub fn plan_residency_ladder_with_policy(
             if quant_scratch_vmm > 0 {
                 let with_scratch =
                     checked_add_u64(base_peak, quant_scratch_vmm, "peak + quant_act_scratch")?;
-                let strictly_smaller = plans
-                    .last()
-                    .is_none_or(|prev| with_scratch < prev.peak_total_vram_bytes);
+                let strictly_smaller = tiers.last().is_none_or(|prev| with_scratch < prev.peak_total);
                 if with_scratch <= cap && strictly_smaller {
                     (raw_quant_scratch, quant_scratch_vmm, with_scratch)
                 } else {
@@ -1570,32 +1617,23 @@ pub fn plan_residency_ladder_with_policy(
         let peak_total = checked_add_u64(peak_total, decode_scratch_vmm.unwrap_or(0), "peak + decode scratch")?;
         // Strictly decreasing ladder invariant: a higher- or equal-VRAM alternative must NEVER
         // be emitted as a lower-memory retry below an earlier tier!
-        if let Some(prev) = plans.last()
-            && peak_total >= prev.peak_total_vram_bytes
+        if let Some(prev) = tiers.last()
+            && peak_total >= prev.peak_total
         {
             return Ok(None);
         }
 
-        let compiled = build_compiled_plan(
-            graph,
-            tier_arena,
-            hw_budget,
+        tiers.push(Tier {
+            striped,
             mode,
             pinned_prefix,
-            effective_ring_slots,
-            tier_arena.vmm_window_bytes,
-            pinned_non_block_vmm,
-            &explicit_slot_vmm,
-            &block_vmm_bytes,
+            ring_slots: effective_ring_slots,
             max_tail_vmm,
             peak_total,
-            tier_quant_scratch_bytes,
-            tier_quant_scratch_vmm,
+            quant_scratch_bytes: tier_quant_scratch_bytes,
+            quant_scratch_vmm: tier_quant_scratch_vmm,
             decode_scratch_vmm,
-            &ulysses_plan,
-            tiles,
-        )?;
-        plans.push(compiled);
+        });
         Ok(Some(peak_total))
     };
 
@@ -1673,7 +1711,7 @@ pub fn plan_residency_ladder_with_policy(
         {
             None
         } else {
-            try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?
+            try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None)?
         }
     } else {
         None
@@ -1716,7 +1754,6 @@ pub fn plan_residency_ladder_with_policy(
                                 },
                                 stepdown_k,
                                 2,
-                                arena,
                                 None,
                             )?
                             .is_some()
@@ -1739,7 +1776,6 @@ pub fn plan_residency_ladder_with_policy(
                                 },
                                 alt_k,
                                 2,
-                                arena,
                                 None,
                             )?;
                         }
@@ -1764,7 +1800,6 @@ pub fn plan_residency_ladder_with_policy(
                             },
                             cand_k,
                             2,
-                            arena,
                             None,
                         )?
                         .is_some()
@@ -1784,31 +1819,29 @@ pub fn plan_residency_ladder_with_policy(
             ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
             0,
             2,
-            arena,
             None,
         )?;
     }
 
     // Tier 4: SingleSlot (1 block resident at a time).
     if policy.allow_single_slot && num_blocks >= 1 {
-        let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, arena, None)?;
+        let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, None)?;
     }
 
     // Tier 5: ActivationStriped { stripes: 2 | 4 } using REAL physically-tiled ArenaLayouts.
     if policy.allow_activation_striped {
         let ring_for_striped = usize::from(num_blocks >= 1);
-        for (stripes, tiled_arena, tiles) in &tiled_candidates {
+        for (at, (stripes, ..)) in tiled_candidates.iter().enumerate() {
             let _ = try_push_tier(
                 ResidencyMode::ActivationStriped { stripes: *stripes },
                 0,
                 ring_for_striped,
-                tiled_arena,
-                Some(tiles.as_slice()),
+                Some(at),
             )?;
         }
     }
 
-    if plans.is_empty() {
+    if tiers.is_empty() {
         return Err(PlanError::SearchExhausted {
             min_floor_bytes,
             cap_bytes: cap,
@@ -1819,6 +1852,36 @@ pub fn plan_residency_ladder_with_policy(
             ),
         });
     }
+
+    // A rung's plan needs nothing of the others', so they are built side by side.
+    let build = |tier: &Tier| {
+        let (tier_arena, tiles) = arena_of(tier.striped);
+        build_compiled_plan(
+            graph,
+            tier_arena,
+            hw_budget,
+            tier.mode,
+            tier.pinned_prefix,
+            tier.ring_slots,
+            tier_arena.vmm_window_bytes,
+            pinned_non_block_vmm,
+            &explicit_slot_vmm,
+            &block_vmm_bytes,
+            tier.max_tail_vmm,
+            tier.peak_total,
+            tier.quant_scratch_bytes,
+            tier.quant_scratch_vmm,
+            tier.decode_scratch_vmm,
+            &ulysses_plan,
+            tiles,
+        )
+    };
+    let plans = std::thread::scope(|threads| {
+        let lower: Vec<_> = tiers[1..].iter().map(|tier| threads.spawn(|| build(tier))).collect();
+        std::iter::once(build(&tiers[0]))
+            .chain(lower.into_iter().map(|plan| plan.join().unwrap_or_else(|panic| resume_unwind(panic))))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
 
     Ok(PlanLadder {
         graph_fingerprint: graph.fingerprint,
@@ -1872,6 +1935,20 @@ pub fn find_max_pinned_prefix(
         }
     }
     Ok(best_k)
+}
+
+/// A rung the search kept, before its plan is built.
+struct Tier {
+    mode: ResidencyMode,
+    pinned_prefix: usize,
+    ring_slots: usize,
+    /// Which tiled candidate's arena it runs in, if not the graph's own.
+    striped: Option<usize>,
+    max_tail_vmm: u64,
+    peak_total: u64,
+    quant_scratch_bytes: u64,
+    quant_scratch_vmm: u64,
+    decode_scratch_vmm: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2120,6 +2197,7 @@ fn build_compiled_plan(
         quant_act_scratch_bytes,
         segment_opts,
         schedule,
+        verified: Verified::default(),
     })
 }
 

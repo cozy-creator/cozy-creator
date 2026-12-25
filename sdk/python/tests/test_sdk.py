@@ -183,21 +183,24 @@ class _MockCalciferHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"released": []})
             return
 
-        if self.path == "/v1/workflows":
-            self._send_json(
-                201,
-                {
-                    "id": "wf-py-1",
-                    "name": str(body.get("name", "demo.wasm")),
-                    "status": "running",
-                    "wasm_sha256": str(body.get("wasm_sha256", "a" * 64)),
-                    "started_at_ms": 1000,
-                    "machine": "local",
-                    "outputs": [{"name": "final", "artifact_ref": "attempt:r1/image/0"}],
-                },
-            )
+        path_only = self.path.split("?")[0]
+        if path_only == "/v1/project-files/held":
+            self._send_json(200, {"held": []})
             return
 
+        self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
+
+    def do_PUT(self) -> None:
+        from urllib.parse import unquote
+
+        path_only = unquote(self.path.split("?")[0])
+        if path_only.startswith("/v1/project-files/sha256:"):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b""
+            digest = path_only.rsplit("/", 1)[-1]
+            ctype = self.headers.get("Content-Type", "application/octet-stream")
+            self._send_json(200, {"digest": digest, "length": len(raw), "media_type": ctype})
+            return
         self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
 
     def do_GET(self) -> None:
@@ -217,85 +220,11 @@ class _MockCalciferHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
-        if self.path == "/v1/workflows":
-            self._send_json(
-                200,
-                {
-                    "workflows": [
-                        {
-                            "id": "wf-py-1",
-                            "status": "succeeded",
-                            "wasm_sha256": "a" * 64,
-                            "started_at_ms": 1000,
-                        }
-                    ]
-                },
-            )
-            return
-
-        if self.path == "/v1/workflows/wf-py-1":
-            accept = self.headers.get("Accept", "")
-            if "text/event-stream" in accept:
-                ev1 = json.dumps({"seq": 1, "at_ms": 1001, "event": "progress", "stage": "gen"})
-                ev2 = json.dumps(
-                    {
-                        "seq": 2,
-                        "at_ms": 1002,
-                        "event": "done",
-                        "state": {
-                            "id": "wf-py-1",
-                            "status": "succeeded",
-                            "wasm_sha256": "a" * 64,
-                            "started_at_ms": 1000,
-                        },
-                    }
-                )
-                payload = f"id: 1\ndata: {ev1}\n\nid: 2\ndata: {ev2}\n\n".encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-            self._send_json(
-                200,
-                {
-                    "id": "wf-py-1",
-                    "status": "succeeded",
-                    "wasm_sha256": "a" * 64,
-                    "started_at_ms": 1000,
-                },
-            )
-            return
-
-        if self.path == "/v1/workflows/wf-py-1/outputs/final":
-            data = b"PY_WORKFLOW_BYTES"
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
-
-        self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
-
-    def do_DELETE(self) -> None:
-        if self.path == "/v1/workflows/wf-py-1":
-            self._send_json(
-                200,
-                {
-                    "id": "wf-py-1",
-                    "status": "canceled",
-                    "wasm_sha256": "a" * 64,
-                    "started_at_ms": 1000,
-                },
-            )
-            return
         self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
 
 
 class CozyClientIntegrationTests(unittest.TestCase):
-    def test_join_all_memo_ask_json_models_raii_and_workflows(self) -> None:
+    def test_join_all_memo_ask_json_models_raii_and_run_wasm(self) -> None:
         state = _MockState()
 
         class BoundHandler(_MockCalciferHandler):
@@ -360,23 +289,100 @@ class CozyClientIntegrationTests(unittest.TestCase):
                 pass
             self.assertEqual(state.released_refs, ["lease-seed-202", "lease-seed-203"])
 
-            # 6. /v1/workflows rejects raw scripts and handles launch/list/watch/output/cancel
+            # 6. Unified /v1/runs run_wasm rejects raw scripts and submits .wasm + tree manifest
             with self.assertRaisesRegex(cozy.CozyError, "WebAssembly magic header"):
-                client.workflows.launch(b"#!/usr/bin/env python3\nprint('no')\n")
+                client.run_wasm(b"#!/usr/bin/env python3\nprint('no')\n")
 
             wasm_bytes = b"\x00asm\x01\x00\x00\x00"
-            launched = client.workflows.launch(wasm_bytes, name="demo.wasm")
-            self.assertEqual(launched.id, "wf-py-1")
-            listed = client.workflows.list()
-            self.assertEqual(len(listed), 1)
-            seen: list[str] = []
-            watched = client.workflows.watch("wf-py-1", on_event=lambda ev: seen.append(ev.event))
-            self.assertEqual(watched.status, "succeeded")
-            self.assertEqual(seen, ["progress", "done"])
-            out_bytes = client.workflows.download_output("wf-py-1", "final")
-            self.assertEqual(out_bytes, b"PY_WORKFLOW_BYTES")
-            canceled = client.workflows.cancel("wf-py-1")
-            self.assertEqual(canceled.status, "canceled")
+            wasm_run = client.run_wasm(wasm_bytes, {"prompt": "hello"}, name="demo.wasm")
+            self.assertEqual(wasm_run.run.status, "completed")
+            last_body = state.submitted_bodies[-1]
+            self.assertEqual(last_body["target"], "run")
+            self.assertEqual(last_body["code"]["at"], "demo.wasm")  # type: ignore[index]
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_run_wasm_auto_discovers_project_before_upload_and_preserves_mixed_case_entrypoint(
+        self,
+    ) -> None:
+        uploaded_paths: list[str] = []
+        submitted_bodies: list[dict[str, object]] = []
+
+        class AutoDiscoverHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                _ = (format, args)
+
+            def _send_json(self, status: int, payload: object) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                if self.path.split("?")[0] == "/v1/projects":
+                    self._send_json(200, {"projects": [{"id": "proj-py-auto"}]})
+                    return
+                self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
+
+            def do_PUT(self) -> None:
+                from urllib.parse import unquote
+
+                uploaded_paths.append(unquote(self.path))
+                path_only = unquote(self.path.split("?")[0])
+                if path_only.startswith("/v1/project-files/sha256:") and "project=proj-py-auto" in self.path:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length) if length > 0 else b""
+                    digest = path_only.rsplit("/", 1)[-1]
+                    self._send_json(200, {"digest": digest, "length": len(raw), "media_type": "application/wasm"})
+                    return
+                self._send_json(400, {"error": {"code": "unexpected_global_upload", "message": self.path}})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b""
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                if self.path.split("?")[0] == "/v1/project-files/held":
+                    self._send_json(200, {"held": []})
+                    return
+                if self.path == "/v1/projects/proj-py-auto/runs/submit":
+                    submitted_bodies.append(body)
+                    self._send_json(
+                        200,
+                        {
+                            "run": {
+                                "id": "run-auto-1",
+                                "status": "completed",
+                                "target": body.get("target", ""),
+                                "result": {"ok": True},
+                            }
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": {"code": "not_found", "message": self.path}})
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AutoDiscoverHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # No explicit `project` passed: must auto-discover BEFORE uploading `.wasm` + manifest.
+            client = cozy.CozyClient(base_url=f"http://127.0.0.1:{server.server_port}")
+            wasm_bytes = b"\x00asm\x01\x00\x00\x00"
+            res = client.run_wasm(
+                wasm_bytes,
+                {"concept": "studio watch"},
+                entrypoint="heroShot",
+                name="hero.wasm",
+            )
+            self.assertEqual(res.run.status, "completed")
+            self.assertEqual(len(uploaded_paths), 2)
+            for p in uploaded_paths:
+                self.assertTrue(p.startswith("/v1/project-files/sha256:"), p)
+                self.assertIn("project=proj-py-auto", p)
+            self.assertEqual(len(submitted_bodies), 1)
+            self.assertEqual(submitted_bodies[0]["target"], "heroShot")
         finally:
             server.shutdown()
             server.server_close()

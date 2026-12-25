@@ -1,4 +1,4 @@
-import { memo } from "react"
+import { memo, type ReactNode } from "react"
 import { Icon, type IconName } from "../ui/Icon"
 import { useCanvasStore, useElement } from "./context"
 import { Thumb } from "./Media"
@@ -12,7 +12,7 @@ const KIND_ICON: Record<ReferenceMediaKind, IconName> = {
   file: "package",
 }
 
-const FocusReferenceRow = memo(function FocusReferenceRow({ item }: { item: FocusReferenceItem }) {
+const FocusReferenceRow = memo(function FocusReferenceRow({ item, remove }: { item: FocusReferenceItem; remove?: (mention: string) => void }) {
   const store = useCanvasStore()
   // Subscribe to target element updates so live renders/renames refresh the reference tile immediately.
   useElement(item.targetName)
@@ -95,6 +95,7 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item }: { item: Focu
           {content}
         </div>
       )}
+      {remove && <button type="button" className="iconb" aria-label={`Remove ${item.displayName} from references`} onClick={() => remove(item.mention)}><Icon name="close" /></button>}
     </li>
   )
 })
@@ -103,8 +104,8 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item }: { item: Focu
  * Dedicated vertical column to the left of the Focus card displaying every non-edit reference
  * asset (`<name>`, `<name.N>`, `<slot:name>`, `<ref:name>`). Hidden cleanly when 0 exist.
  */
-export function FocusReferences({ refs }: { refs: FocusReferenceItem[] }) {
-  if (!refs.length) return null
+export function FocusReferences({ refs, children, remove }: { refs: FocusReferenceItem[]; children?: ReactNode; remove?: (mention: string) => void }) {
+  if (!refs.length && !children) return null
   return (
     <aside
       className="focus-references canvas-control"
@@ -117,9 +118,10 @@ export function FocusReferences({ refs }: { refs: FocusReferenceItem[] }) {
       </div>
       <ul className="focus-references-list">
         {refs.map((item) => (
-          <FocusReferenceRow key={item.key} item={item} />
+          <FocusReferenceRow key={item.key} item={item} remove={remove} />
         ))}
       </ul>
+      {children}
     </aside>
   )
 }

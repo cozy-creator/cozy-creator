@@ -1873,7 +1873,7 @@ impl GpuMemoryManager {
         select_regime_pure(input)
     }
 
-    /// Register a [`ReclaimHook`] (cuDNN scratch, cuBLAS workspace, `GraphCache`, shared VAE
+    /// Register a [`ReclaimHook`] (cuDNN scratch, cuBLAS workspace, captured graphs, shared VAE
     /// cache, idle sidecar) and return an RAII [`HookGuard`].
     pub fn register_hook(&self, hook: Arc<dyn ReclaimHook>) -> HookGuard {
         self.hooks.register(hook)

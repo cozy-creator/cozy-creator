@@ -81,6 +81,8 @@ fn main() {
     v.visit::<project::State>();
     v.visit::<project::Asked>();
     v.visit::<project::Runs>();
+    v.visit::<project::Function>();
+    v.visit::<project::WorkSay>();
     v.visit::<project::Fit>();
     v.visit::<project::AssetVersions>();
     v.visit::<project::ReadAssets>();

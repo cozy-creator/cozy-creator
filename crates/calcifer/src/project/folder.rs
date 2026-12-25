@@ -31,6 +31,8 @@ use super::{
 
 /// The board the last render ended on.
 const BOARD: &str = "board";
+/// The Calcifer that sent the project's runs last.
+const RUNS_OF: &str = "runs_calcifer";
 /// The machines the project's runs go to (cl-873), as a JSON list of names.
 const MACHINES: &str = "machines";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
@@ -332,14 +334,14 @@ impl Version {
         self.failure.is_some()
     }
 
-    /// Every file it needs: its own, and what its question mentions.
+    /// Every file it needs: its own, and a chat's turn's.
     pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
-        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::files))
+        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::kept))
     }
 
-    /// Whether it's a chat's answer, which the chat can go on from.
+    /// Whether it's a chat's answer, which the chat can go on from: one that failed partway too, with the words it had got to.
     pub(crate) fn answers(&self) -> bool {
-        self.turn.is_some() && !self.is_failed()
+        self.turn.is_some() && (!self.is_failed() || self.files.contains_key(super::format::TEXT))
     }
 
     /// Whether someone stopped it partway: its words end where they had got to.
@@ -354,7 +356,7 @@ impl Version {
 
     /// The file people mean by it: its video, else its picture, else its sound, else its first.
     pub(crate) fn main(&self) -> Option<&String> {
-        if self.is_failed() {
+        if self.is_failed() && !self.answers() {
             return None;
         }
         main_of(&self.files)
@@ -427,20 +429,18 @@ pub(crate) struct Pending {
     /// Its run's number, once sent.
     #[serde(default)]
     pub run: u64,
-    /// Approved when it lands (`--approve`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub approve: bool,
+    /// The take it makes, as it was asked, owed again if its run was never recorded (`WalkFile::owe_again`). None: nobody asked for
+    /// it by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<Box<Take>>,
     /// A box of words: the field of its result they're in, which it lands as its version's file (xs-204).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
     /// Where it goes.
     pub target: Target,
-    /// Someone waits for its words as they're written (`chat::Next::waited`).
+    /// Someone stopped it. Landing all the same, as it had ended by then, it does nothing its answer calls for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub waited: bool,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
+    pub stopped: bool,
 }
 
 /// An asset's versions by number, the last number given (numbers are never given again), and the seed of a run that failed,
@@ -472,6 +472,9 @@ pub(crate) struct Asset {
     /// The file its box showed of its own when it was deleted, which no version holds: an imported picture's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// Media held for Undo by a composite box, independent of the source boxes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub held_media: BTreeSet<String>,
 }
 
 /// What stopped the last try at it, on `inputs`: kept until a version lands or it's tried again, so a reader who wasn't watching hears it too.
@@ -526,7 +529,7 @@ impl Asset {
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
     pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
-        self.on_record().flat_map(Version::kept).chain(&self.held)
+        self.on_record().flat_map(Version::kept).chain(&self.held).chain(&self.held_media)
     }
 
     /// A delete set it aside and its undo window ended by `now`: nothing brings it back.
@@ -691,6 +694,9 @@ pub(crate) struct Owed {
     /// What those landed so far, each output's newest: what its next revision takes the place of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landing: Vec<RunFile>,
+    /// The chats' answers whose calls of Cozy's own functions are being done (cl-1486), by the answer's id, until their model is asked on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub works: BTreeMap<String, super::chat_work::Work>,
 }
 
 /// What a walk owes: what it sent and what its renders asked. Kept apart from the project, so it changes as often as it likes.
@@ -704,6 +710,9 @@ pub(crate) struct WalkFile {
     pub pending: BTreeMap<String, Pending>,
     #[serde(default)]
     pub walk: Owed,
+    /// What of it couldn't be read, as it was saved (`db::WALK_UNREAD`): its runs go on, and what they land is kept.
+    #[serde(skip)]
+    pub unread: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -738,6 +747,10 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     let path = dir.join("id");
     let id = match std::fs::read_to_string(&path) {
         Ok(id) if !id.trim().is_empty() => id.trim().to_owned(),
+        // A new id ends every run still going in every project.
+        Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
+            return Err(Error::new(Kind::Unavailable, "calcifer_id", format!("Cozy couldn't read {}: {why}.", path.display())));
+        }
         _ => {
             let id = super::new_key();
             durable::replace(&path, id.as_bytes(), 0o600).map_err(io)?;
@@ -748,9 +761,57 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// A project's run is recorded in `tx`, for this Calcifer to go on with.
+pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let Some(calcifer) = CALCIFER.get() else { return Ok(()) };
+    tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [RUNS_OF, calcifer]).map(drop)
+}
+
 impl WalkFile {
+    /// The walk `text` holds; one that can't be read is none, with all of `text` kept.
+    pub(super) fn read(text: String) -> Self {
+        #[derive(Deserialize)]
+        struct Whose { bound: Option<Bound> }
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            warn!("a project's saved walk couldn't be read, so it's kept aside: {error}");
+            let bound = serde_json::from_str::<Whose>(&text).ok().and_then(|whose| whose.bound);
+            Self { bound, unread: vec![text.into()], ..Self::default() }
+        })
+    }
+
+    /// What the project says of what's kept unread.
+    pub(super) fn unread_said(&self) -> Option<super::ProjectWarning> {
+        let said = "Cozy couldn't read its record of what was rendering here. Renders that had started still finish: what they make is under Runs in the menu (`cozy run ls`), not in its box. The queue is gone, and so is any question a chat was asking. Render again what you still need.";
+        (!self.unread.is_empty()).then(|| super::ProjectWarning::of_project(said.into()))
+    }
+
+    /// Of `here` while there's any of it.
+    fn bind(&mut self, here: Option<Bound>) {
+        self.bound = here.filter(|_| !self.is_empty() || !self.unread.is_empty());
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty() && self.walk.is_empty()
+    }
+
+    /// What was sent under `key` is run `number`.
+    pub(crate) fn sent_as(&mut self, key: &str, number: u64) {
+        let Some(pending) = self.pending.get_mut(key) else { return };
+        pending.run = number;
+        self.walk.runs.insert(number, None);
+    }
+
+    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it.
+    pub(crate) fn owe_again(&mut self, key: &str) {
+        let Some(pending) = self.pending.remove(key) else { return };
+        let name = name_key(&pending.asset);
+        if let Some(last) = self.walk.numbered.get_mut(&name).filter(|last| **last == pending.version.number) {
+            *last -= 1;
+        }
+        if let (Some(take), Some(ask)) = (pending.take.filter(|_| !pending.stopped), self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
+            ask.sent.remove(&name);
+            ask.takes.push(Take { asset: pending.asset, ..*take });
+        }
     }
 }
 
@@ -758,6 +819,11 @@ impl Pending {
     /// The job it is of, under the key `key` it is sent with.
     pub(crate) fn job_of<'a>(&'a self, key: &'a str) -> &'a str {
         if self.job.is_empty() { key } else { &self.job }
+    }
+
+    /// Approved when it lands (`--approve`).
+    pub(crate) fn approve(&self) -> bool {
+        self.take.as_ref().is_some_and(|take| take.approve)
     }
 }
 
@@ -791,7 +857,7 @@ fn is_zero_f(n: &f64) -> bool {
 
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
-        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty()
+        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty()
     }
 }
 
@@ -818,10 +884,16 @@ pub(crate) struct Target {
 }
 
 /// One new version of `asset`, sent under `key`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Take {
     pub key: String,
     pub asset: String,
+    /// What its box was when asked, as a digest: its key without its rewrite, its rewriter, and what it read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked_as: String,
+    /// The takes it is to read, by their keys (`actions::answers`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reads: BTreeSet<String>,
     #[serde(flatten)]
     pub target: Target,
     /// Pinned when it lands (`--approve`).
@@ -833,6 +905,9 @@ pub(crate) struct Take {
     /// A chat's: how it was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<super::chat::Next>,
+    /// The destination of a generated Character take, independent of later edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -1027,7 +1102,7 @@ impl Lock {
     /// Every sha256 a version or a run has on record here, of any asset, discarded too: all `reclaim` may delete, once nothing uses it.
     pub(crate) fn recorded(&self) -> BTreeSet<String> {
         let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
-        let held = self.assets.values().filter_map(|row| row.held.as_deref());
+        let held = self.assets.values().flat_map(|row| row.held.iter().chain(&row.held_media)).map(String::as_str);
         self.named(|_| true).into_iter().chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
 
@@ -1054,6 +1129,7 @@ impl Lock {
         let at = latest(!id.is_empty()).or_else(|| latest(false));
         let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
         (held.deleted_ms, held.held) = (None, None);
+        held.held_media.clear();
         if held.on_record().next().is_some() {
             self.assets.insert(key, held);
         }
@@ -1061,13 +1137,14 @@ impl Lock {
     }
 
     /// Box `name` deleted now: its row and `pin`, the file it showed of its own, set aside for Undo under `id`, its box's.
-    pub(crate) fn set_aside(&mut self, name: &str, id: &str, pin: Option<String>) {
+    pub(crate) fn set_aside(&mut self, name: &str, id: &str, pin: Option<String>, media: BTreeSet<String>) {
         let key = self.row_of(name);
-        if pin.is_some() || self.assets.contains_key(&key) {
+        if pin.is_some() || !media.is_empty() || self.assets.contains_key(&key) {
             let row = self.asset_mut(name, "");
             if row.id.is_empty() {
                 id.clone_into(&mut row.id);
             }
+            row.held_media = media;
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
         self.bury(&key);
@@ -1144,12 +1221,13 @@ struct Shared {
     /// The connections a run journal's reads take, one each: a run list never waits on another read, nor on the document read again
     /// (cl-1010).
     journal: Mutex<JournalReaders>,
-    /// A checkpoint is going.
+    /// The pages in `project.db`'s WAL as `writing`'s last commit left it, and whether a checkpoint is going.
+    logged: Arc<std::sync::atomic::AtomicI32>,
     checkpointing: std::sync::atomic::AtomicBool,
     /// Group-commit WAL durability for `writing` (when `project.db` is in WAL mode): flushes
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
     /// writers share a flush.
-    durable: crate::store::Durable,
+    durable: platform::durable::Durable,
     /// Durable flushes in flight outside `writing` (while still holding the vault read lease):
     /// `close_connections` waits for this to hit 0 before checkpointing or unmounting.
     flushing: AtomicUsize,
@@ -1223,7 +1301,12 @@ pub(crate) struct WriterTurn<'a> {
     _read: Option<super::vault::Read>,
 }
 
-impl WriterTurn<'_> {
+impl<'a> WriterTurn<'a> {
+    fn began(guard: UsedGuard<'a, Option<rusqlite::Connection>>, root: PathBuf, read: Option<super::vault::Read>) -> Self {
+        WRITING.with(|writing| writing.borrow_mut().push(root.clone()));
+        Self { guard: Some(guard), root, _read: read }
+    }
+
     /// Releases `self.shared.writing` (and `WRITING` thread-local) while keeping the vault read
     /// lease (`_read`) alive so a group-commit `fdatasync` runs without holding the writer lock
     /// or letting a vault unmount race with the flush.
@@ -1423,8 +1506,6 @@ struct Held {
     stored: Stored,
     /// How `files/` stood when the lock's table was filled from it.
     files: String,
-    /// Commits since the last checkpoint began.
-    commits: u32,
     /// Acts that changed what a read shows and nothing project.db keeps (a file here, what's measured on its row): with each, the revision
     /// moves too, or a read worked out once per revision would go on showing what was.
     shown: u64,
@@ -1443,7 +1524,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         return held;
     }
     let ended = Arc::new(Ring::default());
-    let durable = crate::store::Durable::for_path(key.1.join(db::DB), false);
+    let durable = platform::durable::Durable::for_path(key.1.join(db::DB), false);
     let held = Arc::new(Shared {
         key: key.clone(),
         writing: Used::new(None, &ended),
@@ -1451,6 +1532,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         held: Used::new(None, &ended),
         reading: Used::new(None, &ended),
         journal: Mutex::default(),
+        logged: Arc::default(),
         checkpointing: std::sync::atomic::AtomicBool::default(),
         durable,
         flushing: AtomicUsize::new(0),
@@ -1465,8 +1547,6 @@ fn shared(dir: &Path) -> Arc<Shared> {
 
 /// A write that took this long, waiting and held, is said, with how long each took.
 const SLOW_MS: f64 = 5.0;
-/// How many commits go to the WAL before a checkpoint moves them into the database, beside the writes.
-const CHECKPOINT_EVERY: u32 = 200;
 
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
@@ -1767,6 +1847,22 @@ impl Folder {
         })
     }
 
+    /// What becomes of job `id` is kept from here (`keep_action_job`), past its render's board.
+    pub(super) fn track_job(&self, id: &str) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((format!("render-job:{id}"), Some(String::new())));
+            Ok(())
+        })
+    }
+
+    /// What became of job `id` has been read, and is kept no more.
+    pub(super) fn untrack_job(&self, id: &str) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((format!("render-job:{id}"), None));
+            Ok(())
+        })
+    }
+
     /// The machines its runs go to (cl-873), each by name; none: any machine. A local setting, as its route code is: not the
     /// project's document, so no history step or export carries it.
     pub(crate) fn machines(&self) -> Vec<String> {
@@ -1841,7 +1937,7 @@ impl Folder {
             let files = super::stamp(&self.dir.join(FILES));
             self.fill(Arc::make_mut(&mut stored.lock), &stored.measured);
             let loads = held.as_ref().map_or(0, |held| held.loads + 1);
-            *held = Some(Held { seen, loads, stored, files, commits: 0, shown: 0 });
+            *held = Some(Held { seen, loads, stored, files, shown: 0 });
         }
         drop(reading);
         let now = super::stamp(&self.dir.join(FILES));
@@ -1884,14 +1980,19 @@ impl Folder {
     /// `change` as one transaction: every write it makes to this project, its history entry and its request's key commit together, or
     /// nothing does. Inside another act of this project, it is part of that one.
     pub(crate) fn act<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        self.acted(change, true)
+    }
+
+    /// `act`, waiting for the disk only if `synced`.
+    fn acted<R>(&self, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
         let id = self.id();
         if acting(id).is_some() {
             return change();
         }
-        crate::store::blocking(|| self.act_outer(id, change))
+        crate::store::blocking(|| self.act_outer(id, change, synced))
     }
 
-    fn act_outer<R>(&self, id: usize, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    fn act_outer<R>(&self, id: usize, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
         let asked = Instant::now();
         let mut turn = self.writer_turn()?;
         let (began, wait_ms) = (Instant::now(), ms(asked));
@@ -1964,7 +2065,7 @@ impl Folder {
         let mut publication = None;
         let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen,
             || publication = Some(self.shared.held.lock()))?;
-        let commit = seq.map(|_| self.shared.durable.committed());
+        let commit = seq.map(|_| self.shared.durable.committed()).filter(|_| synced);
         let (seq, shown) = {
             // A no-op rollback does not call before_commit; local-only file facts
             // still use the existing short publication path in that case.
@@ -1980,18 +2081,9 @@ impl Folder {
             if current && held.seen == seen {
                 held.seen = self.version();
             }
-            held.commits += u32::from(seq.is_some());
-            if held.commits >= CHECKPOINT_EVERY && !self.shared.checkpointing.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                held.commits = 0;
-                let (shared, path) = (self.shared.clone(), self.db());
-                std::thread::spawn(move || {
-                    db::checkpoint(&path);
-                    shared.checkpointing.store(false, std::sync::atomic::Ordering::Release);
-                    shared.ended.ring();
-                });
-            }
             (seq, shown)
         };
+        self.checkpoint_beside();
         // Update the in-memory history cache while `writing` is still held so concurrent acts
         // never reorder `book.entries`, then release `writing` before group-commit `fdatasync`.
         super::history::committed(self, entry);
@@ -2061,15 +2153,22 @@ impl Folder {
     fn writer_turn(&self) -> Result<WriterTurn<'_>, Error> {
         let root = self.shared.key.0.clone();
         let read = super::vault::read_for_writer(&root)?;
-        let guard = self.shared.writing.lock();
-        WRITING.with(|writing| writing.borrow_mut().push(root.clone()));
-        Ok(WriterTurn { guard: Some(guard), root, _read: read })
+        Ok(WriterTurn::began(self.shared.writing.lock(), root, read))
+    }
+
+    /// `write`, which commits to the project on a connection of its own, in the writer's turn: each act stands wholly before it, or on what it left.
+    pub(super) fn beside<R>(&self, write: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        let _turn = self.writer_turn()?;
+        write()
     }
 
     fn writer<'t>(&self, turn: &'t mut Option<rusqlite::Connection>) -> Result<&'t mut rusqlite::Connection, Error> {
         if turn.is_none() {
             drop(self.held()?);
-            let conn = db::open(&self.db())?;
+            let mut conn = db::open(&self.db())?;
+            let logged = self.shared.logged.clone();
+            conn.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, pages| { logged.store(pages, std::sync::atomic::Ordering::Relaxed); Ok(()) }))
+                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't configure {}: {e}.", self.db().display())))?;
             let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap_or_default();
             let wal = mode.eq_ignore_ascii_case("wal");
             if wal {
@@ -2089,11 +2188,11 @@ impl Folder {
     fn flush_turn(&self, mut turn: WriterTurn<'_>, commit: u64) -> crate::store::Result<()> {
         let _flushing = FlushGuard::begin(&self.shared);
         turn.release_writer();
-        self.shared.durable.wait(commit)
+        crate::store::flushed(&self.shared.durable, commit)
     }
 
     #[cfg(test)]
-    pub(crate) fn durable(&self) -> &crate::store::Durable {
+    pub(crate) fn durable(&self) -> &platform::durable::Durable {
         &self.shared.durable
     }
 
@@ -2323,7 +2422,7 @@ impl Folder {
     /// checkpointing. The commit is still ACID and immediately visible to all readers in WAL
     /// mode, and will be flushed by the next durable write or WAL checkpoint. Use ONLY for
     /// reconstructible UI state such as viewport preferences (`project_view`) and unseen marks
-    /// (`project_unseen`).
+    /// (`project_unseen`), or what a run's machine tells again (`RunJournal::journal_observe`).
     pub(crate) fn journal_write_ephemeral<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>) -> crate::store::Result<T> {
         self.journal_write_with_sync(write, false)
     }
@@ -2341,12 +2440,47 @@ impl Folder {
                 let mut held = self.shared.held.lock();
                 if let Some(held) = held.as_mut() { held.seen = self.version(); }
             }
+            self.checkpoint_beside();
             if durable {
                 let commit = self.shared.durable.committed();
                 self.flush_turn(turn, commit)?;
             }
             Ok(value)
         })
+    }
+
+    /// [`Self::journal_write_ephemeral`] now or not at all: `project_busy` while a transition, another write here or another program
+    /// has the database. For what must never hold up who asks (`RunJournal::journal_now`).
+    pub(crate) fn journal_write_now<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>) -> crate::store::Result<T> {
+        let busy = || crate::store::StoreError::Locked("project_busy".into());
+        crate::store::blocking(|| {
+            if self.acting_here() { return Err(busy()); }
+            let root = self.shared.key.0.clone();
+            let read = super::vault::try_read_gate(&root).ok_or_else(busy)?;
+            let mut turn = WriterTurn::began(self.shared.writing.try_lock().ok_or_else(busy)?, root, Some(read));
+            let conn = self.writer(&mut turn).map_err(|error| crate::store::StoreError::Protected(error.code.to_string()))?;
+            let _now = db::BusyTimeoutGuard::zero(conn)?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            let (seen, value) = (self.version(), write(&tx)?);
+            tx.commit()?;
+            if let Some(held) = self.shared.held.lock().as_mut().filter(|held| held.seen == seen) { held.seen = self.version(); }
+            self.checkpoint_beside();
+            Ok(value)
+        })
+    }
+
+    /// After a commit: once the WAL holds CHECKPOINT_PAGES, a checkpoint moves them into the database beside the writes, and the next
+    /// commit begins the WAL again. One that commits outran leaves them there, for the one a later commit starts.
+    fn checkpoint_beside(&self) {
+        let full = self.shared.logged.load(std::sync::atomic::Ordering::Relaxed) >= crate::store::CHECKPOINT_PAGES;
+        if full && !self.shared.checkpointing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let (shared, path) = (self.shared.clone(), self.db());
+            std::thread::spawn(move || {
+                db::checkpoint(&path);
+                shared.checkpointing.store(false, std::sync::atomic::Ordering::Release);
+                shared.ended.ring();
+            });
+        }
     }
 
     /// What the project says: its boxes, as rows.
@@ -2457,10 +2591,15 @@ impl Folder {
         self.writing_canvas(change)
     }
 
-    /// The history: this and `update_lock` are the one way to it, whatever holds it. What the walk owes is in it.
+    /// The history: this and `update_lock` are the one way to it, whatever holds it. What the walk owes is in it, of the same commit.
     pub(crate) fn lock(&self) -> Result<Lock, Error> {
-        let mut lock = self.reading_bare_lock(Lock::clone)?;
-        let walk = self.reading_walk(WalkFile::clone)?;
+        let (mut lock, walk) = match acting(self.id()) {
+            Some(_) => (self.reading_bare_lock(Lock::clone)?, self.walk_now()?),
+            None => {
+                let now = self.node_snapshot()?;
+                (Lock::clone(&now.lock), WalkFile::clone(&now.walk))
+            }
+        };
         (lock.pending, lock.walk) = (walk.pending, walk.walk);
         Ok(lock)
     }
@@ -2485,7 +2624,7 @@ impl Folder {
                 let bound = self.bound();
                 self.writing_walk(|walk| {
                     (walk.pending, walk.walk) = (pending, owed);
-                    walk.bound = (!walk.is_empty()).then_some(bound).flatten();
+                    walk.bind(bound);
                     Ok(())
                 })?;
             }
@@ -2503,9 +2642,15 @@ impl Folder {
         let bound = self.bound();
         self.writing_walk(|walk| {
             change(walk);
-            walk.bound = (!walk.is_empty()).then_some(bound).flatten();
+            walk.bind(bound);
             Ok(())
         })
+    }
+
+    /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run:
+    /// this one waits for no disk. It is seen at once and outlives this process.
+    pub(crate) fn note_walk(&self, change: impl FnOnce(&mut WalkFile)) -> Result<(), Error> {
+        self.acted(|| self.update_walk(change), false)
     }
 
     /// Who may go on with this project's walk: this project, under this Calcifer. None where no Calcifer runs, which judges nothing.
@@ -2515,9 +2660,26 @@ impl Folder {
         Some(Bound { project, calcifer: calcifer.clone() })
     }
 
-    /// A walk of another project (this is a copy) or another Calcifer's doesn't go on here: what it owes is dropped.
+    /// What another project (this is a copy) or another Calcifer was doing doesn't go on here: its unended runs end, and what its walk owes
+    /// is dropped.
     fn unbind_elsewhere(&self) -> Result<(), Error> {
         let Some(here) = self.bound() else { return Ok(()) };
+        // The runs to end, and whether an earlier build left some to go on without saying whose they are.
+        let runs = |conn: &rusqlite::Connection| {
+            let sent = db::meta(conn, RUNS_OF);
+            let copied = crate::store::copied_runs(conn, &here.project, sent.as_ref().is_some_and(|sent| *sent != here.calcifer))?;
+            let unsaid = sent.is_none() && crate::store::copied_runs(conn, &here.project, true)?.len() > copied.len();
+            Ok((copied, unsaid))
+        };
+        let failed = |e: crate::store::StoreError| Error::new(Kind::Unavailable, "project_db", e.to_string());
+        let (copied, unsaid) = self.journal_read(runs).map_err(failed)?;
+        if unsaid || !copied.is_empty() {
+            self.journal_write(|tx| {
+                let (copied, unsaid) = runs(tx)?;
+                if unsaid { sent_here(tx)?; }
+                copied.iter().try_for_each(|id| crate::store::end_copied(tx, id))
+            }).map_err(failed)?;
+        }
         let elsewhere = self.reading_walk(|walk| walk.bound.as_ref().is_some_and(|bound| bound.elsewhere(&here)))?;
         if !elsewhere {
             return Ok(());
@@ -2554,7 +2716,7 @@ impl Folder {
         let _ = self.extra(|extra| extra.asked.push((digest.to_owned(), None)));
     }
 
-    /// No render holds any.
+    /// No render holds any but what's kept of a walk unread.
     pub(crate) fn drop_snapshots(&self) {
         let _ = self.extra(|extra| {
             extra.asked.clear();
@@ -2694,8 +2856,8 @@ impl Folder {
         drop(self.held()?);
         // A take's run that no version on record is of, and none the walk has on its way: its take was deleted and purged before this
         // landed (an export that resumed late, cl-1093), so nothing of the project is its and nothing keeps it here. While a run is being
-        // sent (a pending one with no number yet) the walk can't say whose it is: it lands as before.
-        let unclaimed = |walk: &WalkFile| !walk.walk.runs.contains_key(&made.run) && !walk.pending.values().any(|pending| pending.run == 0 || pending.run == made.run);
+        // sent (a pending one with no number yet), or some of the walk couldn't be read, it can't say whose it is: it lands as before.
+        let unclaimed = |walk: &WalkFile| walk.unread.is_empty() && !walk.walk.runs.contains_key(&made.run) && !walk.pending.values().any(|pending| pending.run == 0 || pending.run == made.run);
         if take && self.reading_walk(unclaimed)?
             && !self.reading_lock(|lock| lock.assets.values().flat_map(Asset::on_record).any(|version| made.of(version)))?
         {
@@ -3268,7 +3430,10 @@ impl Folder {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
         let paths: Vec<(String, PathBuf)> = self.act(|| {
             let lock = self.lock()?;
-            let named = lock.recorded();
+            let mut named = lock.recorded();
+            if sha256s.iter().any(|digest| !named.contains(digest)) {
+                super::media_refs::retain(&super::Doc::load(self)?, &lock, &mut named);
+            }
             let unused: Vec<String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).cloned().collect();
             if unused.is_empty() {
                 return Ok(vec![]);
@@ -3853,7 +4018,7 @@ mod audit_tests {
         assert!(plain_json.get("routed").is_none());
 
         let routed = api::calcifer::project::AutoRouteProvenance {
-            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into()),
             tool: "sdxl/image".into(),
             checkpoint: Some("crody/nova-anime-xl".into()),
             loras: vec![api::calcifer::project::AutoRouteLora {

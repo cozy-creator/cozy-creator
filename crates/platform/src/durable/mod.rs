@@ -11,13 +11,17 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod commits;
 mod disk;
 mod private;
 mod soon;
 mod sys;
 #[cfg(feature = "sqlite")]
+pub mod sealed;
+#[cfg(feature = "sqlite")]
 pub mod wal;
 
+pub use commits::Durable;
 pub use disk::{
     DiskClass, Filesystem, cached, cached_pages, cached_pages_each, cached_runs, filesystem,
     open_direct, page_size, renames_after_data, uncached_runs, will_need,
@@ -311,6 +315,24 @@ impl FileId {
     /// The file or directory a path names, following symlinks.
     pub fn at(path: &Path) -> Result<FileId> {
         sys::file_id_at(path)
+    }
+}
+
+/// Which bytes a file holds, without reading them: its identity, its length and when it last changed status. Another file put in its
+/// place and any write to it move it, so what was read of the file holds while it's the same. Taken before the bytes are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    id: FileId,
+    length: u64,
+    changed: std::time::SystemTime,
+}
+
+impl Stamp {
+    /// The file `path` names, following symlinks.
+    pub fn at(path: &Path) -> Result<Stamp> {
+        let path = canonical(path)?;
+        let length = fs::metadata(&path).map_err(Error::io("read", &path))?.len();
+        Ok(Stamp { id: FileId::at(&path)?, length, changed: changed(&path)? })
     }
 }
 

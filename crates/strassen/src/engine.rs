@@ -1,13 +1,9 @@
 //! Safe execution engine & multi-GPU Ulysses [`ProcessGroup`] (`strassen::engine`).
 //!
 //! Encapsulates 100% of CUDA primary-context ownership, `cuBLASLt`, precompiled sidecar kernel
-//! handles (`StrassenKernelOps` + `StrassenConvVaeOps`), `varena` VMM device/upload plumbing,
-//! deterministic scratch slabs, and persistent device allocations behind a `#![forbid(unsafe_code)]`
-//! API.
-//!
-//! On CPU-only builds (or whenever [`Engine::cpu`] is selected for offline testing), provides an
-//! in-memory byte-slab execution backend so every `strassen::nn` module, scratch rewind invariant,
-//! and numerical parity check runs deterministically without a GPU.
+//! handles (`StrassenKernelOps` + `StrassenConvVaeOps`), and `varena` VMM device/upload plumbing
+//! behind a `#![forbid(unsafe_code)]` API. [`Engine::cpu`] needs no GPU; graphs run on it through
+//! the CPU reference kernels in [`crate::exec`].
 
 #![forbid(unsafe_code)]
 
@@ -21,38 +17,27 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dist::{UlyssesCrossPlan, UlyssesPlan};
-use crate::kernels::{QuantLane, SmArch};
-#[cfg(any(feature = "cuda", test))]
+#[cfg(feature = "cuda")]
+use crate::dist::UlyssesCrossPlan;
+use crate::dist::UlyssesPlan;
+use crate::kernels::SmArch;
+#[cfg(feature = "cuda")]
 use crate::models::BlockGroupKind;
-use crate::raw_weights::BlockRegionLayout;
-use crate::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
-use crate::adapter::{
-    LoraExecutionMode, LoraSet, QuantBakeSupport, QuantPolicy, canonicalize_module_key,
-    choose_lora_execution_mode, f16_bits_to_f32, f32_to_f16_bits,
-};
-use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
 use crate::shape::DimVec;
-use crate::v1::tensor::{DType, PersistentBacking, StorageRef, Tensor};
-use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 
 #[cfg(feature = "cuda")]
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::varena_bridge::{
-    VarenaUploadContext, commit_completed, map_varena_err, prefetch_region_on, release_pin_fenced,
-    use_region_on,
+    VarenaUploadContext, map_varena_err, release_pin_fenced, use_region_on,
 };
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
     ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver,
-    CudaScratchSlab, DeviceBuf, LoraBakeDeltaArgs, OwnedStream, PinnedDtoHBatch, PinnedHostBuf,
-    StagedF32Upload, StrassenConvVaeOps, StrassenKernelOps, StreamHandle, SyncEvent,
-    VmmScratchSlab,
+    CudaScratchSlab, DeviceBuf, OwnedStream, PinnedDtoHBatch, PinnedHostBuf,
+    StrassenConvVaeOps, StrassenKernelOps, StreamHandle, SyncEvent,
 };
-#[cfg(feature = "cuda")]
-use crate::adapter::{QuantBakeGrid, QuantBakeRounding};
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
@@ -66,47 +51,14 @@ use crate::metal_ffi::{MetalContext, map_metal_err};
 #[cfg(feature = "metal")]
 use varena::metal::{MetalBufferHandle, MetalBufferPool};
 
+/// VRAM budget of an engine opened without one and without a device to ask (6 GiB).
+pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
 /// Default cuBLASLt workspace size (32 MiB — matches Ada/Hopper/Blackwell Tensor Core optimal tiles).
 pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Default maximum per-block/phase `CUgraphExec` slots managed by an [`Engine`].
 pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 1024;
-
-/// Minimum virtual address reservation floor per stable-VA CUDA VMM scratch slab (16 GiB).
-///
-/// Virtual address reservations via `cuMemAddressReserve` cost 0 bytes of physical VRAM;
-/// physical pages are mapped on demand in VMM granularity chunks (typically 2 MiB) and unmapped
-/// on `Map(Level::Ram)` while preserving the exact base virtual address. Live CUDA engines size
-/// their reservation via [`vmm_scratch_reserve_bytes`] (`max(16 GiB, total_gpu_vram)` rounded up
-/// to VMM granularity) so 24–192 GiB GPUs never hit a 16 GiB fallback cliff.
-pub const DEFAULT_VMM_SCRATCH_RESERVE_BYTES: usize = 16 * 1024 * 1024 * 1024;
-
-/// Compute the virtual address reservation size for a stable-VA CUDA VMM scratch slab:
-/// `max(DEFAULT_VMM_SCRATCH_RESERVE_BYTES, total_vram_bytes)` rounded up to `granularity`
-/// (minimum 2 MiB), eliminating any 16 GiB fallback cliff on 24–192 GiB GPUs while virtual
-/// reservations still consume 0 bytes of physical VRAM.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-pub(crate) fn vmm_scratch_reserve_bytes(total_vram_bytes: u64, granularity: usize) -> usize {
-    let gran = granularity.max(crate::v1::ctx::SCRATCH_VMM_GRANULARITY_BYTES);
-    let vram_usize = usize::try_from(total_vram_bytes).unwrap_or(usize::MAX);
-    let raw = vram_usize.max(DEFAULT_VMM_SCRATCH_RESERVE_BYTES);
-    vmm_round_up(raw, gran).unwrap_or(raw)
-}
-
-/// Checked round-up of `bytes` to a multiple of `granularity` (`granularity > 0`).
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-#[inline]
-pub(crate) fn vmm_round_up(bytes: usize, granularity: usize) -> Option<usize> {
-    if granularity == 0 {
-        return None;
-    }
-    let rem = bytes % granularity;
-    if rem == 0 {
-        Some(bytes)
-    } else {
-        bytes.checked_add(granularity - rem)
-    }
-}
 
 /// Maximum physical bytes targeted per deficit-eviction batch before re-checking live free VRAM
 /// (`2 GiB`). Amortizes batched D2H pinned capture into one `stream_synchronize` per batch while
@@ -198,390 +150,6 @@ pub(crate) fn run_deficit_eviction_batches(
         cursor = end;
     }
     total_freed
-}
-
-/// Low-level VMM page operations for deterministic CPU unit tests (`MockVmmOps`), keeping 100%
-/// of the state machine zero-`unsafe`. Live CUDA slabs delegate directly to `varena::StableScratch`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) trait VmmPageOps {
-    fn granularity(&self) -> Result<usize>;
-    fn reserve(&self, size: usize) -> Result<u64>;
-    fn free_address(&self, ptr: u64, size: usize) -> Result<()>;
-    fn create(&self, size: usize) -> Result<u64>;
-    fn map(&self, ptr: u64, size: usize, handle: u64) -> Result<()>;
-    fn set_access_rw(&self, ptr: u64, size: usize) -> Result<()>;
-    fn unmap(&self, ptr: u64, size: usize) -> Result<()>;
-    fn release(&self, handle: u64) -> Result<()>;
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, Copy)]
-struct VmmChunk {
-    offset: usize,
-    bytes: usize,
-    handle: u64,
-}
-
-/// Pure-Rust, zero-`unsafe` stable-VA VMM scratch slab state machine.
-///
-/// Guarantees:
-/// - `base_ptr` is reserved once and remains bit-identical across growth and
-///   `unmap_physical()` -> `ensure_mapped()` / `remap_high_water()` cycles.
-/// - Partial `map` / `set_access_rw` errors roll back cleanly without leaking physical handles.
-/// - `Drop` unmaps & releases every mapped physical handle and frees the virtual reservation.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug)]
-pub(crate) struct VmmSlabMachine<O: VmmPageOps> {
-    ops: O,
-    base_ptr: u64,
-    reserved_bytes: usize,
-    granularity: usize,
-    mapped_bytes: usize,
-    high_water_mapped_bytes: usize,
-    chunks: Vec<VmmChunk>,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl<O: VmmPageOps> VmmSlabMachine<O> {
-    pub(crate) fn reserve(ops: O, reserve_bytes: usize) -> Result<Self> {
-        let granularity = ops.granularity()?;
-        if granularity == 0 {
-            return Err(Error::Unsupported(
-                "VMM allocation granularity must be non-zero".into(),
-            ));
-        }
-        let requested = reserve_bytes.max(granularity);
-        let reserved_bytes = vmm_round_up(requested, granularity).ok_or_else(|| {
-            Error::Config(format!(
-                "VMM scratch reservation {requested} B overflows granularity {granularity}"
-            ))
-        })?;
-        let base_ptr = ops.reserve(reserved_bytes)?;
-        if base_ptr == 0 {
-            return Err(Error::Kernel(
-                "VMM address reservation returned null virtual address".into(),
-            ));
-        }
-        Ok(Self {
-            ops,
-            base_ptr,
-            reserved_bytes,
-            granularity,
-            mapped_bytes: 0,
-            high_water_mapped_bytes: 0,
-            chunks: Vec::new(),
-        })
-    }
-
-    /// Ensure `[0 .. round_up(min_bytes, granularity))` has physical backing mapped at `base_ptr`.
-    ///
-    /// Returns `Ok(true)` when satisfied inside the existing VA reservation, or `Ok(false)` when
-    /// `min_bytes` exceeds `reserved_bytes` (signaling a safe raw-allocation fallback).
-    pub(crate) fn ensure_mapped(&mut self, min_bytes: usize) -> Result<bool> {
-        if min_bytes == 0 || min_bytes <= self.mapped_bytes {
-            return Ok(true);
-        }
-        let Some(target) = vmm_round_up(min_bytes, self.granularity) else {
-            return Ok(false);
-        };
-        if target > self.reserved_bytes {
-            return Ok(false);
-        }
-        let delta = target - self.mapped_bytes;
-        let chunk_offset = self.mapped_bytes;
-        let chunk_ptr = self.base_ptr.checked_add(chunk_offset as u64).ok_or_else(|| {
-            Error::Kernel("VMM chunk virtual address overflow".into())
-        })?;
-        let handle = self.ops.create(delta)?;
-        if let Err(err) = self.ops.map(chunk_ptr, delta, handle) {
-            let _ = self.ops.release(handle);
-            return Err(err);
-        }
-        if let Err(err) = self.ops.set_access_rw(chunk_ptr, delta) {
-            let _ = self.ops.unmap(chunk_ptr, delta);
-            let _ = self.ops.release(handle);
-            return Err(err);
-        }
-        self.chunks.push(VmmChunk {
-            offset: chunk_offset,
-            bytes: delta,
-            handle,
-        });
-        self.mapped_bytes = target;
-        if target > self.high_water_mapped_bytes {
-            self.high_water_mapped_bytes = target;
-        }
-        Ok(true)
-    }
-
-    /// Unmap and release all physical chunks while keeping `base_ptr`, `reserved_bytes`, and
-    /// `high_water_mapped_bytes` intact. Returns the physical bytes freed.
-    pub(crate) fn unmap_physical(&mut self) -> Result<usize> {
-        if self.chunks.is_empty() {
-            self.mapped_bytes = 0;
-            return Ok(0);
-        }
-        let freed = self.mapped_bytes;
-        let mut first_err: Option<Error> = None;
-        while let Some(chunk) = self.chunks.pop() {
-            let chunk_ptr = self.base_ptr + chunk.offset as u64;
-            if let Err(err) = self.ops.unmap(chunk_ptr, chunk.bytes)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-            if let Err(err) = self.ops.release(chunk.handle)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        self.mapped_bytes = 0;
-        if let Some(err) = first_err {
-            Err(err)
-        } else {
-            Ok(freed)
-        }
-    }
-
-    /// Remap physical pages back up to `high_water_mapped_bytes` at the exact preserved VA.
-    pub(crate) fn remap_high_water(&mut self) -> Result<bool> {
-        self.ensure_mapped(self.high_water_mapped_bytes)
-    }
-
-    #[inline]
-    pub(crate) fn ptr(&self) -> u64 {
-        self.base_ptr
-    }
-
-    #[inline]
-    pub(crate) fn mapped_bytes(&self) -> usize {
-        self.mapped_bytes
-    }
-
-    #[inline]
-    pub(crate) fn reserved_bytes(&self) -> usize {
-        self.reserved_bytes
-    }
-
-    #[inline]
-    pub(crate) fn high_water_mapped_bytes(&self) -> usize {
-        self.high_water_mapped_bytes
-    }
-
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    #[inline]
-    pub(crate) fn granularity(&self) -> usize {
-        self.granularity
-    }
-
-    #[inline]
-    pub(crate) fn chunk_count(&self) -> usize {
-        self.chunks.len()
-    }
-
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    #[inline]
-    pub(crate) fn ops(&self) -> &O {
-        &self.ops
-    }
-}
-
-impl<O: VmmPageOps> Drop for VmmSlabMachine<O> {
-    fn drop(&mut self) {
-        let _ = self.unmap_physical();
-        if self.base_ptr != 0 && self.reserved_bytes > 0 {
-            let _ = self.ops.free_address(self.base_ptr, self.reserved_bytes);
-            self.base_ptr = 0;
-            self.reserved_bytes = 0;
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct MockVmmStats {
-    pub(crate) live_reservations: usize,
-    pub(crate) live_handles: usize,
-    pub(crate) live_mapped_ranges: usize,
-    pub(crate) live_physical_bytes: usize,
-    pub(crate) reserve_calls: u64,
-    pub(crate) free_address_calls: u64,
-    pub(crate) create_calls: u64,
-    pub(crate) map_calls: u64,
-    pub(crate) set_access_calls: u64,
-    pub(crate) unmap_calls: u64,
-    pub(crate) release_calls: u64,
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-struct MockVmmInner {
-    granularity: usize,
-    next_va: u64,
-    next_handle: u64,
-    reservations: HashMap<u64, usize>,
-    handles: HashMap<u64, usize>,
-    mapped: HashMap<u64, (usize, u64)>,
-    access_granted: HashMap<u64, usize>,
-    fail_next_map: bool,
-    fail_next_set_access: bool,
-    stats: MockVmmStats,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub(crate) struct MockVmmOps {
-    inner: Arc<Mutex<MockVmmInner>>,
-}
-
-#[cfg(test)]
-impl MockVmmOps {
-    pub(crate) fn new(granularity: usize) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(MockVmmInner {
-                granularity,
-                next_va: 0x7000_0000_0000,
-                next_handle: 1,
-                reservations: HashMap::new(),
-                handles: HashMap::new(),
-                mapped: HashMap::new(),
-                access_granted: HashMap::new(),
-                fail_next_map: false,
-                fail_next_set_access: false,
-                stats: MockVmmStats::default(),
-            })),
-        }
-    }
-
-    pub(crate) fn stats(&self) -> MockVmmStats {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        MockVmmStats {
-            live_reservations: g.reservations.len(),
-            live_handles: g.handles.len(),
-            live_mapped_ranges: g.mapped.len(),
-            live_physical_bytes: g.handles.values().sum(),
-            ..g.stats.clone()
-        }
-    }
-
-    pub(crate) fn set_fail_next_map(&self, fail: bool) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .fail_next_map = fail;
-    }
-
-    pub(crate) fn set_fail_next_set_access(&self, fail: bool) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .fail_next_set_access = fail;
-    }
-}
-
-#[cfg(test)]
-impl VmmPageOps for MockVmmOps {
-    fn granularity(&self) -> Result<usize> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .granularity)
-    }
-
-    fn reserve(&self, size: usize) -> Result<u64> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(size % g.granularity, 0, "reserve size must be granularity-aligned");
-        let ptr = g.next_va;
-        g.next_va = g
-            .next_va
-            .checked_add((size as u64).max(1 << 30))
-            .expect("mock VA space overflow");
-        g.reservations.insert(ptr, size);
-        g.stats.reserve_calls += 1;
-        Ok(ptr)
-    }
-
-    fn free_address(&self, ptr: u64, size: usize) -> Result<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let expected = g.reservations.remove(&ptr);
-        assert_eq!(expected, Some(size), "free_address mismatch for VA {ptr:#x}");
-        // Verify no sub-range remains mapped inside `[ptr .. ptr + size)`.
-        for &mapped_ptr in g.mapped.keys() {
-            assert!(
-                mapped_ptr < ptr || mapped_ptr >= ptr + size as u64,
-                "free_address called while sub-range {mapped_ptr:#x} is still mapped"
-            );
-        }
-        g.stats.free_address_calls += 1;
-        Ok(())
-    }
-
-    fn create(&self, size: usize) -> Result<u64> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(size % g.granularity, 0, "create size must be granularity-aligned");
-        let handle = g.next_handle;
-        g.next_handle += 1;
-        g.handles.insert(handle, size);
-        g.stats.create_calls += 1;
-        Ok(handle)
-    }
-
-    fn map(&self, ptr: u64, size: usize, handle: u64) -> Result<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.fail_next_map {
-            g.fail_next_map = false;
-            return Err(Error::Kernel("injected mock cuMemMap failure".into()));
-        }
-        assert_eq!(g.handles.get(&handle), Some(&size), "map handle size mismatch");
-        assert!(!g.mapped.contains_key(&ptr), "double map at VA {ptr:#x}");
-        let within_res = g
-            .reservations
-            .iter()
-            .any(|(&base, &len)| ptr >= base && ptr + size as u64 <= base + len as u64);
-        assert!(within_res, "map VA {ptr:#x}+{size} outside any reservation");
-        g.mapped.insert(ptr, (size, handle));
-        g.stats.map_calls += 1;
-        Ok(())
-    }
-
-    fn set_access_rw(&self, ptr: u64, size: usize) -> Result<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.fail_next_set_access {
-            g.fail_next_set_access = false;
-            return Err(Error::Kernel("injected mock cuMemSetAccess failure".into()));
-        }
-        assert_eq!(
-            g.mapped.get(&ptr).map(|(sz, _)| *sz),
-            Some(size),
-            "set_access_rw called on unmapped range {ptr:#x}"
-        );
-        g.access_granted.insert(ptr, size);
-        g.stats.set_access_calls += 1;
-        Ok(())
-    }
-
-    fn unmap(&self, ptr: u64, size: usize) -> Result<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = g.mapped.remove(&ptr);
-        assert_eq!(
-            removed.map(|(sz, _)| sz),
-            Some(size),
-            "unmap mismatch for VA {ptr:#x}"
-        );
-        g.access_granted.remove(&ptr);
-        g.stats.unmap_calls += 1;
-        Ok(())
-    }
-
-    fn release(&self, handle: u64) -> Result<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = g.handles.remove(&handle);
-        assert!(removed.is_some(), "release on unknown/already-released handle {handle}");
-        g.stats.release_calls += 1;
-        Ok(())
-    }
 }
 
 /// Vendor-neutral VMM streaming & DMA telemetry snapshot returned by [`Engine::vmm_telemetry`].
@@ -748,7 +316,7 @@ impl GraphSlotTable {
     ///
     /// `hard_protected` slots (e.g. earlier segments of the currently-capturing block) are NEVER
     /// evicted. `preferred_protected` slots (e.g. other live captured segments belonging to the
-    /// caller `StepGraph`) are spared whenever any unprotected slot exists in the table.
+    /// caller) are spared whenever any unprotected slot exists in the table.
     pub(crate) fn resolve_with_evictions(
         &mut self,
         key: GraphSlotKey,
@@ -761,7 +329,7 @@ impl GraphSlotTable {
             if existing.owner.upgrade().is_some() {
                 if !Weak::ptr_eq(&existing.owner, caller_owner) {
                     return Err(Error::Schedule(format!(
-                        "StepGraph slot collision: two live StepGraph instances share (slot_namespace={ns}, block_id={block_id}, phase_id={phase_id}, seg_idx={seg_idx}); share one StepGraph or assign distinct StepGraph::with_slot_namespace(...) values"
+                        "graph slot collision: two live graphs share (slot_namespace={ns}, block_id={block_id}, phase_id={phase_id}, seg_idx={seg_idx}); give each graph its own slot namespace"
                     )));
                 }
                 self.tick = self.tick.wrapping_add(1);
@@ -792,7 +360,7 @@ impl GraphSlotTable {
                         .min_by_key(|(_, e)| e.last_used_tick)
                 })
                 .map(|(k, _)| *k)
-                .ok_or_else(|| Error::Schedule(format!("StepGraph exceeded Engine max_graph_slots ({}) with all slots pinned", self.capacity)))?;
+                .ok_or_else(|| Error::Schedule(format!("captured graphs exceeded Engine max_graph_slots ({}) with all slots pinned", self.capacity)))?;
             let victim = self.entries.remove(&lru_key).expect("lru victim");
             self.lru_evictions += 1;
             evicted.push(victim.slot_idx);
@@ -813,7 +381,7 @@ impl GraphSlotTable {
     /// bumping their generation immediately without returning them to `free_slots` yet so callers
     /// can synchronize and destroy `CUgraphExec` handles before recycling (`cr-416` N8).
     ///
-    /// Stale leases (whose slot was evicted and reassigned to another live `StepGraph`) are
+    /// Stale leases (whose slot was evicted and reassigned to another live graph) are
     /// ignored cleanly and NEVER disturb the new owner's entry or generation.
     pub(crate) fn detach_matching_leases(&mut self, leases: &[GraphSlotLease]) -> Vec<usize> {
         let mut detached = Vec::new();
@@ -875,15 +443,6 @@ impl GraphSlotTable {
     }
 }
 
-#[cfg(test)]
-#[derive(Debug)]
-struct CpuVmmTestState {
-    ops: MockVmmOps,
-    reserve_bytes: usize,
-    slabs: Mutex<HashMap<u64, VmmSlabMachine<MockVmmOps>>>,
-    raw_fallback_arenas: Mutex<std::collections::HashSet<u64>>,
-}
-
 /// CPU in-memory slab & weight storage backing [`Engine::cpu`].
 #[derive(Debug, Default)]
 pub(crate) struct CpuEngineInner {
@@ -891,37 +450,6 @@ pub(crate) struct CpuEngineInner {
     weight_bufs: Mutex<CpuWeightMap>,
     weight_seeds: Mutex<CpuWeightSeedMap>,
     scratch_generation: AtomicU64,
-    #[cfg(test)]
-    vmm_test: Option<Box<CpuVmmTestState>>,
-}
-
-impl CpuEngineInner {
-    pub(crate) fn validate_scratch_span(
-        &self,
-        arena_id: u64,
-        start: usize,
-        span_bytes: usize,
-    ) -> Result<()> {
-        let slabs = self
-            .scratch_slabs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let slab = slabs.get(&arena_id).ok_or_else(|| {
-            Error::Schedule(format!(
-                "scratch arena {arena_id} does not belong to this Engine"
-            ))
-        })?;
-        let end = start
-            .checked_add(span_bytes)
-            .ok_or_else(|| Error::Schedule("scratch byte span overflow".into()))?;
-        if end > slab.len() {
-            return Err(Error::Schedule(format!(
-                "scratch tensor span [{start}..{end}) exceeds slab capacity {} B",
-                slab.len()
-            )));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(feature = "cuda")]
@@ -946,218 +474,9 @@ pub(crate) enum CaptureSegmentError {
     Fatal(Error),
 }
 
-impl CaptureSegmentError {
-    #[cfg(feature = "cuda")]
-    pub(crate) fn into_error(self) -> Error {
-        match self {
-            Self::RecoverableCapture(err) | Self::Fatal(err) => err,
-        }
-    }
-}
-
-/// Process-local registry of `varena::plan::Plan` instances owned by [`crate::v1::weights::StreamedBlocks`]
-/// attached to one CUDA [`Engine`].
-///
-/// Tracks `Weak<varena::plan::Plan>` alongside the block stream's `Weak<AtomicBool>` activation
-/// flag so engine-level deactivation (`release_ephemeral_buffers`, `reclaim_own_vmm_weights`,
-/// `DenoisePlanGuard::drop`, or switching between sibling `StreamedBlocks` on the same engine)
-/// cleanly clears `device.plan`, prunes dropped plans, and resets `plan_activated` so subsequent
-/// warm invokes re-activate transparently.
-#[cfg(feature = "cuda")]
-#[derive(Default)]
-pub(crate) struct VmmPlanRegistry {
-    entries: Mutex<Vec<(Weak<varena::LoopPlan>, Weak<AtomicBool>)>>,
-}
-
-#[cfg(feature = "cuda")]
-impl VmmPlanRegistry {
-    pub(crate) fn register(&self, plan: &Arc<varena::LoopPlan>, activated: &Arc<AtomicBool>) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|(p, _)| p.strong_count() > 0);
-        if !entries
-            .iter()
-            .any(|(p, _)| p.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, plan)))
-        {
-            entries.push((Arc::downgrade(plan), Arc::downgrade(activated)));
-        }
-    }
-
-    /// Deactivate every live registered plan (except `keep`, if provided), clear each plan's
-    /// `plan_activated` flag, and prune dead `Weak` references.
-    ///
-    /// Releases `self.entries` before invoking `varena::LoopPlan::deactivate` so this mutex
-    /// never nests inside `varena`'s manager state lock.
-    pub(crate) fn deactivate_all_except(&self, keep: Option<&Arc<varena::LoopPlan>>) -> usize {
-        let to_deactivate: Vec<(Arc<varena::LoopPlan>, Option<Arc<AtomicBool>>)> = {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let mut live = Vec::new();
-            entries.retain(|(weak_plan, weak_flag)| {
-                let Some(plan) = weak_plan.upgrade() else {
-                    return false;
-                };
-                if keep.is_none_or(|k| !Arc::ptr_eq(&plan, k)) {
-                    live.push((plan, weak_flag.upgrade()));
-                }
-                true
-            });
-            live
-        };
-        let mut deactivated = 0usize;
-        for (plan, flag) in to_deactivate {
-            if plan.is_active() {
-                let _ = plan.deactivate();
-                deactivated += 1;
-            }
-            if let Some(flag) = flag {
-                flag.store(false, Ordering::Release);
-            }
-        }
-        deactivated
-    }
-}
-
-/// Canonical active-LoRA fingerprint (`0` reserved strictly for empty `LoraSet`).
-#[inline]
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-pub(crate) fn active_lora_overlay_fingerprint(loras: &LoraSet) -> u64 {
-    if loras.is_empty() {
-        0
-    } else {
-        let fp = loras.fingerprint();
-        if fp == 0 { 1 } else { fp }
-    }
-}
-
-/// One validated quantizable tensor inside a `BlockRegionLayout` eligible for CoW GPU LoRA baking.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BakedTensorTargetSpec {
-    pub key: String,
-    pub lora_target: String,
-    pub lane: QuantLane,
-    pub n: usize,
-    pub k: usize,
-    pub weight_offset: u64,
-    pub scale_offset: u64,
-    pub scale2_offset: Option<u64>,
-}
-
 /// Fallback denoising step count used by [`choose_lora_execution_mode`] when a caller has not
 /// explicitly configured a step count via [`Engine::set_planned_denoise_steps`].
 pub const DEFAULT_LORA_EXECUTION_STEPS: usize = 20;
-
-/// Inspect `layout` and select every 2D quantizable tensor eligible for copy-on-write quantized
-/// LoRA baking (`Fp8Rowwise`, `Int8ConvRot`, `Nvfp4`) under `(loras, policy, arch, steps, support)`.
-///
-/// Pure, deterministic validation shared by live CUDA baking and offline unit tests:
-/// - Non-linear tensors (RMSNorm/LayerNorm/bias) are skipped here and preserved verbatim via D2D
-///   copy into the CoW `varena::Region`.
-/// - DoRA deltas, unsupported lanes, or unaligned `k` dimensions are skipped cleanly so those
-///   specific tensors fall back to `LiveLowRank` without aborting sibling tensors in the block.
-/// - Mismatched adapter shapes or non-finite scales fail loudly with `Error::Weights`.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-pub(crate) fn select_baked_overlay_targets(
-    layout: &BlockRegionLayout,
-    loras: &LoraSet,
-    policy: &QuantPolicy,
-    arch: SmArch,
-    steps: usize,
-    support: QuantBakeSupport,
-) -> Result<Vec<BakedTensorTargetSpec>> {
-    if loras.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut targets = Vec::new();
-    for t in &layout.tensors {
-        if t.logical_shape.len() != 2 {
-            continue;
-        }
-        let n = usize::try_from(t.logical_shape[0]).unwrap_or(0);
-        let k = usize::try_from(t.logical_shape[1]).unwrap_or(0);
-        if n == 0 || k == 0 {
-            continue;
-        }
-        let effective_lane = policy.resolve_lane(&t.key, t.lane, arch);
-        if !support.supports_lane(effective_lane) {
-            continue;
-        }
-        let mode = choose_lora_execution_mode(effective_lane, loras.has_dora(), steps, 1, support);
-        if mode != LoraExecutionMode::EagerBake {
-            continue;
-        }
-        match effective_lane {
-            QuantLane::Fp8Rowwise => {}
-            QuantLane::Int8ConvRot => {
-                if !k.is_multiple_of(256) {
-                    continue;
-                }
-            }
-            QuantLane::Nvfp4 => {
-                if !k.is_multiple_of(16) {
-                    continue;
-                }
-            }
-            _ => continue,
-        }
-        let lora_target = canonicalize_module_key(&t.key);
-        let deltas = loras.unbaked_deltas_for(&lora_target);
-        if deltas.is_empty() {
-            continue;
-        }
-        let mut has_dora_delta = false;
-        for delta in &deltas {
-            if delta.dora_magnitude.is_some() {
-                has_dora_delta = true;
-                break;
-            }
-            if delta.in_features != k || delta.out_features != n {
-                return Err(Error::Weights(format!(
-                    "quantized LoRA bake {:?} shape [{}, {}] does not match weight {:?} [{n}, {k}]",
-                    delta.adapter_name, delta.out_features, delta.in_features, t.key
-                )));
-            }
-            if !delta.effective_scale.is_finite() {
-                return Err(Error::Weights(format!(
-                    "quantized LoRA bake {:?} has non-finite effective_scale {}",
-                    delta.adapter_name, delta.effective_scale
-                )));
-            }
-        }
-        if has_dora_delta {
-            continue;
-        }
-        let Some(weight_part) = t
-            .parts
-            .iter()
-            .find(|p| p.role.is_empty() || p.role == "weight")
-            .or_else(|| t.parts.first())
-        else {
-            continue;
-        };
-        let Some(scale_part) = t.parts.iter().find(|p| p.role == "scale") else {
-            continue;
-        };
-        let scale2_offset = if effective_lane == QuantLane::Nvfp4 {
-            let Some(s2) = t.parts.iter().find(|p| p.role == "scale_2") else {
-                continue;
-            };
-            Some(s2.region_offset)
-        } else {
-            None
-        };
-        targets.push(BakedTensorTargetSpec {
-            key: t.key.clone(),
-            lora_target,
-            lane: effective_lane,
-            n,
-            k,
-            weight_offset: weight_part.region_offset,
-            scale_offset: scale_part.region_offset,
-            scale2_offset,
-        });
-    }
-    Ok(targets)
-}
 
 /// Active residency guard for either a base `BoundBlockRegion` or a copy-on-write
 /// `BakedBlockOverlay` `varena::Region`, releasing via stream-fenced `release_pin_fenced` on drop.
@@ -1207,37 +526,20 @@ impl Drop for ActiveWeightPin {
 enum BakedOverlayHostBuf {
     /// Budgeted page-locked host RAM (`GlobalPinnedHostBudget`, ~50 GB/s async `Fill::into_async`).
     Pinned(Arc<PinnedHostBuf>),
-    /// Host-admitted pageable fallback (~30-40 GB/s via `VarenaUploadContext` double-buffered staging).
-    Pageable(Arc<Vec<u8>>),
 }
 
 #[cfg(feature = "cuda")]
 struct BakedOverlayHostState {
     host_buf: Mutex<Option<BakedOverlayHostBuf>>,
     has_host_buf: AtomicBool,
-    initial_gpu_populate: AtomicBool,
     unbacked_evicted: AtomicBool,
 }
 
 #[cfg(feature = "cuda")]
 impl BakedOverlayHostState {
-    fn new() -> Self {
-        Self {
-            host_buf: Mutex::new(None),
-            has_host_buf: AtomicBool::new(false),
-            initial_gpu_populate: AtomicBool::new(true),
-            unbacked_evicted: AtomicBool::new(false),
-        }
-    }
-
     #[inline]
     fn has_host_buf(&self) -> bool {
         self.has_host_buf.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn is_unbacked_evicted(&self) -> bool {
-        self.unbacked_evicted.load(Ordering::Acquire)
     }
 
     fn set_host_buf(&self, buf: BakedOverlayHostBuf) {
@@ -1247,116 +549,12 @@ impl BakedOverlayHostState {
         self.unbacked_evicted.store(false, Ordering::Release);
     }
 
-    fn get_host_buf(&self) -> Option<BakedOverlayHostBuf> {
-        self.host_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
     fn drop_host_buf(&self) -> usize {
         let prev = { let mut g = self.host_buf.lock().unwrap_or_else(|e| e.into_inner()); let p = g.take(); if p.is_some() { self.has_host_buf.store(false, Ordering::Release); } p };
         match prev {
             Some(BakedOverlayHostBuf::Pinned(b)) => Arc::try_unwrap(b).map_or(0, |o| o.len()),
-            Some(BakedOverlayHostBuf::Pageable(b)) => Arc::try_unwrap(b).map_or(0, |o| o.len()),
             None => 0,
         }
-    }
-}
-
-/// `varena::Source` backing a copy-on-write GPU-baked weight block (`BakedBlockOverlay`).
-///
-/// - On initial populate (`initial_gpu_populate == true`): commits the freshly mapped VMM region
-///   immediately so the caller populates it directly on GPU via `dtod_on_stream` +
-///   `strassen_lora_bake_*` (0 B host RAM allocated on large VRAM cards).
-/// - On first eviction (either via `varena::reclaim` during 12-24 GiB streaming or via
-///   `Engine::reclaim_own_vmm_weights_deficit` during DiT<->VAE swaps): lazily D2H-captures the
-///   baked bytes into budgeted `PinnedHostBuf` (evicting stale shadowed base slabs first), falling
-///   back to host-admitted pageable `Vec<u8>` or clean on-demand re-bake if host RAM is critically
-///   tight.
-/// - On subsequent refills: streams asynchronously over PCIe H2D DMA (`fill_from_pinned` /
-///   `fill_from_pageable`) with full `varena-ahead` overlap and zero re-baking.
-#[cfg(feature = "cuda")]
-struct BakedOverlaySource {
-    upload: Arc<VarenaUploadContext>,
-    driver: Arc<CudaDriver>,
-    context: ContextHandle,
-    copy_stream: StreamHandle,
-    state: Arc<BakedOverlayHostState>,
-    alloc_len: usize,
-}
-
-#[cfg(feature = "cuda")]
-impl varena::Source for BakedOverlaySource {
-    fn fill(
-        &self,
-        fill: varena::Fill,
-        consumer: Option<u64>,
-    ) -> varena::Result<Option<varena::Pin>> {
-        if self.state.initial_gpu_populate.swap(false, Ordering::AcqRel) {
-            let pin = commit_completed(fill)?;
-            return Ok(Some(pin));
-        }
-        match self.state.get_host_buf() {
-            Some(BakedOverlayHostBuf::Pinned(buf)) => {
-                self.upload.fill_from_pinned(fill, buf, consumer)
-            }
-            Some(BakedOverlayHostBuf::Pageable(bytes)) => {
-                self.upload.fill_from_pageable(fill, &bytes)
-            }
-            None => Err(varena::Error::Source {
-                status: -1,
-                detail: "copy-on-write baked overlay was evicted without host backing".into(),
-                bytes: self.alloc_len as u64,
-            }),
-        }
-    }
-
-    fn ahead(&self) -> bool {
-        self.upload.is_ahead_enabled() && self.state.has_host_buf()
-    }
-
-    fn capture_before_evict(&self, pin: &varena::Pin) -> varena::Result<()> {
-        if self.state.has_host_buf() {
-            return Ok(());
-        }
-        let bytes = pin.len();
-        if bytes == 0 {
-            return Ok(());
-        }
-        let pinned_budget = crate::raw_weights::global_pinned_host_budget();
-        if pinned_budget.remaining_bytes() < bytes {
-            let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(bytes, None);
-        }
-        if crate::raw_weights::live_host_admission_allows_pin(bytes) {
-            if let Ok(_ctx) = self.driver.push_context(self.context) {
-                let mut batch = PinnedDtoHBatch::new(Arc::clone(&self.driver), self.copy_stream);
-                if let Ok(true) =
-                    batch.alloc_and_enqueue_budgeted(pin.ptr(), bytes, pinned_budget, ())
-                    && let Ok(mut captured) = batch.finish()
-                    && let Some((buf, ())) = captured.pop()
-                {
-                    self.state.set_host_buf(BakedOverlayHostBuf::Pinned(Arc::new(buf)));
-                    return Ok(());
-                }
-            }
-            // Fallback when GlobalPinnedHostBudget (<=16 GiB) is full but host RAM still has
-            // >= 6 GiB free headroom: spill baked block into pageable host RAM (30-40 GB/s via
-            // double-buffered staging) so 12-24 GiB streaming never has to re-bake per step.
-            let mut pageable = vec![0u8; bytes];
-            if pin
-                .copy_to_host_on_stream(&mut pageable, self.copy_stream.as_u64())
-                .is_ok()
-            {
-                self.state
-                    .set_host_buf(BakedOverlayHostBuf::Pageable(Arc::new(pageable)));
-                return Ok(());
-            }
-        }
-        // Extreme low-host-RAM safety floor: allow eviction without host OOM; next access will
-        // re-bake cleanly into the same stable VA from immutable base weights.
-        self.state.unbacked_evicted.store(true, Ordering::Release);
-        Ok(())
     }
 }
 
@@ -1372,46 +570,14 @@ impl varena::Source for BakedOverlaySource {
 pub(crate) struct BakedBlockOverlay {
     pub(crate) group: String,
     pub(crate) lora_fingerprint: u64,
-    pub(crate) layout: BlockRegionLayout,
     pub(crate) region: Arc<varena::Region>,
-    pub(crate) baked_tensors: HashSet<(String, QuantLane)>,
     host_state: Arc<BakedOverlayHostState>,
-    tensor_offsets: BTreeMap<String, u64>,
-    tensor_part_offsets: BTreeMap<(String, String), u64>,
-    tensor_lanes: BTreeMap<String, QuantLane>,
     pub(crate) is_pinned_shared: bool,
     alloc_len: usize,
 }
 
 #[cfg(feature = "cuda")]
 impl BakedBlockOverlay {
-    fn build_maps(
-        layout: &BlockRegionLayout,
-    ) -> (
-        BTreeMap<String, u64>,
-        BTreeMap<(String, String), u64>,
-        BTreeMap<String, QuantLane>,
-    ) {
-        let mut primary = BTreeMap::new();
-        let mut parts = BTreeMap::new();
-        let mut lanes = BTreeMap::new();
-        for t in &layout.tensors {
-            lanes.insert(t.key.clone(), t.lane);
-            for p in &t.parts {
-                parts.insert((t.key.clone(), p.role.clone()), p.region_offset);
-            }
-            if let Some(p) = t
-                .parts
-                .iter()
-                .find(|p| p.role.is_empty() || p.role == "weight")
-            {
-                primary.insert(t.key.clone(), p.region_offset);
-            } else if let Some(p) = t.parts.first() {
-                primary.insert(t.key.clone(), p.region_offset);
-            }
-        }
-        (primary, parts, lanes)
-    }
 
     #[inline]
     pub(crate) fn stable_va(&self) -> CuDevicePtr {
@@ -1419,23 +585,8 @@ impl BakedBlockOverlay {
     }
 
     #[inline]
-    pub(crate) fn alloc_len(&self) -> usize {
-        self.alloc_len
-    }
-
-    #[inline]
-    pub(crate) fn is_tensor_baked(&self, key: &str, lane: QuantLane) -> bool {
-        self.baked_tensors.contains(&(key.to_owned(), lane))
-    }
-
-    #[inline]
     pub(crate) fn has_host_buf(&self) -> bool {
         self.host_state.has_host_buf()
-    }
-
-    #[inline]
-    pub(crate) fn is_unbacked_evicted(&self) -> bool {
-        self.host_state.is_unbacked_evicted()
     }
 
     #[inline]
@@ -1471,53 +622,9 @@ impl BakedBlockOverlay {
         freed
     }
 
-    pub(crate) fn tensor_va(&self, key: &str) -> Result<CuDevicePtr> {
-        let off = self.tensor_offsets.get(key).copied().ok_or_else(|| {
-            Error::Weights(format!(
-                "tensor {key:?} not bound in baked overlay {:?}",
-                self.group
-            ))
-        })?;
-        Ok(self.stable_va() + off)
-    }
-
-    pub(crate) fn tensor_part_va(&self, key: &str, role: &str) -> Result<CuDevicePtr> {
-        let off = self
-            .tensor_part_offsets
-            .get(&(key.to_owned(), role.to_owned()))
-            .copied()
-            .ok_or_else(|| {
-                Error::Weights(format!(
-                    "tensor {key:?} part {role:?} not bound in baked overlay {:?}",
-                    self.group
-                ))
-            })?;
-        Ok(self.stable_va() + off)
-    }
-
-    pub(crate) fn tensor_lane(&self, key: &str) -> Option<QuantLane> {
-        self.tensor_lanes.get(key).copied()
-    }
-
-    pub(crate) fn tensor_primary_bytes(&self, key: &str) -> Option<u64> {
-        let t = self.layout.tensors.iter().find(|t| t.key == key)?;
-        t.parts
-            .iter()
-            .find(|p| p.role.is_empty() || p.role == "weight")
-            .or_else(|| t.parts.first())
-            .map(|p| p.length)
-    }
-
     pub(crate) fn acquire_pin(&self, stream: StreamHandle) -> Result<ActiveWeightPin> {
         let pin = use_region_on(&self.region, stream)?;
         Ok(ActiveWeightPin::from_baked_pin(pin, stream))
-    }
-
-    pub(crate) fn try_prefetch_pin(&self, stream: StreamHandle) -> Result<Option<ActiveWeightPin>> {
-        let Some(pin) = prefetch_region_on(&self.region, stream)? else {
-            return Ok(None);
-        };
-        Ok(Some(ActiveWeightPin::from_baked_pin(pin, stream)))
     }
 }
 
@@ -1540,7 +647,6 @@ pub(crate) struct CudaEngineInner {
     conv_out_buf: Mutex<Option<Arc<CudaScratchSlab>>>,
     conv_slabs_unmapped: AtomicBool,
     conv_scratch_generation: AtomicU64,
-    vram_budget_bytes: u64,
     cublas_workspace: DeviceBuf,
     /// Active-use leases (`varena::ScratchUseGuard`) held for live `StepCtx` scratch arenas and
     /// in-flight conv2d scratch slabs so Rung 1 / `WarmCache` reclaim can NEVER evict live scratch
@@ -1573,7 +679,6 @@ pub(crate) struct CudaEngineInner {
     /// Negative cache of `(group, lora_fingerprint)` pairs verified to have zero EagerBake targets.
     baked_block_no_targets: Mutex<HashSet<(String, u64)>>,
     weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
-    vmm_plans: VmmPlanRegistry,
     graph_slots: Mutex<GraphSlotTable>,
     max_graph_slots: usize,
     cublas: CublasLt,
@@ -1590,8 +695,6 @@ pub(crate) struct CudaEngineInner {
     _reclaim_hooks: Vec<varena::HookGuard>,
     device: CuDevice,
     context: ContextHandle,
-    vmm_scratch_supported: bool,
-    vmm_scratch_reserve_bytes: usize,
     compute_stream: StreamHandle,
     copy_stream: StreamHandle,
     /// Serializes individual graph-step executions and stream-ordered tensor allocations across
@@ -1606,7 +709,6 @@ pub(crate) struct CudaEngineInner {
 #[cfg(feature = "cuda")]
 impl Drop for CudaEngineInner {
     fn drop(&mut self) {
-        self.vmm_plans.deactivate_all_except(None);
         // Destroy all captured `CUgraphExec` handles BEFORE `ops` / `conv_vae_ops` / `cublas`
         // unload their dynamically loaded fatbins!
         if let Ok(mut rt) = self.runtime.lock() {
@@ -1667,7 +769,7 @@ impl MetalHostBufCache {
         {
             return Ok(Arc::clone(existing));
         }
-        // Prune dead host buffers before allocating so dropped `StorageRef::Host` tensors
+        // Prune dead host buffers before allocating so dropped host tensors
         // immediately return their bytes to `MetalBufferPool` and cannot cause ABA aliasing.
         self.entries.retain(|_, (weak, _)| weak.strong_count() > 0);
         let buf = pool.alloc_with_bytes(host_vec).map_err(map_metal_err)?;
@@ -1823,7 +925,7 @@ pub struct Engine {
     vram_budget_bytes: u64,
     next_weight_group_token: AtomicU64,
     /// Monotonic counter bumped whenever [`Self::release_ephemeral_buffers`] drops `scratch_slabs`,
-    /// so live [`crate::v1::ctx::StepCtx`] instances re-materialize their backing slab lazily on
+    /// so live scratch users re-materialize their backing slab lazily on
     /// the next `begin_step()` / `alloc()` with a single atomic load on the hot path.
     scratch_slab_epoch: AtomicU64,
     /// Planned denoising step count (`0` = unspecified -> [`DEFAULT_LORA_EXECUTION_STEPS`]) used
@@ -1857,76 +959,6 @@ impl Engine {
     /// 6 GiB streaming & chunking heuristics offline).
     pub fn cpu_with_vram_budget(arch: SmArch, vram_budget_bytes: u64) -> Arc<Self> {
         Self::new_host_backend(arch, vram_budget_bytes, EngineBackend::Cpu(CpuEngineInner::default()))
-    }
-
-    /// Test-only CPU engine backed by [`VmmSlabMachine<MockVmmOps>`] to deterministically verify
-    /// stable-VA scratch unmap/remap, zero CUDA-graph recapture, and raw-fallback invalidation.
-    #[cfg(test)]
-    pub(crate) fn cpu_with_stable_va_scratch(
-        arch: SmArch,
-        granularity: usize,
-        reserve_bytes: usize,
-    ) -> Arc<Self> {
-        Self::new_host_backend(
-            arch,
-            DEFAULT_VRAM_BUDGET_BYTES,
-            EngineBackend::Cpu(CpuEngineInner {
-                vmm_test: Some(Box::new(CpuVmmTestState {
-                    ops: MockVmmOps::new(granularity),
-                    reserve_bytes,
-                    slabs: Mutex::new(HashMap::new()),
-                    raw_fallback_arenas: Mutex::new(std::collections::HashSet::new()),
-                })),
-                ..CpuEngineInner::default()
-            }),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cpu_vmm_slab_va(&self, arena_id: u64) -> Option<u64> {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => cpu
-                .vmm_test
-                .as_ref()?
-                .slabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&arena_id)
-                .map(VmmSlabMachine::ptr),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(_) => None,
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cpu_vmm_slab_mapped_bytes(&self, arena_id: u64) -> Option<usize> {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => cpu
-                .vmm_test
-                .as_ref()?
-                .slabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&arena_id)
-                .map(VmmSlabMachine::mapped_bytes),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(_) => None,
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cpu_vmm_stats(&self) -> Option<MockVmmStats> {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => cpu.vmm_test.as_ref().map(|t| t.ops.stats()),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(_) => None,
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(_) => None,
-        }
     }
 
     /// Initialize a live CUDA execution engine with primary context, `cuBLASLt`, precompiled
@@ -1968,7 +1000,6 @@ impl Engine {
         let compute_stream = runtime.compute_stream_handle();
         let copy_stream = runtime.copy_stream_handle();
         let driver = runtime.driver_arc();
-        let vmm_scratch_supported = driver.supports_vmm(device);
 
         let sidecar_dir = config
             .sidecar_path
@@ -2016,10 +1047,6 @@ impl Engine {
             .map(|(_, total)| total as u64)
             .unwrap_or(DEFAULT_VRAM_BUDGET_BYTES);
         let vram_budget_bytes = config.vram_budget_bytes.unwrap_or(physical_total_vram_bytes);
-        let vmm_scratch_reserve_bytes = vmm_scratch_reserve_bytes(
-            physical_total_vram_bytes.max(vram_budget_bytes),
-            crate::v1::ctx::SCRATCH_VMM_GRANULARITY_BYTES,
-        );
 
         let argmax_f32_nan_safe =
             probe_argmax_f32_nan_safe(&driver, device, compute_stream, &ops);
@@ -2053,7 +1080,6 @@ impl Engine {
                     conv_out_buf: Mutex::new(None),
                     conv_slabs_unmapped: AtomicBool::new(false),
                     conv_scratch_generation: AtomicU64::new(0),
-                    vram_budget_bytes,
                     cublas_workspace,
                     active_scratch_leases: Mutex::new(HashMap::new()),
                     active_conv_leases: Mutex::new(HashMap::new()),
@@ -2067,7 +1093,6 @@ impl Engine {
                     baked_block_overlays: Mutex::new(HashMap::new()),
                     baked_block_no_targets: Mutex::new(HashSet::new()),
                     weight_regions: Mutex::new(HashMap::new()),
-                    vmm_plans: VmmPlanRegistry::default(),
                     graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
                     max_graph_slots: config.max_graph_slots,
                     cublas,
@@ -2080,8 +1105,6 @@ impl Engine {
                     _reclaim_hooks: vec![ephemera_guard],
                     device,
                     context,
-                    vmm_scratch_supported,
-                    vmm_scratch_reserve_bytes,
                     compute_stream,
                     copy_stream,
                     exec_stream_lock: Mutex::new(()),
@@ -2190,21 +1213,7 @@ impl Engine {
         self.is_cuda()
     }
 
-    /// Returns `true` when this engine's loaded CUDA sidecar exports Category B Sol block-sparse
-    /// attention (`strassen_attn_sol_workspace_bytes` + `strassen_attn_sol_bf16`).
-    #[inline]
-    pub fn has_sol_attn(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        {
-            matches!(&self.backend, EngineBackend::Cuda(c) if c.ops.has_sol_attn())
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            false
-        }
-    }
-
-    /// Deactivate all active `varena::plan::Plan`s registered by [`crate::v1::weights::StreamedBlocks`]
+    /// Deactivate all active `varena::plan::Plan`s registered
     /// on this engine and drain background lookahead prefetching without dropping host-RAM weights
     /// or VA reservations.
     ///
@@ -2346,20 +1355,6 @@ impl Engine {
         }
     }
 
-    /// Monotonic scratch-buffer reallocation generation for Engine-owned Conv2d scratch.
-    ///
-    /// Any increment invalidates captured [`crate::v1::graph::StepGraph`] slots whose
-    /// `CUgraphExec` may have baked now-freed scratch device virtual addresses.
-    pub fn graph_scratch_generation(&self) -> u64 {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => cpu.scratch_generation.load(Ordering::Acquire),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => cuda.conv_scratch_generation.load(Ordering::Acquire),
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => metal.scratch_generation.load(Ordering::Acquire),
-        }
-    }
-
     /// Whether cuDNN scratch cannot silently reallocate behind captured CUDA graphs.
     ///
     /// Since P0.37 removed cuDNN's hidden per-device fallback workspace completely (every cuDNN
@@ -2378,24 +1373,15 @@ impl Engine {
         false
     }
 
-    /// Snapshot live CUDA SDPA sidecar capabilities for [`crate::v1::nn::attention::select_cuda_sdpa_kernel`].
-    #[cfg(feature = "cuda")]
-    pub(crate) fn cuda_sdpa_caps(&self) -> crate::v1::nn::attention::CudaSdpaCaps {
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ = self.bind_current_thread_context();
-            crate::v1::nn::attention::CudaSdpaCaps::from_ops(&cuda.ops, cuda.conv_vae_ops.is_some())
-        } else {
-            crate::v1::nn::attention::CudaSdpaCaps::default()
+    /// Whether this engine loaded the ggml kernels.
+    pub fn has_ggml_kernels(&self) -> bool {
+        match &self.backend {
+            EngineBackend::Cpu(_) => false,
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => cuda.ops.has_ggml(),
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => metal.ctx.has_ggml_kernels(),
         }
-    }
-
-    /// Whether the active CUDA sidecar exports `strassen_row_softmax_bf16`.
-    pub fn has_row_softmax_bf16(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            return cuda.ops.has_row_softmax_bf16();
-        }
-        false
     }
 
     /// Pre-warm cuDNN 9 NHWC Graph Conv2d plan and persistent NHWC scratch for an NCHW BF16
@@ -2444,43 +1430,6 @@ impl Engine {
             n, c_in, h_in, w_in, c_out, kh, kw, stride_h, stride_w, pad_h, pad_w,
         );
         false
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bump_graph_scratch_generation_for_test(&self) {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                metal.scratch_generation.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-        self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Snapshot live VMM residency & DMA telemetry (`None` on CPU/Metal).
-    pub fn vmm_telemetry(&self) -> Option<VmmTelemetry> {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(c) = &self.backend {
-            let st = c.varena_device.stats();
-            let gran = c.varena_device.granularity().max(1);
-            let h2d = c.varena_upload.h2d_bytes_moved();
-            return Some(VmmTelemetry {
-                resident_bytes: st.resident_bytes as u64,
-                filled_bytes: st.filled_bytes,
-                evictions: st.evictions,
-                active_regions: st.regions,
-                leaked_pages: (st.resident_bytes / gran) as u64,
-                h2d_bytes_moved: h2d,
-            });
-        }
-        None
     }
 
     /// Query VMM device residency telemetry for `device` (useful after dropping a runner to verify
@@ -2998,7 +1947,7 @@ impl Engine {
     /// Destroy ONLY instantiated `CUgraphExec` slots whose `(slot_idx, slot_gen)` lease still
     /// matches [`GraphSlotTable`] and recycle them cleanly (`cr-416` N8).
     ///
-    /// Stale leases (e.g., slots already LRU-evicted and reassigned to another live `StepGraph`)
+    /// Stale leases (e.g., slots already LRU-evicted and reassigned to another live graph)
     /// are skipped without synchronizing or destroying the new owner's graph.
     pub(crate) fn destroy_graph_slots(&self, #[allow(unused_variables)] leases: &[GraphSlotLease]) {
         #[cfg(feature = "cuda")]
@@ -3048,29 +1997,13 @@ impl Engine {
     /// `lora_cache`, `conv_ohwi_cache`, and `bicubic_weights_cache`.
     pub fn ephemeral_vram_bytes(&self) -> u64 {
         match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                #[allow(unused_mut)]
-                let mut total = cpu
-                    .scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .values()
-                    .map(|v| v.len() as u64)
-                    .fold(0u64, u64::saturating_add);
-                #[cfg(test)]
-                if let Some(ref vmm_test) = cpu.vmm_test {
-                    total = total.saturating_add(
-                        vmm_test
-                            .slabs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .values()
-                            .map(|s| s.mapped_bytes() as u64)
-                            .fold(0u64, u64::saturating_add),
-                    );
-                }
-                total
-            }
+            EngineBackend::Cpu(cpu) => cpu
+                .scratch_slabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|v| v.len() as u64)
+                .fold(0u64, u64::saturating_add),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let mut total = 0u64;
@@ -3254,7 +2187,7 @@ impl Engine {
     /// `release_ephemera_on` / `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with **zero graph
     /// recapture** even when runtime LoRA / conv weight caches are populated!
     ///
-    /// Always bumps `scratch_slab_epoch` so live [`crate::v1::ctx::StepCtx`] instances remap
+    /// Always bumps `scratch_slab_epoch` so live scratch users remap
     /// physical pages back into the identical VAs before executing any kernel or `cuGraphLaunch`.
     /// Only destroys captured graphs and bumps `graph_scratch_generation` when a genuine non-VMM
     /// (`cuMemAlloc`) scratch/conv fallback buffer is freed or a VMM unmap fails.
@@ -3272,40 +2205,8 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                #[cfg(test)]
-                let unmapped = if let Some(ref vmm_test) = cpu.vmm_test {
-                    let mut any_non_vmm_freed = !vmm_test
-                        .raw_fallback_arenas
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_empty();
-                    let mut vmm_slabs =
-                        vmm_test.slabs.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut unmapped_vmm = 0u64;
-                    vmm_slabs.retain(|_, slab| match slab.unmap_physical() {
-                        Ok(bytes) => {
-                            unmapped_vmm = unmapped_vmm.saturating_add(bytes as u64);
-                            true
-                        }
-                        Err(_) => {
-                            any_non_vmm_freed = true;
-                            false
-                        }
-                    });
-                    if any_non_vmm_freed {
-                        cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
-                    }
-                    unmapped_vmm
-                } else {
-                    cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
-                    0
-                };
-                #[cfg(not(test))]
-                let unmapped = {
-                    cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
-                    0
-                };
-                unmapped
+                cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
+                0
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
@@ -3768,36 +2669,6 @@ impl Engine {
         }
     }
 
-    /// Fence pending GPU work on `compute_stream` and release idle scratch leases + auto-pinned
-    /// weight regions for `arena_id` while preserving fixed-VA scratch reservations so `varena`
-    /// Rung 2/3 and `Engine`'s `WarmCache` hook can reclaim idle memory between warm runs without
-    /// invalidating captured `StepGraph` VAs.
-    pub(crate) fn release_idle_run_leases(
-        &self,
-        #[allow(unused_variables)] arena_id: u64,
-    ) -> Result<()> {
-        match &self.backend {
-            EngineBackend::Cpu(_) => Ok(()),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                let _ctx = cuda.driver.push_context(cuda.context).ok();
-                cuda.sync_compute_stream()?;
-                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-                let _ = cuda.varena_upload.sync_copy_stream();
-                cuda.release_scratch_lease(arena_id);
-                // Mark conv scratch eligible for lazy rematerialization in case Rung 3 tail-trims
-                // idle VMM conv slabs before the next graph replay or conv2d launch.
-                cuda.conv_slabs_unmapped.store(true, Ordering::Release);
-                if !cuda.has_active_scratch_leases() {
-                    cuda.release_auto_pinned_regions(true);
-                }
-                Ok(())
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => metal.ctx.sync(),
-        }
-    }
-
     /// Fence pending GPU work and release ALL idle scratch leases (across every `StepCtx` bound to
     /// this `Engine`, including session-owned contexts such as audio VAE or pipeline contexts) and
     /// all auto-pinned weight regions while preserving fixed-VA scratch reservations and captured
@@ -3998,111 +2869,6 @@ impl Engine {
         None
     }
 
-    /// Free the backing scratch slab associated with `arena_id` (called by `Drop for StepCtx`).
-    ///
-    /// On CUDA, synchronizes `compute_stream` strictly BEFORE dropping the `DeviceBuf` so no
-    /// in-flight GPU work can observe a use-after-free.
-    pub(crate) fn release_scratch_arena(&self, arena_id: u64) {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                cpu.scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&arena_id);
-                #[cfg(test)]
-                if let Some(ref vmm_test) = cpu.vmm_test {
-                    vmm_test
-                        .slabs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&arena_id);
-                    vmm_test
-                        .raw_fallback_arenas
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&arena_id);
-                }
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                let (removed, last_arena_dropped) = {
-                    let mut slabs = cuda
-                        .scratch_slabs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let removed = slabs.remove(&arena_id);
-                    (removed, slabs.is_empty())
-                };
-                if let Some(buf) = removed {
-                    // Push primary context before stream sync and buffer drop (caller thread may
-                    // drop `StepCtx` without a CUDA context bound).
-                    let _ctx = cuda.driver.push_context(cuda.context).ok();
-                    let _ = cuda.sync_compute_stream();
-                    cuda.release_scratch_lease(arena_id);
-                    if last_arena_dropped {
-                        cuda.release_auto_pinned_regions(false);
-                    }
-                    drop(buf);
-                } else {
-                    cuda.release_scratch_lease(arena_id);
-                    if last_arena_dropped {
-                        let _ctx = cuda.driver.push_context(cuda.context).ok();
-                        cuda.release_auto_pinned_regions(false);
-                    }
-                }
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                let removed = metal
-                    .scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&arena_id);
-                if let Some(buf) = removed {
-                    let _ = metal.ctx.sync();
-                    drop(buf);
-                }
-            }
-        }
-    }
-
-    /// Return the live CUDA scratch slab base virtual address for `arena_id`, or `0` on
-    /// CPU/Metal or when no slab is currently allocated.
-    pub(crate) fn scratch_base_device_ptr(&self, #[allow(unused_variables)] arena_id: u64) -> u64 {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let slabs = cuda
-                .scratch_slabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            return slabs.get(&arena_id).map_or(0, |s| s.ptr());
-        }
-        0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn scratch_slab_count(&self) -> usize {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => cpu
-                .scratch_slabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => cuda
-                .scratch_slabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => metal
-                .scratch_slabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
-        }
-    }
-
     /// Bind this engine's CUDA primary context as current on the calling thread (no-op on CPU/Metal).
     ///
     /// Lock-free, idempotent, and fast (~5-10 ns when already current). Call before entering any
@@ -4147,675 +2913,6 @@ impl Engine {
         }
     }
 
-    /// Acquire an active-use lease on `arena_id`'s underlying `varena::ScratchArena` so Rung 1 /
-    /// `WarmCache` reclaim can never evict this step's live scratch while GPU work is in flight.
-    pub(crate) fn acquire_scratch_use_lease(&self, #[allow(unused_variables)] arena_id: u64) {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let slab = cuda
-                .scratch_slabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&arena_id)
-                .cloned();
-            if let Some(slab) = slab {
-                cuda.ensure_scratch_lease(arena_id, &slab);
-            }
-        }
-    }
-
-    /// Ensure scratch slab `arena_id` has at least `capacity_bytes` of backing storage.
-    ///
-    /// On CUDA with VMM support, reserves a stable virtual address range once
-    /// (`DEFAULT_VMM_SCRATCH_RESERVE_BYTES`, 0 physical VRAM) and maps physical 2 MiB-granular
-    /// pages on demand — growing or remapping in place at the **exact same VA** with zero D2D
-    /// copy and zero graph invalidation. When VMM is unavailable or capacity exceeds the virtual
-    /// reservation, gracefully falls back to raw `DeviceBuf`, copying `[0..live_prefix_bytes)`
-    /// and synchronizing `compute_stream` strictly BEFORE dropping the old slab.
-    pub(crate) fn ensure_scratch_capacity(
-        &self,
-        arena_id: u64,
-        #[allow(unused_variables)] live_prefix_bytes: usize,
-        capacity_bytes: usize,
-    ) -> Result<()> {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                #[cfg(test)]
-                if let Some(ref vmm_test) = cpu.vmm_test {
-                    let is_raw = vmm_test
-                        .raw_fallback_arenas
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(&arena_id);
-                    if !is_raw && capacity_bytes > 0 {
-                        let mut vmm_slabs =
-                            vmm_test.slabs.lock().unwrap_or_else(|e| e.into_inner());
-                        if let std::collections::hash_map::Entry::Vacant(e) =
-                            vmm_slabs.entry(arena_id)
-                        {
-                            let slab = VmmSlabMachine::reserve(
-                                vmm_test.ops.clone(),
-                                vmm_test.reserve_bytes,
-                            )?;
-                            e.insert(slab);
-                        }
-                        let slab = vmm_slabs.get_mut(&arena_id).expect("just inserted");
-                        let target = capacity_bytes.max(slab.high_water_mapped_bytes());
-                        let fits = slab.ensure_mapped(target)?;
-                        if !fits {
-                            vmm_slabs.remove(&arena_id);
-                            vmm_test
-                                .raw_fallback_arenas
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(arena_id);
-                            cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                }
-                let mut slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                let buf = slabs.entry(arena_id).or_default();
-                if buf.len() < capacity_bytes {
-                    buf.resize(capacity_bytes, 0);
-                }
-                Ok(())
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                // Exclude this engine's own `WarmCache` hook during self-triggered scratch growth
-                // and NEVER hold `cuda.scratch_slabs` Mutex across any `varena` call (`var-044`).
-                let _protect = cuda.varena_owner.protect_reclaim();
-                let existing = {
-                    let slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                    slabs.get(&arena_id).cloned()
-                };
-                if let Some(existing) = existing {
-                    if let CudaScratchSlab::Vmm(vmm) = existing.as_ref() {
-                        // Acquire the active-use lease BEFORE checking `bytes()` or growing so
-                        // Rung 3 cannot tail-trim the arena between mapping and kernel launch
-                        // (zero TOCTOU window).
-                        let lease = vmm.acquire_use();
-                        if vmm.bytes() >= capacity_bytes {
-                            cuda.install_scratch_lease(arena_id, lease);
-                            return Ok(());
-                        }
-                        let target = capacity_bytes.max(vmm.high_water_mapped_bytes());
-                        // Grow strictly OFF-LOCK so `varena::reclaim()` can never deadlock on `scratch_slabs`!
-                        if vmm.ensure_mapped(target)? {
-                            cuda.install_scratch_lease(arena_id, lease);
-                            // Mapped or grew in-place at identical VA — zero D2D copy, zero sync!
-                            return Ok(());
-                        }
-                        drop(lease);
-                        // Exceeded virtual reservation: fall back safely to raw `DeviceBuf`.
-                        let prev_mapped = vmm.mapped_bytes();
-                        let alloc_len =
-                            next_cuda_scratch_capacity(prev_mapped, capacity_bytes);
-                        let copy_len = live_prefix_bytes.min(prev_mapped);
-                        if copy_len == 0 {
-                            // Always sync before removing the VMM reservation (even if `prev_mapped == 0`,
-                            // a prior capture/replay may still reference its VA) and bump generation
-                            // strictly BEFORE `DeviceBuf::alloc_on_stream` so an allocation failure still
-                            // invalidates every captured `StepGraph`.
-                            cuda.sync_compute_stream()?;
-                            cuda.release_scratch_lease(arena_id);
-                            {
-                                let mut slabs =
-                                    cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                                slabs.remove(&arena_id);
-                            }
-                            cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                            let new_buf = DeviceBuf::alloc_on_stream(
-                                Arc::clone(&cuda.driver),
-                                cuda.device,
-                                alloc_len,
-                                cuda.compute_stream,
-                            )?;
-                            cuda.scratch_slabs
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(arena_id, Arc::new(CudaScratchSlab::Raw(new_buf)));
-                        } else {
-                            let new_buf = DeviceBuf::alloc_on_stream(
-                                Arc::clone(&cuda.driver),
-                                cuda.device,
-                                alloc_len,
-                                cuda.compute_stream,
-                            )?;
-                            let copy_len = copy_len.min(new_buf.bytes());
-                            cuda.dtod_async(new_buf.ptr(), vmm.ptr(), copy_len)?;
-                            cuda.sync_compute_stream()?;
-                            cuda.release_scratch_lease(arena_id);
-                            cuda.scratch_slabs
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(arena_id, Arc::new(CudaScratchSlab::Raw(new_buf)));
-                            cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                        }
-                        return Ok(());
-                    }
-                    // Existing fallback working slab needs growth (strictly OFF-LOCK!).
-                    if existing.bytes() >= capacity_bytes {
-                        return Ok(());
-                    }
-                    let prev_cap = existing.bytes();
-                    let alloc_len = next_cuda_scratch_capacity(prev_cap, capacity_bytes);
-                    let copy_len = live_prefix_bytes.min(prev_cap);
-                    if copy_len == 0 {
-                        cuda.sync_compute_stream()?;
-                        // Drop old buffer and bump generation strictly BEFORE allocating the
-                        // replacement slab so a failed allocation never leaves stale captured
-                        // graphs referencing a freed VA.
-                        {
-                            let mut slabs =
-                                cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                            slabs.remove(&arena_id);
-                        }
-                        drop(existing);
-                        cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                        let new_buf = DeviceBuf::alloc_on_stream(
-                            Arc::clone(&cuda.driver),
-                            cuda.device,
-                            alloc_len,
-                            cuda.compute_stream,
-                        )?;
-                        cuda.scratch_slabs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(arena_id, Arc::new(CudaScratchSlab::Raw(new_buf)));
-                    } else {
-                        let new_buf = DeviceBuf::alloc_on_stream(
-                            Arc::clone(&cuda.driver),
-                            cuda.device,
-                            alloc_len,
-                            cuda.compute_stream,
-                        )?;
-                        let copy_len = copy_len.min(new_buf.bytes());
-                        cuda.dtod_async(new_buf.ptr(), existing.ptr(), copy_len)?;
-                        // Drain compute_stream strictly BEFORE dropping old `DeviceBuf` so any
-                        // prior in-flight kernels reading/writing it complete first!
-                        cuda.sync_compute_stream()?;
-                        cuda.scratch_slabs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(arena_id, Arc::new(CudaScratchSlab::Raw(new_buf)));
-                        cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                    }
-                    return Ok(());
-                }
-
-                // First allocation for `arena_id` (strictly OFF-LOCK!): prefer stable-VA VMM slab
-                // when supported and within `cuda.vmm_scratch_reserve_bytes`.
-                let alloc_len = next_cuda_scratch_capacity(0, capacity_bytes);
-                if cuda.vmm_scratch_supported
-                    && alloc_len <= cuda.vmm_scratch_reserve_bytes
-                    && let Ok(vmm) = VmmScratchSlab::reserve_on_stream(
-                        Arc::clone(&cuda.driver),
-                        cuda.device,
-                        cuda.context,
-                        cuda.vmm_scratch_reserve_bytes,
-                        cuda.compute_stream.as_u64(),
-                    )
-                {
-                    let lease = vmm.acquire_use();
-                    if vmm.ensure_mapped(alloc_len)? {
-                        let slab = Arc::new(CudaScratchSlab::Vmm(vmm));
-                        let installed = {
-                            let mut slabs =
-                                cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                            Arc::clone(slabs.entry(arena_id).or_insert_with(|| Arc::clone(&slab)))
-                        };
-                        if Arc::ptr_eq(&installed, &slab) {
-                            cuda.install_scratch_lease(arena_id, lease);
-                        } else {
-                            drop(lease);
-                            cuda.ensure_scratch_lease(arena_id, &installed);
-                        }
-                        return Ok(());
-                    }
-                }
-                let new_buf = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&cuda.driver),
-                    cuda.device,
-                    alloc_len,
-                    cuda.compute_stream,
-                )?;
-                let slab = Arc::new(CudaScratchSlab::Raw(new_buf));
-                let mut slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                slabs.entry(arena_id).or_insert(slab);
-                Ok(())
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                let mut slabs = metal
-                    .scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = slabs.get(&arena_id) {
-                    if existing.allocated_bytes() >= capacity_bytes {
-                        return Ok(());
-                    }
-                    let prev_cap = existing.allocated_bytes();
-                    let alloc_len = capacity_bytes.max(prev_cap.saturating_mul(2)).max(256);
-                    let new_buf = metal.ctx.pool().alloc(alloc_len).map_err(map_metal_err)?;
-                    let copy_len = live_prefix_bytes.min(prev_cap).min(new_buf.allocated_bytes());
-                    if copy_len > 0 {
-                        metal.ctx.sync()?;
-                        new_buf
-                            .copy_from_handle(0, existing, 0, copy_len)
-                            .map_err(map_metal_err)?;
-                    } else {
-                        metal.ctx.sync()?;
-                    }
-                    slabs.insert(arena_id, new_buf);
-                    metal.scratch_generation.fetch_add(1, Ordering::AcqRel);
-                    return Ok(());
-                }
-                let alloc_len = capacity_bytes.max(256);
-                let new_buf = metal.ctx.pool().alloc(alloc_len).map_err(map_metal_err)?;
-                slabs.insert(arena_id, new_buf);
-                Ok(())
-            }
-        }
-    }
-
-    /// Allocate backing storage for a persistent tensor of `byte_len` bytes.
-    pub(crate) fn alloc_persistent_backing(
-        self: &Arc<Self>,
-        byte_len: usize,
-    ) -> Result<PersistentBacking> {
-        let backing = match &self.backend {
-            EngineBackend::Cpu(_) => PersistentBacking::Cpu(Arc::new(Mutex::new(vec![
-                0u8;
-                byte_len
-            ]))),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                let _protect = cuda.varena_owner.protect_reclaim();
-                let alloc_len = byte_len.max(256);
-                let buf = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&cuda.driver),
-                    cuda.device,
-                    alloc_len,
-                    cuda.compute_stream,
-                )?;
-                PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self))
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                let buf = metal.ctx.pool().alloc(byte_len).map_err(map_metal_err)?;
-                PersistentBacking::Metal(buf, Arc::clone(self))
-            }
-        };
-        Ok(backing)
-    }
-
-    /// Upload contiguous host bytes into persistent backing storage (GPU `DeviceBuf` on CUDA,
-    /// zero-PCIe unified shared `MetalBufferHandle` on Metal, mutable CPU buffer on CPU).
-    pub(crate) fn upload_persistent_bytes(
-        self: &Arc<Self>,
-        data: &[u8],
-    ) -> Result<PersistentBacking> {
-        let backing = match &self.backend {
-            EngineBackend::Cpu(_) => PersistentBacking::Cpu(Arc::new(Mutex::new(
-                data.to_vec(),
-            ))),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                let _protect = cuda.varena_owner.protect_reclaim();
-                let alloc_len = data.len().max(256);
-                let buf = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&cuda.driver),
-                    cuda.device,
-                    alloc_len,
-                    cuda.compute_stream,
-                )?;
-                if !data.is_empty() {
-                    buf.upload_sync(data, cuda.compute_stream)?;
-                }
-                PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self))
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                let buf = metal
-                    .ctx
-                    .pool()
-                    .alloc_with_bytes(data)
-                    .map_err(map_metal_err)?;
-                PersistentBacking::Metal(buf, Arc::clone(self))
-            }
-        };
-        Ok(backing)
-    }
-
-    /// Upload contiguous host bytes into an existing persistent tensor in-place (preserving its
-    /// device VA so captured CUDA graphs stay valid across steps and warm-runner calls).
-    pub(crate) fn upload_into_persistent(&self, dst: &Tensor, data: &[u8]) -> Result<()> {
-        if !matches!(dst.storage(), StorageRef::Persistent(_)) {
-            return Err(Error::Config(
-                "upload_into_persistent requires a Persistent tensor".into(),
-            ));
-        }
-        self.upload_into_tensor_bytes(dst, data)
-    }
-
-    /// Upload contiguous host bytes into an existing contiguous `Persistent` or `Scratch` tensor
-    /// in-place on CPU or CUDA.
-    pub(crate) fn upload_into_tensor_bytes(&self, dst: &Tensor, data: &[u8]) -> Result<()> {
-        dst.validate_live()?;
-        if !dst.is_contiguous() {
-            return Err(Error::Config(
-                "upload_into_tensor_bytes requires a contiguous destination tensor".into(),
-            ));
-        }
-        if data.len() != dst.byte_len() {
-            return Err(Error::Config(format!(
-                "upload_into_tensor_bytes byte length {} != tensor byte_len {}",
-                data.len(),
-                dst.byte_len()
-            )));
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-        let view_off = dst.view_byte_offset();
-        match (&self.backend, dst.storage()) {
-            (EngineBackend::Cpu(_), StorageRef::Persistent(handle)) => {
-                let buf = handle.cpu_buf().ok_or_else(|| {
-                    Error::Config("persistent tensor missing CPU buffer backing".into())
-                })?;
-                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-                let end = view_off.checked_add(data.len()).ok_or_else(|| {
-                    Error::Config("upload_into_tensor_bytes offset overflow".into())
-                })?;
-                if end > guard.len() {
-                    return Err(Error::Config(format!(
-                        "upload_into_tensor_bytes slice [{view_off}..{end}) exceeds {} B buffer",
-                        guard.len()
-                    )));
-                }
-                guard[view_off..end].copy_from_slice(data);
-                Ok(())
-            }
-            (
-                EngineBackend::Cpu(cpu),
-                StorageRef::Scratch {
-                    arena_id,
-                    byte_offset,
-                    ..
-                },
-            ) => {
-                let slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                let mut slabs = slabs;
-                let buf = slabs.get_mut(arena_id).ok_or_else(|| {
-                    Error::Config(format!("missing CPU scratch slab for arena {arena_id}"))
-                })?;
-                let off = byte_offset
-                    .checked_add(view_off)
-                    .ok_or_else(|| Error::Config("scratch upload offset overflow".into()))?;
-                let end = off
-                    .checked_add(data.len())
-                    .ok_or_else(|| Error::Config("scratch upload end overflow".into()))?;
-                if end > buf.len() {
-                    return Err(Error::Config(format!(
-                        "scratch upload slice [{off}..{end}) exceeds {} B slab",
-                        buf.len()
-                    )));
-                }
-                buf[off..end].copy_from_slice(data);
-                Ok(())
-            }
-            #[cfg(feature = "cuda")]
-            (EngineBackend::Cuda(cuda), StorageRef::Persistent(handle)) => {
-                let buf = handle.cuda_buf().ok_or_else(|| {
-                    Error::Config("persistent tensor missing CUDA DeviceBuf backing".into())
-                })?;
-                buf.upload_at_sync(view_off, data, cuda.compute_stream)
-            }
-            #[cfg(feature = "cuda")]
-            (
-                EngineBackend::Cuda(cuda),
-                StorageRef::Scratch {
-                    arena_id,
-                    byte_offset,
-                    ..
-                },
-            ) => {
-                let slabs = cuda
-                    .scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = slabs.get(arena_id).ok_or_else(|| {
-                    Error::Config(format!("missing CUDA scratch slab for arena {arena_id}"))
-                })?;
-                let off = byte_offset
-                    .checked_add(view_off)
-                    .ok_or_else(|| Error::Config("scratch upload offset overflow".into()))?;
-                buf.upload_at_sync(off, data, cuda.compute_stream)
-            }
-            #[cfg(feature = "metal")]
-            (EngineBackend::Metal(metal), StorageRef::Persistent(handle)) => {
-                metal.ctx.sync()?;
-                let buf = handle.metal_buf().ok_or_else(|| {
-                    Error::Config("persistent tensor missing MetalBufferHandle backing".into())
-                })?;
-                buf.write_bytes(view_off, data).map_err(map_metal_err)
-            }
-            #[cfg(feature = "metal")]
-            (
-                EngineBackend::Metal(metal),
-                StorageRef::Scratch {
-                    arena_id,
-                    byte_offset,
-                    ..
-                },
-            ) => {
-                metal.ctx.sync()?;
-                let slabs = metal
-                    .scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = slabs.get(arena_id).ok_or_else(|| {
-                    Error::Config(format!("missing Metal scratch slab for arena {arena_id}"))
-                })?;
-                let off = byte_offset
-                    .checked_add(view_off)
-                    .ok_or_else(|| Error::Config("scratch upload offset overflow".into()))?;
-                buf.write_bytes(off, data).map_err(map_metal_err)
-            }
-            _ => Err(Error::Config(
-                "upload_into_tensor_bytes requires a mutable Persistent or Scratch destination tensor"
-                    .into(),
-            )),
-        }
-    }
-
-    /// Register host weight bytes for `(group, key)` on a CPU engine.
-    pub(crate) fn register_cpu_weight(&self, group: String, key: String, bytes: Arc<Vec<u8>>) {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                let mut map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
-                map.insert((group, key), bytes);
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(_) => {}
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(_) => {}
-        }
-    }
-
-    /// Register deterministic synthetic fallback seed and declared shape for `(group, key)` on a CPU engine.
-    pub(crate) fn register_cpu_weight_seed(
-        &self,
-        group: String,
-        key: String,
-        seed: u64,
-        shape: DimVec,
-    ) {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                let mut map = cpu.weight_seeds.lock().unwrap_or_else(|e| e.into_inner());
-                map.insert((group, key), (seed, shape));
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(_) => {}
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(_) => {}
-        }
-    }
-
-    /// Download a tensor's logical contiguous bytes to host memory (works on CPU, CUDA & Metal).
-    pub(crate) fn download_tensor_bytes(&self, tensor: &Tensor) -> Result<Vec<u8>> {
-        tensor.validate_live()?;
-        if !tensor.is_contiguous() {
-            return Err(Error::Config(
-                "to_host_bytes requires a contiguous tensor; call tensor.contiguous(ctx) first"
-                    .into(),
-            ));
-        }
-        let byte_len = tensor.byte_len();
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => read_contiguous_bytes_cpu(cpu, tensor, byte_len),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => match tensor.storage() {
-                StorageRef::Host(buf) => {
-                    let start = tensor.view_byte_offset();
-                    let end = start + byte_len;
-                    buf.get(start..end).map(|s| s.to_vec()).ok_or_else(|| {
-                        Error::Config(format!(
-                            "host tensor slice [{start}..{end}) out of bounds for {} B buffer",
-                            buf.len()
-                        ))
-                    })
-                }
-                _ => {
-                    if byte_len == 0 {
-                        return Ok(Vec::new());
-                    }
-                    let src_va = cuda.resolve_va(tensor)?;
-                    let tmp = DeviceBuf::alloc_on_stream(
-                        Arc::clone(&cuda.driver),
-                        cuda.device,
-                        byte_len,
-                        cuda.compute_stream,
-                    )?;
-                    cuda.dtod_async(tmp.ptr(), src_va, byte_len)?;
-                    let mut out = vec![0u8; byte_len];
-                    tmp.download_sync(&mut out, cuda.compute_stream)?;
-                    Ok(out)
-                }
-            },
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => match tensor.storage() {
-                StorageRef::Host(buf) => {
-                    let start = tensor.view_byte_offset();
-                    let end = start + byte_len;
-                    buf.get(start..end).map(|s| s.to_vec()).ok_or_else(|| {
-                        Error::Config(format!(
-                            "host tensor slice [{start}..{end}) out of bounds for {} B buffer",
-                            buf.len()
-                        ))
-                    })
-                }
-                _ => {
-                    if byte_len == 0 {
-                        return Ok(Vec::new());
-                    }
-                    metal.ctx.sync()?;
-                    let (buf, off) = metal.resolve_tensor(tensor)?;
-                    let mut out = vec![0u8; byte_len];
-                    buf.read_bytes(off, &mut out).map_err(map_metal_err)?;
-                    Ok(out)
-                }
-            },
-        }
-    }
-
-    /// Read any CPU-backed tensor (contiguous OR strided, any supported dtype) into logical
-    /// row-major `Vec<f32>`.
-    pub(crate) fn read_tensor_f32_cpu(&self, tensor: &Tensor) -> Result<Vec<f32>> {
-        tensor.validate_live()?;
-        #[allow(clippy::infallible_destructuring_match)]
-        let cpu = match &self.backend {
-            EngineBackend::Cpu(c) => c,
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(_) => {
-                return Err(Error::Config(
-                    "read_tensor_f32_cpu called on CUDA engine".into(),
-                ));
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(_) => {
-                return Err(Error::Config(
-                    "read_tensor_f32_cpu called on Metal engine".into(),
-                ));
-            }
-        };
-        read_strided_f32_cpu(cpu, tensor)
-    }
-
-    /// Write logical row-major `f32` values into a mutable CPU-backed tensor (`Scratch` or
-    /// `Persistent`), respecting `shape`, `strides`, `view_byte_offset`, and `dtype`.
-    pub(crate) fn write_tensor_f32_cpu(&self, tensor: &Tensor, values: &[f32]) -> Result<()> {
-        tensor.validate_live()?;
-        let expected = tensor.numel();
-        if values.len() != expected {
-            return Err(Error::Config(format!(
-                "write_tensor_f32_cpu length mismatch: got {}, expected {} for shape {:?}",
-                values.len(),
-                expected,
-                tensor.shape()
-            )));
-        }
-        #[allow(clippy::infallible_destructuring_match)]
-        let cpu = match &self.backend {
-            EngineBackend::Cpu(c) => c,
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(_) => {
-                return Err(Error::Config(
-                    "write_tensor_f32_cpu called on CUDA engine".into(),
-                ));
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(_) => {
-                return Err(Error::Config(
-                    "write_tensor_f32_cpu called on Metal engine".into(),
-                ));
-            }
-        };
-        write_strided_f32_cpu(cpu, tensor, values)
-    }
-
-    /// Read a [`WeightTensor`]'s logical `f32` values on CPU (uses explicit host data if present,
-    /// engine weight registry if registered, or deterministic small synthetic weights).
-    pub(crate) fn read_weight_f32_cpu(&self, w: &WeightTensor) -> Result<Vec<f32>> {
-        if let Some(bytes) = w.host_bytes() {
-            return decode_bytes_to_f32(bytes, w.dtype);
-        }
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                if matches!(w.as_tensor().storage(), StorageRef::Persistent(_)) {
-                    return read_strided_f32_cpu(cpu, w.as_tensor());
-                }
-                let map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(bytes) = map.get(&(w.group.clone(), w.key.clone())) {
-                    return decode_bytes_to_f32(bytes, w.dtype);
-                }
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(_) => {}
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(_) => {}
-        }
-        // Deterministic well-conditioned synthetic weights for offline CPU forward passes.
-        let numel = w.shape.numel()?;
-        let seed = w.synthetic_seed().unwrap_or(0x57A5_5E11);
-        let values = synthesize_weight_f32(&w.key, seed, numel, w.shape.as_slice());
-        // Quantize-roundtrip through w.dtype so BF16/FP16 synthetic weights match stored precision.
-        let encoded = encode_f32_to_bytes(&values, w.dtype)?;
-        decode_bytes_to_f32(&encoded, w.dtype)
-    }
-
     #[cfg(feature = "cuda")]
     pub(crate) fn cuda_inner(&self) -> Result<&CudaEngineInner> {
         match &self.backend {
@@ -4838,16 +2935,6 @@ impl Engine {
             false
         }
     }
-
-    #[cfg(feature = "metal")]
-    pub(crate) fn metal_inner(&self) -> Result<&MetalEngineInner> {
-        match &self.backend {
-            EngineBackend::Metal(m) => Ok(m),
-            _ => Err(Error::Unsupported(
-                "operation requires a Metal Engine".into(),
-            )),
-        }
-    }
 }
 
 #[cfg(feature = "metal")]
@@ -4865,152 +2952,6 @@ impl MetalEngineInner {
     #[inline]
     pub(crate) fn pool(&self) -> &MetalBufferPool {
         self.ctx.pool()
-    }
-
-    pub(crate) fn register_weight_group(
-        &self,
-        group: String,
-        tensors: HashMap<String, (Arc<MetalBufferHandle>, usize, usize)>,
-    ) {
-        self.weight_groups
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(group, MetalWeightGroup { tensors });
-    }
-
-    /// Resolve a [`Tensor`] to its owning unified [`MetalBufferHandle`] and byte offset,
-    /// validating that `[offset .. offset + storage_span_bytes)` stays strictly within the backing
-    /// buffer (and weight region bounds when backed by `StorageRef::Weight`).
-    pub(crate) fn resolve_tensor(&self, tensor: &Tensor) -> Result<(Arc<MetalBufferHandle>, usize)> {
-        tensor.validate_live()?;
-        let view_off = tensor.view_byte_offset();
-        let span_bytes = tensor.storage_span_bytes()?;
-        match tensor.storage() {
-            StorageRef::Persistent(handle) => {
-                let buf = handle.metal_buf().ok_or_else(|| {
-                    Error::Config(
-                        "persistent tensor missing MetalBufferHandle backing on Metal Engine"
-                            .into(),
-                    )
-                })?;
-                let end = view_off
-                    .checked_add(span_bytes)
-                    .ok_or_else(|| Error::Schedule("Metal persistent tensor span overflow".into()))?;
-                if end > buf.allocated_bytes() {
-                    return Err(Error::Schedule(format!(
-                        "Metal persistent tensor id={} span [{view_off}..{end}) exceeds buffer capacity {} B",
-                        handle.id(),
-                        buf.allocated_bytes()
-                    )));
-                }
-                Ok((Arc::clone(buf), view_off))
-            }
-            StorageRef::Scratch {
-                arena_id,
-                byte_offset,
-                ..
-            } => {
-                let slabs = self
-                    .scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = slabs.get(arena_id).ok_or_else(|| {
-                    Error::Config(format!("missing Metal scratch slab for arena {arena_id}"))
-                })?;
-                let off = byte_offset
-                    .checked_add(view_off)
-                    .ok_or_else(|| Error::Config("Metal scratch offset overflow".into()))?;
-                let end = off
-                    .checked_add(span_bytes)
-                    .ok_or_else(|| Error::Schedule("Metal scratch span overflow".into()))?;
-                if end > buf.allocated_bytes() {
-                    return Err(Error::Schedule(format!(
-                        "Metal scratch tensor span [{off}..{end}) exceeds Metal slab capacity {} B",
-                        buf.allocated_bytes()
-                    )));
-                }
-                Ok((Arc::clone(buf), off))
-            }
-            StorageRef::Weight(ws) => {
-                let groups = self
-                    .weight_groups
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let grp = groups.get(&ws.group).ok_or_else(|| {
-                    Error::Weights(format!(
-                        "Metal weight group {:?} (tensor {:?}) is not bound on this Engine",
-                        ws.group, ws.key
-                    ))
-                })?;
-                let (buf, base_off, weight_bytes) = grp.tensors.get(&ws.key).ok_or_else(|| {
-                    Error::Weights(format!(
-                        "Metal weight tensor {:?} missing from bound group {:?}",
-                        ws.key, ws.group
-                    ))
-                })?;
-                let rel_end = view_off
-                    .checked_add(span_bytes)
-                    .ok_or_else(|| Error::Weights("Metal weight tensor span overflow".into()))?;
-                if *weight_bytes > 0 && rel_end > *weight_bytes {
-                    return Err(Error::Weights(format!(
-                        "Metal weight {:?} span [{view_off}..{rel_end}) exceeds weight region size {weight_bytes} B",
-                        ws.key
-                    )));
-                }
-                let off = base_off
-                    .checked_add(view_off)
-                    .ok_or_else(|| Error::Config("Metal weight offset overflow".into()))?;
-                let end = off
-                    .checked_add(span_bytes)
-                    .ok_or_else(|| Error::Weights("Metal weight buffer end overflow".into()))?;
-                if end > buf.allocated_bytes() {
-                    return Err(Error::Weights(format!(
-                        "Metal weight {:?} buffer span [{off}..{end}) exceeds buffer capacity {} B",
-                        ws.key,
-                        buf.allocated_bytes()
-                    )));
-                }
-                Ok((Arc::clone(buf), off))
-            }
-            StorageRef::Host(host_vec) => {
-                let mut cache = self
-                    .host_buf_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = cache.get_or_insert(host_vec, self.ctx.pool())?;
-                let end = view_off
-                    .checked_add(span_bytes)
-                    .ok_or_else(|| Error::Schedule("Metal host tensor span overflow".into()))?;
-                if end > buf.allocated_bytes() {
-                    return Err(Error::Schedule(format!(
-                        "Metal host tensor span [{view_off}..{end}) exceeds buffer capacity {} B",
-                        buf.allocated_bytes()
-                    )));
-                }
-                Ok((buf, view_off))
-            }
-        }
-    }
-
-    /// Resolve a mutable / output [`Tensor`] to its owning unified [`MetalBufferHandle`] and
-    /// byte offset, rejecting immutable `StorageRef::Host` and `StorageRef::Weight` backings
-    /// loudly so in-place ops and outputs can never silently write into a detached or read-only
-    /// buffer.
-    pub(crate) fn resolve_tensor_mut(
-        &self,
-        tensor: &Tensor,
-    ) -> Result<(Arc<MetalBufferHandle>, usize)> {
-        match tensor.storage() {
-            StorageRef::Persistent(_) | StorageRef::Scratch { .. } => self.resolve_tensor(tensor),
-            StorageRef::Host(_) => Err(Error::Config(
-                "Metal mutable/output tensor cannot be backed by immutable StorageRef::Host"
-                    .into(),
-            )),
-            StorageRef::Weight(ws) => Err(Error::Config(format!(
-                "Metal mutable/output tensor cannot overwrite immutable StorageRef::Weight ({:?})",
-                ws.key
-            ))),
-        }
     }
 }
 
@@ -5186,48 +3127,10 @@ impl CudaEngineInner {
         &self.cublas_workspace
     }
 
-    #[inline]
-    pub(crate) fn varena_device(&self) -> &Arc<varena::GpuMemoryManager> {
-        &self.varena_device
-    }
-
-    #[inline]
-    pub(crate) fn varena_upload(&self) -> Arc<VarenaUploadContext> {
-        Arc::clone(&self.varena_upload)
-    }
-
-    /// Register a `StreamedBlocks` `varena::LoopPlan` and its `plan_activated` flag so
-    /// engine-level cleanup (`release_ephemeral_buffers`, `reclaim_own_vmm_weights`,
-    /// `DenoisePlanGuard`) deactivates it cleanly.
-    pub(crate) fn register_vmm_plan(
-        &self,
-        plan: &Arc<varena::LoopPlan>,
-        activated: &Arc<AtomicBool>,
-    ) {
-        self.vmm_plans.register(plan, activated);
-        self.varena_upload.set_streaming_hint(true);
-    }
-
-    /// Deactivate all active `varena::LoopPlan`s registered on this engine and stop background
-    /// lookahead prefetching.
+    /// Stop background lookahead prefetching.
     pub(crate) fn deactivate_vmm_plans(&self) {
-        self.vmm_plans.deactivate_all_except(None);
         self.varena_upload.set_ahead_enabled(false);
         let _ = self.varena_upload.sync_copy_stream();
-    }
-
-    /// Deactivate any OTHER active `varena::LoopPlan`s registered on this same engine before
-    /// activating `keep` (prevents multi-`StreamedBlocks` models like Fibo-2 / Flux-3-Klein from
-    /// colliding on the active loop plan).
-    pub(crate) fn deactivate_other_vmm_plans(&self, keep: &Arc<varena::LoopPlan>) {
-        if self.vmm_plans.deactivate_all_except(Some(keep)) > 0 {
-            let _ = self.varena_upload.sync_copy_stream();
-        }
-    }
-
-    #[inline]
-    pub(crate) fn runtime(&self) -> &Mutex<CudaBlockGraphRuntime> {
-        &self.runtime
     }
 
     /// Lock-free async D2D copy on `compute_stream` (safe during CUDA Graph capture!).
@@ -5262,12 +3165,6 @@ impl CudaEngineInner {
         )
     }
 
-    /// Lock-free async byte-fill (`cuMemsetD8Async`) on `compute_stream` (safe during capture!).
-    pub(crate) fn memset_d8_async(&self, dst: CuDevicePtr, value: u8, bytes: usize) -> Result<()> {
-        self.driver
-            .memset_d8_on_stream(dst, value, bytes, self.compute_stream)
-    }
-
     /// Synchronize `compute_stream` directly through `CudaDriver` (no runtime mutex needed)
     /// and release transient per-kernel conv2d scratch leases once the stream drains.
     pub(crate) fn sync_compute_stream(&self) -> Result<()> {
@@ -5287,16 +3184,6 @@ impl CudaEngineInner {
         Ok(())
     }
 
-    /// Install an already-acquired active-use lease for `arena_id` (continuous lease handoff
-    /// from `VmmScratchSlab::acquire_use` + `ensure_mapped`).
-    fn install_scratch_lease(&self, arena_id: u64, guard: varena::ScratchUseGuard) {
-        let mut leases = self
-            .active_scratch_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        leases.entry(arena_id).or_insert(guard);
-    }
-
     /// Install an already-acquired active-use lease for a VMM conv2d scratch slab keyed by its
     /// invariant base VA (bounded O(1), deduplicated across repeated conv launches).
     fn install_conv_lease(&self, va: u64, guard: varena::ScratchUseGuard) {
@@ -5305,30 +3192,6 @@ impl CudaEngineInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         leases.entry(va).or_insert(guard);
-    }
-
-    /// Ensure an active-use lease is held for `arena_id` when backed by a `VmmScratchSlab`.
-    fn ensure_scratch_lease(&self, arena_id: u64, slab: &CudaScratchSlab) {
-        if self
-            .active_scratch_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&arena_id)
-        {
-            return;
-        }
-        if let Some(guard) = slab.acquire_use() {
-            self.install_scratch_lease(arena_id, guard);
-        }
-    }
-
-    fn release_scratch_lease(&self, arena_id: u64) {
-        let removed = self
-            .active_scratch_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&arena_id);
-        drop(removed);
     }
 
     fn clear_active_scratch_leases(&self) {
@@ -5359,153 +3222,6 @@ impl CudaEngineInner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
-    }
-
-    pub(crate) fn register_weight_region(&self, group: String, region: Arc<BoundBlockRegion>) {
-        let mut map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(group, region);
-    }
-
-    /// Resolve a `Tensor` to its CUDA device virtual address (including `view_byte_offset()`),
-    /// validating that `[offset .. offset + storage_span_bytes)` stays strictly within the backing
-    /// `DeviceBuf` / scratch slab / `varena::Region`.
-    pub(crate) fn resolve_va(&self, tensor: &Tensor) -> Result<CuDevicePtr> {
-        tensor.validate_live()?;
-        let view_off = tensor.view_byte_offset();
-        let span_bytes = tensor.storage_span_bytes()?;
-        match tensor.storage() {
-            StorageRef::Scratch {
-                arena_id,
-                byte_offset,
-                ..
-            } => {
-                let slabs = self.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                let slab = slabs.get(arena_id).ok_or_else(|| {
-                    Error::Schedule(format!(
-                        "scratch arena {arena_id} has no CUDA slab backing on this Engine"
-                    ))
-                })?;
-                let start = byte_offset
-                    .checked_add(view_off)
-                    .ok_or_else(|| Error::Schedule("scratch byte offset overflow".into()))?;
-                let end = start
-                    .checked_add(span_bytes)
-                    .ok_or_else(|| Error::Schedule("scratch byte span overflow".into()))?;
-                if end > slab.bytes() {
-                    return Err(Error::Schedule(format!(
-                        "scratch tensor span [{start}..{end}) exceeds CUDA slab capacity {} B",
-                        slab.bytes()
-                    )));
-                }
-                slab.ptr_at(start)
-            }
-            StorageRef::Persistent(handle) => {
-                let buf = handle.cuda_buf().ok_or_else(|| {
-                    Error::Schedule(format!(
-                        "persistent tensor id={} has no CUDA DeviceBuf backing",
-                        handle.id()
-                    ))
-                })?;
-                let end = view_off
-                    .checked_add(span_bytes)
-                    .ok_or_else(|| Error::Schedule("persistent tensor span overflow".into()))?;
-                if end > buf.bytes() {
-                    return Err(Error::Schedule(format!(
-                        "persistent tensor id={} span [{view_off}..{end}) exceeds DeviceBuf size {} B",
-                        handle.id(),
-                        buf.bytes()
-                    )));
-                }
-                buf.ptr_at(view_off)
-            }
-            StorageRef::Weight(slice) => {
-                if let Some(overlay) = self.active_baked_overlay(&slice.group) {
-                    self.ensure_baked_overlay_pinned(&slice.group, &overlay)?;
-                    let base = overlay.tensor_va(&slice.key)?;
-                    let rel = base.checked_sub(overlay.stable_va()).ok_or_else(|| {
-                        Error::Weights(format!(
-                            "weight {:?} VA {base:#x} precedes baked overlay base {:#x}",
-                            slice.key,
-                            overlay.stable_va()
-                        ))
-                    })?;
-                    let is_quantized = overlay
-                        .tensor_lane(&slice.key)
-                        .and_then(crate::kernels::QuantLane::scheme_name)
-                        .is_some();
-                    let phys_bytes = overlay.tensor_primary_bytes(&slice.key);
-                    let region_cap = overlay.layout.aligned_bytes.max(256);
-                    validate_weight_region_span(
-                        &slice.key,
-                        &slice.group,
-                        rel,
-                        view_off,
-                        span_bytes,
-                        is_quantized,
-                        phys_bytes,
-                        region_cap,
-                    )?;
-                    return Ok(base + view_off as u64);
-                }
-                let region = {
-                    let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
-                    Arc::clone(map.get(&slice.group).ok_or_else(|| {
-                        Error::Weights(format!(
-                            "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
-                            slice.group, slice.key
-                        ))
-                    })?)
-                };
-                self.ensure_weight_region_pinned(&slice.group, &region)?;
-                let base = region.tensor_va(&slice.key)?;
-                let rel = base.checked_sub(region.stable_va).ok_or_else(|| {
-                    Error::Weights(format!(
-                        "weight {:?} VA {base:#x} precedes region base {:#x}",
-                        slice.key, region.stable_va
-                    ))
-                })?;
-                let is_quantized = region
-                    .tensor_lane(&slice.key)
-                    .and_then(crate::kernels::QuantLane::scheme_name)
-                    .is_some();
-                let phys_bytes = region.tensor_primary_bytes(&slice.key);
-                let region_cap = region.layout.aligned_bytes.max(256);
-                validate_weight_region_span(
-                    &slice.key,
-                    &slice.group,
-                    rel,
-                    view_off,
-                    span_bytes,
-                    is_quantized,
-                    phys_bytes,
-                    region_cap,
-                )?;
-                Ok(base + view_off as u64)
-            }
-            StorageRef::Host(_) => Err(Error::Config(
-                "cannot pass a Host-only Tensor directly to a CUDA kernel; upload with ctx.from_host_bf16 / ctx.from_host_f32 first"
-                    .into(),
-            )),
-        }
-    }
-
-    /// Resolve a named encoded part (e.g. `"scale"`, `"wscales"`, `"down"`, `"up"`) of a bound weight.
-    pub(crate) fn resolve_weight_part_va(&self, w: &WeightTensor, role: &str) -> Result<CuDevicePtr> {
-        if let Some(overlay) = self.active_baked_overlay(&w.group) {
-            self.ensure_baked_overlay_pinned(&w.group, &overlay)?;
-            return overlay.tensor_part_va(&w.key, role);
-        }
-        let region = {
-            let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(map.get(&w.group).ok_or_else(|| {
-                Error::Weights(format!(
-                    "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
-                    w.group, w.key
-                ))
-            })?)
-        };
-        self.ensure_weight_region_pinned(&w.group, &region)?;
-        region.tensor_part_va(&w.key, role)
     }
 
     /// Guarantee `region` is physically mapped & pinned on `compute_stream` before returning its VA
@@ -5663,158 +3379,6 @@ impl CudaEngineInner {
         Ok(())
     }
 
-    /// Query the stored shape of a named encoded part (e.g. SVDQ `"down"` `[rank, K]`) on a bound weight.
-    pub(crate) fn resolve_weight_part_shape(&self, w: &WeightTensor, role: &str) -> Result<Vec<u64>> {
-        let (_, shape, _) = self.resolve_weight_part_meta(w, role)?;
-        Ok(shape)
-    }
-
-    /// Query the stored `(dtype, shape, byte_length)` of a named encoded part on a bound weight.
-    pub(crate) fn resolve_weight_part_meta(
-        &self,
-        w: &WeightTensor,
-        role: &str,
-    ) -> Result<(String, Vec<u64>, u64)> {
-        let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
-        let region = map.get(&w.group).ok_or_else(|| {
-            Error::Weights(format!(
-                "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
-                w.group, w.key
-            ))
-        })?;
-        let tensor = region
-            .layout
-            .tensors
-            .iter()
-            .find(|t| t.key == w.key)
-            .ok_or_else(|| {
-                Error::Weights(format!(
-                    "weight {:?} not found in region {:?}",
-                    w.key, w.group
-                ))
-            })?;
-        let part = tensor
-            .parts
-            .iter()
-            .find(|p| p.role == role)
-            .ok_or_else(|| {
-                Error::Weights(format!(
-                    "weight {:?} missing encoded part role {role:?} in region {:?}",
-                    w.key, w.group
-                ))
-            })?;
-        Ok((part.dtype.clone(), part.shape.clone(), part.length))
-    }
-
-    fn ensure_conv_slab_arc(
-        &self,
-        slot_lock: &Mutex<Option<Arc<CudaScratchSlab>>>,
-        min_bytes: usize,
-        is_capturing: bool,
-        name: &str,
-    ) -> Result<(Arc<CudaScratchSlab>, Option<varena::ScratchUseGuard>)> {
-        let existing = slot_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let floor = if self.vram_budget_bytes >= 16 * 1024 * 1024 * 1024 {
-            64 * 1024 * 1024
-        } else {
-            16 * 1024 * 1024
-        };
-        let cap = min_bytes.max(floor);
-
-        if let Some(ref slab) = existing {
-            if let CudaScratchSlab::Vmm(vmm) = slab.as_ref() {
-                // Acquire active-use lease BEFORE checking `bytes()` or growing so Rung 3 cannot
-                // tail-trim the conv slab between check/growth and kernel launch.
-                let lease = vmm.acquire_use();
-                if vmm.bytes() >= min_bytes {
-                    return Ok((Arc::clone(slab), Some(lease)));
-                }
-                if is_capturing {
-                    return Err(Error::Schedule(format!(
-                        "Conv2d {name} scratch growth ({min_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
-                    )));
-                }
-                let _protect = self.varena_owner.protect_reclaim();
-                let target = cap.max(vmm.high_water_mapped_bytes());
-                // Grow strictly OFF-LOCK so `varena::reclaim()` can never deadlock!
-                if vmm.ensure_mapped(target)? {
-                    return Ok((Arc::clone(slab), Some(lease)));
-                }
-                drop(lease);
-            } else if slab.bytes() >= min_bytes {
-                return Ok((Arc::clone(slab), None));
-            }
-            if is_capturing {
-                return Err(Error::Schedule(format!(
-                    "Conv2d {name} scratch growth ({min_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
-                )));
-            }
-            let _protect = self.varena_owner.protect_reclaim();
-            // Exceeded virtual reservation or raw fallback growth: sync, drop dead buffer before
-            // allocating replacement (never holding 2x VRAM), and bump generation.
-            self.sync_compute_stream()?;
-            {
-                let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = None;
-            }
-            drop(existing);
-            self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-            let fresh = Arc::new(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
-                Arc::clone(&self.driver),
-                self.device,
-                cap,
-                self.compute_stream,
-            )?));
-            *slot_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&fresh));
-            return Ok((fresh, None));
-        }
-
-        if is_capturing {
-            return Err(Error::Schedule(format!(
-                "Conv2d {name} scratch growth ({min_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
-            )));
-        }
-        let _protect = self.varena_owner.protect_reclaim();
-        if self.vmm_scratch_supported
-            && cap <= self.vmm_scratch_reserve_bytes
-            && let Ok(vmm) = VmmScratchSlab::reserve_on_stream(
-                Arc::clone(&self.driver),
-                self.device,
-                self.context,
-                self.vmm_scratch_reserve_bytes,
-                self.compute_stream.as_u64(),
-            )
-        {
-            let lease = vmm.acquire_use();
-            if vmm.ensure_mapped(cap)? {
-                let fresh = Arc::new(CudaScratchSlab::Vmm(vmm));
-                let installed = {
-                    let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    Arc::clone(guard.get_or_insert_with(|| Arc::clone(&fresh)))
-                };
-                let out_lease = if Arc::ptr_eq(&installed, &fresh) {
-                    Some(lease)
-                } else {
-                    drop(lease);
-                    installed.acquire_use()
-                };
-                return Ok((installed, out_lease));
-            }
-        }
-        let fresh = Arc::new(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
-            Arc::clone(&self.driver),
-            self.device,
-            cap,
-            self.compute_stream,
-        )?));
-        let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let installed = guard.get_or_insert_with(|| Arc::clone(&fresh));
-        Ok((Arc::clone(installed), None))
-    }
-
     /// Remap any previously unmapped VMM conv scratch slabs (`conv_im2col_buf`, `conv_out_buf`)
     /// back to their high-water physical size at their exact preserved VAs before replaying a
     /// captured `CUgraphExec`, holding active-use leases continuously across remap and launch.
@@ -5851,196 +3415,6 @@ impl CudaEngineInner {
         Ok(())
     }
 
-    /// Ensure cached `im2col` & `conv_out` scratch buffers exist for `StrassenConvVaeOps::conv2d_bf16`.
-    ///
-    /// Rejects buffer growth during CUDA graph capture and preserves exact VAs when backed by
-    /// [`VmmScratchSlab`]; falls back to synchronizing `compute_stream` + bumping
-    /// `conv_scratch_generation` before replacing any raw `DeviceBuf`.
-    pub(crate) fn with_conv2d_scratch<R>(
-        &self,
-        min_im2col_bytes: usize,
-        min_out_bytes: usize,
-        is_capturing: bool,
-        f: impl FnOnce(&CudaScratchSlab, &CudaScratchSlab) -> Result<R>,
-    ) -> Result<R> {
-        if is_capturing {
-            if self.conv_slabs_unmapped.load(Ordering::Acquire) {
-                return Err(Error::Schedule(
-                    "Conv2d VMM scratch slabs are unmapped during CUDA graph capture; rematerialize before capture"
-                        .into(),
-                ));
-            }
-        } else {
-            self.ensure_conv_scratch_rematerialized()?;
-        }
-        let (im2col, im2col_lease) =
-            self.ensure_conv_slab_arc(&self.conv_im2col_buf, min_im2col_bytes, is_capturing, "im2col")?;
-        let (out_b, out_lease) =
-            self.ensure_conv_slab_arc(&self.conv_out_buf, min_out_bytes, is_capturing, "output")?;
-        // Hand the continuously-held leases straight into `active_conv_leases` until
-        // `sync_compute_stream()` drains `compute_stream` (`var-044`).
-        if let Some(g) = im2col_lease {
-            self.install_conv_lease(im2col.ptr(), g);
-        }
-        if let Some(g) = out_lease {
-            self.install_conv_lease(out_b.ptr(), g);
-        }
-        f(im2col.as_ref(), out_b.as_ref())
-    }
-
-    /// Fetch or lazily cache a pre-transposed BF16 `OHWI` (`[C_out, kH, kW, C_in]`) copy of an
-    /// `OIHW` Conv2d weight so repeated cuDNN 9 NHWC convolutions avoid per-call weight transposes
-    /// and scratch allocations. Returns `Ok(None)` when `is_capturing` and not yet warmed up.
-    pub(crate) fn get_or_transpose_conv2d_ohwi_bf16(
-        &self,
-        w_va: CuDevicePtr,
-        c_out: usize,
-        c_in: usize,
-        kh: usize,
-        kw: usize,
-        is_capturing: bool,
-    ) -> Result<Option<Arc<DeviceBuf>>> {
-        let key = (w_va, c_out, c_in, kh, kw);
-        {
-            let map = self
-                .conv_ohwi_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(buf) = map.get(&key) {
-                return Ok(Some(Arc::clone(buf)));
-            }
-        }
-        if is_capturing {
-            return Ok(None);
-        }
-        let Some(conv_ops) = self.conv_vae_ops() else {
-            return Ok(None);
-        };
-        let bytes = c_out
-            .checked_mul(c_in)
-            .and_then(|v| v.checked_mul(kh))
-            .and_then(|v| v.checked_mul(kw))
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(|| Error::Config("Conv2d OHWI weight cache size overflow".into()))?;
-        let _protect = self.varena_owner.protect_reclaim();
-        let buf = Arc::new(DeviceBuf::alloc_on_stream(
-            Arc::clone(&self.driver),
-            self.device,
-            bytes.max(256),
-            self.compute_stream,
-        )?);
-        conv_ops.nchw_to_nhwc_bf16(
-            w_va,
-            buf.ptr(),
-            c_out,
-            c_in,
-            kh * kw,
-            self.compute_stream,
-        )?;
-        let mut map = self
-            .conv_ohwi_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.insert(key, Arc::clone(&buf));
-        Ok(Some(buf))
-    }
-
-    /// Fetch or lazily upload a cached FP32 `[out_len, in_len]` 1D Keys bicubic weight matrix
-    /// for GPU separable `interpolate_2d_bicubic` (`cuBLASLt` `linear_f32`).
-    /// Returns `Ok(None)` if `is_capturing` and not yet warmed up.
-    pub(crate) fn get_or_upload_bicubic_weights_f32(
-        &self,
-        in_len: usize,
-        out_len: usize,
-        align_corners: bool,
-        is_capturing: bool,
-        build_weights: impl FnOnce() -> Vec<f32>,
-    ) -> Result<Option<Arc<DeviceBuf>>> {
-        let key = (in_len, out_len, align_corners);
-        {
-            let map = self
-                .bicubic_weights_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(buf) = map.get(&key) {
-                return Ok(Some(Arc::clone(buf)));
-            }
-        }
-        if is_capturing {
-            return Ok(None);
-        }
-        let _protect = self.varena_owner.protect_reclaim();
-        let weights = build_weights();
-        let bytes = encode_f32_to_bytes(&weights, DType::F32)?;
-        let buf = Arc::new(DeviceBuf::alloc_on_stream(
-            Arc::clone(&self.driver),
-            self.device,
-            bytes.len().max(256),
-            self.compute_stream,
-        )?);
-        buf.upload_sync(&bytes, self.compute_stream)?;
-        let mut map = self
-            .bicubic_weights_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.insert(key, Arc::clone(&buf));
-        Ok(Some(buf))
-    }
-
-    /// Fetch or upload BF16 GPU `(down_A, up_B)` buffers for a runtime LoRA delta.
-    pub(crate) fn get_or_upload_lora_bf16(
-        &self,
-        cache_key: &str,
-        down_f32: &[f32],
-        up_f32: &[f32],
-        is_capturing: bool,
-    ) -> Result<(Arc<DeviceBuf>, Arc<DeviceBuf>)> {
-        {
-            let map = self.lora_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pair) = map.get(cache_key) {
-                return Ok((Arc::clone(&pair.0), Arc::clone(&pair.1)));
-            }
-        }
-        if is_capturing {
-            return Err(Error::Schedule(format!(
-                "runtime LoRA {cache_key:?} was not warmed up prior to CUDA graph capture"
-            )));
-        }
-        let _protect = self.varena_owner.protect_reclaim();
-        let down_bytes = encode_f32_to_bytes(down_f32, DType::Bf16)?;
-        let up_bytes = encode_f32_to_bytes(up_f32, DType::Bf16)?;
-        let down_buf = DeviceBuf::alloc_on_stream(
-            Arc::clone(&self.driver),
-            self.device,
-            down_bytes.len().max(256),
-            self.compute_stream,
-        )?;
-        let up_buf = DeviceBuf::alloc_on_stream(
-            Arc::clone(&self.driver),
-            self.device,
-            up_bytes.len().max(256),
-            self.compute_stream,
-        )?;
-        down_buf.upload_sync(&down_bytes, self.compute_stream)?;
-        up_buf.upload_sync(&up_bytes, self.compute_stream)?;
-        let pair = (Arc::new(down_buf), Arc::new(up_buf));
-        let mut map = self.lora_cache.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(cache_key.to_owned(), (Arc::clone(&pair.0), Arc::clone(&pair.1)));
-        Ok(pair)
-    }
-
-    /// Effective denoising step count used for [`choose_lora_execution_mode`] decisions
-    /// ([`DEFAULT_LORA_EXECUTION_STEPS`] when unspecified).
-    #[inline]
-    pub(crate) fn planned_denoise_steps(&self) -> usize {
-        let raw = self.planned_denoise_steps.load(Ordering::Acquire);
-        if raw == 0 {
-            DEFAULT_LORA_EXECUTION_STEPS
-        } else {
-            raw
-        }
-    }
-
     /// Update the planned denoising step count (`0` = unspecified ->
     /// [`DEFAULT_LORA_EXECUTION_STEPS`]). Clears negative overlay caches whenever the step count
     /// changes and drops stale overlays if the quantized `EagerBake` threshold (`steps >= 4`) is
@@ -6066,22 +3440,6 @@ impl CudaEngineInner {
                 let _ = self.reset_baked_block_overlays(0);
             }
         }
-    }
-
-    /// Synchronize `self.active_baked_fp` against `loras`, dropping stale copy-on-write
-    /// `BakedBlockOverlay` regions and invalidating any captured `CUgraphExec`s pointing to old
-    /// weight VAs whenever a LoRA is attached, switched, or detached.
-    ///
-    /// Hot path (unchanged `LoraSet` fingerprint): single atomic `Acquire` load (~1 ns).
-    pub(crate) fn sync_active_lora_fingerprint(&self, loras: &LoraSet, is_capturing: bool) {
-        let fp = active_lora_overlay_fingerprint(loras);
-        if self.active_baked_fp.load(Ordering::Acquire) == fp {
-            return;
-        }
-        if is_capturing {
-            return;
-        }
-        let _ = self.reset_baked_block_overlays(fp);
     }
 
     /// Drop every active `BakedBlockOverlay` (immediately releasing 100% of their physical VRAM
@@ -6162,773 +3520,6 @@ impl CudaEngineInner {
             .cloned()
     }
 
-    /// Whether tensor `key` in `group` was baked for `(lane, loras.fingerprint())` inside the
-    /// active copy-on-write `BakedBlockOverlay`.
-    pub(crate) fn is_tensor_baked_in_group(
-        &self,
-        group: &str,
-        key: &str,
-        lane: QuantLane,
-        loras: &LoraSet,
-    ) -> bool {
-        let fp = active_lora_overlay_fingerprint(loras);
-        if fp == 0 || self.active_baked_fp.load(Ordering::Acquire) != fp {
-            return false;
-        }
-        let overlays = self
-            .baked_block_overlays
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        overlays
-            .get(group)
-            .is_some_and(|o| o.lora_fingerprint == fp && o.is_tensor_baked(key, lane))
-    }
-
-    /// Return the active `varena::Region` for `group`: the copy-on-write `BakedBlockOverlay`
-    /// region when active for the current LoRA fingerprint, else the immutable base `Region`.
-    pub(crate) fn effective_region_for_group(
-        &self,
-        group: &str,
-        base: &Arc<BoundBlockRegion>,
-    ) -> Option<Arc<varena::Region>> {
-        if let Some(overlay) = self.active_baked_overlay(group) {
-            return Some(Arc::clone(&overlay.region));
-        }
-        base.varena_region()
-    }
-
-    /// Check whether `group`'s effective region (active LoRA overlay or `base`) is already GPU-resident.
-    pub(crate) fn is_group_region_resident(&self, group: &str, base: &Arc<BoundBlockRegion>, loras: &LoraSet) -> bool {
-        let fp = active_lora_overlay_fingerprint(loras);
-        if fp == 0 { return base.holds_contents(); }
-        if self.active_baked_fp.load(Ordering::Acquire) != fp { return false; }
-        if let Some(overlay) = self.active_baked_overlay(group) {
-            return overlay.lora_fingerprint == fp && overlay.region.holds_contents() && !overlay.is_unbacked_evicted();
-        }
-        self.baked_block_no_targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(group.to_owned(), fp))
-            && base.holds_contents()
-    }
-
-    /// Whether any group in `groups` currently has a live `BakedBlockOverlay` for `loras`.
-    pub(crate) fn has_any_baked_overlay_for_groups(
-        &self,
-        groups: &[String],
-        loras: &LoraSet,
-    ) -> bool {
-        let fp = active_lora_overlay_fingerprint(loras);
-        if fp == 0 || self.active_baked_fp.load(Ordering::Acquire) != fp {
-            return false;
-        }
-        let overlays = self
-            .baked_block_overlays
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        groups
-            .iter()
-            .any(|g| overlays.get(g).is_some_and(|o| o.lora_fingerprint == fp))
-    }
-
-    /// Opportunistically prefetch the active region (baked overlay if present, else base) for
-    /// `group` on `stream` outside CUDA graph capture.
-    pub(crate) fn try_prefetch_group_pin(
-        &self,
-        group: &str,
-        base: &Arc<BoundBlockRegion>,
-        stream: StreamHandle,
-    ) -> Result<Option<ActiveWeightPin>> {
-        if let Some(overlay) = self.active_baked_overlay(group) {
-            if overlay.region.holds_contents() || overlay.is_unbacked_evicted() {
-                return Ok(None);
-            }
-            return overlay.try_prefetch_pin(stream);
-        }
-        if base.holds_contents() {
-            return Ok(None);
-        }
-        Ok(base.try_prefetch_pin(stream)?.map(ActiveWeightPin::from_base))
-    }
-
-    /// Evict any active `BakedBlockOverlay` for `group`, returning physical VRAM bytes released.
-    pub(crate) fn evict_group_overlay(&self, group: &str) -> usize {
-        if let Some(overlay) = self.active_baked_overlay(group) {
-            return self
-                .varena_device
-                .reclaim_regions_on_stream(
-                    &[overlay.region.id()],
-                    true,
-                    self.compute_stream.as_u64(),
-                )
-                .unwrap_or(0);
-        }
-        0
-    }
-
-    /// Ensure a copy-on-write `BakedBlockOverlay` exists and is resident/auto-pinned for `group`
-    /// when `loras` has EagerBake-eligible quantized targets in `group`.
-    ///
-    /// Called at the entry of `nn::Linear` BEFORE resolving `bias`, `prologue`, or weight VAs so
-    /// every tensor pointer inside `group` resolves coherently to the baked overlay after the
-    /// shadowed base region is evicted (`0 B` net extra VRAM).
-    pub(crate) fn ensure_block_overlay_for_group(
-        &self,
-        group: &str,
-        loras: &LoraSet,
-        policy: &QuantPolicy,
-        arch: SmArch,
-        is_capturing: bool,
-    ) -> Result<Option<Arc<BakedBlockOverlay>>> {
-        self.sync_active_lora_fingerprint(loras, is_capturing);
-        let fp = active_lora_overlay_fingerprint(loras);
-        if fp == 0 {
-            return Ok(None);
-        }
-        let base = {
-            let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(group).cloned()
-        };
-        let Some(base) = base else {
-            return Ok(None);
-        };
-        let Some((overlay, pin_opt)) = self.get_or_bake_block_overlay_inner(
-            group,
-            &base,
-            loras,
-            policy,
-            arch,
-            is_capturing,
-            false,
-        )?
-        else {
-            return Ok(None);
-        };
-        if let Some(pin) = pin_opt {
-            let prev = {
-                let mut pins = self
-                    .auto_pinned_regions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                pins.insert(group.to_owned(), pin)
-            };
-            drop(prev);
-        }
-        Ok(Some(overlay))
-    }
-
-    /// Pin `group` for execution on `compute_stream`, lazily baking a copy-on-write
-    /// `BakedBlockOverlay` `varena::Region` and immediately evicting the shadowed base
-    /// `varena::Region`'s GPU physical pages (`1-for-1` swap -> `~0 B` net extra VRAM) whenever
-    /// `loras` targets quantizable layers in `group`.
-    pub(crate) fn acquire_group_pin_with_cow_bake(
-        &self,
-        group: &str,
-        base: &Arc<BoundBlockRegion>,
-        loras: &LoraSet,
-        policy: &QuantPolicy,
-        arch: SmArch,
-        is_capturing: bool,
-    ) -> Result<ActiveWeightPin> {
-        self.sync_active_lora_fingerprint(loras, is_capturing);
-        let fp = active_lora_overlay_fingerprint(loras);
-        if fp == 0 {
-            return Ok(ActiveWeightPin::from_base(base.acquire_pin(self.compute_stream)?));
-        }
-        if let Some((overlay, pin_opt)) = self.get_or_bake_block_overlay_inner(
-            group,
-            base,
-            loras,
-            policy,
-            arch,
-            is_capturing,
-            true,
-        )? {
-            if let Some(pin) = pin_opt {
-                return Ok(pin);
-            }
-            return overlay.acquire_pin(self.compute_stream);
-        }
-        Ok(ActiveWeightPin::from_base(base.acquire_pin(self.compute_stream)?))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn get_or_bake_block_overlay_inner(
-        &self,
-        group: &str,
-        base: &Arc<BoundBlockRegion>,
-        loras: &LoraSet,
-        policy: &QuantPolicy,
-        arch: SmArch,
-        is_capturing: bool,
-        want_pin: bool,
-    ) -> Result<Option<(Arc<BakedBlockOverlay>, Option<ActiveWeightPin>)>> {
-        let fp = active_lora_overlay_fingerprint(loras);
-        if fp == 0 {
-            return Ok(None);
-        }
-        // Fast hit check.
-        let existing = {
-            let overlays = self
-                .baked_block_overlays
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            overlays
-                .get(group)
-                .filter(|o| o.lora_fingerprint == fp)
-                .cloned()
-        };
-        if let Some(overlay) = existing {
-            if !overlay.is_unbacked_evicted() {
-                if want_pin {
-                    let pin = overlay.acquire_pin(self.compute_stream)?;
-                    return Ok(Some((overlay, Some(pin))));
-                }
-                return Ok(Some((overlay, None)));
-            }
-            // Ultra-low-host-RAM edge case: overlay was evicted without host backing. Re-bake
-            // directly into the EXACT SAME `overlay.region` VA so captured graphs remain valid!
-            if is_capturing {
-                return Ok(None);
-            }
-            let support = self.ops.quant_bake_support(true);
-            let steps = self.planned_denoise_steps();
-            let targets =
-                select_baked_overlay_targets(&base.layout, loras, policy, arch, steps, support)?;
-            if targets.is_empty() {
-                return Ok(None);
-            }
-            let Some(pin) = self.bake_block_overlay_into_region(
-                base,
-                &overlay.region,
-                &overlay.host_state,
-                fp,
-                loras,
-                &targets,
-            )?
-            else {
-                return Ok(None);
-            };
-            return Ok(Some((overlay, Some(pin))));
-        }
-
-        // Negative-cache fast path for groups with zero EagerBake targets.
-        {
-            let no_targets = self
-                .baked_block_no_targets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if no_targets.contains(&(group.to_owned(), fp)) {
-                return Ok(None);
-            }
-        }
-        if is_capturing {
-            return Ok(None);
-        }
-
-        let support = self.ops.quant_bake_support(true);
-        let steps = self.planned_denoise_steps();
-        let targets =
-            select_baked_overlay_targets(&base.layout, loras, policy, arch, steps, support)?;
-        if targets.is_empty() {
-            self.baked_block_no_targets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((group.to_owned(), fp));
-            return Ok(None);
-        }
-
-        let alloc_len = usize::try_from(base.layout.aligned_bytes)
-            .map_err(|_| {
-                Error::Weights(format!(
-                    "baked overlay {group:?} size {} exceeds usize",
-                    base.layout.aligned_bytes
-                ))
-            })?
-            .max(256);
-        let is_pinned_shared = base.layout.kind == BlockGroupKind::PinnedShared;
-        let host_state = Arc::new(BakedOverlayHostState::new());
-        let source = Arc::new(BakedOverlaySource {
-            upload: Arc::clone(&self.varena_upload),
-            driver: Arc::clone(&self.driver),
-            context: self.context,
-            copy_stream: self.copy_stream,
-            state: Arc::clone(&host_state),
-            alloc_len,
-        });
-        let set_name = if is_pinned_shared {
-            "pinned_baked"
-        } else {
-            "denoise_baked"
-        };
-        let baked_region = match self
-            .varena_device
-            .weight_region(alloc_len, source, Some(set_name), None)
-        {
-            Ok(r) => r,
-            Err(
-                varena::Error::OutOfMemory { .. }
-                | varena::Error::Exhausted { .. }
-                | varena::Error::InsufficientPhysicalVram { .. },
-            ) => return Ok(None),
-            Err(err) => return Err(map_varena_err(err)),
-        };
-        if is_pinned_shared {
-            baked_region.set_high(true);
-        }
-
-        let Some(pin) = self.bake_block_overlay_into_region(
-            base,
-            &baked_region,
-            &host_state,
-            fp,
-            loras,
-            &targets,
-        )?
-        else {
-            return Ok(None);
-        };
-
-        let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
-            BakedBlockOverlay::build_maps(&base.layout);
-        let baked_tensors: HashSet<(String, QuantLane)> = targets
-            .iter()
-            .map(|t| (t.key.clone(), t.lane))
-            .collect();
-        let overlay = Arc::new(BakedBlockOverlay {
-            group: group.to_owned(),
-            lora_fingerprint: fp,
-            layout: base.layout.clone(),
-            region: baked_region,
-            baked_tensors,
-            host_state,
-            tensor_offsets,
-            tensor_part_offsets,
-            tensor_lanes,
-            is_pinned_shared,
-            alloc_len,
-        });
-        self.baked_block_overlays
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(group.to_owned(), Arc::clone(&overlay));
-        Ok(Some((overlay, Some(pin))))
-    }
-
-    /// Populate `baked_region` directly on GPU from immutable `base`, bake every validated
-    /// quantized LoRA target in-place inside `baked_region`, sync `compute_stream`, and
-    /// immediately evict `base`'s physical VRAM pages (`1-for-1` swap -> `~0 B` net extra VRAM).
-    fn bake_block_overlay_into_region(
-        &self,
-        base: &Arc<BoundBlockRegion>,
-        baked_region: &Arc<varena::Region>,
-        host_state: &Arc<BakedOverlayHostState>,
-        lora_fingerprint: u64,
-        loras: &LoraSet,
-        targets: &[BakedTensorTargetSpec],
-    ) -> Result<Option<ActiveWeightPin>> {
-        /// Cap for the reusable FP32 delta scratch buffer (`64 MiB`); larger matrices are baked
-        /// in 16-row-aligned strips reusing this single scratch allocation across strips/targets.
-        const DELTA_SCRATCH_CAP_BYTES: usize = 64 * 1024 * 1024;
-        /// 256-byte (`64 * sizeof(f32)`) alignment for packed `up`/`down` slices in the upload buf.
-        const PACK_ALIGN_F32: usize = 64;
-        #[inline]
-        fn align_f32(elems: usize) -> Option<usize> {
-            elems
-                .checked_add(PACK_ALIGN_F32 - 1)
-                .map(|v| v & !(PACK_ALIGN_F32 - 1))
-        }
-        struct PreparedBakeTarget<'a> {
-            target: &'a BakedTensorTargetSpec,
-            n_i32: i32,
-            k_i32: i32,
-            total_rank: usize,
-            total_rank_i32: i32,
-            up_elem_offset: usize,
-            down_elem_offset: usize,
-            scale2_offset: Option<u64>,
-        }
-
-        let alloc_len = baked_region.len();
-        // 1. Pin immutable base region so its physical pages cannot be evicted while we read them.
-        let base_pin = base.acquire_pin(self.compute_stream)?;
-
-        // 2. Map & pin destination `varena::Region` (triggers `varena`'s unified Belady reclaim +
-        //    lazy `capture_before_evict` automatically on 12-24 GiB consumer GPUs!).
-        host_state
-            .initial_gpu_populate
-            .store(true, Ordering::Release);
-        let baked_pin = match use_region_on(baked_region, self.compute_stream) {
-            Ok(p) => p,
-            Err(err) if err.is_oom() => {
-                host_state
-                    .initial_gpu_populate
-                    .store(false, Ordering::Release);
-                return Ok(None);
-            }
-            Err(err) => {
-                host_state
-                    .initial_gpu_populate
-                    .store(false, Ordering::Release);
-                return Err(err);
-            }
-        };
-
-        let abort_overlay = |baked_pin: varena::Pin| {
-            let _ = self.sync_compute_stream();
-            host_state.unbacked_evicted.store(true, Ordering::Release);
-            baked_region.set_evict_capture_needed(false);
-            release_pin_fenced(baked_pin, self.compute_stream);
-            let _ = baked_region.evict_idle(true);
-        };
-
-        let bake_res: Result<Option<()>> = (|| {
-            // 3. Copy the full base region verbatim via single GPU D2D memcpy (~0.2 ms at 1.8 TB/s),
-            //    preserving every norm, bias, BF16 linear, and untouched slice identically.
-            self.driver.dtod_on_stream(
-                baked_region.ptr(),
-                base.stable_va,
-                alloc_len,
-                self.compute_stream,
-            )?;
-
-            // 4a. Validate targets and lay out all scaled `up[n, r]` and `down[r, k]` slices for
-            //     this block into one 256-byte-aligned host FP32 buffer while the D2D copy runs.
-            let mut target_deltas = Vec::with_capacity(targets.len());
-            let mut total_packed_elems = 0usize;
-            let mut max_target_delta_bytes = 0usize;
-            for target in targets {
-                let deltas = loras.unbaked_deltas_for(&target.lora_target);
-                if deltas.is_empty() {
-                    continue;
-                }
-                let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
-                if total_rank == 0 {
-                    continue;
-                }
-                let n = target.n;
-                let k = target.k;
-                let n_i32 = i32::try_from(n)
-                    .map_err(|_| Error::Config(format!("quantized bake n={n} exceeds i32::MAX")))?;
-                let k_i32 = i32::try_from(k)
-                    .map_err(|_| Error::Config(format!("quantized bake k={k} exceeds i32::MAX")))?;
-                let total_rank_i32 = i32::try_from(total_rank).map_err(|_| {
-                    Error::Config(format!("quantized bake rank={total_rank} exceeds i32::MAX"))
-                })?;
-                let scale2_offset = if target.lane == QuantLane::Nvfp4 {
-                    Some(target.scale2_offset.ok_or_else(|| {
-                        Error::Weights(format!(
-                            "NVFP4 CoW bake {:?} missing scale_2 offset",
-                            target.key
-                        ))
-                    })?)
-                } else {
-                    None
-                };
-                let up_elems = n.checked_mul(total_rank).ok_or_else(|| {
-                    Error::Config(format!(
-                        "quantized bake up size overflow ({n} * {total_rank})"
-                    ))
-                })?;
-                let down_elems = total_rank.checked_mul(k).ok_or_else(|| {
-                    Error::Config(format!(
-                        "quantized bake down size overflow ({total_rank} * {k})"
-                    ))
-                })?;
-                let up_elem_offset = total_packed_elems;
-                let down_elem_offset = up_elem_offset
-                    .checked_add(up_elems)
-                    .and_then(align_f32)
-                    .ok_or_else(|| {
-                        Error::Config("quantized bake packed upload offset overflow".into())
-                    })?;
-                total_packed_elems = down_elem_offset
-                    .checked_add(down_elems)
-                    .and_then(align_f32)
-                    .ok_or_else(|| {
-                        Error::Config("quantized bake packed upload size overflow".into())
-                    })?;
-                if let Some(delta_bytes) = n
-                    .checked_mul(k)
-                    .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()))
-                {
-                    max_target_delta_bytes = max_target_delta_bytes.max(delta_bytes);
-                }
-                target_deltas.push((
-                    PreparedBakeTarget {
-                        target,
-                        n_i32,
-                        k_i32,
-                        total_rank,
-                        total_rank_i32,
-                        up_elem_offset,
-                        down_elem_offset,
-                        scale2_offset,
-                    },
-                    deltas,
-                ));
-            }
-
-            if target_deltas.is_empty() {
-                self.sync_compute_stream()?;
-                return Ok(Some(()));
-            }
-
-            // 4b. Pack all LoRA factors and issue ONE stream-ordered async H2D upload per block.
-            let mut packed_f32 = vec![0.0f32; total_packed_elems];
-            for (prep, deltas) in &target_deltas {
-                let n = prep.target.n;
-                let k = prep.target.k;
-                let total_rank = prep.total_rank;
-                let mut r_cursor = 0usize;
-                for delta in deltas {
-                    let r = delta.rank;
-                    let s = delta.effective_scale;
-                    for o in 0..n {
-                        let dst_start = prep.up_elem_offset + o * total_rank + r_cursor;
-                        let dst_row = &mut packed_f32[dst_start..dst_start + r];
-                        let src_row = &delta.up[o * r..(o + 1) * r];
-                        for (dst_v, &src_v) in dst_row.iter_mut().zip(src_row.iter()) {
-                            *dst_v = src_v * s;
-                        }
-                    }
-                    let d_start = prep.down_elem_offset + r_cursor * k;
-                    packed_f32[d_start..d_start + r * k].copy_from_slice(delta.down);
-                    r_cursor += r;
-                }
-            }
-
-            let packed_bytes = total_packed_elems
-                .checked_mul(std::mem::size_of::<f32>())
-                .ok_or_else(|| {
-                    Error::Config("quantized bake packed upload byte size overflow".into())
-                })?;
-            let up_down_buf = match DeviceBuf::alloc_on_stream(
-                Arc::clone(&self.driver),
-                self.device,
-                packed_bytes.max(256),
-                self.compute_stream,
-            ) {
-                Ok(b) => b,
-                Err(err) if err.is_oom() => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            let staged_upload: StagedF32Upload<'_> =
-                up_down_buf.upload_f32_async(packed_f32, self.compute_stream)?;
-
-            // Reusable FP32 delta scratch buffer for cuBLASLt GEMM (`up @ down`). On OOM, fall
-            // back cleanly to the inline low-rank path inside `strassen_lora_bake_*`.
-            let delta_buf = if max_target_delta_bytes > 0 {
-                let scratch_bytes = max_target_delta_bytes
-                    .min(DELTA_SCRATCH_CAP_BYTES)
-                    .max(256);
-                match DeviceBuf::alloc_on_stream(
-                    Arc::clone(&self.driver),
-                    self.device,
-                    scratch_bytes,
-                    self.compute_stream,
-                ) {
-                    Ok(b) => Some(b),
-                    Err(err) if err.is_oom() => {
-                        tracing::debug!(
-                            group = %base.layout.name,
-                            scratch_mib = scratch_bytes >> 20,
-                            "LoRA bake delta scratch OOM; falling back to inline low-rank bake"
-                        );
-                        None
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else {
-                None
-            };
-
-            // 4c. Enqueue cuBLASLt FP32 delta GEMM + `strassen_lora_bake_*` for every target with
-            //     zero intermediate stream drains.
-            let factors_ptr = up_down_buf.ptr();
-            let seed = (lora_fingerprint & 0x7FFF_FFFF) as u32;
-            for (prep, _) in &target_deltas {
-                let target = prep.target;
-                let n = target.n;
-                let k = target.k;
-                let up_ptr =
-                    factors_ptr + (prep.up_elem_offset * std::mem::size_of::<f32>()) as u64;
-                let down_ptr =
-                    factors_ptr + (prep.down_elem_offset * std::mem::size_of::<f32>()) as u64;
-                let grid = match target.lane {
-                    QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => QuantBakeGrid::Refit,
-                    QuantLane::Nvfp4 => QuantBakeGrid::Keep,
-                    _ => unreachable!(),
-                };
-                let src_w = base.stable_va + target.weight_offset;
-                let src_s = base.stable_va + target.scale_offset;
-                let dst_w = baked_region.ptr() + target.weight_offset;
-                let dst_s = baked_region.ptr() + target.scale_offset;
-
-                let launch_bake = |w_off: u64,
-                                   s_off: u64,
-                                   rows_i32: i32,
-                                   args: &LoraBakeDeltaArgs|
-                 -> Result<()> {
-                    match target.lane {
-                        QuantLane::Fp8Rowwise => self.ops.lora_bake_fp8_rowwise(
-                            src_w + w_off,
-                            src_s + s_off,
-                            dst_w + w_off,
-                            dst_s + s_off,
-                            rows_i32,
-                            prep.k_i32,
-                            args,
-                            self.compute_stream,
-                        ),
-                        QuantLane::Int8ConvRot => self.ops.lora_bake_int8_convrot(
-                            src_w + w_off,
-                            src_s + s_off,
-                            dst_w + w_off,
-                            dst_s + s_off,
-                            rows_i32,
-                            prep.k_i32,
-                            args,
-                            self.compute_stream,
-                        ),
-                        QuantLane::Nvfp4 => {
-                            let s2_off = prep.scale2_offset.ok_or_else(|| {
-                                Error::Weights(format!(
-                                    "NVFP4 CoW bake {:?} missing scale_2 offset",
-                                    target.key
-                                ))
-                            })?;
-                            self.ops.lora_bake_nvfp4(
-                                src_w + w_off,
-                                src_s + s_off,
-                                base.stable_va + s2_off,
-                                dst_w + w_off,
-                                dst_s + s_off,
-                                baked_region.ptr() + s2_off,
-                                None,
-                                rows_i32,
-                                prep.k_i32,
-                                args,
-                                self.compute_stream,
-                            )
-                        }
-                        _ => unreachable!(),
-                    }
-                };
-
-                let max_strip_rows = delta_buf.as_ref().and_then(|buf| {
-                    let row_bytes = k.checked_mul(std::mem::size_of::<f32>())?;
-                    let raw = buf.bytes().checked_div(row_bytes)?;
-                    if raw == 0
-                        || (target.lane == QuantLane::Nvfp4
-                            && grid == QuantBakeGrid::Refit
-                            && raw < n)
-                    {
-                        None
-                    } else if raw >= n {
-                        Some(n)
-                    } else if raw >= 16 {
-                        Some(raw & !15)
-                    } else {
-                        Some(raw)
-                    }
-                });
-
-                if let (Some(d_buf), Some(strip_cap)) = (delta_buf.as_ref(), max_strip_rows) {
-                    let args = LoraBakeDeltaArgs {
-                        dense_delta: Some(d_buf.ptr()),
-                        dense_delta_is_bf16: false,
-                        dense_scale: 1.0,
-                        rounding: QuantBakeRounding::Feedback,
-                        grid,
-                        seed,
-                        ..LoraBakeDeltaArgs::default()
-                    };
-                    let mut row_start = 0usize;
-                    while row_start < n {
-                        let strip_rows = (n - row_start).min(strip_cap);
-                        let up_strip_ptr = up_ptr
-                            + (row_start as u64)
-                                * (prep.total_rank as u64)
-                                * (std::mem::size_of::<f32>() as u64);
-                        self.cublas.matmul_nn_f32(
-                            up_strip_ptr,
-                            down_ptr,
-                            d_buf.ptr(),
-                            strip_rows,
-                            k,
-                            prep.total_rank,
-                            &self.cublas_workspace,
-                            self.compute_stream,
-                        )?;
-                        let (w_off, s_off) = match target.lane {
-                            QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => (
-                                (row_start as u64) * (k as u64),
-                                (row_start as u64) * (std::mem::size_of::<f32>() as u64),
-                            ),
-                            QuantLane::Nvfp4 => (
-                                (row_start as u64) * ((k / 2) as u64),
-                                (row_start as u64) * ((k / 16) as u64),
-                            ),
-                            _ => unreachable!(),
-                        };
-                        launch_bake(w_off, s_off, strip_rows as i32, &args)?;
-                        row_start += strip_rows;
-                    }
-                } else {
-                    let args = LoraBakeDeltaArgs {
-                        up: Some(up_ptr),
-                        down: Some(down_ptr),
-                        rank: prep.total_rank_i32,
-                        alpha: 1.0,
-                        rounding: QuantBakeRounding::Feedback,
-                        grid,
-                        seed,
-                        ..LoraBakeDeltaArgs::default()
-                    };
-                    launch_bake(0, 0, prep.n_i32, &args)?;
-                }
-            }
-
-            // 5. Single stream drain for the entire block: ensures async H2D upload, all cuBLASLt
-            //    delta GEMMs, and all GPU bake writes have completed before releasing scratch.
-            staged_upload.wait()?;
-            Ok(Some(()))
-        })();
-
-        match bake_res {
-            Ok(Some(())) => {}
-            Ok(None) => {
-                abort_overlay(baked_pin);
-                return Ok(None);
-            }
-            Err(err) => {
-                abort_overlay(baked_pin);
-                return Err(err);
-            }
-        }
-        host_state.unbacked_evicted.store(false, Ordering::Release);
-        baked_region.set_evict_capture_needed(!host_state.has_host_buf());
-
-        drop(base_pin);
-        self.release_auto_pinned_group(&base.layout.name);
-        if let Some(base_vr) = base.varena_region() {
-            let released = base_vr.evict_idle(true).unwrap_or(0);
-            tracing::debug!(
-                group = %base.layout.name,
-                baked_layers = targets.len(),
-                baked_mib = alloc_len >> 20,
-                base_evicted_mib = released >> 20,
-                "CoW quantized LoRA overlay baked in varena; shadowed base slab evicted"
-            );
-        }
-
-        Ok(Some(ActiveWeightPin::from_baked_pin(
-            baked_pin,
-            self.compute_stream,
-        )))
-    }
-
     /// Assign or retrieve a bounded-LRU `CUgraphExec` slot lease for
     /// `(slot_namespace, block_id, phase_id, seg_idx, structural_fp)`, tearing down any
     /// dead-owner or LRU-evicted `CUgraphExec` handles cleanly on GPU before reuse.
@@ -6969,7 +3560,7 @@ impl CudaEngineInner {
     }
 
     /// Begin capturing a graph segment into `slot` without retaining `self.runtime`'s mutex across
-    /// user recording code (enables breakable CUDA graphs via `StepCtx::no_graph`).
+    /// user recording code (enables breakable CUDA graphs).
     ///
     /// Synchronizes `compute_stream` before overwriting an existing `CUgraphExec` handle so no
     /// in-flight replay of the old graph is destroyed while still executing on GPU.
@@ -6986,7 +3577,7 @@ impl CudaEngineInner {
                 .map_err(CaptureSegmentError::Fatal)?;
         }
         // Ensure any VMM conv scratch or auto-pinned weight regions unmapped by
-        // `release_ephemeral_buffers()` / `reclaim_own_vmm_weights()` / `release_idle_run_leases()`
+        // `release_ephemeral_buffers()` / `reclaim_own_vmm_weights()` / `release_all_idle_run_leases()`
         // between Warmup and Capture are remapped/re-pinned at their preserved VAs BEFORE entering
         // stream capture (and AFTER any prior-graph stream sync so fresh conv leases stay held!).
         self.ensure_conv_scratch_rematerialized()
@@ -7177,8 +3768,7 @@ impl Drop for NcclCliqueState {
     }
 }
 
-/// Multi-GPU process group powering transparent 1×–8× Ulysses Sequence Parallelism inside
-/// [`crate::v1::nn::Attention`] and [`crate::v1::ctx::StepCtx`].
+/// Multi-GPU process group behind 1×–8× Ulysses sequence parallelism ([`crate::exec::ulysses`]).
 pub struct ProcessGroup {
     world_size: usize,
     rank: usize,
@@ -7382,9 +3972,9 @@ impl ProcessGroup {
         self.rank
     }
 
-    /// Monotonic communicator generation (`0` for single-GPU/unversioned CPU) for [`crate::graph_cache::GraphKey`].
+    /// Monotonic communicator generation (`0` for single-GPU/unversioned CPU).
     #[inline] pub fn comm_generation(&self) -> u64 { self.comm_generation }
-    /// Canonical ordered physical GPU ordinals participating in this process group for [`crate::graph_cache::GraphKey`].
+    /// Canonical ordered physical GPU ordinals participating in this process group.
     #[inline] pub fn ordered_physical_ranks(&self) -> &[u32] { &self.ordered_physical_ranks }
 
     #[inline]
@@ -7469,18 +4059,6 @@ impl ProcessGroup {
         let mut rank_state = clique.rank_state.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.ensure_ulysses_workspace_locked(engine, cuda, &rt, &mut rank_state, global_seq_q, global_seq_kv, num_heads, head_dim)?;
         Ok(())
-    }
-
-    /// Build a validated unequal-length [`UlyssesCrossPlan`] for global query length `seq_q`,
-    /// global key/value length `seq_kv`, total attention heads `num_heads`, and `head_dim`.
-    pub fn ulysses_cross_plan(
-        &self,
-        seq_q: usize,
-        seq_kv: usize,
-        num_heads: usize,
-        head_dim: usize,
-    ) -> Result<UlyssesCrossPlan> {
-        UlyssesCrossPlan::new(self.world_size, seq_q, seq_kv, num_heads, head_dim)
     }
 
     /// Execute transparent 1×–8× equal or unequal-length (`seq_q != seq_kv`) Ulysses attention on
@@ -7585,23 +4163,6 @@ impl ProcessGroup {
         res?;
         rec_res?;
         wait_res
-    }
-
-    /// Gather equal-sized per-rank sequence shards on CUDA via `ncclAllGather`.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn all_gather_bytes(
-        &self,
-        engine: &Arc<Engine>,
-        send_va: CuDevicePtr,
-        recv_va: CuDevicePtr,
-        send_bytes: usize,
-    ) -> Result<()> {
-        let cuda = engine.cuda_inner()?;
-        let _ctx_guard = cuda.driver.push_context(cuda.context)?;
-        let (clique, comm) = self.live_clique_and_comm()?;
-        self.run_on_rank_comm_stream(&clique, engine, cuda, |stream| {
-            comm.all_gather(send_va, recv_va, send_bytes, NcclDataType::Uint8, stream)
-        })
     }
 
     /// Gather arbitrary uneven (including zero-byte) per-rank sequence shards onto `dst_rank`
@@ -8042,467 +4603,6 @@ impl ProcessGroup {
 // CPU Byte / Dtype / Strided Access Helpers
 // ============================================================================
 
-fn read_contiguous_bytes_cpu(
-    cpu: &CpuEngineInner,
-    tensor: &Tensor,
-    byte_len: usize,
-) -> Result<Vec<u8>> {
-    let view_off = tensor.view_byte_offset();
-    match tensor.storage() {
-        StorageRef::Host(buf) => {
-            let end = view_off + byte_len;
-            buf.get(view_off..end).map(|s| s.to_vec()).ok_or_else(|| {
-                Error::Config(format!(
-                    "host tensor slice [{view_off}..{end}) out of bounds for {} B buffer",
-                    buf.len()
-                ))
-            })
-        }
-        StorageRef::Scratch {
-            arena_id,
-            byte_offset,
-            ..
-        } => {
-            let slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-            let slab = slabs.get(arena_id).ok_or_else(|| {
-                Error::Schedule(format!("scratch arena {arena_id} not initialized on CPU Engine"))
-            })?;
-            let start = byte_offset + view_off;
-            let end = start + byte_len;
-            slab.get(start..end).map(|s| s.to_vec()).ok_or_else(|| {
-                Error::Schedule(format!(
-                    "scratch slice [{start}..{end}) out of bounds for {} B slab",
-                    slab.len()
-                ))
-            })
-        }
-        StorageRef::Persistent(handle) => {
-            let buf_lock = handle.cpu_buf().ok_or_else(|| {
-                Error::Config(format!(
-                    "persistent tensor id={} has no CPU backing buffer",
-                    handle.id()
-                ))
-            })?;
-            let buf = buf_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let end = view_off + byte_len;
-            buf.get(view_off..end).map(|s| s.to_vec()).ok_or_else(|| {
-                Error::Config(format!(
-                    "persistent tensor slice [{view_off}..{end}) out of bounds for {} B buffer",
-                    buf.len()
-                ))
-            })
-        }
-        StorageRef::Weight(slice) => {
-            let map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(buf) = map.get(&(slice.group.clone(), slice.key.clone())) {
-                let end = view_off + byte_len;
-                return buf.get(view_off..end).map(|s| s.to_vec()).ok_or_else(|| {
-                    Error::Weights(format!(
-                        "weight slice [{view_off}..{end}) out of bounds for {} B buffer",
-                        buf.len()
-                    ))
-                });
-            }
-            drop(map);
-            let (seed, synth_shape) = cpu
-                .weight_seeds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(slice.group.clone(), slice.key.clone()))
-                .copied()
-                .unwrap_or((0x57A5_5E11, tensor.dim_vec()));
-            let total_elems = slice.byte_len / tensor.dtype().byte_size().max(1);
-            let vals = synthesize_weight_f32(&slice.key, seed, total_elems, synth_shape.as_slice());
-            let synth_bytes = encode_f32_to_bytes(&vals, tensor.dtype())?;
-            let end = view_off + byte_len;
-            synth_bytes
-                .get(view_off..end)
-                .map(|s| s.to_vec())
-                .ok_or_else(|| {
-                    Error::Weights(format!(
-                        "synthetic weight slice [{view_off}..{end}) out of bounds for {} B buffer",
-                        synth_bytes.len()
-                    ))
-                })
-        }
-    }
-}
-
-fn read_strided_f32_cpu(cpu: &CpuEngineInner, tensor: &Tensor) -> Result<Vec<f32>> {
-    let view_off = tensor.view_byte_offset();
-    let dtype = tensor.dtype();
-    let shape = tensor.shape();
-    let strides = tensor.strides();
-    let numel = tensor.numel();
-    let elem_bytes = dtype.byte_size();
-
-    let extract = |base: &[u8], base_off: usize| -> Result<Vec<f32>> {
-        if tensor.is_contiguous() {
-            let start = base_off + view_off;
-            let end = start + numel * elem_bytes;
-            let slice = base.get(start..end).ok_or_else(|| {
-                Error::Config(format!(
-                    "CPU tensor read [{start}..{end}) out of bounds for {} B buffer",
-                    base.len()
-                ))
-            })?;
-            return decode_bytes_to_f32(slice, dtype);
-        }
-        let mut out = Vec::with_capacity(numel);
-        if numel == 0 {
-            return Ok(out);
-        }
-        let ndim = shape.len();
-        let mut coords = vec![0usize; ndim];
-        for _ in 0..numel {
-            let mut elem_idx = 0usize;
-            for d in 0..ndim {
-                elem_idx += coords[d] * strides[d];
-            }
-            let pos = base_off + view_off + elem_idx * elem_bytes;
-            let bytes = base.get(pos..pos + elem_bytes).ok_or_else(|| {
-                Error::Config(format!(
-                    "strided CPU tensor read at [{pos}..{}) out of bounds for {} B buffer",
-                    pos + elem_bytes,
-                    base.len()
-                ))
-            })?;
-            out.push(decode_one_f32(bytes, dtype)?);
-            // Increment multi-dimensional coordinates in row-major order.
-            for d in (0..ndim).rev() {
-                coords[d] += 1;
-                if coords[d] < shape[d] {
-                    break;
-                }
-                coords[d] = 0;
-            }
-        }
-        Ok(out)
-    };
-
-    match tensor.storage() {
-        StorageRef::Host(buf) => extract(buf, 0),
-        StorageRef::Scratch {
-            arena_id,
-            byte_offset,
-            ..
-        } => {
-            let slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-            let slab = slabs.get(arena_id).ok_or_else(|| {
-                Error::Schedule(format!("scratch arena {arena_id} not initialized on CPU Engine"))
-            })?;
-            extract(slab, *byte_offset)
-        }
-        StorageRef::Persistent(handle) => {
-            let buf_lock = handle.cpu_buf().ok_or_else(|| {
-                Error::Config(format!(
-                    "persistent tensor id={} has no CPU backing buffer",
-                    handle.id()
-                ))
-            })?;
-            let buf = buf_lock.lock().unwrap_or_else(|e| e.into_inner());
-            extract(&buf, 0)
-        }
-        StorageRef::Weight(slice) => {
-            let map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(buf) = map.get(&(slice.group.clone(), slice.key.clone())) {
-                return extract(buf, 0);
-            }
-            drop(map);
-            let (seed, synth_shape) = cpu
-                .weight_seeds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(slice.group.clone(), slice.key.clone()))
-                .copied()
-                .unwrap_or((0x57A5_5E11, tensor.dim_vec()));
-            let total_elems = slice.byte_len / dtype.byte_size().max(1);
-            let vals = synthesize_weight_f32(&slice.key, seed, total_elems, synth_shape.as_slice());
-            let synth_bytes = encode_f32_to_bytes(&vals, dtype)?;
-            extract(&synth_bytes, 0)
-        }
-    }
-}
-
-fn write_strided_f32_cpu(cpu: &CpuEngineInner, tensor: &Tensor, values: &[f32]) -> Result<()> {
-    let view_off = tensor.view_byte_offset();
-    let dtype = tensor.dtype();
-    let shape = tensor.shape();
-    let strides = tensor.strides();
-    let numel = tensor.numel();
-    let elem_bytes = dtype.byte_size();
-
-    let commit = |base: &mut [u8], base_off: usize| -> Result<()> {
-        let base_len = base.len();
-        if tensor.is_contiguous() {
-            let encoded = encode_f32_to_bytes(values, dtype)?;
-            let start = base_off + view_off;
-            let end = start + encoded.len();
-            let dst = base.get_mut(start..end).ok_or_else(|| {
-                Error::Config(format!(
-                    "CPU tensor write [{start}..{end}) out of bounds for {base_len} B buffer"
-                ))
-            })?;
-            dst.copy_from_slice(&encoded);
-            return Ok(());
-        }
-        if numel == 0 {
-            return Ok(());
-        }
-        let ndim = shape.len();
-        let mut coords = vec![0usize; ndim];
-        for &val in values {
-            let mut elem_idx = 0usize;
-            for d in 0..ndim {
-                elem_idx += coords[d] * strides[d];
-            }
-            let pos = base_off + view_off + elem_idx * elem_bytes;
-            let dst = base.get_mut(pos..pos + elem_bytes).ok_or_else(|| {
-                Error::Config(format!(
-                    "strided CPU tensor write at [{pos}..{}) out of bounds for {base_len} B buffer",
-                    pos + elem_bytes
-                ))
-            })?;
-            encode_one_f32(val, dtype, dst)?;
-            for d in (0..ndim).rev() {
-                coords[d] += 1;
-                if coords[d] < shape[d] {
-                    break;
-                }
-                coords[d] = 0;
-            }
-        }
-        Ok(())
-    };
-
-    match tensor.storage() {
-        StorageRef::Scratch {
-            arena_id,
-            byte_offset,
-            ..
-        } => {
-            let mut slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-            let slab = slabs.get_mut(arena_id).ok_or_else(|| {
-                Error::Schedule(format!("scratch arena {arena_id} not initialized on CPU Engine"))
-            })?;
-            commit(slab, *byte_offset)
-        }
-        StorageRef::Persistent(handle) => {
-            let buf_lock = handle.cpu_buf().ok_or_else(|| {
-                Error::Config(format!(
-                    "persistent tensor id={} has no mutable CPU backing buffer",
-                    handle.id()
-                ))
-            })?;
-            let mut buf = buf_lock.lock().unwrap_or_else(|e| e.into_inner());
-            commit(&mut buf, 0)
-        }
-        StorageRef::Host(_) => Err(Error::Config(
-            "cannot mutate an immutable StorageRef::Host tensor in-place; upload via ctx.from_host_f32 / ctx.from_host_bf16 or allocate with ctx.alloc / ctx.alloc_persistent"
-                .into(),
-        )),
-        StorageRef::Weight(slice) => Err(Error::Weights(format!(
-            "cannot mutate immutable weight tensor {:?}",
-            slice.key
-        ))),
-    }
-}
-
-/// Decode little-endian element bytes of `dtype` into `Vec<f32>`.
-pub(crate) fn decode_bytes_to_f32(bytes: &[u8], dtype: DType) -> Result<Vec<f32>> {
-    let eb = dtype.byte_size();
-    if !bytes.len().is_multiple_of(eb) {
-        return Err(Error::Config(format!(
-            "byte length {} is not a multiple of {dtype} element size ({eb})",
-            bytes.len()
-        )));
-    }
-    let count = bytes.len() / eb;
-    let mut out = Vec::with_capacity(count);
-    for chunk in bytes.chunks_exact(eb) {
-        out.push(decode_one_f32(chunk, dtype)?);
-    }
-    Ok(out)
-}
-
-#[inline]
-fn decode_one_f32(chunk: &[u8], dtype: DType) -> Result<f32> {
-    match dtype {
-        DType::F32 => Ok(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
-        DType::Bf16 => Ok(bf16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]))),
-        DType::Fp16 => Ok(f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]))),
-        DType::I8 => Ok((chunk[0] as i8) as f32),
-        DType::U8 => Ok(f32::from(chunk[0])),
-        DType::I32 => Ok(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32),
-        DType::I64 => Ok(i64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]) as f32),
-        other => Err(Error::Unsupported(format!(
-            "CPU f32 decode does not support dtype {other}"
-        ))),
-    }
-}
-
-/// Encode `f32` values into little-endian bytes of `dtype`.
-pub(crate) fn encode_f32_to_bytes(values: &[f32], dtype: DType) -> Result<Vec<u8>> {
-    let eb = dtype.byte_size();
-    let mut out = vec![0u8; values.len() * eb];
-    for (i, &v) in values.iter().enumerate() {
-        encode_one_f32(v, dtype, &mut out[i * eb..(i + 1) * eb])?;
-    }
-    Ok(out)
-}
-
-#[inline]
-fn encode_one_f32(v: f32, dtype: DType, dst: &mut [u8]) -> Result<()> {
-    match dtype {
-        DType::F32 => {
-            dst.copy_from_slice(&v.to_le_bytes());
-            Ok(())
-        }
-        DType::Bf16 => {
-            dst.copy_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-            Ok(())
-        }
-        DType::Fp16 => {
-            dst.copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-            Ok(())
-        }
-        DType::I8 => {
-            dst[0] = (v.round().clamp(-128.0, 127.0) as i8) as u8;
-            Ok(())
-        }
-        DType::U8 => {
-            dst[0] = v.round().clamp(0.0, 255.0) as u8;
-            Ok(())
-        }
-        DType::I32 => {
-            dst.copy_from_slice(&(v.round() as i32).to_le_bytes());
-            Ok(())
-        }
-        DType::I64 => {
-            dst.copy_from_slice(&(v.round() as i64).to_le_bytes());
-            Ok(())
-        }
-        other => Err(Error::Unsupported(format!(
-            "CPU f32 encode does not support dtype {other}"
-        ))),
-    }
-}
-
-/// Deterministic small well-conditioned synthetic weights for offline CPU forward passes.
-/// Norms (`*norm*.weight`) default near `1.0`; projections scale by `1 / sqrt(fan_in)`.
-pub(crate) fn synthesize_weight_f32(key: &str, seed: u64, numel: usize, shape: &[usize]) -> Vec<f32> {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
-    for b in key.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let is_norm_weight = (key.contains("norm") || key.contains("scale"))
-        && key.ends_with(".weight")
-        && shape.len() == 1;
-    let is_bias = key.ends_with(".bias");
-    let scale = if is_norm_weight {
-        0.05f32
-    } else if is_bias {
-        0.02f32
-    } else {
-        let fan_in = shape.get(1).copied().unwrap_or(shape[0].max(1)).max(1) as f32;
-        0.5 / fan_in.sqrt()
-    };
-    let mut state = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut out = Vec::with_capacity(numel);
-    for _ in 0..numel {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        // Map top 24 bits into [-1.0, 1.0]
-        let u = ((z >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
-        let val = if is_norm_weight {
-            1.0 + u * scale
-        } else {
-            u * scale
-        };
-        out.push(val);
-    }
-    out
-}
-
-/// Compute the CUDA scratch slab byte size when allocating or growing a raw fallback slab:
-/// - Initial allocation (`prev_cap == 0`): respects requested `capacity_bytes` (minimum 256 B).
-/// - Small reallocations (`< 32 MiB`): doubles geometrically up to 32 MiB.
-/// - Large reallocations (`>= 32 MiB`): bounded linear cushion (`prev_cap + min(12.5%, 256 MiB)`),
-///   never doubling `4.1 GiB -> 8 GiB` or `8.1 GiB -> 16 GiB`.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-fn next_cuda_scratch_capacity(prev_cap: usize, capacity_bytes: usize) -> usize {
-    if prev_cap == 0 {
-        capacity_bytes.max(256)
-    } else if prev_cap < crate::v1::ctx::SCRATCH_GROWTH_QUANTUM_BYTES
-        && capacity_bytes < crate::v1::ctx::SCRATCH_GROWTH_QUANTUM_BYTES
-    {
-        capacity_bytes.max(prev_cap.saturating_mul(2))
-    } else {
-        let cushion = (prev_cap / 8).min(crate::v1::ctx::SCRATCH_GROWTH_MAX_CUSHION_BYTES);
-        capacity_bytes.max(prev_cap.saturating_add(cushion))
-    }
-}
-
-/// Validate a bound weight slice `[rel + view_off ..)` against both its physical primary payload
-/// (`phys_bytes`) and its owning region (`region_cap`).
-///
-/// - Quantized weights (`is_quantized == true`) unconditionally refuse any non-zero `view_off`
-///   and validate against `phys_bytes` (falling back to `span_bytes` only if unknown).
-/// - Unquantized weights (`is_quantized == false`) never clamp `span_bytes` to `phys_bytes`; they
-///   validate `view_off + span_bytes <= phys_bytes` (when known) AND
-///   `rel + view_off + span_bytes <= region_cap`.
-#[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-fn validate_weight_region_span(
-    key: &str,
-    group: &str,
-    rel: u64,
-    view_off: usize,
-    span_bytes: usize,
-    is_quantized: bool,
-    phys_bytes: Option<u64>,
-    region_cap: u64,
-) -> Result<()> {
-    let view_off_u64 = view_off as u64;
-    let span_u64 = span_bytes as u64;
-    let effective_span = if is_quantized {
-        if view_off != 0 {
-            return Err(Error::Weights(format!(
-                "weight {key:?} cannot apply non-zero view_byte_offset {view_off} to quantized payload"
-            )));
-        }
-        phys_bytes.unwrap_or(span_u64)
-    } else {
-        if let Some(phys) = phys_bytes {
-            let view_end = view_off_u64
-                .checked_add(span_u64)
-                .ok_or_else(|| Error::Weights("weight view span overflow".into()))?;
-            if view_end > phys {
-                return Err(Error::Weights(format!(
-                    "weight {key:?} view span [{view_off}..{view_end}) exceeds primary payload size {phys} B"
-                )));
-            }
-        }
-        span_u64
-    };
-    let end = rel
-        .checked_add(view_off_u64)
-        .and_then(|v| v.checked_add(effective_span))
-        .ok_or_else(|| Error::Weights("weight region span overflow".into()))?;
-    if end > region_cap {
-        return Err(Error::Weights(format!(
-            "weight {key:?} span [{rel}+{view_off}..{end}) exceeds bound region {group:?} size {region_cap} B"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8609,392 +4709,56 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, Error::Config(_)));
-
-        // DType::I64 encode/decode roundtrip
-        let enc = encode_f32_to_bytes(&[42.0, -7.0], DType::I64).unwrap();
-        assert_eq!(enc.len(), 16);
-        let dec = decode_bytes_to_f32(&enc, DType::I64).unwrap();
-        assert_eq!(dec, vec![42.0, -7.0]);
-    }
-
-    #[test]
-    fn step_ctx_drop_releases_scratch_slab_and_clear_weight_regions_frees_weights() {
-        let engine = Engine::cpu(SmArch::Sm89);
-        assert_eq!(engine.scratch_slab_count(), 0);
-        assert_eq!(engine.weight_region_count(), 0);
-
-        engine.register_cpu_weight("block_0".into(), "w".into(), Arc::new(vec![0u8; 32]));
-        assert_eq!(engine.weight_region_count(), 1);
-
-        {
-            let ctx1 = crate::v1::ctx::StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
-            let _ctx2 = crate::v1::ctx::StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
-            assert_eq!(engine.scratch_slab_count(), 2);
-            let _t = ctx1.alloc([16], DType::Bf16).unwrap();
-        }
-        // Dropping both transient StepCtxs must free every scratch slab with zero leak.
-        assert_eq!(engine.scratch_slab_count(), 0);
-
-        engine.clear_weight_regions();
-        assert_eq!(engine.weight_region_count(), 0);
-    }
-
-    #[test]
-    fn release_weight_group_if_token_prevents_stale_drop_from_evicting_reloaded_group() {
-        let engine = Engine::cpu(SmArch::Sm120);
-        engine.register_cpu_weight("audio_vae_encoder".into(), "w0".into(), Arc::new(vec![1u8; 16]));
-        engine.register_cpu_weight("other_group".into(), "w1".into(), Arc::new(vec![2u8; 16]));
-        let tok1 = engine.mark_weight_group("audio_vae_encoder");
-        assert_eq!(engine.weight_region_count(), 2);
-
-        // Reloading the same group updates the token; dropping the stale token is a no-op.
-        engine.register_cpu_weight("audio_vae_encoder".into(), "w0".into(), Arc::new(vec![3u8; 16]));
-        let tok2 = engine.mark_weight_group("audio_vae_encoder");
-        assert_ne!(tok1, tok2);
-        assert!(!engine.release_weight_group_if_token("audio_vae_encoder", tok1));
-        assert_eq!(engine.weight_region_count(), 2);
-
-        // Releasing with the current token frees only the target group and leaves other groups intact.
-        assert!(engine.release_weight_group_if_token("audio_vae_encoder", tok2));
-        assert_eq!(engine.weight_region_count(), 1);
-    }
-
-    #[test]
-    fn cuda_scratch_growth_respects_initial_capacity_and_grows_geometrically() {
-        // Initial allocation (`prev_cap == 0`) respects exact requested size (clamped to 256 B),
-        // never inflating tiny 64 KiB / 64 MiB contexts to 256 MiB.
-        assert_eq!(next_cuda_scratch_capacity(0, 16), 256);
-        assert_eq!(next_cuda_scratch_capacity(0, 64 * 1024), 64 * 1024);
-        assert_eq!(
-            next_cuda_scratch_capacity(0, 64 * 1024 * 1024),
-            64 * 1024 * 1024
-        );
-        // Subsequent small reallocations (`prev_cap > 0`, `< 32 MiB`) grow geometrically.
-        assert_eq!(
-            next_cuda_scratch_capacity(64 * 1024, 70 * 1024),
-            128 * 1024
-        );
-        assert_eq!(
-            next_cuda_scratch_capacity(64 * 1024, 300 * 1024),
-            300 * 1024
-        );
-        // Large reallocations (`>= 32 MiB`) NEVER double `4.1 GiB -> 8 GiB` or `8.1 GiB -> 16 GiB`!
-        const GIB: usize = 1024 * 1024 * 1024;
-        const MIB: usize = 1024 * 1024;
-        let grow_4_1 = next_cuda_scratch_capacity(4 * GIB, (41 * GIB) / 10);
-        assert_eq!(grow_4_1, 4 * GIB + 256 * MIB);
-        assert!(grow_4_1 >= (42 * GIB) / 10 && grow_4_1 <= (44 * GIB) / 10);
-        let grow_8_1 = next_cuda_scratch_capacity(8 * GIB, (81 * GIB) / 10);
-        assert_eq!(grow_8_1, 8 * GIB + 256 * MIB);
-        assert!(grow_8_1 >= (82 * GIB) / 10 && grow_8_1 <= (84 * GIB) / 10);
-    }
-
-    #[test]
-    fn vmm_scratch_reserve_scales_with_total_gpu_vram_without_16gib_cliff() {
-        const MIB: usize = 1024 * 1024;
-        const GIB: usize = 1024 * 1024 * 1024;
-        const GRAN: usize = 2 * MIB;
-
-        // Small GPUs keep the 16 GiB VA reservation floor; 24–192 GiB GPUs reserve >= total VRAM.
-        assert_eq!(vmm_scratch_reserve_bytes(12 * GIB as u64, GRAN), 16 * GIB);
-        assert_eq!(vmm_scratch_reserve_bytes(16 * GIB as u64, GRAN), 16 * GIB);
-        assert_eq!(vmm_scratch_reserve_bytes(24 * GIB as u64, GRAN), 24 * GIB);
-        assert_eq!(vmm_scratch_reserve_bytes(32 * GIB as u64, GRAN), 32 * GIB);
-        assert_eq!(vmm_scratch_reserve_bytes(80 * GIB as u64, GRAN), 80 * GIB);
-        assert_eq!(vmm_scratch_reserve_bytes(96 * GIB as u64, GRAN), 96 * GIB);
-        assert_eq!(vmm_scratch_reserve_bytes(141 * GIB as u64, GRAN), 141 * GIB);
-        assert_eq!(vmm_scratch_reserve_bytes(192 * GIB as u64, GRAN), 192 * GIB);
-        // Non-granularity-aligned VRAM rounds up cleanly to granularity.
-        assert_eq!(
-            vmm_scratch_reserve_bytes(24 * GIB as u64 + 1, GRAN),
-            24 * GIB + GRAN
-        );
-
-        // On a 24 GiB GPU reservation, growing across 4.1 GiB -> 8.1 GiB -> 20 GiB stays in-place
-        // at the exact same VA with zero raw fallback and exact mapped physical bytes!
-        let reserve_24 = vmm_scratch_reserve_bytes(24 * GIB as u64, GRAN);
-        let ops = MockVmmOps::new(GRAN);
-        let mut slab = VmmSlabMachine::reserve(ops.clone(), reserve_24).unwrap();
-        let base_va = slab.ptr();
-        let cap_4_1 = crate::v1::ctx::next_scratch_capacity_bytes((41 * GIB) / 10);
-        let cap_8_1 = crate::v1::ctx::next_scratch_capacity_bytes((81 * GIB) / 10);
-        assert!(slab.ensure_mapped(cap_4_1).unwrap());
-        assert_eq!(slab.ptr(), base_va);
-        assert_eq!(slab.mapped_bytes(), cap_4_1);
-        assert!(slab.ensure_mapped(cap_8_1).unwrap());
-        assert_eq!(slab.ptr(), base_va);
-        assert_eq!(slab.mapped_bytes(), cap_8_1);
-        assert!(slab.ensure_mapped(20 * GIB).unwrap());
-        assert_eq!(slab.ptr(), base_va);
-        assert_eq!(slab.mapped_bytes(), 20 * GIB);
-    }
-
-    #[test]
-    fn weight_region_span_validation_enforces_quantized_and_unquantized_bounds() {
-        // 1. Quantized weight (e.g. FP8: logical BF16 span = 2048 B, physical = 1024 B):
-        //    - view_off == 0 validates against exact physical bytes (1024 B) and succeeds.
-        validate_weight_region_span("w_fp8", "block_0", 256, 0, 2048, true, Some(1024), 1280)
-            .expect("quantized weight with view_off=0 should validate against physical bytes");
-        //    - Non-zero view_off on quantized weight is unconditionally refused, even when
-        //      narrowed logical span <= phys!
-        let err_q =
-            validate_weight_region_span("w_fp8", "block_0", 256, 64, 512, true, Some(1024), 4096)
-                .expect_err("narrowed view on quantized weight must be refused");
-        assert!(matches!(err_q, Error::Weights(_)), "got {err_q:?}");
-        //    - Quantized physical payload exceeding region_cap is refused.
-        let err_q_cap =
-            validate_weight_region_span("w_fp8", "block_0", 512, 0, 2048, true, Some(1024), 1280)
-                .expect_err("quantized physical payload exceeding region_cap must be refused");
-        assert!(matches!(err_q_cap, Error::Weights(_)), "got {err_q_cap:?}");
-
-        // 2. Unquantized weight (e.g. BF16: physical = 1024 B):
-        //    - Valid narrowed view within physical payload succeeds.
-        validate_weight_region_span("w_bf16", "block_0", 256, 512, 512, false, Some(1024), 4096)
-            .expect("valid narrowed unquantized view should succeed");
-        //    - Out-of-bounds view (`view_off + span > phys`) is NEVER clamped and MUST fail!
-        let err_u =
-            validate_weight_region_span("w_bf16", "block_0", 256, 512, 1024, false, Some(1024), 4096)
-                .expect_err("out-of-bounds unquantized view exceeding phys must be refused");
-        assert!(matches!(err_u, Error::Weights(_)), "got {err_u:?}");
-        //    - Full span exceeding phys (`span > phys`) is NEVER clamped and MUST fail!
-        let err_u2 =
-            validate_weight_region_span("w_bf16", "block_0", 256, 0, 2048, false, Some(1024), 4096)
-                .expect_err("unquantized span exceeding phys must be refused");
-        assert!(matches!(err_u2, Error::Weights(_)), "got {err_u2:?}");
-    }
-
-    #[test]
-    fn vmm_slab_machine_preserves_va_across_growth_unmap_remap_and_drops_without_leaks() {
-        const GRAN: usize = 2 * 1024 * 1024;
-        const RESERVE: usize = 16 * 1024 * 1024;
-        let ops = MockVmmOps::new(GRAN);
-
-        {
-            let mut slab = VmmSlabMachine::reserve(ops.clone(), RESERVE).unwrap();
-            let base_va = slab.ptr();
-            assert_ne!(base_va, 0);
-            assert_eq!(slab.reserved_bytes(), RESERVE);
-            assert_eq!(slab.mapped_bytes(), 0);
-            assert_eq!(slab.high_water_mapped_bytes(), 0);
-            assert_eq!(slab.chunk_count(), 0);
-            let st = ops.stats();
-            assert_eq!(st.live_reservations, 1);
-            assert_eq!(st.live_handles, 0);
-            assert_eq!(st.live_physical_bytes, 0);
-
-            // Initial demand map: 1 MiB rounds up to 2 MiB granularity.
-            assert!(slab.ensure_mapped(1024 * 1024).unwrap());
-            assert_eq!(slab.ptr(), base_va);
-            assert_eq!(slab.mapped_bytes(), GRAN);
-            assert_eq!(slab.high_water_mapped_bytes(), GRAN);
-            assert_eq!(slab.chunk_count(), 1);
-            assert_eq!(ops.stats().live_physical_bytes, GRAN);
-
-            // Growth within reservation: 5 MiB -> maps only 4 MiB delta at base_va + 2 MiB,
-            // preserving the exact base VA!
-            assert!(slab.ensure_mapped(5 * 1024 * 1024).unwrap());
-            assert_eq!(slab.ptr(), base_va);
-            assert_eq!(slab.mapped_bytes(), 3 * GRAN);
-            assert_eq!(slab.high_water_mapped_bytes(), 3 * GRAN);
-            assert_eq!(slab.chunk_count(), 2);
-            assert_eq!(ops.stats().live_handles, 2);
-            assert_eq!(ops.stats().live_physical_bytes, 3 * GRAN);
-
-            // Simulate `Map(Level::Ram)` unmapping physical VRAM while preserving VA reservation.
-            let freed = slab.unmap_physical().unwrap();
-            assert_eq!(freed, 3 * GRAN);
-            assert_eq!(slab.ptr(), base_va);
-            assert_eq!(slab.mapped_bytes(), 0);
-            assert_eq!(slab.high_water_mapped_bytes(), 3 * GRAN);
-            assert_eq!(slab.chunk_count(), 0);
-            let st_unmapped = ops.stats();
-            assert_eq!(st_unmapped.live_reservations, 1);
-            assert_eq!(st_unmapped.live_handles, 0);
-            assert_eq!(st_unmapped.live_mapped_ranges, 0);
-            assert_eq!(st_unmapped.live_physical_bytes, 0);
-
-            // Second unmap is a clean no-op.
-            assert_eq!(slab.unmap_physical().unwrap(), 0);
-
-            // Simulate `Map(Level::Gpu)` remapping back up to high-water at identical VA.
-            assert!(slab.remap_high_water().unwrap());
-            assert_eq!(slab.ptr(), base_va);
-            assert_eq!(slab.mapped_bytes(), 3 * GRAN);
-            assert_eq!(slab.chunk_count(), 1);
-            assert_eq!(ops.stats().live_handles, 1);
-            assert_eq!(ops.stats().live_physical_bytes, 3 * GRAN);
-
-            // Request exceeding virtual reservation signals safe raw fallback without corrupting state.
-            assert!(!slab.ensure_mapped(RESERVE + GRAN).unwrap());
-            assert_eq!(slab.ptr(), base_va);
-            assert_eq!(slab.mapped_bytes(), 3 * GRAN);
-            assert_eq!(ops.stats().live_handles, 1);
-        }
-
-        // Drop must unmap, release every physical handle, and free the VA reservation (zero leaks).
-        let st_final = ops.stats();
-        assert_eq!(st_final.live_reservations, 0);
-        assert_eq!(st_final.live_handles, 0);
-        assert_eq!(st_final.live_mapped_ranges, 0);
-        assert_eq!(st_final.live_physical_bytes, 0);
-        assert_eq!(st_final.reserve_calls, 1);
-        assert_eq!(st_final.free_address_calls, 1);
-    }
-
-    #[test]
-    fn vmm_slab_machine_rolls_back_handles_and_mappings_on_partial_error() {
-        const GRAN: usize = 2 * 1024 * 1024;
-        let ops = MockVmmOps::new(GRAN);
-
-        {
-            let mut slab = VmmSlabMachine::reserve(ops.clone(), 8 * 1024 * 1024).unwrap();
-            let base_va = slab.ptr();
-
-            // Failure in `cuMemMap` must release the freshly created physical handle.
-            ops.set_fail_next_map(true);
-            assert!(slab.ensure_mapped(GRAN).is_err());
-            assert_eq!(slab.mapped_bytes(), 0);
-            assert_eq!(ops.stats().live_handles, 0);
-            assert_eq!(ops.stats().live_mapped_ranges, 0);
-
-            // Failure in `cuMemSetAccess` must unmap AND release the physical handle.
-            ops.set_fail_next_set_access(true);
-            assert!(slab.ensure_mapped(GRAN).is_err());
-            assert_eq!(slab.mapped_bytes(), 0);
-            assert_eq!(ops.stats().live_handles, 0);
-            assert_eq!(ops.stats().live_mapped_ranges, 0);
-
-            // Subsequent retry succeeds cleanly at the exact same VA.
-            assert!(slab.ensure_mapped(GRAN).unwrap());
-            assert_eq!(slab.ptr(), base_va);
-            assert_eq!(slab.mapped_bytes(), GRAN);
-            assert_eq!(ops.stats().live_handles, 1);
-        }
-
-        let st = ops.stats();
-        assert_eq!(st.live_reservations, 0);
-        assert_eq!(st.live_handles, 0);
-        assert_eq!(st.live_mapped_ranges, 0);
-        assert_eq!(st.live_physical_bytes, 0);
-    }
-
-    #[test]
-    fn default_vmm_scratch_reserve_accommodates_long_video_scratch_without_raw_fallback() {
-        const GIB: usize = 1024 * 1024 * 1024;
-        assert!(
-            DEFAULT_VMM_SCRATCH_RESERVE_BYTES >= 16 * GIB,
-            "DEFAULT_VMM_SCRATCH_RESERVE_BYTES must be >= 16 GiB (got {} B)",
-            DEFAULT_VMM_SCRATCH_RESERVE_BYTES
-        );
-
-        let ops = MockVmmOps::new(2 * 1024 * 1024);
-        {
-            let mut slab =
-                VmmSlabMachine::reserve(ops.clone(), DEFAULT_VMM_SCRATCH_RESERVE_BYTES).unwrap();
-            let base_va = slab.ptr();
-            // Pure virtual reservation consumes 0 bytes of physical VRAM.
-            assert_eq!(ops.stats().live_physical_bytes, 0);
-            // Growing across 6.5 GiB -> 9 GiB (e.g. Orbit 112.5k-token Q/K/V/out + 2.32 GiB Sol
-            // workspace) stays on the exact same virtual address with zero raw fallback!
-            assert!(slab.ensure_mapped(6_500 * 1024 * 1024).unwrap());
-            assert_eq!(slab.ptr(), base_va);
-            assert!(slab.ensure_mapped(9 * GIB).unwrap());
-            assert_eq!(slab.ptr(), base_va);
-            assert_eq!(slab.mapped_bytes(), 9 * GIB);
-        }
-        assert_eq!(ops.stats().live_reservations, 0);
-        assert_eq!(ops.stats().live_handles, 0);
-        assert_eq!(ops.stats().live_physical_bytes, 0);
     }
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn vmm_plan_registry_deactivates_and_allows_plan_switch_and_reactivation() {
-        struct StubVmmBackend;
-        impl varena::VmmBackend for StubVmmBackend {
-            fn device_ordinal(&self) -> i32 { 8 }
-            fn granularity(&self) -> usize { varena::SLAB_GRANULARITY }
-            fn nvml_free_at_open(&self) -> usize { 64 << 20 }
-            fn measured_ctx_overhead(&self) -> usize { 0 }
-            fn reserve_va(&self, _bytes: usize) -> varena::Result<u64> { Ok(0x1000_0000) }
-            fn free_va(&self, _va: u64, _bytes: usize) -> varena::Result<()> { Ok(()) }
-            fn create_physical(&self, _bytes: usize) -> varena::Result<u64> { Ok(1) }
-            fn map(&self, _va: u64, _bytes: usize, _handle: u64) -> varena::Result<()> { Ok(()) }
-            fn unmap(&self, _va: u64, _bytes: usize) -> varena::Result<()> { Ok(()) }
-            fn release_physical(&self, _handle: u64) -> varena::Result<()> { Ok(()) }
-            fn record_event(&self, _stream: u64) -> varena::Result<u64> { Ok(1) }
-            fn query_event(&self, _event: u64) -> varena::Result<bool> { Ok(true) }
-            fn sync_event(&self, _event: u64) -> varena::Result<()> { Ok(()) }
-            fn destroy_event(&self, _event: u64) -> varena::Result<()> { Ok(()) }
-            fn stream_wait_event(&self, _stream: u64, _event: u64) -> varena::Result<()> { Ok(()) }
-            fn stream_is_capturing(&self, _stream: u64) -> varena::Result<bool> { Ok(false) }
-            fn ctx_synchronize(&self) -> varena::Result<()> { Ok(()) }
-            fn copy_dtoh_sync(&self, _dst: &mut [u8], _src_va: u64, _stream: u64) -> varena::Result<()> { Ok(()) }
-            fn copy_htod_sync(&self, _dst_va: u64, _src: &[u8], _stream: u64) -> varena::Result<()> { Ok(()) }
-            fn memset_async(&self, _dst_va: u64, _value: u8, _bytes: usize, _stream: u64) -> varena::Result<()> { Ok(()) }
-            fn mem_info(&self) -> varena::Result<(usize, usize)> { Ok((64 << 20, 64 << 20)) }
-            fn nvml_free_bytes(&self) -> Option<u64> { Some(64 << 20) }
-            fn nvml_process_used_bytes(&self, _pid: u32) -> Option<u64> { Some(0) }
-            fn device_graph_mem_trim(&self) -> varena::Result<()> { Ok(()) }
-        }
-        let mgr = varena::GpuMemoryManager::with_backend_and_reserve(Arc::new(StubVmmBackend), 0);
-        let reg_a = VmmPlanRegistry::default();
-        let reg_b = VmmPlanRegistry::default();
-
-        let plan_a = varena::LoopPlan::new_on_manager(
-            Arc::clone(&mgr),
-            vec![("denoise".to_owned(), Vec::new())],
-        )
-        .unwrap();
-        let flag_a = Arc::new(AtomicBool::new(false));
-        reg_a.register(&plan_a, &flag_a);
-
-        let plan_b = varena::LoopPlan::new_on_manager(
-            Arc::clone(&mgr),
-            vec![("denoise".to_owned(), Vec::new())],
-        )
-        .unwrap();
-        let flag_b = Arc::new(AtomicBool::new(false));
-        reg_b.register(&plan_b, &flag_b);
-
-        // Model A activates its denoise plan.
-        plan_a.activate("denoise").unwrap();
-        flag_a.store(true, Ordering::Release);
-        assert!(plan_a.is_active());
-        assert!(plan_b.activate("denoise").is_err());
-
-        // Engine A demotes (`release_ephemeral_buffers` / `reclaim_own_vmm_weights` / guard drop).
-        assert_eq!(reg_a.deactivate_all_except(None), 1);
-        assert!(!plan_a.is_active());
-        assert!(!flag_a.load(Ordering::Acquire));
-
-        // Model B activates on the exact same GPU without error.
-        plan_b.activate("denoise").unwrap();
-        flag_b.store(true, Ordering::Release);
-        assert!(plan_b.is_active());
-
-        // Engine B finishes denoise / demotes; Model A cleanly re-activates on its next warm invoke.
-        assert_eq!(reg_b.deactivate_all_except(None), 1);
-        assert!(!plan_b.is_active());
-        assert!(!flag_b.load(Ordering::Acquire));
-        plan_a.activate("denoise").unwrap();
-        flag_a.store(true, Ordering::Release);
-        assert!(plan_a.is_active());
-
-        // Dead weak references are pruned cleanly after dropping a temporary plan.
+    fn bounded_lru_graph_slot_table_recycles_discarded_and_evicts_lru_owners() {
+        let owner = || Arc::new(());
+        let resolve = |t: &mut GraphSlotTable, owner: &Arc<()>, ns: u16, block: usize, hard: &[usize], preferred: &[usize]| {
+            t.resolve_with_evictions((ns, block, 0, 0, u64::from(ns)), &Arc::downgrade(owner), hard, preferred)
+        };
+        let mut table = GraphSlotTable::new(2);
         {
-            let ephemeral = varena::LoopPlan::new_on_manager(
-                Arc::clone(&mgr),
-                vec![("denoise".to_owned(), Vec::new())],
-            )
-            .unwrap();
-            let ephemeral_flag = Arc::new(AtomicBool::new(false));
-            reg_a.register(&ephemeral, &ephemeral_flag);
-            assert_eq!(reg_a.entries.lock().unwrap().len(), 2);
+            let (o1, o2) = (owner(), owner());
+            let (l1, e1) = resolve(&mut table, &o1, 10, 0, &[], &[]).unwrap();
+            let (l2, e2) = resolve(&mut table, &o2, 11, 0, &[], &[]).unwrap();
+            assert_eq!((l1.slot_idx, l2.slot_idx, e1.len(), e2.len(), table.active_slots(), table.free_slots()), (0, 1, 0, 0, 2, 0));
         }
-        assert_eq!(reg_a.deactivate_all_except(None), 1);
-        assert_eq!(reg_a.entries.lock().unwrap().len(), 1);
-        assert!(!plan_a.is_active());
+        // Slots of dropped owners are reclaimed when the table is full.
+        let (o3, o4, o5) = (owner(), owner(), owner());
+        let (l3, evicted_dead) = resolve(&mut table, &o3, 12, 0, &[], &[]).unwrap();
+        assert_eq!((evicted_dead, l3.slot_idx, table.dead_reclaimed(), table.active_slots(), table.free_slots()), (vec![0, 1], 0, 2, 1, 1));
+        // A third live owner evicts the least recently used one and ends its lease.
+        let (l4, _) = resolve(&mut table, &o4, 13, 0, &[], &[]).unwrap();
+        table.touch(l4.slot_idx);
+        let (l5, evicted_lru) = resolve(&mut table, &o5, 14, 0, &[], &[]).unwrap();
+        assert_eq!((evicted_lru, l5.slot_idx, table.lru_evictions()), (vec![l3.slot_idx], l3.slot_idx, 1));
+        assert!(!table.is_lease_live(l3) && table.is_lease_live(l4) && table.is_lease_live(l5));
+        // The stale lease shares a slot with the live one and must not release it.
+        assert!(table.release_leases(&[l3]).is_empty());
+        assert!(table.is_lease_live(l5));
+        assert_eq!((table.active_slots(), table.free_slots()), (2, 0));
+        // Release, trim and clear free the slots.
+        assert_eq!(table.release_leases(&[l4]), vec![l4.slot_idx]);
+        assert_eq!((!table.is_lease_live(l4), table.trim_to(0), table.active_slots(), table.free_slots()), (true, vec![l5.slot_idx], 0, 2));
+        table.clear();
+        assert!(table.is_empty());
+
+        // `preferred` spares the caller's other slots while another owner has one, then falls back to LRU.
+        let mut table = GraphSlotTable::new(2);
+        let (a, b) = (owner(), owner());
+        let (a0, _) = resolve(&mut table, &a, 20, 0, &[], &[]).unwrap();
+        let (b0, _) = resolve(&mut table, &b, 21, 0, &[], &[]).unwrap();
+        table.touch(b0.slot_idx);
+        let (a1, evicted) = resolve(&mut table, &a, 20, 1, &[], &[a0.slot_idx]).unwrap();
+        assert_eq!(evicted, vec![b0.slot_idx]);
+        assert!(table.is_lease_live(a0) && table.is_lease_live(a1) && !table.is_lease_live(b0));
+        let (a2, evicted) = resolve(&mut table, &a, 20, 2, &[], &[a0.slot_idx, a1.slot_idx]).unwrap();
+        assert_eq!(evicted, vec![a0.slot_idx]);
+        assert!(!table.is_lease_live(a0) && table.is_lease_live(a1) && table.is_lease_live(a2));
+        // `hard` slots, an in-flight capture's own, are never evicted.
+        assert!(resolve(&mut table, &a, 20, 3, &[a1.slot_idx, a2.slot_idx], &[]).is_err());
     }
 
     #[cfg(feature = "metal")]
@@ -9150,266 +4914,17 @@ mod tests {
     }
 
     #[test]
-    fn select_baked_overlay_targets_handles_shared_block_norms_dora_and_revert_safely() {
-        use crate::raw_weights::{BoundPart, BoundTensor};
-        use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
-
-        let make_part = |role: &str, offset: u64, length: u64| BoundPart {
-            role: role.into(),
-            dtype: "u8".into(),
-            shape: vec![length],
-            region_offset: offset,
-            length,
-            chunk: 0,
-            chunk_offset: 0,
-        };
-
-        // Shared transformer block packing 1D RMSNorm + FP8 + INT8 (256-aligned) + NVFP4 +
-        // unaligned INT8 + BF16 linear inside ONE `varena::Region` (matching MiniMax H3).
-        let layout = BlockRegionLayout {
-            name: "transformer_blocks.0".into(),
-            kind: BlockGroupKind::StreamedBlock,
-            aligned_bytes: 16 * 1024 * 1024,
-            raw_stored_bytes: 16 * 1024 * 1024,
-            logical_bytes: 16 * 1024 * 1024,
-            dominant_lane: QuantLane::Fp8Rowwise,
-            tensors: vec![
-                BoundTensor {
-                    key: "transformer_blocks.0.norm1.weight".into(),
-                    logical_dtype: "bf16".into(),
-                    logical_shape: vec![512],
-                    lane: QuantLane::Bf16,
-                    stored_bytes: 1024,
-                    logical_bytes: 1024,
-                    parts: vec![make_part("", 0, 1024)],
-                },
-                BoundTensor {
-                    key: "transformer_blocks.0.attn.to_q.weight".into(),
-                    logical_dtype: "fp8_e4m3".into(),
-                    logical_shape: vec![64, 256],
-                    lane: QuantLane::Fp8Rowwise,
-                    stored_bytes: 64 * 256 + 256,
-                    logical_bytes: 64 * 256 * 2,
-                    parts: vec![
-                        make_part("weight", 1024, 64 * 256),
-                        make_part("scale", 1024 + 64 * 256, 64 * 4),
-                    ],
-                },
-                BoundTensor {
-                    key: "transformer_blocks.0.attn.to_k.weight".into(),
-                    logical_dtype: "i8".into(),
-                    logical_shape: vec![64, 256],
-                    lane: QuantLane::Int8ConvRot,
-                    stored_bytes: 64 * 256 + 256,
-                    logical_bytes: 64 * 256 * 2,
-                    parts: vec![
-                        make_part("weight", 32768, 64 * 256),
-                        make_part("scale", 32768 + 64 * 256, 64 * 4),
-                    ],
-                },
-                BoundTensor {
-                    key: "transformer_blocks.0.attn.to_v.weight".into(),
-                    logical_dtype: "u8".into(),
-                    logical_shape: vec![64, 256],
-                    lane: QuantLane::Nvfp4,
-                    stored_bytes: 64 * 128 + 64 * 16 + 4,
-                    logical_bytes: 64 * 256 * 2,
-                    parts: vec![
-                        make_part("weight", 65536, 64 * 128),
-                        make_part("scale", 65536 + 64 * 128, 64 * 16),
-                        make_part("scale_2", 65536 + 64 * 128 + 64 * 16, 4),
-                    ],
-                },
-                BoundTensor {
-                    key: "transformer_blocks.0.attn.odd_int8.weight".into(),
-                    logical_dtype: "i8".into(),
-                    logical_shape: vec![64, 128],
-                    lane: QuantLane::Int8ConvRot,
-                    stored_bytes: 64 * 128 + 256,
-                    logical_bytes: 64 * 128 * 2,
-                    parts: vec![
-                        make_part("weight", 98304, 64 * 128),
-                        make_part("scale", 98304 + 64 * 128, 64 * 4),
-                    ],
-                },
-                BoundTensor {
-                    key: "transformer_blocks.0.attn.bf16_proj.weight".into(),
-                    logical_dtype: "bf16".into(),
-                    logical_shape: vec![64, 256],
-                    lane: QuantLane::Bf16,
-                    stored_bytes: 64 * 256 * 2,
-                    logical_bytes: 64 * 256 * 2,
-                    parts: vec![make_part("", 131072, 64 * 256 * 2)],
-                },
-            ],
-        };
-
-        let policy = QuantPolicy::default();
-        let support = QuantBakeSupport::all_copy_on_write();
-
-        // Empty LoraSet maps to canonical fingerprint 0 (clean revert state) with 0 bake targets.
-        let empty = LoraSet::empty();
-        assert_eq!(active_lora_overlay_fingerprint(&empty), 0);
-        assert!(
-            select_baked_overlay_targets(
-                &layout,
-                &empty,
-                &policy,
-                SmArch::Sm120,
-                DEFAULT_LORA_EXECUTION_STEPS,
-                support,
-            )
-            .unwrap()
-            .is_empty()
-        );
-
-        let mk_delta = |name: &str, k: usize, n: usize, dora: Option<Vec<f32>>| {
-            LoraLayerDelta::new(
-                name,
-                k,
-                n,
-                4,
-                4.0,
-                vec![0.01f32; 4 * k],
-                vec![0.02f32; n * 4],
-                dora,
-                LoraFormat::StandardLora,
-            )
-            .unwrap()
-        };
-
-        let adapter = LoraAdapter::from_layers(
-            "h3_turbo",
-            LoraFormat::StandardLora,
-            1.0,
-            vec![
-                mk_delta("transformer_blocks.0.attn.to_q", 256, 64, None),
-                mk_delta("transformer_blocks.0.attn.to_k", 256, 64, None),
-                // DoRA on `to_v` must skip baking `to_v` without breaking `to_q` / `to_k`.
-                mk_delta("transformer_blocks.0.attn.to_v", 256, 64, Some(vec![1.0; 64])),
-                // Non-256-aligned INT8 must skip cleanly to LiveLowRank.
-                mk_delta("transformer_blocks.0.attn.odd_int8", 128, 64, None),
-                // BF16 linear stays untouched in the CoW region and runs BF16 runtime LoRA.
-                mk_delta("transformer_blocks.0.attn.bf16_proj", 256, 64, None),
-            ],
-        );
-        let loras = LoraSet::empty().with_adapter(adapter);
-        assert_ne!(active_lora_overlay_fingerprint(&loras), 0);
-
-        let targets = select_baked_overlay_targets(
-            &layout,
-            &loras,
-            &policy,
-            SmArch::Sm120,
-            DEFAULT_LORA_EXECUTION_STEPS,
-            support,
-        )
-        .unwrap();
-        let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec![
-                "transformer_blocks.0.attn.to_q.weight",
-                "transformer_blocks.0.attn.to_k.weight",
-            ]
-        );
-        assert_eq!(targets[0].lane, QuantLane::Fp8Rowwise);
-        assert_eq!(targets[1].lane, QuantLane::Int8ConvRot);
-
-        // 1–3 step runs without DoRA fall back to LiveLowRank (0 bake targets), while 4-step Turbo
-        // quantized runs remain eligible for EagerBake.
-        let no_dora_loras = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
-            "turbo_no_dora",
-            LoraFormat::StandardLora,
-            1.0,
-            vec![mk_delta("transformer_blocks.0.attn.to_q", 256, 64, None)],
-        ));
-        assert!(
-            select_baked_overlay_targets(&layout, &no_dora_loras, &policy, SmArch::Sm120, 1, support)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            select_baked_overlay_targets(&layout, &no_dora_loras, &policy, SmArch::Sm120, 3, support)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            select_baked_overlay_targets(&layout, &no_dora_loras, &policy, SmArch::Sm120, 4, support)
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Engine::set_planned_denoise_steps propagates actual step counts and defaults cleanly.
-        let engine = Engine::cpu(SmArch::Sm120);
-        assert_eq!(engine.planned_denoise_steps(), DEFAULT_LORA_EXECUTION_STEPS);
-        engine.set_planned_denoise_steps(Some(4));
-        assert_eq!(engine.planned_denoise_steps(), 4);
-        engine.set_planned_denoise_steps(Some(1));
-        assert_eq!(engine.planned_denoise_steps(), 1);
-        engine.set_planned_denoise_steps(None);
-        assert_eq!(engine.planned_denoise_steps(), DEFAULT_LORA_EXECUTION_STEPS);
-
-        // Non-DoRA NVFP4 target includes exact `scale_2` offset.
-        let nvfp4_loras = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
-            "nvfp4_only",
-            LoraFormat::StandardLora,
-            1.0,
-            vec![mk_delta("transformer_blocks.0.attn.to_v", 256, 64, None)],
-        ));
-        let nvfp4_targets = select_baked_overlay_targets(
-            &layout,
-            &nvfp4_loras,
-            &policy,
-            SmArch::Sm120,
-            DEFAULT_LORA_EXECUTION_STEPS,
-            support,
-        )
-        .unwrap();
-        assert_eq!(nvfp4_targets.len(), 1);
-        assert_eq!(nvfp4_targets[0].lane, QuantLane::Nvfp4);
-        assert_eq!(nvfp4_targets[0].scale2_offset, Some(65536 + 64 * 128 + 64 * 16));
-
-        // Shape mismatch fails loudly with Error::Weights.
-        let bad_shape = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
-            "bad_shape",
-            LoraFormat::StandardLora,
-            1.0,
-            vec![mk_delta("transformer_blocks.0.attn.to_q", 256, 32, None)],
-        ));
-        assert!(matches!(
-            select_baked_overlay_targets(
-                &layout,
-                &bad_shape,
-                &policy,
-                SmArch::Sm120,
-                DEFAULT_LORA_EXECUTION_STEPS,
-                support,
-            ),
-            Err(Error::Weights(_))
-        ));
-    }
-
-    #[test]
-    fn process_group_comm_generation_ordered_physical_ranks_and_graph_key() {
-        use crate::toolkit::graph_cache::GraphKey;
+    fn process_group_comm_generation_and_ordered_physical_ranks() {
         let single = ProcessGroup::single();
         assert_eq!((single.world_size(), single.rank(), single.comm_generation(), single.ordered_physical_ranks()), (1, 0, 0, &[0][..]));
         let sim = ProcessGroup::simulated_cpu(4, 2).unwrap();
         assert_eq!((sim.comm_generation(), sim.ordered_physical_ranks()), (0, &[0, 1, 2, 3][..]));
 
         let pg_a = ProcessGroup::simulated_cpu_with_ranks(4, 1, 41, vec![2, 3, 5, 7]).unwrap();
-        let pg_b = ProcessGroup::simulated_cpu_with_ranks(4, 1, 42, vec![2, 3, 5, 7]).unwrap();
-        let pg_c = ProcessGroup::simulated_cpu_with_ranks(4, 1, 41, vec![7, 5, 3, 2]).unwrap();
         assert_eq!((pg_a.comm_generation(), pg_a.ordered_physical_ranks()), (41, &[2, 3, 5, 7][..]));
         assert!(ProcessGroup::simulated_cpu_with_ranks(2, 0, 1, vec![0]).is_err());
         assert!(ProcessGroup::simulated_cpu_with_ranks(2, 0, 1, vec![3, 3]).is_err());
         assert!(ProcessGroup::simulated_cpu_with_ranks(2, 2, 1, vec![0, 1]).is_err());
-
-        let key = |pg: &ProcessGroup| GraphKey::builder(0, 0).comm(pg.comm_generation(), pg.ordered_physical_ranks().to_vec()).build().fingerprint();
-        assert_ne!(key(&pg_a), key(&pg_b), "distinct comm_generation must produce distinct GraphKey");
-        assert_ne!(key(&pg_a), key(&pg_c), "distinct ordered_physical_ranks must produce distinct GraphKey");
         #[cfg(feature = "cuda")]
         {
             let _ctor: fn(Arc<NcclProcessRankComm>) -> Result<Arc<ProcessGroup>> = ProcessGroup::from_rank_comm;
@@ -9428,75 +4943,5 @@ mod tests {
         assert!(matches!(sim.broadcast_host_bytes(&engine, Some(b"hello"), 0), Err(Error::Unsupported(_))));
         let sim_f = ProcessGroup::simulated_cpu(2, 1).unwrap();
         assert!(matches!(sim_f.broadcast_host_bytes(&engine, None, 0), Err(Error::Unsupported(_))));
-    }
-
-    #[test]
-    fn release_ephemeral_buffers_preserves_lora_cache_captured_graphs_and_loop_prefix() {
-        // 1. Structural contract on the CUDA implementation of `release_ephemeral_buffers_inner`:
-        //    must NEVER wipe `lora_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`, or call
-        //    `cuda.deactivate_vmm_plans()` (which previously forced `any_non_vmm_freed = true`,
-        //    destroying all 100 captured DiT `CUgraphExec`s and deactivating `LoopPrefix` plans).
-        let src = include_str!("engine.rs");
-        let start = src
-            .find("fn release_ephemeral_buffers_inner(")
-            .expect("release_ephemeral_buffers_inner must exist");
-        let end = src[start..]
-            .find("pub fn clear_weight_regions(")
-            .map(|off| start + off)
-            .expect("clear_weight_regions must follow release_ephemeral_buffers_inner");
-        let body = &src[start..end];
-        assert!(
-            !body.contains("cuda.deactivate_vmm_plans()"),
-            "release_ephemeral_buffers_inner must NOT call cuda.deactivate_vmm_plans()"
-        );
-        assert!(
-            !body.contains("cuda.lora_cache"),
-            "release_ephemeral_buffers_inner must NOT clear cuda.lora_cache"
-        );
-        assert!(
-            !body.contains("cuda.conv_ohwi_cache"),
-            "release_ephemeral_buffers_inner must NOT clear cuda.conv_ohwi_cache"
-        );
-        assert!(
-            !body.contains("cuda.bicubic_weights_cache"),
-            "release_ephemeral_buffers_inner must NOT clear cuda.bicubic_weights_cache"
-        );
-
-        // 2. Runtime invariant: on a stable-VA VMM scratch engine, `release_ephemeral_buffers()`
-        //    and `release_ephemeral_buffers_reporting()` unmap idle scratch pages while preserving
-        //    `graph_scratch_generation == 0` and leaving `pin_loop_prefix_for_groups` callable
-        //    cleanly on non-CUDA builds.
-        const GRAN: usize = 2 * 1024 * 1024;
-        const RESERVE: usize = 16 * 1024 * 1024;
-        let eng = Engine::cpu_with_stable_va_scratch(SmArch::Sm120, GRAN, RESERVE);
-        let ctx = crate::v1::ctx::StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
-        let arena_id = ctx.scratch().arena_id();
-        assert_eq!(eng.cpu_vmm_slab_mapped_bytes(arena_id), Some(GRAN));
-        assert_eq!(eng.graph_scratch_generation(), 0);
-        let freed = eng.release_ephemeral_buffers_reporting();
-        assert_eq!(freed, (GRAN + 64 * 1024) as u64);
-        assert_eq!(eng.ephemeral_vram_bytes(), 0);
-        assert_eq!(eng.cpu_vmm_slab_mapped_bytes(arena_id), Some(0));
-        assert_eq!(
-            eng.graph_scratch_generation(),
-            0,
-            "stable-VA ephemeral release must preserve captured graph generation"
-        );
-        assert!(eng.pin_loop_prefix_for_groups(&["transformer_blocks.0"], 0, 1).is_none());
-    }
-
-    #[test]
-    fn release_ephemeral_buffers_from_reclaim_hook_credits_only_vmm_unmaps() {
-        const GRAN: usize = 2 * 1024 * 1024;
-        const RESERVE: usize = 16 * 1024 * 1024;
-        let eng = Engine::cpu_with_stable_va_scratch(SmArch::Sm120, GRAN, RESERVE);
-        let ctx = crate::v1::ctx::StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
-        let arena_id = ctx.scratch().arena_id();
-        assert_eq!(eng.cpu_vmm_slab_mapped_bytes(arena_id), Some(GRAN));
-        // Reclaim-hook path must credit ONLY synchronous VMM unmaps, excluding non-VMM buffers.
-        let freed = eng.release_ephemeral_buffers_from_reclaim_hook();
-        assert_eq!(freed, GRAN as u64);
-        assert_eq!(eng.ephemeral_vram_bytes(), 0);
-        assert_eq!(eng.cpu_vmm_slab_mapped_bytes(arena_id), Some(0));
     }
 }

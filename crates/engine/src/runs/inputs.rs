@@ -363,23 +363,25 @@ fn validate_request_obj(
         return Ok(());
     };
     fold_request_aliases(&schema, obj)?;
-    let mut unknown: Vec<String> = obj
-        .keys()
-        .filter(|name| {
-            !schema.fields.iter().any(|f| f.name == **name)
-                && !SYSTEM_FIELDS.contains(&name.as_str())
-        })
-        .cloned()
-        .collect();
-    if !unknown.is_empty() {
-        unknown.sort();
-        let target = format_target(interface, entry, package);
-        return Err(refuse_unknown_top_level(
-            target.as_deref(),
-            entry,
-            &schema,
-            &unknown,
-        ));
+    if !schema.open {
+        let mut unknown: Vec<String> = obj
+            .keys()
+            .filter(|name| {
+                !schema.fields.iter().any(|f| f.name == **name)
+                    && !SYSTEM_FIELDS.contains(&name.as_str())
+            })
+            .cloned()
+            .collect();
+        if !unknown.is_empty() {
+            unknown.sort();
+            let target = format_target(interface, entry, package);
+            return Err(refuse_unknown_top_level(
+                target.as_deref(),
+                entry,
+                &schema,
+                &unknown,
+            ));
+        }
     }
     validate_envelope_fields(&schema, obj)?;
     let staged = build_staged_set(inputs);
@@ -471,7 +473,7 @@ fn non_file_branch_matches(ty: &Type, value: &Value) -> bool {
         (Type::Literal(members), value) => members.iter().any(|m| m == value),
         (Type::List(_), Value::Array(_)) => true,
         (Type::Map(_) | Type::Struct(_) | Type::Pickup(_), Value::Object(_)) => true,
-        (Type::Model | Type::Unknown, _) => true,
+        (Type::Model | Type::Json | Type::Unknown, _) => true,
         _ => false,
     }
 }
@@ -692,6 +694,7 @@ fn check_value(
         | Type::Shape
         | Type::Seed
         | Type::Model
+        | Type::Json
         | Type::Unknown => Ok(()),
     }
 }
@@ -962,23 +965,10 @@ mod tests {
         validate_and_normalize_request(entry, &mut valid, &[img]).unwrap();
     }
 
+    /// A queued video upscale/regenerate request that says `strength` (now `denoise`) is refused, never run with the default.
     #[test]
-    fn queued_kandinsky_must_never_drop_old_guidance() {
-        let iface = api::builtins::find("kandinsky-6").unwrap().interface_value();
-        let entry = api::interface::entrypoint(&iface, "generate").unwrap();
-        let check = |p: &mut Value| validate_and_normalize_request_with_interface(Some(&iface), entry, None, p, &[]);
-        let mut old = json!({"guidance_scale": 4.0});
-        assert_eq!(check(&mut old).unwrap_err().code, OPTION_RETIRED_CODE);
-        assert_eq!(old["guidance_scale"], 4.0);
-        let mut new = json!({"guidance": 4.0});
-        check(&mut new).unwrap();
-        assert_eq!(new["guidance"], 4.0);
-    }
-
-    /// A queued image-to-image request that says `strength` (now `denoise`) is refused, never run with the default.
-    #[test]
-    fn queued_img2img_must_never_drop_old_strength() {
-        for (package, function) in [("sdxl", "generate"), ("anima", "image"), ("moss-image", "image_to_image")] {
+    fn queued_renoise_must_never_drop_old_strength() {
+        for (package, function) in [("minimax-h3", "regenerate_shot"), ("minimax-h3", "upscale")] {
             let iface = api::builtins::find(package).unwrap().interface_value();
             let entry = api::interface::entrypoint(&iface, function).unwrap();
             let check = |p: &mut Value| validate_and_normalize_request_with_interface(Some(&iface), entry, None, p, &[]);
@@ -1107,5 +1097,51 @@ mod tests {
                 err_draft.message
             );
         }
+    }
+
+    #[test]
+    fn open_request_schema_allows_custom_fields_while_closed_rejects_them() {
+        let open_entry = json!({
+            "name": "run",
+            "request": {
+                "open": true,
+                "fields": [
+                    { "name": "prompt", "type": "str", "wire": "optional", "default": "" }
+                ]
+            }
+        });
+        let closed_entry = json!({
+            "name": "run",
+            "request": {
+                "open": false,
+                "fields": [
+                    { "name": "prompt", "type": "str", "wire": "optional", "default": "" }
+                ]
+            }
+        });
+        let mut payload = json!({
+            "prompt": "studio watch",
+            "concept": "minimalist editorial",
+            "candidates": 3,
+            "nested": { "seed": 42 }
+        });
+
+        validate_request_inputs(&open_entry, &payload, &[])
+            .expect("open: true must accept undeclared custom JSON fields at admission");
+        validate_and_normalize_request_with_interface(
+            None,
+            &open_entry,
+            Some("local/bare-pkg"),
+            &mut payload,
+            &[],
+        )
+        .expect("open: true must accept undeclared custom JSON fields in prepare");
+        assert_eq!(payload["concept"], "minimalist editorial");
+        assert_eq!(payload["candidates"], 3);
+        assert_eq!(payload["nested"]["seed"], 42);
+
+        let err_closed = validate_request_inputs(&closed_entry, &payload, &[]).unwrap_err();
+        assert_eq!(err_closed.code, "invalid_request");
+        assert!(err_closed.message.contains("concept") || err_closed.message.contains("candidates"));
     }
 }

@@ -3,7 +3,7 @@
 //! Exercises 100% real encrypted `project.db` + FUSE/view mount + Calcifer vault endpoints:
 //! 1. Non-interactive `cozy new` without credential refuses with `vault_credential`.
 //! 2. `--recovery-out` inside the project directory is refused.
-//! 3. `cozy new` encrypted creates project + `cozy1...` recovery secret file outside project.
+//! 3. `cozy new` encrypted creates project + `cozy1...` recovery secret file outside project, its vault's configuration on the disk.
 //! 4. `cozy status --json` and `cozy vault status --json` confirm unlocked encrypted vault.
 //! 5. Applies a plaintext canary text node into the encrypted project.
 //! 6. `cozy lock` unmounts view, enforces `project_locked` on reads, and leaves zero canary plaintext on disk.
@@ -12,12 +12,52 @@
 //! 9. Lock + unlock via `cozy1...` recovery secret restores readable access.
 //! 10. Passphrase rotation (`cozy vault passphrase`) invalidates old passphrase and unlocks with new one.
 //! 11. `cozy open --json` returns a live HTTP 200 `/p/<code>` URL.
+//! 12. A run that needs no GPU (`echo.wat`): locked right after it, nothing it said is on disk, and it reads the same once unlocked.
+//! 13. Locked with a run still going: the lock ends the run, and the project runs again.
 use serde_json::{Value, json};
 
 use crate::harness::{
-    CozyRunner, HarnessConfig, JourneyError, ScratchProject, http_client, random_hex,
+    CozyRunner, HarnessConfig, JourneyError, ScratchProject, http_client, parse_last_json, random_hex,
     refusal_code, scan_dir_for_plaintext,
 };
+
+const ECHO_TOML: &str = r#"[package]
+name = "journeys/echo"
+version = "0.1.0"
+summary = "Answers its request"
+
+[[functions]]
+name = "echo"
+accelerator = false
+[functions.request]
+fields = [{ name = "input", type = "str", wire = "required" }]
+[functions.result]
+fields = [{ name = "input", type = "str" }]
+"#;
+
+/// Without securefs's configuration nothing opens a project, and securefs never flushes it (cl-1531). The kernel says whether it has
+/// given a file its place on the disk yet; None where nothing can ask it.
+fn config_on_disk(project: &std::path::Path) -> Result<Option<bool>, JourneyError> {
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    let config = project.join("project.vault.data/.config.pb");
+    std::fs::metadata(&config)?;
+    let Ok(asked) = std::process::Command::new("filefrag")
+        .arg("-v")
+        .arg(&config)
+        .output()
+    else {
+        return Ok(None);
+    };
+    let said = String::from_utf8_lossy(&asked.stdout);
+    if said.contains("delalloc") {
+        return Err(JourneyError::Assertion(format!(
+            "`cozy new` was done before the vault's configuration was on the disk: {said}"
+        )));
+    }
+    Ok(asked.status.success().then_some(true))
+}
 
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
     let mut scratch = ScratchProject::allocate("j1_vault", runner.env().clone(), config.keep_on_failure)?;
@@ -89,6 +129,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             "expected created=true, got {created}"
         )));
     }
+    let on_disk = config_on_disk(&scratch.path)?;
     let code = created
         .get("code")
         .and_then(Value::as_str)
@@ -281,11 +322,60 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         )));
     }
 
+    // 12. Its records live in the project's own database, which must be let go before the view can unmount.
+    // `echo` is called through a built package's folder, and `spin` through a module with nothing beside it.
+    let wasm = wat::parse_str(include_str!("echo.wat")).map_err(|e| JourneyError::Assertion(e.to_string()))?;
+    let (package, bare) = (scratch.support_dir.join("echo"), scratch.support_dir.join("bare.wasm"));
+    std::fs::create_dir(&package)?;
+    std::fs::write(package.join("module.wasm"), &wasm)?;
+    std::fs::write(&bare, &wasm)?;
+    std::fs::write(package.join("cozy.toml"), ECHO_TOML)?;
+    let package = package.to_string_lossy();
+    runner.run_json("build a package", &["package", "build", &package, "--json"], &scratch.support_dir)?;
+    let (echo, spin) = (format!("{package}/echo"), format!("{}/spin", bare.display()));
+    let said = format!("COZY_J1_RUN_CANARY_{}", random_hex(8));
+    let input = format!("input={said}");
+    let unlock = |label: &str| runner.run_json(label, &["unlock", "--passphrase-file", &pass2.to_string_lossy(), "--json"], &scratch.path);
+    let record = |label: &str, run: &str| runner.run_ok(label, &["run", "watch", run, "--once", "--json"], &scratch.path).map(|rec| rec.stdout);
+    runner.run_json("run without a GPU", &["run", &echo, &input, "--json"], &scratch.path)?;
+    runner.run_json("lock right after a run", &["lock", "--json"], &scratch.path)?;
+    let leaked = scan_dir_for_plaintext(&scratch.path, said.as_bytes())?;
+    if !leaked.is_empty() {
+        return Err(JourneyError::Assertion(format!("a run's text is on disk in the locked project: {leaked:?}")));
+    }
+    unlock("unlock after a run")?;
+    let first = record("the run, unlocked", "1")?;
+    if !first.contains(&said) {
+        return Err(JourneyError::Assertion(format!("the run's record lost its text: {first}")));
+    }
+
+    // 13.
+    runner.run_json("start a run that goes on", &["run", &spin, &input, "--detach", "--json"], &scratch.path)?;
+    loop {
+        let going = runner.run_json("wait until it runs", &["run", "show", "2", "--json"], &scratch.path)?;
+        match (going["status"].as_str(), going["machine_state"].as_str()) {
+            (Some("in_progress"), Some("running")) => break,
+            (Some("queued" | "in_progress"), _) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            _ => return Err(JourneyError::Assertion(format!("expected a run still going, got {going}"))),
+        }
+    }
+    runner.run_json("lock with a run still going", &["lock", "--json"], &scratch.path)?;
+    unlock("unlock after ending a run")?;
+    let ended = runner.run_raw("the run the lock ended", &["run", "show", "2", "--json"], &scratch.path)?;
+    if parse_last_json(&ended.stdout).ok().is_none_or(|run| run["status"] != "canceled") {
+        return Err(JourneyError::Assertion(format!("expected the lock to cancel the run, got {}", ended.stdout)));
+    }
+    runner.run_json("run again", &["run", &echo, &input, "--json"], &scratch.path)?;
+    if record("the first run, after both locks", "1")? != first {
+        return Err(JourneyError::Assertion("the first run's record changed across a lock".into()));
+    }
+
     scratch.mark_succeeded();
     Ok(json!({
         "project_code": code,
         "open_url": url,
         "open_http_status": resp.status().as_u16(),
         "plaintext_leaks_on_disk": 0,
+        "vault_config_on_disk": on_disk,
     }))
 }

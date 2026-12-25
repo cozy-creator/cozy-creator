@@ -378,12 +378,14 @@ mod user_pkg {
                     let (k, v) = kv_out.unwrap();
                     (k, v, y)
                 };
-                let head_norm = if use_hf && s.has_weight("mtp.shared_head_norm.weight") {
-                    "mtp.shared_head_norm"
+                let head_norm = if use_hf {
+                    "mtp.shared_head_norm".to_owned()
                 } else {
-                    cfg.shared_head_norm_or_target()
+                    format!("blk.{}.nextn.shared_head_norm", cfg.trunk_layers)
                 };
-                let h_out = oracle_rms(&s, head_norm, y, cfg)?;
+                // A head without a norm of its own takes the model's.
+                let own = s.has_weight(&format!("{head_norm}.weight"));
+                let h_out = oracle_rms(&s, if own { &head_norm } else { "output_norm" }, y, cfg)?;
                 let last_row = s.slice(h_out, 1, seq_len - 1, 1)?;
                 let logits = s.linear("output", last_row, cfg.vocab_size)?;
                 Ok(vec![k_out, v_out, logits])
@@ -893,7 +895,6 @@ fn tiny_qwen35_config(hf_style: bool, has_mtp_draft: bool) -> Qwen35Config {
         nextn: if has_mtp_draft && !hf_style {
             Some(Qwen35NextnConfig {
                 embed_table: None,
-                shared_head_norm: Some("nextn.shared_head_norm".into()),
                 shared_head: None,
                 draft_vocab_size: None,
                 d2t_key: None,
@@ -1124,14 +1125,14 @@ fn populate_qwen35_weights(
         .unwrap();
 
     if cfg.has_mtp_draft {
-        let (prefix, enorm, hnorm, eh_proj, post_norm, shared_norm) = if hf_style {
+        let (prefix, enorm, hnorm, eh_proj, post_norm, own_norm) = if hf_style {
             (
                 "mtp".to_owned(),
                 "enorm",
                 "hnorm",
                 "eh_proj",
                 "ffn_norm",
-                "mtp.shared_head_norm",
+                "shared_head_norm",
             )
         } else {
             (
@@ -1241,7 +1242,12 @@ fn populate_qwen35_weights(
             )
             .unwrap();
         store
-            .insert_f32(slot, format!("{shared_norm}.weight"), [h], &vec![norm_val; h])
+            .insert_f32(
+                slot,
+                format!("{prefix}.{own_norm}.weight"),
+                [h],
+                &(0..h).map(|i| norm_val + 0.1 * (i % 3) as f32).collect::<Vec<_>>(),
+            )
             .unwrap();
     }
 }
@@ -1629,7 +1635,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         assert!(matches!(stop_out.stop, StopReason::StopString(_)));
         assert!(stop_out.tokens.len() <= 3);
 
-        // 6. Grammar lockstep with forced draft: must honor allowed tokens cleanly.
+        // 6. A grammar with forced drafts: must honor allowed tokens cleanly.
         let alpha_id = make_vl_tokenizer().encode("alpha")[0];
         let opts_gram = GenerateOptions {
             sampling: Sampling::Greedy,
@@ -2295,9 +2301,18 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
 
 #[test]
 fn p4_4_shifted_mtp_prompt_catchup_first_proposal_and_post_rejection_kv_match_oracle() {
-    let cfg = tiny_qwen35_config(true, true);
+    for (hf_style, own_norm) in [(true, true), (false, true), (false, false)] {
+        shifted_mtp_matches_oracle(hf_style, own_norm);
+    }
+}
+
+fn shifted_mtp_matches_oracle(hf_style: bool, own_norm: bool) {
+    let cfg = tiny_qwen35_config(hf_style, true);
     let store = Arc::new(CheckpointWeightStore::new());
-    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+    populate_qwen35_weights(&store, "qwen35", &cfg, hf_style);
+    if !own_norm {
+        assert!(store.remove_override("qwen35", &format!("blk.{}.nextn.shared_head_norm.weight", cfg.trunk_layers)));
+    }
     let tok = make_vl_tokenizer();
 
     let mut session = make_cpu_session(Arc::clone(&store));
@@ -3142,7 +3157,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
                     &GenerateOptions {
                         sampling: Sampling::Greedy,
                         max_tokens: 4,
-                        grammar: Some(Grammar::JsonSchema(bad_schema.to_owned())),
+                        grammar: Some(Grammar::json_schema(bad_schema.to_owned())),
                         ..GenerateOptions::default()
                     },
                 ))
@@ -3204,7 +3219,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
                     &GenerateOptions {
                         sampling: Sampling::Greedy,
                         max_tokens: tokens_seq.len() as u32,
-                        grammar: Some(Grammar::JsonSchema(schema.to_owned())),
+                        grammar: Some(Grammar::json_schema(schema.to_owned())),
                         ..GenerateOptions::default()
                     },
                 ))
@@ -3604,6 +3619,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
             forward: qwen3_5::MODEL.forward,
             media: None,
             draft: None,
+            chat_dialect: None,
         };
         assert_ne!(LM_NO_MEDIA, qwen3_5::MODEL);
     }
@@ -3652,7 +3668,7 @@ fn cr451_failed_replacement_restores_target_and_draft_bytes_and_continuation() {
         assert_eq!(expected.len(), 4);
         let invalid = GenerateOptions {
             max_tokens: 0,
-            grammar: Some(Grammar::JsonSchema(r#"{"type":"object"}"#.into())),
+            grammar: Some(Grammar::json_schema(r#"{"type":"object"}"#)),
             ..GenerateOptions::default()
         };
         let error = block_on(req.generate(&mut s, &b, &MODEL, &invalid)).unwrap_err();
@@ -3715,7 +3731,7 @@ fn cr451_failed_prefill_publishes_no_reusable_prefix() {
         let mut s = req.session("qwen35").reusable();
         let mut opts = GenerateOptions {
             max_tokens: 0,
-            grammar: Some(Grammar::JsonSchema(r#"{"type":"object"}"#.into())),
+            grammar: Some(Grammar::json_schema(r#"{"type":"object"}"#)),
             ..GenerateOptions::default()
         };
         let error = block_on(req.generate(&mut s, &prompt, &MODEL, &opts)).unwrap_err();

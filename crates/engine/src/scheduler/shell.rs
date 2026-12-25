@@ -1,26 +1,25 @@
-//! Imperative single-threaded reactor shell for `Engine::NodeScheduler` (`cl-1443`, `cl-1444`).
+//! Imperative single-threaded reactor shell for `Engine::NodeScheduler` (`cl-1443`, `cl-1444`, `cr-497`).
 //!
 //! Owns [`Core`], the permanent 1-worker-per-GPU pool (`0..N-1`), and [`SharedHostWeightPool`] /
 //! [`HostRamBudget`] behind one `mpsc` inbox channel (zero two-mutex races!). Dedicated per-worker
-//! reader threads + exit watchers push unsolicited Option B frames (`ResidencyReport`, `Nccl*`,
-//! `Gang*`) and immediate EOF/exit (`Event::WorkerExited`) straight into the reactor inbox.
+//! reader threads + exit watchers push unsolicited Option B frames (`ResidencyReport`, `Nccl*`)
+//! and immediate EOF/exit (`Event::WorkerExited`) straight into the reactor inbox.
 //! Status and liveness polls read lock-free `RwLock` / `AtomicBool` snapshots without touching `Core`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use executor_api::{
-    AbortNcclComm, Answer, AttachSharedWeightSlab, Cancel, CancelExpandStage,
-    Command as WireCommand, DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame,
-    GpuResidency, Hello, InitNcclComm, Invoke, Load, MintNcclUniqueId, NcclBootstrap,
-    PrepareRequest, ReconfigGang, Release, RestoreLender, ResumeGang, StageExpandRank, Start,
-    SuspendGang, YieldLenderVram,
+    AbortNcclComm, Answer, AttachSharedWeightSlab, Cancel, Command as WireCommand,
+    DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame, GpuResidency, Hello,
+    InitNcclComm, Invoke, Load, MintNcclUniqueId, NcclBootstrap, PrepareRequest, Release, Start,
+    Yield as WireYield,
 };
 use platform::ipc::LocalStream;
 
@@ -28,7 +27,6 @@ use super::core::Core;
 use super::event_log::{ReplayReport, SchedulerEventLog};
 use super::host_budget::{HostRamBudget, SharedHostWeightPool, SharedSlabLease};
 use super::leases::{WorkerLeaseOwner, WorkerLeaseTable};
-use super::preempt::PreemptPhase;
 use super::types::{
     Command as CoreCommand, Event as CoreEvent, GpuDeviceInfo, GpuState, GpuStatusOverlay,
     JobSpec, PairwiseTopology, Tick,
@@ -78,12 +76,17 @@ pub(crate) struct GpuOccupancy {
     pub(crate) worker_incarnation: u64,
 }
 
-/// Correlated `M07` preemption event emitted to `config::MACHINE` and optional run-log hooks (`cl-1445`).
+/// Correlated `M07` yield/pause/resume lifecycle event emitted to `config::MACHINE` and optional
+/// run-log hooks (`cl-1445`, `cr-497`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PreemptionLogRecord {
-    pub(crate) run_id: String, pub(crate) job_id: JobId, pub(crate) timestamp_utc: String,
-    pub(crate) event: &'static str, pub(crate) lending_gpu: PhysicalGpuId,
-    pub(crate) step_idx: u64, pub(crate) pause_epoch: u64, pub(crate) freed_vram_bytes: u64,
+    pub(crate) run_id: String,
+    pub(crate) job_id: JobId,
+    pub(crate) timestamp_utc: String,
+    pub(crate) event: &'static str,
+    pub(crate) gpu: PhysicalGpuId,
+    pub(crate) next_step: u32,
+    pub(crate) total_steps: u32,
 }
 pub(crate) type PreemptionEventHook = Arc<dyn Fn(&PreemptionLogRecord) + Send + Sync>;
 
@@ -103,8 +106,17 @@ pub(crate) struct JobMeta {
 /// Progress callback invoked from a worker's dedicated reader thread during an active `Invoke`.
 pub(crate) type ProgressFn = Arc<dyn Fn(u32, &Frame) + Send + Sync>;
 /// Request callback invoked from a worker's dedicated reader thread for `Event::Request`.
-pub(crate) type RequestFn =
-    Arc<dyn Fn(u32, &Frame, Option<File>) -> io::Result<(Answer, Option<File>)> + Send + Sync>;
+/// Supports single-hop deferred completion pushes via `Option<&device_executor::AnswerPush>` (`cl-1495`).
+pub(crate) type RequestFn = Arc<
+    dyn Fn(
+            u32,
+            &Frame,
+            Option<File>,
+            Option<&device_executor::AnswerPush>,
+        ) -> io::Result<device_executor::SeamReply>
+        + Send
+        + Sync,
+>;
 /// Liveness verdict callback invoked by the `cl-1435` evidence-based tracker on permanent worker RPCs.
 pub(crate) type LivenessFn = Arc<dyn Fn(&platform::liveness::Report) + Send + Sync>;
 
@@ -216,6 +228,19 @@ impl Drop for GpuLease {
     }
 }
 
+/// Outcome of executing one permanent-worker gang attempt via [`GangGrant::execute_gang_with_stderr_end`].
+pub(crate) enum GangExecOutcome {
+    /// Attempt settled with rank-0 reply frame and primary `stderr.log` end byte offset.
+    Settled(Frame, u64),
+    /// Attempt yielded cleanly at a step boundary (`terminal == "paused"`). Block on `resume_rx`
+    /// to receive the resumed [`GangGrant`] (possibly with a resized GPU width) or terminal error.
+    Paused {
+        next_step: u32,
+        total_steps: u32,
+        resume_rx: mpsc::Receiver<Result<GangGrant, String>>,
+    },
+}
+
 /// Active dispatch grant delivered by [`NodeScheduler`] when `Core` emits `DispatchGangRank`
 /// for all `W` ranks of a job (after lazy NCCL comm init and shared-slab attachment complete).
 ///
@@ -230,7 +255,8 @@ pub(crate) struct GangGrant {
     #[allow(dead_code)]
     pub(crate) vram_budget_bytes: u64,
     pub(crate) yield_flag: Arc<AtomicBool>,
-    preempt_paused: Arc<AtomicBool>,
+    parent_paused: Arc<AtomicBool>,
+    checkpoint_dir: PathBuf,
     ranks: Vec<DispatchedRank>,
     inbox: mpsc::Sender<InboxMsg>,
     leases: Arc<WorkerLeaseTable>,
@@ -244,6 +270,10 @@ impl GangGrant {
 
     pub(crate) fn has_permanent_workers(&self) -> bool {
         !self.ranks.is_empty() && self.ranks.len() == self.gang_gpus.len()
+    }
+
+    pub(crate) fn is_resumed(&self) -> bool {
+        self.ranks.first().is_some_and(|r| r.resume_checkpoint.is_some())
     }
 
     #[allow(dead_code)]
@@ -273,17 +303,80 @@ impl GangGrant {
 
     /// Fan out `Start`/`Load`/`PrepareRequest`/`Invoke` across all `W` permanent gang workers.
     pub(crate) fn execute_gang(self, payload: GangInvokePayload) -> io::Result<Frame> {
-        self.execute_gang_with_stderr_end(payload).map(|(frame, _)| frame)
+        match self.execute_gang_with_stderr_end(payload)? {
+            GangExecOutcome::Settled(frame, _) => Ok(frame),
+            GangExecOutcome::Paused { .. } => {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "gang paused unexpectedly"))
+            }
+        }
     }
 
-    /// Fan out across all `W` permanent workers, also returning rank 0's `stderr.log` end byte
-    /// offset recorded strictly before `JobFinished` returns the worker to the scheduler.
-    pub(crate) fn execute_gang_with_stderr_end(mut self, payload: GangInvokePayload) -> io::Result<(Frame, u64)> {
+    /// Fan out across all `W` permanent workers, returning either settled `(frame, stderr_end)` or
+    /// [`GangExecOutcome::Paused`] with a resume grant channel when cooperatively yielded (`cr-497`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn execute_gang_with_stderr_end(self, payload: GangInvokePayload) -> io::Result<GangExecOutcome> {
+        self.execute_gang_with_release_hook(payload, |_, _| {})
+    }
+
+    /// Like [`Self::execute_gang_with_stderr_end`], invoking `before_release(failed_or_canceled, ok)`
+    /// synchronously AFTER all ranks finish and STRICTLY BEFORE sending `JobPaused` or `JobFinished`
+    /// to the scheduler reactor (preventing any race with the next job dispatched onto these GPUs).
+    pub(crate) fn execute_gang_with_release_hook(
+        mut self,
+        payload: GangInvokePayload,
+        before_release: impl FnOnce(bool, bool),
+    ) -> io::Result<GangExecOutcome> {
         self.finished = true;
-        let (ranks, (tx, rx), stderr_end) = (std::mem::take(&mut self.ranks), mpsc::channel(), AtomicU64::new(0));
-        execute_gang_job(self.job_id, ranks, payload, Arc::clone(&self.preempt_paused), tx, self.inbox.clone(), Arc::clone(&self.leases), Some(&stderr_end));
-        let frame = rx.recv().unwrap_or_else(|_| Err(io::Error::other("gang execution channel closed")))?;
-        Ok((frame, stderr_end.load(Ordering::Acquire)))
+        let ranks = std::mem::take(&mut self.ranks);
+        let stderr_end = AtomicU64::new(0);
+        match run_gang_ranks(
+            self.job_id,
+            &ranks,
+            &payload,
+            &self.parent_paused,
+            &self.inbox,
+            &self.leases,
+            Some(&stderr_end),
+            &self.checkpoint_dir,
+        ) {
+            GangRunResult::Paused { gpu, checkpoint_path, next_step, total_steps } => {
+                before_release(false, true);
+                let (resume_tx, resume_rx) = mpsc::channel();
+                let resume_action = JobAction::OnDispatch(Box::new(move |r| {
+                    let _ = resume_tx.send(r);
+                }));
+                if self.inbox.send(InboxMsg::JobPaused {
+                    job_id: self.job_id,
+                    gpu,
+                    checkpoint_path: checkpoint_path.clone(),
+                    next_step,
+                    total_steps,
+                    resume_action,
+                }).is_err() {
+                    if let Some(path) = checkpoint_path {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "node scheduler stopped while pausing job",
+                    ));
+                }
+                Ok(GangExecOutcome::Paused { next_step, total_steps, resume_rx })
+            }
+            GangRunResult::Settled { ok, detail, result } => {
+                let failed_or_canceled = result.as_ref().is_ok_and(|f| {
+                    !f.poisoned.is_empty()
+                        || f.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
+                });
+                before_release(failed_or_canceled, result.is_ok());
+                let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+                    job_id: self.job_id,
+                    ok,
+                    detail,
+                }));
+                result.map(|frame| GangExecOutcome::Settled(frame, stderr_end.load(Ordering::Acquire)))
+            }
+        }
     }
 
     /// Release an exclusive-lease grant cleanly with explicit `(ok, detail)`.
@@ -392,6 +485,11 @@ struct RankCallbacks {
     on_progress: Option<ProgressFn>,
     on_request: Option<RequestFn>,
     gang_progress: Option<Arc<AtomicU64>>,
+    /// Gates async `AnswerPush` frames to this invoke's lifetime (`cl-1495`).
+    active: Arc<AtomicBool>,
+    /// Deferred `in_flight_requests` guards owned by this invoke so early exit/error/forget
+    /// always releases `client.in_flight_requests` back to 0 immediately (`cl-1495`).
+    in_flight_guards: Arc<Mutex<Vec<Arc<Mutex<Option<InFlightRequestGuard>>>>>>,
 }
 
 /// Shared rendezvous for captured exit status & stderr tail populated when a worker exits/reaps.
@@ -436,19 +534,19 @@ impl WorkerExitSlot {
 }
 
 struct RpcLivenessCtx<'a> {
-    on_liveness: Option<&'a LivenessFn>, preempt_paused: Option<&'a AtomicBool>,
+    on_liveness: Option<&'a LivenessFn>, parent_paused: Option<&'a AtomicBool>,
     gang_progress: Option<&'a AtomicU64>,
     sample_interval: Duration, liveness_floor: Duration, busy_without_progress_kill_after: Duration,
 }
 
-struct InFlightRequestGuard<'a>(&'a AtomicUsize);
-impl<'a> InFlightRequestGuard<'a> {
-    fn enter(counter: &'a AtomicUsize) -> Self {
+struct InFlightRequestGuard(Arc<AtomicUsize>);
+impl InFlightRequestGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
-        Self(counter)
+        Self(Arc::clone(counter))
     }
 }
-impl Drop for InFlightRequestGuard<'_> {
+impl Drop for InFlightRequestGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -458,7 +556,11 @@ impl Drop for InFlightRequestGuard<'_> {
 #[derive(Clone)]
 struct WorkerClient {
     gpu: PhysicalGpuId, incarnation: u64, birth: Option<platform::process::Birth>,
-    writer: Arc<Mutex<LocalStream>>, pending_replies: Arc<Mutex<Vec<PendingReply>>>,
+    writer: Arc<Mutex<LocalStream>>,
+    /// Lock-free cloned socket handle used by `shutdown_with_reason` so the reactor thread
+    /// NEVER blocks on `self.writer.lock()` while an `AnswerPush` is writing to a stalled worker.
+    shutdown_stream: Option<Arc<LocalStream>>,
+    pending_replies: Arc<Mutex<Vec<PendingReply>>>,
     callbacks: Arc<Mutex<BTreeMap<String, RankCallbacks>>>,
     /// Serializes cold `Start` + `Load` idempotency checks ONLY (released before `PrepareRequest`
     /// and `Invoke`) so concurrent shared-LLM jobs on one worker never duplicate `Start`/`Load`.
@@ -469,7 +571,8 @@ struct WorkerClient {
     reused: Arc<AtomicBool>,
     /// Native constructions currently loaded in `cozy-runtime` (`constructions`/`weightless_constructions`; preserved across `Start`).
     loaded: Arc<Mutex<BTreeSet<String>>>,
-    /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; cleared unconditionally on every `Start`).
+    /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; preserved
+    /// across `Start` switches and pruned on `Release` or worker-reported cache eviction).
     wasm_loaded: Arc<Mutex<BTreeSet<String>>>,
     /// Constructions with an in-flight or unconfirmed `Release`; cleared once a FIFO `Hello`
     /// confirms absence so `EvictIdle` can retry ignored releases without keeping `loaded` stale.
@@ -575,9 +678,9 @@ impl WorkerClient {
                     } else if cur_prog > last_progress {
                         last_progress = cur_prog;
                         platform::liveness::Observation { progress: cur_prog, ..Default::default() }
-                    } else if liveness.preempt_paused.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    } else if liveness.parent_paused.is_some_and(|f| f.load(Ordering::Acquire)) {
                         last_progress = cur_prog;
-                        platform::liveness::Observation { progress: cur_prog, waits_on: Some("gang preemption lender".into()), ..Default::default() }
+                        platform::liveness::Observation { progress: cur_prog, waits_on: Some("parent child wait".into()), ..Default::default() }
                     } else {
                         last_progress = cur_prog;
                         sampler.sample(cur_prog)
@@ -605,13 +708,45 @@ impl WorkerClient {
     ) -> io::Result<Frame> {
         let (req_id, expected_reply, rx, wake) = self.start_rpc(cmd, callbacks, self.birth.is_some())?;
         let res = self.wait_rpc_observed(expected_reply, matches!(cmd, WireCommand::Invoke(_)), &rx, wake.as_deref(), liveness, inbox);
-        if let Some(id) = &req_id { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id); }
+        if let Some(id) = &req_id {
+            if let Some(cb) = self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
+                cb.active.store(false, Ordering::Release);
+                // Release every deferred request guard owned by this invoke immediately so a
+                // forgotten/abandoned child call never leaks `in_flight_requests` into the next invoke.
+                let guards = std::mem::take(
+                    &mut *cb.in_flight_guards.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                for g in guards {
+                    g.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+                // Only drain `self.writer` when the worker is still healthy and will be reused;
+                // never block teardown waiting on a stalled/killed worker socket.
+                if self.alive.load(Ordering::Acquire) {
+                    let _drain = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
         res
     }
 
     fn shutdown_with_reason(&self, reason: &str) {
         self.alive.store(false, Ordering::Release);
-        let _ = self.writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown(std::net::Shutdown::Both);
+        // Never block the reactor thread on `self.writer.lock()`: shutting down the lock-free
+        // cloned handle immediately unblocks any `AnswerPush` stuck in `write_all` with EPIPE.
+        if let Some(ref handle) = self.shutdown_stream {
+            let _ = handle.shutdown(std::net::Shutdown::Both);
+        } else if let Ok(writer) = self.writer.try_lock() {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        }
+        for (_, cb) in std::mem::take(&mut *self.callbacks.lock().unwrap_or_else(|e| e.into_inner())) {
+            cb.active.store(false, Ordering::Release);
+            let guards = std::mem::take(
+                &mut *cb.in_flight_guards.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            for g in guards {
+                g.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
         for p in std::mem::take(&mut *self.pending_replies.lock().unwrap_or_else(|e| e.into_inner())) {
             let _ = p.tx.send(Err(io::Error::new(io::ErrorKind::UnexpectedEof, reason)));
             if let Some(wake) = &p.wake { wake.set(); }
@@ -640,6 +775,8 @@ struct WorkerHandle {
     reader_thread: Option<JoinHandle<()>>,
     exit_thread: Option<JoinHandle<()>>,
     pending_nccl: Option<PendingNcclOp>,
+    /// The models whose release gives the computer RAM back, by its last report.
+    holds_ram: Vec<String>,
     #[cfg(test)]
     reap_hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -670,14 +807,16 @@ struct PendingJob {
     min_width: u32,
     meta: JobMeta,
     action: JobAction,
+    paused_step: Option<(u32, u32)>,
 }
 
 struct ActiveJob {
+    min_width: u32,
     meta: JobMeta,
     gang_gpus: Vec<PhysicalGpuId>,
     comm: Option<(u64, u64)>,
     yielded: Arc<AtomicBool>,
-    preempt_paused: Arc<AtomicBool>,
+    parent_paused: Arc<AtomicBool>,
 }
 
 enum InboxMsg {
@@ -687,6 +826,14 @@ enum InboxMsg {
         meta: JobMeta,
         action: JobAction,
         yield_flag: Arc<AtomicBool>,
+    },
+    JobPaused {
+        job_id: JobId,
+        gpu: PhysicalGpuId,
+        checkpoint_path: Option<PathBuf>,
+        next_step: u32,
+        total_steps: u32,
+        resume_action: JobAction,
     },
     WorkerSpawned {
         gpu: PhysicalGpuId,
@@ -715,6 +862,7 @@ enum InboxMsg {
     ReleaseConstructions {
         pid: u32,
         constructions: Vec<String>,
+        why: &'static str,
         reply: mpsc::Sender<Option<Vec<PendingUnloadConfirm>>>,
     },
     ActiveWorkerLine {
@@ -722,7 +870,16 @@ enum InboxMsg {
         reply: mpsc::Sender<Option<(u32, u32, device_executor::Line)>>,
     },
     EvictIdle {
+        why: &'static str,
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
+    },
+    ReleaseHostRam {
+        reply: mpsc::Sender<Option<PendingUnloadConfirm>>,
+    },
+    /// Released constructions the worker's `Hello` no longer lists.
+    UnloadsAnswered {
+        client: WorkerClient,
+        gone: BTreeSet<String>,
     },
     RefreshIdleNvmlFree {
         gpu: PhysicalGpuId,
@@ -795,6 +952,7 @@ pub(crate) struct NodeScheduler {
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
+    short_of_memory: Arc<RwLock<BTreeMap<PhysicalGpuId, (u64, u64)>>>,
     #[allow(dead_code)]
     host_budget: Arc<HostRamBudget>,
     #[allow(dead_code)]
@@ -833,10 +991,27 @@ impl NodeScheduler {
         let overlays = Arc::new(RwLock::new(BTreeMap::new()));
         let occupancy = Arc::new(RwLock::new(Vec::new()));
         let worker_liveness = Arc::new(RwLock::new(Vec::new()));
+        let short_of_memory = Arc::new(RwLock::new(BTreeMap::new()));
         let wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
         let preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>> =
             Arc::new(RwLock::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
+        static NEXT_EPHEMERAL_CKPT_DIR: AtomicU64 = AtomicU64::new(1);
+        let (checkpoint_dir, ephemeral_checkpoint_dir) = match wal_path
+            .as_deref()
+            .filter(|_| !zero_trace)
+            .and_then(Path::parent)
+        {
+            Some(parent) => (parent.join("step-checkpoints"), false),
+            None => (
+                std::env::temp_dir().join(format!(
+                    "cozy-sched-ckpt-{}-{}",
+                    std::process::id(),
+                    NEXT_EPHEMERAL_CKPT_DIR.fetch_add(1, Ordering::Relaxed),
+                )),
+                true,
+            ),
+        };
 
         let mut reactor = Reactor {
             boot_at: Instant::now(),
@@ -851,6 +1026,10 @@ impl NodeScheduler {
             inbox_tx: tx.clone(),
             workers: BTreeMap::new(),
             pending_jobs: BTreeMap::new(),
+            paused_jobs: BTreeMap::new(),
+            paused_checkpoints: BTreeMap::new(),
+            checkpoint_dir,
+            ephemeral_checkpoint_dir,
             active_jobs: BTreeMap::new(),
             yield_flags: BTreeMap::new(),
             suspended_parent_jobs: BTreeMap::new(),
@@ -862,6 +1041,7 @@ impl NodeScheduler {
             overlays: Arc::clone(&overlays),
             occupancy: Arc::clone(&occupancy),
             worker_liveness: Arc::clone(&worker_liveness),
+            short_of_memory: Arc::clone(&short_of_memory),
             wake: Arc::clone(&wake),
             preemption_hook: Arc::clone(&preemption_hook),
             stopped: Arc::clone(&stopped),
@@ -888,6 +1068,7 @@ impl NodeScheduler {
             overlays,
             occupancy,
             worker_liveness,
+            short_of_memory,
             host_budget,
             shared_pool,
             leases,
@@ -1022,6 +1203,16 @@ impl NodeScheduler {
         }));
     }
 
+    /// After a reading of every GPU's free memory: tells an idle one that now has room for a job it was short for.
+    pub(crate) fn free_memory_read(&self, free: impl Fn(&PhysicalGpuId) -> Option<u64>) {
+        let short = self.short_of_memory.read().unwrap_or_else(|e| e.into_inner()).clone();
+        for (gpu, (incarnation, need)) in short {
+            if let Some(bytes) = free(&gpu).filter(|&bytes| bytes >= need) {
+                self.refresh_idle_nvml_free(gpu, incarnation, Some(bytes), false);
+            }
+        }
+    }
+
     pub(crate) fn refresh_idle_nvml_free(
         &self,
         gpu: PhysicalGpuId,
@@ -1076,7 +1267,7 @@ impl NodeScheduler {
     fn confirm_unloads(&self, pending: Vec<PendingUnloadConfirm>) -> BTreeMap<PhysicalGpuId, Vec<String>> {
         let liveness = RpcLivenessCtx {
             on_liveness: None,
-            preempt_paused: None,
+            parent_paused: None,
             gang_progress: None,
             sample_interval: platform::liveness::SAMPLE_INTERVAL,
             liveness_floor: platform::liveness::DEFAULT_FLOOR,
@@ -1088,10 +1279,10 @@ impl NodeScheduler {
     #[cfg(all(test, target_os = "linux"))]
     fn evict_idle_workers_with_liveness(&self, sample_interval: Duration, liveness_floor: Duration) -> u32 {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return 0; }
+        if self.inbox.send(InboxMsg::EvictIdle { why: "test", reply }).is_err() { return 0; }
         let liveness = RpcLivenessCtx {
             on_liveness: None,
-            preempt_paused: None,
+            parent_paused: None,
             gang_progress: None,
             sample_interval,
             liveness_floor,
@@ -1100,9 +1291,9 @@ impl NodeScheduler {
         rx.recv().map_or(0, |pending| self.confirm_unloads_with_liveness(pending, &liveness).len() as u32)
     }
 
-    pub(crate) fn release_constructions_outcome(&self, pid: u32, constructions: &[String]) -> SchedulerReleaseOutcome {
+    pub(crate) fn release_constructions_outcome(&self, pid: u32, constructions: &[String], why: &'static str) -> SchedulerReleaseOutcome {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), reply }).is_err() {
+        if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), why, reply }).is_err() {
             return SchedulerReleaseOutcome::Unconfirmed;
         }
         match rx.recv() {
@@ -1120,7 +1311,7 @@ impl NodeScheduler {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_constructions(&self, pid: u32, constructions: &[String]) -> bool {
-        matches!(self.release_constructions_outcome(pid, constructions), SchedulerReleaseOutcome::Confirmed)
+        matches!(self.release_constructions_outcome(pid, constructions, "test"), SchedulerReleaseOutcome::Confirmed)
     }
 
     pub(crate) fn active_worker_line(
@@ -1137,14 +1328,26 @@ impl NodeScheduler {
         rx.recv().ok().flatten()
     }
 
-    pub(crate) fn evict_idle_workers_confirmed(&self) -> BTreeMap<PhysicalGpuId, Vec<String>> {
+    pub(crate) fn evict_idle_workers_confirmed(&self, why: &'static str) -> BTreeMap<PhysicalGpuId, Vec<String>> {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return BTreeMap::new(); }
+        if self.inbox.send(InboxMsg::EvictIdle { why, reply }).is_err() { return BTreeMap::new(); }
         rx.recv().map_or_else(|_| BTreeMap::new(), |pending| self.confirm_unloads(pending))
     }
 
+    #[cfg(test)]
     pub(crate) fn evict_idle_workers(&self) -> u32 {
-        self.evict_idle_workers_confirmed().len() as u32
+        self.evict_idle_workers_confirmed("test").len() as u32
+    }
+
+    /// Has the worker idle the longest let go of the models that hold the computer's RAM, and waits for its answer. None
+    /// when no idle worker has any.
+    pub(crate) fn release_host_ram(&self) -> Option<(PhysicalGpuId, Vec<String>)> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(InboxMsg::ReleaseHostRam { reply }).ok()?;
+        let pending = rx.recv().ok().flatten()?;
+        let gone = (pending.gpu.clone(), pending.constructions.clone());
+        self.confirm_unloads(vec![pending]);
+        Some(gone)
     }
 
     /// Terminates all currently idle permanent workers and triggers clean `Core` respawns at
@@ -1261,6 +1464,10 @@ struct Reactor {
     inbox_tx: mpsc::Sender<InboxMsg>,
     workers: BTreeMap<PhysicalGpuId, WorkerHandle>,
     pending_jobs: BTreeMap<JobId, PendingJob>,
+    paused_jobs: BTreeMap<JobId, PendingJob>,
+    paused_checkpoints: BTreeMap<JobId, PathBuf>,
+    checkpoint_dir: PathBuf,
+    ephemeral_checkpoint_dir: bool,
     active_jobs: BTreeMap<JobId, ActiveJob>,
     yield_flags: BTreeMap<JobId, Arc<AtomicBool>>,
     suspended_parent_jobs: BTreeMap<RunKey, JobId>,
@@ -1272,6 +1479,7 @@ struct Reactor {
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
+    short_of_memory: Arc<RwLock<BTreeMap<PhysicalGpuId, (u64, u64)>>>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     stopped: Arc<AtomicBool>,
@@ -1303,8 +1511,10 @@ impl Reactor {
 
     /// Kill immediately on the reactor, then reap process + join threads off-reactor (`P1-13`).
     fn reap_worker_async(&mut self, mut w: WorkerHandle, reason: String) {
-        if let Some(c) = &w.client { c.shutdown_with_reason(&reason); }
+        // Kill the worker process FIRST so the kernel closes the peer socket immediately and
+        // unblocks any thread writing to `client.writer`, then non-blockingly shut down client.
         if let Some(ex) = &w.executor { let _ = ex.kill(); }
+        if let Some(c) = &w.client { c.shutdown_with_reason(&reason); }
         let (client, executor, reader_thread, exit_thread) = (w.client.take(), w.executor.take(), w.reader_thread.take(), w.exit_thread.take());
         #[cfg(test)] let reap_hook = w.reap_hook.take();
         #[cfg(test)] let has_hook = reap_hook.is_some();
@@ -1375,9 +1585,17 @@ impl Reactor {
         }
     }
 
-    /// Fail queued jobs whose minimum width exceeds all live/spawning/backoff-retrying GPUs after spawn failure (`P1-7`).
+    fn remove_paused_checkpoint(&mut self, job_id: JobId) {
+        if let Some(path) = self.paused_checkpoints.remove(&job_id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Fail queued or paused jobs whose minimum width exceeds all live/spawning/backoff-retrying GPUs after spawn failure (`P1-7`).
     fn fail_unservable_queued_jobs(&mut self) {
-        if self.spawn_failures.is_empty() || self.pending_jobs.is_empty() { return; }
+        if self.spawn_failures.is_empty() || (self.pending_jobs.is_empty() && self.paused_jobs.is_empty()) {
+            return;
+        }
         let servable = self.gpu_info.keys().filter(|g| {
             !self.hardware_faulted.contains(*g) && (
                 self.spawning_gpus.contains(*g)
@@ -1385,7 +1603,13 @@ impl Reactor {
                     || (!self.spawn_failures.contains_key(*g) && !matches!(self.core.gpu_state(g), Some(GpuState::Out { .. }) | None))
             )
         }).count();
-        let doomed: Vec<_> = self.pending_jobs.iter().filter(|(_, p)| (p.min_width as usize) > servable).map(|(id, p)| (*id, p.min_width)).collect();
+        let doomed: Vec<_> = self
+            .pending_jobs
+            .iter()
+            .chain(self.paused_jobs.iter())
+            .filter(|(_, p)| (p.min_width as usize) > servable)
+            .map(|(id, p)| (*id, p.min_width))
+            .collect();
         if doomed.is_empty() { return; }
         let detail: String = self.spawn_failures.iter().map(|(g, s)| format!("{g}: {}", s.reason)).collect::<Vec<_>>().join("; ");
         let all_init_errors = !self.spawn_failures.is_empty()
@@ -1439,9 +1663,25 @@ impl Reactor {
         }
     }
 
-    fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool) -> Option<PendingUnloadConfirm> {
+    /// The GPUs no job holds, the longest idle first.
+    fn idle_gpus(&self) -> Vec<(Tick, PhysicalGpuId)> {
+        let mut idle: Vec<_> = self.workers.keys()
+            .filter(|g| !self.core.has_suspended_parent_on_gpu(g))
+            .filter_map(|g| match self.core.gpu_state(g) {
+                Some(GpuState::Healthy { idle_since }) => Some((*idle_since, g.clone())),
+                _ => None,
+            })
+            .collect();
+        idle.sort();
+        idle
+    }
+
+    fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool, why: &str) -> Option<PendingUnloadConfirm> {
         let c = w.client.as_ref()?;
         if constructions.is_empty() { return None; }
+        let seen = self.core.gpu_status_overlays().remove(gpu).unwrap_or_default();
+        tracing::info!(%gpu, ?constructions, why, gpu_free_mib = seen.nvml_free_bytes >> 20, reclaimable_mib = seen.varena_reclaimable_bytes >> 20,
+            host_ram_mib = seen.host_ram_used_bytes >> 20, "a worker lets go of loaded models");
         c.clear_loaded_constructions(constructions);
         if c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
@@ -1468,6 +1708,9 @@ impl Reactor {
                                 "varena_poisoned in residency_report".into(),
                             );
                             continue;
+                        }
+                        if let Some(w) = self.workers.get_mut(gpu).filter(|w| w.incarnation == worker_incarnation) {
+                            w.holds_ram = residency.resident_models.iter().filter(|m| m.holds_ram).map(|m| m.construction.clone()).collect();
                         }
                     }
                     if let CoreEvent::NcclUniqueIdMinted {
@@ -1561,8 +1804,64 @@ impl Reactor {
                         }
                     }
                     self.yield_flags.insert(job_id, yield_flag);
-                    self.pending_jobs.insert(job_id, PendingJob { min_width, meta, action });
+                    self.pending_jobs.insert(
+                        job_id,
+                        PendingJob { min_width, meta, action, paused_step: None },
+                    );
                     self.apply_event(CoreEvent::SubmitJob(spec));
+                    self.fail_unservable_queued_jobs();
+                }
+                InboxMsg::JobPaused {
+                    job_id,
+                    gpu,
+                    checkpoint_path,
+                    next_step,
+                    total_steps,
+                    resume_action,
+                } => {
+                    let (min_width, meta) = self
+                        .active_jobs
+                        .remove(&job_id)
+                        .map_or((1, JobMeta::default()), |a| (a.min_width, a.meta));
+                    if let Some(old) = self.paused_checkpoints.remove(&job_id) {
+                        if checkpoint_path.as_ref() != Some(&old) {
+                            let _ = std::fs::remove_file(old);
+                        }
+                    }
+                    if let Some(ref path) = checkpoint_path {
+                        self.paused_checkpoints.insert(job_id, path.clone());
+                    }
+                    self.emit_preemption_record(
+                        job_id,
+                        &meta,
+                        "job_paused",
+                        gpu.clone(),
+                        next_step,
+                        total_steps,
+                    );
+                    self.emit_preemption_record(
+                        job_id,
+                        &meta,
+                        "job_released",
+                        gpu,
+                        next_step,
+                        total_steps,
+                    );
+                    self.paused_jobs.insert(
+                        job_id,
+                        PendingJob {
+                            min_width,
+                            meta,
+                            action: resume_action,
+                            paused_step: Some((next_step, total_steps)),
+                        },
+                    );
+                    self.apply_event(CoreEvent::JobPaused {
+                        job_id,
+                        checkpoint_path,
+                        next_step,
+                        total_steps,
+                    });
                     self.fail_unservable_queued_jobs();
                 }
                 InboxMsg::WorkerSpawned {
@@ -1607,16 +1906,12 @@ impl Reactor {
                         }
                     }
                 }
-                InboxMsg::ReleaseConstructions { pid, constructions, reply } => {
+                InboxMsg::ReleaseConstructions { pid, constructions, why, reply } => {
                     let matched: Vec<_> = self.workers.iter().filter(|(_, w)| w.pid == Some(pid)).collect();
                     let out = (!matched.is_empty()).then(|| matched.into_iter().filter_map(|(gpu, w)| {
                         let wait_confirm = w.client.as_ref().is_some_and(|c| !c.has_blocking_rpc())
-                            && !self.core.has_suspended_parent_on_gpu(gpu)
-                            && !matches!(
-                                self.core.gpu_state(gpu),
-                                Some(GpuState::Suspended { .. } | GpuState::StagingForExpand { .. })
-                            );
-                        self.begin_worker_unload(gpu, w, &constructions, wait_confirm)
+                            && !self.core.has_suspended_parent_on_gpu(gpu);
+                        self.begin_worker_unload(gpu, w, &constructions, wait_confirm, why)
                     }).collect());
                     let _ = reply.send(out);
                 }
@@ -1624,12 +1919,7 @@ impl Reactor {
                     let line = self
                         .workers
                         .get(&gpu)
-                        .filter(|_w| {
-                            matches!(
-                                self.core.gpu_state(&gpu),
-                                Some(GpuState::Busy { .. } | GpuState::Suspended { .. })
-                            )
-                        })
+                        .filter(|_w| matches!(self.core.gpu_state(&gpu), Some(GpuState::Busy { .. })))
                         .and_then(|w| {
                             let ex = w.executor.as_ref()?;
                             (ex.hello.prewarms > 0)
@@ -1721,15 +2011,18 @@ impl Reactor {
                         self.fail_unservable_queued_jobs();
                     }
                 }
-                InboxMsg::EvictIdle { reply } => {
-                    let idle_gpus: Vec<PhysicalGpuId> = self.workers.keys()
-                        .filter(|g| {
-                            !self.core.has_suspended_parent_on_gpu(g)
-                                && matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. }))
-                        })
-                        .cloned().collect();
+                InboxMsg::ReleaseHostRam { reply } => {
+                    let step = self.idle_gpus().into_iter().find_map(|(_, gpu)| {
+                        let w = self.workers.get(&gpu)?;
+                        let asked = w.client.as_ref()?.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let holds: Vec<String> = w.holds_ram.iter().filter(|&model| !asked.contains(model)).cloned().collect();
+                        self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
+                    });
+                    let _ = reply.send(step);
+                }
+                InboxMsg::EvictIdle { why, reply } => {
                     let mut pending = Vec::new();
-                    for g in idle_gpus {
+                    for (_, g) in self.idle_gpus() {
                         let Some(w) = self.workers.get(&g) else { continue };
                         let Some(c) = &w.client else { continue };
                         let owner = WorkerLeaseOwner::Permanent { gpu: g.clone(), incarnation: w.incarnation };
@@ -1739,11 +2032,14 @@ impl Reactor {
                         set.extend(self.leases.unloading_constructions(&owner));
                         set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
                         let loaded: Vec<String> = set.into_iter().collect();
-                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true) {
+                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true, why) {
                             pending.push(confirm);
                         }
                     }
                     let _ = reply.send(pending);
+                }
+                InboxMsg::UnloadsAnswered { client, gone } => {
+                    client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !gone.contains(c));
                 }
                 InboxMsg::RefreshIdleNvmlFree {
                     gpu,
@@ -1751,12 +2047,15 @@ impl Reactor {
                     nvml_free_bytes,
                     clear_reclaimable,
                 } => {
+                    // Until the worker answers a release, the reading may already hold what it still lists as reclaimable.
+                    let releasing = self.workers.get(&gpu).and_then(|w| w.client.as_ref())
+                        .is_some_and(|c| !c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
                     if matches!(self.core.gpu_state(&gpu), Some(GpuState::Healthy { .. })) {
                         self.apply_event(CoreEvent::NvmlFreeUpdated {
                             gpu,
                             worker_incarnation,
                             nvml_free_bytes,
-                            clear_reclaimable,
+                            clear_reclaimable: clear_reclaimable || releasing,
                         });
                     }
                 }
@@ -1807,7 +2106,10 @@ impl Reactor {
         self.stopped.store(true, Ordering::Release);
         self.worker_liveness.write().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(sig) = &self.stop_signal { sig.set(); }
-        for (_, pending) in std::mem::take(&mut self.pending_jobs) {
+        for (_, pending) in std::mem::take(&mut self.pending_jobs)
+            .into_iter()
+            .chain(std::mem::take(&mut self.paused_jobs))
+        {
             let err = io::Error::new(io::ErrorKind::Interrupted, "node scheduler stopped");
             match pending.action {
                 JobAction::GangInvoke { reply, .. } => {
@@ -1818,6 +2120,12 @@ impl Reactor {
                 }
                 JobAction::OnDispatch(cb) => cb(Err("node scheduler stopped".into())),
             }
+        }
+        for (_, path) in std::mem::take(&mut self.paused_checkpoints) {
+            let _ = std::fs::remove_file(path);
+        }
+        if self.ephemeral_checkpoint_dir {
+            let _ = std::fs::remove_dir(&self.checkpoint_dir);
         }
         for (_, waiter) in std::mem::take(&mut self.parent_release_waiters) {
             let _ = waiter.send(Err("node scheduler stopped".into()));
@@ -1871,6 +2179,7 @@ impl Reactor {
     }
 
     fn publish_snapshots(&self) {
+        *self.short_of_memory.write().unwrap_or_else(|e| e.into_inner()) = self.core.short_of_memory();
         let ov = self.core.gpu_status_overlays();
         *self.overlays.write().unwrap_or_else(|e| e.into_inner()) = ov;
         let mut liveness = Vec::with_capacity(self.gpu_info.len());
@@ -1882,12 +2191,6 @@ impl Reactor {
                 let (out_of_service, busy, job_id) = match st {
                     Some(GpuState::Out { .. }) | None => (true, false, None),
                     Some(GpuState::Busy { job_id, .. }) => (false, true, Some(*job_id)),
-                    Some(GpuState::StagingForExpand { target_job }) => (false, true, Some(*target_job)),
-                    Some(GpuState::Suspended {
-                        victim_job_id,
-                        borrower_job_id,
-                        ..
-                    }) => (false, true, Some(borrower_job_id.unwrap_or(*victim_job_id))),
                     Some(GpuState::Healthy { .. } | GpuState::DrainingForGang { .. }) => {
                         (false, false, None)
                     }
@@ -1960,38 +2263,42 @@ impl Reactor {
         c.send_wire(wire).map_err(|e| e.to_string())
     }
 
-    fn emit_preemption_record(&self, job_id: JobId, event: &'static str, lending_gpu: PhysicalGpuId, step_idx: u64, pause_epoch: u64, freed_vram_bytes: u64) {
-        let run_id = self.active_jobs.get(&job_id).and_then(|a| {
-            a.meta.run_key.as_ref().map(|k| k.id.as_str()).filter(|s| !s.is_empty())
-                .or_else(|| (!a.meta.request_id.is_empty()).then_some(a.meta.request_id.as_str()))
-        }).map(str::to_owned).unwrap_or_else(|| format!("job-{}", job_id.0));
-        let rec = PreemptionLogRecord { run_id, job_id, timestamp_utc: jiff::Timestamp::now().to_string(), event, lending_gpu, step_idx, pause_epoch, freed_vram_bytes };
+    fn emit_preemption_record(
+        &self,
+        job_id: JobId,
+        meta: &JobMeta,
+        event: &'static str,
+        gpu: PhysicalGpuId,
+        next_step: u32,
+        total_steps: u32,
+    ) {
+        let run_id = meta
+            .run_key
+            .as_ref()
+            .map(|k| k.id.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!meta.request_id.is_empty()).then_some(meta.request_id.as_str()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("job-{}", job_id.0));
+        let rec = PreemptionLogRecord {
+            run_id,
+            job_id,
+            timestamp_utc: jiff::Timestamp::now().to_string(),
+            event,
+            gpu,
+            next_step,
+            total_steps,
+        };
         tracing::info!(
             target: crate::config::MACHINE,
             run_id = %rec.run_id, job_id = rec.job_id.0, timestamp_utc = %rec.timestamp_utc,
-            event = rec.event, lending_gpu = %rec.lending_gpu, step_idx = rec.step_idx,
-            pause_epoch = rec.pause_epoch, freed_vram_bytes = rec.freed_vram_bytes,
-            "gang_preemption run_id={} job_id={} timestamp_utc={} event={} lending_gpu={} step_idx={} pause_epoch={} freed_vram_bytes={}",
-            rec.run_id, rec.job_id.0, rec.timestamp_utc, rec.event, rec.lending_gpu, rec.step_idx, rec.pause_epoch, rec.freed_vram_bytes,
+            event = rec.event, gpu = %rec.gpu, next_step = rec.next_step,
+            total_steps = rec.total_steps,
+            "scheduler_yield run_id={} job_id={} timestamp_utc={} event={} gpu={} next_step={} total_steps={}",
+            rec.run_id, rec.job_id.0, rec.timestamp_utc, rec.event, rec.gpu, rec.next_step, rec.total_steps,
         );
-        if let Some(hook) = self.preemption_hook.read().unwrap_or_else(|e| e.into_inner()).as_ref() { hook(&rec); }
-    }
-
-    fn preemption_log_preview(&self, ev: &CoreEvent) -> Option<(JobId, &'static str, PhysicalGpuId, u64, u64, u64)> {
-        match ev {
-            CoreEvent::GangStepStopped { stamp, gpu, step_idx, collectives_drained: true } => self.core.preempt_round(stamp.job_id)
-                .filter(|r| matches!(r.phase, PreemptPhase::SuspendingRanks { .. }) && r.matches_stamp(gpu, *stamp) && self.core.live_inc(gpu, stamp.worker_incarnation))
-                .map(|r| (stamp.job_id, "gang_step_stopped", r.lending_gpu.clone(), *step_idx, r.pause_epoch, 0u64)),
-            CoreEvent::AckYielded { stamp, gpu, freed_vram_bytes, .. } => self.core.preempt_round(stamp.job_id)
-                .filter(|r| r.lending_gpu == *gpu && matches!(r.phase, PreemptPhase::AwaitingLenderYield { .. }) && r.matches_stamp(gpu, *stamp) && self.core.live_inc(gpu, stamp.worker_incarnation))
-                .map(|r| (stamp.job_id, "ack_yielded", r.lending_gpu.clone(), r.step_idx().unwrap_or(0), r.pause_epoch, *freed_vram_bytes)),
-            CoreEvent::LenderRestored { stamp, gpu, ok: true, registration_valid: true } => self.core.preempt_round(stamp.job_id)
-                .filter(|r| r.lending_gpu == *gpu && matches!(r.phase, PreemptPhase::RestoringLender { .. }) && r.matches_stamp(gpu, *stamp) && self.core.live_inc(gpu, stamp.worker_incarnation))
-                .map(|r| (stamp.job_id, "lender_restored", r.lending_gpu.clone(), r.step_idx().unwrap_or(0), r.pause_epoch, 0u64)),
-            CoreEvent::GangResumed { stamp, gpu, step_idx } => self.core.preempt_round(stamp.job_id)
-                .filter(|r| matches!(r.phase, PreemptPhase::ResumingRanks { step_idx: s, .. } if s == *step_idx) && r.matches_stamp(gpu, *stamp) && self.core.live_inc(gpu, stamp.worker_incarnation))
-                .map(|r| (stamp.job_id, "gang_resumed", r.lending_gpu.clone(), *step_idx, r.pause_epoch, 0u64)),
-            _ => None,
+        if let Some(hook) = self.preemption_hook.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            hook(&rec);
         }
     }
 
@@ -2007,24 +2314,7 @@ impl Reactor {
         }
     }
 
-    fn finish_applied_event(&mut self, pre: Option<(JobId, &'static str, PhysicalGpuId, u64, u64, u64)>, sync_yield_job: Option<JobId>, cmds: Vec<CoreCommand>) {
-        if let Some(jid) = sync_yield_job {
-            if let Some(a) = self.active_jobs.get(&jid) {
-                let suspended = self.core.is_job_suspended(jid);
-                a.yielded.store(suspended, Ordering::Release);
-                a.preempt_paused.store(suspended, Ordering::Release);
-            }
-        }
-        if let Some((jid, kind, lg, step_idx, epoch, freed)) = pre {
-            let emit = match kind {
-                "gang_step_stopped" => cmds.iter().any(|c| matches!(c, CoreCommand::YieldLenderVram { job_id, .. } if *job_id == jid)),
-                "ack_yielded" => true,
-                "lender_restored" => cmds.iter().any(|c| matches!(c, CoreCommand::ResumeGang { job_id, .. } if *job_id == jid)),
-                "gang_resumed" => !self.core.is_job_suspended(jid),
-                _ => false,
-            };
-            if emit { self.emit_preemption_record(jid, kind, lg, step_idx, epoch, freed); }
-        }
+    fn finish_applied_event(&mut self, cmds: Vec<CoreCommand>) {
         self.execute_commands(cmds);
         self.publish_snapshots();
     }
@@ -2032,10 +2322,8 @@ impl Reactor {
     /// Flush ordered unpersisted WAL events (`B5`) before allowing new scheduling transitions.
     fn flush_pending_wal_events(&mut self) -> bool {
         while let Some((tick, ev)) = self.pending_wal_events.front().cloned() {
-            let pre = self.preemption_log_preview(&ev);
-            let sync = match &ev { CoreEvent::AckNotYieldable { stamp, .. } | CoreEvent::GangResumed { stamp, .. } => Some(stamp.job_id), _ => None };
             match self.wal.apply_and_record(&mut self.core, tick, ev) {
-                Ok(cmds) => { self.pending_wal_events.pop_front(); self.finish_applied_event(pre, sync, cmds); }
+                Ok(cmds) => { self.pending_wal_events.pop_front(); self.finish_applied_event(cmds); }
                 Err(err) => {
                     let msg = err.to_string();
                     self.wal_error = Some(msg.clone());
@@ -2069,10 +2357,8 @@ impl Reactor {
             }
             return;
         }
-        let pre = self.preemption_log_preview(&ev);
-        let sync = match &ev { CoreEvent::AckNotYieldable { stamp, .. } | CoreEvent::GangResumed { stamp, .. } => Some(stamp.job_id), _ => None };
         match self.wal.apply_and_record(&mut self.core, tick, ev.clone()) {
-            Ok(cmds) => { self.wal_error = None; self.finish_applied_event(pre, sync, cmds); }
+            Ok(cmds) => { self.wal_error = None; self.finish_applied_event(cmds); }
             Err(err) => {
                 let msg = err.to_string();
                 self.wal_error = Some(msg.clone());
@@ -2287,7 +2573,7 @@ impl Reactor {
                         flag.store(true, Ordering::Release);
                     }
                     if let Some(a) = self.active_jobs.get(&job_id) {
-                        a.preempt_paused.store(false, Ordering::Release);
+                        a.parent_paused.store(false, Ordering::Release);
                     }
                     if let Some(w) = self
                         .workers
@@ -2316,53 +2602,50 @@ impl Reactor {
                         }
                     }
                 }
-                CoreCommand::SuspendGang { stamp, job_id, gpu, worker_incarnation, lending_gpu, is_lender, reason } => {
+                CoreCommand::YieldWorkerJob {
+                    job_id,
+                    attempt_id,
+                    gpu,
+                    worker_incarnation,
+                    reason,
+                } => {
+                    if let Some(flag) = self.yield_flags.get(&job_id) {
+                        flag.store(true, Ordering::Release);
+                    }
                     if let Some(a) = self.active_jobs.get(&job_id) {
                         a.yielded.store(true, Ordering::Release);
-                        a.preempt_paused.store(true, Ordering::Release);
                     }
-                    let wire = WireCommand::SuspendGang(SuspendGang { stamp, request_id: self.active_request_id(job_id), lending_gpu, is_lender, reason });
-                    if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) {
-                        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::AckNotYieldable { stamp, gpu, eta_ms: None, reason }));
+                    let request_id = self.active_request_id(job_id);
+                    let wire_attempt_id = (attempt_id.0 > 0).then_some(attempt_id);
+                    tracing::debug!(
+                        job_id = job_id.0,
+                        attempt_id = attempt_id.0,
+                        %gpu,
+                        worker_incarnation,
+                        %reason,
+                        "requesting cooperative step-boundary yield on rank 0"
+                    );
+                    if let Err(err) = self.send_worker_wire(
+                        &gpu,
+                        worker_incarnation,
+                        &WireCommand::Yield(WireYield {
+                            request_id,
+                            attempt_id: wire_attempt_id,
+                        }),
+                    ) {
+                        tracing::warn!(
+                            job_id = job_id.0,
+                            attempt_id = attempt_id.0,
+                            %gpu,
+                            worker_incarnation,
+                            "failed to send Yield command: {err}"
+                        );
                     }
-                }
-                CoreCommand::YieldLenderVram { stamp, job_id, gpu, worker_incarnation, lending_gpu, step_idx } => {
-                    let wire = WireCommand::YieldLenderVram(YieldLenderVram { stamp, request_id: self.active_request_id(job_id), lending_gpu, step_idx });
-                    if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) {
-                        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::AckNotYieldable { stamp, gpu, eta_ms: Some(0), reason }));
-                    }
-                }
-                CoreCommand::RestoreLender { stamp, job_id, gpu, worker_incarnation, lending_gpu, host_ram_credit_bytes } => {
-                    let wire = WireCommand::RestoreLender(RestoreLender { stamp, request_id: self.active_request_id(job_id), lending_gpu, host_ram_credit_bytes: Some(host_ram_credit_bytes) });
-                    if self.send_worker_wire(&gpu, worker_incarnation, &wire).is_err() {
-                        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::LenderRestored { stamp, gpu, ok: false, registration_valid: false }));
-                    }
-                }
-                CoreCommand::ResumeGang { stamp, job_id, gpu, worker_incarnation, step_idx } => {
-                    if !self.core.is_job_suspended(job_id) {
-                        if let Some(a) = self.active_jobs.get(&job_id) {
-                            a.yielded.store(false, Ordering::Release);
-                            a.preempt_paused.store(false, Ordering::Release);
-                        }
-                    }
-                    let wire = WireCommand::ResumeGang(ResumeGang { stamp, request_id: self.active_request_id(job_id), step_idx });
-                    let _ = self.send_worker_wire(&gpu, worker_incarnation, &wire);
-                }
-                CoreCommand::StageExpandRank { stamp, job_id, gpu, worker_incarnation, target_gpus, target_comm_id, target_comm_gen, vram_budget_bytes, host_ram_credit_bytes, .. } => {
-                    let wire = WireCommand::StageExpandRank(StageExpandRank { stamp, request_id: self.active_request_id(job_id), target_gpus, target_comm_id, target_comm_gen, vram_budget_bytes: Some(vram_budget_bytes), host_ram_credit_bytes: Some(host_ram_credit_bytes) });
-                    if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) { let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::ExpandRankStaged { stamp, gpu, ready: false, detail: Some(reason) })); }
-                }
-                CoreCommand::CancelExpandStage { stamp, job_id, gpu, worker_incarnation, reason } => {
-                    let _ = self.send_worker_wire(&gpu, worker_incarnation, &WireCommand::CancelExpandStage(CancelExpandStage { stamp, request_id: self.active_request_id(job_id), reason }));
-                }
-                CoreCommand::ReconfigGang { stamp, job_id, gpu, worker_incarnation, target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, detach } => {
-                    let wire = WireCommand::ReconfigGang(ReconfigGang { stamp, request_id: self.active_request_id(job_id), target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, detach });
-                    if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) { if !detach { let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigRejected { stamp, gpu, reason })); } }
                 }
                 CoreCommand::ParentGpuReleaseAck { job_id, ok, detail } => {
                     if ok {
                         if let Some(a) = self.active_jobs.get(&job_id) {
-                            a.preempt_paused.store(true, Ordering::Release);
+                            a.parent_paused.store(true, Ordering::Release);
                         }
                     } else {
                         self.suspended_parent_jobs.retain(|_, j| *j != job_id);
@@ -2373,7 +2656,7 @@ impl Reactor {
                 }
                 CoreCommand::ParentGpuReacquired { job_id, .. } => {
                     if let Some(a) = self.active_jobs.get(&job_id) {
-                        a.preempt_paused.store(false, Ordering::Release);
+                        a.parent_paused.store(false, Ordering::Release);
                     }
                     self.suspended_parent_jobs.retain(|_, j| *j != job_id);
                     if let Some(waiter) = self.parent_reacquire_waiters.remove(&job_id) {
@@ -2382,7 +2665,7 @@ impl Reactor {
                 }
                 CoreCommand::ParentGpuReacquireFailed { job_id, reason, .. } => {
                     if let Some(a) = self.active_jobs.get(&job_id) {
-                        a.preempt_paused.store(false, Ordering::Release);
+                        a.parent_paused.store(false, Ordering::Release);
                     }
                     self.suspended_parent_jobs.retain(|_, j| *j != job_id);
                     if let Some(waiter) = self.parent_reacquire_waiters.remove(&job_id) {
@@ -2392,13 +2675,18 @@ impl Reactor {
                 CoreCommand::FailJob { job_id, reason } => {
                     self.active_jobs.remove(&job_id);
                     self.yield_flags.remove(&job_id);
+                    self.remove_paused_checkpoint(job_id);
                     if let Some(waiter) = self.parent_release_waiters.remove(&job_id) {
                         let _ = waiter.send(Err(reason.clone()));
                     }
                     if let Some(waiter) = self.parent_reacquire_waiters.remove(&job_id) {
                         let _ = waiter.send(Err(reason.clone()));
                     }
-                    if let Some(pending) = self.pending_jobs.remove(&job_id) {
+                    if let Some(pending) = self
+                        .pending_jobs
+                        .remove(&job_id)
+                        .or_else(|| self.paused_jobs.remove(&job_id))
+                    {
                         match pending.action {
                             JobAction::GangInvoke { reply, .. } => {
                                 let _ = reply.send(Err(io::Error::other(reason)));
@@ -2412,7 +2700,9 @@ impl Reactor {
                 }
                 CoreCommand::CompleteJob { job_id } => {
                     self.active_jobs.remove(&job_id);
+                    self.paused_jobs.remove(&job_id);
                     self.yield_flags.remove(&job_id);
+                    self.remove_paused_checkpoint(job_id);
                     self.suspended_parent_jobs.retain(|_, j| *j != job_id);
                 }
             }
@@ -2521,6 +2811,7 @@ impl Reactor {
                         reader_thread: None,
                         exit_thread: None,
                         pending_nccl: None,
+                        holds_ram: vec![],
                         #[cfg(test)]
                         reap_hook: None,
                     },
@@ -2530,7 +2821,6 @@ impl Reactor {
                     worker_incarnation: incarnation,
                     step_yield: false,
                     nccl_version: 0,
-                    can_serve_concurrent_borrower: false,
                 });
                 if was_spawn_fault && !self.hardware_faulted.contains(&gpu) {
                     self.apply_event(CoreEvent::GpuRecovered { gpu });
@@ -2556,8 +2846,14 @@ impl Reactor {
                     spawned.executor.is_some(), spawned.root_path.clone(), Arc::clone(&stderr_from),
                     #[cfg(test)] spawned.mock_exit_evidence,
                 ));
+                let shutdown_stream = {
+                    let guard = spawned.writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.set_write_timeout(Some(device_executor::WORKER_WRITE_TIMEOUT));
+                    guard.try_clone().ok().map(Arc::new)
+                };
                 let client = WorkerClient {
                     gpu: gpu.clone(), incarnation, birth: spawned.birth, writer: spawned.writer,
+                    shutdown_stream,
                     pending_replies: Arc::new(Mutex::new(Vec::new())), callbacks: Arc::new(Mutex::new(BTreeMap::new())),
                     setup_lock: Arc::new(Mutex::new(())),
                     started_context: Arc::new(Mutex::new(None)), reused: Arc::new(AtomicBool::new(false)),
@@ -2601,6 +2897,7 @@ impl Reactor {
                         reader_thread,
                         exit_thread,
                         pending_nccl: None,
+                        holds_ram: vec![],
                         #[cfg(test)]
                         reap_hook: spawned.reap_hook,
                     },
@@ -2619,7 +2916,6 @@ impl Reactor {
                     worker_incarnation: incarnation,
                     step_yield,
                     nccl_version,
-                    can_serve_concurrent_borrower: false,
                 });
                 if concurrent_llm {
                     self.apply_event(CoreEvent::WorkerLlmConcurrency {
@@ -2689,6 +2985,7 @@ impl Reactor {
                 comm_generation,
                 host_ram_credit_bytes,
                 vram_budget_bytes,
+                resume_checkpoint,
                 ..
             } = cmd
             else {
@@ -2729,6 +3026,7 @@ impl Reactor {
                             nccl_bootstrap,
                             host_ram_credit_bytes,
                             vram_budget_bytes,
+                            resume_checkpoint,
                         });
                     }
                 }
@@ -2749,8 +3047,12 @@ impl Reactor {
     }
 
     fn launch_dispatched_job(&mut self, job_id: JobId, rank_cmds: Vec<CoreCommand>) {
-        let Some(pending) = self.pending_jobs.remove(&job_id) else {
-            return;
+        let (pending, resumed) = match self.pending_jobs.remove(&job_id) {
+            Some(p) => (p, false),
+            None => match self.paused_jobs.remove(&job_id) {
+                Some(p) => (p, true),
+                None => return,
+            },
         };
         let Some(CoreCommand::DispatchGangRank {
             gang_gpus,
@@ -2767,15 +3069,30 @@ impl Reactor {
             .get(&job_id)
             .cloned()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let preempt_paused = Arc::new(AtomicBool::new(false));
+        yielded.store(false, Ordering::Release);
+        let parent_paused = Arc::new(AtomicBool::new(false));
+        if resumed {
+            let (next_step, total_steps) = pending.paused_step.unwrap_or((0, 0));
+            if let Some(gpu0) = gang_gpus.first() {
+                self.emit_preemption_record(
+                    job_id,
+                    &pending.meta,
+                    "job_resumed",
+                    gpu0.clone(),
+                    next_step,
+                    total_steps,
+                );
+            }
+        }
         self.active_jobs.insert(
             job_id,
             ActiveJob {
+                min_width: pending.min_width,
                 meta: pending.meta.clone(),
                 gang_gpus: gang_gpus.clone(),
                 comm,
-                yielded,
-                preempt_paused: Arc::clone(&preempt_paused),
+                yielded: Arc::clone(&yielded),
+                parent_paused: Arc::clone(&parent_paused),
             },
         );
         match pending.action {
@@ -2789,17 +3106,12 @@ impl Reactor {
                     return;
                 };
                 let ordinal = self.gpu_info.get(&gpu).map_or(0, |i| i.ordinal);
-                let yield_flag = self
-                    .yield_flags
-                    .get(&job_id)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
                 let lease = GpuLease {
                     job_id,
                     gpu,
                     ordinal,
                     host_ram_credit_bytes,
-                    yield_flag,
+                    yield_flag: yielded,
                     inbox: self.inbox_tx.clone(),
                     finished: false,
                 };
@@ -2822,19 +3134,15 @@ impl Reactor {
                         return;
                     }
                 }
-                let yield_flag = self
-                    .yield_flags
-                    .get(&job_id)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
                 cb(Ok(GangGrant {
                     job_id,
                     gang_gpus,
                     ordered_physical_ranks,
                     host_ram_credit_bytes: host_credit,
                     vram_budget_bytes: vram_budget,
-                    yield_flag,
-                    preempt_paused,
+                    yield_flag: yielded,
+                    parent_paused,
+                    checkpoint_dir: self.checkpoint_dir.clone(),
                     ranks,
                     inbox: self.inbox_tx.clone(),
                     leases: Arc::clone(&self.leases),
@@ -2851,10 +3159,20 @@ impl Reactor {
                 }
                 let inbox = self.inbox_tx.clone();
                 let leases = Arc::clone(&self.leases);
+                let checkpoint_dir = self.checkpoint_dir.clone();
                 if let Ok(handle) = std::thread::Builder::new()
                     .name(format!("gang-job-{}", job_id.0))
                     .spawn(move || {
-                        execute_gang_job(job_id, ranks, *payload, preempt_paused, reply, inbox, leases, None)
+                        execute_gang_job_for_invoke(
+                            job_id,
+                            ranks,
+                            *payload,
+                            parent_paused,
+                            reply,
+                            inbox,
+                            leases,
+                            checkpoint_dir,
+                        )
                     })
                 {
                     self.job_threads.push(handle);
@@ -2881,6 +3199,7 @@ struct DispatchedRank {
     nccl_bootstrap: Option<NcclBootstrap>,
     host_ram_credit_bytes: u64,
     vram_budget_bytes: u64,
+    resume_checkpoint: Option<PathBuf>,
 }
 
 fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32, request_id: &str) {
@@ -2891,34 +3210,134 @@ fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32, request_id: &st
     }
 }
 
-fn execute_gang_job(
+/// Move or copy rank-0's step checkpoint out of the ephemeral attempt spool into a
+/// scheduler-owned private spool (`0700` dir, `0600` file, opaque numeric name — `P1-15`).
+fn persist_paused_checkpoint(
+    dir: &Path,
+    job_id: JobId,
+    next_step: u32,
+    src: &Path,
+) -> io::Result<PathBuf> {
+    static NEXT_CKPT_SEQ: AtomicU64 = AtomicU64::new(1);
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let seq = NEXT_CKPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dst = dir.join(format!("job-{}-step-{}-{}.bin", job_id.0, next_step, seq));
+    if std::fs::rename(src, &dst).is_err() {
+        std::fs::copy(src, &dst)?;
+        let _ = std::fs::remove_file(src);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(dst)
+}
+
+enum GangRunResult {
+    Paused {
+        gpu: PhysicalGpuId,
+        checkpoint_path: Option<PathBuf>,
+        next_step: u32,
+        total_steps: u32,
+    },
+    Settled {
+        ok: bool,
+        detail: String,
+        result: io::Result<Frame>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_gang_job_for_invoke(
     job_id: JobId,
     ranks: Vec<DispatchedRank>,
     payload: GangInvokePayload,
-    preempt_paused: Arc<AtomicBool>,
+    parent_paused: Arc<AtomicBool>,
     reply_tx: mpsc::Sender<io::Result<Frame>>,
     inbox: mpsc::Sender<InboxMsg>,
     leases: Arc<WorkerLeaseTable>,
-    stderr_end_out: Option<&AtomicU64>,
+    checkpoint_dir: PathBuf,
 ) {
+    match run_gang_ranks(
+        job_id,
+        &ranks,
+        &payload,
+        &parent_paused,
+        &inbox,
+        &leases,
+        None,
+        &checkpoint_dir,
+    ) {
+        GangRunResult::Paused { gpu, checkpoint_path, next_step, total_steps } => {
+            let resume_action = JobAction::GangInvoke {
+                payload: Box::new(payload),
+                reply: reply_tx,
+            };
+            if let Err(send_err) = inbox.send(InboxMsg::JobPaused {
+                job_id,
+                gpu,
+                checkpoint_path: checkpoint_path.clone(),
+                next_step,
+                total_steps,
+                resume_action,
+            }) {
+                if let Some(path) = checkpoint_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let InboxMsg::JobPaused {
+                    resume_action: JobAction::GangInvoke { reply, .. },
+                    ..
+                } = send_err.0
+                {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "node scheduler stopped while pausing job",
+                    )));
+                }
+            }
+        }
+        GangRunResult::Settled { ok, detail, result } => {
+            let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+                job_id,
+                ok,
+                detail,
+            }));
+            let _ = reply_tx.send(result);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gang_ranks(
+    job_id: JobId,
+    ranks: &[DispatchedRank],
+    payload: &GangInvokePayload,
+    parent_paused: &Arc<AtomicBool>,
+    inbox: &mpsc::Sender<InboxMsg>,
+    leases: &Arc<WorkerLeaseTable>,
+    stderr_end_out: Option<&AtomicU64>,
+    checkpoint_dir: &Path,
+) -> GangRunResult {
     let aborted = AtomicBool::new(false);
     let gang_progress = Arc::new(AtomicU64::new(0));
     let results: Vec<(u32, u64, io::Result<Frame>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
             .iter()
             .map(|r| {
-                let ranks_ref = &ranks;
-                let payload_ref = &payload;
-                let paused_ref = &preempt_paused;
+                let paused_ref = parent_paused.as_ref();
                 let gang_progress_ref = &gang_progress;
                 let aborted_ref = &aborted;
-                let inbox_ref = &inbox;
-                let leases_ref = &leases;
                 scope.spawn(move || {
                     let stderr_from = (!r.root_path.as_os_str().is_empty())
                         .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
                         .unwrap_or(0);
-                    let res = run_single_rank(r, payload_ref, paused_ref, gang_progress_ref, inbox_ref, leases_ref, stderr_end_out);
+                    let res = run_single_rank(r, payload, paused_ref, gang_progress_ref, inbox, leases, stderr_end_out);
                     let failed = match &res {
                         Err(e) => Some(e.to_string()),
                         Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
@@ -2931,7 +3350,7 @@ fn execute_gang_job(
                         Ok(f)
                             if f.outcome
                                 .as_ref()
-                                .is_none_or(|o| o.terminal != "succeeded") =>
+                                .is_none_or(|o| o.terminal != "succeeded" && o.terminal != "paused") =>
                         {
                             Some(
                                 f.outcome
@@ -2945,7 +3364,7 @@ fn execute_gang_job(
                     if let Some(reason) = failed {
                         if !aborted_ref.swap(true, Ordering::AcqRel) && r.world_size > 1 {
                             if let (Some(comm_id), Some(comm_generation)) = (r.comm_id, r.comm_generation) {
-                                let _ = inbox_ref.send(InboxMsg::CoreEvent(
+                                let _ = inbox.send(InboxMsg::CoreEvent(
                                     CoreEvent::NcclCommInvalidated {
                                         comm_id,
                                         comm_generation,
@@ -2954,7 +3373,7 @@ fn execute_gang_job(
                                     },
                                 ));
                             }
-                            cancel_gang_peers(ranks_ref, r.rank, &payload_ref.request_id);
+                            cancel_gang_peers(ranks, r.rank, &payload.request_id);
                         }
                     }
                     (r.rank, stderr_from, res)
@@ -2984,15 +3403,22 @@ fn execute_gang_job(
             followers.push((rank, stderr_from, res));
         }
     }
+    let rank0_paused = rank0
+        .as_ref()
+        .is_some_and(|r| r.as_ref().is_ok_and(|f| clean_terminal(f, "paused")));
     let rank0_non_succeeded_frame = rank0
         .as_ref()
-        .is_some_and(|r| r.as_ref().is_ok_and(|f| !clean_terminal(f, "succeeded")));
+        .is_some_and(|r| r.as_ref().is_ok_and(|f| !clean_terminal(f, "succeeded") && !clean_terminal(f, "paused")));
     let mut follower_err: Option<io::Error> = None;
     for (rank, stderr_from, res) in followers {
         match res {
+            Ok(f) if rank0_paused && clean_terminal(&f, "paused") => {
+                // Cooperative step-boundary pause across all gang ranks; NCCL comm stays healthy.
+            }
             Ok(f)
-                if clean_terminal(&f, "succeeded")
-                    || (rank0_non_succeeded_frame && clean_terminal(&f, "canceled")) =>
+                if !rank0_paused
+                    && (clean_terminal(&f, "succeeded")
+                        || (rank0_non_succeeded_frame && clean_terminal(&f, "canceled"))) =>
             {
                 // Follower ranks legitimately complete quiescent with NO result_ref/outputs
                 // (or cooperatively cancel cleanly when rank 0 did not succeed).
@@ -3022,7 +3448,46 @@ fn execute_gang_job(
         }
     }
 
-    let (ok, detail, final_res) = match (rank0, follower_err) {
+    if rank0_paused && follower_err.is_none() {
+        if let Some(Ok(frame)) = rank0 {
+            let rank0_gpu = ranks
+                .iter()
+                .find(|r| r.rank == 0)
+                .map(|r| r.client.gpu.clone())
+                .unwrap_or_else(|| PhysicalGpuId::new("0"));
+            if let Some(ckpt) = frame.outcome.as_ref().and_then(|o| o.paused_checkpoint.as_ref()) {
+                match persist_paused_checkpoint(checkpoint_dir, job_id, ckpt.next_step, &ckpt.path) {
+                    Ok(saved_path) => {
+                        return GangRunResult::Paused {
+                            gpu: rank0_gpu,
+                            checkpoint_path: Some(saved_path),
+                            next_step: ckpt.next_step,
+                            total_steps: ckpt.total_steps,
+                        };
+                    }
+                    Err(err) => {
+                        let d = format!("failed to persist step checkpoint: {err}");
+                        return GangRunResult::Settled {
+                            ok: false,
+                            detail: d.clone(),
+                            result: Err(io::Error::other(d)),
+                        };
+                    }
+                }
+            } else {
+                let d = "rank 0 returned terminal=paused without paused_checkpoint".to_owned();
+                return GangRunResult::Settled {
+                    ok: false,
+                    detail: d.clone(),
+                    result: Err(io::Error::other(d)),
+                };
+            }
+        }
+        let d = "gang paused without rank 0".to_owned();
+        return GangRunResult::Settled { ok: false, detail: d.clone(), result: Err(io::Error::other(d)) };
+    }
+
+    let (ok, detail, result) = match (rank0, follower_err) {
         (Some(Ok(frame)), None) => {
             let ok = clean_terminal(&frame, "succeeded");
             let detail = if ok {
@@ -3048,12 +3513,7 @@ fn execute_gang_job(
             (false, d.clone(), Err(io::Error::other(d)))
         }
     };
-    let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
-        job_id,
-        ok,
-        detail,
-    }));
-    let _ = reply_tx.send(final_res);
+    GangRunResult::Settled { ok, detail, result }
 }
 
 fn read_worker_stderr_tail(root_path: &PathBuf, from: u64) -> String {
@@ -3116,7 +3576,7 @@ fn refusal_call_error(r: &DispatchedRank, phase: WorkerRpcPhase, reused_worker: 
 fn run_single_rank(
     r: &DispatchedRank,
     payload: &GangInvokePayload,
-    preempt_paused: &AtomicBool,
+    parent_paused: &AtomicBool,
     gang_progress: &Arc<AtomicU64>,
     inbox: &mpsc::Sender<InboxMsg>,
     leases: &Arc<WorkerLeaseTable>,
@@ -3135,7 +3595,7 @@ fn run_single_rank(
     ));
     let liveness = RpcLivenessCtx {
         on_liveness: (r.rank == 0).then(|| payload.on_liveness.as_ref()).flatten(),
-        preempt_paused: Some(preempt_paused), gang_progress: Some(gang_progress.as_ref()),
+        parent_paused: Some(parent_paused), gang_progress: Some(gang_progress.as_ref()),
         sample_interval, liveness_floor, busy_without_progress_kill_after,
     };
     let mut last_reply = Frame {
@@ -3148,6 +3608,7 @@ fn run_single_rank(
             code: String::new(),
             message: String::new(),
             traceback: String::new(),
+            paused_checkpoint: None,
         }),
         ..Default::default()
     };
@@ -3163,9 +3624,6 @@ fn run_single_rank(
         if r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()).as_ref() != Some(&start) {
             let reply = r.client.rpc_observed(&WireCommand::Start(start.clone()), None, &liveness, inbox)
                 .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Start, reused_worker, err, inbox))?;
-            // `cozy-runtime::ExecutorSession::on_start` unconditionally clears `wasm_constructions`
-            // (even on later Start errors and native switches) while keeping native `constructions`.
-            r.client.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
             if !reply.ok {
                 *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let err = refusal_call_error(r, WorkerRpcPhase::Start, reused_worker, &reply);
@@ -3173,6 +3631,16 @@ fn run_single_rank(
                 return Err(err);
             }
             *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
+            if let Some(evicted) = reply
+                .fields
+                .get("evicted_wasm_constructions")
+                .and_then(serde_json::Value::as_array)
+            {
+                let mut g = r.client.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner());
+                for name in evicted.iter().filter_map(serde_json::Value::as_str) {
+                    g.remove(name);
+                }
+            }
             last_reply = reply;
         }
         if let Some(ref load_tpl) = payload.load_template {
@@ -3205,7 +3673,21 @@ fn run_single_rank(
                     }
                     return Err(err);
                 }
-                loaded_set.lock().unwrap_or_else(|e| e.into_inner()).insert(payload.construction.clone());
+                {
+                    let mut g = loaded_set.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_wasm {
+                        if let Some(evicted) = reply
+                            .fields
+                            .get("evicted_wasm_constructions")
+                            .and_then(serde_json::Value::as_array)
+                        {
+                            for name in evicted.iter().filter_map(serde_json::Value::as_str) {
+                                g.remove(name);
+                            }
+                        }
+                    }
+                    g.insert(payload.construction.clone());
+                }
                 resident_lease_id = attempt.commit();
                 last_reply = reply;
             }
@@ -3219,6 +3701,7 @@ fn run_single_rank(
                 code: String::new(),
                 message: String::new(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             });
         }
         record_rank0_stderr_end(r, stderr_end_out, true);
@@ -3255,6 +3738,7 @@ fn run_single_rank(
     if r.vram_budget_bytes > 0 { invoke.vram_budget = Some(r.vram_budget_bytes); }
     invoke.host_ram_credit_bytes = Some(r.host_ram_credit_bytes);
     invoke.store_leases = resident_lease_id.into_iter().chain(invoke_extra_guard.lease_ids()).collect();
+    invoke.resume_checkpoint = (r.rank == 0).then(|| r.resume_checkpoint.clone()).flatten();
 
     let cbs = Some(RankCallbacks {
         rank: r.rank,
@@ -3262,6 +3746,8 @@ fn run_single_rank(
         on_progress: (r.rank == 0).then(|| payload.on_progress.clone()).flatten(),
         on_request: payload.on_request.clone(),
         gang_progress: Some(Arc::clone(gang_progress)),
+        active: Arc::new(AtomicBool::new(true)),
+        in_flight_guards: Arc::new(Mutex::new(Vec::new())),
     });
     let reply = r
         .client
@@ -3437,79 +3923,6 @@ fn handle_worker_frame(
             }
             return;
         }
-        Some(WireEvent::GangStepStopped) => {
-            if let (Some(stamp), Some(step_idx)) = (frame.stamp, frame.step_idx) {
-                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangStepStopped {
-                    stamp,
-                    gpu: gpu.clone(),
-                    step_idx,
-                    collectives_drained: frame.collectives_drained,
-                }));
-            }
-            return;
-        }
-        Some(WireEvent::AckYielded) => {
-            if let Some(stamp) = frame.stamp {
-                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::AckYielded {
-                    stamp,
-                    gpu: gpu.clone(),
-                    freed_vram_bytes: frame.freed_vram_bytes.unwrap_or(0),
-                    post_reclaim_free_bytes: frame.post_reclaim_free_bytes.unwrap_or(0),
-                }));
-            }
-            return;
-        }
-        Some(WireEvent::AckNotYieldable) => {
-            if let Some(stamp) = frame.stamp {
-                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::AckNotYieldable {
-                    stamp,
-                    gpu: gpu.clone(),
-                    eta_ms: frame.eta_ms,
-                    reason: frame.not_yieldable_reason,
-                }));
-            }
-            return;
-        }
-        Some(WireEvent::LenderRestored) => {
-            if let Some(stamp) = frame.stamp {
-                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::LenderRestored {
-                    stamp,
-                    gpu: gpu.clone(),
-                    ok: frame.restore_ok.unwrap_or(false),
-                    registration_valid: frame.registration_valid.unwrap_or(false),
-                }));
-            }
-            return;
-        }
-        Some(WireEvent::GangResumed) => {
-            if let (Some(stamp), Some(step_idx)) = (frame.stamp, frame.step_idx) {
-                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangResumed {
-                    stamp,
-                    gpu: gpu.clone(),
-                    step_idx,
-                }));
-            }
-            return;
-        }
-        Some(WireEvent::ExpandRankStaged) => {
-            if let Some(stamp) = frame.stamp { let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::ExpandRankStaged { stamp, gpu: gpu.clone(), ready: frame.expand_ready.unwrap_or(false), detail: (!frame.detail.is_empty()).then_some(frame.detail) })); }
-            return;
-        }
-        Some(WireEvent::GangReconfigStopped) => {
-            if let (Some(stamp), Some(step_idx)) = (frame.stamp, frame.step_idx) { let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigStopped { stamp, gpu: gpu.clone(), step_idx, collectives_drained: frame.collectives_drained })); }
-            return;
-        }
-        Some(WireEvent::GangReconfigResumed) => {
-            if let (Some(stamp), Some(step_idx)) = (frame.stamp, frame.step_idx) { let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigResumed { stamp, gpu: gpu.clone(), step_idx, new_world_size: frame.new_world_size.unwrap_or(1) })); }
-            return;
-        }
-        Some(WireEvent::GangReconfigRejected) => {
-            if let Some(stamp) = frame.stamp {
-                let reason = if !frame.detail.is_empty() { frame.detail } else { frame.not_yieldable_reason };
-                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigRejected { stamp, gpu: gpu.clone(), reason }));
-            }
-            return;
-        }
         Some(WireEvent::Progress) => {
             client.note_progress();
             let cb_info = {
@@ -3527,7 +3940,10 @@ fn handle_worker_frame(
             };
             if let Some((rank, job_id, on_progress)) = cb_info {
                 if let Some(phase) = frame.phase {
-                    let step_ms = frame.step_ms.filter(|m| *m > 0.0).map(|m| m as u64);
+                    let step_ms = frame
+                        .step_ms
+                        .filter(|m| m.is_finite() && *m > 0.0)
+                        .map(|m| (m.round() as u64).max(1));
                     let remaining_ms = match (frame.position, frame.total, step_ms) {
                         (Some(pos), Some(tot), Some(ms)) if tot > pos => {
                             Some((tot - pos).saturating_mul(ms))
@@ -3556,11 +3972,14 @@ fn handle_worker_frame(
                 None
             };
             let handle_request = move |client: &WorkerClient, frame: Frame, descriptor: Option<File>| {
-                let in_flight = InFlightRequestGuard::enter(&client.in_flight_requests);
-                let (mut answer, out_fd) = if !frame.malformed.is_empty() {
-                    (
-                        device_executor::refused(frame.seq, "malformed_request", frame.malformed.clone()),
-                        None,
+                let in_flight = Arc::new(Mutex::new(Some(InFlightRequestGuard::enter(
+                    &client.in_flight_requests,
+                ))));
+                let seq = frame.seq;
+                let disposition = if !frame.malformed.is_empty() {
+                    device_executor::SeamReply::Immediate(
+                        device_executor::refused(seq, "malformed_request", frame.malformed.clone()),
+                        device_executor::SeamAttachments::none(),
                     )
                 } else {
                     let cb = {
@@ -3569,26 +3988,112 @@ fn handle_worker_frame(
                             .then(|| guard.get(&frame.request_id))
                             .flatten()
                             .or_else(|| (guard.len() == 1).then(|| guard.values().next()).flatten());
-                        entry.and_then(|c| c.on_request.clone().map(|f| (c.rank, f)))
+                        entry.and_then(|c| {
+                            c.on_request.clone().map(|f| {
+                                (
+                                    c.rank,
+                                    f,
+                                    Arc::clone(&c.active),
+                                    Arc::clone(&c.in_flight_guards),
+                                )
+                            })
+                        })
                     };
                     match cb {
-                        Some((rank, f)) => f(rank, &frame, descriptor)
-                            .unwrap_or_else(|e| (device_executor::refused(frame.seq, "request_failed", e.to_string()), None)),
-                        None => (Answer::unavailable(frame.seq), None),
+                        Some((rank, f, active, in_flight_guards)) => {
+                            {
+                                let mut guards =
+                                    in_flight_guards.lock().unwrap_or_else(|e| e.into_inner());
+                                if active.load(Ordering::Acquire) {
+                                    guards.push(Arc::clone(&in_flight));
+                                } else {
+                                    in_flight.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                }
+                            }
+                            let push: device_executor::AnswerPush = {
+                                let client_push = client.clone();
+                                let in_flight_push = Arc::clone(&in_flight);
+                                Arc::new(
+                                    move |mut answer: Answer,
+                                          attachments: device_executor::SeamAttachments| {
+                                        let is_progress =
+                                            answer.ok && answer.state == "progress";
+                                        if active.load(Ordering::Acquire)
+                                            && client_push.alive.load(Ordering::Acquire)
+                                        {
+                                            answer.event = "answer".into();
+                                            answer.seq = seq;
+                                            answer.descriptor = attachments.fd.is_some();
+                                            if let Ok(bytes) = serde_json::to_vec(&answer) {
+                                                let mut writer = client_push
+                                                    .writer
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                if active.load(Ordering::Acquire)
+                                                    && client_push.alive.load(Ordering::Acquire)
+                                                    && seam::write_body(&mut writer, &bytes).is_ok()
+                                                {
+                                                    if let Some(fd) = attachments.fd {
+                                                        let _ = platform::handles::send_fd(
+                                                            &writer, &fd,
+                                                        );
+                                                    }
+                                                    for slab in &attachments.slabs {
+                                                        if platform::shm::send_slab_fd(
+                                                            &writer, slab,
+                                                        )
+                                                        .is_err()
+                                                        {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            client_push.note_progress();
+                                        }
+                                        if !is_progress {
+                                            in_flight_push
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .take();
+                                        }
+                                    },
+                                )
+                            };
+                            f(rank, &frame, descriptor, Some(&push)).unwrap_or_else(|e| {
+                                device_executor::SeamReply::Immediate(
+                                    device_executor::refused(seq, "request_failed", e.to_string()),
+                                    device_executor::SeamAttachments::none(),
+                                )
+                            })
+                        }
+                        None => device_executor::SeamReply::Immediate(
+                            Answer::unavailable(seq),
+                            device_executor::SeamAttachments::none(),
+                        ),
                     }
                 };
-                answer.event = "answer".into();
-                answer.seq = frame.seq;
-                answer.descriptor = out_fd.is_some();
-                if let Ok(bytes) = serde_json::to_vec(&answer) {
-                    let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = seam::write_body(&mut writer, &bytes);
-                    if let Some(fd) = out_fd {
-                        let _ = platform::handles::send_fd(&writer, &fd);
+                if let device_executor::SeamReply::Immediate(mut answer, attachments) = disposition
+                {
+                    answer.event = "answer".into();
+                    answer.seq = seq;
+                    answer.descriptor = attachments.fd.is_some();
+                    if let Ok(bytes) = serde_json::to_vec(&answer) {
+                        let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner());
+                        if seam::write_body(&mut writer, &bytes).is_ok() {
+                            if let Some(fd) = attachments.fd {
+                                let _ = platform::handles::send_fd(&writer, &fd);
+                            }
+                            for slab in &attachments.slabs {
+                                if platform::shm::send_slab_fd(&writer, slab).is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
+                    in_flight.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    client.note_progress();
                 }
-                drop(in_flight);
-                client.note_progress();
             };
             if matches!(frame.request, Some(executor_api::Request::GpuReacquire(_))) {
                 let seq = frame.seq;
@@ -3644,12 +4149,17 @@ fn handle_worker_frame(
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation };
         let _ = leases.reconcile_unloading_from_hello(&owner, &frame.hello.active_leases);
         let still_leased: BTreeSet<String> = leases.unloading_constructions(&owner).into_iter().collect();
-        client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| {
-            still_leased.contains(c)
-                || frame.resident_models.as_deref().is_some_and(|models| {
+        let mut gone = client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        gone.retain(|c| {
+            !still_leased.contains(c)
+                && !frame.resident_models.as_deref().is_some_and(|models| {
                     models.iter().any(|m| m.tier != executor_api::ResidencyTier::Cold && m.construction == *c)
                 })
         });
+        // Queued behind the worker's report: a release counts as unanswered until that report is applied.
+        if !gone.is_empty() {
+            let _ = inbox.send(InboxMsg::UnloadsAnswered { client: client.clone(), gone });
+        }
     }
     if let Some(ref models) = frame.resident_models {
         let warm_models: Vec<String> = models
@@ -3701,11 +4211,12 @@ mod tests {
         override_incarnation: Option<u64>,
         kill_rank1_on_invoke: bool,
         hold_before_reply_ms: u64,
-        hold_gang_for_preempt_step: Option<u64>,
-        /// Model the real serial `cozy-runtime` command loop (`server.rs:10510-10553`): active
-        /// `Invoke` blocks the command thread in a yield gate while out-of-band control frames run.
-        serial_command_loop: bool,
-        collectives_drained_override: Option<bool>,
+        /// When `Some((step, total))`, first attempt of `bg-*`/`run-bg-*` emits `Denoise` progress
+        /// at `step/total` (`step_ms = 500ms`) and waits for `WireCommand::Yield` or `Cancel`.
+        /// On `Yield`, rank 0 writes a real checkpoint file and returns `terminal == "paused"` with
+        /// `PausedCheckpoint`; followers return `terminal == "paused"` cleanly. On resume
+        /// (`inv.resume_checkpoint.is_some()` or after yield), completes with `terminal == "succeeded"`.
+        yield_at_step: Option<(u32, u32)>,
         enforce_two_comm_limit: bool,
         invoke_resident_models: Option<Vec<ResidentModel>>,
     }
@@ -3717,6 +4228,14 @@ mod tests {
         sealed_env: BTreeMap<String, String>,
     }
 
+    /// Shared per-request gate modeling rank-0 NCCL broadcast of `Yield` / `Cancel` to followers.
+    #[derive(Default)]
+    struct RequestGateState {
+        yielded: bool,
+        canceled: bool,
+        closed: bool,
+    }
+
     struct MockSpawner {
         incarnations: Mutex<BTreeMap<PhysicalGpuId, u64>>,
         spawns: Arc<Mutex<Vec<RecordedSpawn>>>,
@@ -3726,7 +4245,9 @@ mod tests {
         invokes_seen: Arc<Mutex<Vec<(PhysicalGpuId, u32, u32, Option<NcclBootstrap>)>>>,
         loads_seen: Arc<Mutex<Vec<(PhysicalGpuId, u64, String, Vec<String>)>>>,
         invoke_leases_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Vec<String>)>>>,
-        preempt_cmds: Arc<Mutex<Vec<(PhysicalGpuId, &'static str, bool, u64)>>>,
+        yield_cmds_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Option<executor_api::AttemptId>)>>>,
+        resume_checkpoints_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, u32, Option<PathBuf>, bool)>>>,
+        request_gates: Arc<Mutex<BTreeMap<String, Arc<(Mutex<RequestGateState>, Condvar)>>>>,
         behaviors: Mutex<BTreeMap<PhysicalGpuId, MockWorkerBehavior>>,
         fail_spawns: Arc<Mutex<BTreeMap<PhysicalGpuId, VecDeque<String>>>>,
         spawn_hooks: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Box<dyn FnOnce() + Send>>>>,
@@ -3763,7 +4284,9 @@ mod tests {
                 invokes_seen: Arc::new(Mutex::new(Vec::new())),
                 loads_seen: Arc::new(Mutex::new(Vec::new())),
                 invoke_leases_seen: Arc::new(Mutex::new(Vec::new())),
-                preempt_cmds: Arc::new(Mutex::new(Vec::new())),
+                yield_cmds_seen: Arc::new(Mutex::new(Vec::new())),
+                resume_checkpoints_seen: Arc::new(Mutex::new(Vec::new())),
+                request_gates: Arc::new(Mutex::new(BTreeMap::new())),
                 behaviors: Mutex::new(BTreeMap::new()),
                 fail_spawns: Arc::new(Mutex::new(BTreeMap::new())),
                 spawn_hooks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -3861,10 +4384,10 @@ mod tests {
                 .unwrap()
                 .insert((gpu.clone(), incarnation), Arc::clone(&peer_write));
 
-            let (override_uuid, override_inc, kill_rank1, hold_ms, hold_preempt_step, serial_loop, drained_override, enforce_two_comm_limit, invoke_resident_models) = {
+            let (override_uuid, override_inc, kill_rank1, hold_ms, yield_at_step, enforce_two_comm_limit, invoke_resident_models) = {
                 let map = self.behaviors.lock().unwrap();
-                map.get(gpu).map_or((None, None, false, 0, None, false, None, false, None), |b| {
-                    (b.override_uuid.clone(), b.override_incarnation, b.kill_rank1_on_invoke, b.hold_before_reply_ms, b.hold_gang_for_preempt_step, b.serial_command_loop, b.collectives_drained_override, b.enforce_two_comm_limit, b.invoke_resident_models.clone())
+                map.get(gpu).map_or((None, None, false, 0, None, false, None), |b| {
+                    (b.override_uuid.clone(), b.override_incarnation, b.kill_rank1_on_invoke, b.hold_before_reply_ms, b.yield_at_step, b.enforce_two_comm_limit, b.invoke_resident_models.clone())
                 })
             };
 
@@ -3882,12 +4405,14 @@ mod tests {
                 ..Hello::default()
             };
 
-            let (g_clone, aborts, inits_seen, invokes_seen, preempt_cmds) = (
+            let (g_clone, aborts, inits_seen, invokes_seen, yield_cmds_seen, request_gates, resume_checkpoints_seen) = (
                 gpu.clone(),
                 Arc::clone(&self.aborts),
                 Arc::clone(&self.inits_seen),
                 Arc::clone(&self.invokes_seen),
-                Arc::clone(&self.preempt_cmds),
+                Arc::clone(&self.yield_cmds_seen),
+                Arc::clone(&self.request_gates),
+                Arc::clone(&self.resume_checkpoints_seen),
             );
             let mut peer_read = peer_stream;
             // `(resumed, canceled, closed)`: wedged mocks ignore `Cancel` and only exit on `closed`.
@@ -3896,10 +4421,11 @@ mod tests {
             let (ans_tx, ans_rx) = mpsc::channel::<Answer>();
             let live_comms = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
 
-            // Serial worker command thread (models `cozy-runtime/server.rs:10548-10553`).
-            let (g_cmd, pw_cmd, inits_cmd, invokes_cmd, gate_cmd, live_cmd) = (
+            // Serial worker command thread (models `cozy-runtime/server.rs`).
+            let (g_cmd, pw_cmd, inits_cmd, invokes_cmd, gate_cmd, live_cmd, req_gates_cmd, ckpts_cmd) = (
                 g_clone.clone(), Arc::clone(&peer_write), Arc::clone(&inits_seen),
                 Arc::clone(&invokes_seen), Arc::clone(&gate), Arc::clone(&live_comms),
+                Arc::clone(&request_gates), Arc::clone(&resume_checkpoints_seen),
             );
             let (starts_cmd, loads_cmd, inv_leases_cmd, drop_load_cmd, hang_inv_cmd, hang_hello_cmd, req_inv_cmd, refuse_load_cmd, refuse_cmd, fail_inv_q_cmd, cancel_inv_q_cmd, fail_inv_p_cmd, ignore_rel_cmd) = (
                 Arc::clone(&self.starts_seen), Arc::clone(&self.loads_seen), Arc::clone(&self.invoke_leases_seen), Arc::clone(&self.drop_eof_next_load), Arc::clone(&self.hang_next_invoke), Arc::clone(&self.hang_next_hello), Arc::clone(&self.request_on_next_invoke), Arc::clone(&self.refuse_next_load),
@@ -3996,6 +4522,10 @@ mod tests {
                             let (rank, ws) = inv.nccl_bootstrap.as_ref().map_or((0, 1), |b| (b.rank, b.world_size));
                             invokes_cmd.lock().unwrap().push((g_cmd.clone(), rank, ws, inv.nccl_bootstrap.clone()));
                             inv_leases_cmd.lock().unwrap().push((g_cmd.clone(), inv.request_id.clone(), inv.store_leases.clone()));
+                            if inv.resume_checkpoint.is_some() {
+                                let exists = inv.resume_checkpoint.as_ref().is_some_and(|p| p.exists());
+                                ckpts_cmd.lock().unwrap().push((g_cmd.clone(), inv.request_id.clone(), ws, inv.resume_checkpoint.clone(), exists));
+                            }
                             if kill_rank1 && rank == 1 { let _ = pw_cmd.lock().unwrap().shutdown(std::net::Shutdown::Both); break; }
                             if hang_inv_cmd.lock().unwrap().remove(&g_cmd) {
                                 // Simulate a truly wedged worker (e.g. stuck in NCCL) that ignores Cancel until killed/closed.
@@ -4025,16 +4555,39 @@ mod tests {
                             if fail_inv_p_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: false, quiescent: false, poisoned: "injected_cuda_poison".into(), code: "cuda_context_poisoned".into(), detail: "injected_cuda_poison".into(), ..Frame::default() })
                             } else if fail_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
-                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new() }), ..Frame::default() })
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
-                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new() }), ..Frame::default() })
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else {
-                                let (ok, term) = if let Some(step) = hold_preempt_step.filter(|_| serial_loop && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))) {
-                                    { let mut st = gate_cmd.0.lock().unwrap(); st.0 = false; st.1 = false; }
-                                    let _ = send_frame(&Frame { event: Some(WireEvent::Progress), request_id: inv.request_id.clone(), phase: Some(executor_api::StagePhase::Denoise), step_ms: Some(400.0), position: Some(step), total: Some(20), ..Frame::default() });
-                                    let mut st = gate_cmd.0.lock().unwrap();
-                                    while !st.0 && !st.1 && !st.2 { st = gate_cmd.1.wait(st).unwrap(); }
-                                    if st.1 || st.2 { (false, "canceled") } else { (true, "succeeded") }
+                                let (ok, term, paused_checkpoint) = if let Some((step, total)) = yield_at_step.filter(|_| inv.resume_checkpoint.is_none() && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))) {
+                                    let rg = req_gates_cmd.lock().unwrap()
+                                        .entry(inv.request_id.clone())
+                                        .or_insert_with(|| Arc::new((Mutex::new(RequestGateState::default()), Condvar::new())))
+                                        .clone();
+                                    let _ = send_frame(&Frame {
+                                        event: Some(WireEvent::Progress),
+                                        request_id: inv.request_id.clone(),
+                                        phase: Some(executor_api::StagePhase::Denoise),
+                                        step_ms: Some(500.0),
+                                        position: Some(u64::from(step)),
+                                        total: Some(u64::from(total)),
+                                        ..Frame::default()
+                                    });
+                                    let mut st = rg.0.lock().unwrap();
+                                    while !st.yielded && !st.canceled && !st.closed {
+                                        st = rg.1.wait(st).unwrap();
+                                    }
+                                    if st.yielded {
+                                        let ckpt = (rank == 0).then(|| {
+                                            let _ = std::fs::create_dir_all(&inv.spool);
+                                            let path = inv.spool.join(format!("ckpt-{}-step-{step}.bin", inv.request_id));
+                                            let _ = std::fs::write(&path, format!("mock-step-{step}"));
+                                            executor_api::PausedCheckpoint { path, blob_id: String::new(), next_step: step, total_steps: total }
+                                        });
+                                        (true, "paused", ckpt)
+                                    } else {
+                                        (false, "canceled", None)
+                                    }
                                 } else {
                                     let prog_steps = prog_inv_cmd.lock().unwrap().remove(&g_cmd);
                                     let sleep_ms = sleep_inv_cmd.lock().unwrap().remove(&g_cmd);
@@ -4052,10 +4605,10 @@ mod tests {
                                     } else if let Some(ms) = sleep_ms {
                                         std::thread::sleep(Duration::from_millis(ms));
                                     } else if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
-                                    (true, "succeeded")
+                                    (true, "succeeded", None)
                                 };
-                                let result_ref = (ok && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42 });
-                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok, quiescent: true, outcome: Some(Outcome { terminal: term.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), result_ref, resident_models: invoke_resident_models.clone(), ..Frame::default() })
+                                let result_ref = (ok && term == "succeeded" && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42, inline_json: None });
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok, quiescent: true, outcome: Some(Outcome { terminal: term.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint }), result_ref, resident_models: invoke_resident_models.clone(), ..Frame::default() })
                             }
                         }
                         _ => None,
@@ -4066,7 +4619,7 @@ mod tests {
                 }
             });
 
-            // Out-of-band IPC reader thread (models `cozy-runtime/server.rs:10437-10530`).
+            // Out-of-band IPC reader thread (models `cozy-runtime/server.rs`).
             std::thread::spawn(move || {
                 let mut reader = seam::FrameReader::default();
                 let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut peer_write.lock().unwrap(), &b).is_ok());
@@ -4088,29 +4641,23 @@ mod tests {
                             aborts.lock().unwrap().push((g_clone.clone(), a.comm_id, a.comm_generation));
                             Some(Frame { event: Some(WireEvent::NcclCommAborted), reply: "abort_nccl_comm".into(), ok: true, quiescent: true, comm_id: a.comm_id, comm_generation: a.comm_generation, gang_gpus: a.gang_gpus, hello: Hello { gpu_uuid: g_clone.0.clone(), worker_incarnation: incarnation, ..Hello::default() }, ..Frame::default() })
                         }
-                        WireCommand::SuspendGang(s) => {
-                            let step = hold_preempt_step.unwrap_or(1);
-                            preempt_cmds.lock().unwrap().push((g_clone.clone(), "suspend_gang", s.is_lender, step));
-                            Some(Frame { event: Some(WireEvent::GangStepStopped), request_id: s.request_id, stamp: Some(s.stamp), lending_gpu: Some(s.lending_gpu), step_idx: Some(step), collectives_drained: drained_override.unwrap_or(true), ..Frame::default() })
-                        }
-                        WireCommand::YieldLenderVram(y) => {
-                            preempt_cmds.lock().unwrap().push((g_clone.clone(), "yield_lender_vram", true, y.step_idx));
-                            Some(Frame { event: Some(WireEvent::AckYielded), request_id: y.request_id, stamp: Some(y.stamp), lending_gpu: Some(y.lending_gpu), step_idx: Some(y.step_idx), freed_vram_bytes: Some(24 * GIB), post_reclaim_free_bytes: Some(36 * GIB), ..Frame::default() })
-                        }
-                        WireCommand::RestoreLender(r) => {
-                            preempt_cmds.lock().unwrap().push((g_clone.clone(), "restore_lender", true, 0));
-                            Some(Frame { event: Some(WireEvent::LenderRestored), request_id: r.request_id, stamp: Some(r.stamp), lending_gpu: Some(r.lending_gpu), restore_ok: Some(true), registration_valid: Some(true), ..Frame::default() })
-                        }
-                        WireCommand::ResumeGang(r) => {
-                            preempt_cmds.lock().unwrap().push((g_clone.clone(), "resume_gang", false, r.step_idx));
-                            let _ = send_frame(&Frame { event: Some(WireEvent::GangResumed), request_id: r.request_id, stamp: Some(r.stamp), step_idx: Some(r.step_idx), ..Frame::default() });
-                            gate.0.lock().unwrap().0 = true;
-                            gate.1.notify_all();
+                        WireCommand::Yield(y) => {
+                            yield_cmds_seen.lock().unwrap().push((g_clone.clone(), y.request_id.clone(), y.attempt_id));
+                            let rg = request_gates.lock().unwrap()
+                                .entry(y.request_id)
+                                .or_insert_with(|| Arc::new((Mutex::new(RequestGateState::default()), Condvar::new())))
+                                .clone();
+                            rg.0.lock().unwrap().yielded = true;
+                            rg.1.notify_all();
                             None
                         }
-                        WireCommand::Cancel(_) => {
+                        WireCommand::Cancel(c) => {
                             gate.0.lock().unwrap().1 = true;
                             gate.1.notify_all();
+                            if let Some(rg) = request_gates.lock().unwrap().get(&c.request_id).cloned() {
+                                rg.0.lock().unwrap().canceled = true;
+                                rg.1.notify_all();
+                            }
                             None
                         }
                         other => {
@@ -4124,6 +4671,10 @@ mod tests {
                 }
                 gate.0.lock().unwrap().2 = true;
                 gate.1.notify_all();
+                for rg in request_gates.lock().unwrap().values() {
+                    rg.0.lock().unwrap().closed = true;
+                    rg.1.notify_all();
+                }
             });
 
             let reap_hook = self.reap_hooks.lock().unwrap().remove(&(gpu.clone(), incarnation));
@@ -4199,6 +4750,7 @@ mod tests {
                 nccl_bootstrap: None,
                 store_leases: vec![],
                 verify_plan: false,
+                resume_checkpoint: None,
             },
             slab_lease: None,
             on_progress: None,
@@ -4516,7 +5068,7 @@ mod tests {
                     construction: "gpu-flux2".into(),
                     gpu: 0,
                     tier: ResidencyTier::Gpu,
-                    needs_load: false,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -4580,128 +5132,165 @@ mod tests {
     }
 
     #[test]
-    fn out_of_band_eight_step_gang_preemption_yield_interactive_restore_resume_e2e() {
-        // Owner decision (2026-12-20): preempt ONLY single-GPU long runs (even when holding the
-        // full host-RAM budget, `P1-5`), NEVER pause a 2-GPU/4-GPU gang for an interactive request.
-        // Part A: 1-GPU long run on a 1-GPU machine executes full 8-step suspend/yield/borrow/restore/resume.
+    fn unified_yield_pause_resume_on_same_permanent_worker_and_2gpu_gang_shrink_e2e() {
+        // Owner decision (2026-12-23, cr-497): unified step-boundary yield exits Invoke cleanly,
+        // freeing the permanent worker for High-priority work on the SAME worker (zero standalone
+        // borrower needed), and supports shrinking/pausing multi-GPU gangs seamlessly.
+        let spool_dir = tempfile::tempdir().expect("spool tempdir");
+
+        // Part A: 1-GPU Regular pauses ([0] -> []) for High on the SAME permanent worker -> resumes ([] -> [0]).
         let spawner = MockSpawner::new();
-        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { hold_gang_for_preempt_step: Some(3), serial_command_loop: true, ..Default::default() });
+        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { yield_at_step: Some((3, 20)), ..Default::default() });
         let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 48 * GIB }];
         let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
 
-        let records: Arc<Mutex<Vec<(PreemptionLogRecord, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let records: Arc<Mutex<Vec<PreemptionLogRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_hook = Arc::clone(&records);
+        sched.set_preemption_event_hook(Arc::new(move |r| rec_hook.lock().unwrap().push(r.clone())));
+
         let (tx_bg, rx_bg) = mpsc::channel();
+        let mut bg_payload = make_gang_payload("run-bg-video", "minimax-h3");
+        bg_payload.invoke_template.spool = spool_dir.path().to_path_buf();
         let bg = sched.submit_job(
-            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], is_gang_capable: false, per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 64 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
+            JobSpec {
+                id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(),
+                allowed_widths: vec![1], is_gang_capable: false, total_steps: Some(20),
+                per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 32 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB,
+                ..JobSpec::default()
+            },
             JobMeta { run_key: Some(RunKey::unscoped("run-bg-video")), request_id: "run-bg-video".into(), ..Default::default() },
-            JobAction::GangInvoke { payload: make_gang_payload("run-bg-video", "minimax-h3"), reply: tx_bg },
+            JobAction::GangInvoke { payload: bg_payload, reply: tx_bg },
         );
-        let (rec_hook, yf_hook) = (Arc::clone(&records), Arc::clone(&bg.yield_flag));
-        sched.set_preemption_event_hook(Arc::new(move |r| rec_hook.lock().unwrap().push((r.clone(), yf_hook.load(Ordering::Acquire)))));
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
 
-        // Interactive borrower on independent execution path (standalone LLM) completes BEFORE RestoreLender!
+        // High-priority GangInvoke executes directly on GPU 0's permanent worker after Regular yields!
         let (tx_int, rx_int) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 12 * GIB, per_rank_host_ram_bytes: 16 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 12 * GIB, per_rank_host_ram_bytes: 16 * GIB, ..JobSpec::default() },
             JobMeta { run_key: Some(RunKey::unscoped("run-int-1")), request_id: "run-int-1".into(), ..Default::default() },
-            JobAction::ExclusiveLease { reply: tx_int },
+            JobAction::GangInvoke { payload: make_gang_payload("run-int-1", "qwen4"), reply: tx_int },
         );
-        let lease = rx_int.recv_timeout(Duration::from_secs(5)).expect("interactive lease").expect("lease ok");
-        assert_eq!(lease.gpu, gpu_id(0));
-        assert!(!spawner.preempt_cmds.lock().unwrap().iter().any(|(_, k, _, _)| *k == "restore_lender"), "borrower must execute BEFORE RestoreLender");
-        lease.finish(true, "");
+        let int_frame = rx_int.recv_timeout(Duration::from_secs(5)).expect("high reply").expect("high ok");
+        assert_eq!(int_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-run-int-1"));
         let bg_frame = rx_bg.recv_timeout(Duration::from_secs(5)).expect("bg reply").expect("bg ok");
         assert_eq!(bg_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-run-bg-video"));
-        assert!(wait_until(Duration::from_secs(3), || !bg.yield_flag.load(Ordering::Acquire) && records.lock().unwrap().len() >= 4));
+        assert!(wait_until(Duration::from_secs(3), || !bg.yield_flag.load(Ordering::Acquire) && records.lock().unwrap().len() >= 3));
 
-        let cmds = spawner.preempt_cmds.lock().unwrap().clone();
-        assert_eq!(cmds.iter().filter(|(g, k, l, _)| *g == gpu_id(0) && *k == "suspend_gang" && *l).count(), 1);
-        assert_eq!(cmds.iter().filter(|(g, k, _, s)| *g == gpu_id(0) && *k == "yield_lender_vram" && *s == 3).count(), 1);
-        assert_eq!(cmds.iter().filter(|(g, k, _, _)| *g == gpu_id(0) && *k == "restore_lender").count(), 1);
-        assert_eq!(cmds.iter().filter(|(g, k, _, s)| *g == gpu_id(0) && *k == "resume_gang" && *s == 3).count(), 1);
+        // Verify Yield command was sent to GPU 0 with fenced `attempt_id`, resume_checkpoint existed on disk during resume, and was deleted after completion!
+        assert_eq!(
+            spawner.yield_cmds_seen.lock().unwrap().as_slice(),
+            &[(gpu_id(0), "run-bg-video".to_owned(), Some(executor_api::AttemptId(1)))]
+        );
+        let resumed_ckpts = spawner.resume_checkpoints_seen.lock().unwrap().clone();
+        assert_eq!(resumed_ckpts.len(), 1);
+        assert!(resumed_ckpts[0].4, "checkpoint file must exist on disk when resumed rank 0 invokes");
+        let saved_ckpt_path = resumed_ckpts[0].3.clone().expect("resume checkpoint path");
+        assert!(wait_until(Duration::from_secs(2), || !saved_ckpt_path.exists()), "checkpoint file must be deleted on CompleteJob");
 
         let log = records.lock().unwrap().clone();
-        let kinds: Vec<&str> = log.iter().map(|(r, _)| r.event).collect();
-        assert_eq!(kinds, vec!["gang_step_stopped", "ack_yielded", "lender_restored", "gang_resumed"]);
-        assert!(log[1].1 && !log[3].1, "yield_flag must be true while suspended and false once resumed");
-        let ts: Vec<jiff::Timestamp> = log.iter().map(|(r, _)| {
-            assert_eq!((r.run_id.as_str(), r.job_id, &r.lending_gpu, r.step_idx, r.pause_epoch), ("run-bg-video", JobId(1), &gpu_id(0), 3, 1));
+        let kinds: Vec<&str> = log.iter().map(|r| r.event).collect();
+        assert_eq!(kinds, vec!["job_paused", "job_released", "job_resumed"]);
+        let ts: Vec<jiff::Timestamp> = log.iter().map(|r| {
+            assert_eq!((r.run_id.as_str(), r.job_id, &r.gpu, r.next_step, r.total_steps), ("run-bg-video", JobId(1), &gpu_id(0), 3, 20));
             r.timestamp_utc.parse::<jiff::Timestamp>().expect("valid UTC timestamp")
         }).collect();
-        assert!(ts[0] <= ts[1] && ts[1] <= ts[2] && ts[2] <= ts[3] && log[1].0.freed_vram_bytes == 24 * GIB);
+        assert!(ts[0] <= ts[1] && ts[1] <= ts[2]);
         sched.stop();
 
-        // Part B: 2-GPU gang MUST NEVER be preempted by an interactive request (stays running; interactive queues).
+        // Part B: 2-GPU Regular gang ([0, 1]) yields for 1-GPU High -> shrinks to 1 GPU ([0]) with checkpoint while High runs on GPU 1!
         let sp2 = MockSpawner::new();
-        for i in 0..2 { sp2.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { hold_gang_for_preempt_step: Some(3), serial_command_loop: true, ..Default::default() }); }
+        for i in 0..2 { sp2.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { yield_at_step: Some((4, 20)), ..Default::default() }); }
         let g2 = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
         let sched2 = NodeScheduler::boot(g2, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp2.clone()).expect("boot 2-gpu");
         assert!(wait_until(Duration::from_secs(3), || sched2.gpu_occupancy().iter().all(|o| !o.out_of_service)));
         let (tx_g2, rx_g2) = mpsc::channel();
+        let mut g2_payload = make_gang_payload("bg-2gpu", "minimax-h3");
+        g2_payload.invoke_template.spool = spool_dir.path().to_path_buf();
         sched2.submit_job(
-            JobSpec { id: JobId(10), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 2 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
+            JobSpec {
+                id: JobId(10), priority: JobPriority::Normal, model_key: "minimax-h3".into(),
+                allowed_widths: vec![1, 2], is_gang_capable: true, total_steps: Some(20),
+                per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 8 * GIB, per_rank_host_ram_credit_bytes: 32 * GIB,
+                ..JobSpec::default()
+            },
             JobMeta { request_id: "bg-2gpu".into(), ..Default::default() },
-            JobAction::GangInvoke { payload: make_gang_payload("bg-2gpu", "minimax-h3"), reply: tx_g2 },
+            JobAction::GangInvoke { payload: g2_payload, reply: tx_g2 },
         );
-        assert!(wait_until(Duration::from_secs(3), || sched2.gpu_occupancy().iter().all(|o| o.busy)));
+        assert!(wait_until(Duration::from_secs(3), || {
+            let ov = sched2.gpu_status_overlays();
+            ov.get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())
+                && ov.get(&gpu_id(1)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())
+        }));
+
+        // Hold High on GPU 1 via ExclusiveLease so Regular shrinks to 1 GPU on GPU 0 and completes concurrently!
         let (tx_i2, rx_i2) = mpsc::channel();
         sched2.submit_job(
-            JobSpec { id: JobId(20), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "int-behind-2gpu".into(), ..Default::default() },
+            JobSpec { id: JobId(20), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "int-shrink-2gpu".into(), ..Default::default() },
             JobAction::ExclusiveLease { reply: tx_i2 },
         );
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(sp2.preempt_cmds.lock().unwrap().is_empty(), "2-GPU gang must NEVER receive SuspendGang");
-        assert!(rx_i2.try_recv().is_err(), "interactive request must queue behind running 2-GPU gang");
-        for i in 0..2 { assert_eq!(sched2.gpu_status_overlays()[&gpu_id(i)].tier2_yield_eta_ms, None); }
-        sched2.cancel_job(JobId(10), "canceled");
-        let _ = rx_g2.recv_timeout(Duration::from_secs(5)).expect("2-gpu gang finished");
-        let l2 = rx_i2.recv_timeout(Duration::from_secs(5)).expect("queued interactive dispatched").expect("lease ok");
+        let l2 = rx_i2.recv_timeout(Duration::from_secs(5)).expect("high lease").expect("lease ok");
+        assert_eq!(l2.gpu, gpu_id(1), "High should reclaim non-rank-0 GPU 1 while Regular keeps rank 0");
+        let bg2_frame = rx_g2.recv_timeout(Duration::from_secs(5)).expect("shrunk gang finished").expect("bg2 ok");
+        assert_eq!(bg2_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-bg-2gpu"));
+        // Yield was sent ONLY to rank 0 (GPU 0) with fenced `attempt_id`, and resumed width was 1 on GPU 0 with existing checkpoint!
+        assert_eq!(
+            sp2.yield_cmds_seen.lock().unwrap().as_slice(),
+            &[(gpu_id(0), "bg-2gpu".to_owned(), Some(executor_api::AttemptId(1)))]
+        );
+        let resumed2 = sp2.resume_checkpoints_seen.lock().unwrap().clone();
+        assert_eq!(resumed2.len(), 1);
+        assert_eq!((resumed2[0].0.clone(), resumed2[0].2, resumed2[0].4), (gpu_id(0), 1, true));
         l2.finish(true, "");
         sched2.stop();
     }
 
     #[test]
-    fn b1_same_worker_borrower_queues_safely_and_b2_undrained_wire_frame_fails_closed() {
+    fn unified_cancel_while_paused_cleans_up_checkpoint_and_replays_wal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = dir.path().join(crate::scheduler::SCHEDULER_WAL_FILE);
         let spawner = MockSpawner::new();
-        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { hold_gang_for_preempt_step: Some(2), serial_command_loop: true, collectives_drained_override: Some(false), ..Default::default() });
+        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { yield_at_step: Some((2, 20)), ..Default::default() });
         let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 48 * GIB }];
-        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
+        let sched = NodeScheduler::boot_with_wal(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone(), Some(wal), false).expect("boot");
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
 
         let (tx_bg, rx_bg) = mpsc::channel();
+        let mut bg_payload = make_gang_payload("bg-cancel-paused", "minimax-h3");
+        bg_payload.invoke_template.spool = dir.path().join("spool");
         sched.submit_job(
-            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], is_gang_capable: false, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 64 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "bg-1".into(), ..Default::default() },
-            JobAction::GangInvoke { payload: make_gang_payload("bg-1", "minimax-h3"), reply: tx_bg },
+            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], total_steps: Some(20), per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "bg-cancel-paused".into(), ..Default::default() },
+            JobAction::GangInvoke { payload: bg_payload, reply: tx_bg },
         );
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
 
-        // Unsupported same-worker interactive GangInvoke MUST queue without issuing SuspendGang!
-        let (tx_same, rx_same) = mpsc::channel();
+        // Hold GPU 0 with a High ExclusiveLease so Regular stays Paused while we cancel it!
+        let (tx_hi, rx_hi) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "flux2".into(), allowed_widths: vec![1], independent_borrower_path: false, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "same-worker-int".into(), ..Default::default() },
-            JobAction::GangInvoke { payload: make_gang_payload("same-worker-int", "flux2"), reply: tx_same },
+            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "hi-hold".into(), ..Default::default() },
+            JobAction::ExclusiveLease { reply: tx_hi },
         );
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(spawner.preempt_cmds.lock().unwrap().is_empty(), "same-worker borrower must not trigger SuspendGang");
+        let hi_lease = rx_hi.recv_timeout(Duration::from_secs(5)).expect("high lease").expect("high ok");
+        let ckpt_dir = dir.path().join("step-checkpoints");
+        assert!(wait_until(Duration::from_secs(2), || {
+            std::fs::read_dir(&ckpt_dir).ok().is_some_and(|mut it| it.next().is_some())
+        }), "paused job must persist checkpoint file under step-checkpoints");
 
-        // Independent borrower triggers SuspendGang on 1-GPU victim, whose wire reply sends `collectives_drained: false` -> MUST abort without YieldLenderVram!
-        let (tx_ind, rx_ind) = mpsc::channel();
-        sched.submit_job(
-            JobSpec { id: JobId(3), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 8 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "ind-int".into(), ..Default::default() },
-            JobAction::ExclusiveLease { reply: tx_ind },
-        );
-        let _ = rx_bg.recv_timeout(Duration::from_secs(5)).expect("bg terminated");
-        assert!(!spawner.preempt_cmds.lock().unwrap().iter().any(|(_, k, _, _)| *k == "yield_lender_vram"), "undrained collectives must never emit YieldLenderVram");
-        // Both queued interactive jobs then run cleanly on the freed GPU!
-        let lease = rx_ind.recv_timeout(Duration::from_secs(5)).expect("ind lease").expect("ind ok");
-        lease.finish(true, "");
-        assert!(rx_same.recv_timeout(Duration::from_secs(5)).expect("same reply").expect("same ok").ok);
+        // Cancel Regular while Paused -> wakes caller immediately AND deletes checkpoint file!
+        sched.cancel_job(JobId(1), "user canceled while paused");
+        let err = rx_bg.recv_timeout(Duration::from_secs(3)).expect("canceled paused job reply").expect_err("must error on cancel");
+        assert!(err.to_string().contains("user canceled while paused"), "got: {err}");
+        assert!(wait_until(Duration::from_secs(2), || {
+            std::fs::read_dir(&ckpt_dir).ok().is_some_and(|mut it| it.next().is_none())
+        }), "checkpoint file must be deleted on cancel-while-paused");
+
+        hi_lease.finish(true, "");
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.busy)));
+        let replay = sched.replay(None).expect("WAL replay");
+        assert!(replay.hash_matches && replay.mismatches.is_empty(), "replay={replay:?}");
         sched.stop();
     }
 
@@ -4996,6 +5585,46 @@ mod tests {
         sched.stop();
     }
 
+    /// cr-514: a computer short of RAM gets back what idle workers say they hold of it, one per look, the longest idle
+    /// first, whatever the last one gave back. A model that holds none stays.
+    #[test]
+    fn a_computer_short_of_ram_lets_go_only_of_models_that_hold_it() {
+        use super::super::leases::test_helpers::{lease_counts, open_active_writer};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(dir.path());
+        let blob = |byte: u8| writer.lock().unwrap().handle().put_bytes(&vec![byte; 4096]).expect("put").sha256;
+        let (a, b) = (blob(0x77), blob(0x78));
+        let gpus = (0..2).map(|n| GpuDeviceInfo { gpu: gpu_id(n), ordinal: n, total_vram_bytes: 80 * GIB }).collect();
+        let spawner = MockSpawner::new();
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
+        sched.set_store_writer(Arc::clone(&writer));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let run = |id: u64, gpu: u32, model: &str, sha: &String| {
+            assert!(submit_c2_job(&sched, id, 1, vec![gpu_id(gpu)], make_leased_payload("run", model, BTreeSet::from([sha.clone()]), BTreeSet::new(), true), false).expect("run").ok);
+            assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().iter().all(|o| !o.busy)));
+        };
+        let report = |gpu: u32, model: &str, holds_ram: bool| sched.residency_report(gpu_id(gpu), 1, GpuResidency {
+            gpu: gpu_id(gpu), local_ordinal: gpu, worker_incarnation: 1, nvml_free_bytes: 70 * GIB,
+            resident_models: vec![ResidentModel { construction: model.into(), gpu, holds_ram, ..Default::default() }], ..Default::default()
+        });
+        let went = |gpu: u32, model: &str| Some((gpu_id(gpu), vec![model.to_owned()]));
+
+        (run(1, 0, "model-a", &a), run(2, 1, "model-b", &b));
+        (report(0, "model-a", false), report(1, "model-b", false));
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (None, (2, 8192)), "neither holds any");
+        report(1, "model-b", true);
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)));
+
+        run(3, 1, "model-b", &b);
+        (report(0, "model-a", true), report(1, "model-b", true));
+        spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(0, "model-a"), (2, 8192)), "gives nothing back");
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)), "so the next one goes");
+        (report(0, "model-a", true), report(1, "model-b", false));
+        assert_eq!(sched.release_host_ram(), None, "it was asked already");
+        sched.stop();
+    }
+
     #[test]
     fn c2_partial_gang_failure_eviction_unconfirmed_unload_and_restart_incarnation_bump() {
         use super::super::leases::test_helpers::{lease_counts, lease_snapshot, open_active_writer};
@@ -5069,10 +5698,10 @@ mod tests {
         let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
         spawner.request_on_next_invoke.lock().unwrap().insert(gpu_id(1));
         let mut busy_payload = make_leased_payload("busy-inv", "model-busy", digests_a.clone(), BTreeSet::new(), false);
-        busy_payload.on_request = Some(Arc::new(move |_, frame, _| {
+        busy_payload.on_request = Some(Arc::new(move |_, frame, _, _| {
             let _ = in_tx.lock().unwrap().send(());
             let _ = go_rx.lock().unwrap().recv();
-            Ok((Answer::ok(frame.seq), None))
+            Ok(device_executor::SeamReply::Immediate(Answer::ok(frame.seq), device_executor::SeamAttachments::none()))
         }));
         let sched_bg = Arc::clone(&sched);
         let busy_thr = std::thread::spawn(move || submit_c2_job(&sched_bg, 33, 1, vec![gpu_id(1)], busy_payload, false));
@@ -5190,9 +5819,9 @@ mod tests {
         let mut payload = make_gang_payload("req-model-need", "h3");
         // Block on_request 4x longer than liveness_floor (80ms) while worker is idle awaiting Engine's Answer.
         payload.liveness_override = Some((Duration::from_millis(15), Duration::from_millis(80), Duration::from_secs(240)));
-        payload.on_request = Some(Arc::new(|_rank, frame, _fd| {
+        payload.on_request = Some(Arc::new(|_rank, frame, _fd, _| {
             std::thread::sleep(Duration::from_millis(320));
-            Ok((Answer::ok(frame.seq), None))
+            Ok(device_executor::SeamReply::Immediate(Answer::ok(frame.seq), device_executor::SeamAttachments::none()))
         }));
         payload.on_liveness = Some(Arc::new(move |rep| {
             if rep.state == platform::liveness::State::Waiting && rep.waits_on.as_deref() == Some("engine request") {
@@ -5217,7 +5846,7 @@ mod tests {
     fn p2_restart_wasm_loaded_clear_queued_backoff_xid_guard_and_unload_liveness() {
         let g0 = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 80 * GIB }];
 
-        // 1. Re-Start keeps native constructions resident while clearing ALL wasm_loaded on every Start.
+        // 1. Re-Start keeps both native constructions and cached wasm_loaded resident across package switches.
         let sp = MockSpawner::new();
         let sched = NodeScheduler::boot(g0.clone(), PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), sp.clone()).expect("boot");
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
@@ -5231,12 +5860,12 @@ mod tests {
         assert!(submit_c2_job(&sched, 2, 1, vec![], mk("n2", "h3:app", None, "c-h3"), false).expect("n2").ok);
         assert!(submit_c2_job(&sched, 3, 1, vec![], mk("n3", "qwen:app", None, "c-qwen"), false).expect("n3").ok);
         assert!(submit_c2_job(&sched, 4, 1, vec![], mk("w1", "w1:app", Some("/pkg/a.wasm"), "c-wasm-1"), false).expect("w1").ok);
-        assert!(submit_c2_job(&sched, 5, 1, vec![], mk("w2", "w2:app", Some("/pkg/a.wasm"), "c-wasm-2"), false).expect("w2").ok);
-        assert!(submit_c2_job(&sched, 6, 1, vec![], mk("w3", "w2:app", Some("/pkg/a.wasm"), "c-wasm-1"), false).expect("w3").ok);
+        assert!(submit_c2_job(&sched, 5, 1, vec![], mk("w2", "w2:app", Some("/pkg/b.wasm"), "c-wasm-2"), false).expect("w2").ok);
+        assert!(submit_c2_job(&sched, 6, 1, vec![], mk("w3", "w1:app", Some("/pkg/a.wasm"), "c-wasm-1"), false).expect("w3").ok);
         assert!(submit_c2_job(&sched, 7, 1, vec![], mk("n4", "h3:app", None, "c-h3"), false).expect("n4").ok);
-        assert!(submit_c2_job(&sched, 8, 1, vec![], mk("w4", "w2:app", Some("/pkg/a.wasm"), "c-wasm-2"), false).expect("w4").ok);
+        assert!(submit_c2_job(&sched, 8, 1, vec![], mk("w4", "w2:app", Some("/pkg/b.wasm"), "c-wasm-2"), false).expect("w4").ok);
         let loaded_names: Vec<String> = sp.loads_seen.lock().unwrap().iter().map(|(_, _, c, _)| c.clone()).collect();
-        assert_eq!(loaded_names, vec!["c-qwen", "c-h3", "c-wasm-1", "c-wasm-2", "c-wasm-1", "c-wasm-2"]);
+        assert_eq!(loaded_names, vec!["c-qwen", "c-h3", "c-wasm-1", "c-wasm-2"]);
         sched.stop();
 
         // 2. Retryable spawn failure while a job is queued recovers via backoff instead of failing immediately,
@@ -5376,7 +6005,7 @@ mod tests {
                                 _ => { let _ = send(&Frame { reply: "load".into(), ok: true, quiescent: true, ..Frame::default() }); }
                             },
                             WireCommand::PrepareRequest(p) => { let _ = send(&Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Frame::default() }); }
-                            WireCommand::Invoke(inv) => { let _ = send(&Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), ..Frame::default() }); }
+                            WireCommand::Invoke(inv) => { let _ = send(&Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() }); }
                             _ => {}
                         }
                     }
@@ -5419,7 +6048,6 @@ mod tests {
                 priority: JobPriority::Interactive,
                 model_key: "qwen-32b-q8".into(),
                 allowed_widths: vec![1],
-                independent_borrower_path: true,
                 per_rank_vram_bytes: 4 * GIB,
                 per_rank_host_ram_bytes: 37 * GIB,
                 ..JobSpec::default()
@@ -5463,7 +6091,7 @@ mod tests {
         let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
         spawner.request_on_next_invoke.lock().unwrap().insert(gpu_id(0));
         let mut busy_payload = make_leased_payload("busy-1", "model-busy", digests_busy, BTreeSet::new(), false);
-        busy_payload.on_request = Some(Arc::new(move |_, frame, _| { let _ = in_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv(); Ok((Answer::ok(frame.seq), None)) }));
+        busy_payload.on_request = Some(Arc::new(move |_, frame, _, _| { let _ = in_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv(); Ok(device_executor::SeamReply::Immediate(Answer::ok(frame.seq), device_executor::SeamAttachments::none())) }));
         let sched_bg = Arc::clone(&sched);
         let busy_thr = std::thread::spawn(move || submit_c2_job(&sched_bg, 2, 1, vec![gpu_id(0)], busy_payload, false));
         in_rx.recv_timeout(Duration::from_secs(3)).expect("gpu0 entered Invoke");
@@ -5636,6 +6264,134 @@ mod tests {
         assert!(!sched.is_worker_alive(&gpu_id(1), 1));
         assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ[0].worker_incarnation == 1 && !occ[1].out_of_service && occ[1].worker_incarnation == 2 }));
         sched.stop();
+    }
+
+    #[test]
+    fn a_queued_job_starts_once_another_program_frees_the_gpu() {
+        let sp = MockSpawner::new();
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 12 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), sp.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)));
+        let held = GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: GIB, varena_reclaimable_bytes: 2 * GIB, quiescent: true, ..Default::default() };
+        sp.push_unsolicited_residency(&gpu_id(0), 1, held);
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == GIB)));
+
+        let (reply, rx) = mpsc::channel();
+        let spec = JobSpec { id: JobId(1), model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 9 * GIB, ..JobSpec::default() };
+        let meta = JobMeta { request_id: "held".into(), ..Default::default() };
+        sched.submit_job(spec, meta, JobAction::GangInvoke { payload: make_gang_payload("held", "qwen4"), reply });
+        assert!(wait_until(Duration::from_secs(2), || !sched.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
+
+        sched.free_memory_read(|_| Some(6 * GIB));
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "it started without the memory it needs");
+        sched.free_memory_read(|_| Some(7 * GIB));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).expect("the queued job never started").expect("the queued job failed").ok);
+        sched.stop();
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum LetsGo { Evicted, OneModel, AfterItsRun }
+
+    /// Another program holds 15 of 24 GiB, Cozy's idle models 7, and a run waits for 10. While the worker lets go of the 7, a reading
+    /// that already holds them arrives before the worker's report; with `behind`, the scheduler handles it only after the worker's answer.
+    fn a_run_waits_while_a_worker_lets_go(how: LetsGo, behind: bool) {
+        let sp = MockSpawner::new();
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), sp.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)));
+        let send = |id: u64, need: u64, payload: Box<GangInvokePayload>| {
+            let (reply, rx) = mpsc::channel();
+            let spec = JobSpec { id: JobId(id), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: need, ..JobSpec::default() };
+            let meta = JobMeta { request_id: format!("r{id}"), ..Default::default() };
+            sched.submit_job(spec, meta, JobAction::GangInvoke { payload, reply });
+            rx
+        };
+        let report = |free: u64, reclaimable: u64| GpuResidency {
+            gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: free * GIB, varena_reclaimable_bytes: reclaimable * GIB, quiescent: true, ..Default::default()
+        };
+        let pid = sched.gpu_occupancy()[0].worker_pid.expect("pid");
+        assert!(send(1, GIB, make_gang_payload("r1", "m")).recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        sp.push_unsolicited_residency(&gpu_id(0), 1, report(2, 7));
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == 2 * GIB)));
+
+        // 1: the scheduler stops after its next event; 2: it has stopped; 3: it goes on.
+        let stall = Arc::new(AtomicU64::new(0));
+        let at = Arc::clone(&stall);
+        sched.set_wake_callback(Arc::new(move || {
+            if at.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                wait_until(Duration::from_secs(10), || at.load(Ordering::Acquire) == 3);
+            }
+        }));
+        let (sampler, worker, at, emptied) = (Arc::clone(&sched), sp.clone(), Arc::clone(&stall), report(9, 0));
+        let let_go = Box::new(move || {
+            assert!(wait_until(Duration::from_secs(2), || !sampler.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
+            if behind {
+                at.store(1, Ordering::Release);
+                sampler.update_warm_models(gpu_id(0), 1, vec![]);
+                assert!(wait_until(Duration::from_secs(2), || at.load(Ordering::Acquire) == 2), "the scheduler didn't stop");
+            }
+            sampler.free_memory_read(|_| Some(9 * GIB));
+            if !behind {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            worker.push_unsolicited_residency(&gpu_id(0), 1, emptied);
+        });
+        let busy = (how == LetsGo::AfterItsRun).then(|| {
+            let ((in_tx, in_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
+            let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
+            sp.request_on_next_invoke.lock().unwrap().insert(gpu_id(0));
+            let mut payload = make_gang_payload("r2", "m");
+            payload.on_request = Some(Arc::new(move |_, frame, _, _| {
+                let _ = in_tx.lock().unwrap().send(());
+                let _ = go_rx.lock().unwrap().recv();
+                Ok(device_executor::SeamReply::Immediate(Answer::ok(frame.seq), device_executor::SeamAttachments::none()))
+            }));
+            let run = send(2, GIB, payload);
+            in_rx.recv_timeout(Duration::from_secs(3)).expect("entered Invoke");
+            (run, go_tx)
+        });
+        let rx = send(3, 10 * GIB, make_gang_payload("r3", "m"));
+        sp.hello_hooks.lock().unwrap().insert(gpu_id(0), let_go);
+        match how {
+            LetsGo::Evicted => assert_eq!(sched.evict_idle_workers(), 1),
+            LetsGo::OneModel => assert!(sched.release_constructions(pid, &["idle".into()])),
+            LetsGo::AfterItsRun => assert!(!sched.release_constructions(pid, &["idle".into()])),
+        }
+        stall.store(3, Ordering::Release);
+        if let Some((run, go_tx)) = busy {
+            let _ = go_tx.send(());
+            assert!(run.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "{how:?}, behind={behind}: sent with 9 GiB free, and it needs 10");
+        assert!(sp.hello_hooks.lock().unwrap().is_empty(), "the worker let go of nothing");
+        // The other program ends.
+        assert!(wait_until(Duration::from_secs(2), || {
+            sched.free_memory_read(|_| Some(20 * GIB));
+            sched.short_of_memory.read().unwrap().is_empty()
+        }), "{how:?}, behind={behind}: never started");
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        sched.stop();
+    }
+
+    #[test]
+    fn memory_an_idle_worker_lets_go_of_is_counted_once() {
+        a_run_waits_while_a_worker_lets_go(LetsGo::Evicted, false);
+        a_run_waits_while_a_worker_lets_go(LetsGo::OneModel, false);
+    }
+
+    #[test]
+    fn a_model_a_busy_worker_lets_go_of_is_counted_once() {
+        a_run_waits_while_a_worker_lets_go(LetsGo::AfterItsRun, false);
+    }
+
+    #[test]
+    fn a_reading_handled_after_an_evicted_worker_answered_counts_once() {
+        a_run_waits_while_a_worker_lets_go(LetsGo::Evicted, true);
+    }
+
+    #[test]
+    fn a_reading_handled_after_a_model_was_let_go_counts_once() {
+        a_run_waits_while_a_worker_lets_go(LetsGo::OneModel, true);
     }
 
     #[test]
@@ -6130,5 +6886,90 @@ mod tests {
             "WAL replay must be 100% deterministic: {replay:?}"
         );
         sched.stop();
+    }
+
+    #[test]
+    fn cl1495_shutdown_with_reason_never_deadlocks_while_writer_locked_and_clears_in_flight() {
+        let (tx, _rx) = platform::ipc::pair().expect("ipc pair");
+        let shutdown_stream = tx.try_clone().ok().map(Arc::new);
+        let stderr_from = Arc::new(AtomicU64::new(0));
+        let in_flight_counter = Arc::new(AtomicUsize::new(0));
+        let client = WorkerClient {
+            gpu: gpu_id(0),
+            incarnation: 1,
+            birth: None,
+            writer: Arc::new(Mutex::new(tx)),
+            shutdown_stream,
+            pending_replies: Arc::new(Mutex::new(Vec::new())),
+            callbacks: Arc::new(Mutex::new(BTreeMap::new())),
+            setup_lock: Arc::new(Mutex::new(())),
+            started_context: Arc::new(Mutex::new(None)),
+            reused: Arc::new(AtomicBool::new(false)),
+            loaded: Arc::new(Mutex::new(BTreeSet::new())),
+            wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
+            unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
+            alive: Arc::new(AtomicBool::new(true)),
+            stderr_from: Arc::clone(&stderr_from),
+            progress_counter: Arc::new(AtomicU64::new(0)),
+            in_flight_requests: Arc::clone(&in_flight_counter),
+            exit_evidence: Arc::new(WorkerExitSlot::new(
+                false,
+                PathBuf::new(),
+                stderr_from,
+                None,
+            )),
+        };
+
+        // Simulate a pending deferred child request holding an `InFlightRequestGuard` and a
+        // stalled `AnswerPush` thread holding `client.writer.lock()` indefinitely.
+        let guard = Arc::new(Mutex::new(Some(InFlightRequestGuard::enter(&in_flight_counter))));
+        assert_eq!(in_flight_counter.load(Ordering::Acquire), 1);
+        let (rep_tx, rep_rx) = mpsc::channel();
+        client.pending_replies.lock().unwrap().push(PendingReply {
+            expected_reply: "invoke",
+            request_id: Some("req-stall".into()),
+            tx: rep_tx,
+            wake: None,
+        });
+        client.callbacks.lock().unwrap().insert(
+            "req-stall".into(),
+            RankCallbacks {
+                rank: 0,
+                job_id: JobId(1),
+                on_progress: None,
+                on_request: None,
+                gang_progress: None,
+                active: Arc::new(AtomicBool::new(true)),
+                in_flight_guards: Arc::new(Mutex::new(vec![guard])),
+            },
+        );
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer_holder = Arc::clone(&client.writer);
+        let holder_thr = std::thread::spawn(move || {
+            let _held = writer_holder.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).expect("writer locked");
+
+        // Reactor calls `shutdown_with_reason` WHILE `writer` mutex is held: MUST NOT deadlock!
+        let t0 = Instant::now();
+        client.shutdown_with_reason("worker stalled");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "shutdown_with_reason blocked on writer mutex ({:?})",
+            t0.elapsed()
+        );
+        assert!(rep_rx.try_recv().is_ok(), "pending reply must wake immediately");
+        assert_eq!(
+            in_flight_counter.load(Ordering::Acquire),
+            0,
+            "shutdown must clear leaked in_flight_requests back to 0"
+        );
+
+        let _ = release_tx.send(());
+        holder_thr.join().unwrap();
     }
 }

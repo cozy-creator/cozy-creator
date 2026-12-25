@@ -39,7 +39,10 @@ pub(crate) struct Package {
     /// What it does in a line, its pyproject's description as its card says: what spells its name (`title`).
     pub summary: String,
     /// Whether this package was resolved from a locally installed `.wasm` artifact.
+    /// True when resolved from a locally installed `.wasm` package under `~/.cozy/packages/`.
     pub is_wasm: bool,
+    /// True when the published Hub release card ships a `.wasm` module artifact.
+    pub has_wasm_artifact: bool,
     /// Built-in manifest eligible to override stale Hub slot defaults, when resolved unpinned from Hub.
     pub builtin_override: Option<&'static api::builtins::BuiltinPackage>,
     /// Set strictly when resolved via built-in Strassen fallback (no Hub package exists yet).
@@ -65,7 +68,7 @@ fn admit_document(package: &str, release: &str, document: &Value) -> Arc<::needs
 
 impl Package {
     /// Published `package`'s release as `card` says it, its tool naming `function`.
-    pub(super) fn of_card(
+    pub(crate) fn of_card(
         package: String,
         function: Option<String>,
         card: &::api::hub::cards::Card,
@@ -76,8 +79,9 @@ impl Package {
         let document = card.interface_document().clone();
         let admitted = admit_document(&package, &card.release, &document);
         let (digest, summary) = (card.digest().unwrap_or_default().to_owned(), card.summary().to_owned());
+        let has_wasm_artifact = card.has_wasm_artifact();
         let builtin_override = crate::runs::builtin_override_for_card(&package, card, explicit_release, is_wasm);
-        Self { name: package, release: card.release.clone(), moved: None, named: function, digest, summary, is_wasm, builtin_override, builtin_card, document, admitted }
+        Self { name: package, release: card.release.clone(), moved: None, named: function, digest, summary, is_wasm, has_wasm_artifact, builtin_override, builtin_card, document, admitted }
     }
 
     /// Its interface, as its card or its source says.
@@ -314,11 +318,13 @@ impl Host {
             let package = self.published(hub, with, None).await?;
             let Some(renderer) = package.maker()? else { return Ok(None) };
             let named = format!("{}/{}", renderer.package, renderer.function);
-            if !package.is_wasm
-                && let Err(why) = ::api::builtins::servable(&named)
-            {
-                return Err(crate::runs::unservable_builtin_error(&named, why));
-            }
+            crate::runs::check_native_servable(
+                &package.name,
+                &named,
+                package.document(),
+                package.is_wasm || package.has_wasm_artifact,
+                false,
+            )?;
             Ok(Some(Placing { release: Some((renderer.package, renderer.release)), function: renderer.function, ..Placing::default() }))
         }).await
     }
@@ -328,7 +334,8 @@ impl Host {
         let hub = self.api.machines.hubs.default_origin();
         let found = crate::runs::target::describe(&self.api, &hub, with, None, Some(folder), &crate::runs::default_on(&self.api)).await?;
         let admitted = admit_document(&found.package, &found.release, &found.interface);
-        Ok(Package { name: found.package, release: found.release, moved: None, named: found.function, digest: String::new(), summary: found.summary, is_wasm: false, builtin_override: None, builtin_card: None, document: found.interface, admitted })
+        let has_wasm_artifact = found.interface.get("module").is_some_and(Value::is_object);
+        Ok(Package { name: found.package, release: found.release, moved: None, named: found.function, digest: String::new(), summary: found.summary, is_wasm: false, has_wasm_artifact, builtin_override: None, builtin_card: None, document: found.interface, admitted })
     }
 
     /// A published package, by `[org/]package[@release]`, for a call `on` the machine it goes to, which moves to a Runtime that runs it
@@ -531,9 +538,6 @@ impl Host {
 fn refused(error: crate::Error) -> Error {
     Refusal::from(error).0
 }
-
-/// What a job waiting on its install answers once it was canceled (`Installs`): it sends nothing, and fails nothing.
-pub(crate) const CANCELED: &str = "render_canceled";
 
 /// The runs one turn of a walk sends to one machine, which go there in one admission (cl-816): it packs them together, as it
 /// quoted them. Each member submits its run or leaves, as it drops; once each has, they go. No clock: every member's send ends.

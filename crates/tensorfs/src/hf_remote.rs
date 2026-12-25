@@ -515,8 +515,8 @@ struct CivitaiFile {
     hashes: BTreeMap<String, String>,
 }
 
-/// The source pinned (`hf://…@<commit>/<path>`), and every member it may select from.
-/// `exact` is true when the source names one file.
+/// The source pinned (`hf://…@<commit>/<path>`; a local one its absolute path, which no document may
+/// record), and every member it may select from. `exact` is true when the source names one file.
 pub struct Listing {
     pub pinned: String,
     pub root: String,

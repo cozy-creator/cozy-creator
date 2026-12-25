@@ -9,6 +9,7 @@ mod activity;
 mod ahead;
 mod adapter;
 mod api;
+mod blob_store;
 mod boundary_json;
 pub(crate) mod estimate;
 mod call_memo;
@@ -51,6 +52,7 @@ pub(crate) mod sealed_vault;
 mod published;
 mod reclaim;
 mod registry;
+mod run_table;
 mod runs;
 pub mod serve;
 pub use strassen_media;
@@ -65,4 +67,19 @@ mod triage;
 mod trees;
 mod uuid;
 mod vault_store;
-mod workflows;
+mod wasm_exec;
+
+/// Writes a program that is started right away, by a process of its own: a process another test starts meanwhile would hold a copy
+/// of our open file, and Linux starts nothing that is open for writing.
+#[cfg(all(test, unix))]
+fn program(path: &std::path::Path, text: &str) {
+    use std::io::Write as _;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(writer.wait().unwrap().success());
+}

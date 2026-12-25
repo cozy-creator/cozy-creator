@@ -1,7 +1,9 @@
 //! Shared canvas fitting, cover-cropping, video canvas resolution, and explicit size
 //! snapping/clamping rules (`cr-357`, `cr-366`).
 
-use crate::resize::{RoundingMode, resize_cover_crop_rgb8};
+use crate::resize::{
+    RoundingMode, center_crop_rgb_u8, resize_cover_crop_rgb8, resize_lanczos3_rgb8,
+};
 use crate::{MediaError, Result};
 
 /// Declarative grid, side-bound, and optional aspect-bound rule for snapping/clamping
@@ -191,6 +193,104 @@ pub fn cover(
     )
 }
 
+/// Center-crop an RGB8 image to stay within `[1 / max_ratio ..= max_ratio]` aspect ratio when
+/// needed, then uniformly scale & center-crop via [`cover`] to `(dst_w, dst_h)`.
+pub fn cover_within_aspect(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    max_ratio: u32,
+) -> Result<Vec<u8>> {
+    let (cw, ch) = clamp_aspect_dims(src_w, src_h, max_ratio.max(1));
+    if cw != src_w || ch != src_h {
+        let cropped = center_crop_rgb_u8(src, src_w, src_h, cw, ch)?;
+        cover(&cropped, cw, ch, dst_w, dst_h)
+    } else {
+        cover(src, src_w, src_h, dst_w, dst_h)
+    }
+}
+
+/// How a frame is brought to another shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameFit {
+    /// Scaled evenly until it fills the shape, then its edges cropped.
+    Cover,
+    /// [`Self::Cover`], first cropped to a ratio within `1/n..=n`.
+    CoverWithin(u32),
+    /// Scaled to the shape itself, all of it kept: scaled back, every pixel is where it was.
+    Stretch,
+}
+
+/// Fit the packed RGB8 frames that `frame_indices` names to `dst_size`, one after another.
+pub fn fit_resampled_rgb8_frames(
+    raw_frames: &[u8],
+    num_frames: usize,
+    frame_indices: &[usize],
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+    fit: FrameFit,
+) -> Result<Vec<u8>> {
+    let (src_w, src_h) = src_size;
+    let (dst_w, dst_h) = dst_size;
+    let src_frame_len = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("video frame dimensions overflow".into()))?;
+    let expected_len = num_frames
+        .checked_mul(src_frame_len)
+        .ok_or_else(|| MediaError::Geometry("video buffer length overflow".into()))?;
+    if raw_frames.len() != expected_len {
+        return Err(MediaError::Geometry(format!(
+            "video RGB buffer length {} != expected {} ({num_frames} frames of {src_w}x{src_h}x3)",
+            raw_frames.len(),
+            expected_len
+        )));
+    }
+    let dst_frame_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("output video frame dimensions overflow".into()))?;
+    let total_dst = frame_indices
+        .len()
+        .checked_mul(dst_frame_len)
+        .ok_or_else(|| MediaError::Geometry("output video buffer length overflow".into()))?;
+    let mut resized = Vec::with_capacity(total_dst);
+    let mut last_fitted: Option<(usize, Vec<u8>)> = None;
+    for &src_idx in frame_indices {
+        if src_idx >= num_frames {
+            return Err(MediaError::Geometry(format!(
+                "frame index {src_idx} out of bounds for {num_frames} frames"
+            )));
+        }
+        if let Some((prev_idx, ref prev_buf)) = last_fitted
+            && prev_idx == src_idx
+        {
+            resized.extend_from_slice(prev_buf);
+            continue;
+        }
+        let slice = &raw_frames[src_idx * src_frame_len..(src_idx + 1) * src_frame_len];
+        let fitted = match fit {
+            FrameFit::Cover => cover(slice, src_w, src_h, dst_w, dst_h)?,
+            FrameFit::CoverWithin(max_r) => {
+                cover_within_aspect(slice, src_w, src_h, dst_w, dst_h, max_r)?
+            }
+            FrameFit::Stretch => resize_lanczos3_rgb8(
+                slice,
+                src_w as usize,
+                src_h as usize,
+                dst_w as usize,
+                dst_h as usize,
+                RoundingMode::HalfAwayFromZero,
+            )?,
+        };
+        resized.extend_from_slice(&fitted);
+        last_fitted = Some((src_idx, fitted));
+    }
+    Ok(resized)
+}
+
 /// Causal video VAE frame-count grid `stride * n + offset` (e.g. `17n + 5` for MiniMax-H3,
 /// `8n + 1` for LTX-2.5, `4n + 1` for Kandinsky-6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -262,23 +362,19 @@ impl FrameGrid {
     }
 }
 
-/// Convert a clip's `(num_frames, src_fps)` onto `target_fps`, returning
-/// `(frames_at_target_fps, is_exact_fps_match)`.
+/// How many frames a clip of `num_frames` at `src_fps` has at `target_fps`.
 pub fn resample_frame_count_at_fps(
     num_frames: usize,
     src_fps: f64,
     target_fps: u32,
-) -> Option<(usize, bool)> {
+) -> Option<usize> {
     if num_frames == 0 || target_fps == 0 {
         return None;
     }
-    let tfps = f64::from(target_fps);
-    if !src_fps.is_finite() || src_fps <= 0.0 || (src_fps - tfps).abs() <= 0.05 {
-        Some((num_frames, true))
-    } else {
-        let frames = (((num_frames as f64) / src_fps) * tfps).round().max(1.0) as usize;
-        Some((frames, false))
+    if !src_fps.is_finite() || src_fps <= 0.0 {
+        return Some(num_frames);
     }
+    Some(((num_frames as f64) / src_fps * f64::from(target_fps)).round().max(1.0) as usize)
 }
 
 /// Clamp `(width, height)` so its aspect ratio stays within `[1 / max_ratio ..= max_ratio]`.
@@ -425,8 +521,8 @@ mod tests {
         assert_eq!(ltx.snap_up(2), 9);
         assert_eq!(ltx.snap_up(121), 121);
 
-        assert_eq!(resample_frame_count_at_fps(120, 24.0, 24), Some((120, true)));
-        assert_eq!(resample_frame_count_at_fps(150, 30.0, 24), Some((120, false)));
+        assert_eq!(resample_frame_count_at_fps(120, 24.0, 24), Some(120));
+        assert_eq!(resample_frame_count_at_fps(150, 30.0, 24), Some(120));
         assert_eq!(resample_frame_count_at_fps(0, 24.0, 24), None);
 
         assert_eq!(clamp_aspect_dims(4000, 100, 4), (400, 100));
@@ -513,5 +609,19 @@ mod tests {
         let edge_px = &out[(50 * 100 + 2) * 3..(50 * 100 + 2) * 3 + 3];
         assert!(center_px[1] > 240 && center_px[0] < 10 && center_px[2] < 10);
         assert!(edge_px[1] > 240 && edge_px[0] < 10 && edge_px[2] < 10);
+
+        // Aspect clamp + resampled frame fitting with duplicate-index caching.
+        let wide = vec![128u8; 64 * 8 * 3]; // 8:1 aspect -> clamps to 32x8 at max_ratio=4
+        let clamped = cover_within_aspect(&wide, 64, 8, 16, 8, 4).unwrap();
+        assert_eq!(clamped.len(), 16 * 8 * 3);
+
+        let mut two_frames = vec![10u8; 8 * 8 * 3];
+        two_frames.extend(vec![200u8; 8 * 8 * 3]);
+        let resampled =
+            fit_resampled_rgb8_frames(&two_frames, 2, &[0, 0, 1], (8, 8), (4, 4), FrameFit::Cover).unwrap();
+        assert_eq!(resampled.len(), 3 * 4 * 4 * 3);
+        assert_eq!(&resampled[..4 * 4 * 3], &resampled[4 * 4 * 3..2 * 4 * 4 * 3]);
+        assert!(resampled[2 * 4 * 4 * 3] > 180);
+        assert!(fit_resampled_rgb8_frames(&two_frames, 2, &[2], (8, 8), (4, 4), FrameFit::Cover).is_err());
     }
 }

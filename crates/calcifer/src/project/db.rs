@@ -4,19 +4,20 @@
 //! document (cl-885: 600 ms of a 5,000-box project's every open); it's decoded only to write, to merge, for history (`document`), or when
 //! the rows don't stand at it. `integrity` holds the rows to the document.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::OpenOptions,
     path::Path,
     sync::Arc,
 };
 
-use api::error::{Error, Kind};
+use api::{calcifer::project::VaultRenamed, error::{Error, Kind}};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, types::Value as Sql};
 use sha2::{Digest as _, Sha256};
 
 use super::{
     crdt,
-    folder::{Asset, File, Lock, Measured, TOMBSTONE, Version, WalkFile},
+    folder::{Asset, Ask, File, Lock, Measured, TOMBSTONE, Version, WalkFile},
+    format,
     graph::name_key,
     written::{Boxed, Written},
 };
@@ -199,7 +200,12 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
         true => rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         false => rusqlite::OpenFlags::default() & !rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
     };
-    let conn = Connection::open_with_flags(path, flags).map_err(|error| sql(path, error))?;
+    // A power loss as a project's first open gives it its WAL leaves a rollback journal. SQLite lets no read-only connection put the
+    // database back from it, and every open begins with one (cl-1532).
+    if read_only && path.with_extension("db-journal").exists() {
+        connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
+    }
+    let conn = platform::durable::sealed::open(path, flags).map_err(|error| sql(path, error))?;
     conn.busy_timeout(WAIT).map_err(|error| sql(path, error))?;
     Ok(conn)
 }
@@ -230,17 +236,18 @@ pub(super) fn inspect(path: &Path) -> Result<(String, Stored), Error> {
     Ok((id, load(&tx, path)?))
 }
 
-/// Temporarily sets `busy_timeout(Duration::ZERO)` on `conn` and unconditionally restores `WAIT`
+/// Temporarily sets `busy_timeout(Duration::ZERO)` on `conn` and unconditionally restores what it was
 /// on drop (even if the guarded work panics or returns early).
-struct BusyTimeoutGuard<'a> {
+pub(crate) struct BusyTimeoutGuard<'a> {
     conn: &'a Connection,
     restore: Option<std::time::Duration>,
 }
 
 impl<'a> BusyTimeoutGuard<'a> {
-    fn zero(conn: &'a Connection) -> rusqlite::Result<Self> {
+    pub(crate) fn zero(conn: &'a Connection) -> rusqlite::Result<Self> {
+        let was = conn.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u32>(0))?;
         conn.busy_timeout(std::time::Duration::ZERO)?;
-        Ok(Self { conn, restore: Some(WAIT) })
+        Ok(Self { conn, restore: Some(std::time::Duration::from_millis(was.into())) })
     }
 
     fn restore(mut self) -> rusqlite::Result<()> {
@@ -394,6 +401,7 @@ fn configure(conn: &mut Connection, path: &Path) -> Result<(), Error> {
     conn.execute_batch(super::journal::UNSEEN_SCHEMA).map_err(e)?;
     conn.execute_batch(super::journal::PLACEMENTS).map_err(e)?;
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
+    conn.execute_batch(super::journal::WORDS).map_err(e)?;
     conn.execute_batch(super::journal::ROUTES).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
@@ -536,17 +544,7 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
     }
     stored.lock = Arc::new(lock);
     stored.seq = meta(conn, "seq").and_then(|seq| seq.parse().ok()).unwrap_or(0);
-    if let Some(record) = conn.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get::<_, String>(0)).optional().map_err(|e| sql(at, e))? {
-        match serde_json::from_str::<WalkFile>(&record) {
-            Ok(walk) => stored.walk = Arc::new(walk),
-            Err(error) => {
-                tracing::warn!(
-                    "{}: cached walk state could not be decoded ({error}); resetting to default",
-                    at.display()
-                );
-            }
-        }
-    }
+    stored.walk = Arc::new(saved_walk(conn).map_err(|e| sql(at, e))?.unwrap_or_default());
     let mut measured = BTreeMap::new();
     let mut rows = conn.prepare("SELECT sha256, record FROM measured").map_err(|e| sql(at, e))?;
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| sql(at, e))? {
@@ -565,6 +563,34 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
     }
     stored.measured = Arc::new(measured);
     Ok(stored)
+}
+
+/// `meta`'s key of what couldn't be read of a saved walk, and whose it was: apart from the walk, so no write of that replaces it, by
+/// this build or one that doesn't know of it.
+const WALK_UNREAD: &str = "walk_unread";
+
+/// The walk as saved, with what of it can't be read. None: there's none.
+fn saved_walk(conn: &Connection) -> rusqlite::Result<Option<WalkFile>> {
+    let row = |of: &str| conn.query_row(of, [], |row| row.get::<_, String>(0)).optional();
+    let record = row("SELECT record FROM walk WHERE id = 1")?;
+    let Some(kept) = row(&format!("SELECT value FROM meta WHERE key = '{WALK_UNREAD}'"))? else { return Ok(record.map(WalkFile::read)) };
+    let mut walk = record.map(WalkFile::read).unwrap_or_default();
+    let (bound, was) = serde_json::from_str(&kept).unwrap_or_else(|_| (None, vec![kept.into()]));
+    walk.bound = walk.bound.or(bound);
+    walk.unread.splice(0..0, was);
+    Ok(Some(walk))
+}
+
+fn save_walk(tx: &Transaction<'_>, walk: &WalkFile) -> rusqlite::Result<()> {
+    match walk.unread.is_empty() {
+        true => tx.execute("DELETE FROM meta WHERE key = ?1", [WALK_UNREAD])?,
+        false => tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value <> excluded.value",
+            params![WALK_UNREAD, json(&(&walk.bound, &walk.unread))])?,
+    };
+    match walk.is_empty() {
+        true => tx.execute("DELETE FROM walk", []),
+        false => tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [json(walk)]),
+    }.map(drop)
 }
 
 /// What a commit's rows say the document stood at as they were written (its heads, and the length of its stream), and their digest.
@@ -1040,14 +1066,8 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
     if !Arc::ptr_eq(&before.lock, &after.lock) {
         lock_written(tx, &before.lock, &after.lock)?;
     }
-    if !Arc::ptr_eq(&before.walk, &after.walk) {
-        let walk = json(&*after.walk);
-        if json(&*before.walk) != walk {
-            match after.walk.is_empty() && after.walk.bound.is_none() {
-                true => drop(tx.execute("DELETE FROM walk", [])?),
-                false => drop(tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [walk])?),
-            }
-        }
+    if !Arc::ptr_eq(&before.walk, &after.walk) && (json(&*before.walk) != json(&*after.walk) || before.walk.unread != after.walk.unread) {
+        save_walk(tx, &after.walk)?;
     }
     if !Arc::ptr_eq(&before.measured, &after.measured) {
         for sha256 in before.measured.keys().filter(|sha256| !after.measured.contains_key(*sha256)) {
@@ -1057,13 +1077,15 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
             tx.execute("INSERT OR REPLACE INTO measured (sha256, record) VALUES (?1, ?2)", params![sha256, json(held)])?;
         }
     }
+    // A snapshot that what's unread names stays with it.
+    let unread = json(&after.walk.unread);
     if extra.asked_cleared {
-        tx.execute("DELETE FROM asked", [])?;
+        tx.execute("DELETE FROM asked WHERE instr(?1, digest) = 0", [&unread])?;
     }
     for (digest, text) in &extra.asked {
         match text {
             Some(text) => drop(tx.execute("INSERT OR REPLACE INTO asked (digest, text) VALUES (?1, ?2)", params![digest, text])?),
-            None => drop(tx.execute("DELETE FROM asked WHERE digest = ?1", [digest])?),
+            None => drop(tx.execute("DELETE FROM asked WHERE digest = ?1 AND instr(?2, digest) = 0", params![digest, unread])?),
         }
     }
     for (_, id) in &extra.ops_gone {
@@ -1394,8 +1416,82 @@ pub(super) fn migrate_assets_if_needed(path: &Path) -> Result<Option<SyncDbSnaps
     }))
 }
 
+/// The new names a merge gave this computer's boxes, as its walk takes them.
+pub(super) struct Moved {
+    /// Each `(was, is)`, one at a time as a rename is: no two boxes share a name on the way.
+    pub names: Vec<(String, String)>,
+    pub asks: Vec<Ask>,
+    /// Each snapshot they read, renamed, by its digest now.
+    pub read: Vec<(String, Written)>,
+}
+
+pub(super) type Commit<'c> = Box<dyn FnOnce() -> Result<(), Error> + 'c>;
+
+/// Commits a merge, and tells the walk in memory what it moved.
+pub(super) type Follow<'f> = dyn FnMut(Moved, Commit<'_>) -> Result<(), Error> + 'f;
+
+/// What this computer's boxes, `before` a merge, are called `after` it.
+fn moved_names(before: &crdt::Names, after: &crdt::Names) -> Vec<(String, String)> {
+    let taken: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
+    let mut left: Vec<(String, String)> = before.iter()
+        .filter_map(|(id, was)| match after.get(id) {
+            Some(is) => Some((was.clone(), is.clone())),
+            // Deleted there, and its name another's now: what's on its way for it is no box's, and ends as a deleted one's does.
+            None => taken.contains(&name_key(was)).then(|| (was.clone(), format::free_of(|name| taken.contains(&name_key(name)), &Lock::default(), was))),
+        })
+        .filter(|(was, is)| name_key(was) != name_key(is))
+        .collect();
+    let mut names = vec![];
+    while !left.is_empty() {
+        let next = left.iter().position(|(_, is)| !left.iter().any(|(was, _)| name_key(was) == name_key(is)));
+        let (was, is) = left.remove(next.unwrap_or_default());
+        if next.is_some() {
+            names.push((was, is));
+            continue;
+        }
+        // Names that went round: one steps aside.
+        let aside = super::new_key();
+        names.push((was, aside.clone()));
+        left.push((aside, is));
+    }
+    names
+}
+
+/// The walk's row with each box in `names` by its new name: what's queued and on its way, and the snapshots its renders read. `held` is every name
+/// key the project has now.
+fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTreeSet<String>) -> rusqlite::Result<Option<Moved>> {
+    let Some(mut walk) = saved_walk(tx)? else { return Ok(None) };
+    let mut lock = Lock { pending: std::mem::take(&mut walk.pending), walk: std::mem::take(&mut walk.walk), ..Lock::default() };
+    let going = lock.owes();
+    for (was, is) in &names {
+        super::renamed(&mut lock, was, is);
+        // Another box's name now finds that one.
+        if going && held.contains(&name_key(is)) && !held.contains(&name_key(was)) {
+            lock.called(was, is);
+        }
+    }
+    let mut read: Vec<(String, Written)> = vec![];
+    for ask in &mut lock.walk.asks {
+        let Some(mut written) = asked(tx, &ask.digest).and_then(|text| Written::of_snapshot(&text).ok()) else { continue };
+        if !written.called(&names) {
+            continue;
+        }
+        let (digest, text) = written.snapshot();
+        tx.execute("INSERT OR REPLACE INTO asked (digest, text) VALUES (?1, ?2)", params![digest, text])?;
+        ask.digest.clone_from(&digest);
+        if !read.iter().any(|(held, _)| *held == digest) {
+            read.push((digest, written));
+        }
+    }
+    let asks = lock.walk.asks.clone();
+    (walk.pending, walk.walk) = (lock.pending, lock.walk);
+    save_walk(tx, &walk)?;
+    Ok(Some(Moved { names, asks, read }))
+}
+
 /// Merges remote Automerge change chunks and file metadata atomically into `project.db`,
-/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly.
+/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly. The walk goes on by the names the merge gave:
+/// `follow` commits the merge, and tells it in memory.
 pub(super) fn apply_synced_merge(
     path: &Path,
     automerge_chunks: &[Vec<u8>],
@@ -1404,7 +1500,8 @@ pub(super) fn apply_synced_merge(
     project_code: Option<&str>,
     project_key: Option<&str>,
     cursor: &super::vault_sync::PeerSyncCursor,
-) -> Result<(SyncDbSnapshot, bool), Error> {
+    follow: &mut Follow<'_>,
+) -> Result<(SyncDbSnapshot, bool, Vec<VaultRenamed>), Error> {
     let e = |error: rusqlite::Error| sql(path, error);
     let mut conn = open(path)?;
     let tx = conn
@@ -1420,7 +1517,9 @@ pub(super) fn apply_synced_merge(
     // the peer log or media was in flight must still be sent, even on a pull-only sync.
     let had_local_assets_ns = doc.has_assets_namespace();
     let heads_changed = cursor.heads_changed(&doc);
+    let before = doc.names();
     let crdt_changed = doc.merge_incremental(automerge_chunks)?;
+    let sides = doc.doc.get_heads();
     let mut after_lock = before_lock.clone();
     let mut lock_changed = false;
     for (sha256, file) in remote_files {
@@ -1462,13 +1561,25 @@ pub(super) fn apply_synced_merge(
     } else {
         false
     };
+    let parted = doc.settle_names(&sides)?;
+    let settled = parted.is_some();
+    let after = doc.names();
+    let held: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
+    // A box whose name another has now: what mentions it is worth a look.
+    let renamed: Vec<VaultRenamed> = after.iter()
+        .filter_map(|(id, is)| {
+            let was = before.get(id).or_else(|| parted.as_ref()?.get(id))?;
+            let lost = name_key(was) != name_key(is) && held.contains(&name_key(was));
+            lost.then(|| VaultRenamed { from: was.clone(), to: is.clone(), ours: before.contains_key(id) })
+        })
+        .collect();
     if doc.has_assets_namespace() {
         after_lock.assets = doc.project_assets(&before_lock.assets)?;
     }
     let moved_pin = doc.reconcile_take_pins(&mut after_lock)?;
     lock_changed |= before_lock.assets != after_lock.assets;
 
-    if crdt_changed || assets_migrated || coalesced || moved_pin {
+    if crdt_changed || settled || assets_migrated || coalesced || moved_pin {
         let next_seq = seq + 1;
         save_document(&tx, path, &mut doc, next_seq, None)?;
         if let Some((id, name)) = doc.identity() {
@@ -1518,7 +1629,12 @@ pub(super) fn apply_synced_merge(
     let project_code = meta(&tx, "code");
     let project_key = keys(&tx).last().cloned();
     let sync_meta = meta(&tx, "vault_sync:v1");
-    tx.commit().map_err(e)?;
+    let names = moved_names(&before, &after);
+    let moved = if names.is_empty() { None } else { walk_renamed(&tx, names, &held).map_err(e)? };
+    match moved {
+        Some(moved) => follow(moved, Box::new(|| tx.commit().map_err(e)))?,
+        None => tx.commit().map_err(e)?,
+    }
     Ok((
         SyncDbSnapshot {
             doc,
@@ -1528,7 +1644,8 @@ pub(super) fn apply_synced_merge(
             sync_meta,
             local_deltas,
         },
-        heads_changed || assets_migrated || coalesced || moved_pin,
+        heads_changed || settled || assets_migrated || coalesced || moved_pin,
+        renamed,
     ))
 }
 

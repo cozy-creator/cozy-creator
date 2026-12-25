@@ -7,6 +7,7 @@
 //! the model's declared official upsampler slot, validates the output invariants, and caches
 //! results by `(model_target, enhancer_mode, canonical_prompt, ordered_media_digests, guide_sha256)`.
 
+pub use cozy_model_catalog::models::minimax_h3::subjects as six_section;
 use std::{collections::HashSet, fmt};
 
 use serde::{Deserialize, Serialize};
@@ -155,7 +156,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Resolve the effective Markdown prompting style guide for `package`:
 /// 1. TensorHub / loaded release `cozy.package/1` manifest `prompt_guide` override (if non-empty),
 /// 2. Built-in `ModelSpec.prompt_guide` (`PROMPT_GUIDE.md`),
-/// 3. Fallback synthesis from `interface.prompting` `rules` / `edit_rules` when no `PROMPT_GUIDE.md` exists.
+/// 3. Fallback to `interface.prompting` `rules` when no `PROMPT_GUIDE.md` exists (e.g. third-party `.wasm` packages).
 pub fn resolve_prompt_guide(package: &str, interface: Option<&Interface>) -> Option<String> {
     if let Some(guide) = interface
         .and_then(|iface| iface.prompt_guide.as_deref())
@@ -178,23 +179,8 @@ pub fn resolve_prompt_guide(package: &str, interface: Option<&Interface>) -> Opt
         .prompting
         .values()
         .find_map(|dialects| dialects.get("default").or_else(|| dialects.values().next()))?;
-    let mut parts = Vec::new();
-    if !profile.rules.trim().is_empty() {
-        parts.push(profile.rules.trim().to_owned());
-    }
-    if let Some(edit) = profile
-        .edit_rules
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        parts.push(format!("## Editing & References\n{edit}"));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n\n"))
-    }
+    let rules = profile.rules.trim();
+    (!rules.is_empty()).then(|| rules.to_owned())
 }
 
 /// Strict sanity failure returned by [`validate_enhanced_output`].

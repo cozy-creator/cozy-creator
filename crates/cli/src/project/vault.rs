@@ -2,13 +2,13 @@
 use std::{io::{IsTerminal as _, Read as _, Write as _}, path::{Path, PathBuf}, process::ExitCode};
 use api::{
     calcifer::project::{
-        VaultAsk, VaultChanged, VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultStatus,
+        VaultAsk, VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultStatus,
         VaultSyncRequest, VaultSyncResult, VaultSyncStatus,
     },
     error::{Error, Kind},
 };
 use serde::Serialize;
-use crate::{Context, output};
+use crate::{Context, calcifer_client::VaultAnswer, output};
 
 #[derive(clap::Args, Debug)]
 struct Encrypt {
@@ -328,9 +328,10 @@ pub(super) fn save_recovery(path: &Path, secret: &str) -> Result<(), Error> {
     writeln!(file, "{secret}").and_then(|()| file.sync_all()).map_err(|e| failed(e.to_string()))
 }
 
-pub(super) fn show_recovery(ctx: &Context, secret: &str) {
+/// Whether it was shown.
+pub(super) fn show_recovery(ctx: &Context, secret: &str) -> bool {
     output::say(ctx, "Save this recovery secret on another device or in your password manager. TensorHub does not receive it:");
-    output::say(ctx, secret);
+    output::try_say(ctx, secret)
 }
 
 /// Whether the current folder's project is an encrypted one that is locked or pending lock: what a verb unlocks at a terminal before it goes on.
@@ -365,7 +366,7 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
         let status: VaultStatus = client.get(path).await?;
         recovery_location(output, &status)?;
     }
-    let mut changed = request_vault(ctx, &client, path, &request).await?;
+    let VaultAnswer { mut changed, operation } = request_vault(ctx, &client, path, &request).await?;
     if let (Some(path), Some(secret)) = (&recovery_out, &changed.recovery_secret) {
         save_recovery(path, secret)?;
         changed.recovery_secret = None;
@@ -383,20 +384,25 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     if let Some(owed) = &changed.owed {
         output::warn(owed);
     }
+    if let Some(unfinished) = &changed.unfinished {
+        output::warn(unfinished);
+    }
     if let Some(index) = &changed.index {
         output::warn(index);
     }
-    if ctx.json { output::json(&changed); return Ok(ExitCode::SUCCESS); }
+    // Calcifer keeps a new recovery secret until it was shown here, or saved.
+    if ctx.json {
+        if output::try_json(&changed)? == output::StdoutState::Open || changed.recovery_secret.is_none() { client.vault_read(&operation).await; }
+        return Ok(ExitCode::SUCCESS);
+    }
     if !changed.ended.is_empty() {
         let runs: Vec<String> = changed.ended.iter().map(u64::to_string).collect();
         output::say(ctx, &format!("ended the project's runs {} before locking", runs.join(", ")));
     }
     show(ctx, &changed.vault);
-    if request.action == "encrypt" { output::say(ctx, "The unencrypted project was removed."); }
+    if request.action == "encrypt" && changed.unfinished.is_none() { output::say(ctx, "The unencrypted project was removed."); }
     for line in keys_changed(&request.action, &changed.stale_copies) { output::say(ctx, &line); }
-    if let Some(secret) = changed.recovery_secret {
-        show_recovery(ctx, &secret);
-    }
+    if changed.recovery_secret.is_none_or(|secret| show_recovery(ctx, &secret)) { client.vault_read(&operation).await; }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -429,7 +435,7 @@ fn copy_differs(machine: &str, keys: Option<VaultCopyKeys>) -> Vec<String> {
 }
 
 /// Prompted unlocks allow three credential attempts; explicit files/stdin and other errors never repeat.
-async fn request_vault(ctx: &Context, client: &crate::calcifer_client::Client, path: &str, request: &VaultAsk) -> Result<VaultChanged, Error> {
+async fn request_vault(ctx: &Context, client: &crate::calcifer_client::Client, path: &str, request: &VaultAsk) -> Result<VaultAnswer, Error> {
     if request.action != "unlock" || request.passphrase.is_some() || request.recovery_secret.is_some() {
         return request_once(ctx, client, path, request).await;
     }
@@ -466,7 +472,7 @@ fn recovery_shaped(typed: &str) -> bool {
 }
 
 /// The private stream and progress renderer are shared without command result/status output.
-async fn request_once(ctx: &Context, client: &crate::calcifer_client::Client, path: &str, request: &VaultAsk) -> Result<VaultChanged, Error> {
+async fn request_once(ctx: &Context, client: &crate::calcifer_client::Client, path: &str, request: &VaultAsk) -> Result<VaultAnswer, Error> {
     // No client idempotency cache for responses containing a recovery secret.
     let meter = crate::progress::Transfer::stderr(ctx.term.stderr, format!("vault {}", request.action));
     let result = client.vault(path, request, |progress| {
@@ -495,7 +501,8 @@ pub(crate) async fn unlock_for_open_at(ctx: &Context, directory: Option<PathBuf>
     let path = vault_path(directory)?;
     let request = ask("unlock");
     let client = ctx.calcifer().await?;
-    let changed = request_vault(ctx, &client, &path, &request).await?;
+    let VaultAnswer { changed, operation } = request_vault(ctx, &client, &path, &request).await?;
+    client.vault_read(&operation).await;
     if !changed.vault.encrypted || changed.vault.state != "unlocked" {
         return Err(Error::new(Kind::Conflict, "project_locked", "the project did not remain unlocked; try unlocking it again")
             .next("cozy vault unlock"));
@@ -690,6 +697,13 @@ async fn sync_cmd(
             output::byte_progress(result.remote_bytes, result.remote_quota_bytes, " / "),
         )
         .print(ctx);
+    for held in &result.renamed {
+        let what = match held.ours {
+            true => format!("This computer's box {} is now called {}, because a box from another computer has that name.", held.from, held.to),
+            false => format!("A box from another computer is now called {}, because this project already has one called {}.", held.to, held.from),
+        };
+        output::warn(&format!("{what} If something that mentions one of them should use the other, change it there."));
+    }
     for line in copy_differs(&result.machine, result.keys) { output::warn(&line); }
     Ok(ExitCode::SUCCESS)
 }

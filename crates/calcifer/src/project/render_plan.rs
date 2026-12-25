@@ -322,6 +322,8 @@ fn plan_target(
         local(asking, folder, i, &mut target, full);
     } else if api::calcifer::tool::is_auto(&target.tool) {
         auto_target(asking, i, frame, full, &mut target);
+    } else if let Some(refused) = crate::runs::removed_model(&target.tool) {
+        target.blockers.push(refused.into_message());
     } else if !asking.doc.assets[i].hollow {
         match catalog.package(&target.tool) {
             Some((package, card)) => {
@@ -421,6 +423,15 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
             })
             .collect();
         let (selection, take, files) = match read.number {
+            _ if doc.assets[j].character().is_some() => {
+                // A named Look can use completely different sheets from the
+                // Character's default. Show the exact pair bound to this shot.
+                let files = stand[i].reads.iter()
+                    .find(|r| r.asset == j && r.name == read.said && r.number == read.number)
+                    .filter(|r| !r.files.is_empty() && read.number.is_none())
+                    .map(|r| r.files.clone());
+                ("approved", None, files)
+            }
             Some(take) if gone.contains(&read.said) => ("fixed", Some(take), None),
             Some(take) => ("fixed", Some(take), doc.version_files(j, take, lock)),
             None if selected.contains(&j) => ("pending_target", None, None),
@@ -438,6 +449,10 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
             out.warnings.push(format!(
                 "{name} is also named. Its new take and digest are unknown until it finishes."
             ));
+        } else if files.is_none() && doc.assets[j].character().is_some() {
+            let reason = doc.assets[j].select_look(graph::mention(&read.said).and_then(|m| m.part))
+                .err().unwrap_or("select an approved Look by name");
+            out.blockers.push(format!("<{}>: {reason}.", read.said));
         } else if read.number.is_some() && gone.contains(&read.said) {
             out.warnings.push(format!(
                 "No available take for <{}>, so Cozy will continue without it. Review cozy get {name} --takes.",
@@ -600,7 +615,7 @@ fn preview(
     }
     if asking.doc.enhanced_stale(i, &asking.stand) {
         out.warnings.push(
-            "Its Enhanced prompt was written for an earlier Original or other references, so a render sends the Original."
+            "Its rewritten prompt is out of date: something it was written from has changed. A render asks for a new one, or sends the prompt as written if rewriting is off."
                 .into(),
         );
     }
@@ -1203,7 +1218,7 @@ mod tests {
         assert!(explicit.blockers.is_empty(), "{explicit:?}");
         assert_eq!(explicit.tool, "minimax-h3/generate");
         assert!(explicit.enhanced_fields.is_empty());
-        assert!(explicit.warnings.iter().any(|w| w.contains("earlier Original")), "{:?}", explicit.warnings);
+        assert!(explicit.warnings.iter().any(|w| w.contains("asks for a new one")), "{:?}", explicit.warnings);
         assert!(explicit.package.is_some());
         assert!(!explicit.models.is_empty());
 

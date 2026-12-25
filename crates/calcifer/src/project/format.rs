@@ -2,10 +2,13 @@
 //! and words for whatever mentions it. The platform reads `tool`, `approved`, `description`, `models`, `lora` and `<name>` in any text, and
 //! knows no field's meaning, but for the reserved package `cozy`, which it runs itself. Every other key is a field: the binder gives it to
 //! the tool by its type, and it counts in the key. What one box gets wrong is said, and that box does the best it can.
+mod character;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use api::{
+    canonical_prompt::EnhancerMode,
     error::{Error, Kind},
     calcifer::project::{Read, Timeline, Track, Warning},
     calcifer::tool::EDIT,
@@ -67,8 +70,6 @@ pub(crate) struct EnhancedPrompt {
     pub reused: Option<bool>,
     /// Preparation latency in milliseconds (`cl-1425` / `cl-1426`).
     pub timing_ms: Option<u64>,
-    /// True when the user manually edited the Enhanced prompt (authoritative; never overwritten).
-    pub manual: Option<bool>,
 }
 
 impl EnhancedPrompt {
@@ -112,9 +113,6 @@ impl EnhancedPrompt {
         }
         if let Some(ms) = self.timing_ms {
             map.insert("timing_ms".to_owned(), json!(ms));
-        }
-        if self.manual == Some(true) {
-            map.insert("manual".to_owned(), json!(true));
         }
         Value::Object(map)
     }
@@ -219,14 +217,9 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                     Value::Number(n) if n.as_u64().is_some() => ep.timing_ms = n.as_u64(),
                     _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
                 },
-                "manual" => match v {
-                    Value::Null => {}
-                    Value::Bool(b) => ep.manual = Some(*b),
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.manual must be a boolean or null."))),
-                },
-                // Legacy pre-#5100 multi-beat enhancement entries stored `enhanced.<key>.beats`.
-                // Ignore and drop it on read so existing projects open cleanly instead of failing `Doc::of`.
-                "beats" => {}
+                // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
+                // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
+                "beats" | "manual" => {}
                 other => {
                     return Err(invalid(
                         ENHANCED,
@@ -291,6 +284,7 @@ pub(super) fn selected_version_id(value: Option<&Value>) -> Result<Option<String
 }
 
 pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, Error> {
+    let refused = |value: &Value| invalid(REWRITER, format!("rewriter is off, qwen4, native or null, not {value}: off sends the prompt as you wrote it"));
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => {
@@ -302,15 +296,14 @@ pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, E
             match lower.as_str() {
                 "auto" | "default" => Ok(None),
                 "off" | "raw" | "none" => Ok(Some("off".to_owned())),
-                "native" => Ok(Some("native".to_owned())),
+                "native" | "official" => Ok(Some(lower)),
                 "qwen4" | "qwen-4" => Ok(Some("qwen4".to_owned())),
-                _ => Ok(Some(trimmed.to_owned())),
+                _ => Err(refused(&json!(raw))),
             }
         }
-        Some(_) => Err(invalid(
-            REWRITER,
-            "rewriter must be \"auto\", \"native\", \"qwen4\", \"off\", a model reference, or null.".into(),
-        )),
+        // How YAML 1.1 reads `rewriter: off`.
+        Some(Value::Bool(false)) => Ok(Some("off".to_owned())),
+        Some(value) => Err(refused(value)),
     }
 }
 
@@ -509,6 +502,11 @@ impl Asset {
         (!key.is_empty()).then_some(key)
     }
 
+    /// The box says its prompt goes as written, whatever Settings say.
+    pub(crate) fn skips_rewrite(&self) -> bool {
+        self.rewriter.as_deref().and_then(EnhancerMode::parse_lenient) == Some(EnhancerMode::Off)
+    }
+
     /// The active model's Enhanced draft when the box shows it instead of Original (raw, un-inlined).
     pub(crate) fn shown_enhanced(&self) -> Option<&EnhancedPrompt> {
         let key = self.active_model_key()?;
@@ -649,10 +647,7 @@ impl Doc {
             node_kind(body.get(NODE_KIND))?;
             asset_type(body.get(ASSET_TYPE))?;
             enhanced_map(body.get(ENHANCED))?;
-            rewriter_choice(body.get(REWRITER))?;
         }
-        // A name holds no `.` (decision 4): one written with one reads as its `_` form, said.
-        let read_as = |name: &String| if name.contains('.') { name.replace('.', "_") } else { name.clone() };
         for name in &listed {
             named(&read_as(name))?;
         }
@@ -679,7 +674,11 @@ impl Doc {
             }
         }
         for i in 0..doc.assets.len() {
-            if doc.assets[i].hollow && doc.assets[i].pin.is_none() && doc.assets[i].description.is_empty() && doc.assets[i].text.is_none() && lock.asset(&doc.assets[i].name).is_none_or(|held| !held.has_succeeded()) {
+            let asset = &doc.assets[i];
+            if asset.tool.is_none() && asset.kind == "image" && asset.character().is_some() {
+                continue;
+            }
+            if asset.hollow && asset.pin.is_none() && asset.description.is_empty() && asset.text.is_none() && lock.asset(&asset.name).is_none_or(|held| !held.has_succeeded()) {
                 let (name, said) = (doc.assets[i].name.clone(), doc.nothing_to_make(i));
                 doc.warn(&name, said);
             }
@@ -765,7 +764,7 @@ impl Doc {
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
         let enhanced = enhanced_map(body.get(ENHANCED)).expect("enhanced was validated");
-        let rewriter = rewriter_choice(body.get(REWRITER)).expect("rewriter was validated");
+        let rewriter = rewriter_choice(body.get(REWRITER)).ok().flatten();
         self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
@@ -910,7 +909,11 @@ impl Doc {
         let override_neg = asset.shown_enhanced_effective().is_some_and(|ep| ep.negative_non_empty().is_some());
         asset.inputs.iter()
             .filter(|(field, _)| !(override_neg && field.as_str() == NEGATIVE_PROMPT_FIELD))
-            .flat_map(|(_, value)| mentions_in(value))
+            .flat_map(|(field, value)| match field.as_str() {
+                // Editorial notes and captions cannot create render dependencies.
+                "character" if asset.character().is_some() => mentions_in(&value["raws"]),
+                _ => mentions_in(value),
+            })
             .collect()
     }
 
@@ -957,7 +960,8 @@ impl Doc {
                     Some((j, None)) => {
                         if j != i && !upstream[i].contains(&j) {
                             upstream[i].push(j);
-                            reads[i].push(Reading { asset: j, number: None, said: self.assets[j].name.clone() });
+                            let said = if self.assets[j].character().is_some() { mention } else { self.assets[j].name.clone() };
+                            reads[i].push(Reading { asset: j, number: None, said });
                         }
                     }
                 }
@@ -1021,9 +1025,9 @@ impl Doc {
         stand.get(i).filter(|now| now.enhanced).and_then(|_| self.assets[i].shown_enhanced_effective())
     }
 
-    /// Asset `i` shows an Enhanced draft that was written from another Original or other references: Original's words go instead.
+    /// Asset `i` has a rewrite of another Original or other references, which a render doesn't send.
     pub(crate) fn enhanced_stale(&self, i: usize, stand: &[Standing]) -> bool {
-        self.assets[i].shown_enhanced().is_some() && !stand.get(i).is_some_and(|now| now.enhanced)
+        !self.assets[i].skips_rewrite() && self.assets[i].shown_enhanced().is_some() && !stand.get(i).is_some_and(|now| now.enhanced)
     }
 
     /// What an Enhanced draft of asset `i` is written from: its Original prompt,
@@ -1124,7 +1128,10 @@ impl Doc {
             if override_neg && field == NEGATIVE_PROMPT_FIELD {
                 continue;
             }
-            said_in(value, field.clone(), &mut said);
+            match field.as_str() {
+                "character" if asset.character().is_some() => said_in(&value["raws"], "character.raws".into(), &mut said),
+                _ => said_in(value, field.clone(), &mut said),
+            }
         }
         // Show where Enhanced actually inlined a text box. Native labels and media-like
         // words from the rewriter are never places where an attachment was authored.
@@ -1150,13 +1157,13 @@ impl Doc {
         };
         let tool = self.tool(i).is_some();
         let sent = |read: &Reading| {
-            let held = now.iter().find(|held| held.asset == read.asset && held.number == read.number)?;
-            let files: Vec<_> = held.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
-            let sends = if tool || read.asset == i { json!({"files": files}) } else { json!({"description": self.assets[read.asset].description, "files": files}) };
+            let held = now.iter().find(|held| held.asset == read.asset && held.number == read.number
+                && (self.assets[read.asset].character().is_none() || held.name == read.said))?;
+            let sends = self.read_signature(i, held, tool);
             Some(digest(&sends)[..READ_PART].to_owned())
         };
         let read = |read: &Reading| {
-            let key = if read.number.is_some() { norm(&read.said) } else { name_key(&self.assets[read.asset].name) };
+            let key = if read.number.is_some() || self.assets[read.asset].character().is_some() { norm(&read.said) } else { name_key(&self.assets[read.asset].name) };
             Read { name: self.assets[read.asset].name.clone(), version: read.number, at: at(&key), key: sent(read) }
         };
         let words = asset.inlined.iter().map(|&j| {
@@ -1390,17 +1397,19 @@ impl Doc {
         let asset = &self.assets[i];
         let reads = self.reading(i, lock, done);
         let basis = reads.as_ref().and_then(|reads| self.basis(i, reads));
-        let disabled = asset
-            .rewriter
-            .as_deref()
-            .is_some_and(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "off" | "raw" | "none"));
-        let enhanced = !disabled
+        let enhanced = !asset.skips_rewrite()
             && asset
                 .shown_enhanced()
                 .is_some_and(|ep| ep.basis.is_some() && ep.basis == basis);
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
         let reads = reads.unwrap_or_default();
         let stand = |state, files| Standing { state, files, inputs: inputs.clone(), reads: reads.clone(), basis: basis.clone(), enhanced };
+        if asset.character().is_some() {
+            return match asset.select_look(None) {
+                Ok(view) => stand(State::Pinned { version: None }, Some(view.files())),
+                Err(_) => stand(State::Missing, None),
+            };
+        }
         let held = self.held(i, lock);
         let versions = held.map(|held| held.versions.as_slice()).unwrap_or_default();
         if let Some(sha256) = &asset.pin {
@@ -1428,6 +1437,14 @@ impl Doc {
         let mut reads = vec![];
         for read in &self.assets[i].reads {
             let j = read.asset;
+            if self.assets[j].character().is_some() {
+                // Report invalid selections in the binder rather than waiting
+                // for a tool-less node to render its missing take.
+                let files = self.assets[j].select_look(graph::mention(&read.said).and_then(|m| m.part))
+                    .map(|view| view.files()).unwrap_or_default();
+                reads.push(ReadNow { name: read.said.clone(), asset: j, files, number: read.number });
+                continue;
+            }
             // A deleted/missing fixed version is skipped here; the binder warns and continues without it
             // (Owner decision 2026-12-18).
             if let Some(number) = read.number {
@@ -1501,7 +1518,10 @@ impl Doc {
         // A tool's key holds what it reads of its inputs.
         let tool = self.tool(i).is_some();
         let active_enh = (!tool).then_some(active_enh).flatten();
-        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
+        // A rewrite that splits a Character falls back to Original. Its words
+        // must still distinguish such requests in the render cache.
+        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some())
+            && !asset.reads.iter().any(|r| self.assets[r.asset].character().is_some());
         let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
         let mut inputs: Value = Value::Object(
             (asset.written.as_ref().unwrap_or(&asset.inputs).iter())
@@ -1587,6 +1607,16 @@ impl Doc {
         each_text(value, &mut walk);
     }
 
+    fn read_signature(&self, i: usize, read: &ReadNow, tool: bool) -> Value {
+        let of = &self.assets[read.asset];
+        if of.character().is_some() {
+            let part = graph::mention(&read.name).and_then(|m| m.part);
+            return of.select_look(part).map_or(Value::Null, |view| view.signature(of));
+        }
+        let files: Vec<_> = read.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
+        if tool || read.asset == i { json!({"files": files}) } else { json!({"description": of.description, "files": files}) }
+    }
+
     /// What each box asset `i` mentions sends, in `order`, by name: a text box its words, numbered on, and a box its files and description,
     /// of each version read. Calcifer's own tools read files alone.
     fn parts(&self, i: usize, reads: &[ReadNow], order: &mut Vec<Result<usize, String>>) -> Vec<(String, String)> {
@@ -1611,8 +1641,7 @@ impl Doc {
                 }
                 None => {
                     let mut read: Vec<(Option<u32>, Value)> = reads.iter().filter(|read| read.asset == j).map(|read| {
-                        let files: Vec<_> = read.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
-                        (read.number, if tool || j == i { json!({"files": files}) } else { json!({"description": of.description, "files": files}) })
+                        (read.number, self.read_signature(i, read, tool))
                     }).collect();
                     read.sort_by_key(|(number, _)| *number);
                     json!(read)
@@ -1718,6 +1747,11 @@ fn text_of(value: Option<&Value>) -> String {
         Some(Value::Number(number)) => number.to_string(),
         _ => String::new(),
     }
+}
+
+/// Stored `name` as a project reads it. A name holds no `.` (decision 4): one written with one, from before that, reads as its `_` form.
+pub(super) fn read_as(name: &str) -> String {
+    name.replace('.', "_")
 }
 
 /// `name`, refused unless it can be a name: the project is wrong, and nothing is rendered from it.
@@ -2277,9 +2311,12 @@ mod tests {
         assert!(doc1.text(shot1, true).unwrap().contains("score_9, cinematic 35mm grain"));
         assert!(!doc1.text(shot1, true).unwrap().contains("Original intent"));
         // A new Original makes the draft stale.
-        let edited = build("sdxl/image", Some(pony_models.clone()), pony("score_4, blurry", &basis), "Edited intent referencing <other>");
+        let mut edited = build("sdxl/image", Some(pony_models.clone()), pony("score_4, blurry", &basis), "Edited intent referencing <other>");
         let shot_edited = edited.find("shot").unwrap();
         assert!(edited.enhanced_stale(shot_edited, &edited.stand(&lock)));
+        // Nothing to say of it where the box skips the rewrite.
+        edited.assets[shot_edited].rewriter = Some("off".into());
+        assert!(!edited.enhanced_stale(shot_edited, &edited.stand(&lock)));
 
         // Non-bracket Enhanced prompt still preserves Original's `<hero>` in `upstream`, `reads`,
         // and the memo key so regenerating `<hero>` marks the shot stale.

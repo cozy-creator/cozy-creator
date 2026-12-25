@@ -97,7 +97,7 @@ impl Drop for CleanupRoot {
     }
 }
 
-pub(super) fn make_api(base: &FsPath) -> Arc<Api> {
+pub(in crate::project) fn make_api(base: &FsPath) -> Arc<Api> {
     let home = platform::paths::Home::under(&base.join("cozy-home"));
     home.open().unwrap();
     fs::create_dir_all(home.calcifer()).unwrap();
@@ -424,6 +424,30 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
     assert_eq!(changed.vault.state, "locked", "explicit lock must wait for cancelled runs to settle and finish locked");
     assert!(held(&vault.root).is_none());
     assert_eq!(status(&vault.root).state, "locked");
+}
+
+/// A run that settled just before a lock is none the lock ends, and its driver still writes a moment: the lock waits for it (cl-1481).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_lock_waits_for_the_driver_of_a_run_already_settled() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "lock-after-settle", "secret-passphrase-settle");
+    let (run_id, _number, driving) = insert_active_here_run(&api, &vault);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    let outcome = api::machine::Outcome { status: "succeeded".into(), ..Default::default() };
+    super::super::RunOwner::of(&project, &api.calcifer).store().unwrap().settle(run_id.as_str(), &outcome, 1).unwrap();
+    drop(project);
+    let driver = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(driving);
+    });
+
+    let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    let changed = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).expect("a lock waits for a driver that's ending");
+    driver.await.unwrap();
+    assert!(changed.ended.is_empty());
+    assert_eq!(changed.vault.state, "locked");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1205,4 +1229,65 @@ async fn adopted_session_rehydrates_remote_scope_sync_and_revokes_remote_on_lock
         }
         other => panic!("expected 423 vault_locked after adopted vault lock fan-out, got {other:?}"),
     }
+}
+
+/// A project whose folder moves while it's unlocked is locking until its view there has ended, then locked where the folder is, by
+/// whatever name it's asked for. Nothing opens it in between, or gives it another identity.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_moved_while_it_s_unlocked_locks_where_it_is_now() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    for (above, linked, asked) in [(true, true, "its id"), (true, true, "its old path"), (true, true, "its new path"), (false, true, "its new path"), (true, false, "its new path"), (false, false, "its id")] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = platform::durable::canonical(temp.path()).unwrap();
+        let was = base.join("was");
+        fs::create_dir(&was).unwrap();
+        let api = make_api(&base);
+        let vault = open_test_vault(&api, &was, "film", "one");
+        let (from, to, now) = if above { (was, base.join("now"), base.join("now/film")) } else { (was.join("film"), base.join("now"), base.join("now")) };
+        // The stand-in for its mount is outside its folder: here one that moves with it.
+        if !above {
+            let mut roots = ROOTS.lock().unwrap();
+            roots.retain(|_, root| root != &vault.root);
+            roots.insert(vault.root.join(RUNTIME_DIR).join("one/view"), vault.root.clone());
+        }
+        fs::rename(&from, &to).unwrap();
+        if linked { std::os::unix::fs::symlink(&to, &from).unwrap(); }
+        let what = format!("{asked}, a folder above: {above}, a link left: {linked}");
+
+        let change = operating(&vault.root);
+        let store = api.calcifer.store();
+        assert_eq!(status(&vault.root).state, "locking", "{what}");
+        assert!(api.projects.open(&api, &vault.root).is_err(), "{what}");
+        assert_eq!(store.known_project(&vault.id).unwrap().unwrap().path, vault.root, "{what}");
+        drop(change);
+
+        let named = match asked { "its id" => vault.id.clone(), "its old path" => vault.root.display().to_string(), _ => now.display().to_string() };
+        match location(&api, &named) {
+            Ok(at) => assert_eq!((status(&at).state.as_str(), at), ("locked", now.clone()), "{what}"),
+            Err(why) => assert_eq!((linked, asked, why.code.as_str()), (false, "its id", "project_unknown"), "{what}"),
+        }
+        assert!(held(&vault.root).is_none(), "{what}");
+        if linked { assert_eq!(store.known_projects().unwrap().iter().map(|known| known.path.clone()).collect::<Vec<_>>(), [now.clone()], "{what}"); }
+        let database = [&vault.mount.view, &to.join(vault.mount.view.file_name().unwrap())].into_iter().map(|view| view.join(db::DB)).find(|at| at.is_file()).unwrap();
+        assert_eq!(db::identity(&db::open(&database).unwrap()).unwrap().0, vault.id, "{what}");
+    }
+}
+
+/// A copy of an unlocked project's folder is locked, and leaves the project it was copied from open: their id names that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_of_an_unlocked_project_leaves_it_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let copy = vault.root.with_file_name("film copy");
+    fs::create_dir_all(copy.join(BACKING)).unwrap();
+    fs::copy(vault.root.join(KEYBAG_FILE), copy.join(KEYBAG_FILE)).unwrap();
+    let store = api.calcifer.store();
+    store.project_opened("copy", "film copy", &copy, Some(super::super::now_ms() + 1000), None).unwrap();
+    store.project_locked("copy", &copy).unwrap();
+    let at = location(&api, copy.to_str().unwrap()).unwrap();
+    assert_eq!((status(&at).state.as_str(), at), ("locked", copy));
+    assert_eq!(status(&location(&api, &vault.id).unwrap()).state, "unlocked");
 }

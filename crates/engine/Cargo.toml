@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = ["wasm"]
-# Detached sandboxed `.wasm` workflow execution (`WORKFLOWS_V1`) via `cozy-wasm-host`.
+# In-process sandboxed `.wasm` package execution (`cozy:package@0.3.0`) via `cozy-wasm-host`.
 wasm = ["cozy-wasm-host/wasm"]
 
 [dependencies]
@@ -24,7 +24,7 @@ tensorfs = { workspace = true, features = ["net"] }
 tensorfs-tools = { workspace = true, features = ["import"] }
 tempfile.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 serde_json_canonicalizer.workspace = true
 serde_path_to_error.workspace = true
 toml.workspace = true

@@ -12,6 +12,8 @@
 
 #[cfg(test)]
 mod broadcast_tests;
+#[cfg(test)]
+mod delta_net_tests;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +84,12 @@ pub enum AuthorError {
     ContextLengthExceeded { prompt: usize, limit: usize },
     #[error("request cancelled")]
     Cancelled,
+    #[error("request paused at step {next_step}/{total_steps}")]
+    Paused {
+        checkpoint_path: Option<std::path::PathBuf>,
+        next_step: usize,
+        total_steps: usize,
+    },
     #[error("child operation {call_index} cancelled")]
     ChildCancelled { call_index: u64 },
     #[error("resource exhausted: {0}")]
@@ -3210,6 +3218,56 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
+    /// PyTorch-exact Keys (`a = -0.75`) 2D bicubic spatial interpolation on NCHW
+    /// `[B, C, H, W] -> [B, C, out_h, out_w]`.
+    pub fn interpolate_2d_bicubic(
+        &self,
+        x: Value<'p>,
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("interpolate_bicubic");
+        if x_desc.shape.len() != 4
+            || x_desc.shape[2] == 0
+            || x_desc.shape[3] == 0
+            || out_h == 0
+            || out_w == 0
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "interpolate_2d_bicubic requires non-empty 4D NCHW input and positive target ({out_h},{out_w}), got {:?}",
+                    x_desc.shape
+                ),
+            });
+        }
+        if x_desc.shape[2] == out_h && x_desc.shape[3] == out_w {
+            return Ok(x);
+        }
+        let out_desc = TensorDesc::new(
+            vec![x_desc.shape[0], x_desc.shape[1], out_h, out_w],
+            x_desc.dtype,
+            Layout::Nchw,
+        );
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Interpolate2dBicubic {
+                out_h,
+                out_w,
+                align_corners,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
     /// Fused zero-pad, cyclic shift, and 2D window partition `[B, H*W, C] -> [B*nW, h_sp*w_sp, C]`.
     #[allow(clippy::too_many_arguments)]
     pub fn window_partition_shift(
@@ -3326,6 +3384,126 @@ impl<'p> Net<'p> {
                 scale: CanonicalF32::new(scale),
             },
             inputs,
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Fused 3D windowed / local grouped-query attention over stacked key planes
+    /// (`q`: `[B, tq * height * width, num_heads, head_dim]`,
+    /// `k`/`v`: `[B, tk * height * width, kv_heads, head_dim]`).
+    ///
+    /// Supports both shifted-inward windows (`clamp = true`, e.g. `WanVSR`) and half-open
+    /// truncated per-plane windows with GQA (`clamp = false`, e.g. `FlashVSR`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_attention_3d(
+        &self,
+        q: Value<'p>,
+        k: Value<'p>,
+        v: Value<'p>,
+        tq: usize,
+        tk: usize,
+        height: usize,
+        width: usize,
+        windows: &[[usize; 2]],
+        temporal_window: usize,
+        clamp: bool,
+        scale: Option<f32>,
+    ) -> AuthorResult<Value<'p>> {
+        let q_desc = self.desc(q)?;
+        let k_desc = self.desc(k)?;
+        let v_desc = self.desc(v)?;
+        let op_name = self.anon_op_name("window_attention_3d");
+        if q_desc.shape.len() != 4 || k_desc.shape.len() != 4 || v_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "window_attention_3d expects 4D [B, S, H, D] tensors, got q={:?}, k={:?}, v={:?}",
+                    q_desc.shape, k_desc.shape, v_desc.shape
+                ),
+            });
+        }
+        let [b, sq, num_heads, head_dim] = [
+            q_desc.shape[0],
+            q_desc.shape[1],
+            q_desc.shape[2],
+            q_desc.shape[3],
+        ];
+        let [bk, sk, kv_heads, dk] = [
+            k_desc.shape[0],
+            k_desc.shape[1],
+            k_desc.shape[2],
+            k_desc.shape[3],
+        ];
+        let hw = height.checked_mul(width).ok_or_else(|| AuthorError::InvalidShape {
+            op: op_name.clone(),
+            detail: "window_attention_3d height * width overflow".into(),
+        })?;
+        if b == 0
+            || tq == 0
+            || tk < tq
+            || height == 0
+            || width == 0
+            || temporal_window == 0
+            || num_heads == 0
+            || kv_heads == 0
+            || head_dim == 0
+            || !num_heads.is_multiple_of(kv_heads)
+            || Some(sq) != tq.checked_mul(hw)
+            || Some(sk) != tk.checked_mul(hw)
+            || bk != b
+            || dk != head_dim
+            || k_desc.shape != v_desc.shape
+            || q_desc.dtype != k_desc.dtype
+            || q_desc.dtype != v_desc.dtype
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "window_attention_3d shape/dtype mismatch: q={:?} ({}), k={:?} ({}), v={:?} ({}), tq={tq}, tk={tk}, grid=({height},{width}), tw={temporal_window}",
+                    q_desc.shape, q_desc.dtype, k_desc.shape, k_desc.dtype, v_desc.shape, v_desc.dtype
+                ),
+            });
+        }
+        if windows.is_empty()
+            || windows.len() > 8
+            || (windows.len() != 1 && windows.len() != tk)
+            || windows.iter().any(|&[wh, ww]| wh == 0 || ww == 0)
+        {
+            return Err(AuthorError::InvalidOp {
+                op: op_name,
+                detail: format!("window_attention_3d invalid windows {windows:?} for tk={tk}"),
+            });
+        }
+        let eff_scale = scale.unwrap_or_else(|| 1.0f32 / (head_dim as f32).sqrt());
+        if !eff_scale.is_finite() || eff_scale <= 0.0 {
+            return Err(AuthorError::InvalidOp {
+                op: op_name,
+                detail: format!("window_attention_3d requires positive finite scale, got {eff_scale}"),
+            });
+        }
+        let out_desc = TensorDesc::new(
+            vec![b, sq, num_heads, head_dim],
+            q_desc.dtype,
+            Layout::Bshd,
+        );
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::WindowAttention3d {
+                tq,
+                tk,
+                height,
+                width,
+                windows: windows.to_vec(),
+                temporal_window,
+                clamp,
+                scale: CanonicalF32::new(eff_scale),
+            },
+            vec![q.id, k.id, v.id],
             vec![(format!("{op_name}.out"), out_desc)],
             prec,
             &[],
@@ -5114,14 +5292,12 @@ impl<'p> Net<'p> {
         let has_state_snap = state_snap.is_some();
         if let Some(sn) = state_snap {
             let sd = self.desc(sn)?;
-            if sd.shape != [seq + 1, num_v_heads, head_dim, head_dim] || sd.dtype != DType::F32 {
+            if sd.shape != [seq, num_v_heads, head_dim, head_dim] || sd.dtype != DType::F32 {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
                     detail: format!(
-                        "delta_net state_snap {:?} {} != expected [{}, {num_v_heads}, {head_dim}, {head_dim}] F32",
-                        sd.shape,
-                        sd.dtype,
-                        seq + 1
+                        "delta_net state_snap {:?} {} != expected [{seq}, {num_v_heads}, {head_dim}, {head_dim}] F32",
+                        sd.shape, sd.dtype
                     ),
                 });
             }
@@ -5190,6 +5366,93 @@ impl<'p> Net<'p> {
             &[],
         );
         Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Sum `S` parallel streams under a gate per element, `scale * sum_s(x[t, s] * sigmoid(gate[t, s]))`:
+    /// `x` and `gate` are `[T, S, D]`, the result `[T, D]`.
+    pub fn gated_stream_sum(
+        &self,
+        x: Value<'p>,
+        gate: Value<'p>,
+        scale: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let (xd, gd) = (self.desc(x)?, self.desc(gate)?);
+        let op = self.anon_op_name("gated_stream_sum");
+        let [t, _, d] = stream_shape(&op, &xd)?;
+        if gd.shape != xd.shape || gd.dtype != xd.dtype {
+            return Err(AuthorError::InvalidShape {
+                op,
+                detail: format!(
+                    "gate {:?} {} must match x {:?} {}",
+                    gd.shape, gd.dtype, xd.shape, xd.dtype
+                ),
+            });
+        }
+        let scale = CanonicalF32::new(scale);
+        self.push_stream_op(
+            op,
+            OpKind::GatedStreamSum { scale },
+            &[x, gate],
+            vec![t, d],
+            xd.dtype,
+        )
+    }
+
+    /// Add `y: [T, D]` to each of the `S` streams of `x: [T, S, D]` under one gate per stream,
+    /// `x[t, s] + scale * sigmoid(gate[t, s]) * y[t]`, with `gate: [T, S]`.
+    pub fn gated_stream_add(
+        &self,
+        x: Value<'p>,
+        y: Value<'p>,
+        gate: Value<'p>,
+        scale: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let (xd, yd, gd) = (self.desc(x)?, self.desc(y)?, self.desc(gate)?);
+        let op = self.anon_op_name("gated_stream_add");
+        let [t, s, d] = stream_shape(&op, &xd)?;
+        if yd.shape != [t, d] || gd.shape != [t, s] || yd.dtype != xd.dtype || gd.dtype != xd.dtype
+        {
+            return Err(AuthorError::InvalidShape {
+                op,
+                detail: format!(
+                    "x {:?} {} takes y [{t}, {d}] and gate [{t}, {s}] of its dtype, got {:?} {} and {:?} {}",
+                    xd.shape, xd.dtype, yd.shape, yd.dtype, gd.shape, gd.dtype
+                ),
+            });
+        }
+        let scale = CanonicalF32::new(scale);
+        self.push_stream_op(
+            op,
+            OpKind::GatedStreamAdd { scale },
+            &[x, y, gate],
+            xd.shape,
+            xd.dtype,
+        )
+    }
+
+    /// The kernels read BF16 and F32, so FP16 operands are worked out in F32.
+    fn push_stream_op(
+        &self,
+        op_name: String,
+        op: OpKind,
+        inputs: &[Value<'p>],
+        out_shape: Vec<usize>,
+        dtype: DType,
+    ) -> AuthorResult<Value<'p>> {
+        let half = dtype == DType::Fp16;
+        let work = if half { DType::F32 } else { dtype };
+        let mut ids = Vec::with_capacity(inputs.len());
+        for &v in inputs {
+            ids.push(if half { self.cast(v, work)? } else { v }.id);
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let out = vec![(
+            format!("{op_name}.out"),
+            TensorDesc::contiguous(out_shape, work),
+        )];
+        let outs = self.sink.push_op(op_name, op, ids, out, prec, &[], &[]);
+        let out = self.wrap_val(outs[0]);
+        if half { self.cast(out, dtype) } else { Ok(out) }
     }
 
     /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
@@ -5534,6 +5797,7 @@ impl<'p> Net<'p> {
                 router_bias,
                 expert_weights,
                 packed_experts,
+                expert_slots: None,
                 shared_weights,
             },
             vec![x.id],
@@ -5772,6 +6036,19 @@ fn validate_mod_shape_and_dtype(
         }
     }
     Ok(())
+}
+
+fn stream_shape(op: &str, x: &TensorDesc) -> AuthorResult<[usize; 3]> {
+    match x.shape[..] {
+        [t, s, d] if t > 0 && s > 0 && d > 0 => Ok([t, s, d]),
+        _ => Err(AuthorError::InvalidShape {
+            op: op.to_owned(),
+            detail: format!(
+                "streams are [T, S, D] with no empty axis, got {:?}",
+                x.shape
+            ),
+        }),
+    }
 }
 
 fn validate_gate_shape_and_dtype(

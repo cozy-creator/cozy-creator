@@ -10,12 +10,12 @@ use std::{
 use api::{
     calcifer::StreamEvent,
     error::{Error, Kind},
-    calcifer::project::{Asset as Row, Cut, Standing as RowStanding, State as ProjectState, TakeNow},
+    calcifer::project::{Asset as Row, Cut, Standing as RowStanding, State as ProjectState, TakeNow, WorkNow},
 };
 
 use super::{
     Project, Reading, board_of, cut_row,
-    folder::{Folder, Lock},
+    folder::{Folder, Lock, WalkFile},
     format::{Doc, Standing, State as Stand, Tool},
     graph::name_key,
     kept_files, known_packages, making_now, next_steps, orphans, queue, revision, row, takes_now, unmade,
@@ -45,9 +45,7 @@ pub(super) struct Model {
 #[derive(Clone)]
 pub(super) struct Told {
     model: Arc<Model>,
-    rendering: BTreeMap<String, f64>,
-    making: HashMap<String, Vec<u64>>,
-    takes: HashMap<String, Vec<TakeNow>>,
+    going: Going,
     queue: Vec<api::calcifer::project::Queued>,
     busy: bool,
     unseen: Unseen,
@@ -55,16 +53,37 @@ pub(super) struct Told {
 
 impl Told {
     pub(super) fn now(project: &Project, model: Arc<Model>) -> Self {
-        let rendering = project.rendering.lock().expect("rendering lock").clone();
         let busy = *project.walking.lock().expect("walking lock");
         let walk = project.folder.walk_now().unwrap_or_default();
         let unseen = project.unseen.lock().expect("unseen lock").clone();
-        Self { model, rendering, making: making_now(&walk), takes: takes_now(project, &walk), queue: queue(project, &walk), busy, unseen }
+        Self { model, going: Going::now(project, &walk), queue: queue(project, &walk), busy, unseen }
     }
 
     /// What of `row` hasn't been looked at, as this was told.
     fn unseen_of(&self, row: &Row) -> Vec<u32> {
         unseen_in(row, self.model.ids.get(&name_key(&row.name)).and_then(|id| self.unseen.get(id)))
+    }
+}
+
+/// What's going this moment on each asset: it moves in the walk's file, and no revision with it.
+#[derive(Clone)]
+struct Going {
+    rendering: BTreeMap<String, f64>,
+    making: HashMap<String, Vec<u64>>,
+    takes: HashMap<String, Vec<TakeNow>>,
+    work: HashMap<String, Vec<WorkNow>>,
+}
+
+impl Going {
+    fn now(project: &Project, walk: &WalkFile) -> Self {
+        let rendering = project.rendering.lock().expect("rendering lock").clone();
+        Self { rendering, making: making_now(walk), takes: takes_now(project, walk), work: super::chat_work::works_now(walk) }
+    }
+
+    /// Whether asset `name` has the same going on `other`.
+    fn same(&self, other: &Self, name: &str) -> bool {
+        let key = name_key(name);
+        self.rendering.get(name) == other.rendering.get(name) && self.making.get(&key) == other.making.get(&key) && self.takes.get(&key) == other.takes.get(&key) && self.work.get(&key) == other.work.get(&key)
     }
 }
 
@@ -127,6 +146,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let stand = doc.stand(&lock);
     let mut warnings = doc.warnings.clone();
     warnings.extend(folder.crdt_conflicts()?.into_iter().map(api::calcifer::project::Warning::of_project));
+    warnings.extend(folder.walk_now()?.unread_said());
     warnings.extend(doc.said_of_known(&lock));
     let known = known_packages(api, &doc, &folder.dir);
     warnings.extend(unmade(&doc, &known, &lock));
@@ -228,20 +248,21 @@ fn cuts_of(doc: &Doc, folder: &Folder, lock: &Lock, stand: &[Standing]) -> Vec<C
 
 /// A row with what's going this moment on it, and what of it this person hasn't looked at. A render moves in the walk's file, which this is
 /// never read again for.
-fn overlaid(row: &mut Row, key: &str, rendering: &BTreeMap<String, f64>, making: &HashMap<String, Vec<u64>>, takes: &HashMap<String, Vec<TakeNow>>, ids: &HashMap<String, String>, unseen: &Unseen) {
+fn overlaid(row: &mut Row, key: &str, going: &Going, ids: &HashMap<String, String>, unseen: &Unseen) {
     row.unseen = unseen_in(row, ids.get(&name_key(&row.name)).and_then(|id| unseen.get(id)));
-    row.rendering = rendering.get(&row.name).copied();
+    row.work = going.work.get(&name_key(&row.name)).cloned().unwrap_or_default();
+    row.rendering = going.rendering.get(&row.name).copied();
     if row.rendering.is_some() {
         row.standing = RowStanding::Making;
     }
     // Sent and its run not numbered yet, as while it binds, installs or fetches weights, it's being made all the same (cl-945).
-    if let Some(takes) = takes.get(&name_key(&row.name)) {
+    if let Some(takes) = going.takes.get(&name_key(&row.name)) {
         row.takes.clone_from(takes);
         if takes.iter().any(|take| !take.queued) {
             row.standing = RowStanding::Making;
         }
     }
-    if let Some(runs) = making.get(&name_key(&row.name)) {
+    if let Some(runs) = going.making.get(&name_key(&row.name)) {
         row.making.clone_from(runs);
         row.standing = RowStanding::Making;
         row.failure = None;
@@ -269,12 +290,11 @@ impl Model {
         // A film at the root is a person's as much as ours, and no revision of the project's files says it moved.
         state.cuts = cuts_of(&self.doc, &project.folder, &self.lock, &self.stand);
         if assets {
-            let rendering = project.rendering.lock().expect("rendering lock");
-            let (making, takes) = (making_now(&walk), takes_now(project, &walk));
+            let going = Going::now(project, &walk);
             let unseen = project.unseen.lock().expect("unseen lock");
             state.assets = self.rows.clone();
             let key = project.key();
-            state.assets.iter_mut().for_each(|row| overlaid(row, &key, &rendering, &making, &takes, &self.ids, &unseen));
+            state.assets.iter_mut().for_each(|row| overlaid(row, &key, &going, &self.ids, &unseen));
         }
         state
     }
@@ -292,11 +312,10 @@ impl Model {
     /// Assets `is` of the doc, as they stand this moment, read together.
     pub(super) fn rows_of(&self, project: &Project, is: &[usize]) -> Vec<Row> {
         let walk = project.folder.walk_now().unwrap_or_default();
-        let (making, takes) = (making_now(&walk), takes_now(project, &walk));
-        let (key, rendering, unseen) = (project.key(), project.rendering.lock().expect("rendering lock"), project.unseen.lock().expect("unseen lock"));
+        let (key, going, unseen) = (project.key(), Going::now(project, &walk), project.unseen.lock().expect("unseen lock"));
         is.iter().map(|&i| {
             let mut row = self.rows[i].clone();
-            overlaid(&mut row, &key, &rendering, &making, &takes, &self.ids, &unseen);
+            overlaid(&mut row, &key, &going, &self.ids, &unseen);
             row
         }).collect()
     }
@@ -467,9 +486,7 @@ pub(crate) fn forget(api: &Arc<Api>, id: &str) {
 fn changed(was: &Told, now: &Told) -> (Vec<String>, Vec<String>) {
     let before: HashMap<&str, &Row> = was.model.rows.iter().map(|row| (row.name.as_str(), row)).collect();
     let after: std::collections::HashSet<&str> = now.model.rows.iter().map(|row| row.name.as_str()).collect();
-    let moved = |row: &&Row| before.get(row.name.as_str()).is_none_or(|old| old != row) || was.rendering.get(&row.name) != now.rendering.get(&row.name)
-        || was.making.get(&name_key(&row.name)) != now.making.get(&name_key(&row.name))
-        || was.takes.get(&name_key(&row.name)) != now.takes.get(&name_key(&row.name))
+    let moved = |row: &&Row| before.get(row.name.as_str()).is_none_or(|old| old != row) || !was.going.same(&now.going, &row.name)
         || before.get(row.name.as_str()).is_some_and(|old| was.unseen_of(old) != now.unseen_of(row));
     let assets = now.model.rows.iter().filter(moved).map(|row| row.name.clone()).collect();
     let gone = was.model.rows.iter().filter(|row| !after.contains(row.name.as_str())).map(|row| row.name.clone()).collect();

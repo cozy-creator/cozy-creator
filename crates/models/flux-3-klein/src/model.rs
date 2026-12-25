@@ -14,9 +14,76 @@ use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embeddin
 use strassen::exec::OpGraph;
 use strassen::models::{BlockGroupSpec, ExpectedTensor};
 use strassen::prelude::*;
-use strassen_components::rope::flux3_4d_positions_with_offsets;
 
 use crate::config::{FLUX3_IMAGE_ROPE_SCALE, Flux3KleinConfig, is_quantizable_block_linear};
+
+/// FLUX.3 Klein 4D RoPE position IDs `(0, scale * r, scale * c, 0)` for the target image grid.
+fn flux3_image_positions(rows: u32, cols: u32, scale: f32) -> Vec<[f32; 4]> {
+    let mut ids = Vec::with_capacity((rows as usize) * (cols as usize));
+    for r in 0..rows {
+        let h = (r as f32) * scale;
+        for c in 0..cols {
+            let w = (c as f32) * scale;
+            ids.push([0.0, h, w, 0.0]);
+        }
+    }
+    ids
+}
+
+/// FLUX.3 Klein 4D RoPE position IDs `(0, scale * (r + row_off), scale * (c + col_off), -(1 + ref_idx))`.
+fn flux3_reference_positions_with_offset(
+    rows: u32,
+    cols: u32,
+    row_offset: u32,
+    col_offset: u32,
+    ref_idx: usize,
+    scale: f32,
+) -> Vec<[f32; 4]> {
+    let layer = -((1 + ref_idx) as f32);
+    let mut ids = Vec::with_capacity((rows as usize) * (cols as usize));
+    for r in 0..rows {
+        let h = ((r + row_offset) as f32) * scale;
+        for c in 0..cols {
+            let w = ((c + col_offset) as f32) * scale;
+            ids.push([0.0, h, w, layer]);
+        }
+    }
+    ids
+}
+
+/// FLUX.3 Klein 4D RoPE position IDs `(0, 0, 0, k)` for text tokens.
+fn flux3_text_positions(length: usize) -> Vec<[f32; 4]> {
+    (0..length).map(|k| [0.0, 0.0, 0.0, k as f32]).collect()
+}
+
+/// FLUX.3 Klein joint 4D RoPE coordinates in `[image, text, ref_0, ref_1, ...]` order where each
+/// reference entry is `(rows, cols, row_offset, col_offset)`.
+pub fn flux3_4d_positions_with_offsets(
+    img_rows: u32,
+    img_cols: u32,
+    txt_tokens: usize,
+    ref_specs: &[(u32, u32, u32, u32)],
+    scale: f32,
+) -> Vec<Vec<f32>> {
+    let ref_total: usize = ref_specs
+        .iter()
+        .map(|&(r, c, _, _)| (r as usize) * (c as usize))
+        .sum();
+    let mut positions =
+        Vec::with_capacity((img_rows as usize) * (img_cols as usize) + txt_tokens + ref_total);
+    for p in flux3_image_positions(img_rows, img_cols, scale) {
+        positions.push(p.to_vec());
+    }
+    for p in flux3_text_positions(txt_tokens) {
+        positions.push(p.to_vec());
+    }
+    for (idx, &(r, c, ro, co)) in ref_specs.iter().enumerate() {
+        for p in flux3_reference_positions_with_offset(r, c, ro, co, idx, scale) {
+            positions.push(p.to_vec());
+        }
+    }
+    positions
+}
 
 /// Exact 4D interleaved RoPE `(cos, sin)` tables in `[image, text, ref_0, ref_1, ...]` order
 /// where each reference entry is `(rows, cols, row_offset, col_offset)`.
@@ -373,21 +440,28 @@ pub fn flux3_klein_cached_step_pair<'g>(
 }
 
 fn record_manifest_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver) -> Result<OpGraph> {
+    record_graph(cfg, resolver, [1, 1, 1])
+}
+
+/// One step with that many image, text and reference tokens.
+fn record_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver, [img, txt, refs]: [usize; 3]) -> Result<OpGraph> {
     let half_hd = cfg.head_dim / 2;
     let mut descs = vec![
-        ("latent", TensorDesc::contiguous(vec![1, cfg.in_channels], DType::Bf16)),
-        ("text_embeds", TensorDesc::contiguous(vec![1, cfg.joint_attention_dim], DType::Bf16)),
+        ("latent", TensorDesc::contiguous(vec![img, cfg.in_channels], DType::Bf16)),
+        ("text_embeds", TensorDesc::contiguous(vec![txt, cfg.joint_attention_dim], DType::Bf16)),
         ("t_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
         ("t_zero_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
-        ("cos_joint", TensorDesc::contiguous(vec![3, half_hd], DType::F32)),
-        ("sin_joint", TensorDesc::contiguous(vec![3, half_hd], DType::F32)),
+        ("cos_joint", TensorDesc::contiguous(vec![img + txt + refs, half_hd], DType::F32)),
+        ("sin_joint", TensorDesc::contiguous(vec![img + txt + refs, half_hd], DType::F32)),
     ];
     if cfg.flow_map {
         descs.push(("t_target_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)));
     }
-    descs.push(("ref_latents", TensorDesc::contiguous(vec![1, cfg.cond_in_channels], DType::Bf16)));
+    if refs > 0 {
+        descs.push(("ref_latents", TensorDesc::contiguous(vec![refs, cfg.cond_in_channels], DType::Bf16)));
+    }
     Ops::record(&descs, resolver, |ops, ins| {
-        let (t_target, ref_lat) = if cfg.flow_map { (Some(ins[6]), Some(ins[7])) } else { (None, Some(ins[6])) };
+        let (t_target, ref_lat) = if cfg.flow_map { (Some(ins[6]), ins.get(7).copied()) } else { (None, ins.get(6).copied()) };
         flux3_klein_forward(ops, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], t_target, ref_lat, &DenseAttention::default())
     })
 }
@@ -439,5 +513,28 @@ mod tests {
                 bind_cuda_plan(&g, plan).unwrap();
             }
         }
+    }
+
+    /// Shift, scale and gate of the single blocks are cut out of one small value, which has to stay until the last
+    /// block for none of the three to be written out for every token.
+    #[test]
+    fn a_step_at_its_real_width_writes_no_modulation_out() {
+        let cfg = Flux3KleinConfig::distilled();
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().0 {
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            let enc = if t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 30, vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 10.0,
+        };
+        let streamed = [[1024, 512, 0], [4096, 512, 0], [1024, 512, 1024], [4096, 512, 1024]].map(|tokens| {
+            let g = record_graph(&cfg, &r, tokens).unwrap();
+            let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
+            ladder.plans[0].segment_opts.iter().map(|s| s.plan.segmented_broadcast.len()).sum::<usize>()
+        });
+        assert_eq!(streamed, [3; 4]);
     }
 }

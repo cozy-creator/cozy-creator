@@ -938,7 +938,10 @@ pub fn generate_report(
     fs::create_dir_all(&assets_dir)?;
 
     let fal_records = cache.list_records("fal")?;
-    let cozy_records = cache.list_records("cozy")?;
+    // `bench` once saved an arm whose rewrite had failed, with the raw prompt in it.
+    let (cozy_records, unrewritten): (Vec<_>, Vec<_>) = cache.list_records("cozy")?.into_iter().partition(|rec| {
+        rec.source != "live" || !matches!(rec.arm.as_str(), "official" | "qwen4") || rec.rewrite_s.is_some()
+    });
     let comfy_records = cache.list_records("comfyui")?;
     let cache_status: CacheStatus = cache.status()?;
 
@@ -958,7 +961,10 @@ pub fn generate_report(
         resolve_versions(&cache_status.cozy_versions, cfg.current_version.as_deref(), cfg.old_version.as_deref());
 
     let mut copied_assets: BTreeSet<String> = BTreeSet::new();
-    let mut integrity_warnings: Vec<String> = Vec::new();
+    let mut integrity_warnings: Vec<String> = unrewritten
+        .iter()
+        .map(|rec| format!("{}: left out, as nothing rewrote the prompt of its `{}` arm", rec.cache_key, rec.arm))
+        .collect();
     let mut evals_computed = 0usize;
     let mut eval_by_record_key: BTreeMap<String, BenchEvalScore> = BTreeMap::new();
 
@@ -2580,6 +2586,7 @@ mod tests {
             r.track = track.to_owned();
             r.model = model.to_owned();
             r.arm = arm.to_owned();
+            r.rewrite_s = matches!(arm, "official" | "qwen4").then_some(1.0);
             r.cozy_version = ver.map(str::to_owned);
             r.output_blob = Some(blob.clone());
             r.output_sha256 = Some(sha.clone());
@@ -2619,6 +2626,11 @@ mod tests {
                 Some("0.29.0-rc.2"),
             ))
             .unwrap();
+
+        // It also saved a raw prompt as `qwen4`, which isn't that arm's score.
+        let mut unrewritten = make_rec("cozy-rc2-flux2-qwen4", "cozy", "flux-2", "qwen4", Some("0.29.0-rc.2"));
+        unrewritten.rewrite_s = None;
+        cache.put_record(&unrewritten).unwrap();
 
         let cfg = BenchReportConfig {
             title: "No Stale Fallback Test".to_owned(),

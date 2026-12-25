@@ -70,8 +70,7 @@ pub(super) struct Info {
     release: Option<String>,
 }
 
-/// `GET /v1/packages/{org}/{name}`: its releases newest first, or the one named with its publish
-/// warnings.
+/// `GET /v1/packages/{org}/{name}`: its releases newest first, or the one named.
 pub(super) async fn info(
     State(api): State<Arc<Api>>,
     Path((org, name)): Path<(String, String)>,
@@ -90,7 +89,6 @@ pub(super) async fn info(
         })
         .collect();
     let mut releases = newest_first(releases, |r| r.release.as_str());
-    let mut warnings = vec![];
     if let Some(release) = &ask.release {
         releases.retain(|r| r.release == *release);
         if releases.is_empty() {
@@ -99,30 +97,12 @@ pub(super) async fn info(
                     .next(format!("cozy package ls {package}")),
             ));
         }
-        warnings = warned(&api, &hub, &org, &name, release).await?;
     }
     Ok(Json(PackageDetail {
         package: format!("{}/{}", card.package.org, card.package.name),
         latest_release: card.package.latest_release,
         releases,
-        warnings,
     }))
-}
-
-/// A release's publish warnings (a pin of its org's own package since yanked, or with a newer
-/// release), as the Hub tells the package's owner; none for anyone else.
-async fn warned(api: &Api, hub: &Origin, org: &str, name: &str, release: &str) -> Result<Vec<String>, Refusal> {
-    let client = match signed_in(api, hub) {
-        Ok(client) => client,
-        Err(e) if e.0.kind == Kind::Credential => return Ok(vec![]),
-        Err(e) => return Err(e),
-    };
-    let status = client.get_package_finalization(org, name, release).await;
-    match status.map_err(|e| refusal(hub, e).0) {
-        Ok(status) => Ok(status.warnings),
-        Err(e) if matches!(e.kind, Kind::Forbidden | Kind::Credential | Kind::NotFound) => Ok(vec![]),
-        Err(e) => Err(Refusal(e)),
-    }
 }
 
 /// A package this Hub does not have, named with the Hub searched and where to look instead.
@@ -221,6 +201,7 @@ pub(super) async fn install(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option
     if package.split('/').count() != 2 {
         return Err(Refusal(Error::new(Kind::Usage, "package_ref_invalid", format!("{package:?} isn't a package name. Write it as org/name."))));
     }
+    crate::packages_store::refuse_removed(&package).map_err(Refusal)?;
     let reader = reader(api, hub)?;
     let root = home.root().to_owned();
     // As a run's release: the one asked, else the newest its machine runs, its Runtime moved first (cl-952) or cozy updated first (cl-978).

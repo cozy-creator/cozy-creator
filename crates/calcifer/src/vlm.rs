@@ -857,7 +857,7 @@ async fn ask_calcifer_run(
     let mut cancel = req.cancel;
     let mut prepare_state = PrepareRetryState::new(MAX_PREPARE_ATTEMPTS);
 
-    let (submitted, tail) = loop {
+    let (submitted, guard, tail) = loop {
         if *stop.borrow() {
             return Err(Error::new(
                 Kind::Unavailable,
@@ -886,15 +886,17 @@ async fn ask_calcifer_run(
         } else {
             req.priority
         };
-        let submitted = crate::runs::request_vlm(
-            api,
-            &key,
-            ask.clone(),
-            wire_priority,
-        )
-        .await?;
+        // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
+        let (owner, ask) = (api.clone(), ask.clone());
+        let submitting = async move {
+            let submitted = crate::runs::request_vlm(&owner, &key, ask, wire_priority).await?;
+            let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
+            Ok::<_, Error>((submitted, guard))
+        };
+        let submitting = tokio::spawn(crate::private_io::context(crate::private_io::current(), submitting));
+        let (submitted, guard) = submitting.await.map_err(|e| Error::internal("vlm_submit", e.to_string()))??;
         match prepare_state.on_submitted(submitted.preparing) {
-            PrepareStep::Ready => break (submitted, tail),
+            PrepareStep::Ready => break (submitted, guard, tail),
             PrepareStep::Exhausted => {
                 // Never cancel shared singleton preparation runs (`Prepared::Install` /
                 // `Prepared::Cozy`); let them finish in the background.
@@ -902,7 +904,7 @@ async fn ask_calcifer_run(
             }
             PrepareStep::WaitAndRetry => {
                 // Preparation runs are shared machine/daemon maintenance runs, NOT owned by this
-                // single VLM request. Intentionally do NOT attach `CalciferRunGuard`, so caller
+                // single VLM request. Its `CalciferRunGuard` counts as ended, so caller
                 // cancellation simply stops waiting without canceling the shared update.
                 tracing::info!(
                     run = %submitted.run.id,
@@ -932,11 +934,7 @@ async fn ask_calcifer_run(
     };
 
     Ok(Asked {
-        guard: CalciferRunGuard {
-            api: api.clone(),
-            id: submitted.run.id.clone(),
-            ended: false,
-        },
+        guard,
         run: submitted.run,
         tail,
         stop,

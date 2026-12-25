@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed},
+    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -90,7 +90,12 @@ impl Written {
         self.find(name).map(|at| &self.boxes[at])
     }
 
-    fn get_mut(&mut self, name: &str) -> Result<&mut Boxed, Error> {
+    /// Whether the box of `id` is called `name` in this, as the project's reader reads names.
+    pub(crate) fn calls(&self, id: &str, name: &str) -> bool {
+        self.boxes.iter().any(|held| held.id == id && name_key(&read_as(&held.name)) == name_key(&read_as(name)))
+    }
+
+    pub(super) fn get_mut(&mut self, name: &str) -> Result<&mut Boxed, Error> {
         let at = self.find(name).ok_or_else(|| unknown(name))?;
         Ok(&mut self.boxes[at])
     }
@@ -157,6 +162,7 @@ impl Written {
             }
         }
         let held = self.get_mut(name)?;
+        super::character::guard(held, &mut translated)?;
         for (field, mut value) in translated {
             if field == NODE_KIND && value.as_str() == Some("video_edit") { value = json!("video"); }
             if field == ASSET_TYPE
@@ -313,6 +319,13 @@ impl Written {
         Ok(())
     }
 
+    /// Each box in `names`, `(was, is)`, by its new name, as a render's snapshot takes them. False, and not to be used: it has none of them, or
+    /// a box since gone by one of the new names.
+    pub(super) fn called(&mut self, names: &[(String, String)]) -> bool {
+        let renamed = names.iter().filter(|(was, is)| self.renamed(was, is).is_ok()).count();
+        renamed > 0 && self.names().len() == self.boxes.len()
+    }
+
     /// Box `name` gone, and what puts it back where it was.
     pub(crate) fn removed(&mut self, name: &str) -> Result<Boxed, Error> {
         let at = self.find(name).ok_or_else(|| unknown(name))?;
@@ -354,8 +367,14 @@ pub(crate) enum Start {
 /// Renames affect authored references only. A label like `<image1>` inside Enhanced
 /// identifies a position in the model's inputs, independent of the asset's name.
 pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
-    if key != ENHANCED {
-        mentions_renamed(value, renamed);
+    match key {
+        ENHANCED => {}
+        "character" if value.get("looks").is_some_and(Value::is_array) => {
+            if let Some(raws) = value.get_mut("raws") {
+                mentions_renamed(raws, renamed);
+            }
+        }
+        _ => mentions_renamed(value, renamed),
     }
 }
 

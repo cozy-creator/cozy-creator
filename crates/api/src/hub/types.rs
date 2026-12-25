@@ -540,7 +540,7 @@ pub struct WasmArtifact {
     pub sha256: String,
     /// Exact byte length of `module.wasm` (`<= 32 MiB`).
     pub length: u64,
-    /// WIT contract version implemented by the component (e.g. `"cozy:plugin@0.2.0"`).
+    /// WIT contract version implemented by the component (e.g. `"cozy:package@0.3.0"`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub wit_version: String,
     /// Optional Hub download URL for `module.wasm` (empty when pushed directly via `PUT /v1/objects`).
@@ -816,18 +816,6 @@ pub struct PresignedUpload {
     pub url: String,
     #[serde(deserialize_with = "null_is_empty")]
     pub required_headers: BTreeMap<String, String>,
-}
-
-/// A release's finalization: its state, and why it failed.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct PackageFinalization {
-    /// queued, running, committed or failed.
-    pub state: String,
-    /// Why it failed: the Hub's refusal.
-    pub error: Option<Value>,
-    #[serde(deserialize_with = "null_is_empty")]
-    pub warnings: Vec<String>,
 }
 
 /// A yank or un-yank: `changed` false when the release already was.

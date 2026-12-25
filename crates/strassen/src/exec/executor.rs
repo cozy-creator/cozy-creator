@@ -2,7 +2,7 @@
 //! and the `1P` proof suite (`strassen::exec::executor`, D0/D1/D17).
 //!
 //! Invariants enforced on every run:
-//! 1. [`execute_plan`] ALWAYS runs [`verify_schedule`] before executing a single op.
+//! 1. [`execute_plan`] never runs an op of a plan [`CompiledPlan::verify`] hasn't passed.
 //! 2. Zero unplanned device allocations are allowed between `Ready` (after [`ExecBackend::prepare`])
 //!    and `TerminalJoin` (asserted via [`ExecBackend::allocations_since_ready`]).
 //! 3. [`OomStepDownRunner`] executes tier 0 (fastest optimistic plan) first; ONLY on
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
+use crate::exec::check::{CheckError, CheckReceipt};
 use crate::exec::graph::{
     DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc,
     ValId, WeightRef,
@@ -605,6 +605,21 @@ pub fn execute_plan_with_bindings<B: ExecBackend>(
     execute_plan_inner(graph, plan, backend, inputs, output_bindings, true)
 }
 
+/// A plan has no room for an `in_place` input: it is read where it is, or not at all.
+pub(super) fn refuse_away_from_its_place(
+    graph: &OpGraph,
+    val: ValId,
+    input: &ExecInput<'_>,
+) -> Result<(), ExecError> {
+    if graph.in_place.contains(&val) && !matches!(input, ExecInput::DeviceDirect(_)) {
+        return Err(ExecError::Backend {
+            context: format!("input {val}"),
+            detail: "it is planned in place and must be bound there".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_plan_inner<B: ExecBackend>(
     graph: &OpGraph,
     plan: &CompiledPlan,
@@ -614,7 +629,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
     build_ordered: bool,
 ) -> Result<BoundExecOutput, ExecError> {
     // 1. Always verify schedule safety before touching backend resources.
-    let check_receipt = verify_schedule(graph, plan)?;
+    let check_receipt = plan.verify(graph)?;
 
     // 2. Validate required graph inputs upfront (host lengths + device generation/descriptor)
     //    before prepare() mutates warm backend state. Refuse device bindings on tiled tiers
@@ -642,6 +657,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
             })?;
             slice.len
         };
+        refuse_away_from_its_place(graph, inp_val, input)?;
         match input {
             ExecInput::Host(bytes) => {
                 let expected = usize::try_from(expected_u64).map_err(|_| ExecError::Backend {
@@ -1486,6 +1502,58 @@ fn read_elem_f32(buf: &[u8], base: usize, idx: usize, dtype: DType) -> Result<f3
             detail: format!("unsupported CPU ref dtype {other}"),
         }),
     }
+}
+
+/// CPU reference of [`OpKind::GatedStreamSum`]: `at` is the arena offset of x, gate and output.
+pub(super) fn gated_stream_sum_ref(
+    arena: &mut [u8],
+    [x, gate, out]: [usize; 3],
+    shape: &[usize],
+    dtype: DType,
+    scale: f32,
+) -> Result<(), ExecError> {
+    let (streams, dim) = (shape[1], shape[2]);
+    for t in 0..shape[0] {
+        for c in 0..dim {
+            let mut sum = 0.0_f32;
+            for s in 0..streams {
+                let i = (t * streams + s) * dim + c;
+                sum += read_elem_f32(arena, x, i, dtype)?
+                    * crate::exec::delta_net::sigmoid_f32(read_elem_f32(arena, gate, i, dtype)?);
+            }
+            write_elem_f32(arena, out, t * dim + c, dtype, scale * sum)?;
+        }
+    }
+    Ok(())
+}
+
+/// CPU reference of [`OpKind::GatedStreamAdd`]: `at` is the arena offset of x, y, gate and output.
+pub(super) fn gated_stream_add_ref(
+    arena: &mut [u8],
+    [x, y, gate, out]: [usize; 4],
+    shape: &[usize],
+    dtype: DType,
+    scale: f32,
+) -> Result<(), ExecError> {
+    let (streams, dim) = (shape[1], shape[2]);
+    for t in 0..shape[0] {
+        for s in 0..streams {
+            let g = scale
+                * crate::exec::delta_net::sigmoid_f32(read_elem_f32(
+                    arena,
+                    gate,
+                    t * streams + s,
+                    dtype,
+                )?);
+            for c in 0..dim {
+                let i = (t * streams + s) * dim + c;
+                let v = read_elem_f32(arena, y, t * dim + c, dtype)? * g
+                    + read_elem_f32(arena, x, i, dtype)?;
+                write_elem_f32(arena, out, i, dtype, v)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_elem_f32(
@@ -2525,6 +2593,23 @@ impl ExecBackend for CpuRefBackend {
                 }
                 Ok(())
             }
+            OpKind::GatedStreamSum { scale } => {
+                let desc = input_descs[0];
+                let at = [&input_slices[0], &input_slices[1], &output_slices[0]]
+                    .map(|s| s.1.offset as usize);
+                gated_stream_sum_ref(&mut self.arena, at, &desc.shape, desc.dtype, scale.to_f32())
+            }
+            OpKind::GatedStreamAdd { scale } => {
+                let desc = input_descs[0];
+                let at = [
+                    &input_slices[0],
+                    &input_slices[1],
+                    &input_slices[2],
+                    &output_slices[0],
+                ]
+                .map(|s| s.1.offset as usize);
+                gated_stream_add_ref(&mut self.arena, at, &desc.shape, desc.dtype, scale.to_f32())
+            }
             OpKind::PleGateValue => {
                 let k_desc = input_descs[0];
                 let out_desc = output_descs[0];
@@ -2731,6 +2816,7 @@ fn erf(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::check::verify_schedule;
     use crate::exec::check::AliasHazard;
     use crate::exec::graph::{
         Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams,

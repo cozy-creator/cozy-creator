@@ -2,9 +2,8 @@
 //! networks on the Strassen Developer API (1,087 FP32 checkpoint tensors, 32 kHz stereo,
 //! `hop = 800`, 40 Hz latent rate, zero legacy `v1`).
 //!
-//! Reuses `strassen_components::bigvgan::{fold_weight_norm_dim0, kaiser_sinc_filter1d}` for
-//! weight-norm folding (`weight_g`/`weight_v` -> folded `weight`) when mounting into
-//! [`strassen::author::CheckpointWeightStore`].
+//! Folds PyTorch `weight_norm` (`weight_g`/`weight_v` -> folded `weight`) via
+//! [`fold_weight_norm_dim0`] when mounting into [`strassen::author::CheckpointWeightStore`].
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +16,37 @@ use strassen::prelude::*;
 use strassen_components::fixture::convert_bytes_to_f32;
 use tensorfs::store::Checkpoint;
 
-pub use strassen_components::bigvgan::{fold_weight_norm_dim0, kaiser_sinc_filter1d};
+pub use strassen_media::audio::kaiser_sinc_filter1d;
+
+/// Fold PyTorch `torch.nn.utils.weight_norm(..., dim=0)` at load time:
+/// `w[i, ...] = (weight_g[i] / ||weight_v[i, ...]||_2) * weight_v[i, ...]`.
+pub fn fold_weight_norm_dim0(
+    weight_g: &[f32],
+    weight_v: &[f32],
+    dim0: usize,
+    inner_stride: usize,
+) -> strassen::Result<Vec<f32>> {
+    let expected_v = dim0
+        .checked_mul(inner_stride)
+        .ok_or_else(|| strassen::Error::Config("fold_weight_norm_dim0: size overflow".into()))?;
+    if weight_g.len() != dim0 || weight_v.len() != expected_v {
+        return Err(strassen::Error::Config(format!(
+            "fold_weight_norm_dim0: len mismatch g={} (exp {dim0}), v={} (exp {expected_v})",
+            weight_g.len(),
+            weight_v.len()
+        )));
+    }
+    let mut folded = vec![0.0f32; expected_v];
+    for i in 0..dim0 {
+        let row = &weight_v[i * inner_stride..(i + 1) * inner_stride];
+        let norm = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+        let scale = if norm > 0.0 { f64::from(weight_g[i]) / norm } else { 0.0 };
+        for (o, &v) in folded[i * inner_stride..(i + 1) * inner_stride].iter_mut().zip(row) {
+            *o = (f64::from(v) * scale) as f32;
+        }
+    }
+    Ok(folded)
+}
 
 use crate::{H3_AUDIO_LATENTS_PER_SECOND, H3_AUDIO_SAMPLING_RATE, MinimaxH3Error, Result};
 

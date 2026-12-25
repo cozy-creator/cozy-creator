@@ -7,15 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::artifact::{ArtifactBackend, ScopedArtifact};
-use crate::ctx::{CozyCtx, LaunchWorkflowOptions};
+use crate::ctx::{CozyCtx, LaunchWasmRunOptions};
 use crate::error::CozyError;
 use crate::models::{
     Flux3KleinImageRegionsItem, Flux3KleinImageRequest, Qwen4AskRequest,
@@ -23,9 +22,8 @@ use crate::models::{
 };
 use crate::native::ClientConfig;
 use crate::types::{
-    ArtifactRef, CallSpec, LlmRequest, MediaInput, ModelRequest, RewriteRequest, WASM_MAGIC,
-    WorkflowEvent, WorkflowEventKind, WorkflowList, WorkflowOutput, WorkflowRequest, WorkflowState,
-    WorkflowStatus, normalize_target, validate_wasm_bytes,
+    ArtifactRef, CallSpec, LlmRequest, MediaInput, ModelRequest, RunEvent, RunList, RunOutput,
+    RunState, RunStatus, WASM_MAGIC, normalize_target, validate_wasm_bytes,
 };
 
 struct RecordingBackend {
@@ -200,7 +198,7 @@ struct MockServerState {
     run_counter: AtomicUsize,
     released_refs: Mutex<Vec<String>>,
     submitted_bodies: Mutex<Vec<Value>>,
-    workflows: Mutex<BTreeMap<String, WorkflowState>>,
+    runs: Mutex<BTreeMap<String, RunState>>,
 }
 
 async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
@@ -223,6 +221,27 @@ async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
                         tokio::time::sleep(std::time::Duration::from_millis(35)).await;
                     }
                     st.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    if body.get("code").is_some() {
+                        let id = format!("run-wasm-{run_num}");
+                        let run = RunState {
+                            id: id.clone(),
+                            target: target.clone(),
+                            status: RunStatus::InProgress,
+                            machine: Some("local".into()),
+                            output: vec![RunOutput {
+                                id: format!("{run_num}/final"),
+                                name: "final".into(),
+                                index: 0,
+                                media_type: "image/png".into(),
+                                sha256: None,
+                                url: None,
+                            }],
+                            ..RunState::default()
+                        };
+                        st.runs.lock().unwrap().insert(id, run.clone());
+                        return Json(json!({ "run": run }));
+                    }
 
                     if body["input"]["prompt"] == "FAIL_ME" {
                         return Json(json!({
@@ -268,19 +287,83 @@ async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
             ),
         )
         .route(
-            "/v1/projects/{project}/runs/{run_id}/events",
-            get(|Path((_, id)): Path<(String, String)>| async move {
-                let said = |attempt: u32, delta: &str| json!({ "type": "output_text.delta", "attempt": attempt, "output_index": 0, "item_id": "texts/1", "delta": delta, "byte_offset": 0 });
-                let run = json!({ "id": id, "status": "completed", "target": "qwen3.5/ask", "result": { "texts": [ASKED] } });
-                // The run starts over partway, and what the second attempt said comes again, as to a client that reconnects.
-                let events = [said(1, "It isn't"), said(2, &ASKED[..12]), said(2, ASKED), json!({ "type": "run.completed", "sequence_number": 1, "run": run })];
-                let sse: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
-                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
+            "/v1/projects",
+            get(|| async { Json(json!({ "projects": [{ "id": "proj-auto" }] })) }),
+        )
+        .route(
+            "/v1/projects/{project}/runs",
+            get(|State(st): State<Arc<MockServerState>>| async move {
+                let runs = st.runs.lock().unwrap().values().cloned().collect();
+                Json(RunList { runs })
             }),
         )
         .route(
+            "/v1/projects/{project}/runs/{run_id}",
+            get(
+                |State(st): State<Arc<MockServerState>>, Path((_, id)): Path<(String, String)>| async move {
+                    let run = st.runs.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                    Json(run)
+                },
+            ),
+        )
+        .route(
+            "/v1/projects/{project}/runs/{run_id}/events",
+            get(
+                |State(st): State<Arc<MockServerState>>, Path((_, id)): Path<(String, String)>| async move {
+                    if let Some(mut run) = st.runs.lock().unwrap().get(&id).cloned() {
+                        run.status = RunStatus::Completed;
+                        let ev1 = RunEvent {
+                            kind: "run.progress".into(),
+                            sequence_number: None,
+                            run: None,
+                            item: None,
+                            progress: Some(json!({ "stage": "generate", "fraction": 0.5 })),
+                            delta: None,
+                        };
+                        let ev2 = RunEvent {
+                            kind: "run.completed".into(),
+                            sequence_number: Some(2),
+                            run: Some(run),
+                            item: None,
+                            progress: None,
+                            delta: None,
+                        };
+                        let body = format!(
+                            "data: {}\n\nid: 2\ndata: {}\n\n",
+                            serde_json::to_string(&ev1).unwrap(),
+                            serde_json::to_string(&ev2).unwrap(),
+                        );
+                        return ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body);
+                    }
+                    let said = |attempt: u32, delta: &str| json!({ "type": "output_text.delta", "attempt": attempt, "output_index": 0, "item_id": "texts/1", "delta": delta, "byte_offset": 0 });
+                    let run = json!({ "id": id, "status": "completed", "target": "qwen3.5/ask", "result": { "texts": [ASKED] } });
+                    // The run starts over partway, and what the second attempt said comes again, as to a client that reconnects.
+                    let events = [said(1, "It isn't"), said(2, &ASKED[..12]), said(2, ASKED), json!({ "type": "run.completed", "sequence_number": 1, "run": run })];
+                    let sse: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
+                },
+            ),
+        )
+        .route(
+            "/v1/projects/{project}/runs/{run_id}/cancel",
+            post(
+                |State(st): State<Arc<MockServerState>>, Path((_, id)): Path<(String, String)>| async move {
+                    let mut guard = st.runs.lock().unwrap();
+                    let run = guard.get_mut(&id).expect("run exists");
+                    run.status = RunStatus::Canceled;
+                    Json(run.clone())
+                },
+            ),
+        )
+        .route(
             "/v1/projects/{project}/runs/{run_id}/outputs/{name}",
-            get(|| async { (StatusCode::OK, b"\x89PNG-MOCK".to_vec()) }),
+            get(|Path((_, _, name)): Path<(String, String, String)>| async move {
+                if name == "final" {
+                    (StatusCode::OK, b"RUN_OUTPUT_BYTES".to_vec())
+                } else {
+                    (StatusCode::OK, b"\x89PNG-MOCK".to_vec())
+                }
+            }),
         )
         .route(
             "/v1/artifacts/release",
@@ -294,106 +377,25 @@ async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
             ),
         )
         .route(
-            "/v1/projects/{project}/rewrite",
-            post(|Json(body): Json<Value>| async move {
-                let prompt = body["prompt"].as_str().unwrap_or("");
-                let sse = format!(
-                    "event: delta\ndata: {{\"delta\":\"Expanded: \"}}\n\nevent: done\ndata: {{\"prompt\":\"Expanded: {prompt}\",\"negative_prompt\":\"blurry\",\"model\":\"flux.3-klein/image\"}}\n\n"
-                );
+            "/v1/project-files/{digest}",
+            axum::routing::put(|Path(digest): Path<String>| async move {
+                Json(json!({ "digest": digest }))
+            }),
+        )
+        .route(
+            "/v1/guides",
+            get(|| async {
+                Json(json!({ "lineage": "flux.3-klein", "summary": "Natural language photographic descriptions" }))
+            }),
+        )
+        .route(
+            "/v1/runs",
+            get(|| async {
                 (
-                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                    sse,
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "not_in_a_project", "message": "Ask a project for its runs." } })),
                 )
             }),
-        )
-        .route(
-            "/v1/workflows",
-            post(
-                |State(st): State<Arc<MockServerState>>, Json(req): Json<WorkflowRequest>| async move {
-                    let id = if req.id.is_empty() {
-                        "wf-test-1".to_owned()
-                    } else {
-                        req.id
-                    };
-                    let wf = WorkflowState {
-                        id: id.clone(),
-                        name: req.name,
-                        status: WorkflowStatus::Running,
-                        wasm_sha256: req.wasm_sha256.unwrap_or_else(|| "a".repeat(64)),
-                        started_at_ms: 1000,
-                        machine: req.machine.or_else(|| Some("local".into())),
-                        outputs: vec![WorkflowOutput {
-                            name: "final".into(),
-                            artifact_ref: "attempt:r1/image/0".into(),
-                        }],
-                        ..WorkflowState::default()
-                    };
-                    st.workflows.lock().unwrap().insert(id, wf.clone());
-                    (StatusCode::CREATED, Json(wf))
-                },
-            )
-            .get(|State(st): State<Arc<MockServerState>>| async move {
-                let workflows = st.workflows.lock().unwrap().values().cloned().collect();
-                Json(WorkflowList { workflows })
-            }),
-        )
-        .route(
-            "/v1/workflows/{id}",
-            get(
-                |State(st): State<Arc<MockServerState>>, Path(id): Path<String>, headers: HeaderMap| async move {
-                    let mut wf = st
-                        .workflows
-                        .lock()
-                        .unwrap()
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_default();
-                    let wants_sse = headers
-                        .get(axum::http::header::ACCEPT)
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|v| v.contains("text/event-stream"));
-                    if wants_sse {
-                        wf.status = WorkflowStatus::Succeeded;
-                        let ev1 = WorkflowEvent {
-                            seq: 1,
-                            at_ms: 1001,
-                            kind: WorkflowEventKind::Progress {
-                                stage: "generate".into(),
-                                fraction: Some(0.5),
-                                detail: Some("halfway".into()),
-                            },
-                        };
-                        let ev2 = WorkflowEvent {
-                            seq: 2,
-                            at_ms: 1002,
-                            kind: WorkflowEventKind::Done { state: wf },
-                        };
-                        let body = format!(
-                            "id: 1\ndata: {}\n\nid: 2\ndata: {}\n\n",
-                            serde_json::to_string(&ev1).unwrap(),
-                            serde_json::to_string(&ev2).unwrap(),
-                        );
-                        return (
-                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                            body,
-                        )
-                            .into_response();
-                    }
-                    Json(wf).into_response()
-                },
-            )
-            .delete(
-                |State(st): State<Arc<MockServerState>>, Path(id): Path<String>| async move {
-                    let mut guard = st.workflows.lock().unwrap();
-                    let wf = guard.get_mut(&id).expect("workflow exists");
-                    wf.status = WorkflowStatus::Canceled;
-                    Json(wf.clone())
-                },
-            ),
-        )
-        .route(
-            "/v1/workflows/{id}/outputs/{name}",
-            get(|| async { (StatusCode::OK, b"WORKFLOW_OUTPUT_BYTES".to_vec()) }),
         )
         .with_state(Arc::clone(&state));
 
@@ -447,18 +449,15 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
     assert_eq!(second, "cached-prompt");
     assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
 
-    // 2. Rewrite via SSE stream
-    let rewritten = ctx
-        .rewrite(RewriteRequest::new("cyberpunk cat", targets::flux_3_klein::IMAGE))
-        .await
-        .unwrap();
-    assert_eq!(rewritten.prompt, "Expanded: cyberpunk cat");
-    assert_eq!(rewritten.negative_prompt.as_deref(), Some("blurry"));
+    // 2. Guide lookup
+    let guide = ctx.guide("flux.3-klein").await.unwrap();
+    assert_eq!(guide["lineage"], "flux.3-klein");
+    let expanded_prompt = "Expanded: cyberpunk cat".to_owned();
 
     // 3. join_all parallel fan-out preserves input order + handles per-item failure
     let specs: Vec<CallSpec> = vec![
         Flux3KleinImageRequest {
-            prompt: Some(rewritten.prompt.clone().into()),
+            prompt: Some(expanded_prompt.clone().into()),
             seed: Some(10),
             ..Default::default()
         }
@@ -472,7 +471,7 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
         .to_call_spec()
         .unwrap(),
         Flux3KleinImageRequest {
-            prompt: Some(rewritten.prompt.clone().into()),
+            prompt: Some(expanded_prompt.clone().into()),
             seed: Some(30),
             ..Default::default()
         }
@@ -558,37 +557,61 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
         "persisted final_art must NOT be released on drop; got {released:?}"
     );
 
-    // 6. Workflows client (/v1/workflows)
+    // 6. Unified Runs client (/v1/runs) with .wasm package upload
     let mut valid_wasm = WASM_MAGIC.to_vec();
     valid_wasm.extend_from_slice(&[1, 0, 0, 0]);
     let launched = ctx
-        .workflows()
-        .launch_wasm_bytes(
+        .runs()
+        .submit_wasm_bytes(
             &valid_wasm,
-            LaunchWorkflowOptions {
+            LaunchWasmRunOptions {
                 name: Some("hero.wasm".into()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert_eq!(launched.id, "wf-test-1");
-    let listed = ctx.workflows().list(None).await.unwrap();
-    assert_eq!(listed.workflows.len(), 1);
+    assert!(launched.id.starts_with("run-wasm-"));
+    let listed = ctx.runs().list(None).await.unwrap();
+    assert_eq!(listed.runs.len(), 1);
     let mut seen_events = Vec::new();
     let done = ctx
-        .workflows()
-        .watch(&launched.id, None, 0, |ev| seen_events.push(ev))
+        .runs()
+        .watch(&launched.id, 0, |ev| seen_events.push(ev))
         .await
         .unwrap();
-    assert_eq!(done.status, WorkflowStatus::Succeeded);
+    assert_eq!(done.status, RunStatus::Completed);
     assert_eq!(seen_events.len(), 2);
+    let fetched = ctx.runs().get(&launched.id).await.unwrap();
+    assert_eq!(fetched.id, launched.id);
     let out_bytes = ctx
-        .workflows()
-        .download_output(&launched.id, "final", None)
+        .runs()
+        .download_output(&launched.id, "final")
         .await
         .unwrap();
-    assert_eq!(out_bytes, b"WORKFLOW_OUTPUT_BYTES");
-    let canceled = ctx.workflows().cancel(&launched.id, None).await.unwrap();
-    assert_eq!(canceled.status, WorkflowStatus::Canceled);
+    assert_eq!(out_bytes, b"RUN_OUTPUT_BYTES");
+    let canceled = ctx.runs().cancel(&launched.id).await.unwrap();
+    assert_eq!(canceled.status, RunStatus::Canceled);
+
+    // 7. Auto-discovered project (no explicit `with_project`) still uses project-scoped routes
+    //    for `.wasm` upload, submit, list, get, watch, output download, and cancel.
+    let auto_ctx = CozyCtx::from_config(ClientConfig::default().with_base_url(&base_url))
+        .expect("build auto-discover CozyCtx");
+    let auto_launched = auto_ctx
+        .runs()
+        .submit_wasm_bytes(
+            &valid_wasm,
+            LaunchWasmRunOptions {
+                name: Some("auto.wasm".into()),
+                entrypoint: Some("heroShot".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_launched.target, "heroShot");
+    let auto_list = auto_ctx.runs().list(None).await.unwrap();
+    assert!(auto_list.runs.iter().any(|r| r.id == auto_launched.id));
+    let auto_got = auto_ctx.runs().get(&auto_launched.id).await.unwrap();
+    assert_eq!(auto_got.id, auto_launched.id);
 }

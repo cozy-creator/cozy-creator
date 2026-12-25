@@ -28,11 +28,11 @@ use strassen::{
     inspect_header_with_architecture,
 };
 use strassen_model::{
-    EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPrepareHints, HostAuthorSession,
-    ModelError, PrepareMeta as PluginPrepareMeta, PreparedBoundaryState, RegisteredPackage,
-    RunCtx as PluginRunCtx, RunProgressSink, SupportedPolicies, TextEncoderService,
-    UlyssesContext, VramReliever, detect_component_quant_lane, validate_author_request_policy,
-    validate_quant_policy,
+    EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPrepareHints, ExecOutcome,
+    HostAuthorSession, InvocationEnv, ModelError, PrepareMeta as PluginPrepareMeta,
+    PreparedBoundaryState, RegisteredPackage, RunProgressSink, SupportedPolicies,
+    TextEncoderService, UlyssesContext, VramReliever, detect_component_quant_lane,
+    validate_author_request_policy, validate_quant_policy,
 };
 use tensorfs::format::{Component, Header};
 use thiserror::Error;
@@ -52,19 +52,20 @@ use crate::server::{
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::warm_cache::{SharedVaeKey, WarmRunner, WarmRunnerKey, is_sticky_device_fault_error};
+use crate::warm_cache::{
+    SharedComponentKey, WarmRunner, WarmRunnerKey, is_sticky_device_fault_error,
+};
 
 #[path = "native_te_adapter.rs"]
 pub mod native_te_adapter;
 
 pub use native_te_adapter::{
-    LLM_TEXT_ENCODER_FAMILIES, NATIVE_TE_QUALIFIED_ARCHES, NativeTeAdapter, NativeTeCacheKey,
-    NativeTeEligibility, NativeTeSourceKind, NativeTeUnavailableReason, ResolvedNativeTeSource,
-    SharedNativeTeCache, StrassenNativeTeService, TeBinding, TeLayerParityMetrics, TeParityMetrics,
+    NativeTeAdapter, NativeTeCacheKey, NativeTeEligibility, NativeTeSourceKind,
+    NativeTeUnavailableReason, ResolvedNativeTeSource, SharedNativeTeCache,
+    StrassenNativeTeService, TeBinding, TeLayerParityMetrics, TeParityMetrics,
     TeParityQualification, TeParityQualifyConfig, check_te_binding_servable,
-    evaluate_native_te_eligibility, evaluate_native_te_eligibility_with_qualified,
-    is_native_te_arch_eligible, is_native_te_candidate_arch, resolve_native_te_source,
-    te_parity_diff, te_parity_qualify,
+    evaluate_native_te_eligibility, evaluate_native_te_eligibility_with_predicate,
+    is_native_te_arch_eligible, resolve_native_te_source, te_parity_diff, te_parity_qualify,
 };
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
@@ -120,6 +121,8 @@ impl PluginRegistry {
     pub fn default_builtin() -> Self {
         crate::ensure_builtin_llm_architectures_registered();
         let mut reg = Self::new();
+        reg.register_package(character_workflow::package())
+            .expect("character workflow entrypoints must be unique");
         reg.register_package(birefnet::package())
             .expect("built-in birefnet EntrypointPackage registration must never collide");
         reg.register_package(flux_3_klein::package())
@@ -138,6 +141,10 @@ impl PluginRegistry {
             .expect("built-in qwen3 EntrypointPackage registration must never collide");
         reg.register_package(qwen_lm::qwen4_package())
             .expect("built-in qwen4 EntrypointPackage registration must never collide");
+        reg.register_package(relayvsr::package())
+            .expect("built-in relayvsr EntrypointPackage registration must never collide");
+        reg.register_package(seedvr2::package())
+            .expect("built-in seedvr2 EntrypointPackage registration must never collide");
         reg.register_package(upscale_dat2::package())
             .expect("built-in upscale_dat2 EntrypointPackage registration must never collide");
         reg
@@ -845,6 +852,22 @@ fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedChec
             comp.name.clone(),
         )));
     }
+    if relayvsr::looks_like_wan_vsr_component(comp) {
+        let _ = relayvsr::WanVsrConfig::from_component(comp)?;
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "relay-vsr",
+            "relayvsr-wan5b-flash-s",
+            comp.name.clone(),
+        )));
+    }
+    if seedvr2::config::looks_like_seedvr2_dit_component(comp) {
+        let _ = seedvr2::SeedVr2DitConfig::from_component(comp, None)?;
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "seedvr2",
+            "seedvr2-7b",
+            comp.name.clone(),
+        )));
+    }
     Ok(None)
 }
 
@@ -1111,6 +1134,12 @@ impl WarmEntrypointSession {
         Some(self.host.has_mapped_gpu_weights())
     }
 
+    /// Whether it keeps anything in the computer's RAM besides the GPU.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn keeps_host_ram(&self) -> bool {
+        self.host.keeps_host_ram()
+    }
+
     /// Resident GPU weight bytes currently held by this session on `dev` (covering both
     /// `LiveExecBackend` pinned weight tensors and `Engine` VMM weight regions).
     #[cfg_attr(
@@ -1329,24 +1358,6 @@ impl VramReliever for HostVramReliever<'_> {
     }
 }
 
-struct HostLoraLoader;
-
-impl strassen_model::LoraLoader for HostLoraLoader {
-    fn load_checkpoint_lora(
-        &self,
-        label: &str,
-        slot_name: &str,
-        checkpoint: &Arc<tensorfs::store::Checkpoint>,
-        strength: f32,
-    ) -> strassen_model::Result<Arc<LoraSet>> {
-        crate::lora_slots::load_model_lora_set(
-            label,
-            &[(slot_name.to_owned(), Arc::clone(checkpoint), strength)],
-        )
-        .map_err(ModelError::Strassen)
-    }
-}
-
 fn infer_media_kind(media_type: &str, path: &Path) -> MediaKind {
     let mt = media_type.trim().to_ascii_lowercase();
     if mt.starts_with("video/") {
@@ -1435,6 +1446,13 @@ pub struct PreparedPluginCall {
 pub(crate) fn model_error_to_strassen(err: ModelError) -> Error {
     match err {
         ModelError::Cancelled => Error::Cancelled,
+        ModelError::Paused {
+            next_step,
+            total_steps,
+            ..
+        } => Error::Config(format!(
+            "unhandled step-boundary pause at step {next_step}/{total_steps}"
+        )),
         ModelError::Strassen(inner) => inner,
         ModelError::Weights(msg) => Error::Weights(msg),
         ModelError::TextEncoder(msg) => Error::TextEncoder(msg),
@@ -1695,8 +1713,10 @@ impl PluginHost {
             authority_scope: run_ctx.authority_scope().map(str::to_owned),
             operation_package: Some(target_pkg.to_owned()),
             operation_name: Some(call.hints.canonical_entrypoint.clone()),
+            resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
+            pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
         };
-        let work_dir = run_ctx.create_work_dir()?;
+        let work_dir = run_ctx.create_optional_work_dir()?;
         let cancel_token = run_ctx.cancel_token();
         let child_dispatcher = run_ctx.child_dispatcher().cloned();
         let wait_permit = run_ctx.wait_permit().cloned();
@@ -1713,32 +1733,32 @@ impl PluginHost {
             Arc::clone(&cancel_token),
         );
         let fallback_te = strassen_model::NullTextEncoder;
-        let empty_staged = PluginStagedInputs::new();
-        let mut plugin_ctx = PluginRunCtx::new(
+        let mut env = InvocationEnv::new(
             Arc::clone(&engine),
             &weights,
             &fallback_te,
-            &empty_staged,
             &mut progress_sink,
             yield_gate,
             Arc::clone(&cancel_token),
         )
-        .with_work_dir(work_dir.path().to_path_buf())
         .with_policies(
             call.profile,
             call.attention_backend,
             strassen::adapter::QuantPolicy::auto(),
         )
         .with_invoke_meta(invoke_meta);
+        if let Some(ref wd) = work_dir {
+            env = env.with_work_dir(wd.path().to_path_buf());
+        }
         if let Some(dispatcher) = child_dispatcher {
-            plugin_ctx = plugin_ctx.with_child_dispatcher(dispatcher);
+            env = env.with_child_dispatcher(dispatcher);
         }
         if let Some(permit) = wait_permit {
-            plugin_ctx = plugin_ctx.with_wait_permit(permit);
+            env = env.with_wait_permit(permit);
         }
 
         let run_res = host.run_entrypoint(
-            &mut plugin_ctx,
+            &mut env,
             self.registry.operations(),
             target_pkg,
             &call.hints.canonical_entrypoint,
@@ -1746,33 +1766,43 @@ impl PluginHost {
             &call.hints,
             Default::default(),
         );
-        let mut meta = plugin_ctx.run_meta().clone();
-        let emitted_images = plugin_ctx.take_emitted_images();
-        let emitted_videos = plugin_ctx.take_emitted_videos();
-        let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
-        let run_warnings = std::mem::take(&mut meta.warnings);
-        drop(plugin_ctx);
+        drop(env);
 
         let io_err = progress_sink.take_io_error();
-        for w in run_warnings {
-            run_ctx.warn(w);
-        }
         if let Some(io_err) = io_err {
             return Err(Error::Io(io_err));
         }
         if cancel_token.load(Ordering::Acquire) || matches!(run_res, Err(ModelError::Cancelled)) {
             return Ok(AppOutputs::Cancelled { peak_vram_bytes: 0 });
         }
+        if let Err(ModelError::Paused {
+            checkpoint_path,
+            next_step,
+            total_steps,
+        }) = run_res
+        {
+            return Ok(AppOutputs::Paused {
+                checkpoint_path,
+                next_step: next_step as u32,
+                total_steps: total_steps as u32,
+                peak_vram_bytes: 0,
+            });
+        }
         match run_res {
-            Ok((raw_output, peak_vram_bytes)) => convert_entrypoint_output(
-                raw_output,
-                emitted_images,
-                emitted_videos,
-                emitted_sidecars,
-                meta,
-                peak_vram_bytes,
-                false,
-            ),
+            Ok(mut outcome) => {
+                for w in std::mem::take(&mut outcome.meta.warnings) {
+                    run_ctx.warn(w);
+                }
+                convert_entrypoint_output(
+                    outcome.value,
+                    outcome.emitted_images,
+                    outcome.emitted_videos,
+                    outcome.emitted_sidecars,
+                    outcome.meta,
+                    outcome.peak_vram_bytes,
+                    false,
+                )
+            }
             Err(err) => Err(model_error_to_strassen(err)),
         }
     }
@@ -1812,32 +1842,6 @@ impl PluginHost {
             .then(|| Arc::clone(&active_dit))
         });
 
-        let clip_ckpt = bind
-            .active_slots()
-            .find(|(_, ck)| {
-                ck.header().component("text_encoder_2").is_some()
-                    || ck.header().component("clip").is_some()
-            })
-            .map(|(_, ck)| Arc::clone(ck));
-        let tok2_ckpt = bind
-            .active_slots()
-            .find(|(_, ck)| ck.header().component("tokenizer_2").is_some())
-            .map(|(_, ck)| Arc::clone(ck));
-
-        let lookup_standard_companion =
-            |name: &str| -> Option<Arc<tensorfs::store::Checkpoint>> {
-                match name {
-                    "connectors" => bind.connectors_checkpoint.clone(),
-                    "latent_upsampler" => bind.latent_upsampler_checkpoint.clone(),
-                    "audio_vae" => bind.audio_vae_checkpoint.clone(),
-                    "vocoder" => bind.vocoder_checkpoint.clone(),
-                    "text_connector" => bind.text_connector_checkpoint.clone(),
-                    "flash_vsr" => bind.flash_vsr_checkpoint.clone(),
-                    "text_encoder_2" => clip_ckpt.clone(),
-                    "tokenizer_2" => tok2_ckpt.clone(),
-                    _ => None,
-                }
-            };
         let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>, bool)> = pkg
             .companion_slots()
             .iter()
@@ -1852,13 +1856,23 @@ impl PluginHost {
                 let ck = comp_spec
                     .fallback_slots
                     .iter()
-                    .find_map(|s| lookup_standard_companion(s))
-                    .or_else(|| {
-                        bind.active_slots()
-                            .find(|(_, ck)| {
-                                ck.header().component(comp_spec.component_name).is_some()
+                    .find_map(|s| {
+                        bind.active_bound_slots()
+                            .find(|bs| {
+                                crate::host_binding::slot_leaf_name(bs.name) == *s
+                                    || bs.checkpoint.header().component(s).is_some()
                             })
-                            .map(|(_, ck)| Arc::clone(ck))
+                            .map(|bs| Arc::clone(&bs.checkpoint))
+                    })
+                    .or_else(|| {
+                        bind.active_bound_slots()
+                            .find(|bs| {
+                                bs.checkpoint
+                                    .header()
+                                    .component(comp_spec.component_name)
+                                    .is_some()
+                            })
+                            .map(|bs| Arc::clone(&bs.checkpoint))
                     })?;
                 Some((
                     comp_spec.slot_name,
@@ -1888,16 +1902,6 @@ impl PluginHost {
                 Some(vae_comp.to_owned()),
             );
         }
-        if let Some(ref ck) = bind.connectors_checkpoint {
-            load_weights.insert_checkpoint("connectors", Arc::clone(ck), Some("connectors".into()));
-        }
-        if let Some(ref ck) = bind.latent_upsampler_checkpoint {
-            load_weights.insert_checkpoint(
-                "latent_upsampler",
-                Arc::clone(ck),
-                Some("latent_upsampler".into()),
-            );
-        }
         for (slot_name, comp_name, ck, _) in &plugin_companions {
             load_weights.insert_checkpoint(
                 *slot_name,
@@ -1905,79 +1909,14 @@ impl PluginHost {
                 Some((*comp_name).to_owned()),
             );
         }
-        if let Some(ref ck) = bind.audio_vae_checkpoint {
-            load_weights.insert_checkpoint("audio_vae", Arc::clone(ck), Some("audio_vae".into()));
-        }
-        if let Some(ref ck) = bind.vocoder_checkpoint {
-            load_weights.insert_checkpoint("vocoder", Arc::clone(ck), Some("vocoder".into()));
-        }
-        if let Some(ref ck) = bind.text_connector_checkpoint {
-            load_weights.insert_checkpoint(
-                "text_connector",
-                Arc::clone(ck),
-                Some("text_connector".into()),
-            );
-        }
-        if let Some(ref ck) = bind.flash_vsr_checkpoint {
-            load_weights.insert_checkpoint("flash_vsr", Arc::clone(ck), Some("flash_vsr".into()));
-        }
-        if let Some(ref ck) = clip_ckpt {
-            load_weights.insert_checkpoint(
-                "text_encoder_2",
-                Arc::clone(ck),
-                Some("text_encoder_2".into()),
-            );
-        }
-        if let Some(ref ck) = tok2_ckpt {
-            load_weights.insert_checkpoint(
-                "tokenizer_2",
-                Arc::clone(ck),
-                Some("tokenizer_2".into()),
-            );
-        }
-        if let Some(ref ck) = bind.pdd8_checkpoint {
-            load_weights.insert_checkpoint("pdd8", Arc::clone(ck), None);
-            load_weights.insert_checkpoint("turbo_lora", Arc::clone(ck), None);
-        }
-        if let Some(ref ck) = bind.regenerate_lora_checkpoint {
-            load_weights.insert_checkpoint("regenerate_lora", Arc::clone(ck), None);
-        }
-        for (slot_name, ck) in bind.active_slots() {
-            if !matches!(slot_name, "transformer" | "model" | "primary" | "vae" | "flash")
-                && load_weights.checkpoint(slot_name).is_none()
-            {
-                let slot_comp = bind.slot_component(slot_name).map(str::to_owned);
-                load_weights.insert_checkpoint(slot_name, Arc::clone(ck), slot_comp);
-            }
-            if !Arc::ptr_eq(ck, &active_dit) && !crate::lora_slots::checkpoint_is_lora_only(ck) {
-                for comp in ck.header().components() {
-                    if !matches!(
-                        comp.name.as_str(),
-                        "transformer" | "model" | "primary" | "vae" | "flash"
-                    ) && load_weights.checkpoint(&comp.name).is_none()
-                    {
-                        load_weights.insert_checkpoint(
-                            comp.name.clone(),
-                            Arc::clone(ck),
-                            Some(comp.name.clone()),
-                        );
-                    }
-                }
-            }
-        }
+        populate_bound_slots_and_tokenizers(&mut load_weights, bind, &active_dit);
         for (slot_name, ck) in &invoke_sources {
             load_weights.insert_checkpoint(format!("invoke_source.{slot_name}"), Arc::clone(ck), None);
-            if !matches!(slot_name.as_str(), "transformer" | "model" | "primary" | "vae" | "flash")
+            if !RESERVED_PRIMARY_SLOTS.contains(&slot_name.as_str())
                 && load_weights.checkpoint(slot_name).is_none()
             {
                 load_weights.insert_checkpoint(slot_name.clone(), Arc::clone(ck), None);
             }
-        }
-        if let Some(ref tok) = bind.tokenizer {
-            load_weights.insert_resource("tokenizer", Arc::clone(tok));
-        }
-        if let Some(ref tok2) = bind.tokenizer_2 {
-            load_weights.insert_resource("tokenizer_2", Arc::clone(tok2));
         }
         load_weights.insert_resource(
             strassen_model::QUANT_POLICY_RESOURCE_KEY,
@@ -2064,23 +2003,11 @@ impl PluginHost {
                 key
             } else {
                 let vae_warm_tag = match vae_source.as_ref() {
-                    Some(src) => {
-                        let is_flux2_vae = src
-                            .component("vae")
-                            .ok()
-                            .and_then(|comp| {
-                                strassen_components::vae::VaeConfig::from_component(comp).ok()
-                            })
-                            .is_some_and(|cfg| {
-                                cfg.variant == strassen_components::vae::VaeVariant::Flux2
-                            });
-                        if is_flux2_vae {
-                            SharedVaeKey::from_flux2_vae_checkpoint(load_ctx.device, src)
-                                .warm_key_tag()
-                        } else {
-                            src.id().sha256.clone()
-                        }
+                    Some(src) if src.component("vae").is_ok() => {
+                        SharedComponentKey::from_checkpoint_component(load_ctx.device, src, "vae")
+                            .warm_key_tag()
                     }
+                    Some(src) => src.id().sha256.clone(),
                     None => String::new(),
                 };
                 let mut key = WarmRunnerKey::new(
@@ -2445,7 +2372,6 @@ impl PluginHost {
             let vram_reliever = HostVramReliever {
                 native_te_cache: Some(&native_te_cache),
             };
-            let lora_loader = HostLoraLoader;
             let request_id = run_ctx.request_id().to_owned();
             let invoke_meta = strassen_model::InvokeMeta {
                 variant_name: bind.variant_name.to_owned(),
@@ -2455,8 +2381,10 @@ impl PluginHost {
                 authority_scope: run_ctx.authority_scope().map(str::to_owned),
                 operation_package: Some(target_pkg.to_owned()),
                 operation_name: Some(call.hints.canonical_entrypoint.clone()),
+                resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
+                pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
             };
-            let work_dir = run_ctx.create_work_dir()?;
+            let work_dir = run_ctx.create_optional_work_dir()?;
             let cancel_token = run_ctx.cancel_token();
             let active_pg = run_ctx.process_group().cloned();
             let is_follower = active_pg
@@ -2494,7 +2422,7 @@ impl PluginHost {
             }
             let dense_attention = strassen::prelude::DenseAttention::from_policy(policy);
 
-            let run_warnings: Vec<Value>;
+            let mut run_warnings: Vec<Value> = Vec::new();
             let exec_outcome: Result<AppOutputs> = {
                 let mut progress_sink = IpcRunProgressSink::new(
                     &request_id,
@@ -2507,23 +2435,20 @@ impl PluginHost {
                     Some(enc) => enc,
                     None => &fallback_te,
                 };
-                let empty_staged = PluginStagedInputs::new();
                 let active_loras = Arc::clone(&lease.active_loras);
                 let vram_monitor = strassen_model::VramHighWaterMonitor::start(
                     Arc::clone(&primary_engine),
                     strassen_model::DEFAULT_VRAM_SAMPLING_INTERVAL_MS,
                 );
-                let mut plugin_ctx = PluginRunCtx::new(
+                let mut env = InvocationEnv::new(
                     Arc::clone(&primary_engine),
                     &run_weights,
                     te_ref,
-                    &empty_staged,
                     &mut progress_sink,
                     yield_gate,
                     Arc::clone(&cancel_token),
                 )
                 .with_vram_monitor(&vram_monitor)
-                .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
                 .with_policies(
                     call.profile,
@@ -2531,25 +2456,27 @@ impl PluginHost {
                     load_ctx.quant_policy.clone(),
                 )
                 .with_vram_reliever(&vram_reliever)
-                .with_lora_loader(&lora_loader)
                 .with_invoke_meta(invoke_meta);
+                if let Some(ref wd) = work_dir {
+                    env = env.with_work_dir(wd.path().to_path_buf());
+                }
                 if let Some(pg) = active_pg {
-                    plugin_ctx = plugin_ctx.with_ulysses(UlyssesContext::new(pg));
+                    env = env.with_ulysses(UlyssesContext::new(pg));
                 }
                 if let Some(dispatcher) = child_dispatcher {
-                    plugin_ctx = plugin_ctx.with_child_dispatcher(dispatcher);
+                    env = env.with_child_dispatcher(dispatcher);
                 }
                 if let Some(permit) = wait_permit {
-                    plugin_ctx = plugin_ctx.with_wait_permit(permit);
+                    env = env.with_wait_permit(permit);
                 }
 
                 // Enforce full request policy validation BEFORE executing the entrypoint (`S4`).
                 let extra_resources = lease.custom_adapter_resources.clone();
                 let run_res =
-                    validate_author_request_policy(&plugin_ctx, spec.title, &supported_policies)
+                    validate_author_request_policy(&env, spec.title, &supported_policies)
                         .and_then(|()| {
                             lease.host.run_entrypoint_with_resources(
-                                &mut plugin_ctx,
+                                &mut env,
                                 self.registry.operations(),
                                 op_pkg,
                                 &call.hints.canonical_entrypoint,
@@ -2559,28 +2486,7 @@ impl PluginHost {
                                 &extra_resources,
                             )
                         });
-
-                let mut meta = plugin_ctx.run_meta().clone();
-                let callers: Vec<_> = lease
-                    .active_loras
-                    .adapters()
-                    .iter()
-                    .filter(|a| a.name.starts_with("caller:"))
-                    .map(|a| {
-                        serde_json::json!({
-                            "name": a.name, "strength": a.strength, "targets": a.len(),
-                        })
-                    })
-                    .collect();
-                if !callers.is_empty() {
-                    meta.extra_doc_fields
-                        .insert("caller_adapters".into(), Value::Array(callers));
-                }
-                let emitted_images = plugin_ctx.take_emitted_images();
-                let emitted_videos = plugin_ctx.take_emitted_videos();
-                let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
-                run_warnings = std::mem::take(&mut meta.warnings);
-                drop(plugin_ctx);
+                drop(env);
                 if let Err(err) = primary_engine.release_all_idle_run_leases() {
                     tracing::warn!(
                         package = spec.id,
@@ -2592,26 +2498,67 @@ impl PluginHost {
                 let io_err = progress_sink.take_io_error();
                 let cancelled = cancel_token.load(Ordering::Acquire)
                     || matches!(run_res, Err(ModelError::Cancelled));
-                let mut peak_vram_bytes = meta.peak_vram_bytes;
-                if let Some((used, _)) = primary_engine.mem_info() {
-                    peak_vram_bytes = peak_vram_bytes.max(used);
-                }
+                // Sample strictly from this invocation's `vram_monitor` (stopping its sampler
+                // thread cleanly) so early cancel or policy refusal never leaks a prior request's
+                // stale `peak_vram_bytes`.
+                let fallback_peak_vram = vram_monitor
+                    .finish(lease.host.resident_pinned_bytes(), None)
+                    .peak_vram_bytes;
 
                 if let Some(io_err) = io_err {
                     Err(Error::Io(io_err))
                 } else if cancelled {
-                    Ok(AppOutputs::Cancelled { peak_vram_bytes })
+                    Ok(AppOutputs::Cancelled {
+                        peak_vram_bytes: fallback_peak_vram,
+                    })
+                } else if let Err(ModelError::Paused {
+                    checkpoint_path,
+                    next_step,
+                    total_steps,
+                }) = run_res
+                {
+                    Ok(AppOutputs::Paused {
+                        checkpoint_path,
+                        next_step: next_step as u32,
+                        total_steps: total_steps as u32,
+                        peak_vram_bytes: fallback_peak_vram,
+                    })
                 } else {
                     match run_res {
-                        Ok((raw_output, req_peak)) => convert_entrypoint_output(
-                            raw_output,
-                            emitted_images,
-                            emitted_videos,
-                            emitted_sidecars,
-                            meta,
-                            peak_vram_bytes.max(req_peak),
-                            is_follower,
-                        ),
+                        Ok(mut outcome) => {
+                            let callers: Vec<_> = lease
+                                .active_loras
+                                .adapters()
+                                .iter()
+                                .filter(|a| a.name.starts_with("caller:"))
+                                .map(|a| {
+                                    serde_json::json!({
+                                        "name": a.name, "strength": a.strength, "targets": a.len(),
+                                    })
+                                })
+                                .collect();
+                            if !callers.is_empty() {
+                                outcome
+                                    .meta
+                                    .extra_doc_fields
+                                    .insert("caller_adapters".into(), Value::Array(callers));
+                            }
+                            run_warnings = std::mem::take(&mut outcome.meta.warnings);
+                            let peak = outcome
+                                .meta
+                                .peak_vram_bytes
+                                .max(outcome.peak_vram_bytes)
+                                .max(fallback_peak_vram);
+                            convert_entrypoint_output(
+                                outcome.value,
+                                outcome.emitted_images,
+                                outcome.emitted_videos,
+                                outcome.emitted_sidecars,
+                                outcome.meta,
+                                peak,
+                                is_follower,
+                            )
+                        }
                         Err(err) => Err(model_error_to_strassen(err)),
                     }
                 }
@@ -2635,15 +2582,16 @@ impl PluginHost {
     }
 
     /// Execute a registered `#[entrypoint]` directly against an already-built [`HostAuthorSession`]
-    /// and [`PluginRunCtx`] (used by standalone tests and offline harnesses).
+    /// and [`InvocationEnv`] (used by standalone tests and offline harnesses).
     pub fn invoke_entrypoint(
         &self,
         host: &mut HostAuthorSession,
         id_or_alias: &str,
         entrypoint: &str,
         payload: Value,
-        ctx: &mut PluginRunCtx<'_>,
-    ) -> std::result::Result<Value, PluginHostError> {
+        staged_inputs: Option<&PluginStagedInputs>,
+        env: &mut InvocationEnv<'_>,
+    ) -> std::result::Result<ExecOutcome<Value>, PluginHostError> {
         let pkg = self
             .registry
             .resolve(id_or_alias)
@@ -2652,7 +2600,7 @@ impl PluginHost {
             })?;
         let spec = pkg.spec();
         let meta = PluginPrepareMeta::default();
-        let hints = pkg.prepare_invocation(entrypoint, payload, &meta, Some(ctx.staged_inputs()))?;
+        let hints = pkg.prepare_invocation(entrypoint, payload, &meta, staged_inputs)?;
         let op_pkg = hints
             .target_package
             .or_else(|| {
@@ -2671,16 +2619,95 @@ impl PluginHost {
                 entrypoint: hints.canonical_entrypoint,
             });
         }
-        let (out, _) = host.run_entrypoint(
-            ctx,
+        Ok(host.run_entrypoint(
+            env,
             self.registry.operations(),
             op_pkg,
             &hints.canonical_entrypoint,
             expected_hash,
             &hints,
             Default::default(),
-        )?;
-        Ok(out)
+        )?)
+    }
+}
+
+const RESERVED_PRIMARY_SLOTS: &[&str] =
+    &["transformer", "model", "primary", "vae", "unet"];
+
+fn populate_bound_slots_and_tokenizers(
+    load_weights: &mut strassen_model::WeightSlots,
+    bind: &AppBinding<'_>,
+    active_dit: &Arc<tensorfs::store::Checkpoint>,
+) {
+    // Generic single-loop slot + companion component + tokenizer population (`cl-1499`).
+    // Pass 1: explicit bound slots and non-primary checkpoint components (so explicit
+    // companion checkpoints always override bundled components inside `active_dit`).
+    for bs in bind.active_bound_slots() {
+        let slot_name = bs.name;
+        let leaf = crate::host_binding::slot_leaf_name(slot_name);
+        let slot_comp = bs.component.map(str::to_owned);
+        if !RESERVED_PRIMARY_SLOTS.contains(&slot_name)
+            && load_weights.checkpoint(slot_name).is_none()
+        {
+            load_weights.insert_checkpoint(
+                slot_name,
+                Arc::clone(&bs.checkpoint),
+                slot_comp.clone(),
+            );
+        }
+        if !RESERVED_PRIMARY_SLOTS.contains(&leaf) && load_weights.checkpoint(leaf).is_none() {
+            load_weights.insert_checkpoint(leaf, Arc::clone(&bs.checkpoint), slot_comp);
+        }
+        if !Arc::ptr_eq(&bs.checkpoint, active_dit) {
+            let is_lora_only = crate::lora_slots::checkpoint_is_lora_only(&bs.checkpoint);
+            for comp in bs.checkpoint.header().components() {
+                if !RESERVED_PRIMARY_SLOTS.contains(&comp.name.as_str())
+                    && (!is_lora_only || comp.name != "lora")
+                    && !bind.is_slot_leaf_unbound(&comp.name)
+                    && load_weights.checkpoint(&comp.name).is_none()
+                {
+                    load_weights.insert_checkpoint(
+                        comp.name.clone(),
+                        Arc::clone(&bs.checkpoint),
+                        Some(comp.name.clone()),
+                    );
+                }
+            }
+        }
+    }
+    // Pass 2: bundled non-primary components living inside `active_dit` (e.g. bundled
+    // `audio_vae`, `text_connector`, `connectors`, `vocoder`, `tokenizer_2`), skipping any
+    // component leaf explicitly unbound on this invoke (`bind.is_slot_leaf_unbound`).
+    for comp in active_dit.header().components() {
+        if !RESERVED_PRIMARY_SLOTS.contains(&comp.name.as_str())
+            && !bind.is_slot_leaf_unbound(&comp.name)
+            && load_weights.checkpoint(&comp.name).is_none()
+        {
+            load_weights.insert_checkpoint(
+                comp.name.clone(),
+                Arc::clone(active_dit),
+                Some(comp.name.clone()),
+            );
+        }
+    }
+    // Populate tokenizers in deterministic role priority order (`SlotRole::Primary` ->
+    // `SlotRole::TextEncoder` -> others) rather than lexicographical `BTreeMap` slot-name order.
+    let mut tok_slots: Vec<&crate::host_binding::BoundSlot<'_>> = bind
+        .active_bound_slots()
+        .filter(|bs| bs.tokenizers.is_some())
+        .collect();
+    tok_slots.sort_by_key(|bs| (bs.role.tokenizer_priority(), bs.name));
+    for bs in tok_slots {
+        if let Some(toks) = bs.tokenizers {
+            for (tok_key, tok) in toks {
+                if load_weights
+                    .resource::<strassen::internal::tokenizer::Tokenizer>(tok_key)
+                    .is_none()
+                {
+                    load_weights.insert_resource(tok_key.clone(), Arc::clone(tok));
+                }
+            }
+        }
     }
 }
 
@@ -2714,6 +2741,16 @@ fn convert_entrypoint_output(
 ) -> Result<AppOutputs> {
     if is_follower && emitted_images.is_empty() && emitted_videos.is_empty() {
         return Ok(AppOutputs::FollowerCompleted { peak_vram_bytes });
+    }
+    if !meta.named_image_outputs.is_empty() {
+        if meta.named_image_outputs.len() != emitted_images.len() || !raw_output.is_object() {
+            return Err(Error::Config("image outputs do not match the declared record".into()));
+        }
+        return Ok(AppOutputs::NamedImages {
+            images: meta.named_image_outputs.into_iter().zip(emitted_images).collect(),
+            document: raw_output,
+            peak_vram_bytes,
+        });
     }
     if !emitted_images.is_empty() {
         if meta.single_image_result && emitted_images.len() == 1 {
@@ -2969,13 +3006,12 @@ mod tests {
         prompting: PromptingSpec {
             dialect: "plain",
             edit_first: false,
-            native_rewriter: None,
-            supports_negative: false,
+            ..PromptingSpec::NONE
         },
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[],
+        capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
     };
 
     fn synthetic_package() -> TypedEntrypointPackage {
@@ -3009,20 +3045,21 @@ mod tests {
             HostAuthorSession::open_cpu(Arc::clone(&engine), Arc::new(CheckpointWeightStore::new()))
                 .unwrap();
         let mut harness = LocalRunHarness::new().with_engine(engine);
-        let mut ctx = harness.ctx().unwrap();
-        let out = host_runtime
+        let mut env = harness.env();
+        let outcome = host_runtime
             .invoke_entrypoint(
                 &mut author_host,
                 "synthetic-migrated-alias",
                 "generate",
                 json!({ "prompt": "a red kite", "steps": 6 }),
-                &mut ctx,
+                None,
+                &mut env,
             )
             .expect("pure #[entrypoint] invoke succeeds");
-        let img: Image = serde_json::from_value(out).expect("returns Image handle");
+        let img: Image = serde_json::from_value(outcome.value).expect("returns Image handle");
         assert_eq!((img.width(), img.height()), (8, 8));
-        assert_eq!(ctx.run_meta().extra_doc_fields["steps"], json!(6));
-        assert_eq!(ctx.take_emitted_images().len(), 1);
+        assert_eq!(outcome.meta.extra_doc_fields["steps"], json!(6));
+        assert_eq!(outcome.emitted_images.len(), 1);
     }
 
     #[test]
@@ -3045,7 +3082,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_serves_flux_3_klein_and_reports_unmigrated_models_cleanly() {
+    fn builtin_registry_serves_every_builtin_and_refuses_an_unknown_model_by_name() {
         let host = PluginHost::default_builtin();
         assert!(host.registry().contains("birefnet"));
         assert!(host.registry().contains("_/birefnet"));
@@ -3165,8 +3202,7 @@ mod tests {
             }
         }
 
-        // Unmigrated legacy family refuses loudly with `model_unmigrated`.
-        assert!(host.registry().is_known_unmigrated("sdxl"));
+        // A model without a crate is refused before a run, by its name.
         let meta = HostPrepareMeta {
             application: "sdxl:app",
             variant_name: "sdxl",
@@ -3178,11 +3214,8 @@ mod tests {
         let err = host
             .prepare_request("sdxl", "generate", &json!({"prompt": "hi"}), &meta)
             .err()
-            .expect("unmigrated sdxl must fail cleanly");
-        assert!(
-            err.contains("model_unmigrated"),
-            "expected model_unmigrated refusal, got: {err}"
-        );
+            .expect("sdxl has no crate");
+        assert_eq!(err, "no #[entrypoint] package registered for `sdxl`");
     }
 
     #[test]
@@ -3349,6 +3382,7 @@ mod tests {
                 media_type: "image/png".to_owned(),
                 length: png.len() as u64,
                 order: 0,
+                ..executor_api::InputFile::default()
             },
         );
         host.resolve_prepared_inputs("flux3-klein", &mut call, &inputs)
@@ -3772,23 +3806,14 @@ mod tests {
             variant_name: "qwen3_5:prompt_upsampler",
             primary_checkpoint: Arc::clone(&ck),
             primary_component: Some("prompt_upsampler"),
-            vae_checkpoint: None,
-            vae_explicit: false,
-            text_connector_checkpoint: None,
-            audio_vae_checkpoint: None,
-            vocoder_checkpoint: None,
-            connectors_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            flash_vsr_checkpoint: None,
-            slots: vec![("ask.models.model", Arc::clone(&ck))],
-            slot_components: BTreeMap::from([("ask.models.model", Some("prompt_upsampler"))]),
-            slot_store_paths: BTreeMap::new(),
+            slots: vec![crate::host_binding::BoundSlot::new(
+                "ask.models.model",
+                Arc::clone(&ck),
+                crate::host_binding::SlotRole::Primary,
+                Some("prompt_upsampler"),
+            )],
             unbound_slots: BTreeSet::new(),
             invoke_unbound: &empty_unbound,
-            tokenizer: None,
-            tokenizer_2: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -3807,7 +3832,12 @@ mod tests {
         // Regression check: dropping component (`None`) hits encode-only `text_encoder` and fails!
         let bind_missing_comp = AppBinding {
             primary_component: None,
-            slot_components: BTreeMap::new(),
+            slots: vec![crate::host_binding::BoundSlot::new(
+                "ask.models.model",
+                Arc::clone(&ck),
+                crate::host_binding::SlotRole::Primary,
+                None,
+            )],
             ..bind_with_comp
         };
         let mut uncomp_weights = strassen_model::WeightSlots::new();
@@ -3819,6 +3849,145 @@ mod tests {
         assert!(
             uncomp_err.to_string().contains("encode-only"),
             "unexpected error: {uncomp_err}"
+        );
+    }
+
+    #[test]
+    fn populate_bound_slots_skips_unbound_bundled_components_and_prioritizes_tokenizers_by_role() {
+        use strassen::internal::tokenizer::Tokenizer;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let chunk_ref = store.put_bytes(&[0u8; 64]).unwrap();
+        let mk_tensor = |key: &str| Tensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![4, 8],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: 64,
+            }),
+        };
+        let hdr = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0.36.0", "Transformer"),
+                    config: Config::new(),
+                    tensors: vec![mk_tensor("transformer.weight")],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "vae_encoder".into(),
+                    class: ClassRef::new("diffusers", "0.36.0", "VaeEncoder"),
+                    config: Config::new(),
+                    tensors: vec![mk_tensor("vae_encoder.weight")],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "audio_vae".into(),
+                    class: ClassRef::new("diffusers", "0.36.0", "AudioVae"),
+                    config: Config::new(),
+                    tensors: vec![mk_tensor("audio_vae.weight")],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint(&href).unwrap());
+
+        // Companion slot `"a_companion"` sorts alphabetically BEFORE `"model"` (Primary) and
+        // `"z_te"` (TextEncoder), yet Primary must win `"tokenizer"` and TextEncoder must beat
+        // Companion for `"tokenizer_2"`.
+        let comp_tok = Arc::new(Tokenizer::from_whitespace_vocab(&["comp_only"]));
+        let primary_tok = Arc::new(Tokenizer::from_whitespace_vocab(&["primary_only"]));
+        let te_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["te_second"]));
+        let comp_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["comp_second"]));
+
+        let comp_toks = BTreeMap::from([
+            ("tokenizer".to_owned(), Arc::clone(&comp_tok)),
+            ("tokenizer_2".to_owned(), Arc::clone(&comp_tok2)),
+        ]);
+        let primary_toks = BTreeMap::from([("tokenizer".to_owned(), Arc::clone(&primary_tok))]);
+        let te_toks = BTreeMap::from([("tokenizer_2".to_owned(), Arc::clone(&te_tok2))]);
+
+        let mut comp_slot = crate::host_binding::BoundSlot::new(
+            "a_companion",
+            Arc::clone(&ck),
+            crate::host_binding::SlotRole::Companion,
+            None,
+        );
+        comp_slot.tokenizers = Some(&comp_toks);
+        let mut primary_slot = crate::host_binding::BoundSlot::new(
+            "model",
+            Arc::clone(&ck),
+            crate::host_binding::SlotRole::Primary,
+            Some("transformer"),
+        );
+        primary_slot.tokenizers = Some(&primary_toks);
+        let mut te_slot = crate::host_binding::BoundSlot::new(
+            "z_text_encoder",
+            Arc::clone(&ck),
+            crate::host_binding::SlotRole::TextEncoder,
+            None,
+        );
+        te_slot.tokenizers = Some(&te_toks);
+
+        let empty_unbound = BTreeMap::new();
+        let empty_sources = BTreeMap::new();
+        let bind = AppBinding {
+            family: "test",
+            variant_name: "test",
+            primary_checkpoint: Arc::clone(&ck),
+            primary_component: Some("transformer"),
+            slots: vec![comp_slot, primary_slot, te_slot],
+            unbound_slots: BTreeSet::from(["generate.models.vae_encoder".to_owned()]),
+            invoke_unbound: &empty_unbound,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
+            object_fetcher: None,
+        };
+
+        let mut load_weights = strassen_model::WeightSlots::new();
+        populate_bound_slots_and_tokenizers(&mut load_weights, &bind, &ck);
+
+        // Pass 2 must NOT re-inject explicitly unbound `vae_encoder`, while keeping bound `audio_vae`.
+        assert!(
+            load_weights.checkpoint("vae_encoder").is_none(),
+            "explicitly unbound bundled component `vae_encoder` must not leak into load_weights"
+        );
+        assert!(
+            load_weights.checkpoint("audio_vae").is_some(),
+            "non-unbound bundled component `audio_vae` must still be populated"
+        );
+
+        // Tokenizer selection must follow role priority (`Primary` -> `TextEncoder` -> `Companion`),
+        // NOT alphabetical slot order (`a_companion` < `model` < `z_text_encoder`).
+        let selected_tok = load_weights
+            .resource::<Tokenizer>("tokenizer")
+            .expect("primary tokenizer selected");
+        assert!(
+            Arc::ptr_eq(&selected_tok, &primary_tok),
+            "SlotRole::Primary tokenizer must beat lexicographically earlier Companion slot"
+        );
+        let selected_tok2 = load_weights
+            .resource::<Tokenizer>("tokenizer_2")
+            .expect("tokenizer_2 selected");
+        assert!(
+            Arc::ptr_eq(&selected_tok2, &te_tok2),
+            "SlotRole::TextEncoder tokenizer_2 must beat lexicographically earlier Companion slot"
         );
     }
 }

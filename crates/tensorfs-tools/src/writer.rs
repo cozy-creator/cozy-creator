@@ -898,7 +898,8 @@ impl Writer {
         self.finalize_header(header)
     }
 
-    fn finalize_header(&mut self, header: Header) -> Result<ObjectRef> {
+    fn finalize_header(&mut self, mut header: Header) -> Result<ObjectRef> {
+        header.forget_paths();
         if let Dest::Upload { store, upload } = &self.dest {
             for object in header.objects() {
                 if store.reuse(object)? {

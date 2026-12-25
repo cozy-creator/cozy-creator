@@ -640,8 +640,8 @@ fn m1_qwen3_chat_64_tokens_crossing_256_cell_boundary_zero_rerecords() {
         "expected exactly 3 structural recordings (prefill, decode@256, decode@512), got {stats:?}"
     );
     assert_eq!(
-        stats.graph_reuses, 61,
-        "expected 61 warm graph reuses across 63 decode forwards, got {stats:?}"
+        stats.graph_reuses, 62,
+        "decode@256 is recorded before the prompt is read, decode@512 on its way: {stats:?}"
     );
     assert_eq!(
         stats.kv_grows, 1,
@@ -895,7 +895,7 @@ fn m1_stop_string_holdback_greedy_penalties_grammar_and_sampling() {
                     &qwen3::MODEL,
                     &GenerateOptions {
                         max_tokens: 2,
-                        grammar: Some(Grammar::JsonSchema(
+                        grammar: Some(Grammar::json_schema(
                             r#"{"type":"object","required":["ok"]}"#.to_owned(),
                         )),
                         ..GenerateOptions::default()
@@ -1021,7 +1021,7 @@ fn m1_prefix_cache_full_hit_dropped_thinking_miss_and_fork_cow_isolation() {
                 Turn::Assistant(&a1),
                 Turn::Tool {
                     id: "t1",
-                    content: "ok",
+                    content: &[UserPart::Text("ok")],
                 },
             ];
             let p1 = req.template(
@@ -1854,10 +1854,10 @@ fn host_author_session_auto_mounts_native_qwen3_cozytensors_and_encodes_on_devic
         .unwrap();
 
     let engine = Arc::clone(&harness.engine);
-    let mut ctx = harness.ctx().unwrap();
+    let mut env = harness.env();
     let mut host = HostAuthorSession::open_cpu(engine, Arc::clone(&ws)).unwrap();
     let mounted = host
-        .try_mount_native_text_encoder_from_ctx(&ctx, "text_encoder")
+        .try_mount_native_text_encoder_from_env(&env, "text_encoder")
         .unwrap();
     assert!(mounted.is_some());
     assert!(host.has_native_text_encoder("text_encoder"));
@@ -1865,7 +1865,7 @@ fn host_author_session_auto_mounts_native_qwen3_cozytensors_and_encodes_on_devic
     assert!(ws.contains("text_encoder", "blk.0.attn_q.weight"));
 
     let (backend_id, shape, vals) = host
-        .run_request(&mut ctx, 1, |req| {
+        .run_request(&mut env, 1, |req| {
             Box::pin(async move {
                 let enc = req
                     .encode_text(

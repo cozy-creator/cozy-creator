@@ -28,7 +28,7 @@ an `edited-*` side copy. The retained version's media and timeline stay in `file
 |---|---|
 | `crdt_document(id, format, snapshot, heads)` | The complete native Automerge snapshot and causal heads; logical schema 1 |
 | `crdt_changes(hash, seq, actor, bytes)` | Original immutable native changes, keyed by native change hash |
-| `meta(key, value)` | `seq`: the revision, one more per committed transaction; `format`: 1; `id` and `name`, the project's identity (cl-819); `board`: the board its last render ended on, and whose (a copy's or another Calcifer's isn't shown); `rows_at`: the document's heads and stream length the rows were written at, and their digest; `conflicts`: the document's concurrent alternatives |
+| `meta(key, value)` | `seq`: the revision, one more per committed transaction; `format`: 1; `id` and `name`, the project's identity (cl-819); `board`: the board its last render ended on, and whose (a copy's or another Calcifer's isn't shown); `rows_at`: the document's heads and stream length the rows were written at, and their digest; `conflicts`: the document's concurrent alternatives; `walk_unread`: a saved `walk` that couldn't be read, as it was, and whose it was (cl-1544) |
 | `head(key, value)` | A top-level section other than `assets` (`defaults`), as JSON |
 | `boxes(key, name, ord, id)` | One box: its name key, its name as written, its place in the list, its permanent id |
 | `fields(box, ord, field, value)` | One field of a box, as JSON (`tool`, `approved`, `description`, `models`, `lora`, every input) |
@@ -39,7 +39,7 @@ an `edited-*` side copy. The retained version's media and timeline stay in `file
 | `run_files(run, function, output, sha256)` | What a `cozy run` left in the project |
 | `facts(kind, name, value)` | A package's tags (`reserved`) and what a tool makes (`makes`), as last read |
 | `walk(id, record)` | What the render owes: its asks, pending runs, renames, numbers, and the folder and Calcifer it is bound to |
-| `asked(digest, text)` | The project's boxes as a render asked them (its snapshot, JSON, by sha256), until the render ends |
+| `asked(digest, text)` | The project's boxes as a render asked them (its snapshot, JSON, by sha256), until the render ends; one `walk_unread` names stays |
 | `measured(sha256, record)` | What is measured of a file. Disposable |
 | `request_keys(key, digest, status, content_type, body, at_ms)` | One write's `Idempotency-Key`, its ask's digest and its answer, a day |
 | `ops(id, seq, at_ms, by, words, edits, changes, undone)` | One history entry: undo/redo |
@@ -155,4 +155,5 @@ upgrades or backs up an old `project.yaml`, `project.lock` or `project.canvas.ya
 
 1. Identity is canonical `identity.id` (also projected in `meta`, cl-819): 128 random bits for a new project, the path hash it had for one from before. Calcifer's index
    (`state.db`) maps it to its name and where it last was; a moved folder is the same project, and a copy of one another folder still
-   holds takes a new id when it opens, so its walk's paid work doesn't go on there.
+   holds takes a new id when it opens, so its walk's paid work doesn't go on there. Nor does it in a copy on another computer, which
+   keeps the id: `meta.runs_calcifer` says which Calcifer sent the runs, and the unended ones end in the copy. It is written when the project opens, so a project from an earlier build, copied before its first open in this one, has none, and its unended runs aren't ended elsewhere.

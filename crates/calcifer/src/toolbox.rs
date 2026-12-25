@@ -87,7 +87,7 @@ pub(crate) async fn list(
     vault::project_reply(&api, project.as_deref(), list_tools(&api, asked)).await
 }
 
-/// Every installed tool `GET /v1/tools` lists with nothing asked: those `GET /v1/openai/models` names (xs-209).
+/// Every installed tool `GET /v1/tools` lists with nothing asked: those a project's `openai/models` names (xs-209).
 pub(crate) async fn listed(api: &Arc<Api>) -> Result<Vec<Tool>, Refusal> {
     Ok(list_tools(api, Asked::default()).await?.0.tools)
 }
@@ -124,7 +124,7 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
         .filter(|tool| !seen_packages.contains(&tool.package))
         .collect();
 
-    let mut tools: Vec<Tool> = [tool::edit(), tool::auto_tool("image")]
+    let mut tools: Vec<Tool> = [tool::edit(), tool::auto_tool_unified()]
         .into_iter()
         .chain(built_in)
         .chain(wasm_tools)
@@ -215,8 +215,7 @@ fn entry_matches_kind(
         return true;
     };
     if let Some(fam) = entry.family.as_deref() {
-        let norm = fam.trim().to_ascii_lowercase();
-        if !norm.is_empty() && active_families.contains(&norm) {
+        if active_families.contains(&normalize_family(fam)) {
             return true;
         }
     }
@@ -236,6 +235,20 @@ fn entry_matches_kind(
             _ => false,
         }
     })
+}
+
+pub(crate) fn normalize_family(family: &str) -> String {
+    family.trim().to_ascii_lowercase().replace(['_', ' '], "-")
+}
+
+/// The families whose models and LoRAs a tool takes: those read from its default checkpoints so far (`checkpoints::families`),
+/// what a built-in package declares, and the package's name.
+pub(crate) fn tool_families<'a>(package: &str, read: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut families: BTreeSet<String> = read.map(normalize_family).collect();
+    families.extend(builtins::find(package).and_then(|b| b.checkpoint_family()).map(normalize_family));
+    families.insert(normalize_family(&shown(package.trim())));
+    families.remove("");
+    families
 }
 
 /// Assembles a [`ToolCatalog`] from installed `tools` and cached Hub `entries`, optionally
@@ -263,24 +276,8 @@ pub(crate) fn build_tool_catalog(
 
     let mut active_families: BTreeSet<String> = BTreeSet::new();
     for tool in &filtered_tools {
-        if let Some(fam) = tool.model.as_ref().and_then(|m| m.family.as_deref()) {
-            let norm = fam.trim().to_ascii_lowercase();
-            if !norm.is_empty() {
-                active_families.insert(norm);
-            }
-        }
-        for slot in &tool.models {
-            if let Some(fam) = slot.family.as_deref() {
-                let norm = fam.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    active_families.insert(norm);
-                }
-            }
-        }
-        let pkg = shown(&tool.package).to_ascii_lowercase();
-        if !pkg.is_empty() {
-            active_families.insert(pkg);
-        }
+        let read = tool.model.iter().chain(&tool.models).filter_map(|m| m.family.as_deref());
+        active_families.extend(tool_families(&tool.package, read));
     }
 
     let catalog_tools: Vec<CatalogTool> = filtered_tools
@@ -295,7 +292,8 @@ pub(crate) fn build_tool_catalog(
                 .model
                 .as_ref()
                 .and_then(|m| m.family.clone())
-                .or_else(|| tool.models.iter().find_map(|m| m.family.clone()));
+                .or_else(|| tool.models.iter().find_map(|m| m.family.clone()))
+                .or_else(|| builtins::find(&tool.package)?.checkpoint_family().map(str::to_owned));
             let guide =
                 api::guides::for_tool(&tool.id, family.as_deref(), default_model.as_deref());
             let lineage = guide.map(|g| g.lineage.clone());
@@ -344,6 +342,9 @@ pub(crate) fn build_tool_catalog(
                 package_title: tool.package_title.clone(),
                 makes: api::calcifer::node::kind_of(&tool.makes, Some(&tool.id)).to_owned(),
                 description: tool.description.clone(),
+                role: tool.role,
+                supports_edit: tool.supports_edit,
+                router_priority: tool.router_priority,
                 supports_negative_prompt: tool.fields.iter().any(|f| f.field == "negative_prompt"),
                 default_model,
                 family,
@@ -640,6 +641,7 @@ async fn resolve_install_input(
             ),
         ));
     }
+    crate::packages_store::refuse_removed(&canonical_pkg)?;
     let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
     let reader = api.machines.hubs.reader(&hub)?;
     let release = match asked
@@ -1153,14 +1155,14 @@ mod tests {
         // GET /v1/tools includes cozy/edit + embedded built-in Strassen/LLM tools only.
         let Json(Tools { tools }) = list_tools(&api, Asked::default()).await.unwrap();
         assert!(tools.iter().any(|t| t.id == tool::EDIT));
-        assert!(tools.iter().any(|t| t.id == "flux-2/image"));
+        assert!(tools.iter().any(|t| t.id == "flux.3-klein/image"));
         assert!(tools.iter().any(|t| t.id == "qwen-image-2/image"));
         assert!(tools.iter().any(|t| t.id == "minimax-h3/generate"));
-        assert!(tools.iter().any(|t| t.id == "hidream-o1/generate"));
+        assert!(tools.iter().any(|t| t.id == "minimax-h3-image/generate"));
         assert!(tools.iter().any(|t| t.id == "qwen3/write"));
 
-        // Legacy uninstalled Tier-3 Python packages must NEVER appear in GET /v1/tools.
-        for legacy in ["ideogram-4", "qwen-image", "seedvr2"] {
+        // Legacy uninstalled / deleted packages must NEVER appear in GET /v1/tools.
+        for legacy in ["ideogram-4", "qwen-image", "flux-2", "sdxl"] {
             assert!(
                 !tools.iter().any(|t| t.package == legacy),
                 "uninstalled legacy package {legacy} leaked into GET /v1/tools"
@@ -1210,7 +1212,7 @@ mod tests {
         // Appears in GET /v1/packages/installed and GET /v1/tools.
         let Json(all_installed) = installed_packages(State(api.clone())).await.unwrap();
         assert!(all_installed.packages.iter().any(|p| p.package == "acme/filter"));
-        assert!(all_installed.packages.iter().any(|p| p.package == "_/flux-2" && !p.removable));
+        assert!(all_installed.packages.iter().any(|p| p.package == "_/flux.3-klein" && !p.removable));
 
         let Json(Tools { tools }) = list_tools(&api, Asked::default()).await.unwrap();
         assert!(tools.iter().any(|t| t.id == "acme/filter/apply"));
@@ -1218,14 +1220,14 @@ mod tests {
         // Offline tool_of / read resolve both built-in and installed .wasm tools.
         let resolved_wasm = tool_of(&api, "acme/filter/apply", root.path()).await.unwrap();
         assert_eq!(resolved_wasm.makes, "image");
-        let (makes, name) = read(&api, "flux-2/image", root.path()).await.unwrap();
+        let (makes, name) = read(&api, "flux.3-klein/image", root.path()).await.unwrap();
         assert_eq!(makes, "image");
         assert!(!name.is_empty());
 
         // Built-in uninstall is loudly refused with HTTP 409 Conflict.
         let err = uninstall_package(
             State(api.clone()),
-            AxumPath(("_".to_owned(), "flux-2".to_owned())),
+            AxumPath(("_".to_owned(), "flux.3-klein".to_owned())),
         )
         .await
         .unwrap_err();
@@ -1263,7 +1265,7 @@ mod tests {
         let wasm_meta = json!({
             "url": "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm",
             "sha256": hub_sha,
-            "wit_version": "cozy:plugin@0.2.0"
+            "wit_version": "cozy:package@0.3.0"
         });
 
         // Empty or whitespace caller sha256/wit_version MUST NOT bypass Hub metadata.
@@ -1278,7 +1280,7 @@ mod tests {
         .unwrap();
         assert_eq!(url, "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm");
         assert_eq!(sha.as_deref(), Some(hub_sha.as_str()));
-        assert_eq!(wit.as_deref(), Some("cozy:plugin@0.2.0"));
+        assert_eq!(wit.as_deref(), Some("cozy:package@0.3.0"));
 
         // Matching caller sha256 succeeds.
         let (_, sha, _, _) = resolve_hub_wasm_metadata(
@@ -1371,56 +1373,64 @@ mod tests {
         server.abort();
     }
 
+    /// On a first start, or offline, nothing was read from the Hub yet.
+    #[test]
+    fn every_checkpoint_family_is_taken_by_a_builtin_tool_with_nothing_read() {
+        for family in tensorfs_tools::family::family_names() {
+            assert!(builtins::tools().iter().any(|tool| tool_families(&tool.package, std::iter::empty()).contains(*family)), "{family}");
+        }
+    }
+
     #[test]
     fn build_tool_catalog_filters_by_kind_and_joins_expert_metadata() {
         let mut tools = builtins::tools();
         tools.push(tool::edit());
-        let sdxl_default = tools
+        let klein_default = tools
             .iter()
-            .find(|t| t.id == "sdxl/image")
+            .find(|t| t.id == "flux.3-klein/image")
             .and_then(|t| t.model.as_ref())
             .and_then(|m| m.default.clone())
-            .expect("sdxl/image has a default model");
-        let sdxl_slug = canonical_model_slug(&sdxl_default).expect("valid hub slug");
+            .expect("flux.3-klein/image has a default model");
+        let klein_slug = canonical_model_slug(&klein_default).expect("valid hub slug");
 
-        let sdxl_expert = api::calcifer::hub::ModelExpert {
-            summary: Some("Photorealistic and artistic SDXL base".into()),
-            capabilities: vec!["t2i".into()],
+        let klein_expert = api::calcifer::hub::ModelExpert {
+            summary: Some("Photorealistic and artistic FLUX.3 Klein base".into()),
+            capabilities: vec!["t2i".into(), "edit".into()],
             styles: vec!["photoreal".into()],
             prompting: Some(api::calcifer::hub::ModelExpertPrompting {
                 dialect: Some("natural".into()),
-                rules: Some("Keep prompts crisp for CLIP.".into()),
+                rules: Some("Describe subject, lighting, and camera naturally.".into()),
                 supports_negative_prompt: Some(true),
                 default_negative_prompt: Some("blurry, low quality".into()),
                 avoid: vec!["8k".into()],
             }),
             recommended: Some(api::calcifer::hub::ModelExpertRecommended {
-                cfg: Some(7.0),
-                steps: Some(30),
-                megapixels: Some(1.0),
+                cfg: Some(4.0),
+                steps: Some(16),
+                megapixels: Some(4.0),
                 aspect_ratios: vec!["1:1".into(), "3:4".into()],
             }),
         };
 
         let entries = vec![
             crate::hub::models::CatalogModelEntry {
-                model: shown(&sdxl_slug),
+                model: shown(&klein_slug),
                 role: Some("model".into()),
-                family: Some("sdxl".into()),
-                tags: vec!["sdxl".into()],
+                family: Some("flux-3-klein".into()),
+                tags: vec!["flux-3-klein".into()],
                 triggers: vec![],
                 strength: None,
-                expert: Some(sdxl_expert.clone()),
+                expert: Some(klein_expert.clone()),
             },
             crate::hub::models::CatalogModelEntry {
-                model: "crody/nova-anime-xl".into(),
+                model: "studio/anime-klein".into(),
                 role: Some("model".into()),
-                family: Some("sdxl".into()),
-                tags: vec!["anime".into(), "dialect-illustrious".into()],
+                family: Some("flux-3-klein".into()),
+                tags: vec!["anime".into()],
                 triggers: vec![],
                 strength: None,
                 expert: Some(api::calcifer::hub::ModelExpert {
-                    summary: Some("Cel-shaded anime SDXL checkpoint".into()),
+                    summary: Some("Cel-shaded anime FLUX.3 Klein checkpoint".into()),
                     capabilities: vec!["t2i".into()],
                     styles: vec!["anime".into()],
                     ..Default::default()
@@ -1442,7 +1452,7 @@ mod tests {
             crate::hub::models::CatalogModelEntry {
                 model: "studio/ink-lora".into(),
                 role: Some("lora".into()),
-                family: Some("sdxl".into()),
+                family: Some("flux-3-klein".into()),
                 tags: vec!["ink".into()],
                 triggers: vec!["ink_lines".into()],
                 strength: Some(0.8),
@@ -1456,26 +1466,25 @@ mod tests {
 
         // Full catalog includes all kinds, checkpoints, and LoRAs.
         let full = build_tool_catalog(&tools, &entries, None);
-        assert!(full.tools.iter().any(|t| t.id == "sdxl/image"));
+        assert!(full.tools.iter().any(|t| t.id == "flux.3-klein/image"));
         assert!(full.tools.iter().any(|t| t.id == "minimax-h3/generate"));
         assert_eq!(full.checkpoints.len(), 3);
         assert_eq!(full.loras.len(), 1);
 
-        // Expert metadata is joined onto sdxl/image via its default checkpoint ref.
-        let sdxl_tool = full.tools.iter().find(|t| t.id == "sdxl/image").unwrap();
-        assert!(sdxl_tool.supports_negative_prompt);
-        assert_eq!(sdxl_tool.lineage.as_deref(), Some("sdxl:base"));
-        assert_eq!(sdxl_tool.expert.as_ref(), Some(&sdxl_expert));
-        assert!(!sdxl_tool.slots.is_empty());
-        assert!(!sdxl_tool.fields.is_empty());
-        let nova = full
+        // Expert metadata is joined onto flux.3-klein/image via its default checkpoint ref.
+        let klein_tool = full.tools.iter().find(|t| t.id == "flux.3-klein/image").unwrap();
+        assert_eq!(klein_tool.lineage.as_deref(), Some("flux-3-klein"));
+        assert_eq!(klein_tool.expert.as_ref(), Some(&klein_expert));
+        assert!(!klein_tool.slots.is_empty());
+        assert!(!klein_tool.fields.is_empty());
+        let anime = full
             .checkpoints
             .iter()
-            .find(|c| c.model == "crody/nova-anime-xl")
+            .find(|c| c.model == "studio/anime-klein")
             .unwrap();
-        assert_eq!(nova.lineage.as_deref(), Some("sdxl:illustrious"));
+        assert_eq!(anime.lineage.as_deref(), Some("flux-3-klein"));
 
-        // Filtering by `kind = Some("image")` keeps image tools and SDXL checkpoints/LoRAs,
+        // Filtering by `kind = Some("image")` keeps image tools and FLUX.3 Klein checkpoints/LoRAs,
         // and excludes video tools and video-only checkpoints.
         let images = build_tool_catalog(&tools, &entries, Some("image"));
         assert!(images.tools.iter().all(|t| t.makes == "image"));
@@ -1484,7 +1493,7 @@ mod tests {
             images
                 .checkpoints
                 .iter()
-                .any(|c| c.model == "crody/nova-anime-xl")
+                .any(|c| c.model == "studio/anime-klein")
         );
         assert!(
             !images

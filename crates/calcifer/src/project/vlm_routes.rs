@@ -154,7 +154,7 @@ pub(super) fn collect_rewrite_context(
     stand: &[format::Standing],
     prompt: &str,
     include_images: bool,
-) -> (Vec<RouteMention>, Vec<(String, PathBuf)>) {
+) -> Result<(Vec<RouteMention>, Vec<(String, PathBuf)>), Error> {
     let (mentions, image_targets, _image_slots) = collect_context_from_prompts(
         folder,
         doc,
@@ -164,8 +164,8 @@ pub(super) fn collect_rewrite_context(
         &[prompt],
         &[],
         include_images,
-    );
-    (mentions, image_targets)
+    )?;
+    Ok((mentions, image_targets))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,17 +178,18 @@ pub(super) fn collect_context_from_prompts(
     prompts: &[&str],
     tags: &[String],
     include_images: bool,
-) -> (
+) -> Result<(
     Vec<RouteMention>,
     Vec<(String, PathBuf)>,
     BTreeMap<String, usize>,
-) {
+), Error> {
     let mut mentions: Vec<RouteMention> = Vec::new();
     let mut image_targets: Vec<(String, PathBuf)> = Vec::new();
     let mut edit_image_pos: Option<usize> = None;
     let mut seen_mentions: HashMap<(String, String), usize> = HashMap::new();
     let mut image_key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
     let mut slot_image_to_idx: HashMap<(String, String), usize> = HashMap::new();
+    let mut characters = HashMap::new();
 
     for prompt in prompts {
         for inner in graph::mentions(prompt) {
@@ -223,8 +224,56 @@ pub(super) fn collect_context_from_prompts(
             } else {
                 doc.find(parsed.name)
                     .or_else(|| doc.dotted_box(parsed.name))
+            };
+            if let Some(j) = found_idx
+                && doc.assets[j].character().is_some()
+            {
+                let asset = &doc.assets[j];
+                let invalid = |why: &str| Error::new(
+                    Kind::Validation, "character_reference", format!("<{inner}>: {why}."),
+                );
+                let selected = asset.character_reference(&parsed, lock).map_err(invalid)?;
+                if let Some(previous) = characters.insert(j, selected.look) {
+                    if previous != selected.look {
+                        return Err(invalid("two Looks for the same Character require separate shots"));
+                    }
+                    continue;
+                }
+                let key = parsed.spelled(&asset.name);
+                mentions.push(RouteMention {
+                    key: key.clone(),
+                    role: role.clone(),
+                    kind: "image".into(),
+                    asset_type: Some("character".into()),
+                    description: (!selected.description.is_empty()).then_some(selected.description),
+                });
+                if include_images {
+                    let mut add = |key: &str, digest: String| -> Result<(), Error> {
+                        let path = lock.files.get(&digest).and_then(|file| folder.path(&file.path))
+                            .ok_or_else(|| invalid("invalid sheet path"))?;
+                        image_key_to_idx.insert(binder::canonical_media_key(key), image_targets.len());
+                        image_targets.push((digest, path));
+                        Ok(())
+                    };
+                    let separate_body = selected.face != selected.body;
+                    add(&key, selected.face)?;
+                    if separate_body {
+                        let body_key = format!("@{key} body");
+                        add(&body_key, selected.body)?;
+                        // CLI reports one authored mention. Auto labels every
+                        // image position, including the second view of one actor.
+                        if own_asset.is_none() {
+                            mentions.push(RouteMention {
+                                key: body_key, role, kind: "image".into(),
+                                asset_type: Some("character".into()),
+                                description: Some("Clothing and build of the person in the previous image.".into()),
+                            });
+                        }
+                    }
+                }
+                continue;
             }
-            .filter(|&j| {
+            let found_idx = found_idx.filter(|&j| {
                 parsed
                     .version
                     .is_none_or(|number| doc.live_version_files(j, number, lock).is_some())
@@ -328,7 +377,7 @@ pub(super) fn collect_context_from_prompts(
         }
     }
 
-    (mentions, image_targets, image_key_to_idx)
+    Ok((mentions, image_targets, image_key_to_idx))
 }
 
 /// Builds `(system_prompt, user_prompt)` for per-asset VLM auto-captioning (`#4408` Phase 3).
@@ -478,9 +527,12 @@ struct EnhanceAssetRequest {
     /// True for background blur/idle pre-enhancement (Speculative priority, never rents a GPU).
     #[serde(default)]
     speculative: bool,
-    /// Bypass cache and overwrite manual edits when explicitly refreshing.
+    /// Asked for by Refresh: written again whatever is saved.
     #[serde(default)]
     force: bool,
+    /// The machines it may use. None named: Calcifer picks.
+    #[serde(default)]
+    on: Vec<::api::calcifer::On>,
 }
 
 fn resolve_tool_interface(
@@ -510,14 +562,13 @@ fn resolve_tool_interface(
 }
 
 /// Atomically persists an enhanced prompt into project CRDT state under `enhanced[model_key]`,
-/// guarding against overwriting newer prompt edits (`expected_basis`) or manual user edits.
+/// guarding against overwriting newer prompt edits (`expected_basis`).
 pub(super) fn persist_enhanced_prompt(
     folder: &folder::Folder,
     canonical_name: &str,
     model_key: &str,
     expected_basis: Option<&str>,
     entry: format::EnhancedPrompt,
-    overwrite_manual: bool,
 ) -> Result<bool, Error> {
     if model_key.trim().is_empty() {
         return Ok(false);
@@ -538,13 +589,6 @@ pub(super) fn persist_enhanced_prompt(
             return Ok(false);
         }
         let mut map = doc.assets[idx].enhanced.clone();
-        if !overwrite_manual
-            && map
-                .get(&key_owned)
-                .is_some_and(|cur| cur.manual == Some(true) && cur.basis == entry.basis)
-        {
-            return Ok(false);
-        }
         map.insert(key_owned, entry);
         folder.edit(|written| {
             written
@@ -634,8 +678,7 @@ pub(super) async fn enhance_asset(
 
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
-            && (existing.manual == Some(true)
-                || existing.rewriter.as_deref() == Some(mode.as_str()))
+            && existing.rewriter.as_deref() == Some(mode.as_str())
         {
             return Ok(Json(json!({
                 "status": "cached",
@@ -643,7 +686,6 @@ pub(super) async fn enhance_asset(
                 "prompt": existing.prompt_non_empty().unwrap_or_default(),
                 "rewriter": existing.rewriter,
                 "rewriter_label": existing.rewriter_label,
-                "manual": existing.manual == Some(true),
                 "reused": true,
                 "timing_ms": 0,
             })));
@@ -724,7 +766,7 @@ pub(super) async fn enhance_asset(
                 canonical: &canonical,
                 mode,
                 project_id: Some(&project.id),
-                on: Vec::new(),
+                on: asked.on,
                 hub,
                 agreed: None,
                 speculative: asked.speculative,
@@ -752,7 +794,6 @@ pub(super) async fn enhance_asset(
                     &model_key,
                     current_basis.as_deref(),
                     entry,
-                    asked.force,
                 );
             }
             Ok(Json(json!({
@@ -975,7 +1016,7 @@ mod tests {
             &stand,
             "Change <edit:hero>'s cloak beside <coast> and <uncreated>",
             true,
-        );
+        ).unwrap();
         assert_eq!(mentions.len(), 3);
         assert_eq!(mentions[0].key, "hero");
         assert_eq!(mentions[0].role, "edit");
@@ -1001,7 +1042,7 @@ mod tests {
             &stand,
             "<hero> runs along <coast>",
             true,
-        );
+        ).unwrap();
         assert_eq!(images_ref[0].0, hero_sha);
         assert_eq!(images_ref[1].0, coast_sha);
 
@@ -1012,7 +1053,7 @@ mod tests {
             &stand,
             "Cut from <clip:0-48> into <clip:48-96> and repeat <clip:0-48>",
             false,
-        );
+        ).unwrap();
         assert_eq!(span_mentions.len(), 2);
         assert_eq!(span_mentions[0].key, "clip:0-48");
         assert_eq!(span_mentions[1].key, "clip:48-96");
@@ -1024,7 +1065,7 @@ mod tests {
             &stand,
             "Place <hero> on <edit:coast>",
             true,
-        );
+        ).unwrap();
         assert_eq!(images_promoted.len(), 2);
         assert_eq!(images_promoted[0].0, coast_sha);
         assert_eq!(images_promoted[1].0, hero_sha);
@@ -1036,7 +1077,7 @@ mod tests {
             &stand,
             "Beside <coast>, use <hero> and repaint <edit:hero>'s cloak",
             true,
-        );
+        ).unwrap();
         assert_eq!(same_asset_mentions.len(), 2);
         assert_eq!(same_asset_mentions[0].key, "coast");
         assert_eq!(same_asset_mentions[0].role, "reference");
@@ -1053,7 +1094,7 @@ mod tests {
             &stand,
             "<hero> stands on <coast>; darken the sky in <edit:coast>",
             true,
-        );
+        ).unwrap();
         assert_eq!(same_uncleaned_mentions.len(), 2);
         assert_eq!(same_uncleaned_mentions[1].key, "coast");
         assert_eq!(same_uncleaned_mentions[1].role, "edit");
@@ -1115,7 +1156,7 @@ mod tests {
             &stand,
             "Show <hero.1> <hero.2> <hero.3> <hero.4> <hero.5> <hero.6> at the beach.",
             true,
-        );
+        ).unwrap();
         assert_eq!(mentions.len(), 6);
         assert_eq!(images.len(), 6, "5th and 6th reference images must not be dropped");
         let got_shas: Vec<String> = images.into_iter().map(|(sha, _)| sha).collect();
@@ -1200,7 +1241,7 @@ mod tests {
             &["Combine <hero> and <hero_copy> beside <cat>"],
             &[],
             true,
-        );
+        ).unwrap();
         assert_eq!(mentions.len(), 3);
         assert_eq!(images.len(), 3);
         assert_eq!(slots.get("hero"), Some(&0));
@@ -1216,7 +1257,7 @@ mod tests {
             &["Compare <hero> with <hero.1> next to <cat>"],
             &[],
             true,
-        );
+        ).unwrap();
         assert_eq!(v_images.len(), 3);
         assert_eq!(v_slots.get("hero"), Some(&0));
         assert_eq!(v_slots.get("hero.1"), Some(&1));
@@ -1231,7 +1272,7 @@ mod tests {
             &["Show <hero> beside <cat> and zoom on <hero>"],
             &[],
             true,
-        );
+        ).unwrap();
         assert_eq!(r_images.len(), 2);
         assert_eq!(r_slots.get("hero"), Some(&0));
         assert_eq!(r_slots.get("cat"), Some(&1));
@@ -1245,7 +1286,7 @@ mod tests {
             &["Put <hero> onto <edit:hero_copy> beside <cat>"],
             &[],
             true,
-        );
+        ).unwrap();
         assert_eq!(e_images.len(), 3);
         assert_eq!(e_slots.get("hero copy"), Some(&0));
         assert_eq!(e_slots.get("hero"), Some(&1));

@@ -12,23 +12,19 @@ use sha2::{Digest as _, Sha256};
 use crate::artifact::ScopedArtifact;
 use crate::error::CozyError;
 
-/// Canonical WIT workflow contract version (`cozy:workflow@0.2.0`).
-pub const WIT_WORKFLOW_CONTRACT: &str = "cozy:workflow@0.2.0";
+/// Canonical WIT package contract version (`cozy:package@0.3.0`).
+pub const WIT_PACKAGE_CONTRACT: &str = "cozy:package@0.3.0";
 /// Canonical WIT media operations contract version (`cozy:media@0.2.0`).
 pub const WIT_MEDIA_CONTRACT: &str = "cozy:media@0.2.0";
-/// Canonical WIT plugin contract version (`cozy:plugin@0.2.0`).
-pub const WIT_PLUGIN_CONTRACT: &str = "cozy:plugin@0.2.0";
 
-/// Maximum permitted `.wasm` workflow binary size (32 MiB decoded).
-pub const MAX_WORKFLOW_WASM_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum permitted `.wasm` package binary size (32 MiB decoded).
+pub const MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
 /// Standard WebAssembly binary magic header (`\0asm`).
 pub const WASM_MAGIC: &[u8; 4] = b"\0asm";
-/// Prefix marking a local file already staged on Calcifer for `/v1/workflows`.
-pub const STAGED_INPUT_PREFIX: &str = "staged:";
 /// Internal JSON sentinel marking a local filesystem path to upload before native run submission.
 pub(crate) const LOCAL_FILE_SENTINEL_KEY: &str = "__cozy_local_file";
 
-/// Structured log severity matching `cozy:workflow/host@0.2.0.log-level`.
+/// Structured log severity matching `cozy:package/host@0.3.0.log-level`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
@@ -411,7 +407,7 @@ impl CallSpec {
         Ok(Self::new(target, input))
     }
 
-    /// Attach an actor-scoped memoization key to this call.
+    /// Keep this call's result under `key`: the same call with it again (target and input) is answered from there.
     pub fn with_memo_key(mut self, key: impl Into<String>) -> Self {
         self.memo_key = Some(key.into());
         self
@@ -434,7 +430,7 @@ pub trait ModelRequest: Serialize {
     }
 }
 
-/// Request to a local Cozy LLM/VLM model matching `cozy:workflow/host@0.2.0.llm-request`.
+/// Request to a local Cozy LLM/VLM model matching `cozy:package/host@0.3.0.llm-request`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LlmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,181 +506,88 @@ pub struct LlmResponse {
     pub finish_reason: Option<String>,
 }
 
-/// Prompt rewrite request matching `cozy:workflow/host@0.2.0.rewrite-request` and
-/// `POST /v1/projects/{id}/rewrite`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RewriteRequest {
-    pub prompt: String,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dialect: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub style: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aspect_ratio: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
-}
-
-impl RewriteRequest {
-    /// Construct a prompt rewrite request targeting `model` (e.g. `"flux.3-klein/image"`).
-    pub fn new(prompt: impl Into<String>, model: impl Into<String>) -> Self {
-        Self {
-            prompt: prompt.into(),
-            model: model.into(),
-            ..Self::default()
-        }
-    }
-
-    pub fn with_dialect(mut self, dialect: impl Into<String>) -> Self {
-        self.dialect = Some(dialect.into());
-        self
-    }
-
-    pub fn with_style(mut self, style: impl Into<String>) -> Self {
-        self.style = Some(style.into());
-        self
-    }
-
-    pub fn with_aspect_ratio(mut self, aspect_ratio: impl Into<String>) -> Self {
-        self.aspect_ratio = Some(aspect_ratio.into());
-        self
-    }
-
-    pub fn with_mode(mut self, mode: impl Into<String>) -> Self {
-        self.mode = Some(mode.into());
-        self
-    }
-}
-
-/// Rewritten prompt response matching `cozy:workflow/host@0.2.0.rewrite-response`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RewriteResponse {
-    pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub negative_prompt: Option<String>,
-    pub model: String,
-}
-
-/// Wire request body for `POST /v1/workflows`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowRequest {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub name: String,
-    pub wasm_base64: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wasm_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub params: BTreeMap<String, Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub inputs: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_s: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
-}
-
-/// Lifecycle state of a detached `.wasm` workflow.
+/// Lifecycle state of a unified Cozy run on `/v1/runs`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkflowStatus {
+pub enum RunStatus {
     #[default]
-    Running,
-    Succeeded,
+    Queued,
+    InProgress,
+    Completed,
     Failed,
     Canceled,
     #[serde(other)]
     Unknown,
 }
 
-impl WorkflowStatus {
+impl RunStatus {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Canceled)
+        matches!(self, Self::Completed | Self::Failed | Self::Canceled)
     }
 }
 
-/// One named output emitted by a detached `.wasm` workflow.
+/// One output item returned by a Cozy run (`/v1/runs`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowOutput {
+pub struct RunOutput {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
     pub name: String,
-    pub artifact_ref: String,
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
-/// Snapshot of a detached `.wasm` workflow (`POST`/`GET`/`DELETE /v1/workflows[/{id}]`).
+/// Snapshot of a unified Cozy run (`POST`/`GET /v1/runs[/{id}]`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowState {
+pub struct RunState {
     pub id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub name: String,
-    pub status: WorkflowStatus,
-    pub wasm_sha256: String,
-    pub started_at_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_message: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<WorkflowOutput>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub child_runs: Vec<String>,
-    #[serde(default)]
-    pub fuel_consumed: u64,
+    pub target: String,
+    pub status: RunStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<RunOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Value>,
 }
 
-/// Response for `GET /v1/workflows`.
+/// Response for `GET /v1/runs`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowList {
+pub struct RunList {
     #[serde(default)]
-    pub workflows: Vec<WorkflowState>,
+    pub runs: Vec<RunState>,
 }
 
-/// One RAM-only SSE event emitted by `GET /v1/workflows/{id}` (`Accept: text/event-stream`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowEvent {
-    pub seq: u64,
-    pub at_ms: i64,
-    #[serde(flatten)]
-    pub kind: WorkflowEventKind,
-}
-
-/// Payload variants of [`WorkflowEvent`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum WorkflowEventKind {
-    Status {
-        state: WorkflowState,
-    },
-    Log {
-        level: String,
-        message: String,
-    },
-    Progress {
-        stage: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fraction: Option<f32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-    Step {
-        target: String,
-        run_id: String,
-        status: String,
-    },
-    Output {
-        name: String,
-        artifact_ref: String,
-    },
-    Done {
-        state: WorkflowState,
-    },
+/// One SSE event emitted by `GET /v1/runs/{id}/events`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunEvent {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<RunOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
 }
 
 /// Validate `.wasm` binary bytes (`\0asm` magic + 32 MiB cap), returning lowercase SHA-256 hex.
@@ -692,23 +595,23 @@ pub fn validate_wasm_bytes(bytes: &[u8]) -> Result<String, CozyError> {
     if bytes.len() < 8 {
         return Err(CozyError::validation(
             "wasm_module_invalid",
-            "workflow payload is smaller than the 8-byte WebAssembly header; only compiled .wasm modules are accepted",
+            "package payload is smaller than the 8-byte WebAssembly header; only compiled .wasm modules are accepted",
         ));
     }
-    if bytes.len() > MAX_WORKFLOW_WASM_BYTES {
+    if bytes.len() > MAX_WASM_MODULE_BYTES {
         return Err(CozyError::validation(
             "wasm_module_invalid",
             format!(
-                "workflow .wasm size {} bytes exceeds {} MiB limit",
+                "package .wasm size {} bytes exceeds {} MiB limit",
                 bytes.len(),
-                MAX_WORKFLOW_WASM_BYTES / (1024 * 1024),
+                MAX_WASM_MODULE_BYTES / (1024 * 1024),
             ),
         ));
     }
     if &bytes[..4] != WASM_MAGIC {
         return Err(CozyError::validation(
             "wasm_module_invalid",
-            "missing WebAssembly magic header (\\0asm): only compiled sandboxed .wasm workflows are accepted",
+            "missing WebAssembly magic header (\\0asm): only compiled sandboxed .wasm packages are accepted",
         ));
     }
     Ok(hex::encode(Sha256::digest(bytes)))

@@ -11,7 +11,7 @@
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cozy_model_catalog::models::minimax_h3::{
     EditInput, Fl2vaSegmentInput, GenerateInput, Ref2vaSegmentInput, RegenerateShotInput,
@@ -19,23 +19,22 @@ use cozy_model_catalog::models::minimax_h3::{
 };
 use cozy_model_catalog::models::orbit::OrbitInput;
 use cozy_plugin_spec::{AspectRatio, MediaKind, PromptReference, StagedMedia};
-use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
-use strassen::{DenoiseGeometry, Error, Result, SmArch};
+use strassen::adapter::{AttentionBackend, InferenceProfile, SparseAttentionSchedule};
+use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
 use strassen_media::mux::Mp4Reader;
 use strassen_model::{
-    EntrypointPrepareHints, ModelError, Result as ModelResult, TextEncodeVideoClip,
-    parse_positive_canvas_pair, parse_quality_profile, resolve_attention_policy_with_override,
-    validate_time_range,
+    EntrypointPrepareHints, ModelError, Result as ModelResult, parse_positive_canvas_pair,
+    parse_quality_profile, validate_time_range,
 };
 use tensorfs::sha256::hex_digest;
 
-use crate::continuation::{Carry, RETAKE_PREFIX_FRAMES};
+use crate::continuation::{AVContext, Carry, RETAKE_PREFIX_FRAMES};
 use crate::orbit::{
     ORBIT_GENERATED_FRAMES, ORBIT_LOOP_FRAMES, ORBIT_LORA_REF, OrbitLoopMode,
     OrbitOrchestrationPlan, orbit_metadata_json, plan_orbit_turn,
 };
-use crate::plates::{H3AdapterKind, PlateMode, inject_plate_trigger};
+use crate::plates::{PlateMode, inject_plate_trigger};
 use crate::ref2va::{RefKind, validate_reference_policy, within_ratio};
 use crate::regenerate::{H3_REGENERATE_STARTS, RegeneratePreset, RegenerateResolution};
 use crate::story::{self as h3_story, SegmentCallOptions, StoryReference, StoryReferenceKind};
@@ -45,6 +44,54 @@ use crate::{
     H3_MIN_DURATION_S, H3_MIN_FRAMES, MinimaxH3Variant, align_num_frames,
     audio_latent_num_frames, frames_for_duration, resolve_canvas_size, video_latent_num_frames,
 };
+
+/// MiniMax-H3 blocks that always run dense (never sparse Sol).
+pub const H3_DENSE_LAYERS: &[usize] = &[0, 1];
+
+/// Canonical MiniMax-H3 Turbo Sol sparse schedule (`4+4` Fast / `2+6` Aggressive).
+pub const fn h3_turbo_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
+    let dense_first_steps = match profile {
+        InferenceProfile::Aggressive => 2,
+        _ => 4,
+    };
+    SparseAttentionSchedule {
+        dense_first_steps,
+        dense_last_steps: 0,
+        tau_x100: 100,
+        dense_layers: H3_DENSE_LAYERS,
+        outlier_layers: &[],
+    }
+}
+
+/// Canonical MiniMax-H3 Regular Sol sparse schedule (`10+20` Fast / `6+24` Aggressive).
+pub const fn h3_regular_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
+    let dense_first_steps = match profile {
+        InferenceProfile::Aggressive => 6,
+        _ => 10,
+    };
+    SparseAttentionSchedule {
+        dense_first_steps,
+        dense_last_steps: 0,
+        tau_x100: 100,
+        dense_layers: H3_DENSE_LAYERS,
+        outlier_layers: &[],
+    }
+}
+
+/// Canonical MiniMax-H3 Regenerate-2K Sol sparse schedule (`1+rest` Fast / `0+all tau=1.75` Aggressive).
+pub const fn h3_regenerate_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
+    let (dense_first_steps, tau_x100) = match profile {
+        InferenceProfile::Aggressive => (0, 175),
+        _ => (1, 100),
+    };
+    SparseAttentionSchedule {
+        dense_first_steps,
+        dense_last_steps: 0,
+        tau_x100,
+        dense_layers: H3_DENSE_LAYERS,
+        outlier_layers: &[],
+    }
+}
 
 pub const H3_DEFAULT_DURATION_S: u32 = 5;
 pub const H3_DEFAULT_FULL_STEPS: usize = 30;
@@ -71,14 +118,6 @@ pub enum MediaSource {
         height: u32,
         rgb: Vec<u8>,
     },
-    InlineVideo {
-        width: u32,
-        height: u32,
-        rgb_frames: Vec<u8>,
-        num_frames: usize,
-        fps: f64,
-        audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
-    },
     InlineAudio {
         left: Vec<f32>,
         right: Vec<f32>,
@@ -98,6 +137,10 @@ impl MediaSource {
         }
     }
 
+    pub fn from_opt_staged(field: &str, media: Option<&StagedMedia>) -> Option<Self> {
+        media.map(|m| Self::from_staged_media(field, m))
+    }
+
     pub fn probe_image_dimensions(&self) -> Option<(u32, u32)> {
         match self {
             Self::InlineRgb { width, height, .. } => {
@@ -111,9 +154,6 @@ impl MediaSource {
 
     pub fn probe_video_dimensions(&self) -> Option<(u32, u32)> {
         match self {
-            Self::InlineVideo { width, height, .. } => {
-                (*width > 0 && *height > 0).then_some((*width, *height))
-            }
             Self::Staged(path) => Mp4Reader::probe(path)
                 .ok()
                 .and_then(|p| (p.width > 0 && p.height > 0).then_some((p.width, p.height))),
@@ -121,27 +161,17 @@ impl MediaSource {
         }
     }
 
-    /// Probe video total frame count on H3's 24 fps presentation clock.
-    pub fn probe_video_24fps_frame_count(&self) -> Option<(usize, bool)> {
-        match self {
-            Self::InlineVideo {
-                num_frames, fps, ..
-            } => resample_frame_count_at_fps(*num_frames, *fps, H3_FPS),
-            Self::Staged(path) => Mp4Reader::probe(path).ok()?.frame_count_at_fps(H3_FPS),
-            _ => None,
-        }
+    /// A video's frames and its frame rate.
+    fn video_frames(&self) -> Option<(usize, f64)> {
+        let Self::Staged(path) = self else { return None };
+        let frames = Mp4Reader::video_frame_times(path).ok()?.len();
+        Some((frames, Mp4Reader::probe(path).ok()?.fps())).filter(|(frames, fps)| *frames > 0 && *fps > 0.0)
     }
 
-    pub fn probe_video_has_audio(&self) -> Option<bool> {
-        match self {
-            Self::InlineVideo { audio_stereo, .. } => Some(
-                audio_stereo
-                    .as_ref()
-                    .is_some_and(|(l, r)| !l.is_empty() && !r.is_empty()),
-            ),
-            Self::Staged(path) => Mp4Reader::probe(path).ok().map(|p| p.has_audio),
-            _ => None,
-        }
+    /// A video's frames on H3's 24 fps clock.
+    pub fn video_frames_at_24fps(&self) -> Option<usize> {
+        let (frames, fps) = self.video_frames()?;
+        resample_frame_count_at_fps(frames, fps, H3_FPS)
     }
 }
 
@@ -150,15 +180,6 @@ pub struct H3ReferenceInput {
     pub kind: RefKind,
     pub source: MediaSource,
     pub has_audio: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct H3LoraRequest {
-    pub name: String,
-    pub path: Option<PathBuf>,
-    pub model_ref: Option<String>,
-    pub strength: f32,
-    pub kind: H3AdapterKind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,16 +194,51 @@ pub struct RetakeRequest {
     pub start_s: f64,
     pub end_s: f64,
     pub source_video: Option<MediaSource>,
-    pub suffix_context: Option<MediaSource>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickupRequest {
     pub take_video: Option<MediaSource>,
-    pub latents: Option<MediaSource>,
-    pub own: bool,
-    pub out_frame: u32,
+    /// Where the new part starts, on the take's clock.
+    pub start_s: f64,
     pub carry_frames: u32,
+    /// Whether the result is the take up to there and the new part, or the new part alone.
+    pub joined: bool,
+}
+
+impl PickupRequest {
+    /// A pickup at `out_frame`, counted in the take's own frames, and what it carries in. `latents` are the
+    /// take's end, so a pickup before it goes on from the video's own frames there.
+    fn new(
+        take_video: Option<MediaSource>,
+        latents: Option<MediaSource>,
+        out_frame: u32,
+        carry: Carry,
+        joined: bool,
+    ) -> ModelResult<(Self, Option<ContinuationRequest>)> {
+        let mut carry_frames = carry.frames;
+        let (frames, fps) = (take_video.as_ref())
+            .and_then(MediaSource::video_frames)
+            .unwrap_or((out_frame as usize, f64::from(H3_FPS)));
+        let continuation = latents.filter(|_| out_frame as usize >= frames).map(|source| {
+            ContinuationRequest { source, carry_frames, carry_audio: carry.audio }
+        });
+        if let Some(ContinuationRequest { source: MediaSource::Staged(path), .. }) = &continuation {
+            let bytes = std::fs::read(path).map_err(|e| {
+                ModelError::InvalidInput(format!("couldn't read the take's latents: {e}"))
+            })?;
+            carry_frames = AVContext::decode_safetensors(&bytes)
+                .map_err(|e| ModelError::InvalidInput(e.to_string()))?
+                .carry()
+                .head_frames();
+        }
+        let start_s = (out_frame as usize).min(frames) as f64 / fps;
+        if start_s * f64::from(H3_FPS) < 1.0 {
+            return Err(ModelError::InvalidInput(format!("a pickup at frame {out_frame} has nothing to go on from")));
+        }
+        let joined = joined && take_video.is_some();
+        Ok((Self { take_video, start_s, carry_frames, joined }, continuation))
+    }
 }
 
 /// Normalized, validated MiniMax-H3 video+audio generation request.
@@ -209,7 +265,6 @@ pub struct MinimaxH3Request {
     pub explicit_dimensions: bool,
     pub steps: usize,
     pub seed: u64,
-    pub loras: Vec<H3LoraRequest>,
     pub export_av_context: bool,
     pub successor_carry_frames: u32,
     pub successor_carry_audio: bool,
@@ -219,8 +274,7 @@ pub struct MinimaxH3Request {
 }
 
 pub(crate) fn resolve_plate_default_frames(guide_video: Option<&MediaSource>) -> (u32, u32) {
-    if let Some((probed_frames, _exact)) =
-        guide_video.and_then(MediaSource::probe_video_24fps_frame_count)
+    if let Some(probed_frames) = guide_video.and_then(MediaSource::video_frames_at_24fps)
         && let Ok(probed_u32) = u32::try_from(probed_frames)
         && probed_u32 > 0
     {
@@ -816,7 +870,6 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         explicit_dimensions,
         steps,
         seed: plan.seed,
-        loras: Vec::new(),
         export_av_context: plan.export_av_context,
         successor_carry_frames: plan.successor_carry_frames,
         successor_carry_audio: plan.successor_carry_audio,
@@ -827,6 +880,20 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     req.refresh_canvas_from_media();
     req.refresh_plate_frames_from_media();
     Ok(req)
+}
+
+#[inline]
+fn carry_frames_or_default(n: i64) -> u32 {
+    if n > 0 { n as u32 } else { 22 }
+}
+
+/// Frames to sample for a pickup of `duration_s`: the ones it carries in, and that long after them to the nearest
+/// chunk, as many as H3 samples at once.
+fn pickup_sample_frames(duration_s: f64, carry_frames: u32) -> u32 {
+    let chunk = f64::from(H3_FRAMES_PER_CHUNK);
+    let chunks = (duration_s * f64::from(H3_FPS) / chunk).round() as u32;
+    let most = (H3_MAX_FRAMES - carry_frames) / H3_FRAMES_PER_CHUNK;
+    carry_frames + chunks.min(most) * H3_FRAMES_PER_CHUNK
 }
 
 /// Build a prepared [`MinimaxH3PreparedRequest`] from a typed [`GenerateInput`].
@@ -840,51 +907,31 @@ pub fn prepare_generate_request(
         ModelError::InvalidInput(format!("invalid `carried_frames`: {}", input.carried_frames))
     })?;
     let mut continuation = None;
-    let pickup = if let Some(ref p) = input.pickup {
-        Carry::new(carry_frames, true)
+    let mut pickup = None;
+    let mut pickup_frames = None;
+    if let Some(ref p) = input.pickup {
+        let carry = Carry::new(carry_frames, true)
             .map_err(|e| ModelError::InvalidInput(format!("invalid pickup carry_frames: {e}")))?;
-        let take_video = p
-            .take
-            .video
-            .as_ref()
-            .map(|m| MediaSource::from_staged_media("pickup.take.file", m));
-        let latents = p
-            .take
-            .latents
-            .as_ref()
-            .map(|m| MediaSource::from_staged_media("pickup.take.latents", m));
-        if let Some(ref lat) = latents {
-            continuation = Some(ContinuationRequest {
-                source: lat.clone(),
-                carry_frames,
-                carry_audio: true,
-            });
-        }
-        Some(PickupRequest {
-            take_video,
-            latents,
-            own: p.take.own,
-            out_frame: p.out_frame,
-            carry_frames,
-        })
-    } else {
-        None
-    };
+        let (asked, carried) = PickupRequest::new(
+            MediaSource::from_opt_staged("pickup.take.file", p.take.video.as_ref()),
+            MediaSource::from_opt_staged("pickup.take.latents", p.take.latents.as_ref()),
+            p.out_frame,
+            carry,
+            true,
+        )?;
+        pickup_frames = Some(pickup_sample_frames(input.duration_s, asked.carry_frames));
+        (pickup, continuation) = (Some(asked), carried);
+    }
 
-    let req = build_standard_h3_request(StandardH3Plan {
+    let mut req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.text.clone(),
         parsed_refs,
         bound_count,
-        first_frame: input
-            .first_frame
-            .as_ref()
-            .map(|m| MediaSource::from_staged_media("first_frame", m)),
-        last_frame: input
-            .last_frame
-            .as_ref()
-            .map(|m| MediaSource::from_staged_media("last_frame", m)),
+        first_frame: MediaSource::from_opt_staged("first_frame", input.first_frame.as_ref()),
+        last_frame: MediaSource::from_opt_staged("last_frame", input.last_frame.as_ref()),
         continuation,
         pickup,
+        explicit_frames: pickup_frames,
         explicit_duration_s: Some(input.duration_s),
         aspect_ratio: input.aspect_ratio.clone(),
         dim_overrides,
@@ -895,6 +942,19 @@ pub fn prepare_generate_request(
         successor_carry_frames: carry_frames,
         ..Default::default()
     })?;
+    if let Some((pickup, sampled)) = req.pickup.as_ref().zip(pickup_frames) {
+        let new_s = f64::from(sampled - pickup.carry_frames) / f64::from(H3_FPS);
+        if new_s + 0.5 < input.duration_s {
+            req.warnings.push(format!(
+                "H3 samples the {} frames a pickup goes on from too, {H3_MAX_FRAMES} in all, so the new part is \
+                 {new_s:.1} s, not {} s",
+                pickup.carry_frames, input.duration_s
+            ));
+        }
+        if !pickup.joined {
+            req.warnings.push("the take came without its video, so this is the new part alone".into());
+        }
+    }
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
 }
 
@@ -942,12 +1002,8 @@ pub fn prepare_retake_request(
     dim_overrides: (Option<u32>, Option<u32>),
 ) -> ModelResult<MinimaxH3PreparedRequest> {
     validate_time_range("retake", input.start_s, input.end_s)?;
-    let source_video = input
-        .video
-        .video
-        .as_ref()
-        .map(|m| MediaSource::from_staged_media("video", m))
-        .ok_or_else(|| {
+    let source_video =
+        MediaSource::from_opt_staged("video", input.video.video.as_ref()).ok_or_else(|| {
             ModelError::InvalidInput("minimax-h3/retake requires a staged `video` input".into())
         })?;
     let parsed_refs = parse_typed_prompt_references(&input.prompt.references);
@@ -960,7 +1016,6 @@ pub fn prepare_retake_request(
             start_s: input.start_s,
             end_s: input.end_s,
             source_video: Some(source_video),
-            suffix_context: None,
         }),
         dim_overrides,
         requested_turbo: input.turbo,
@@ -979,14 +1034,8 @@ pub fn prepare_fl2va_segment_request(
     let canvas_wh = parse_positive_canvas_pair(&input.canvas)?;
     let req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.clone(),
-        first_frame: input
-            .first_frame
-            .as_ref()
-            .map(|m| MediaSource::from_staged_media("first_frame", m)),
-        last_frame: input
-            .last_frame
-            .as_ref()
-            .map(|m| MediaSource::from_staged_media("last_frame", m)),
+        first_frame: MediaSource::from_opt_staged("first_frame", input.first_frame.as_ref()),
+        last_frame: MediaSource::from_opt_staged("last_frame", input.last_frame.as_ref()),
         explicit_duration_s: Some(input.duration_s as f64),
         canvas_wh,
         dim_overrides,
@@ -995,11 +1044,7 @@ pub fn prepare_fl2va_segment_request(
         quality: input.quality.clone(),
         seed: input.seed,
         export_av_context: input.next_context_frames > 0 || input.latents,
-        successor_carry_frames: if input.next_context_frames > 0 {
-            input.next_context_frames as u32
-        } else {
-            22
-        },
+        successor_carry_frames: carry_frames_or_default(input.next_context_frames),
         successor_carry_audio: input.next_context_audio,
         ..Default::default()
     })?;
@@ -1053,11 +1098,7 @@ pub fn prepare_ref2va_segment_request(
         });
     }
 
-    let carry_in = if input.context_frames > 0 {
-        input.context_frames as u32
-    } else {
-        22
-    };
+    let carry_in = carry_frames_or_default(input.context_frames);
     let mut continuation = input
         .context
         .as_ref()
@@ -1072,45 +1113,28 @@ pub fn prepare_ref2va_segment_request(
             })
         })
         .transpose()?;
-    let pickup = if let Some(ref held) = input.held {
-        let take_video = Some(MediaSource::from_staged_media("held.video", &held.video));
-        let latents = held
-            .latents
-            .as_ref()
-            .map(|l| MediaSource::from_staged_media("held.latents", l));
-        if continuation.is_none()
-            && let Some(ref lat) = latents
-        {
-            continuation = Some(ContinuationRequest {
-                source: lat.clone(),
-                carry_frames: carry_in,
-                carry_audio: input.context_audio,
-            });
-        }
-        Some(PickupRequest {
-            take_video,
-            latents,
-            own: false,
-            out_frame: held.at.max(1) as u32,
-            carry_frames: carry_in,
-        })
-    } else {
-        None
-    };
+    let mut pickup = None;
+    if let Some(ref held) = input.held {
+        let carry = Carry::new(carry_in, input.context_audio)
+            .map_err(|e| ModelError::InvalidInput(format!("invalid held carry: {e}")))?;
+        let (asked, carried) = PickupRequest::new(
+            Some(MediaSource::from_staged_media("held.video", &held.video)),
+            MediaSource::from_opt_staged("held.latents", held.latents.as_ref()),
+            held.at.max(1) as u32,
+            carry,
+            false,
+        )?;
+        pickup = Some(asked);
+        continuation = continuation.or(carried);
+    }
 
     let bound_count = parsed_refs.len();
     let req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.clone(),
         parsed_refs,
         bound_count,
-        first_frame: input
-            .first_frame
-            .as_ref()
-            .map(|m| MediaSource::from_staged_media("first_frame", m)),
-        last_frame: input
-            .last_frame
-            .as_ref()
-            .map(|m| MediaSource::from_staged_media("last_frame", m)),
+        first_frame: MediaSource::from_opt_staged("first_frame", input.first_frame.as_ref()),
+        last_frame: MediaSource::from_opt_staged("last_frame", input.last_frame.as_ref()),
         continuation,
         pickup,
         explicit_frames: (input.frames > 0).then_some(input.frames as u32),
@@ -1122,11 +1146,7 @@ pub fn prepare_ref2va_segment_request(
         quality: input.quality.clone(),
         seed: input.seed,
         export_av_context: input.next_context_frames > 0 || input.latents,
-        successor_carry_frames: if input.next_context_frames > 0 {
-            input.next_context_frames as u32
-        } else {
-            22
-        },
+        successor_carry_frames: carry_frames_or_default(input.next_context_frames),
         successor_carry_audio: input.next_context_audio,
         ..Default::default()
     })?;
@@ -1147,7 +1167,6 @@ impl MinimaxH3Request {
         seed: u64,
         turbo: bool,
         pin_last_frame: bool,
-        orb360_lora_path: Option<PathBuf>,
     ) -> Result<Self> {
         let num_frames =
             align_num_frames(generated_frames).map_err(|e| Error::Config(e.to_string()))?;
@@ -1182,17 +1201,6 @@ impl MinimaxH3Request {
             height,
             rgb: resized_frame_rgb,
         });
-        let loras = orb360_lora_path
-            .map(|path| {
-                vec![H3LoraRequest {
-                    name: "orb360".to_owned(),
-                    path: Some(path),
-                    model_ref: None,
-                    strength: 1.0,
-                    kind: H3AdapterKind::Orb360,
-                }]
-            })
-            .unwrap_or_default();
 
         Ok(Self {
             prompt: caption.to_owned(),
@@ -1224,7 +1232,6 @@ impl MinimaxH3Request {
             explicit_dimensions: true,
             steps,
             seed,
-            loras,
             export_av_context: true,
             successor_carry_frames: 22,
             successor_carry_audio: true,
@@ -1232,24 +1239,6 @@ impl MinimaxH3Request {
             attention_backend: None,
             warnings: call.warnings,
         })
-    }
-
-    pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        let workload = if self.turbo {
-            ModelWorkload::H3Turbo
-        } else {
-            ModelWorkload::H3Regular
-        };
-        resolve_attention_policy_with_override(workload, self.profile, arch, self.attention_backend)
-    }
-
-    pub fn resolve_decoder_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        resolve_attention_policy_with_override(
-            ModelWorkload::VaeOrDecoder,
-            self.profile,
-            arch,
-            self.attention_backend,
-        )
     }
 
     pub fn execution_mode(&self) -> H3ExecutionMode {
@@ -1294,10 +1283,9 @@ impl MinimaxH3Request {
         hints.set_feature("has_continuation", self.continuation.is_some());
         hints.set_feature("has_pickup", self.pickup.is_some());
         if let Some(ref pick) = self.pickup {
-            hints.set_feature("pickup_out_frame", pick.out_frame);
+            hints.set_feature("pickup_start_s", pick.start_s);
         }
         hints.set_feature("has_retake", self.retake.is_some());
-        hints.set_feature("lora_count", self.loras.len());
         if let Some(mode) = self.plate {
             hints.set_feature("plate", mode.as_str());
             hints.set_feature("plate_trigger", mode.spec().trigger);
@@ -1315,13 +1303,22 @@ impl MinimaxH3Request {
         }
     }
 
-    pub fn refresh_canvas_from_media(&mut self) {
-        let holder = self
-            .pickup
-            .as_ref()
-            .and_then(|p| p.take_video.as_ref())
+    /// The take a pickup goes on from, or the video a retake is of.
+    fn take(&self) -> Option<&MediaSource> {
+        (self.pickup.as_ref().and_then(|p| p.take_video.as_ref()))
             .or_else(|| self.retake.as_ref().and_then(|r| r.source_video.as_ref()))
-            .or(self.guide_video.as_ref());
+    }
+
+    /// The file the new part is put into.
+    pub(crate) fn spliced_into(&self) -> Option<&Path> {
+        match self.take()? {
+            MediaSource::Staged(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    pub fn refresh_canvas_from_media(&mut self) {
+        let holder = self.take().or(self.guide_video.as_ref());
         if let Some((vw, vh)) = holder.and_then(MediaSource::probe_video_dimensions)
             && let Some((w, h)) = resolve_canvas_from_media_dims(vw, vh)
         {
@@ -1502,24 +1499,6 @@ pub fn prepare_regenerate_shot_request(
 }
 
 impl MinimaxH3UpscaleRequest {
-    pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        resolve_attention_policy_with_override(
-            ModelWorkload::H3Regenerate,
-            self.profile,
-            arch,
-            self.attention_backend,
-        )
-    }
-
-    pub fn resolve_decoder_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        resolve_attention_policy_with_override(
-            ModelWorkload::VaeOrDecoder,
-            self.profile,
-            arch,
-            self.attention_backend,
-        )
-    }
-
     pub fn populate_hints_features(&self, hints: &mut EntrypointPrepareHints) {
         let (comp_h, comp_w, kept_h) = self.resolution.canonical_16_9();
         hints.set_feature("entrypoint", "upscale");
@@ -1547,12 +1526,6 @@ impl MinimaxH3UpscaleRequest {
             MediaSource::PlateOpening => "plate opening".to_owned(),
             MediaSource::Ref { value, .. } => value.clone(),
             MediaSource::Staged(p) => p.to_string_lossy().into_owned(),
-            MediaSource::InlineVideo {
-                width,
-                height,
-                num_frames,
-                ..
-            } => format!("inline:{width}x{height}x{num_frames}"),
             MediaSource::InlineBytes(b) => hex_digest(b),
             MediaSource::InlineRgb { width, height, .. } => format!("rgb:{width}x{height}"),
             MediaSource::InlineAudio {
@@ -1592,7 +1565,6 @@ pub struct OrbitRequest {
     pub explicit_dimensions: bool,
     pub seed: u64,
     pub turbo: bool,
-    pub orb360_lora_path: Option<PathBuf>,
     pub aspect_ratio: Option<String>,
 }
 
@@ -1652,7 +1624,6 @@ pub fn prepare_orbit_request(
         explicit_dimensions,
         seed: input.seed.unwrap_or(42),
         turbo: true,
-        orb360_lora_path: None,
         aspect_ratio,
     })))
 }
@@ -1681,12 +1652,10 @@ impl OrbitRequest {
     }
 }
 
-pub type DecodedRgb8 = (u32, u32, Vec<u8>);
-
 pub fn prepare_orbit_plan(
     req: &OrbitRequest,
-    decode_image: impl FnOnce(&MediaSource) -> Result<DecodedRgb8>,
-) -> Result<(DecodedRgb8, OrbitOrchestrationPlan)> {
+    decode_image: impl FnOnce(&MediaSource) -> Result<(u32, u32, Vec<u8>)>,
+) -> Result<((u32, u32, Vec<u8>), OrbitOrchestrationPlan)> {
     let (sw, sh, srgb) = decode_image(&req.subject)?;
     let plan = plan_orbit_turn(
         &req.subject_mention,
@@ -1727,7 +1696,6 @@ pub fn build_orbit_h3_request(
         req.seed,
         req.turbo,
         req.loop_mode == OrbitLoopMode::Pinned,
-        req.orb360_lora_path.clone(),
     )
 }
 
@@ -1781,30 +1749,15 @@ impl MinimaxH3PreparedRequest {
     }
 }
 
-/// Helper for constructing `TextEncodeVideoClip` values for Ref2VA video references.
-pub fn make_text_encode_video_clip(
-    frames: Vec<strassen_model::TextEncodeRgbImage>,
-    has_audio: bool,
-    source_fps: Option<f64>,
-    sample_fps: f64,
-    temporal_patch: usize,
-) -> TextEncodeVideoClip {
-    TextEncodeVideoClip {
-        frames,
-        has_audio,
-        source_fps,
-        sample_fps,
-        temporal_patch,
-        timestamps_sec: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use cozy_plugin_spec::ModelInputs as _;
     use serde_json::json;
+    use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig};
+    use strassen_media::rational::Rational;
 
     use super::*;
+    use crate::continuation::AVContextVideo;
 
     #[test]
     fn generate_edit_image_uses_partially_preserved_while_donors_stay_fully_preserved() {
@@ -1847,6 +1800,62 @@ mod tests {
         assert!(p.contains(&format!("<Person2>: {}", h3_story::KEEP_LOOK_RETENTION)));
         assert!(p.contains("[reference generation]"));
         assert!(!p.contains("[video editing"));
+    }
+
+    #[test]
+    fn a_pickup_counts_in_its_takes_own_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        // Three seconds at 30 fps: 90 frames, or 72 of H3's.
+        let (take, latents) = (dir.path().join("take.mp4"), dir.path().join("context.safetensors"));
+        let mut writer = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&take, 64, 64).with_silent().with_fps(30),
+        )
+        .unwrap();
+        writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * 90], 90).unwrap();
+        writer.finish().unwrap();
+        let context = AVContext::new(
+            Some(AVContextVideo { shape: [1, 24, 12, 2, 2], data: vec![0.0; 24 * 12 * 4] }),
+            None,
+            Rational::from_int(0),
+            r#"{"model_manifest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        let held = context.carry().frames;
+        assert_ne!(held, RETAKE_PREFIX_FRAMES);
+        std::fs::write(&latents, context.encode_safetensors().unwrap()).unwrap();
+        let pickup = |take: &PathBuf, out_frame| {
+            let carry = Carry::new(RETAKE_PREFIX_FRAMES, true).unwrap();
+            let staged = |path: &PathBuf| Some(MediaSource::Staged(path.clone()));
+            PickupRequest::new(staged(take), staged(&latents), out_frame, carry, true).unwrap()
+        };
+
+        let (at_the_end, context) = pickup(&take, 90);
+        assert!(context.is_some());
+        assert_eq!((at_the_end.start_s, at_the_end.carry_frames), (3.0, held));
+        // H3's own count of them is not their end: the saved latents belong 0.6 s later.
+        let (inside, context) = pickup(&take, 72);
+        assert_eq!(context, None);
+        assert_eq!((inside.start_s, inside.carry_frames), (2.4, RETAKE_PREFIX_FRAMES));
+
+        // Played at 30 fps, then at 15: Calcifer counts it at its average rate, some 20 a second.
+        let phone = dir.path().join("phone.mp4");
+        let slower = "settb=1/90000,setpts='if(lt(N,45),N/30,1.5+(N-45)/15)/TB'";
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"]).arg(&take)
+            .args(["-vf", slower, "-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-c:v", "libx264"])
+            .arg(&phone).status().unwrap();
+        assert!(made.success());
+        let counted = (3.0 * Mp4Reader::probe(&phone).unwrap().fps()).round() as u32;
+        let (inside, _) = pickup(&phone, counted);
+        assert!(counted < 65 && (inside.start_s - 3.0).abs() < 0.03, "frame {counted} is at {}", inside.start_s);
+    }
+
+    #[test]
+    fn a_pickup_samples_its_carried_frames_on_top_of_its_length() {
+        for (seconds, carried, sampled) in [(5.0, 22, 141), (10.0, 22, 260), (10.0, 39, 277), (15.0, 22, 362), (15.0, 56, 362)] {
+            assert_eq!(pickup_sample_frames(seconds, carried), sampled);
+            assert_eq!(sampled % H3_FRAMES_PER_CHUNK, 5);
+        }
     }
 
     #[test]

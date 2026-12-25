@@ -9,6 +9,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+struct ggml_cuda_pool;
+
 namespace strassen_ggml {
 
 // MMVQ (`mmvq_inst.cu`, wraps upstream `mmvq.cu`)
@@ -41,5 +43,8 @@ int launch_ssm_conv_state(const StrassenGgmlSsmConvStateDesc & desc, cudaStream_
 // Top-K MoE & RoPE / M-RoPE (`moe_rope_inst.cu`, wraps upstream `topk-moe.cu` + `rope.cu`)
 int launch_topk_moe(const StrassenGgmlTopkMoeDesc & desc, cudaStream_t stream);
 int launch_rope(const StrassenGgmlRopeDesc & desc, cudaStream_t stream);
+
+// The k largest of each row (`top_k_inst.cu`, wraps upstream `top-k.cu`)
+void launch_top_k(ggml_cuda_pool & pool, const float * x, int32_t * ids, int ncols, int nrows, int k, cudaStream_t stream);
 
 } // namespace strassen_ggml

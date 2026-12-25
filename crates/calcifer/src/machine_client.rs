@@ -33,9 +33,7 @@ use api::{
         Event, GpuUse, HELD, HeldAnswer, HeldBytes, HeldObject, HeldRequest, LogLines,
         PREVIEW_STEP, PROJECT_SCOPE, Ranges, RunBatch, RunBatchAnswer, RunEvent, RunList,
         RunRequest, RunState, SERVER_NAME, SavedOutputsRequest, SavedOutputsResponse, StatusFrame,
-        VaultScopeResponse, VaultUnlockRequest, WorkflowEvent,
-        WorkflowList, WorkflowRequest,
-        WorkflowState, capability, parse_held, path,
+        VaultScopeResponse, VaultUnlockRequest, capability, parse_held, path,
     },
 };
 
@@ -1049,79 +1047,6 @@ impl Machine {
             .send_control(|| self.request(Method::POST, path::VAULT_SCOPE_LOCK, &[scope]))
             .await?;
         json(resp).await
-    }
-
-    /// Launches a detached sandboxed `.wasm` workflow (`POST /v1/workflows`).
-    pub(crate) async fn create_workflow(&self, req: &WorkflowRequest) -> Result<WorkflowState, Error> {
-        json(self.send(|| self.request(Method::POST, path::WORKFLOWS, &[]).json(req)).await?).await
-    }
-
-    /// Lists active and recent detached `.wasm` workflows (`GET /v1/workflows`).
-    pub(crate) async fn list_workflows(&self) -> Result<WorkflowList, Error> {
-        json(self.send(|| self.request(Method::GET, path::WORKFLOWS, &[])).await?).await
-    }
-
-    /// Fetches the current snapshot of detached `.wasm` workflow `id` (`GET /v1/workflows/{id}`).
-    pub(crate) async fn get_workflow(&self, id: &str) -> Result<WorkflowState, Error> {
-        json(self.send(|| self.request(Method::GET, path::WORKFLOW, &[id])).await?).await
-    }
-
-    /// Follows detached `.wasm` workflow `id`'s RAM-only SSE event stream after `after`.
-    pub(crate) async fn follow_workflow(
-        &self,
-        id: &str,
-        after: u64,
-    ) -> Result<impl Stream<Item = Result<WorkflowEvent, Error>> + Send + 'static, Error> {
-        let resp = self
-            .send(|| {
-                let mut request = self
-                    .request(Method::GET, path::WORKFLOW, &[id])
-                    .header(header::ACCEPT, "text/event-stream");
-                if after > 0 {
-                    request = request.header("last-event-id", after.to_string());
-                }
-                request
-            })
-            .await?;
-        let events = sse(resp)?;
-        Ok(events.filter_map(|event| async move {
-            match event {
-                Ok(event)
-                    if matches!(
-                        event.event.as_str(),
-                        "status" | "log" | "step" | "output" | "done" | ""
-                    ) =>
-                {
-                    Some(parse::<WorkflowEvent>(&event.data))
-                }
-                Ok(_) => None,
-                Err(e) => Some(Err(e)),
-            }
-        }))
-    }
-
-    /// Cancels detached `.wasm` workflow `id` (`DELETE /v1/workflows/{id}`).
-    pub(crate) async fn cancel_workflow(&self, id: &str) -> Result<WorkflowState, Error> {
-        json(self.send(|| self.request(Method::DELETE, path::WORKFLOW, &[id])).await?).await
-    }
-
-    /// `[range.0, range.1)` (or all when `range.1 <= range.0`; open-ended when `range.1 == u64::MAX`)
-    /// of emitted output `name` of detached `.wasm` workflow `id` at revision `rev` (0: newest)
-    /// (`GET /v1/workflows/{id}/outputs/{name}`).
-    pub(crate) async fn get_workflow_output(
-        &self,
-        id: &str,
-        name: &str,
-        range: (u64, u64),
-        rev: u64,
-    ) -> Result<Output, Error> {
-        read_range(
-            self,
-            || self.request(Method::GET, path::WORKFLOW_OUTPUT, &[id, name]),
-            range,
-            rev,
-        )
-        .await
     }
 
     /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).

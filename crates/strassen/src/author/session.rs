@@ -17,13 +17,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::HostTensor;
 use crate::author::llm::{
-    CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, RecordedLmGraph,
+    CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, ModelState, RecordedLmGraph,
 };
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{
     ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for_with_policy,
 };
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
+use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats};
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
@@ -34,6 +35,7 @@ use crate::exec::tensor_store::{
     SliceUndoRegion, StateSlot, StateSlotId,
 };
 use crate::engine::Engine;
+use crate::telemetry;
 
 /// Default maximum compiled plans retained in [`AuthorSession`]'s bounded LRU cache.
 pub const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 64;
@@ -1218,7 +1220,7 @@ impl AuthorSession {
     pub(crate) fn lookup_llm_prefix(
         &mut self,
         query: &LlmPrefixQuery,
-    ) -> Option<crate::author::llm::CachedPrefixHit> {
+    ) -> Option<(usize, ModelState<DeviceTensorId>)> {
         self.llm_prefix_cache.lookup_best(query)
     }
 
@@ -1478,8 +1480,7 @@ impl AuthorSession {
     }
 
     /// Atomically replace the entire named adapter stack (`CheckpointWeightStore::set_adapter_stack`).
-    /// On validation or prebake failure, rolls back to the exact previous stack and keeps backend
-    /// bindings synchronized with the restored store state.
+    /// If validation fails, the previous stack stays.
     pub fn set_adapter_stack(
         &mut self,
         stack: Vec<(String, AdapterOverlay)>,
@@ -1608,6 +1609,15 @@ impl AuthorSession {
         }
     }
 
+    fn executable_key(&self, graph: &OpGraph) -> ExecutableKey {
+        ExecutableKey::new(
+            graph.fingerprint,
+            &self.spec.hw_budget,
+            self.spec.streaming_block_threshold_bytes,
+            self.target(),
+        )
+    }
+
     fn resolve_compiled(
         &mut self,
         graph: &OpGraph,
@@ -1617,12 +1627,7 @@ impl AuthorSession {
         }
         self.sync_store_if_mutated();
         let target = self.target();
-        let key = ExecutableKey::new(
-            graph.fingerprint,
-            &self.spec.hw_budget,
-            self.spec.streaming_block_threshold_bytes,
-            target,
-        );
+        let key = self.executable_key(graph);
         if let Some(hit) = self.plan_cache.get(&key) {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
             Ok((hit, true, key))
@@ -1758,10 +1763,52 @@ impl AuthorSession {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        self.execute_bound_with_parent(graph, inputs, output_bindings, allow_graph_capture, None)
+        self.execute_bound_with_parent(
+            graph,
+            inputs,
+            output_bindings,
+            allow_graph_capture,
+            None,
+            None,
+        )
     }
 
+    /// `next` is how many tokens the run after this one reads, which attend to these too: the plans
+    /// for that are built while the GPU computes, so that it doesn't wait for them.
     pub(super) fn execute_bound_with_parent(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        allow_graph_capture: bool,
+        next: Option<usize>,
+        parent: Option<&mut AuthorSession>,
+    ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
+        let planned = self.plan_cache.entries.contains_key(&self.executable_key(graph));
+        let mut attentions = match planned && next.is_none() {
+            true => BTreeSet::new(),
+            false => cached_attentions(graph, inputs, None),
+        };
+        let ahead = next.map(|_| cached_attentions(graph, inputs, next)).unwrap_or_default();
+        #[cfg(test)]
+        crate::exec::cuda_backend::attention::ASKED.with_borrow_mut(|asked| {
+            asked.push([cached_attentions(graph, inputs, None), ahead.clone()]);
+        });
+        attentions.extend(ahead);
+        if attentions.is_empty() {
+            return self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, parent);
+        }
+        let (engine, counters) = (Arc::clone(self.backend.engine()), telemetry::current_scope());
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let _counted = counters.as_ref().map(|counters| counters.enter());
+                build_plans(&engine, &attentions);
+            });
+            self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, parent)
+        })
+    }
+
+    fn plan_and_execute(
         &mut self,
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
@@ -1838,20 +1885,13 @@ impl AuthorSession {
         fingerprint: GraphFingerprint,
         host_inputs: &[&[u8]],
         direct_handles: &[&DeviceTensorId],
-        recurrent_in_handles: &[&DeviceTensorId],
-        recurrent_out_handles: &[&DeviceTensorId],
     ) -> AuthorResult<Option<Vec<u8>>> {
         if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
         self.sync_store_if_mutated();
-        let out = self.backend.try_replay_warm_decode_graph(
-            fingerprint,
-            host_inputs,
-            direct_handles,
-            recurrent_in_handles,
-            recurrent_out_handles,
-        )?;
+        let out =
+            self.backend.try_replay_warm_decode_graph(fingerprint, host_inputs, direct_handles)?;
         if out.is_some() {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
         }
@@ -1993,6 +2033,7 @@ mod tests {
             ulysses_plan: None,
             schedule: Vec::new(),
             segment_opts: Vec::new(),
+            verified: Default::default(),
         };
         let ladder = PlanLadder {
             graph_fingerprint: fp,
@@ -2258,10 +2299,7 @@ mod tests {
     fn maybe_yield_step_reclaims_pinned_weights_and_resumes_state() {
         use crate::exec::WeightEncoding;
         use crate::DType;
-        use crate::yield_gate::{
-            CrossProcessRestoreOutcome, CrossProcessStopOutcome, CrossProcessYieldOutcome,
-            StepYieldGate,
-        };
+        use crate::yield_gate::{StepYieldGate, YieldWaitOutcome};
 
         let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
         let store = Arc::new(CheckpointWeightStore::new());
@@ -2273,13 +2311,11 @@ mod tests {
         s.rebind_weights(Arc::clone(&store));
 
         let gate = StepYieldGate::new_arc();
-        let gate_bg = Arc::clone(&gate);
+        let handle = gate.request_yield();
         let coord = std::thread::spawn(move || {
-            let stop = gate_bg.request_cross_process_suspend(1, true);
-            assert_eq!(stop, CrossProcessStopOutcome::Stopped { step_idx: 0 });
-            let yielded = gate_bg.trigger_cross_process_lender_yield(1);
-            let freed = match yielded {
-                CrossProcessYieldOutcome::Yielded {
+            let outcome = handle.wait_until_yielded();
+            let freed = match outcome {
+                YieldWaitOutcome::Yielded {
                     step_idx: 0,
                     freed_vram_bytes,
                 } => freed_vram_bytes,
@@ -2289,11 +2325,7 @@ mod tests {
                 freed >= 4096,
                 "maybe_yield_step must evict pinned weights and report freed >= 4096, got {freed}"
             );
-            assert_eq!(
-                gate_bg.trigger_cross_process_lender_restore(1),
-                CrossProcessRestoreOutcome::Restored
-            );
-            assert!(gate_bg.commit_cross_process_resume(1));
+            handle.release_yield();
         });
 
         let out = {
@@ -2302,13 +2334,7 @@ mod tests {
                 let x = ready(r.import(HostTensor::from_f32(&vec![1.0_f32; 1024], [1024]).unwrap()))
                     .unwrap();
                 let mut slot = ready(r.state(x)).unwrap();
-                // Wait briefly until coordinator posts StopRequested so step 0 hits yield cleanly.
-                let t0 = std::time::Instant::now();
-                while !gate.is_yield_requested() && t0.elapsed() < std::time::Duration::from_secs(2)
-                {
-                    std::thread::yield_now();
-                }
-                assert!(gate.is_yield_requested(), "coordinator must post suspend request");
+                assert!(gate.is_yield_requested(), "coordinator must post yield request");
                 for step_idx in 0..2 {
                     ready(r.advance(&mut slot, &(), |ops, t, ()| {
                         let b = ops.weight_tensor("bias", &[1024], DType::F32)?;
@@ -2317,7 +2343,7 @@ mod tests {
                     .unwrap();
                     let yielded = r.maybe_yield(step_idx, 2).unwrap();
                     if step_idx == 0 {
-                        assert!(yielded, "step 0 must yield to cross-process preemption");
+                        assert!(yielded, "step 0 must yield at step boundary");
                     } else {
                         assert!(!yielded, "final step must not yield");
                     }
@@ -2367,5 +2393,412 @@ mod tests {
             }
         }
         assert_eq!(s.cached_plan_count(), 4);
+    }
+
+    #[test]
+    fn check_yield_at_step_guards_last_step_cancel_precedence_atomic_checkpoint_and_lockstep_broadcast() {
+        use crate::author::facade::{RequestHost, SampleOutcome, YieldCheck};
+        use crate::exec::ulysses::UlyssesRankConfig;
+        use crate::yield_gate::StepYieldGate;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ckpt_path = tmp.path().join("step_checkpoint.bin");
+
+        // 1. Single-GPU: Continue -> YieldNow -> last-step guard -> cancel precedence -> atomic write.
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 4));
+        s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        let gate = StepYieldGate::new_arc();
+        let payload = b"cr497-compact-checkpoint-bytes";
+
+        let pause_err = {
+            let mut h = SessionRequestHost::new(&mut s)
+                .with_yield_gate(Arc::clone(&gate))
+                .with_pause_checkpoint_path(ckpt_path.clone());
+            with_request(&mut h, |r| -> AuthorResult<()> {
+                assert!(r.resume_checkpoint().is_none());
+                assert_eq!(r.check_yield_at_step(0, 4)?, YieldCheck::Continue);
+                gate.request_clean_yield();
+                // Last step ALWAYS returns Continue even when yield is requested.
+                assert_eq!(r.check_yield_at_step(3, 4)?, YieldCheck::Continue);
+                assert_eq!(r.check_yield_at_step(4, 4)?, YieldCheck::Continue);
+                // Non-final step returns YieldNow.
+                assert_eq!(r.check_yield_at_step(1, 4)?, YieldCheck::YieldNow);
+                // Follower empty checkpoint returns Paused with checkpoint_path = None.
+                let follower_err = r.finish_paused(&[], 2, 4).unwrap_err();
+                assert!(matches!(
+                    follower_err,
+                    AuthorError::Paused {
+                        checkpoint_path: None,
+                        next_step: 2,
+                        total_steps: 4,
+                    }
+                ));
+                // Rank-0 checkpoint writes atomically to spool path and returns Paused.
+                r.finish_paused(payload, 2, 4)
+            })
+        };
+        match pause_err {
+            Err(AuthorError::Paused {
+                checkpoint_path: Some(p),
+                next_step: 2,
+                total_steps: 4,
+            }) => {
+                assert_eq!(p, ckpt_path);
+                assert_eq!(std::fs::read(&p).unwrap(), payload);
+                // Verify atomic rename left no `.tmp` sibling files behind.
+                let entries: Vec<_> = std::fs::read_dir(tmp.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(entries, vec!["step_checkpoint.bin"]);
+            }
+            other => panic!("expected Paused with Some(path), got {other:?}"),
+        }
+
+        // 2. Resumed host exposes exact bytes via `Request::resume_checkpoint()` and
+        //    cancellation takes strict precedence over `request_clean_yield()`.
+        let cancel_spec = make_spec(2, 25.0, 4);
+        let cancel_tok = cancel_spec.cancel_token();
+        let mut s_res = AuthorSession::new(Engine::cpu(SmArch::Sm120), cancel_spec);
+        s_res.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        gate.request_clean_yield();
+        cancel_tok.cancel();
+        let res_check = {
+            let mut h = SessionRequestHost::new(&mut s_res)
+                .with_yield_gate(Arc::clone(&gate))
+                .with_resume_checkpoint(payload.to_vec());
+            with_request(&mut h, |r| {
+                assert_eq!(r.resume_checkpoint(), Some(payload.as_slice()));
+                r.check_yield_at_step(0, 4)
+            })
+        };
+        assert!(matches!(res_check, Err(AuthorError::Cancelled)));
+
+        // 3. Multi-rank lockstep broadcast (`world_size == 2`): rank 0's 1-byte decision governs
+        //    every rank regardless of follower's local `clean_yield_requested` flag.
+        struct MockDistributedHost<'a> {
+            inner: SessionRequestHost<'a>,
+            rank_cfg: UlyssesRankConfig,
+            broadcast_wire: Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+        impl RequestHost for MockDistributedHost<'_> {
+            fn request_id(&self) -> u64 { self.inner.request_id() }
+            fn is_cancelled(&self) -> bool { self.inner.is_cancelled() }
+            fn cancel_token(&self) -> crate::author::CancelToken { self.inner.cancel_token() }
+            fn next_child_id(&mut self) -> u64 { self.inner.next_child_id() }
+            fn weight_resolver(&self) -> &dyn crate::author::WeightResolver { self.inner.weight_resolver() }
+            fn run_graph_handles(
+                &mut self,
+                graph: &crate::exec::graph::OpGraph,
+                input_handles: &[u64],
+            ) -> AuthorResult<Vec<crate::author::facade::HandleRecord>> {
+                self.inner.run_graph_handles(graph, input_handles)
+            }
+            fn swap_lane(&mut self, lane: &mut crate::author::facade::LaneState) {
+                self.inner.swap_lane(lane)
+            }
+            fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<crate::author::facade::HandleRecord> {
+                self.inner.import_host_tensor(tensor)
+            }
+            fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor> {
+                self.inner.readback_handle(handle_id)
+            }
+            fn release_handle(&mut self, handle_id: u64) { self.inner.release_handle(handle_id) }
+            fn create_noise(&mut self, spec: &crate::author::NoiseSpec) -> AuthorResult<crate::author::facade::HandleRecord> {
+                self.inner.create_noise(spec)
+            }
+            fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<crate::author::facade::HandleRecord> {
+                self.inner.create_scalar_f32(value)
+            }
+            fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, crate::exec::graph::TensorDesc)> {
+                self.inner.create_state(initial_handle)
+            }
+            fn state_handle(&self, state_id: u64, expected_version: u64) -> AuthorResult<u64> {
+                self.inner.state_handle(state_id, expected_version)
+            }
+            fn commit_state(&mut self, state_id: u64, expected_version: u64, next_handle: u64) -> AuthorResult<u64> {
+                self.inner.commit_state(state_id, expected_version, next_handle)
+            }
+            fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]) {
+                self.inner.abort_state(state_id, tentative_handles)
+            }
+            fn ulysses_rank(&self) -> UlyssesRankConfig { self.rank_cfg }
+            fn yield_gate(&self) -> Option<Arc<StepYieldGate>> { self.inner.yield_gate() }
+            fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+                let mut wire = self.broadcast_wire.lock().unwrap();
+                if self.rank_cfg.rank == 0 {
+                    let bytes = rank0_payload.expect("rank 0 must supply 1-byte decision");
+                    assert_eq!(bytes.len(), 1);
+                    *wire = bytes.to_vec();
+                    Ok(wire.clone())
+                } else {
+                    assert!(rank0_payload.is_none());
+                    Ok(wire.clone())
+                }
+            }
+        }
+
+        let wire = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g_r0 = StepYieldGate::new_arc();
+        let g_r1 = StepYieldGate::new_arc();
+        // Case A: rank 0 requests yield, follower does NOT -> BOTH agree YieldNow.
+        g_r0.request_clean_yield();
+        let mut sr0 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(10, 25.0, 4));
+        let mut sr1 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(11, 25.0, 4));
+        sr0.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        sr1.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        let dec0 = {
+            let mut h0 = MockDistributedHost {
+                inner: SessionRequestHost::new(&mut sr0).with_yield_gate(Arc::clone(&g_r0)),
+                rank_cfg: UlyssesRankConfig { rank: 0, world_size: 2 },
+                broadcast_wire: Arc::clone(&wire),
+            };
+            with_request(&mut h0, |r| r.check_yield_at_step(1, 4).unwrap())
+        };
+        let dec1 = {
+            let mut h1 = MockDistributedHost {
+                inner: SessionRequestHost::new(&mut sr1).with_yield_gate(Arc::clone(&g_r1)),
+                rank_cfg: UlyssesRankConfig { rank: 1, world_size: 2 },
+                broadcast_wire: Arc::clone(&wire),
+            };
+            with_request(&mut h1, |r| r.check_yield_at_step(1, 4).unwrap())
+        };
+        assert_eq!((dec0, dec1), (YieldCheck::YieldNow, YieldCheck::YieldNow));
+
+        // Case B: rank 0 does NOT request yield, follower DOES -> BOTH agree Continue.
+        g_r0.reset();
+        g_r1.request_clean_yield();
+        let dec0_b = {
+            let mut h0 = MockDistributedHost {
+                inner: SessionRequestHost::new(&mut sr0).with_yield_gate(Arc::clone(&g_r0)),
+                rank_cfg: UlyssesRankConfig { rank: 0, world_size: 2 },
+                broadcast_wire: Arc::clone(&wire),
+            };
+            with_request(&mut h0, |r| r.check_yield_at_step(1, 4).unwrap())
+        };
+        let dec1_b = {
+            let mut h1 = MockDistributedHost {
+                inner: SessionRequestHost::new(&mut sr1).with_yield_gate(Arc::clone(&g_r1)),
+                rank_cfg: UlyssesRankConfig { rank: 1, world_size: 2 },
+                broadcast_wire: Arc::clone(&wire),
+            };
+            with_request(&mut h1, |r| r.check_yield_at_step(1, 4).unwrap())
+        };
+        assert_eq!((dec0_b, dec1_b), (YieldCheck::Continue, YieldCheck::Continue));
+
+        // 4. `sample_resumable` & `sample_streams_resumable` pause at step 2/5 and resume to
+        //    bit-exact equivalence vs an uninterrupted 5-step run!
+        let sampler = crate::author::Sampler::new(
+            crate::author::SamplerKind::Euler,
+            crate::author::Grid::sigmas(vec![1.0, 0.8, 0.6, 0.4, 0.2, 0.0], crate::author::SigmaSpace::Flow).unwrap(),
+            crate::author::PredictionKind::Velocity,
+        )
+        .unwrap()
+        .with_progress_stage(Some("denoising"));
+        let init_vals = [1.25_f32, -0.75, 0.5, 2.0];
+
+        let expected = {
+            let mut s_full = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(20, 25.0, 5));
+            s_full.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+            let mut h = SessionRequestHost::new(&mut s_full);
+            with_request(&mut h, |r| {
+                let x = ready(r.import(HostTensor::from_f32(&init_vals, [4]).unwrap())).unwrap();
+                let fin = ready(r.sample(x, &sampler, &(), |ops, cur, st, ()| {
+                    ops.scale_by(cur, st.sigma())
+                }))
+                .unwrap();
+                ready(r.readback(&fin)).unwrap().to_f32().unwrap()
+            })
+        };
+
+        let gate_s = StepYieldGate::new_arc();
+        let gate_trigger = Arc::clone(&gate_s);
+        let (paused_lat, next_step, total_steps) = {
+            let mut s_p1 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(21, 25.0, 5));
+            s_p1.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+            let mut h = SessionRequestHost::new(&mut s_p1)
+                .with_yield_gate(Arc::clone(&gate_s))
+                .with_progress_cb(move |step, _total, _msg| {
+                    if step == 2 {
+                        gate_trigger.request_clean_yield();
+                    }
+                });
+            with_request(&mut h, |r| {
+                let x = ready(r.import(HostTensor::from_f32(&init_vals, [4]).unwrap())).unwrap();
+                match ready(r.sample_resumable(x, 0, &sampler, &(), |ops, cur, st, ()| {
+                    ops.scale_by(cur, st.sigma())
+                }))
+                .unwrap()
+                {
+                    SampleOutcome::Paused {
+                        state_tensors,
+                        next_step,
+                        total_steps,
+                    } => {
+                        let lat = ready(r.readback(&state_tensors[0])).unwrap();
+                        (lat, next_step, total_steps)
+                    }
+                    SampleOutcome::Completed(_) => panic!("expected pause after step 2"),
+                }
+            })
+        };
+        assert_eq!((next_step, total_steps), (2, 5));
+
+        let resumed = {
+            let mut s_p2 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(22, 25.0, 5));
+            s_p2.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+            let mut h = SessionRequestHost::new(&mut s_p2);
+            with_request(&mut h, |r| {
+                let x = ready(r.import(paused_lat)).unwrap();
+                match ready(r.sample_resumable(x, next_step, &sampler, &(), |ops, cur, st, ()| {
+                    ops.scale_by(cur, st.sigma())
+                }))
+                .unwrap()
+                {
+                    SampleOutcome::Completed(fin) => ready(r.readback(&fin)).unwrap().to_f32().unwrap(),
+                    SampleOutcome::Paused { .. } => panic!("resumed run must complete"),
+                }
+            })
+        };
+        assert_eq!(resumed, expected, "sample_resumable pause+resume must match uninterrupted run bit-for-bit");
+
+        // 5. `sample_streams_resumable` pause at global step 2/4 + resume bit-exact equivalence.
+        let dts_v = vec![0.1_f32, 0.2, 0.3, 0.4];
+        let dts_a = vec![0.25_f32, 0.25, 0.15, 0.35];
+        let full_ms = crate::author::MultiStreamSampler::new(vec![
+            crate::author::StreamUpdateSchedule::from_dts(dts_v.clone()).unwrap(),
+            crate::author::StreamUpdateSchedule::from_dts(dts_a.clone()).unwrap(),
+        ])
+        .unwrap()
+        .with_progress_stage(Some("denoising"));
+        let init_v = [1.0_f32, -2.0];
+        let init_a = [0.5_f32, 3.0];
+
+        let (exp_v, exp_a) = {
+            let mut sf = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(23, 25.0, 4));
+            sf.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+            let mut h = SessionRequestHost::new(&mut sf);
+            with_request(&mut h, |r| {
+                let xv = ready(r.import(HostTensor::from_f32(&init_v, [2]).unwrap())).unwrap();
+                let xa = ready(r.import(HostTensor::from_f32(&init_a, [2]).unwrap())).unwrap();
+                let outs = ready(r.sample_streams(vec![xv, xa], &full_ms, &(), |ops, xs, _st, ()| {
+                    Ok(vec![Some(ops.scale(xs[0], -0.5)?), Some(ops.scale(xs[1], 0.25)?)])
+                }))
+                .unwrap();
+                (
+                    ready(r.readback(&outs[0])).unwrap().to_f32().unwrap(),
+                    ready(r.readback(&outs[1])).unwrap().to_f32().unwrap(),
+                )
+            })
+        };
+
+        let gate_ms = StepYieldGate::new_arc();
+        let gate_ms_trig = Arc::clone(&gate_ms);
+        let (pv, pa, ms_next, ms_total) = {
+            let mut sp1 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(24, 25.0, 4));
+            sp1.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+            let mut h = SessionRequestHost::new(&mut sp1)
+                .with_yield_gate(Arc::clone(&gate_ms))
+                .with_progress_cb(move |step, _total, _msg| {
+                    if step == 2 {
+                        gate_ms_trig.request_clean_yield();
+                    }
+                });
+            with_request(&mut h, |r| {
+                let xv = ready(r.import(HostTensor::from_f32(&init_v, [2]).unwrap())).unwrap();
+                let xa = ready(r.import(HostTensor::from_f32(&init_a, [2]).unwrap())).unwrap();
+                match ready(r.sample_streams_resumable(vec![xv, xa], &full_ms, &(), |ops, xs, _st, ()| {
+                    Ok(vec![Some(ops.scale(xs[0], -0.5)?), Some(ops.scale(xs[1], 0.25)?)])
+                }))
+                .unwrap()
+                {
+                    SampleOutcome::Paused {
+                        state_tensors,
+                        next_step,
+                        total_steps,
+                    } => (
+                        ready(r.readback(&state_tensors[0])).unwrap(),
+                        ready(r.readback(&state_tensors[1])).unwrap(),
+                        next_step,
+                        total_steps,
+                    ),
+                    SampleOutcome::Completed(_) => panic!("expected multi-stream pause at step 2"),
+                }
+            })
+        };
+        assert_eq!((ms_next, ms_total), (2, 4));
+
+        let rem_ms = crate::author::MultiStreamSampler::new(vec![
+            crate::author::StreamUpdateSchedule::from_dts(dts_v[ms_next..].to_vec()).unwrap(),
+            crate::author::StreamUpdateSchedule::from_dts(dts_a[ms_next..].to_vec()).unwrap(),
+        ])
+        .unwrap()
+        .with_step_window(ms_next, ms_total)
+        .unwrap()
+        .with_progress_stage(Some("denoising"));
+        let (res_v, res_a) = {
+            let mut sp2 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(25, 25.0, 4));
+            sp2.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+            let mut h = SessionRequestHost::new(&mut sp2);
+            with_request(&mut h, |r| {
+                let xv = ready(r.import(pv)).unwrap();
+                let xa = ready(r.import(pa)).unwrap();
+                match ready(r.sample_streams_resumable(vec![xv, xa], &rem_ms, &(), |ops, xs, _st, ()| {
+                    Ok(vec![Some(ops.scale(xs[0], -0.5)?), Some(ops.scale(xs[1], 0.25)?)])
+                }))
+                .unwrap()
+                {
+                    SampleOutcome::Completed(outs) => (
+                        ready(r.readback(&outs[0])).unwrap().to_f32().unwrap(),
+                        ready(r.readback(&outs[1])).unwrap().to_f32().unwrap(),
+                    ),
+                    SampleOutcome::Paused { .. } => panic!("resumed multi-stream run must complete"),
+                }
+            })
+        };
+        assert_eq!((res_v, res_a), (exp_v, exp_a), "sample_streams_resumable pause+resume must match bit-for-bit");
+
+        // 6. `sample_resumable` with `start_step > 0` MUST refuse stateful multistep samplers
+        //    (`history_len > 0`) and APG momentum (`momentum != 0.0`) loudly instead of silently
+        //    zeroing trajectory history/momentum on resume.
+        let dpm_sampler = crate::author::Sampler::new(
+            crate::author::SamplerKind::Dpm2m,
+            crate::author::Grid::sigmas(vec![1.0, 0.75, 0.5, 0.25, 0.0], crate::author::SigmaSpace::Flow).unwrap(),
+            crate::author::PredictionKind::Velocity,
+        )
+        .unwrap();
+        let mut s_refuse = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(26, 25.0, 4));
+        s_refuse.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        let mut h_refuse = SessionRequestHost::new(&mut s_refuse);
+        with_request(&mut h_refuse, |r| {
+            let x = ready(r.import(HostTensor::from_f32(&init_vals, [4]).unwrap())).unwrap();
+            let err_hist = ready(r.sample_resumable(x.clone(), 1, &dpm_sampler, &(), |ops, cur, st, ()| {
+                ops.scale_by(cur, st.sigma())
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(err_hist, AuthorError::Unsupported { .. }),
+                "expected Unsupported for Dpm2m resume at start_step=1, got {err_hist:?}"
+            );
+
+            let apg_guided = crate::author::Guided::new(
+                (),
+                (),
+                crate::author::Guidance::Apg {
+                    scale: 5.0,
+                    momentum: -0.75,
+                    norm_threshold: 2.5,
+                },
+            );
+            let err_apg = ready(r.sample_resumable(x, 1, &sampler, &apg_guided, |ops, cur, st, _| {
+                let p = ops.scale_by(cur, st.sigma())?;
+                Ok(crate::author::Preds::joint(p, p))
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(err_apg, AuthorError::Unsupported { .. }),
+                "expected Unsupported for APG momentum resume at start_step=1, got {err_apg:?}"
+            );
+        });
     }
 }

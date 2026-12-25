@@ -22,7 +22,6 @@ use platform::{
 use api::{
     calcifer::{
         CalciferActivity, Down, Event, Heard, Holder, LogEvent, MachineList, News, PROCESS_HEADER, Run, RunList, StreamEvent,
-        output_extension,
         project::{VaultAsk, VaultChanged, VaultEvent},
     },
     error::{Envelope, Error, Kind, STOPPING},
@@ -88,56 +87,6 @@ impl std::fmt::Debug for Client {
     }
 }
 
-/// Where a downloaded workflow output should be written.
-#[derive(Clone, Copy)]
-pub(crate) enum WorkflowOutputTarget<'a> {
-    /// Save directly to this exact file path.
-    File(&'a Path),
-    /// Save inside `dir` as `<stem>[.<ext>]`, inferring `<ext>` from response `Content-Type` and
-    /// disambiguating any filename in `avoid` with `-2`, `-3`, etc.
-    Dir {
-        dir: &'a Path,
-        stem: &'a str,
-        avoid: &'a std::collections::BTreeSet<String>,
-    },
-}
-
-pub(crate) fn resolve_workflow_output_file_name(
-    stem: &str,
-    media_type: &str,
-    avoid: &std::collections::BTreeSet<String>,
-) -> String {
-    let ext = output_extension(media_type);
-    let suffix = ext.trim_start_matches('.');
-    let already_has_ext = !ext.is_empty()
-        && stem
-            .rsplit_once('.')
-            .is_some_and(|(base, existing)| {
-                !base.is_empty() && existing.eq_ignore_ascii_case(suffix)
-            });
-    let (base, ext_part) = if ext.is_empty() || already_has_ext {
-        if let Some((b, existing)) = stem.rsplit_once('.').filter(|(b, _)| !b.is_empty()) {
-            (b, format!(".{existing}"))
-        } else {
-            (stem, String::new())
-        }
-    } else {
-        (stem, ext.to_owned())
-    };
-    let candidate = format!("{base}{ext_part}");
-    if !avoid.contains(&candidate.to_ascii_lowercase()) {
-        return candidate;
-    }
-    let mut n = 2u32;
-    loop {
-        let next = format!("{base}-{n}{ext_part}");
-        if !avoid.contains(&next.to_ascii_lowercase()) {
-            return next;
-        }
-        n = n.saturating_add(1);
-    }
-}
-
 /// A vault operation's public progress. Its terminal response, which may carry a recovery secret,
 /// is returned separately and never sent to the progress renderer.
 pub(crate) enum VaultProgress<'a> {
@@ -145,6 +94,9 @@ pub(crate) enum VaultProgress<'a> {
     Progress { phase: &'a str, files_done: u64, bytes_done: u64, files_total: u64, bytes_total: u64 },
     Notice { message: &'a str },
 }
+
+/// What a vault operation did. Calcifer keeps it until it's told it was read ([`Client::vault_read`]).
+pub(crate) struct VaultAnswer { pub changed: VaultChanged, pub operation: String }
 
 /// A run number is meaningful only inside the explicit project that owns it. `None` is
 /// independent maintenance, never a fallback after a project lookup failed. A run id is unique:
@@ -370,7 +322,7 @@ impl Client {
         path: &str,
         request: &VaultAsk,
         mut progress: impl FnMut(VaultProgress<'_>),
-    ) -> Result<VaultChanged, Error> {
+    ) -> Result<VaultAnswer, Error> {
         let body = json_body(request)?;
         let operation = format!("{path}/operations/p3_{}", write_key());
         let mut reconnects = Backoff::transfer();
@@ -420,8 +372,11 @@ impl Client {
                                 last_progress = Some(point);
                             }
                         }
-                        VaultEvent::Completed { changed } => return Ok(changed),
-                        VaultEvent::Failed { error } => return Err(error),
+                        VaultEvent::Completed { changed } => return Ok(VaultAnswer { changed, operation }),
+                        VaultEvent::Failed { error } => {
+                            self.vault_read(&operation).await;
+                            return Err(error);
+                        }
                     }
                 }
                 // A healthy stream sends keepalives. Silence reattaches to the same recorded
@@ -435,6 +390,11 @@ impl Client {
             };
             self.vault_reconnect(&mut reconnects, moved, reason, &mut progress).await?;
         }
+    }
+
+    /// The answer of `operation` was read, so Calcifer keeps it no longer. Not told, it lets go of it in time.
+    pub(crate) async fn vault_read(&self, operation: &str) {
+        let _ = self.send(Ask::Write, |c, base| c.delete(format!("{base}{operation}"))).await;
     }
 
     async fn vault_reconnect(&self, reconnects: &mut Backoff, moved: bool, reason: &str, progress: &mut impl FnMut(VaultProgress<'_>)) -> Result<(), Error> {
@@ -569,59 +529,6 @@ impl Client {
         moved: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<u64, Error> {
         self.download_checked(path, to, Some(expected), moved).await
-    }
-
-    /// Downloads an emitted output of a `.wasm` workflow, choosing `<stem>.<ext>` when writing to a
-    /// directory based on the response `Content-Type`.
-    pub(crate) async fn download_workflow_output(
-        &self,
-        path: &str,
-        target: WorkflowOutputTarget<'_>,
-    ) -> Result<(PathBuf, u64, String), Error> {
-        self.read_whole(|| async {
-            let answer = self
-                .opened(|c, base| c.get(format!("{base}{path}")))
-                .await?;
-            let media_type = answer
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(';').next())
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
-            let dest = match target {
-                WorkflowOutputTarget::File(to) => {
-                    if let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            Error::new(
-                                Kind::Unavailable,
-                                "download_unwritable",
-                                format!("{}: {e}", to.display()),
-                            )
-                        })?;
-                    }
-                    to.to_path_buf()
-                }
-                WorkflowOutputTarget::Dir { dir, stem, avoid } => {
-                    std::fs::create_dir_all(dir).map_err(|e| {
-                        Error::new(
-                            Kind::Unavailable,
-                            "download_unwritable",
-                            format!("{}: {e}", dir.display()),
-                        )
-                    })?;
-                    let file_name = resolve_workflow_output_file_name(stem, &media_type, avoid);
-                    dir.join(file_name)
-                }
-            };
-            Ok(
-                stream_body_to_file(answer, &dest, None, &|_, _| {})
-                    .await?
-                    .map(|written| (dest, written, media_type)),
-            )
-        })
-        .await
     }
 
     async fn download_checked(

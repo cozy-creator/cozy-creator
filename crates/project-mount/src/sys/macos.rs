@@ -285,6 +285,8 @@ pub(crate) fn unmount_with_budget(
 
 pub(crate) fn detach_stale(_view: &Path) {}
 
+pub(crate) fn detach_moved(_view: &Path) {}
+
 pub(crate) fn ender_cleanup(view: &Path, live: bool) {
     if live {
         let _ = macos_umount(view, true, Duration::from_secs(2));

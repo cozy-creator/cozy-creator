@@ -198,30 +198,12 @@ impl Bound {
 }
 
 impl Bound {
-    /// The payload's canonical JSON: sorted keys, no whitespace, exact integers.
-    pub(crate) fn canonical_payload(&self) -> api::machine::Json {
-        let text = canonical(&Value::Object(self.payload.clone()));
-        api::machine::Json::parse(text).expect("canonical JSON is JSON")
-    }
-}
-
-/// JSON with sorted keys and no whitespace, whatever serde_json's map order.
-fn canonical(value: &Value) -> String {
-    match value {
-        Value::Object(object) => {
-            let mut keys: Vec<&String> = object.keys().collect();
-            keys.sort();
-            let members: Vec<String> = keys
-                .into_iter()
-                .map(|k| format!("{}:{}", Value::String(k.clone()), canonical(&object[k])))
-                .collect();
-            format!("{{{}}}", members.join(","))
-        }
-        Value::Array(values) => format!(
-            "[{}]",
-            values.iter().map(canonical).collect::<Vec<_>>().join(",")
-        ),
-        other => other.to_string(),
+    /// The payload's JSON: its fields sorted, whatever order they came in, and each value as it was given. A language model reads
+    /// a schema's and a function's properties in their own order, and answers in it.
+    pub(crate) fn json(&self) -> api::machine::Json {
+        let mut fields = self.payload.clone();
+        fields.sort_keys();
+        api::machine::Json::parse(Value::Object(fields).to_string()).expect("a payload is JSON")
     }
 }
 
@@ -268,7 +250,7 @@ pub(crate) async fn warm_choices(
             if !bound.files.is_empty() || !bound.tree_files.is_empty() || bound.destination.is_some() {
                 return Err(usage("warm_inputs", "GPU program warming takes scalar inputs, not files, trees or output destinations"));
             }
-            let payload = bound.canonical_payload();
+            let payload = bound.json();
             return Ok((bound.models, Some(payload)));
         }
         notes.push(Note {
@@ -1801,7 +1783,7 @@ fn set_path(
 /// A scalar spelled for `ty`; None when the type has no such spelling.
 pub(super) fn scalar(ty: &Type, raw: &str) -> Option<Value> {
     match ty {
-        Type::Str | Type::Tree | Type::Unknown | Type::Prompt(_) | Type::Shape => Some(Value::String(raw.to_owned())),
+        Type::Str | Type::Tree | Type::Json | Type::Unknown | Type::Prompt(_) | Type::Shape => Some(Value::String(raw.to_owned())),
         Type::Int | Type::Seed => integer(raw),
         Type::Float => raw
             .parse::<f64>()
@@ -2074,11 +2056,11 @@ fn validate_with_dropped(
     let package = target
         .rsplit_once('/')
         .map_or(target, |(package, _)| package);
-    if !api::calcifer::tool::supports_instruction_edit(package) && document_has_edit_role(document) {
+    if !callable.supports_instruction_edit() && document_has_edit_role(document) {
         return Err(Error::new(
             Kind::Validation,
             "edit_unsupported",
-            format!("{target}: base SDXL models do not support instruction-based image editing."),
+            format!("{target}: this model does not support instruction-based image editing."),
         )
         .remedy(api::calcifer::tool::INSTRUCTION_EDIT_UNSUPPORTED_REMEDY));
     }
@@ -2126,7 +2108,11 @@ fn validate_with_dropped(
                     problems.push(msg);
                 }
             }
-            _ => unknown_top.push(name.clone()),
+            _ => {
+                if !callable.request.open {
+                    unknown_top.push(name.clone());
+                }
+            }
         }
     }
     for field in &callable.request.fields {
@@ -2322,7 +2308,7 @@ fn non_file_branch_matches_staged(ty: &Type, value: &Value) -> bool {
         (Type::Literal(members), value) => members.iter().any(|m| same(m, value)),
         (Type::List(_), Value::Array(_)) => true,
         (Type::Map(_) | Type::Struct(_) | Type::Pickup(_), Value::Object(_)) => true,
-        (Type::Model | Type::Unknown, _) => true,
+        (Type::Model | Type::Json | Type::Unknown, _) => true,
         _ => false,
     }
 }
@@ -2446,6 +2432,7 @@ fn check_staged_value(
         | Type::Shape
         | Type::Seed
         | Type::Model
+        | Type::Json
         | Type::Unknown => Ok(()),
     }
 }
@@ -2548,7 +2535,7 @@ fn check(ty: &Type, value: &mut Value, path: &str) -> Vec<String> {
         *value = spelled;
     }
     match (ty, &mut *value) {
-        (Type::Unknown | Type::Model, _)
+        (Type::Json | Type::Unknown | Type::Model, _)
         | (Type::Str, Value::String(_))
         | (Type::Bool, Value::Bool(_))
         | (Type::Null, Value::Null)
