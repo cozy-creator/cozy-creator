@@ -11628,6 +11628,8 @@ mod tests {
     };
     use tensorfs::store::Store;
 
+    use strassen::prelude::{ModelInputs, Request, entrypoint};
+
     use super::*;
     use flux_3_klein::Flux3KleinModel;
 
@@ -12643,6 +12645,61 @@ mod tests {
             encode_only: false,
         };
         host.prepare_request(family, entrypoint, payload, &meta)
+    }
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "warns", summary = "Answers with a warning")]
+    struct WarnsInputs {
+        prompt: String,
+    }
+
+    #[entrypoint(package = "_/test-warns")]
+    async fn warns(req: &mut Request<'_>, _args: WarnsInputs) -> strassen::AuthorResult<Value> {
+        req.warn("images", "one is too dark to read");
+        Ok(json!({"text": "ok"}))
+    }
+
+    /// What a request asked for in vain reaches the engine: a field its function doesn't use, and
+    /// what a language model says from its worker thread.
+    #[test]
+    fn an_ignored_field_and_a_models_warning_reach_the_engine() {
+        let request = json!({"prompt": "test", "lora_mode": "bake"});
+        let prepared = prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein-9b-distilled", &request).unwrap();
+
+        let mut registry = strassen::author::OperationRegistry::new();
+        registry.register(&WARNS_REGISTRATION).unwrap();
+        let engine = strassen::Engine::cpu(strassen::SmArch::Sm120);
+        let store = Arc::new(strassen::author::CheckpointWeightStore::new());
+        let worker = strassen_model::WorkerLlmHost::open_mounted(engine, None, store, "model", BTreeMap::new(), BTreeMap::new(), None).unwrap();
+        let job = strassen_model::LlmWorkerJob {
+            request_id: 1,
+            package: "_/test-warns".into(),
+            entrypoint: "warns".into(),
+            expected_schema_hash: Some(WARNS_REGISTRATION.schema_hash()),
+            payload: json!({"prompt": "test"}),
+            decoded_input: None,
+            registry: Arc::new(registry),
+            authority_scope: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            loras: strassen::adapter::LoraSet::empty_arc(),
+            staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
+            staged_image_max_edge: None,
+            staged_videos: Vec::new(),
+            resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::new(),
+        };
+        let mut rows = prepared.adjustments;
+        rows.extend(worker.submit_and_stream(job, |_| {}).unwrap().warnings);
+
+        let line = serde_json::to_vec(&attach_frame_adjustments(Frame::default(), &rows)).unwrap();
+        let read: Frame = serde_json::from_slice(&line).unwrap();
+        let read: Vec<_> = read.adjustment_rows().map(|row| row.unwrap()).collect();
+        let said: Vec<_> = read.iter().map(|row| (row.field.as_str(), row.kind.as_str(), row.requested.as_str(), row.reason.as_str())).collect();
+        assert_eq!(said, [
+            ("lora_mode", "ignored", "bake", "`flux3-klein/generate` doesn't use this field"),
+            ("images", "warn", "", "one is too dark to read"),
+        ]);
     }
 
     #[test]

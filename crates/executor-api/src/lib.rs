@@ -1376,7 +1376,58 @@ pub struct Frame {
     pub resident_models: Option<Vec<ResidentModel>>,
 }
 
+/// One request field an executor served other than as sent: a row of [`Frame::adjustments`], which
+/// the engine keeps with the run.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Adjustment {
+    /// The request field's path: `steps`, `assets.2.asset`.
+    pub field: String,
+    pub kind: AdjustmentKind,
+    pub requested: String,
+    pub applied: String,
+    pub reason: String,
+    /// `handler`, or what the Runtime applied: `policy`, `checkpoint:…`, `adapter:…`.
+    pub source: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdjustmentKind {
+    Adjusted,
+    Clamp,
+    Warn,
+    /// An input the function has no use for, left out.
+    Ignored,
+}
+
+impl AdjustmentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adjusted => "adjusted",
+            Self::Clamp => "clamp",
+            Self::Warn => "warn",
+            Self::Ignored => "ignored",
+        }
+    }
+}
+
+impl From<Adjustment> for Value {
+    fn from(row: Adjustment) -> Self {
+        serde_json::json!(row)
+    }
+}
+
 impl Frame {
+    /// The rows of `adjustments`, each read by itself: a malformed one is an error that names it.
+    pub fn adjustment_rows(&self) -> impl Iterator<Item = Result<Adjustment, String>> {
+        let rows: &[Value] = match &self.adjustments {
+            Value::Null => &[],
+            Value::Array(rows) => rows.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        rows.iter().map(|row| Adjustment::deserialize(row).map_err(|error| format!("{error}: {row}")))
+    }
+
     /// A `log` observation (`Telemetry.log`) as its log line: the level (debug, info, warning or
     /// error) and the message followed by ` key=value` for each field.
     pub fn log(&self) -> Option<(&'static str, String)> {

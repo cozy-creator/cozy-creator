@@ -4129,6 +4129,7 @@ dependencies = [
  "cozy-inputs-derive",
  "cozy-plugin-spec",
  "cozytensors",
+ "executor-api",
  "hashbrown 0.17.1",
  "libloading 0.9.0",
  "platform",
