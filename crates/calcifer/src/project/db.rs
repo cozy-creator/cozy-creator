@@ -420,6 +420,7 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
     conn.execute_batch(super::journal::WORDS).map_err(e)?;
     conn.execute_batch(super::journal::ROUTES).map_err(e)?;
+    conn.execute_batch(super::journal::RESPONSES).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     crate::store::register_owner(conn, path.parent().map(Path::to_owned)).map_err(e)?;
