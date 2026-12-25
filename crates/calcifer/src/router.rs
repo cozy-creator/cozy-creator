@@ -38,6 +38,7 @@ use tokio::sync::watch;
 use crate::{
     api::Api,
     project::{binder, format, graph},
+    toolbox::{normalize_family, tool_families},
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
 
@@ -416,10 +417,6 @@ fn canonical_tool_id(id: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn canonical_pkg(pkg: &str) -> String {
-    shown(pkg.trim()).to_ascii_lowercase()
-}
-
 fn canonical_model_slug(reference: &str) -> String {
     let trimmed = reference.trim();
     let (raw, _) = model_ref::components(trimmed);
@@ -433,13 +430,6 @@ fn canonical_model_slug(reference: &str) -> String {
             shown(no_pin).to_ascii_lowercase()
         }
     }
-}
-
-fn normalize_family(family: &str) -> String {
-    family
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['_', ' '], "-")
 }
 
 fn is_post_processor(tool: &CatalogTool, constraints: PromptConstraints) -> bool {
@@ -584,26 +574,8 @@ pub(crate) fn filter_candidate_tools(
 }
 
 fn families_of_tool(tool: &CatalogTool) -> BTreeSet<String> {
-    let mut fams = BTreeSet::new();
-    if let Some(fam) = tool.family.as_deref() {
-        let norm = normalize_family(fam);
-        if !norm.is_empty() {
-            fams.insert(norm);
-        }
-    }
-    for slot in &tool.slots {
-        if let Some(fam) = slot.family.as_deref() {
-            let norm = normalize_family(fam);
-            if !norm.is_empty() {
-                fams.insert(norm);
-            }
-        }
-    }
-    let pkg = normalize_family(&canonical_pkg(&tool.package));
-    if !pkg.is_empty() {
-        fams.insert(pkg);
-    }
-    fams
+    let slots = tool.slots.iter().filter_map(|slot| slot.family.as_deref());
+    tool_families(&tool.package, tool.family.as_deref().into_iter().chain(slots))
 }
 
 fn query_tokens(original_prompt: &str, mentions: &[RouteMention]) -> HashSet<String> {
@@ -1931,7 +1903,7 @@ mod tests {
     }
 
     fn builtin_tools_with_cozy() -> Vec<Tool> {
-        let mut tools = crate::toolbox::builtin_tools_with_families();
+        let mut tools = api::builtins::tools();
         tools.push(tool::edit());
         tools.push(tool::auto_tool("image"));
         tools
