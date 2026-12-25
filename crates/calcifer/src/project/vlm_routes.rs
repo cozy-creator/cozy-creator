@@ -905,7 +905,9 @@ mod tests {
         assert_eq!(trimmed.2["edit_mode"], "motion_transfer");
         assert_eq!(trimmed.2["media"][0], json!({"slot": 1, "role": "edit", "kind": "video", "label": "", "asset": format!("{clip} frames 48-120")}));
 
-        let in_words = |mode: &str| ask(json!({"prompt": format!("<plate:Turn> {ASKED}"), "edit": mode}));
+        let in_words = |mode: &str| ask(json!({"prompt": format!("<Edit:Turn> {ASKED}"), "edit": mode}));
+        let legacy = ask(json!({"prompt": format!("<plate:Turn> {ASKED}"), "edit": "motion_transfer"}));
+        assert_eq!(in_words("motion_transfer").2, legacy.2);
         let all = [
             ("whole", first),
             ("another clip", guided("<Walk>", "motion_transfer")),

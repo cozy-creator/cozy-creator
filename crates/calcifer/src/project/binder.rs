@@ -640,10 +640,13 @@ impl<'a> Binder<'a> {
                 continue;
             }
             let Some(mention) = self.mention_of(inner) else { continue };
-            if !mention.is_edit() || self.text_box(&mention) || self.kind_of(&mention).is_none() {
-                continue;
+            // An additional plain reference to the same plate remains a reference.
+            if mention.is_edit() && !self.text_box(&mention)
+                && let Some(kind) = self.kind_of(&mention)
+                && !self.supplies_plate(&kind)
+            {
+                edited_keys.insert(self.canonical_target_key(&mention));
             }
-            edited_keys.insert(self.canonical_target_key(&mention));
         }
     }
 
@@ -1020,6 +1023,24 @@ impl<'a> Binder<'a> {
         text
     }
 
+    fn supplies_plate(&self, kind: &str) -> bool {
+        kind == "video"
+            && self.declared_slot("plate").is_some_and(|s| s.field.wire == Wire::Required && !s.many && s.kind == "video")
+    }
+
+    fn record_edit_target(&mut self, mention: &graph::Mention, inner: &str) {
+        let canonical = self.canonical_target_key(mention);
+        match &self.edit_target {
+            None => self.edit_target = Some((canonical, inner.to_owned())),
+            Some((first, _)) if *first != canonical => {
+                if !self.extra_edits.iter().any(|held| held == inner) {
+                    self.extra_edits.push(inner.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn canonical_target_key(&self, mention: &graph::Mention) -> String {
         let base = self
             .box_of(mention)
@@ -1083,6 +1104,13 @@ impl<'a> Binder<'a> {
                     PromptAction::Strip
                 }
             };
+        }
+        // Count the edit before assigning this mention to the required video input.
+        // Existing slot handling checks ranges, explicit field conflicts and duplicates.
+        let mut mention = mention;
+        if mention.is_edit() && self.kind_of(&mention).is_some_and(|kind| self.supplies_plate(&kind)) {
+            self.record_edit_target(&mention, inner);
+            mention.role = MentionRole::Slot("plate");
         }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
@@ -1232,16 +1260,7 @@ impl<'a> Binder<'a> {
             return PromptAction::Words(mention.name.to_owned());
         }
         if mention.is_edit() {
-            let canonical = self.canonical_target_key(&mention);
-            match &self.edit_target {
-                None => self.edit_target = Some((canonical, inner.to_owned())),
-                Some((first, _)) if *first != canonical => {
-                    if !self.extra_edits.iter().any(|held| held == inner) {
-                        self.extra_edits.push(inner.to_owned());
-                    }
-                }
-                _ => {}
-            }
+            self.record_edit_target(&mention, inner);
         }
         let is_edited = self.is_edited_mention(&mention);
         let role = if is_edited { "edit" } else { "reference" };
@@ -1520,19 +1539,10 @@ impl<'a> Binder<'a> {
     /// `inner` as a mention: a box written with a dotted name, whole, else by the grammar.
     fn mention_of<'m>(&self, inner: &'m str) -> Option<graph::Mention<'m>> {
         let (role, stripped) = graph::strip_role(inner);
-        let mut mention = match self.call.doc.dotted_box(stripped) {
-            Some(_) => graph::Mention { role, name: stripped, version: None, part: None, span: None },
-            None => graph::mention(inner)?,
-        };
-        // A required source video is the edit target. Resolve it before the edit scan so the
-        // clip goes through normal slot validation and is never added as a prompt reference too.
-        if mention.is_edit()
-            && self.declared_slot("plate").is_some_and(|s| s.field.wire == Wire::Required && !s.many && s.kind == "video")
-            && self.kind_of(&mention).as_deref() == Some("video")
-        {
-            mention.role = MentionRole::Slot("plate");
+        match self.call.doc.dotted_box(stripped) {
+            Some(_) => Some(graph::Mention { role, name: stripped, version: None, part: None, span: None }),
+            None => graph::mention(inner),
         }
-        Some(mention)
     }
 
     /// Whether `mention` is a Text box's: its words are in already (`Doc::inline`), and one left in by a cycle stays as written.
@@ -3503,6 +3513,30 @@ mod tests {
         assert_eq!(bound_plate.payload["plate"], json!("cut:0"));
         assert_eq!(bound_plate.cut_slots, vec!["/plate".to_owned()]);
         assert_eq!(bound_plate.payload["prompt"]["text"], json!("Turn daylight into neon rain."));
+
+        // The ordinary Edit spelling must agree with saved Plate prompts, including trims.
+        let edited = |text: &str, field: Option<&str>| {
+            let mut fields = Map::from_iter([("prompt".to_owned(), json!(text))]);
+            if let Some(plate) = field {
+                fields.insert("plate".into(), json!(plate));
+            }
+            bind(&Call { fields: &fields, ..edit_call })
+        };
+        let alias = edited("<Edit:clip:0-24> Turn daylight into neon rain.", None).unwrap();
+        assert_eq!(alias.payload, bound_plate.payload);
+        assert_eq!(alias.cuts, bound_plate.cuts);
+        assert_eq!(alias.cut_slots, bound_plate.cut_slots);
+        for text in ["<edit:clip> Swap her in <edit:hero>.", "<edit:hero> Swap her in <edit:clip>."] {
+            assert_eq!(edited(text, None).unwrap_err().code, "multiple_edit_targets");
+        }
+        assert_eq!(edited("<Edit:clip> Change the light.", Some("<clip:0-24>")).unwrap_err().code, "slot_conflict");
+        let both = edited("<Edit:clip> Keep the camera of <clip>.", Some("<clip>")).unwrap();
+        assert_eq!(both.payload["plate"], json!(clip_orig));
+        assert_eq!(both.payload["prompt"]["references"][0]["role"], "reference");
+        let same_video = Map::from_iter([("prompt".to_owned(), json!("<Edit:clip> Change the light."))]);
+        let generated = bind(&h3_call!(&same_video)).unwrap();
+        assert!(!generated.payload.contains_key("plate"));
+        assert_eq!(generated.payload["prompt"]["references"][0]["role"], "edit");
 
         // 11. `Type::Media` slot binds full media object with description, and `foreseen` fills unmade slot placeholders.
         let media_callable: Callable = serde_json::from_value(json!({
