@@ -122,6 +122,18 @@ pub fn compare_rc_build(
     }
 }
 
+/// Whether a machine on `current` moves onto the newest of the RC's `builds` ([`rc_builds`]): never back from an RC or dev build
+/// that is newer. From a release it moves in any case, unless the index is the old one kept while it's replaced.
+pub fn moves_onto_rc(builds: &[Build], current: &str, from_old_index: bool) -> bool {
+    let Some(newest) = builds.first() else { return false };
+    let listed: Vec<String> = builds.iter().map(|build| build.version.clone()).collect();
+    match compare_rc_build(&newest.version, current, &listed, from_old_index) {
+        VersionMove::Up => true,
+        VersionMove::Stay => false,
+        VersionMove::Down => !dev(current) && !from_old_index,
+    }
+}
+
 /// Rolling RC checksum index asset names published by `rc-dev.yaml`.
 pub const RC_SUMS: &str = "SHA256SUMS";
 pub const RC_SUMS_OLD: &str = "SHA256SUMS.old";
@@ -360,6 +372,23 @@ mod tests {
         assert_eq!(shown("0.29.0-dev+gdeadbeef"), "deadbeef");
         assert_eq!(shown("0.29.0+dev.g1a2b3c4d"), "1a2b3c4d");
         assert_eq!(shown("0.29.0"), "0.29.0");
+    }
+
+    #[test]
+    fn a_machine_moves_onto_the_rc_but_never_back_from_a_newer_build() {
+        let versions = ["0.29.0-rc.18+g22222222", "0.29.0-rc.17+g11111111", "0.29.0-dev+g00000000"];
+        let sums: String = versions.iter().map(|v| format!("{}  cozy-{v}-linux-x86_64\n", "a".repeat(64))).collect();
+        let moves = |from: usize, current: &str, old| moves_onto_rc(&rc_builds(&sums, "cozy", "linux/x86_64")[from..], current, old);
+        assert!(moves(0, versions[2], false));
+        assert!(moves(0, versions[1], false));
+        assert!(!moves(0, versions[0], false));
+        assert!(!moves(1, versions[0], false));
+        assert!(!moves(2, versions[0], false));
+        assert!(!moves(0, "0.30.0-rc.1+g33333333", false));
+        // A release's image that follows the RC goes onto it, unless the list is the old one.
+        assert!(moves(0, "0.29.0", false));
+        assert!(!moves(0, "0.29.0", true));
+        assert!(!moves(3, versions[1], false), "no build for this platform");
     }
 
     #[test]
