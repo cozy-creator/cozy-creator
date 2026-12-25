@@ -1059,6 +1059,14 @@ fn a_client_calls_them_too() {
         chat.edits("note", json!({"fields": {"text": "Mine now"}})).await;
         assert_eq!((keyed().await, chat.field("note", "text")), (first, json!("Mine now")));
 
+        // A keyed write waits for one flush, its answer in it.
+        let flushed = chat.project.folder.durable().sync_count();
+        let moved = json!({"cards": {"note": {"x": 5.0, "y": 5.0, "w": 320.0}}});
+        let reply = chat.http.patch(format!("{}/canvas", chat.at)).header("idempotency-key", "move-1").json(&moved).send().await.unwrap();
+        let answer = reply.bytes().await.unwrap();
+        assert_eq!(chat.project.folder.durable().sync_count(), flushed + 1);
+        assert_eq!(chat.project.folder.keyed("move-1").unwrap().unwrap().answer.unwrap().2, answer);
+
         // Where the canvas stands is no such write: it's kept, and its answer isn't.
         let view = json!({"viewport": {"x": 4.0, "y": 2.0, "zoom": 1.0}});
         let reply = chat.http.patch(format!("{}/view", chat.at)).header("idempotency-key", "view-1").json(&view).send().await.unwrap();

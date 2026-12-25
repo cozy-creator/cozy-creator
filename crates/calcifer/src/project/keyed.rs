@@ -167,7 +167,7 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
                     let request = Request::from_parts(parts, Body::from(bytes));
                     let claim = Claim { key: Some((key.clone(), digest.clone())), ..Claim::default() };
                     // Where the canvas stands is said anew at each move: no answer of it is kept, so none waits on the disk.
-                    let view = request.uri().path().ends_with("/view");
+                    let view = is_project_part(request.uri().path(), "view");
                     let response = CLAIM.scope(RefCell::new(claim), next.run(request)).await;
                     if view { response } else { keep_here(folder, &key, digest, response).await }
                 }
@@ -290,13 +290,18 @@ async fn keep_created(api: &Arc<Api>, key: &str, digest: String, response: Respo
 }
 
 fn is_render_actions_path(path: &str) -> bool {
+    is_project_part(path, "render-actions")
+}
+
+/// Whether `path` is `part` of a project itself, not of a box or a take of it, which can have any name.
+fn is_project_part(path: &str, part: &str) -> bool {
     let Some(rest) = path.strip_prefix("/v1/projects/") else {
         return false;
     };
     let Some((id, tail)) = rest.split_once('/') else {
         return false;
     };
-    !id.is_empty() && tail == "render-actions"
+    !id.is_empty() && tail == part
 }
 
 fn request_digest(method: &Method, path_and_query: &str, bytes: &[u8], receipt: bool) -> String {
@@ -340,6 +345,8 @@ mod tests {
         assert!(!is_render_actions_path("/v1/projects/proj-1/assets/render-actions"));
         assert!(!is_render_actions_path("/v1/projects/proj-1/render-actions/cut1"));
         assert!(!is_render_actions_path("/v1/render-actions"));
+        assert!(is_project_part("/v1/projects/proj-1/view", "view"));
+        assert!(!is_project_part("/v1/projects/proj-1/assets/view", "view"));
     }
 
     #[test]
