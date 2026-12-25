@@ -737,12 +737,6 @@
   align-items: center;
   gap: 6px;
 }
-.enhanced-drawer-skip {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: var(--small);
-}
 .enhanced-drawer-note {
   margin: 0;
   font-size: 11px;

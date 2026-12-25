@@ -473,6 +473,14 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
     }
 }
 
+/// `project_id` is new to `engine` for who next asks for something of it (`admit`).
+pub(crate) fn opens_anew(engine: &Engine, project_id: &str) {
+    let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
+    if let Some(scope) = scope {
+        scope.open.lock().unwrap().retain(|by| !std::ptr::eq(by.as_ptr(), engine));
+    }
+}
+
 /// The project has no unfinished run here any more (`Journal::rested`).
 pub(crate) fn let_go(project_id: &str) {
     let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
@@ -673,9 +681,18 @@ pub(crate) fn kind(error: &io::Error) -> String {
     }
 }
 
-/// Whether the machine's log may hold what run `run`'s work says: a project's stays in that run's own history.
+/// Whether the machine's log may hold what run `run`'s work says: a project's stays in that run's own history, and a list's item
+/// doesn't say whose it is.
 fn said_openly(engine: &crate::execution::Engine, run: &str) -> bool {
-    !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None))
+    !engine.is_zero_trace()
+        && current().is_none()
+        && !crate::ahead::hidden(engine.run_name(run).sent_as())
+        && matches!(engine.private_storage(run), Ok(None))
+}
+
+/// What a line about run `run` adds where the machine's log may hold it, else nothing.
+pub(crate) fn openly(engine: &crate::execution::Engine, run: &str, detail: std::fmt::Arguments) -> String {
+    if said_openly(engine, run) { detail.to_string() } else { String::new() }
 }
 
 /// `what` of run `run` failed: the log has the error's text, or of a project's run its `kind`, and its root's own history the text.

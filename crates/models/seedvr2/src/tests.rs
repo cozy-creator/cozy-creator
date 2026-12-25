@@ -1,5 +1,10 @@
 //! Targeted mathematical & structural invariants for SeedVR2 7B on Strassen v2.
 
+use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::pipeline::OperationId;
+use strassen::author::{AuthorSession, RequestSpec};
+use strassen::exec::planner::HardwareBudget;
+use strassen::{Engine, SmArch};
 use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas, picture_size};
 use strassen_media::color::{ColorCorrection, correct_frame_chw_f32};
 use strassen_media::image::RgbImage;
@@ -8,6 +13,7 @@ use strassen_media::tiling::{TemporalFadeMode, crossfade_rgb8_overlap, mirror_ex
 use crate::config::SeedVr2Config;
 use crate::dit::build_window_plan;
 use crate::entrypoints::package;
+use crate::pipeline::{Decoded, match_colors};
 
 #[test]
 fn window_plan_bijection_and_per_window_rope_invariants() {
@@ -229,4 +235,51 @@ fn prepare_upscale_image_sets_single_image_rgba_contract_and_migrated_config_des
         crate::config::SeedVr2VaeConfig::from_v2_header(&v2).unwrap(),
         (crate::config::VAE_COMPONENT_NAME.into(), partial_vae)
     );
+}
+
+/// The engine ends a run that shows no progress for 240 s, and the colors of a long video take longer than that (cr-607).
+#[test]
+fn matching_the_colors_counts_each_frame() {
+    let (width, height, left, top) = (40usize, 24usize, 4usize, 4usize);
+    let (canvas_w, canvas_h, decoded_frames, wanted) = (48usize, 32usize, 5usize, 3usize);
+    let value = |c: usize, t: usize, y: usize, x: usize| ((c * 37 + t * 11 + y * 3 + x) % 256) as f32 / 127.5 - 1.0;
+    // The border and the frames that only fill up the decoder's count hold what must not be seen.
+    let mut cthw = vec![9.0_f32; 3 * decoded_frames * canvas_h * canvas_w];
+    for c in 0..3 {
+        for t in 0..wanted {
+            for y in 0..height {
+                for x in 0..width {
+                    cthw[((c * decoded_frames + t) * canvas_h + top + y) * canvas_w + left + x] = value(c, t, y, x);
+                }
+            }
+        }
+    }
+    let sources = vec![vec![128u8; width * height * 3]; wanted];
+    let budget = HardwareBudget {
+        usable_vram_bytes: 256 << 20,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 0.1,
+    };
+    let mut session = AuthorSession::new(
+        Engine::cpu(SmArch::Sm120),
+        RequestSpec::new(1, OperationId::new("seedvr2", "colors"), budget),
+    );
+    let mut counted = Vec::new();
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_count_cb(|done, total, _| counted.push((done, total)));
+    let decoded = Decoded { cthw: &cthw, frames: decoded_frames, width: canvas_w, height: canvas_h, left, top };
+    let frames = with_request(&mut host, |req| {
+        match_colors(req, &decoded, &sources, width, height, ColorCorrection::None)
+    })
+    .unwrap();
+    drop(host);
+    assert_eq!(counted, [(1, 3), (2, 3), (3, 3)]);
+    for (t, frame) in frames.iter().enumerate() {
+        for (i, &got) in frame.data.iter().enumerate() {
+            let want = (value(i % 3, t, i / 3 / width, i / 3 % width) + 1.0) * 0.5 * 255.0;
+            assert_eq!(got, want as u8, "frame {t} byte {i}");
+        }
+    }
 }

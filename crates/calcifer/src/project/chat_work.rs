@@ -132,7 +132,7 @@ pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
             working.insert(answer.clone(), false);
         }
         let (api, working) = (api.clone(), Working { project: project.clone(), answer, over: false });
-        tokio::spawn(drive(api, working));
+        project.spawn(drive(api, working));
     }
 }
 

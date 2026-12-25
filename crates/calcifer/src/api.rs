@@ -380,8 +380,13 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
 #[derive(Debug)]
 pub(crate) struct Refusal(pub Error);
 
+/// The code of a refusal, beside its answer.
+#[derive(Clone)]
+pub(crate) struct Refused(pub(crate) String);
+
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
+        let code = Refused(self.0.code.clone());
         let status = StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
         let wait = self.0.retry_after_s;
         let mut response = (status, Json(Envelope { error: self.0 })).into_response();
@@ -394,6 +399,7 @@ impl IntoResponse for Refusal {
         if let Some(wait) = wait {
             response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
         }
+        response.extensions_mut().insert(code);
         response
     }
 }
@@ -813,7 +819,7 @@ pub(crate) async fn show(
     (run.name, run.project, run.project_id, run.stalled) = (record.name, record.project, record.project_id, record.stalled);
     run.request = crate::runs::asked(&row);
     if let Some(asked) = run.request.as_mut().filter(|_| row.kind == api::calcifer::Kind::Call) {
-        asked.prompt = api.calcifer.prompt(&row.id)?.asked;
+        asked.prompt = api.calcifer.prompt(&row)?.asked;
     }
     run.report = crate::runs::report::of(&run);
     Ok(Json(run))

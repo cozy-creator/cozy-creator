@@ -136,11 +136,7 @@ pub(crate) fn effective_priority(
     if caps.is_some_and(|c| c.is_interactive()) {
         api::machine::RequestPriority::Interactive
     } else {
-        tracing::warn!(
-            package,
-            entrypoint,
-            "downgrading interactive priority request on non-interactive entrypoint to background (cl-1414 SC-10)"
-        );
+        tracing::warn!("a run asks for interactive priority, but its function isn't an interactive one: it goes to the background (cl-1414 SC-10)");
         api::machine::RequestPriority::Background
     }
 }
@@ -171,6 +167,27 @@ pub(crate) struct Runs {
 }
 
 impl Runs {
+    /// Project `project_id`'s records went, with those of its unfinished `runs`: so does what this machine holds of it beside them.
+    pub(crate) fn erased(&self, project_id: &str, runs: &[RunKey]) {
+        if let Some(calls) = self.service.calls() {
+            for run in runs {
+                calls.end_fetches(&run.id);
+                calls.ended(&run.id);
+            }
+        }
+        self.drop_caches(project_id);
+    }
+
+    /// Project `project_id`'s idle CPU workers end, and the GPU workers and memos keep nothing of it.
+    pub(crate) fn drop_caches(&self, project_id: &str) {
+        if let Some(pool) = self.service.pool() {
+            if let Err(error) = pool.close_project_namespace(project_id) {
+                tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error));
+            }
+        }
+        self.purge_private_wasm_memo(project_id);
+    }
+
     /// Purge all `.wasm` memo entries for local private project `project_id` and release their
     /// memo-owned `wasm-memo:*` artifact leases.
     pub(crate) fn purge_private_wasm_memo(&self, project_id: &str) -> usize {
@@ -212,7 +229,11 @@ impl Runs {
         let (unused, mut waits) = vault.unused_scopes();
         for scope in unused {
             waits |= !self.lock_if_unused(&scope, lifecycle).unwrap_or_else(|error| {
-                tracing::warn!("a project nobody uses here any more couldn't be locked, and is tried again: {error:?}");
+                let why = match &error {
+                    crate::sealed_vault::LockError::Io(error) => crate::private_io::kind(error),
+                    other => format!("{other:?}"),
+                };
+                tracing::warn!("a project nobody uses here any more couldn't be locked, and is tried again: {why}");
                 false
             });
         }
@@ -974,10 +995,7 @@ impl Runs {
             match read {
                 Ok(plan) => plans.extend(plan.map(|plan| (function.split_once('/').map(|(distribution, _)| distribution), plan))),
                 Err(error) if function == entrypoint || error.code == crate::published::CANCELED => return Err(error),
-                Err(error) => match crate::private_io::current().is_none() {
-                    true => tracing::warn!("run {id}: {function}'s weights aren't fetched ahead: {}", error.message),
-                    false => tracing::warn!("private run {id}: model prefetch is unavailable"),
-                },
+                Err(error) => crate::private_io::warning(&self.service.engine, id, format_args!("{function}'s weights aren't fetched ahead: {}", error.message)),
             }
         }
         let selected = |slot: &str| {
@@ -1024,7 +1042,7 @@ impl Runs {
                 Ok(Drafted::Held(run)) => {
                     // A run a restart left `needs_access` takes the re-sent spec's access and prepares on.
                     if self.service.engine.unpark(&run.id)? {
-                        self.prepare_later(actor, &run.id, spec)?;
+                        self.prepare_later(actor, &run.id, spec).inspect_err(|_| self.service.engine.end_observation(&run.id))?;
                     }
                     answers.push(Some(Ok((*run, false))))
                 }
@@ -1046,11 +1064,16 @@ impl Runs {
             .collect();
         let accepted = self.service.engine.accept_runs(actor, accepting, synced)?;
         drop(custody);
+        // One whose preparation can't start holds up none of the others, and waits for its project's next opening.
+        let mut failed = None;
         for ((at, _, spec, ..), accepted) in drafts.into_iter().zip(accepted) {
             answers[at] = Some(match accepted {
                 Ok((record, new)) => {
                     if new {
-                        self.prepare_later(actor, &record.id, spec)?;
+                        if let Err(error) = self.prepare_later(actor, &record.id, spec) {
+                            self.service.engine.end_observation(&record.id);
+                            failed.get_or_insert(error);
+                        }
                     }
                     Ok((record, new))
                 }
@@ -1058,7 +1081,7 @@ impl Runs {
                 Err(error) => Err(refused("invalid_run_id", error.to_string())),
             });
         }
-        Ok(answers.into_iter().map(|answer| answer.expect("each run answered")).collect())
+        failed.map_or_else(|| Ok(answers.into_iter().map(|answer| answer.expect("each run answered")).collect()), Err)
     }
 
     /// New run `id` as the journal takes it, and the objects it takes custody of, under the
@@ -1880,7 +1903,7 @@ impl Runs {
             return warm_result(json!({}), models);
         }
         if self.service.engine.files_in_memory() && self.service.engine.memory_root().is_none() {
-            return Err(refused("machine_memory_small", crate::output_capacity::NO_ROOM));
+            return Err(refused("machine_memory_small", api::output_capacity::NO_ROOM));
         }
         // A warm run naming no entrypoint installs its code, then makes its choices present.
         let install_only = spec.warm && spec.entrypoint.is_empty();
@@ -1976,14 +1999,8 @@ impl Runs {
         }
         let admitted = needs::Admitted::of(&interface);
         for fault in admitted.faults() {
-            tracing::warn!(
-                run = id,
-                package = %installation.package,
-                function = %fault.function,
-                slot = %fault.slot,
-                reason = %fault.reason,
-                "package rule fault at admission; treating slot as unruled"
-            );
+            crate::private_io::warning(&self.service.engine, id, format_args!("{}/{}: its rule for {} can't be read, so it is taken as unruled: {}",
+                installation.package, fault.function, fault.slot, fault.reason));
         }
         // What its function's rules say this request needs of its models and of the functions it calls (cl-1103), and what it wants
         // of them by slot: its caller's walk of those rules, or the same walk here.
@@ -2007,16 +2024,13 @@ impl Runs {
             }
         }
         let wants = needs::wants(&interface, &[], &spec.entrypoint, &ruled);
-        // A list item's plan, said: which of its request's fields its rules read, and what they made of them (cl-1123).
+        // A list item's plan, said in numbers (cl-1123).
         if crate::ahead::hidden(caller.sent_as()) {
-            let fields: Vec<&String> = spec.input.as_object().map(|input| input.keys().collect()).unwrap_or_default();
-            let loras: Vec<String> = (spec.models.iter())
-                .flat_map(|choice| choice.adapters.iter().map(move |lora| format!("{} on {}", if lora.source.is_empty() { &lora.model } else { &lora.source }, choice.parameter)))
-                .collect();
-            crate::private_io::info(&self.service.engine, id, format_args!(
-                "its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}, with its LoRAs {loras:?}; planned in {} ms, its code ready in {installed_ms} ms",
-                fields.len(), ruled.needed, ruled.unneeded, ruled.unanswered, wants.needed, wants.either, wants.extras, planning.elapsed().as_millis()
-            ));
+            tracing::info!(run = %id,
+                "its request ({} fields); its rules hold for {} models, not for {}, give no answer for {}; it needs {}, with {} LoRAs; planned in {} ms, its code ready in {installed_ms} ms",
+                spec.input.as_object().map_or(0, |input| input.len()), ruled.needed.len(), ruled.unneeded.len(), ruled.unanswered.len(), wants.needed.len(),
+                spec.models.iter().map(|choice| choice.adapters.len()).sum::<usize>(), planning.elapsed().as_millis()
+            );
         }
         // What a root call reads, for its function's next quote on any machine (cl-967).
         if let (false, true, Some(plan)) = (spec.warm, spec.parent.is_empty(), &plan) {
@@ -3525,9 +3539,7 @@ impl Runs {
             let Some(path) = addressed(&choice.parameter, &installed_package, &callee_interface)
                 .filter(|path| path.starts_with(&prefix))
             else {
-                if spec.local_private.is_none() {
-                    tracing::warn!("{}: a call's model choice {} names no slot of {entrypoint}: ignored", installed_package, choice.parameter);
-                }
+                crate::private_io::warning(&self.service.engine, parent, format_args!("{installed_package}: a call's model choice {} names no slot of {entrypoint}: ignored", choice.parameter));
                 continue;
             };
             let prior = spec.models.iter().position(|prior| prior.parameter == path).map(|at| spec.models.remove(at));
@@ -3664,21 +3676,15 @@ impl Runs {
                             // said it will call it (H3's `prefetch(ref2va_segment)` while a text-only segment renders), and nothing
                             // was wanted for it until its call came. No one waits on it yet.
                             if let Err(refusal) = runs.want_reads(&owner, false, &fetch, &plan.needs(&wants), false) {
-                                if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: its weights aren't fetched ahead: {}", refusal.message); }
+                                crate::private_io::warning(&runs.service.engine, &owner, format_args!("prefetch of {entrypoint}: its weights aren't fetched ahead: {}", refusal.message));
                             }
                             gpu.prefetch(&runs.service.engine, held, plan, (root_key.clone(), family_key.clone()), owner.clone(), fetch)
                         }
-                        Err(error) => {
-                            if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: {error}"); }
-                            else { tracing::warn!("private run {owner}: model prefetch is unavailable"); }
-                        },
+                        Err(error) => crate::private_io::warning(&runs.service.engine, &owner, format_args!("prefetch of {entrypoint}: {error}")),
                     }
                 }
                 Ok(_) => (),
-                Err(refusal) => {
-                    if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: {}: {}", refusal.code, refusal.message); }
-                    else { tracing::warn!("private run {owner}: model prefetch is unavailable"); }
-                }
+                Err(refusal) => crate::private_io::warning(&runs.service.engine, &owner, format_args!("prefetch of {entrypoint}: {}: {}", refusal.code, refusal.message)),
             }
         })));
         if let Err(error) = started {
@@ -4008,6 +4014,48 @@ mod model_need_tests {
     use super::*;
     use std::collections::BTreeMap;
     use tensorfs::format::{Body, ClassRef, Component, ComponentV2, Config, Dtype, GroupKind, GroupMeta, Header, Location, Tensor};
+
+    /// cl-1650: a project's folder goes once a run of it is accepted, before that prepares. Nothing holds the run, and the project's next
+    /// opening takes it up.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_preparation_cannot_start_waits_for_its_project() {
+        use crate::execution::tests::Silent;
+        let dir = tempfile::tempdir().unwrap();
+        let view = platform::durable::canonical(dir.path()).unwrap().join("project");
+        std::fs::create_dir(&view).unwrap();
+        let project = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: view.clone(), ordinary: true };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: project.clone(), token: "a".repeat(64) };
+        let (at, held) = (view.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap());
+        std::fs::write(&at, &held).unwrap();
+        let runs = Arc::new(read::lease_tests::test_runs_and_pool(dir.path()).0);
+        let engine = &runs.service.engine;
+        let opens = || open_private(&runs, &project, &marker.token, "actor").unwrap();
+        opens();
+        let accepted = || engine.read_journal(|journal| journal.private_active_ids(&project.project_id)).unwrap();
+        std::thread::scope(|threads| {
+            // Whoever asks the folder waits for its answer here, until the run is accepted.
+            let mut silent = Silent::at(&view);
+            let spec = Spec { local_private: Some(project.clone()), journaled: b"{}".to_vec(), ..asked_of("", json!({}), &[], (true, "")) };
+            let sent = threads.spawn(|| crate::private_io::within(Some(project.clone()), || runs.submit("actor", "run", spec)).is_err());
+            loop {
+                let mut asks = silent.looked();
+                if !accepted().is_empty() {
+                    std::fs::remove_file(&at).unwrap();
+                    break;
+                }
+                silent = Silent::at(&view);
+                std::io::Write::write_all(&mut asks, &held).unwrap();
+            }
+            assert!(sent.join().unwrap());
+        });
+        let run = accepted().remove(0);
+        assert!(!engine.owns_key(&engine.run_key(&run)));
+        std::fs::write(&at, &held).unwrap();
+        opens();
+        // Taken up, it ends: nothing it was sent with says what to run.
+        assert_eq!(engine.get(&run).unwrap().state, crate::journal::State::Failed);
+    }
 
     /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
     fn local_package(dir: &std::path::Path, package: &str) -> Arc<Runs> {

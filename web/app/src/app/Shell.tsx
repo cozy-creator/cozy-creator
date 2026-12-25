@@ -65,7 +65,7 @@ function Connectivity() {
         </span>
       ) : owed.count > 0 && owed.slow ? (
         <span className="pill warn" role="status">
-          {owed.held ? `Can't save: ${noHash(owed.held)}. ${changes} waiting` : `Saving ${changes}…`}
+          {owed.held ? `Can't save: ${noHash(owed.held)} ${changes} waiting` : `Saving ${changes}…`}
         </span>
       ) : (
         trying > 0 && <span className="pill warn">Trying again, attempt {trying}/{TRIES}{owed.count > 0 && `, ${changes} waiting`}</span>
