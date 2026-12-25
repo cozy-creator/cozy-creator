@@ -4,7 +4,8 @@
 //!   (restoring the exact prior limit and failing loudly if restoration fails), sets
 //!   `--gpu-memory-limit 6GiB`, runs a heavy DiT generation + interleaved LLM call + second
 //!   DiT take ALL THE WAY through VAE decode, and verifies real execution + measured peak & transient
-//!   VRAM telemetry (`<= cap_bytes`) + non-blank media. No run may end for want of memory.
+//!   VRAM telemetry (`<= cap_bytes`) + non-blank media. Then an edit at 4 megapixels under
+//!   12 GiB and one with two references under 6 GiB. No run may end for want of memory.
 //! - **J6b:** Renders a video in the background and, once it counts its denoising
 //!   steps, asks three chats at once (`cozy route`, interactive priority). They must be answered by the same
 //!   machine, at that priority and in time. The video must have all of the machine's GPUs, and its
@@ -490,6 +491,7 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
 
     // Explicitly restore the EXACT prior GPU memory limit and surface any restoration failure!
     limit_guard.restore(runner)?;
+    let edits = edits_with_little_memory(config, runner, &scratch, &machine)?;
     scratch.mark_succeeded();
     Ok(json!({
         "machine": machine,
@@ -505,11 +507,49 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
             "dit_1": run1_telemetry.as_json(),
             "llm": llm_telemetry.as_json(),
             "dit_2": run2_telemetry.as_json(),
+            "edits": edits,
         },
         "take1": m1,
         "take2": m2,
         "machine_state": shown.get("state"),
     }))
+}
+
+/// Most of what an edit takes are its references' keys and values. Under 12 GiB those of one picture at 4 megapixels
+/// only just fit beside a step. Under 6 GiB those of two at 1 megapixel don't, so it goes block by block.
+fn edits_with_little_memory(
+    config: &HarnessConfig,
+    runner: &CozyRunner,
+    scratch: &ScratchProject,
+    machine: &str,
+) -> Result<Vec<Value>, JourneyError> {
+    let edit = |name: &str, megapixels: u32, prompt: &str| {
+        format!(
+            "{name}:\n  kind: image\n  {}:\n    prompt: \"{prompt}\"\n    aspect_ratio: \"16:9\"\n    megapixels: {megapixels}\n    turbo: true\n",
+            config.edit_tool
+        )
+    };
+    let person = format!(
+        "person:\n  kind: image\n  {}:\n    prompt: \"Studio portrait of an old man with a white beard and a blue wool cap, grey background\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n    turbo: true\n",
+        config.image_tool
+    );
+    runner.run_ok_stdin("apply J6a person", &["apply", "-f", "-"], &scratch.path, &person)?;
+    runner.run_ok("render J6a person", &["render", "person", "--on", machine, "--seed", "611", "--json"], &scratch.path)?;
+    let mut runs = Vec::new();
+    for (gib, name, megapixels, prompt) in [
+        (12, "night", 4, "The same valley as in <capped_dit.1>, at night under a full moon"),
+        (6, "visitor", 1, "The man from <person.1> stands at the lake in the valley of <capped_dit.1>"),
+    ] {
+        runner.run_ok_stdin("apply J6a edit", &["apply", "-f", "-"], &scratch.path, &edit(name, megapixels, prompt))?;
+        let guard = GpuLimitGuard::set(runner, machine, &format!("{gib}GiB"), &scratch.path)?;
+        runner.run_ok("render J6a edit", &["render", name, "--on", machine, "--seed", "612", "--json"], &scratch.path)?;
+        let take = resolve_take_details(runner, &scratch.path, name, 1)?;
+        verify_image(&take.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
+        let run = take.run_number.ok_or_else(|| JourneyError::Assertion(format!("{name}.1 missing run number")))?;
+        runs.push(inspect_run_vram_telemetry(runner, &scratch.path, &run.to_string(), name, gib << 30)?.as_json());
+        guard.restore(runner)?;
+    }
+    Ok(runs)
 }
 
 fn inspect_run_vram_telemetry(
