@@ -1096,14 +1096,10 @@ fn put_cuda_runtime(staged: &Path, package: &Path) -> io::Result<()> {
     Ok(platform::durable::sync_dir(package.parent().unwrap_or(package))?)
 }
 
-fn has_cuda_runtime(dirs: &SidecarDirs, target: &str, digest: &str) -> bool {
-    dirs.cuda_runtimes.iter().any(|place| missing_cuda_libs(&place.join(digest), target).is_empty())
-}
-
 /// Removes what no start needs, under the sidecars lock: a package that was never finished, and once `pin`'s is here each other one that
 /// no engine uses. So the first start after an update keeps the earlier one, in case the update is taken back.
 fn tidy_cuda_runtimes(dirs: &SidecarDirs, target: &str, pin: Option<&str>) {
-    let ours = pin.filter(|pin| has_cuda_runtime(dirs, target, pin));
+    let ours = pin.filter(|pin| dirs.cuda_runtimes.iter().any(|place| missing_cuda_libs(&place.join(pin), target).is_empty()));
     for entry in fs::read_dir(&dirs.cuda_runtimes[0]).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
         let unfinished = name.starts_with('.');
@@ -1119,11 +1115,12 @@ fn tidy_cuda_runtimes(dirs: &SidecarDirs, target: &str, pin: Option<&str>) {
     }
 }
 
-/// What becomes of the package beside this version's kernels, which look there first.
+/// What becomes of the package beside this version's kernels, which take cuDNN from there before any other folder.
 #[derive(Clone, Copy, PartialEq)]
 enum Flat {
     Stays,
-    /// One that moves now stays until the next start, so an update that is taken back finds it. One in part goes at once.
+    /// This build's own stays for the start that moves it, so an update that is taken back finds it. Another one goes at once:
+    /// beside a newer package's folder a process would open libraries of both.
     GoesNext,
     Goes,
 }
@@ -1135,7 +1132,6 @@ fn move_flat_cuda_runtime(dirs: &SidecarDirs, target: &str, pin: Option<&str>, f
     // Backups only stay from a replacement that was killed: then the files are of two packages.
     let backup = |name: &str| name.strip_prefix('.').and_then(|name| name.split_once(".prev-")).is_some_and(|(name, _)| nvidias(name));
     let place = &dirs.cuda_runtimes[0];
-    let settled = pin.is_some_and(|pin| has_cuda_runtime(dirs, target, pin));
     let versions = place.parent().and_then(|versions| fs::read_dir(versions).ok()).into_iter().flatten().flatten().map(|entry| entry.path());
     for from in std::iter::once(dirs.lib_dir.clone()).chain(versions.filter(|version| *version != dirs.lib_dir)) {
         let ours = from == dirs.lib_dir;
@@ -1144,7 +1140,7 @@ fn move_flat_cuda_runtime(dirs: &SidecarDirs, target: &str, pin: Option<&str>, f
         let stamp = from.join(".cuda-runtime.sha256");
         let digest = fs::read_to_string(&stamp).unwrap_or_default().trim().to_owned();
         let whole = is_valid_sha256_hex(&digest) && backups.is_empty() && missing_cuda_libs(&from, target).is_empty();
-        let wanted = !settled && (ours || pin == Some(&digest) || cuda_runtime(dirs, target, None).is_none());
+        let wanted = ours || pin == Some(&digest) || cuda_runtime(dirs, target, None).is_none();
         let package = place.join(&digest);
         let mut goes = ours && flat != Flat::Stays;
         if whole && wanted && !package.exists() {
@@ -1157,7 +1153,7 @@ fn move_flat_cuda_runtime(dirs: &SidecarDirs, target: &str, pin: Option<&str>, f
                 tracing::warn!(target: crate::config::MACHINE, "NVIDIA's libraries can't move to {}: {err}", package.display());
                 continue;
             }
-            goes &= flat == Flat::Goes;
+            goes &= flat == Flat::Goes || pin != Some(&digest);
         }
         if goes {
             for name in files.iter().chain(&backups) {
@@ -2529,6 +2525,10 @@ mod tests {
 
     const RUNTIME_URL: &str = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/cuda-runtime-1234.tar.gz";
 
+    fn bundle(says: &str) -> Vec<u8> {
+        make_zip(&CUDA_FILES.map(|name| (name, says.as_bytes())))
+    }
+
     /// What a start does for NVIDIA's libraries, with a package whose files all hold `says`.
     fn start_with(dirs: &SidecarDirs, says: &str, force: bool, transport: &MockTransport) -> KernelPinsReport {
         start_as(Flat::GoesNext, dirs, says, force, transport)
@@ -2536,8 +2536,7 @@ mod tests {
 
     fn start_as(flat: Flat, dirs: &SidecarDirs, says: &str, force: bool, transport: &MockTransport) -> KernelPinsReport {
         let target = "x86_64-unknown-linux-gnu";
-        let files = CUDA_FILES.map(|name| (name, says.as_bytes()));
-        let bundle = make_zip(&files);
+        let bundle = bundle(says);
         let pins = runtime_pins(target, RUNTIME_URL, sha256_bytes(&bundle));
         transport.set_blob(RUNTIME_URL, bundle);
         tidy_cuda_runtimes(dirs, target, Some(&pins.pins[0].sha256));
@@ -2641,7 +2640,7 @@ mod tests {
     #[test]
     fn a_package_beside_the_kernels_moves_or_is_fetched_again() {
         let target = "x86_64-unknown-linux-gnu";
-        for state in ["whole", "another version's", "one part short", "half replaced"] {
+        for state in ["whole", "this build's", "another version's", "one part short", "half replaced"] {
             let tmp = tempfile::tempdir().unwrap();
             let (dirs, earlier) = (version(tmp.path(), "v2"), version(tmp.path(), "v1"));
             let from = if state == "another version's" { &earlier } else { &dirs };
@@ -2649,15 +2648,18 @@ mod tests {
             if state == "half replaced" {
                 fs::write(dirs.lib_dir.join(".libcudnn.so.9.prev-0123"), "0").unwrap();
             }
+            if state == "this build's" {
+                fs::write(dirs.lib_dir.join(".cuda-runtime.sha256"), sha256_bytes(&bundle("b"))).unwrap();
+            }
             let whole = !["one part short", "half replaced"].contains(&state);
             let online = MockTransport::new();
             let pins = start_with(&dirs, "b", false, &online);
             assert_eq!(online.downloads().is_empty(), whole, "{state}");
-            let digest = if whole { "a".repeat(64) } else { pins.pins[0].sha256.clone() };
+            let digest = if whole && state != "this build's" { "a".repeat(64) } else { pins.pins[0].sha256.clone() };
             assert_eq!(cuda_runtime(&dirs, target, Some(&pins.pins[0].sha256)), Some(dirs.cuda_runtimes[0].join(&digest)), "{state}");
             assert_eq!(names(&dirs.cuda_runtimes[0]), [digest], "{state}");
-            // An update that is taken back finds a whole one where it was. The next start takes it away.
-            assert_eq!(names(&dirs.lib_dir).len(), if state == "whole" { 8 } else if whole { 0 } else { 1 }, "{state}");
+            // An update that is taken back finds its package where it was. The next start takes it away.
+            assert_eq!(names(&dirs.lib_dir).len(), match state { "this build's" => 8, "another version's" => 0, _ => 1 }, "{state}");
             let quiet = MockTransport::new();
             start_with(&dirs, "b", false, &quiet);
             assert!(quiet.downloads().is_empty(), "{state}");
@@ -2666,19 +2668,6 @@ mod tests {
             assert_eq!(names(&dirs.lib_dir), left, "{state}");
             assert_eq!(names(&earlier.lib_dir).len(), if state == "another version's" { 8 } else { 0 }, "{state}");
         }
-    }
-
-    /// The start that fetches another package keeps the earlier one in both places, and the next takes both away.
-    #[test]
-    fn an_earlier_package_beside_the_kernels_goes_with_its_folder() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dirs = version(tmp.path(), "own");
-        put_flat(&dirs, "a", &CUDA_FILES);
-        let pins = start_with(&dirs, "b", true, &MockTransport::new());
-        assert_eq!((names(&dirs.cuda_runtimes[0]).len(), names(&dirs.lib_dir).len()), (2, 8));
-        start_with(&dirs, "b", true, &MockTransport::new());
-        assert_eq!(names(&dirs.cuda_runtimes[0]), [pins.pins[0].sha256.clone()]);
-        assert_eq!(names(&dirs.lib_dir), ["libstrassen_kernels_sm89.so"]);
     }
 
     /// On a rental the kernels' folder can be on another disk than Cozy's home, and nothing of NVIDIA's stays there.
