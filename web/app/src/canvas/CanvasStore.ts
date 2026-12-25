@@ -4796,6 +4796,7 @@ export class CanvasStore {
     const editMode = role.kind === "edit"
     const plate = slots.find(isEditPlate)
     const slotMode = role.kind === "slot" ? slotFieldFor(slots, role.key) : editMode ? plate : undefined
+    const faceMode = role.kind === "slot" && role.key === "face" && !slotMode
     const plainOrbit =
       role.kind === "slot" &&
       !slotMode &&
@@ -4804,7 +4805,7 @@ export class CanvasStore {
         const file = this.fileOf(role.raw, besides)
         return Boolean(file?.field === "video" && orbitOf(file))
       })()
-    if (role.kind === "slot" && !slotMode && !plainOrbit) return []
+    if (role.kind === "slot" && !slotMode && !faceMode && !plainOrbit) return []
     const query = role.kind === "reference" || plainOrbit ? typed : rest
     const prefix = slotMode ? `${slotMentionPrefix(slotMode)}:` : editMode ? "Edit:" : ""
     const isTextAsset = (name: string) => this.kindOf(name, besides) === "text"
@@ -4837,9 +4838,13 @@ export class CanvasStore {
       const character = base && characterOf(this.valueOf(base, "character"))
       if (character) {
         return character.looks.filter((look) => look.approved && nameKey(look.name).startsWith(nameKey(selector[2])))
-          .map((look) => base + "." + look.name)
+          .map((look) => (faceMode ? "Face:" : "") + base + "." + look.name)
       }
     }
+    const facesOf = (names: string[]) => names
+      .filter((name) => characterOf(this.valueOf(name, "character"))?.looks[0]?.approved)
+      .map((name) => "Face:" + name)
+    if (faceMode) return facesOf(this.boxesLike(nameKey(query), besides))
     const version = /^(.+)\.(\d*)$/.exec(query)
     if (version) {
       const of = isSelf(version[1]) ? besides : this.nameOf(version[1])
@@ -4883,6 +4888,10 @@ export class CanvasStore {
     const allBoxes = lowered ? this.boxesLike("", besides) : boxes
     const prefixMatched: string[] = []
     const secondary: string[] = []
+    if (!slotFieldFor(slots, "face")) {
+      if (lowered && "face:".startsWith(lowered)) prefixMatched.push(...facesOf(allBoxes))
+      else prefixMatched.push(...facesOf(boxes))
+    }
     const editPrefixMatch = Boolean(lowered && "edit:".startsWith(lowered))
     const editCandidates = plate ? [] : editPrefixMatch
       ? [
@@ -4958,6 +4967,15 @@ export class CanvasStore {
     const said = this.mentionOf(mention, asset)
     const rec = said && this.get(said.name)
     if (!rec) return null
+    const role = mentionRoleOf(mention)
+    if (role.kind === "slot" && role.key === "face") {
+      const character = characterOf(valueIn(rec, "character"))
+      if (character) {
+        const look = said.look ? resolveLook(character, said.look) : character.looks[0]
+        const take = look?.takes.find((t) => t.id === look.approved)
+        return take ? { output: "face", field: "image", path: "", sha256: take.face } : null
+      }
+    }
     if (said.number === undefined) return selectedOf(rec)
     const main = versionIn(rec.asset, said.number)?.main
     return main ? { ...main, number: said.number } : null
