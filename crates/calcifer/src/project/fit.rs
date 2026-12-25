@@ -32,7 +32,7 @@ use serde_json::{Map, Value};
 use super::{Doc, Package, find, host::Host};
 use crate::{
     api::{Api, Refusal, parse},
-    hub::sizes::{self, Models, param},
+    hub::sizes::{self, Models},
     placement,
     store::now_ms,
     toolbox::HUB_LATE,
@@ -631,7 +631,7 @@ async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, ma
     let mut asked: Vec<(&str, &Slot, &String, Option<String>, bool)> = vec![];
     for path in wanted.needed.iter().chain(wanted.either.iter().flatten()) {
         let Some(slot) = slots.get(path.as_str()).filter(|_| !asked.iter().any(|(held, ..)| *held == path.as_str())) else { continue };
-        let param = param(slot);
+        let param = slot.param.as_str();
         let Some(written) = on_box.get(param).or(slot.default.as_ref()) else { continue };
         let picked = slot.default.as_deref().map(repository) != Some(repository(written));
         let lane = weighed.as_ref().and_then(|weighed| weighed.lanes.get(param).cloned()).or_else(|| slot.lane.clone());

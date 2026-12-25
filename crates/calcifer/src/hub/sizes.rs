@@ -8,6 +8,7 @@ use std::{
 
 use ::api::hub::types::{self, RentalPlacementLane, RentalPlacementModel, RentalPlacementRequest};
 use api::{
+    choices::{holds_lora, main_slots},
     error::{Error, Kind},
     interface::Slot,
     model_ref::ModelRef,
@@ -80,16 +81,17 @@ pub(crate) async fn sized(api: &Api, hub: &str, call: &Call<'_>) -> Result<Sized
         let ours = interface.callables.iter().any(|own| own.name == called.function);
         slots.extend(called.models.iter().filter(|slot| !ours || waits(slot)));
     }
-    // The one a run's lane names, as Engine picks it: the first it constructs up front.
-    let main = slots.iter().position(|slot| !slot.weights && !slot.on_demand).unwrap_or(0);
+    let built = slots.iter().enumerate().filter(|(_, slot)| !slot.weights && !holds_lora(&slot.param, &slot.class));
+    let mains = main_slots(built.map(|(at, slot)| (at, slot.primary == Some(true), !slot.on_demand)));
+    let main = mains.first().copied().unwrap_or(0);
     let mut reads: Vec<Read> = vec![];
     let mut loads = vec![];
     for (at, slot) in slots.iter().enumerate() {
         // One its Hub doesn't hold (a file, another site's) is sized as the slot's own: the same architecture.
-        let given = models.get(param(slot)).filter(|(written, _)| hub_model(written)).cloned();
+        let given = models.get(&slot.param).filter(|(written, _)| hub_model(written)).cloned();
         let Some((written, given_lane)) = given.or_else(|| Some((slot.default.clone()?, String::new()))) else { continue };
         let own = || slot.lane.clone().unwrap_or_default();
-        let lane = [(if at == main { call.lane } else { "" }).to_owned(), given_lane, own()].into_iter().find(|lane| !lane.is_empty()).unwrap_or_default();
+        let lane = [(if mains.contains(&at) { call.lane } else { "" }).to_owned(), given_lane, own()].into_iter().find(|lane| !lane.is_empty()).unwrap_or_default();
         let plain = slot.weights || slot.encoded_leaves.as_deref() != Some("accept");
         let held = reads.iter().position(|read| (&read.written, &read.lane, read.plain) == (&written, &lane, plain));
         let held = held.unwrap_or_else(|| {
@@ -97,7 +99,7 @@ pub(crate) async fn sized(api: &Api, hub: &str, call: &Call<'_>) -> Result<Sized
             reads.len() - 1
         });
         reads[held].slots.push(slot);
-        loads.push((at, param(slot).to_owned(), held));
+        loads.push((at, slot.param.clone(), held));
     }
     let mut sizes = futures_util::future::try_join_all(reads.iter().map(|read| lanes(api, hub, read))).await?;
     // Its main model goes first.
@@ -131,10 +133,6 @@ pub(crate) fn least(needs: &RentalPlacementRequest) -> u64 {
         .filter_map(|model| model.lanes.values().filter(|lane| !model.plain || !encoded(lane)).map(|lane| lane.card_bytes).min())
         .max()
         .unwrap_or(0)
-}
-
-pub(crate) fn param(slot: &Slot) -> &str {
-    slot.path.rsplit(".models.").next().unwrap_or_default()
 }
 
 fn hub_model(written: &str) -> bool {
