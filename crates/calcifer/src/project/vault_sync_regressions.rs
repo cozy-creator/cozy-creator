@@ -1,6 +1,6 @@
 //! Controlled interleavings against a real pinned TLS VaultPeer. Every operation reopens project.db.
 use super::*;
-use super::super::{KEYBAG_FILE, stage_clone};
+use super::super::{KEYBAG_FILE, new_generation, stage_clone};
 use automerge::AutoCommit;
 use crate::project::crdt;
 use std::{
@@ -17,6 +17,7 @@ const MEDIA: &[u8] = b"shared media";
 pub(crate) enum Step {
     CloneLog,
     Asked,
+    Held,
     Listed,
     Merge,
 }
@@ -358,7 +359,7 @@ async fn rotation_restores_from_a_complete_snapshot_with_or_without_media() {
         let hash = media.then(|| write_media(&f.a, "png", MEDIA));
         f.sync(&f.a).await;
         add_box(&f.a, "two", "local");
-        let next = f.created.keybag.new_generation(password()).unwrap();
+        let next = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
         let keys = Arc::new(SyncKeys::derive(&next.secret).unwrap());
         let bag = next.keybag.to_bytes().unwrap();
         let result = sync_project_dir(&f.a, keys.clone(), &bag, "nas", &f.client)
@@ -429,7 +430,7 @@ async fn interrupted_rotation_restores_the_last_durable_generation() {
     let (_, digest) = import(&f.a, MEDIA);
     let hash = folder::hex_of(&digest);
     f.sync(&f.a).await;
-    let second = f.created.keybag.new_generation(password()).unwrap();
+    let second = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
     let keys = Arc::new(SyncKeys::derive(&second.secret).unwrap());
     sync_project_dir(
         &f.a,
@@ -441,7 +442,7 @@ async fn interrupted_rotation_restores_the_last_durable_generation() {
     .await
     .unwrap();
 
-    let third = second.keybag.new_generation(password()).unwrap();
+    let third = new_generation(&f.a, &second.keybag, password()).unwrap().0;
     let keys = Arc::new(SyncKeys::derive(&third.secret).unwrap());
     let keybag = third.keybag.to_bytes().unwrap();
     let rotate = || sync_project_dir(&f.a, keys.clone(), &keybag, "nas", &f.client);
@@ -521,7 +522,7 @@ async fn upgrade_replays_a_skipped_entry_and_republishes_falsely_acknowledged_he
 async fn rotation_refuses_to_hide_a_concurrent_old_generation_edit() {
     let f = Fixture::new().await;
     f.replicas().await;
-    let next = f.created.keybag.new_generation(password()).unwrap();
+    let next = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
     let keys = Arc::new(SyncKeys::derive(&next.secret).unwrap());
     let bag = next.keybag.to_bytes().unwrap();
     let hold = pause(&f.a, Step::Listed);
@@ -1001,7 +1002,7 @@ async fn pulling_legacy_v1_envelope_imports_lock_assets_once_into_crdt() {
 
     // Publish keybag + encrypted blobs + a genuine legacy version = 1 envelope directly to the peer.
     f.client
-        .put_vault_keybag(&vault_id, f.created.keybag.to_bytes().unwrap())
+        .put_vault_keybag(&vault_id, f.created.keybag.to_bytes().unwrap(), None)
         .await
         .unwrap();
     for (sha, ext) in [(&sha1, "png"), (&sha2, "png")] {

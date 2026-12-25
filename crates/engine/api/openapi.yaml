@@ -758,6 +758,7 @@ paths:
       responses:
         '200':
           description: Portable encrypted keybag JSON
+          headers: {ETag: {description: What a keybag that replaces this one names, schema: {type: string}}}
           content: {application/json: {schema: {type: object}}}
         '403':
           description: '`vault_tier_required`'
@@ -766,17 +767,21 @@ paths:
           description: '`vault_sync_disabled` or `vault_keybag_not_found`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
     put:
-      summary: Store or update a vault's encrypted portable keybag, enforcing monotonic generation (`VaultPeer` only).
+      summary: Store a vault's encrypted portable keybag in place of the one it names, enforcing monotonic generation (`VaultPeer` only).
       operationId: put_vault_keybag
+      parameters:
+        - {name: If-Match, in: header, description: 'The `ETag` of the keybag it replaces. Either this or `If-None-Match`', schema: {type: string}}
+        - {name: If-None-Match, in: header, description: '`*`, where there is no keybag yet', schema: {type: string}}
       requestBody:
         required: true
         content: {application/json: {schema: {type: object}}}
       responses:
         '200':
           description: Keybag stored
+          headers: {ETag: {description: The stored keybag's, schema: {type: string}}}
           content: {application/json: {schema: {$ref: '#/components/schemas/VaultKeybagAck'}}}
         '400':
-          description: '`vault_invalid_id`, `vault_keybag_invalid`, or `vault_invalid_generation`'
+          description: '`vault_invalid_id`, `vault_keybag_invalid`, `vault_keybag_unmatched` (it says neither which one it replaces nor that there is none), or `vault_invalid_generation`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '403':
           description: '`vault_tier_required`'
@@ -785,7 +790,7 @@ paths:
           description: '`vault_sync_disabled`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '409':
-          description: '`vault_generation_downgrade`'
+          description: '`vault_generation_downgrade`, `vault_snapshot_required`, or `vault_keybag_changed` (another computer replaced the one it names)'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '507':
           description: '`vault_quota_exceeded`'
@@ -798,13 +803,14 @@ paths:
       operationId: rotate_vault
       requestBody:
         required: true
+        description: 'The new keybag and snapshot, and in `replaces` the `ETag` of the keybag they replace'
         content: {application/json: {schema: {type: object}}}
       responses:
         '200':
           description: Vault rotation committed
           content: {application/json: {schema: {type: object}}}
         '400':
-          description: '`invalid_request` or `vault_invalid_id`'
+          description: '`invalid_request`, `vault_invalid_id`, or `vault_keybag_unmatched` (it does not say which keybag it replaces)'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '403':
           description: '`vault_tier_required`'
@@ -813,7 +819,7 @@ paths:
           description: '`vault_sync_disabled`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '409':
-          description: '`vault_generation_downgrade`'
+          description: '`vault_rotation_conflict`, `vault_rotation_incomplete`, or `vault_keybag_changed` (another computer replaced the keybag it names)'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vaults/{vault_id}/log:
     parameters:
