@@ -1077,10 +1077,12 @@ impl Engine {
         if !self.files_in_memory() {
             return Ok(0);
         }
-        crate::output_capacity::files(function, payload, inputs, |tree| {
-            let list = tensorfs::format::ObjectRef { sha256: tree.digest.trim_start_matches("sha256:").into(), length: tree.length };
+        let tree = |input: &crate::journal::InputFile| -> io::Result<u64> {
+            let list = tensorfs::format::ObjectRef { sha256: input.digest.trim_start_matches("sha256:").into(), length: input.length };
             Ok(crate::trees::parse(&self.read_run_object(Some(id), &list)?)?.values().fold(0u64, |sum, file| sum.saturating_add(file.length)))
-        })
+        };
+        let sizes = inputs.iter().map(|input| Ok((input.media_type.as_str(), if input.media_type == api::tree::MEDIA { tree(input)? } else { input.length })));
+        api::output_capacity::files(function, payload, sizes.collect::<io::Result<Vec<_>>>()?)
     }
 
     /// TensorFS store for per-run input/output objects. Separate from persistent model weights

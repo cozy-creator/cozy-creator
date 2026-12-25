@@ -2037,10 +2037,14 @@ impl Pool {
         self.scheduler.release_host_ram().map(|(_, models)| ("gpu", models))
     }
 
-    /// Whether files of `bytes` can ever be kept in memory here. At most half of the computer's RAM budget: a job's own share is at
-    /// most the other half (`plan_strassen_host_ram_bytes`).
+    /// The most a run's files may ever take in memory here. At most half of the computer's RAM budget: a job's own share is at most
+    /// the other half (`plan_strassen_host_ram_bytes`).
+    pub(crate) fn files_room(&self) -> u64 {
+        self.files_room.min(self.host_budget.total_budget_bytes() / 2)
+    }
+
     pub(crate) fn fits_in_memory(&self, bytes: u64) -> Result<(), String> {
-        let room = self.files_room.min(self.host_budget.total_budget_bytes() / 2);
+        let room = self.files_room();
         if room > 0 && bytes <= room { return Ok(()) }
         Err(format!(
             "An encrypted project's files are only ever kept in memory here. This machine has room for {} of them, and this run needs up to {}: run it on one with more memory.",
@@ -4844,7 +4848,7 @@ impl Pool {
                                 "worker_init_failed"
                             } else if reason.contains("no live GPU") {
                                 "gpu_lost"
-                            } else if reason == crate::output_capacity::NO_ROOM {
+                            } else if reason == api::output_capacity::NO_ROOM {
                                 "machine_memory_small"
                             } else if reason.contains("insufficient host RAM") {
                                 "insufficient_host_ram"
@@ -5260,7 +5264,7 @@ impl Pool {
             actor,
             operation,
             family: record.family().unwrap_or_default().into(),
-            max_output_bytes: crate::output_capacity::for_callable(
+            max_output_bytes: api::output_capacity::for_callable(
                 document,
                 &plan.entrypoint,
                 crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
@@ -6432,7 +6436,7 @@ impl Pool {
                 .unwrap_or_default(),
             operation,
             family: record.family().unwrap_or_default().into(),
-            max_output_bytes: crate::output_capacity::for_callable(
+            max_output_bytes: api::output_capacity::for_callable(
                 document,
                 &plan.entrypoint,
                 crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
@@ -7487,8 +7491,8 @@ fn began_nothing(engine: &Engine, id: &str, loads: bool) -> io::Result<bool> {
 
 /// Why a run ends whose folder in memory filled up, or that found no room there again after a pause, by what was `said`.
 fn filled_memory(engine: &Engine, said: &str) -> Option<Failure> {
-    let no_room = crate::output_capacity::NO_ROOM;
-    (engine.files_in_memory() && (said.contains("No space left on device") || said.contains(no_room)))
+    let no_room = api::output_capacity::NO_ROOM;
+    (said.contains(no_room) || engine.files_in_memory() && said.contains("No space left on device"))
         .then(|| Failure::machine("machine_memory_small", no_room))
 }
 
@@ -10490,7 +10494,7 @@ mod option_b_pool_tests {
         fn rental(takes: &[(&str, u64)]) -> Self {
             let functions = takes.iter().map(|&(name, percent)| {
                 let bytes = Self::ram(percent) / 2;
-                let files = bytes.div_ceil(crate::output_capacity::DEFAULT_BYTES);
+                let files = bytes.div_ceil(api::output_capacity::DEFAULT_BYTES);
                 let file = |n| serde_json::json!({"name": format!("file{n}"), "type": {"asset": "file"}, "asset_bound": {"max_bytes": bytes / files}});
                 serde_json::json!({"name": name, "models": [], "result": {"fields": (0..files).map(file).collect::<Vec<_>>()}})
             });
@@ -10825,7 +10829,7 @@ mod option_b_pool_tests {
             calls.begin_in_process_wait(engine.run_key(&runs[1]));
             machine.comes_to(&call, State::Failed);
             // Had it been the run itself.
-            let said = format!("paused run could not resume: {}", crate::output_capacity::NO_ROOM);
+            let said = format!("paused run could not resume: {}", api::output_capacity::NO_ROOM);
             assert_eq!(filled_memory(engine, &said).unwrap().code, "machine_memory_small");
         });
     }

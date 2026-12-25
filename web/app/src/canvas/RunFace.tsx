@@ -174,8 +174,8 @@ function faceNow(seen: Seen): Face {
     if (view.asset?.making?.length) return face("queued", "", "")
     // None of its machines has room on its disk for its models (cl-1175): it waits, nothing of them downloaded.
     if (view.ui.noRoom) return face("queued", "Needs", "Waiting for disk space", `${view.ui.noRoom.short} more`)
-    // Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits for a machine that can run it.
-    if (view.ui.noGpu) return face("queued", "Needs", "Waiting for a machine", "a GPU")
+    // Its machines lack a GPU or memory for it (cl-1279, cl-1585): it waits for a machine that can run it.
+    if (view.ui.noMachine) return face("queued", "Needs", "Waiting for a machine", view.ui.noMachine.needs)
     if (installing && installingOn) return waitingOn("install", installingOn, installing.id, "Choosing a machine")
     if (view.ui.queued && (preparing?.stage || preparing?.ready)) return prepared(`Queued, ${ordinal((ahead?.length ?? 0) + 1)} in line`, preparing)
     if (view.ui.queued) return face("queued", "Queued,", "Choosing a machine", `${ordinal((ahead?.length ?? 0) + 1)} in line`)
