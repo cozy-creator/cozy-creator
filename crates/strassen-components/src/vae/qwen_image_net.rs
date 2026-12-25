@@ -1390,7 +1390,7 @@ mod tests {
             let ladder =
                 compile_plan_ladder_prepared(g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
                     .expect("plans on sm_120");
-            for plan in &ladder.plans {
+            for plan in ladder.plans().unwrap() {
                 bind_cuda_plan(g, plan).expect("binds on sm_120");
             }
         };
