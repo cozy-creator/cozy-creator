@@ -7975,16 +7975,14 @@ impl RequestHost for SessionRequestHost<'_> {
         let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
             entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
                 let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
-                self.session.retain_tensor(&dev)?;
+                self.session.retain_saved(&dev)?;
                 retained.push(dev.clone());
                 Ok(dev)
             })?;
             Ok(())
         });
         if staged.is_err() {
-            for dev in retained {
-                let _ = self.session.release_tensor(&dev);
-            }
+            self.session.release_saved(&retained);
             return staged;
         }
         for (entry, _) in prefixes {

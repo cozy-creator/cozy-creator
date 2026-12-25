@@ -1549,6 +1549,47 @@ fn chats_that_take_turns_share_a_graph() {
     });
 }
 
+/// Two chats on a card with room for the state of both, but for no saved copy beside them. Fails if a question in the
+/// saved one pushes the other's state off the card: its rows would cross the bus at every step from then on.
+#[test]
+fn a_saved_chat_leaves_the_card_before_one_being_written() {
+    fn ask<'r>(model: &'static Lm, req: &mut Request<'r>, ids: &[u32], turn: usize) -> Generated {
+        let mut prompt = Tokens::from_ids(ids);
+        prompt.turn_boundaries = vec![turn];
+        let mut s = req.session("m").reusable();
+        say(model, req, &mut s, Prompt(prompt), 2, DraftPolicy::Off).unwrap()
+    }
+    let run = |host: &mut SessionRequestHost<'_>, model: &'static Lm, limit: Option<u64>| {
+        host.session_mut().clear_llm_prefix_cache();
+        host.session_mut().backend_mut().config_mut().oom_limit_bytes = limit;
+        let before = host.session().stats().host_ram_evicted_bytes_total;
+        let (said, state) = with_request(host, |req| {
+            ask(model, req, &[2, 9, 4], 2);
+            let mut written = req.session("m");
+            let mut ids = vec![3, 10, 5, 12];
+            let begun = say(model, req, &mut written, &ids, 4, DraftPolicy::Off).unwrap();
+            ids.extend(begun.tokens);
+            let answer = ask(model, req, &[2, 9, 4, 11, 6, 13, 8], 5);
+            assert_eq!(answer.usage.cached, 2);
+            let next = say(model, req, &mut written, &ids, 1, DraftPolicy::Off).unwrap();
+            let state = written.state.target.values().map(|t| t.desc().byte_len().unwrap());
+            ((ids, answer.tokens, next.tokens), state.sum::<u64>())
+        });
+        let stats = host.session().stats();
+        let left = stats.host_ram_evicted_bytes_total - before;
+        (said, state, stats.host_to_device_input_bytes_last_run, left)
+    };
+    everywhere(|host, model| {
+        let (want, state, crossed, left) = run(host, model, None);
+        assert_eq!(left, 0);
+        let limit = host.session().peak_plan_vram_bytes() + state * 5 / 2;
+        let (said, _, crosses, left) = run(host, model, Some(limit));
+        assert_eq!(said, want);
+        assert!(left > 0, "there was room for all of it");
+        assert_eq!(crosses, crossed, "of a state of {state} B");
+    });
+}
+
 #[test]
 #[cfg(feature = "cuda")]
 fn a_node_that_stays_as_it_was_is_noticed() {

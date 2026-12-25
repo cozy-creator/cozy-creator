@@ -408,6 +408,8 @@ struct TensorEntry {
     desc: TensorDesc,
     byte_len: u64,
     refcount: usize,
+    /// How many of `refcount` are [saved chats'](DeviceTensorStore::retain_saved).
+    saved: usize,
     touch_seq: u64,
     backing: TensorBacking,
 }
@@ -644,6 +646,7 @@ impl DeviceTensorStore {
                 desc,
                 byte_len: declared,
                 refcount: 1,
+                saved: 0,
                 touch_seq,
                 backing,
             },
@@ -921,8 +924,8 @@ impl DeviceTensorStore {
         }
     }
 
-    /// Return coldest (LRU) currently device-resident handles covering at least `target_bytes`,
-    /// preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
+    /// Return currently device-resident handles covering at least `target_bytes`: [saved](Self::is_saved) ones, then the
+    /// coldest (LRU), preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
     /// handle in `never_evict_ids` (such as active in-place `DeviceDirect` decode state buffers).
     pub(crate) fn evict_lru_to_host_ram_candidates_excluding(
         &self,
@@ -933,7 +936,7 @@ impl DeviceTensorStore {
         if target_bytes == 0 {
             return Vec::new();
         }
-        let mut cold: Vec<(bool, u64, u64, DeviceTensorId)> = self
+        let mut cold: Vec<(bool, bool, u64, u64, DeviceTensorId)> = self
             .entries
             .iter()
             .filter_map(|(&id, e)| {
@@ -952,15 +955,15 @@ impl DeviceTensorStore {
                     desc: e.desc.clone(),
                     byte_len: e.byte_len,
                 };
-                Some((is_protected, e.touch_seq, id, handle))
+                Some((is_protected, e.saved == 0, e.touch_seq, id, handle))
             })
             .collect();
         // Evict non-protected coldest tensors first; fall back to protected inputs only if still
         // needed (host-RAM-tier inputs stream directly into the pre-allocated arena via H2D).
-        cold.sort_by_key(|&(prot, seq, id, _)| (prot, seq, id));
+        cold.sort_by_key(|&(prot, unsaved, seq, id, _)| (prot, unsaved, seq, id));
         let mut picked = Vec::new();
         let mut acc = 0u64;
-        for (_, _, _, handle) in cold {
+        for (.., handle) in cold {
             if acc >= target_bytes {
                 break;
             }
@@ -1345,6 +1348,26 @@ impl DeviceTensorStore {
                 detail: "refcount overflow".to_owned(),
             })?;
         Ok(entry.refcount)
+    }
+
+    /// Retains a tensor for a saved chat, until [`Self::release_saved`].
+    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        let refs = self.retain_tensor(handle)?;
+        self.entries.get_mut(&handle.id).expect("retained").saved += 1;
+        Ok(refs)
+    }
+
+    pub(crate) fn release_saved(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        self.validate_handle(handle, None, None, "release_saved")?;
+        let entry = self.entries.get_mut(&handle.id).expect("validated");
+        entry.saved = entry.saved.saturating_sub(1);
+        self.release_tensor(handle)
+    }
+
+    /// Whether the tensor belongs to a saved chat, even if a running one still holds it: that one goes on in a copy. So
+    /// it's the first to leave the card.
+    pub(crate) fn is_saved(&self, id: u64) -> bool {
+        self.entries.get(&id).is_some_and(|entry| entry.saved > 0)
     }
 
     pub fn release_tensor(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
