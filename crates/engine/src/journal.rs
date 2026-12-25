@@ -290,7 +290,7 @@ pub(crate) struct Execution {
     /// When the attempt started running (wall clock), and on which executor.
     #[serde(default)]
     pub started_at_ms: u64,
-    /// The run's own time running its callable, every ended attempt summed.
+    /// The run's own time running its callable, every ended attempt summed; none of one that went back before it computed anything.
     #[serde(default)]
     pub executed_ms: u64,
     /// The GPUs it took as it started: its plan's degree, or a deviceless root's lane.
@@ -2962,16 +2962,16 @@ impl Journal {
         if !kept {
             return Ok(again);
         }
-        self.update(id, |record| {
+        self.update_with(id, None, |record| {
             again = !record.state.terminal() && !unprepared(record) && record.cancel_actor.is_none() && record.pending_completion.is_none();
             if again {
                 (record.process, record.executor, record.progress) = (None, None, None);
-                (record.starting_at_ms, record.started_at_ms) = (0, 0);
+                (record.running_revision, record.starting_at_ms, record.started_at_ms) = (0, 0, 0);
                 record.state = State::Queued;
                 record.waiting_reason = Some(PREPARING.into());
             }
             Ok(again)
-        })?;
+        }, |tx, _| tx.execute("DELETE FROM triage WHERE execution=?1", [id]).map(drop).map_err(db_error))?;
         Ok(again)
     }
 
@@ -3889,7 +3889,7 @@ impl Journal {
         let was_terminal = record.state.terminal();
         let running_since = (record.state == State::Running).then_some(record.started_at_ms);
         let changed = change(&mut record)?;
-        if let Some(since) = running_since.filter(|&s| s > 0 && record.state != State::Running) {
+        if let Some(since) = running_since.filter(|&s| s > 0 && record.state != State::Running && record.started_at_ms > 0) {
             let now = timestamp().max(0) as u64;
             record.executed_ms += now.saturating_sub(since);
         }

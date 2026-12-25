@@ -2264,13 +2264,13 @@ impl Calcifer {
     }
 
     /// What says the run's time left, from the runs like it before (`eta::Prior`): made once, as it is first followed.
-    fn clock(&self, run: &RunRow, machine: &str) {
+    fn clock(&self, run: &RunRow, machine: &str, started: u64) {
         if run.kind != ::api::calcifer::Kind::Call || lock(&self.live).get(&run.id).is_some_and(|live| live.clock.is_some()) {
             return;
         }
         let prior = self.prior(&run.target, machine, &run.spec);
         let mut clock = eta::Clock::new(prior);
-        if let Some(started) = run.started_at_ms {
+        if started > 0 {
             clock.started(started as f64);
         }
         let mut live = lock(&self.live);
@@ -3208,9 +3208,10 @@ impl Calcifer {
         match self.with_run_store(run.id.as_str(), |store| store.accept(run.id.as_str(), machine, &state))? {
             Acceptance::Fresh(events) => {
                 // Accepted, it waits no more: its in-progress event says so.
-                lock(&self.live)
-                    .get_mut(&run.id)
-                    .map(Live::waits_no_more);
+                if let Some(live) = lock(&self.live).get_mut(&run.id) {
+                    live.waits_no_more();
+                    live.clock = None;
+                }
                 self.publish(&run.id, events);
             }
             Acceptance::Again => {}
@@ -3221,14 +3222,14 @@ impl Calcifer {
         }
         // Its machine answered: what the run waited on before (its machine's silence) is over,
         // and it waits on what its state says now.
-        let state_now = state.state.clone();
+        let (state_now, started) = (state.state.clone(), state.started_at_ms);
         self.machine_waiting(&run.id, state);
         // A run just sent is accepted by the machine's answer; its events follow from the start.
         let stream = match stream {
             Some(stream) => stream,
             None => link.events(&sent, 0).await?,
         };
-        self.clock(run, machine);
+        self.clock(run, machine, started);
         self.time_results(run, machine);
         self.set_bar(run, machine);
         self.follow(run, machine, stream, link, wake, canceled, state_now).await
@@ -3602,6 +3603,7 @@ impl Calcifer {
                 // Its machine restarted and lost its access: attached again, it's sent with it (`step`).
                 Frame::State(state) if state.state == "needs_access" => return self.record_batch(id, &mut batch),
                 Frame::State(state) => {
+                    let again = state_now == "running" && unbegun(&state.state);
                     state_now.clone_from(&state.state);
                     let gpus_changed = {
                         let mut live = lock(&self.live);
@@ -3652,6 +3654,13 @@ impl Calcifer {
                         }
                     }
                     batch.machine_state = Some(state.state);
+                    // Back in its machine's line, that start is over: recorded before the next one joins the batch.
+                    if again {
+                        if let Some(clock) = lock(&self.live).get_mut(id).and_then(|live| live.clock.as_mut()) {
+                            clock.again();
+                        }
+                        self.record_batch(id, &mut batch)?;
+                    }
                     continue;
                 }
                 Frame::Outcome(mut outcome) => {
@@ -4315,6 +4324,11 @@ const STARTING: &str = "starting";
 /// Whether a machine's word for a run says it is over.
 fn finished(state: &str) -> bool {
     matches!(state, "succeeded" | "completed" | "failed" | "canceled")
+}
+
+/// Accepted by its machine, and not running there yet or not anymore.
+fn unbegun(state: &str) -> bool {
+    matches!(state, "queued" | "preparing" | "needs_access" | "starting")
 }
 
 /// Waiting for its turn: in the outbox, or in its machine's line.

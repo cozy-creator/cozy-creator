@@ -2155,7 +2155,12 @@ impl Engine {
         let scope = self.current_vault_scope();
         let mut owned = self.owned.lock();
         let mut runs = self.read_journal(|j| j.interrupted_for(project_id))?;
-        runs.retain(|(id, _, _)| !owned.contains(&RunKey::new(scope.clone(), id)));
+        let ended = self.unwritten_ends.lock().unwrap();
+        runs.retain(|(id, _, _)| {
+            let key = RunKey::new(scope.clone(), id);
+            !owned.contains(&key) && !ended.contains_key(&key)
+        });
+        drop(ended);
         owned.extend(runs.iter().map(|(id, _, _)| RunKey::new(scope.clone(), id)));
         Ok(runs)
     }
@@ -2249,7 +2254,7 @@ impl Engine {
         self.keep_end(&key, outcome, vec![], written)
     }
 
-    fn end_observation(&self, id: &str) {
+    pub(crate) fn end_observation(&self, id: &str) {
         let key = self.run_key(id);
         self.progress.lock().remove(&key);
         self.owned.lock().remove(&key);

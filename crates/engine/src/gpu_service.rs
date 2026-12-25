@@ -10571,14 +10571,44 @@ mod option_b_pool_tests {
         const GIB: u64 = 1 << 30;
         let machine = OneGpu::new();
         machine.reads(12 * GIB, Some(0));
-        machine.short.lock().unwrap().push((GIB, 5 * GIB));
+        let short = machine.short.clone();
+        let mut refusals = short.lock().unwrap();
         let run = machine.asks("short", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Running);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        refusals.push((GIB, 5 * GIB));
+        drop(refusals);
         machine.waits(&run, "waiting for GPU memory: 1.0 GiB free, needs 5.0 GiB");
+        let back = machine.service.engine.get(&run).unwrap();
+        assert_eq!((back.started_at_ms, back.executed_ms), (0, 0), "an attempt that computed nothing takes none of its time");
         machine.reads(4 * GIB, Some(11 * GIB));
         machine.waits(&run, "waiting for GPU memory: 4.0 GiB free, needs 5.0 GiB");
         machine.reads(6 * GIB, Some(9 * GIB));
         machine.comes_to(&run, State::Completed);
         assert_eq!(machine.service.engine.get(&run).unwrap().attempt, 2);
+    }
+
+    /// cl-1576: the machine's stop leaves the run behind the one that computes in its line.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_leaves_the_run_behind_in_line() {
+        let machine = OneGpu::new();
+        let engine = machine.service.engine.clone();
+        let answers = machine.answers.clone();
+        let answer = answers.lock().unwrap();
+        let computes = machine.asks("computes", OneGpu::GENERATION);
+        machine.comes_to(&computes, State::Running);
+        let behind = machine.asks("behind", OneGpu::GENERATION);
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while !engine.owns_key(&engine.run_key(&behind)) && engine.get(&behind).unwrap().waiting.is_none() {
+            assert!(Instant::now() < until, "{:?}", engine.get(&behind).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        machine.service.force_stop().unwrap();
+        drop(answer);
+        let ended = |run: &str| engine.get(run).map(|run| (run.state, run.failure)).unwrap();
+        assert_eq!(ended(&behind), (State::Queued, None));
+        assert_ne!(ended(&computes).0, State::Queued, "it had begun to compute");
     }
 
     /// cr-506: so does one that another run called, which is kept in memory only.
