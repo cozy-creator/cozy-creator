@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use super::{
-    Doc, cut_name,
+    Doc, cut_name, draft_takes,
     folder::{Folder, Lock, RunFile, TOMBSTONE},
     history, now_ms, vault,
 };
@@ -92,6 +92,9 @@ pub(crate) fn opened(id: &str, folder: &Folder) {
     let set_aside = folder.reading_lock(|lock| lock.assets.keys().any(|key| key.contains(TOMBSTONE)));
     if !matches!(set_aside, Ok(false)) {
         due(id, now_ms());
+    }
+    if let Ok(Some(at)) = draft_takes::settle(folder, now_ms()) {
+        due(id, at);
     }
 }
 
@@ -176,8 +179,8 @@ pub(crate) fn start(api: Arc<Api>) {
                     // to other projects rather than wait behind one project's transition.
                     Ok(Some(project)) => match vault::try_admit_root(&project.path) {
                         Ok(Some(access)) => {
-                            let (held, path) = (api.clone(), project.path);
-                            tokio::task::spawn_blocking(move || purged(&held, &path, access.here())).await.unwrap_or(again)
+                            let (held, id, path) = (api.clone(), id.clone(), project.path);
+                            tokio::task::spawn_blocking(move || purged(&held, &id, &path, access.here())).await.unwrap_or(again)
                         }
                         // Its storage changing now (an unlock's own open asks for this purge, cl-1010): looked at again once it's done.
                         Ok(None) => {
@@ -204,13 +207,18 @@ pub(crate) fn start(api: Arc<Api>) {
     });
 }
 
-/// The project at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later.
-fn purged(api: &Api, path: &Path, _access: vault::Read) -> Option<i64> {
+/// Project `id`, at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later.
+fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> Option<i64> {
     let again = || Some(now_ms() + AGAIN.as_millis() as i64);
     let Ok(dir) = vault::resolve_path(path) else { return again() };
     let home = api.machines.hubs.home();
     let caches = [home.cache_dir().join("clips"), home.root().join("cache").join("clips")];
-    match purge(&Folder::at(&dir), now_ms(), &caches) {
+    let folder = Folder::at(&dir);
+    let drafts = draft_takes::settle(&folder, now_ms());
+    if let Some(project) = api.projects.open_now(id) {
+        draft_takes::forget(&project);
+    }
+    match purge(&folder, now_ms(), &caches).and_then(|next| Ok(next.into_iter().chain(drafts?).min())) {
         Ok(next) => next,
         Err(error) => {
             warn!(code = %error.code, "a project's deleted boxes' files stay for now");

@@ -19,6 +19,7 @@ use super::{
     format::{Doc, Standing, State as Stand, Tool},
     graph::name_key,
     kept_files, known_packages, making_now, next_steps, orphans, queue, revision, row, takes_now, unmade,
+    draft_takes,
     unseen::{self, Unseen},
 };
 use crate::api::Api;
@@ -49,6 +50,8 @@ pub(super) struct Told {
     queue: Vec<api::calcifer::project::Queued>,
     busy: bool,
     unseen: Unseen,
+    /// Each box's drafts, by their `rev`.
+    drafts: BTreeMap<String, u64>,
 }
 
 impl Told {
@@ -56,7 +59,12 @@ impl Told {
         let busy = *project.walking.lock().expect("walking lock");
         let walk = project.folder.walk_now().unwrap_or_default();
         let unseen = project.unseen.lock().expect("unseen lock").clone();
-        Self { model, going: Going::now(project, &walk), queue: queue(project, &walk), busy, unseen }
+        let drafts = project.draft_takes.lock().expect("drafts lock").iter().map(|(held, drafts)| (held.clone(), drafts.rev)).collect();
+        Self { model, going: Going::now(project, &walk), queue: queue(project, &walk), busy, unseen, drafts }
+    }
+
+    fn drafts_of(&self, row: &Row) -> Option<u64> {
+        self.model.ids.get(&name_key(&row.name)).and_then(|id| self.drafts.get(id)).copied()
     }
 
     /// What of `row` hasn't been looked at, as this was told.
@@ -248,7 +256,8 @@ fn cuts_of(doc: &Doc, folder: &Folder, lock: &Lock, stand: &[Standing]) -> Vec<C
 
 /// A row with what's going this moment on it, and what of it this person hasn't looked at. A render moves in the walk's file, which this is
 /// never read again for.
-fn overlaid(row: &mut Row, key: &str, going: &Going, ids: &HashMap<String, String>, unseen: &Unseen) {
+fn overlaid(row: &mut Row, key: &str, going: &Going, ids: &HashMap<String, String>, unseen: &Unseen, drafts: &draft_takes::Kept) {
+    row.drafts = ids.get(&name_key(&row.name)).and_then(|id| drafts.get(id)).cloned();
     row.unseen = unseen_in(row, ids.get(&name_key(&row.name)).and_then(|id| unseen.get(id)));
     row.work = going.work.get(&name_key(&row.name)).cloned().unwrap_or_default();
     row.rendering = going.rendering.get(&row.name).copied();
@@ -292,9 +301,10 @@ impl Model {
         if assets {
             let going = Going::now(project, &walk);
             let unseen = project.unseen.lock().expect("unseen lock");
+            let drafts = project.draft_takes.lock().expect("drafts lock");
             state.assets = self.rows.clone();
             let key = project.key();
-            state.assets.iter_mut().for_each(|row| overlaid(row, &key, &going, &self.ids, &unseen));
+            state.assets.iter_mut().for_each(|row| overlaid(row, &key, &going, &self.ids, &unseen, &drafts));
         }
         state
     }
@@ -313,9 +323,10 @@ impl Model {
     pub(super) fn rows_of(&self, project: &Project, is: &[usize]) -> Vec<Row> {
         let walk = project.folder.walk_now().unwrap_or_default();
         let (key, going, unseen) = (project.key(), Going::now(project, &walk), project.unseen.lock().expect("unseen lock"));
+        let drafts = project.draft_takes.lock().expect("drafts lock");
         is.iter().map(|&i| {
             let mut row = self.rows[i].clone();
-            overlaid(&mut row, &key, &going, &self.ids, &unseen);
+            overlaid(&mut row, &key, &going, &self.ids, &unseen, &drafts);
             row
         }).collect()
     }
@@ -487,7 +498,7 @@ fn changed(was: &Told, now: &Told) -> (Vec<String>, Vec<String>) {
     let before: HashMap<&str, &Row> = was.model.rows.iter().map(|row| (row.name.as_str(), row)).collect();
     let after: std::collections::HashSet<&str> = now.model.rows.iter().map(|row| row.name.as_str()).collect();
     let moved = |row: &&Row| before.get(row.name.as_str()).is_none_or(|old| old != row) || !was.going.same(&now.going, &row.name)
-        || before.get(row.name.as_str()).is_some_and(|old| was.unseen_of(old) != now.unseen_of(row));
+        || before.get(row.name.as_str()).is_some_and(|old| was.unseen_of(old) != now.unseen_of(row) || was.drafts_of(old) != now.drafts_of(row));
     let assets = now.model.rows.iter().filter(moved).map(|row| row.name.clone()).collect();
     let gone = was.model.rows.iter().filter(|row| !after.contains(row.name.as_str())).map(|row| row.name.clone()).collect();
     (assets, gone)

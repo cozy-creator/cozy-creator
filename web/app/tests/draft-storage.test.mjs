@@ -1,0 +1,118 @@
+import assert from "node:assert/strict"
+import { after, before, beforeEach, it } from "node:test"
+import { fileURLToPath } from "node:url"
+
+import { createServer } from "vite"
+
+const storage = () => {
+  const kept = new Map()
+  return { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: (key) => kept.delete(key), kept }
+}
+globalThis.window = globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
+for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement"]) globalThis[kind] ??= class {}
+Object.defineProperty(globalThis, "localStorage", { value: storage(), configurable: true })
+Object.defineProperty(globalThis, "sessionStorage", { value: storage(), configurable: true })
+
+let vite, CanvasStore
+before(async () => {
+  vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
+  ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
+})
+after(() => vite.close())
+beforeEach(() => localStorage.kept.clear())
+
+const KEY = "cozy:draft-takes:v1:p"
+const ID = "e1"
+const text = (id, number, prompt, active = false) => ({ id, number, at_ms: number, active, tool: "a/paint", fields: { prompt } })
+const settled = () => new Promise((done) => setImmediate(done))
+
+/** A page on card `hero`, which has a take, over a Calcifer that keeps drafts as the real one does: `turn` answers the next write owed. */
+const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } }) => {
+  const queue = []
+  const outbox = { add: (action) => queue.push(action) }
+  const answer = () => ({ rev: ++calcifer.rev, takes: [...calcifer.takes].sort((a, b) => b.number - a.number) })
+  const client = {
+    putDraft: async (_, name, id, body) => {
+      assert.equal(name, "hero")
+      if (body?.active) calcifer.takes = calcifer.takes.map((take) => ({ ...take, active: false }))
+      calcifer.takes = [...calcifer.takes.filter((take) => take.id !== id), ...(body ? [{ ...body, id }] : [])]
+      return answer()
+    },
+    patchAsset: async (_, __, body) => {
+      Object.assign(calcifer.fields, body.fields)
+      return { name: "hero", etag: `${calcifer.rev}` }
+    },
+  }
+  const store = new CanvasStore(client, outbox, "p")
+  const asset = () => ({ name: "hero", kind: "image", tool: "a/paint", etag: "0", versions: 1, prefixes: [{ number: 1 }], takes: [], making: [], fields: { ...calcifer.fields } })
+  store.commitRecord({ id: ID, localName: "hero", serverName: "hero", asset: asset(), serverAsset: asset(), overlay: { kind: "idle" }, pose: { kind: "synced", card: { x: 0, y: 0 } }, render: { kind: "quiet", takes: [], suppressedTakes: new Set() }, ui: { hereWords: true } })
+  store.hearDrafts(ID, answer())
+  const turn = async () => {
+    const action = queue.shift()
+    if (!action) return false
+    await action.send(new AbortController().signal, "a").then((said) => action.done(said), (error) => action.refused(error))
+    await settled()
+    return true
+  }
+  return { store, calcifer, client, answer, queue, turn, all: async () => { while (await turn()); } }
+}
+const words = (store) => store.draftStateOf("hero").drafts.map(({ id, fields }) => [id, fields.prompt])
+
+it("switching drafts keeps each one's words, wherever it stops", async () => {
+  const start = () => ({ rev: 5, takes: [text("a", 2, "old one", true), text("b", 3, "two")], fields: { prompt: "one" } })
+  for (let turns = 0; turns <= 3; turns++) {
+    const { store, calcifer, turn, all } = await page(start())
+    assert.deepEqual(words(store), [["b", "two"], ["a", "one"]], "the active one says what the box says")
+    store.selectDraftTake("hero", "b")
+    for (let i = 0; i < turns; i++) await turn()
+    const again = await page(structuredClone(calcifer))
+    again.store.ensureDraftForLive("hero")
+    assert.deepEqual(words(again.store), [["b", "two"], ["a", "one"]], `stopped after ${turns}`)
+    await all()
+    assert.deepEqual(calcifer.takes.map(({ id, active, fields }) => [id, active, fields.prompt]).sort(), [["a", false, "one"], ["b", true, "two"]])
+    assert.equal(calcifer.fields.prompt, "two")
+    assert.deepEqual(store.draftsHeld.get(ID).owed, [])
+  }
+  assert.equal(localStorage.kept.size, 0)
+})
+
+it("what another page made of the drafts stands once what this one owes is answered", async () => {
+  const { store, calcifer, answer, turn, queue } = await page({ rev: 5, takes: [text("a", 2, "one", true)], fields: { prompt: "one" } })
+  store.newDraftTake("hero")
+  assert.equal(store.evictable, false)
+  const mine = store.activeDraftIdOf("hero")
+  calcifer.takes.push(text("c", 9, "theirs"))
+  store.hearDrafts(ID, answer())
+  assert.equal(store.activeDraftIdOf("hero"), mine, "not while a write is owed")
+  while (await turn());
+  assert.equal(queue.length, 0)
+  assert.deepEqual(words(store).map(([id]) => id), ["c", mine, "a"])
+  assert.equal(store.activeDraftIdOf("hero"), mine)
+  store.hearDrafts(ID, { rev: 2, takes: [] })
+  assert.equal(words(store).length, 3, "an earlier answer that comes late changes nothing")
+})
+
+it("what an earlier build kept in the browser goes into the project once, and stays there until it's in", async () => {
+  const stored = { hero: { nextNumber: 4, activeDraftId: "d", drafts: [{ id: "d", number: 3, tool: "a/paint", fields: { prompt: "one" }, createdAt: 3.5 }, { id: "c", number: 2, tool: "a/paint", fields: { prompt: "kept" }, createdAt: 2 }] }, gone: { nextNumber: 2, activeDraftId: null, drafts: [{ id: "g", number: 1, tool: null, fields: {}, createdAt: 1 }] } }
+  localStorage.setItem(KEY, JSON.stringify(stored))
+  const first = await page()
+  first.store.takeOverDrafts()
+  await first.turn()
+  assert.equal(localStorage.kept.size, 1, "one of two is in")
+  assert.equal(first.calcifer.takes.length, 1)
+
+  const refused = await page(first.calcifer)
+  const { putDraft } = refused.client
+  refused.client.putDraft = async () => { throw new Error("no room") }
+  refused.store.takeOverDrafts()
+  await refused.all()
+  assert.equal(localStorage.kept.size, 1)
+  assert.equal(words(refused.store).length, 2, "the page still has it")
+
+  refused.client.putDraft = putDraft
+  const { store, calcifer, all } = await page(first.calcifer)
+  store.takeOverDrafts()
+  await all()
+  assert.equal(localStorage.kept.size, 0)
+  assert.deepEqual(calcifer.takes.map(({ id, active, at_ms, fields }) => [id, active, at_ms, fields.prompt]).sort(), [["c", false, 2, "kept"], ["d", true, 3, "one"]])
+})

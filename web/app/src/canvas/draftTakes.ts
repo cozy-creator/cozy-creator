@@ -128,6 +128,10 @@ export function buildDraftFieldPatch(
   return patch
 }
 
+export function saysSame(draft: DraftSeed, seed: DraftSeed): boolean {
+  return draft.tool === seed.tool && deepEqualDraftValue(draft.fields, snapshotDraftFields(seed.fields))
+}
+
 export function newDraftId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return `draft-${crypto.randomUUID()}`
@@ -147,14 +151,9 @@ export function ensureActiveDraft(
     const active = state.drafts.find((draft) => draft.id === state.activeDraftId)
     if (active) return { state, draft: active, created: false }
   }
-  if (state.drafts.length > 0) {
-    const first = state.drafts[0]
-    return {
-      state: { ...state, activeDraftId: first.id },
-      draft: first,
-      created: false,
-    }
-  }
+  // None of them is what the box says now, unless its words are the same: making another active would lose that one's.
+  const same = state.drafts.find((draft) => saysSame(draft, seed))
+  if (same) return { state: { ...state, activeDraftId: same.id }, draft: same, created: false }
   const created = createDraftTake(state, seed, createId, now, minNumber)
   return { ...created, created: true }
 }
@@ -341,7 +340,7 @@ function sanitizeNodeDraftState(raw: unknown): NodeDraftState | null {
     seenIds.add(id)
     const tool = typeof item.tool === "string" && item.tool.trim() ? item.tool : null
     const fields = snapshotDraftFields(isPlainObject(item.fields) ? item.fields : {})
-    const createdAt = typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : 0
+    const createdAt = typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? Math.trunc(item.createdAt) : 0
     drafts.push({ id, number, tool, fields, createdAt })
   }
   if (!drafts.length) return null
@@ -355,7 +354,7 @@ function sanitizeNodeDraftState(raw: unknown): NodeDraftState | null {
   return { drafts, nextNumber, activeDraftId }
 }
 
-/** Loads persisted per-asset draft takes for `projectId` from `localStorage`. */
+/** The drafts of `projectId` that an earlier build kept in the browser, by box name. */
 export function loadProjectDraftTakes(
   projectId: string | null | undefined,
   storage?: Pick<Storage, "getItem"> | null,
@@ -380,29 +379,11 @@ export function loadProjectDraftTakes(
   }
 }
 
-/** Persists per-asset draft takes for `projectId` to `localStorage`. */
-export function saveProjectDraftTakes(
-  projectId: string | null | undefined,
-  byName: Readonly<Record<string, NodeDraftState>>,
-  storage?: Pick<Storage, "setItem" | "removeItem"> | null,
-): void {
-  if (!projectId) return
-  const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null)
-  if (!store) return
-  const key = `${STORAGE_PREFIX}${projectId}`
+/** What it loads is in the project now. */
+export function forgetProjectDraftTakes(projectId: string | null | undefined) {
   try {
-    const compact: Record<string, NodeDraftState> = {}
-    for (const [name, state] of Object.entries(byName)) {
-      if (name && state.drafts.length > 0) {
-        compact[name] = state
-      }
-    }
-    if (Object.keys(compact).length === 0) {
-      store.removeItem(key)
-    } else {
-      store.setItem(key, JSON.stringify(compact))
-    }
+    if (projectId) localStorage.removeItem(`${STORAGE_PREFIX}${projectId}`)
   } catch {
-    // Ignore storage quota or private-mode errors gracefully.
+    // No storage, so nothing in it.
   }
 }
