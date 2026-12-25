@@ -1888,7 +1888,8 @@ pub struct By {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct HistoryEntry {
-    pub id: u64,
+    /// The same on every computer that has the project, and no other entry's.
+    pub id: String,
     pub at_ms: i64,
     pub by: By,
     pub words: String,
@@ -1916,41 +1917,36 @@ pub struct Undone {
 pub struct History {
     pub entries: Vec<HistoryEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undo: Option<u64>,
+    pub undo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub redo: Option<u64>,
+    pub redo: Option<String>,
 }
 
-/// `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with `to`, every entry back to it (undo)
-/// or up to it (redo); with nothing, the next.
+/// `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct HistoryStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<u64>,
+    pub entry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<u64>,
 }
 
-/// What a step undid or redid, in the order it did them; `already` when the entry asked was so already.
+/// What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct HistoryStepped {
     pub entries: Vec<HistoryEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub already: bool,
-    /// What refused the next of a `to`, short of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stopped: Option<Error>,
-    /// What came back without its files, as a person says it: a box whose undo window ended (cl-919).
+    /// What came back without its files or not at all, as a person says it: a box whose undo window ended (cl-919), a field where a sync kept
+    /// another computer's edit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undo: Option<u64>,
+    pub undo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub redo: Option<u64>,
+    pub redo: Option<String>,
 }
 
 /// Local project encryption. Plain projects never need a mount provider or credentials.

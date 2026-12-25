@@ -1848,6 +1848,7 @@ impl Project {
         drop(walking);
         ended.into_iter().for_each(|job| keep_job(&self.folder, Some(job)));
         self.asked.notify_one();
+        history::tell(&self.folder);
         Ok(merged)
     }
 

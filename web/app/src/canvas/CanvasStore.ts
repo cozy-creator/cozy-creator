@@ -5587,43 +5587,6 @@ export class CanvasStore {
     if (target) this.historyStep(target, false)
   }
 
-  stepTo(entry: number, back: boolean) {
-    const id = this.projectId
-    if (!id) return
-    const taken = back ? this.history.backTo(entry) : this.history.forthTo(entry)
-    if (!taken.length) return
-    for (const target of taken.filter((held) => held.edit)) this.historyStep(target, back)
-    const listed = taken.filter((held) => held.entry !== undefined)
-    const shown = listed.map((target) => this.showStep(target, back))
-    for (const target of listed) this.history.mark(target, back)
-    this.typing = null
-    const verb = back ? "undo" : "redo"
-    dismiss(this.stepped)
-    const note = this.note(`${back ? "Undone" : "Redone"}: ${taken.length} ${taken.length === 1 ? "edit" : "edits"}`)
-    this.stepped = note
-    this.outbox.add<HistoryStepped>({
-      send: (once, action) => this.client[verb](id, { to: entry }, { once, action }),
-      done: (answer) => {
-        shown.forEach((one) => one.settle())
-        if (answer.lost?.length) {
-          dismiss(note)
-          this.stepped = this.note(
-            `${back ? "Undone" : "Redone"}: ${taken.length} ${taken.length === 1 ? "edit" : "edits"}. ${lostSaid(answer.lost)}`,
-          )
-        }
-        if (answer.stopped) this.note(`Couldn't ${verb} them all`, new ApiError(409, answer.stopped))
-        this.history.read()
-      },
-      refused: (error) => {
-        shown.forEach((one) => one.release())
-        for (const target of listed) this.history.unmark(target)
-        dismiss(note)
-        this.note(`Couldn't ${verb} them`, error)
-        this.history.read()
-      },
-    })
-  }
-
   private historyStep(target: Target, back: boolean) {
     const id = this.projectId
     if (!id) return
