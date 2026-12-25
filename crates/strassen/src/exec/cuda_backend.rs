@@ -1069,6 +1069,41 @@ fn cuda_ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bo
     a_start < b_end && b_start < a_end
 }
 
+/// Pinned memory from which small inputs of a run reach the card without waiting for it.
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+struct SmallInputs {
+    pinned: Option<PinnedHostBuf>,
+    /// The card may still have to read what lies before it: nobody waits for a run that leaves its
+    /// results there.
+    cursor: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl SmallInputs {
+    const BYTES: usize = 64 * 1024;
+
+    fn allocate(&mut self, driver: Arc<crate::cuda_ffi::CudaDriver>) {
+        if self.pinned.is_none() {
+            self.pinned = PinnedHostBuf::alloc_zeroed(driver, Self::BYTES).ok();
+        }
+    }
+
+    /// `false` if `bytes` have to go another way.
+    fn upload(&mut self, cuda: &CudaEngineInner, to: &DeviceBuf, at: usize, bytes: &[u8]) -> crate::Result<bool> {
+        self.allocate(cuda.driver_arc());
+        let Some(pinned) = self.pinned.as_mut().filter(|_| bytes.len() <= 4096) else { return Ok(false) };
+        if self.cursor + bytes.len() > pinned.len() {
+            cuda.sync_compute_stream()?;
+            self.cursor = 0;
+        }
+        pinned.as_mut_slice()[self.cursor..][..bytes.len()].copy_from_slice(bytes);
+        to.upload_at_from_pinned_async(at, pinned, self.cursor, bytes.len(), cuda.compute_stream())?;
+        self.cursor = (self.cursor + bytes.len()).next_multiple_of(16);
+        Ok(true)
+    }
+}
+
 #[cfg(feature = "cuda")]
 struct CudaExecState {
     // Declared first so pinned staging ring drains & frees before CUDA events/buffers (#5369).
@@ -1097,10 +1132,7 @@ struct CudaExecState {
     /// Active fused prologue deferred from a skipped `Modulate` or `SiluMul` node into the
     /// immediately following quantized `Linear` consumer(s).
     pending_act_prologue: std::sync::Mutex<Option<PendingActPrologue>>,
-    /// Persistent 64 KiB pinned host staging buffer for zero-sync async H2D of tiny scalar/id
-    /// graph inputs before CUDA Graph replay (`cr-445`).
-    scalar_staging: Option<PinnedHostBuf>,
-    scalar_staging_cursor: usize,
+    small_inputs: SmallInputs,
     /// Persistent 64 KiB pinned host staging buffer for zero-stall pinned D2H readback of small
     /// decode outputs (e.g. 4-byte `Argmax` token ID) (`cr-445`).
     readback_staging: Option<PinnedHostBuf>,
@@ -1237,8 +1269,7 @@ impl CudaExecState {
             cached_i64_scalars: std::sync::Mutex::new(BTreeMap::new()),
             last_act_quant: std::sync::Mutex::new(None),
             pending_act_prologue: std::sync::Mutex::new(None),
-            scalar_staging: None,
-            scalar_staging_cursor: 0,
+            small_inputs: SmallInputs::default(),
             readback_staging: None,
             import_staging: None,
             import_staging_cursor: 0,
@@ -1519,7 +1550,6 @@ impl LiveExecBackend {
                 if let Some(state) = self.cuda_state.as_mut() {
                     state.prepared_outputs.clear();
                     state.direct_device_input_ptrs.clear();
-                    state.scalar_staging_cursor = 0;
                     state.import_staging_cursor = 0;
                     state.cached_quant_act = None;
                     state.alloc_witness = None;
@@ -2852,17 +2882,11 @@ impl LiveExecBackend {
                 detail: "missing CUDA execution state".to_owned(),
             })?;
             const STAGING_CAP: usize = 64 * 1024;
-            if state.scalar_staging.is_none()
-                && let Ok(pinned) = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), STAGING_CAP)
-            {
-                state.scalar_staging = Some(pinned);
-            }
             if state.readback_staging.is_none()
                 && let Ok(pinned) = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), STAGING_CAP)
             {
                 state.readback_staging = Some(pinned);
             }
-            state.scalar_staging_cursor = 0;
 
             let mut uploaded_h2d = 0u64;
             let entry = state
@@ -2883,20 +2907,8 @@ impl LiveExecBackend {
                 let off = slice.offset as usize;
                 let len = bytes.len();
                 if len > 0 {
-                    let cursor = state.scalar_staging_cursor;
-                    if let Some(pinned) = state.scalar_staging.as_mut()
-                        && len <= 4096
-                        && cursor.saturating_add(len) <= pinned.len()
-                    {
-                        pinned.as_mut_slice()[cursor..cursor + len].copy_from_slice(bytes);
-                        arena
-                            .upload_at_from_pinned_async(off, pinned, cursor, len, stream)
-                            .map_err(|e| {
-                                map_strassen_err("warm_decode_fast_h2d_pinned", len as u64, e)
-                            })?;
-                        state.scalar_staging_cursor =
-                            cursor.saturating_add(len).next_multiple_of(16);
-                    } else {
+                    let staged = state.small_inputs.upload(cuda, arena, off, bytes);
+                    if !staged.map_err(|e| map_strassen_err("warm_decode_fast_h2d_pinned", len as u64, e))? {
                         arena
                             .upload_at_sync(off, bytes, stream)
                             .map_err(|e| map_strassen_err("warm_decode_fast_h2d", len as u64, e))?;
@@ -9214,44 +9226,16 @@ impl ExecBackend for LiveExecBackend {
                 context: "write_input".to_owned(),
                 detail: "CUDA state not initialized".to_owned(),
             })?;
-            const SCALAR_STAGING_CAP: usize = 64 * 1024;
-            if len > 0 && len <= 4096 {
-                if state.scalar_staging.is_none()
-                    && let Ok(pinned) =
-                        PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), SCALAR_STAGING_CAP)
-                {
-                    state.scalar_staging = Some(pinned);
-                }
-                let cursor = state.scalar_staging_cursor;
-                if let (Some(arena), Some(pinned)) =
-                    (state.arena.as_ref(), state.scalar_staging.as_mut())
-                    && cursor.saturating_add(len) <= pinned.len()
-                {
-                    pinned.as_mut_slice()[cursor..cursor + len].copy_from_slice(bytes);
-                    arena
-                        .upload_at_from_pinned_async(
-                            off,
-                            pinned,
-                            cursor,
-                            len,
-                            cuda.compute_stream(),
-                        )
-                        .map_err(|e| map_strassen_err("write_input_pinned_async", len as u64, e))?;
-                    state.scalar_staging_cursor = cursor.saturating_add(len).next_multiple_of(16);
-                    self.stats.host_to_device_input_bytes_last_run = self
-                        .stats
-                        .host_to_device_input_bytes_last_run
-                        .saturating_add(len as u64);
-                    return Ok(());
-                }
-            }
             let arena = state.arena.as_ref().ok_or_else(|| ExecError::Backend {
                 context: "write_input".to_owned(),
                 detail: "CUDA arena not allocated".to_owned(),
             })?;
-            arena
-                .upload_at_sync(off, bytes, cuda.compute_stream())
-                .map_err(|e| map_strassen_err("write_input", len as u64, e))?;
+            let staged = state.small_inputs.upload(cuda, arena, off, bytes);
+            if !staged.map_err(|e| map_strassen_err("write_input_pinned_async", len as u64, e))? {
+                arena
+                    .upload_at_sync(off, bytes, cuda.compute_stream())
+                    .map_err(|e| map_strassen_err("write_input", len as u64, e))?;
+            }
             self.stats.host_to_device_input_bytes_last_run = self
                 .stats
                 .host_to_device_input_bytes_last_run
@@ -9706,7 +9690,6 @@ impl ExecBackend for LiveExecBackend {
         self.stats.device_to_host_output_bytes_last_run = 0;
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_mut() {
-            state.scalar_staging_cursor = 0;
             state.direct_device_input_ptrs.clear();
             state.scratch_val_ptrs.clear();
             if let Ok(mut guard) = state.cached_i64_scalars.lock() {
@@ -11996,11 +11979,7 @@ impl LiveExecBackend {
         // 2b. Pre-allocate persistent pinned host staging for scalar H2D & small D2H readback so
         //     steady CUDA Graph decode performs zero `cuMemHostAlloc` calls on the hot path.
         const HOT_STAGING_CAP: usize = 64 * 1024;
-        if state.scalar_staging.is_none()
-            && let Ok(pinned) = PinnedHostBuf::alloc_zeroed(Arc::clone(&driver), HOT_STAGING_CAP)
-        {
-            state.scalar_staging = Some(pinned);
-        }
+        state.small_inputs.allocate(Arc::clone(&driver));
         if state.readback_staging.is_none()
             && let Ok(pinned) = PinnedHostBuf::alloc_zeroed(Arc::clone(&driver), HOT_STAGING_CAP)
         {
