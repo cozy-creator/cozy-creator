@@ -1808,7 +1808,7 @@ mod pdd_compose_tests {
                 converter: (what == "LoKr").then_some("as-is"),
                 source_variant: None,
                 trained_on: None,
-                to_run: false,
+                to_run: None,
                 archs: &Default::default(),
                 access: &Default::default(),
                 tmp: &dir.path().join("tmp"),

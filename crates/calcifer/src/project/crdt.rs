@@ -9,7 +9,7 @@ use std::{
 
 use api::{builtins, calcifer::tool::{FieldType, ToolField}, error::{Error, Kind}};
 use automerge::{
-    ActorId, AutoCommit, ChangeHash, ObjId, ObjType, Prop, ROOT, ReadDoc, ScalarValue, Value as AmValue, ValueRef, transaction::Transactable,
+    ActorId, AutoCommit, ChangeHash, ObjId, ObjType, PatchAction, Prop, ROOT, ReadDoc, ScalarValue, Value as AmValue, ValueRef, transaction::Transactable,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -18,6 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::packages_store::PackagesStore;
 use super::{
     db::{CardRow, OpRow, Stored},
+    edits::{alone, edits},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
     graph::{mention, mention_moved, mentions_in, name_key, strip_role},
@@ -313,11 +314,15 @@ impl Document {
                 self.doc.load_incremental(chunk).map_err(invalid)?;
             }
         }
-        let after_heads = self.doc.get_heads();
-        let after: BTreeSet<ChangeHash> = after_heads.iter().copied().collect();
+        let after: BTreeSet<ChangeHash> = self.doc.get_heads().into_iter().collect();
         if after == before {
             return Ok(false);
         }
+        self.read_again()?;
+        Ok(true)
+    }
+
+    fn read_again(&mut self) -> Result<(), Error> {
         let mut found = Vec::new();
         let projection = project(&self.doc, &mut found)?;
         if root_value(&projection, "schema").and_then(Value::as_u64) != Some(FORMAT as u64) {
@@ -325,10 +330,10 @@ impl Document {
                 "unsupported logical project schema; update cozy before opening this project",
             ));
         }
-        self.heads = Arc::new(after_heads);
+        self.heads = Arc::new(self.doc.get_heads());
         self.projection = Arc::new(projection);
         self.beside = Arc::new(OnceLock::from(found));
-        Ok(true)
+        Ok(())
     }
 
     /// Each box's name, by its id.
@@ -368,6 +373,26 @@ impl Document {
         Ok(Some(parted))
     }
 
+    /// Puts a space between words that ran together in a merge of `sides` (`joined`), and only that: a letter put in anew would lose its place
+    /// to what others write beside it. After `settle_names`, which knows two names of one box that ran together. Whether there were any.
+    pub(super) fn part_words(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
+        let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)?.filter(|_| sides.len() > 1) else { return Ok(false) };
+        let sides: Vec<_> = sides.iter().map(|side| vec![*side]).collect();
+        let found = joined(&mut self.doc, &boxes, &sides)?;
+        if found.is_empty() {
+            return Ok(false);
+        }
+        let leaves: String = found.iter().map(|(text, at)| format!("{text} {at} ")).collect();
+        self.alike(&leaves, |held| {
+            for (text, at) in found.iter().rev() {
+                held.doc.splice_text(text, *at, 0, " ").map_err(invalid)?;
+            }
+            held.doc.commit();
+            held.read_again()
+        })?;
+        Ok(true)
+    }
+
     /// Whether any of `sides` has a box's name from another edit than the rest.
     fn named_apart(&self, names: &Names, sides: &[ChangeHash]) -> Result<bool, Error> {
         let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)? else { return Ok(false) };
@@ -384,21 +409,28 @@ impl Document {
         Ok(false)
     }
 
-    /// `next`, which follows from the document alone. Computers that merge the same changes at once each write it, as one and the same change, which
-    /// the document holds once: as two, each would put its `_2` into the same words. So its writer is named by the build, where it starts from
-    /// and what it leaves.
+    /// `next`, which follows from the document alone (`alike`).
     fn write_alike(&mut self, next: Projection) -> Result<(), Error> {
+        let mut leaves = String::new();
+        for key in next.keys() {
+            root_value(&next, key).into_iter().for_each(|value| leaves.push_str(&value.to_string()));
+            record_entries(&next, key).for_each(|(id, row)| leaves.push_str(&format!("{id}{row}")));
+        }
+        self.alike(&leaves, |held| held.update_projection(next))
+    }
+
+    /// Writes what follows from the document alone. Computers that merge the same changes at once each write it, as one and the same change, which
+    /// the document holds once: as two, each would put its `_2` into the same words. So its writer is named by the build, where it starts from
+    /// and what it `leaves`.
+    fn alike(&mut self, leaves: &str, write: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
         let mut writer = Sha256::new_with_prefix(api::COMMIT);
         let mut heads = self.doc.get_heads();
         heads.sort_unstable();
         heads.iter().for_each(|head| writer.update(head));
-        for key in next.keys() {
-            root_value(&next, key).into_iter().for_each(|value| writer.update(value.to_string()));
-            record_entries(&next, key).for_each(|(id, row)| writer.update(format!("{id}{row}")));
-        }
+        writer.update(leaves);
         let own = self.doc.get_actor().clone();
         self.doc.set_actor(ActorId::from(writer.finalize().as_slice()));
-        self.update_projection(next)?;
+        write(self)?;
         self.doc.set_actor(own);
         Ok(())
     }
@@ -637,6 +669,9 @@ impl Document {
         Ok(changed)
     }
 
+    /// Whether it has each change `other` has.
+    pub(super) fn has_all_of(&mut self, other: &Self) -> bool { other.heads.iter().all(|head| self.doc.get_change_by_hash(head).is_some()) }
+
     /// Total number of Automerge changes in this document's causal history.
     pub(super) fn change_count(&mut self) -> u64 {
         self.doc.get_changes_meta(&[]).len() as u64
@@ -718,21 +753,20 @@ impl Document {
             for splice in splices {
                 splice_in(&mut then, text, splice)?;
             }
-            now.merge(&mut then).map_err(invalid)?;
-            return Ok(Some((place, now.text(text).map_err(invalid)?)));
+            return Ok(Some((place, together(now, then, text)?)));
         }
         let base = words_of(&then, id, &steps)?;
         let mut scratch = AutoCommit::new();
         let text = scratch.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
         scratch.splice_text(&text, 0, 0, &base).map_err(invalid)?;
         let mut theirs = scratch.fork();
-        let (at, delete, insert) = splice_between(&base, &current);
-        theirs.splice_text(&text, at, delete as isize, insert).map_err(invalid)?;
+        for splice in edits(&base, &current) {
+            splice_in(&mut theirs, &text, &splice)?;
+        }
         for splice in splices {
             splice_in(&mut scratch, &text, splice)?;
         }
-        scratch.merge(&mut theirs).map_err(invalid)?;
-        Ok(Some((place, scratch.text(&text).map_err(invalid)?)))
+        Ok(Some((place, together(scratch, theirs, &text)?)))
     }
 
     /// The words at `path` of box `id`, as the projection holds them: "" for none or for what isn't words.
@@ -1509,7 +1543,7 @@ pub(super) fn is_prose(field: &ToolField) -> bool {
     field.prose || field.ty == FieldType::Prompt || OWN_PROSE.contains(&field.field.as_str())
 }
 
-/// A box's field, or what's in it: prose, at any depth, is Automerge text, each change to it the one splice that makes it, and every other
+/// A box's field, or what's in it: prose, at any depth, is Automerge text, each change to it the edits that make it (`edits.rs`), and every other
 /// value is put whole; the maps and lists holding them stay the same objects, so what's typed in one row merges with what's typed in another.
 /// What a tool marks stays the kind it is, whoever writes: a splice in a text that another computer replaces is lost, and nothing says so.
 fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Value>, after: &Value, insert: bool, prose: &Prose) -> Result<(), Error> {
@@ -1535,8 +1569,7 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
             if held == *words {
                 return Ok(());
             }
-            let (at, delete, insert) = splice_between(&held, words);
-            doc.splice_text(&text, at, delete as isize, insert).map_err(invalid)
+            edits(&held, words).iter().try_for_each(|splice| splice_in(doc, &text, splice))
         }
         Value::Object(wanted) => {
             let (object, reused) = match found {
@@ -1671,16 +1704,6 @@ pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Val
     }
 }
 
-/// What turns `from` into `to`, in code points: where they first differ, how much of `from` goes, and what comes in its place.
-fn splice_between<'a>(from: &str, to: &'a str) -> (usize, usize, &'a str) {
-    let prefix = from.chars().zip(to.chars()).take_while(|(a, b)| a == b).count();
-    let (from_rest, to_rest) = (from.chars().count() - prefix, to.chars().count() - prefix);
-    let suffix = from.chars().rev().zip(to.chars().rev()).take(from_rest.min(to_rest)).take_while(|(a, b)| a == b).count();
-    let start = to.char_indices().nth(prefix).map_or(to.len(), |(at, _)| at);
-    let end = to.char_indices().nth(prefix + to_rest - suffix).map_or(to.len(), |(at, _)| at);
-    (prefix, from_rest - suffix, &to[start..end])
-}
-
 /// Splits a dotted box-field path into traversal steps.
 ///
 /// For `enhanced.<model_key>.<field>` paths (e.g. `enhanced.flux.3-klein/image.prompt` or
@@ -1740,6 +1763,60 @@ fn words_of(doc: &AutoCommit, id: &str, steps: &[String]) -> Result<String, Erro
         Some((value, _)) => value.into_string().unwrap_or_default(),
         None => String::new(),
     })
+}
+
+/// What `text` says as `one` and `other` merge.
+pub(super) fn together(mut one: AutoCommit, mut other: AutoCommit, text: &ObjId) -> Result<String, Error> {
+    let sides = [one.get_heads(), other.get_heads()];
+    one.merge(&mut other).map_err(invalid)?;
+    for (text, at) in joined(&mut one, text, &sides)?.iter().rev() {
+        one.splice_text(text, *at, 0, " ").map_err(invalid)?;
+    }
+    one.text(text).map_err(invalid)
+}
+
+/// Where in the texts in `object`, after a merge of `sides`, a space is missing between two words that ran together: one ended and the next began
+/// there on every side that had them, a sign only after a space. That happens if one side puts a word where another takes out what stood between,
+/// or both write in an empty text.
+fn joined(doc: &mut AutoCommit, object: &ObjId, sides: &[Vec<ChangeHash>]) -> Result<Vec<(ObjId, usize)>, Error> {
+    let heads = doc.get_heads();
+    // What each side says in a text, and for each letter there now, its place in that. Only of texts that no side has as they are.
+    let mut texts: BTreeMap<ObjId, Vec<(Vec<char>, Vec<Option<usize>>)>> = BTreeMap::new();
+    for (nth, side) in sides.iter().enumerate() {
+        for patch in doc.diff_obj(object, side, &heads, true).map_err(invalid)? {
+            if !matches!(doc.object_type(&patch.obj), Ok(ObjType::Text)) {
+                continue;
+            }
+            let on = texts.entry(patch.obj.clone()).or_default();
+            if on.len() == nth {
+                let was: Vec<char> = doc.text_at(&patch.obj, side).map_err(invalid)?.chars().collect();
+                let places = (0..was.len()).map(Some).collect();
+                on.push((was, places));
+            }
+            let Some((_, places)) = on.get_mut(nth) else { continue };
+            match patch.action {
+                PatchAction::SpliceText { index, value, .. } => drop(places.splice(index..index, value.make_string().chars().map(|_| None))),
+                PatchAction::DeleteSeq { index, length } => drop(places.drain(index..index + length)),
+                _ => {}
+            }
+        }
+    }
+    let mut found = vec![];
+    for (text, on) in texts.into_iter().filter(|(_, on)| on.len() == sides.len()) {
+        let now: Vec<char> = doc.text(&text).map_err(invalid)?.chars().collect();
+        found.extend((1..now.len()).filter(|&at| {
+            let (last, next) = (now[at - 1], now[at]);
+            let ends = |after: &char| !after.is_alphanumeric();
+            let starts = |before: &char| if next.is_alphanumeric() { !before.is_alphanumeric() } else { before.is_whitespace() };
+            ![last, next].iter().any(|letter| letter.is_whitespace() || alone(*letter))
+                && [at - 1, at].iter().all(|at| on.iter().any(|(_, places)| places[*at].is_some()))
+                && on.iter().all(|(was, places)| {
+                    places[at - 1].is_none_or(|end| was.get(end + 1).is_none_or(ends))
+                        && places[at].is_none_or(|start| start.checked_sub(1).is_none_or(|before| starts(&was[before])))
+                })
+        }).map(|at| (text.clone(), at)));
+    }
+    Ok(found)
 }
 
 /// `splice` on `text`, held to what's there.
@@ -1883,6 +1960,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "text": asset.text_of(version.number),
         "fields": version.fields,
         "routed": version.routed,
+        "inferred_params": version.inferred_params,
         "failure": version.failure,
     })
 }
@@ -2027,6 +2105,9 @@ fn version_doc_value(
     map.insert("text".into(), encoded(&full_text));
     map.insert("fields".into(), encoded(&version.fields));
     map.insert("routed".into(), encoded(&version.routed));
+    if !version.inferred_params.is_empty() {
+        map.insert("inferred_params".into(), encoded(&version.inferred_params));
+    }
     map.insert("failure".into(), encoded(&version.failure));
     map.insert("discarded".into(), Value::Bool(discarded));
     map.insert("purged".into(), Value::Bool(purged));
@@ -2558,6 +2639,7 @@ fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<V
         text: raw.get("text").and_then(Value::as_str).map(str::to_owned),
         fields: raw.get("fields").filter(|v| !v.is_null()).map(decode).transpose()?,
         routed: raw.get("routed").filter(|v| !v.is_null()).map(decode).transpose()?,
+        inferred_params: raw.get("inferred_params").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
         failure: raw.get("failure").filter(|v| !v.is_null()).map(decode).transpose()?,
     })
 }
@@ -2859,8 +2941,7 @@ mod tests {
                 _ => doc.put_object(&fields, "aspect_ratio", ObjType::Text).unwrap(),
             };
             let held = doc.text(&text).unwrap();
-            let (at, delete, insert) = splice_between(&held, words);
-            doc.splice_text(&text, at, delete as isize, insert).unwrap();
+            edits(&held, words).iter().for_each(|splice| splice_in(doc, &text, splice).unwrap());
             doc.commit();
         };
         let reads = |doc: &Document| written_of(&doc.projection).boxes[0].get("aspect_ratio").cloned().unwrap();

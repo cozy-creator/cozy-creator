@@ -759,6 +759,7 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
         choice_options: &[],
@@ -775,6 +776,7 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
         choice_options: &[],
@@ -791,6 +793,7 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
         choice_options: &[],
@@ -807,6 +810,7 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
         choice_options: &[],
@@ -941,6 +945,10 @@ impl FlattenInputs for CanvasInput {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One staged media reference bound inside a [`PromptInput`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -955,6 +963,10 @@ pub struct PromptReference {
     pub placement_box: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_type: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_owner: Option<String>,
 }
 
 /// Structured prompt input: prompt text plus optional ordered staged media references.
@@ -1018,6 +1030,8 @@ impl PromptInput {
                                     description: None,
                                     placement_box: None,
                                     asset_type: None,
+                                    use_audio: false,
+                                    voice_owner: None,
                                 });
                                 continue;
                             }
@@ -1059,6 +1073,8 @@ impl PromptInput {
                                         description: None,
                                         placement_box: None,
                                         asset_type: None,
+                                        use_audio: false,
+                                        voice_owner: None,
                                     });
                                 }
                                 serde_json::Value::Object(r_obj) => {
@@ -1283,6 +1299,35 @@ fn parse_prompt_reference_obj(
             });
         }
     };
+    let use_audio = match r_obj.remove("use_audio") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(other) => {
+            return Err(SchemaError::InvalidType {
+                field: ref_field.to_owned(),
+                message: format!(
+                    "prompt reference `use_audio` must be a boolean, got {}",
+                    json_type_name(&other)
+                ),
+            });
+        }
+    };
+    let voice_owner = match r_obj.remove("voice_owner") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(other) => {
+            return Err(SchemaError::InvalidType {
+                field: ref_field.to_owned(),
+                message: format!(
+                    "prompt reference `voice_owner` must be a string, got {}",
+                    json_type_name(&other)
+                ),
+            });
+        }
+    };
     match r_obj.remove("metadata") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Object(meta)) => {
@@ -1315,5 +1360,7 @@ fn parse_prompt_reference_obj(
         description,
         placement_box,
         asset_type,
+        use_audio,
+        voice_owner,
     }))
 }

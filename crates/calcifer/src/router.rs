@@ -999,30 +999,11 @@ pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) 
 
 /// Strips `<think>...</think>` blocks and markdown fences, then parses the router's JSON object.
 fn parse_raw_route_json(raw: &str) -> Result<RawRouteDecision, String> {
-    let no_think = vlm::strip_think_blocks(raw);
-    let trimmed = no_think.trim();
-    let unfenced = if let Some(after_open) = trimmed.strip_prefix("```") {
-        let body = match after_open.find('\n') {
-            Some(nl) => &after_open[nl + 1..],
-            None => after_open,
-        };
-        body.trim().strip_suffix("```").map_or(body.trim(), str::trim)
-    } else {
-        trimmed
+    let Some(map) = api::param_inference::extract_json_object_lenient(raw) else {
+        return Err("Router output was not a valid JSON object.".to_owned());
     };
-
-    if let Ok(parsed) = serde_json::from_str::<RawRouteDecision>(unfenced) {
-        return Ok(parsed);
-    }
-    if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}'))
-        && end > start
-    {
-        let slice = &unfenced[start..=end];
-        if let Ok(parsed) = serde_json::from_str::<RawRouteDecision>(slice) {
-            return Ok(parsed);
-        }
-    }
-    Err("Router output was not a valid JSON object.".to_owned())
+    serde_json::from_value::<RawRouteDecision>(Value::Object(map))
+        .map_err(|_| "Router output was not a valid JSON object.".to_owned())
 }
 
 /// Picks the deterministic top-ranked fallback tool from `candidates`.
@@ -1083,84 +1064,7 @@ fn is_whitelisted_param(key: &str, tool: &CatalogTool) -> bool {
     })
 }
 
-fn sanitize_param_value(
-    val: &Value,
-    catalog_field: Option<&CatalogToolField>,
-    full_field: Option<&ToolField>,
-) -> Option<Value> {
-    if val.is_null() {
-        return None;
-    }
-    let ty = full_field
-        .map(|f| f.ty)
-        .or_else(|| catalog_field.map(|f| f.ty))?;
-    match ty {
-        FieldType::Toggle => val.as_bool().map(Value::Bool),
-        FieldType::Number => {
-            let mut n = val.as_f64()?;
-            if !n.is_finite() {
-                return None;
-            }
-            if let Some(full) = full_field {
-                if let Some(min) = full.min {
-                    n = n.max(min);
-                }
-                if let Some(max) = full.max {
-                    n = n.min(max);
-                }
-                if full.integer {
-                    return Some(json!(n.round() as i64));
-                }
-            }
-            Some(json!(n))
-        }
-        FieldType::Seed => val.as_u64().map(|n| json!(n)),
-        FieldType::Shape => {
-            let s = val.as_str()?.trim();
-            let valid = s.split_once(':').is_some_and(|(w, h)| {
-                w.parse::<f64>().is_ok_and(|w| w.is_finite() && w > 0.0)
-                    && h.parse::<f64>().is_ok_and(|h| h.is_finite() && h > 0.0)
-            });
-            valid.then(|| Value::String(s.to_owned()))
-        }
-        FieldType::Choice => {
-            if let Some(opts) = full_field.and_then(|f| f.options.as_deref()) {
-                if full_field.is_some_and(|f| f.presets) {
-                    return Some(val.clone());
-                }
-                if let Some(exact) = opts.iter().find(|opt| *opt == val) {
-                    return Some(exact.clone());
-                }
-                let val_num = val
-                    .as_f64()
-                    .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
-                if let Some(target) = val_num.filter(|n| n.is_finite()) {
-                    let numeric_opts: Vec<(f64, &Value)> = opts
-                        .iter()
-                        .filter_map(|opt| {
-                            let n = opt
-                                .as_f64()
-                                .or_else(|| opt.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
-                            n.is_finite().then_some((n, opt))
-                        })
-                        .collect();
-                    if let Some((_, best)) = numeric_opts.into_iter().min_by(|(a, _), (b, _)| {
-                        (a - target)
-                            .abs()
-                            .total_cmp(&(b - target).abs())
-                    }) {
-                        return Some(best.clone());
-                    }
-                }
-                None
-            } else {
-                Some(val.clone())
-            }
-        }
-        FieldType::Words => val.as_str().map(|s| Value::String(s.to_owned())),
-        FieldType::Prompt | FieldType::Slot | FieldType::Timeline | FieldType::Group | FieldType::Mapping => None,
-    }
-}
+use api::param_inference::sanitize_tool_param_value as sanitize_param_value;
 
 /// **Stage 3 — Deterministic Validation & Sanitization.**
 ///

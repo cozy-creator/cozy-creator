@@ -232,7 +232,8 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
       ) {
         return false
       }
-      const row = asset.kind === "image" ? takeScope(view).versions : [...(asset.prefixes ?? [])].reverse()
+      // Right is the newer take, whatever it's a take of.
+      const row = takeScope(view).versions
       const currentNumber = shownOf(view)?.number ?? viewedFailedVersion(view)?.number
       const at = row.findIndex((version) => version.number === currentNumber)
       if (at < 0) return false

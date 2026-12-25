@@ -85,8 +85,8 @@ pub struct Flux3KleinInputs {
     #[cozy(doc = "Output image container format.", default = ImageFormat::Png)]
     pub output_format: ImageFormat,
 
-    #[cozy(doc = "Enable native prompt drafting.", default = true)]
-    pub prompt_drafting: bool,
+    #[cozy(doc = "The distilled model.", default = true)]
+    pub turbo: bool,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -258,7 +258,7 @@ fn full_roundtrip_resolve_staged_and_exhaustive_into_fields() {
         "negative_prompt": "blurry, watermark",
         "seed": 42,
         "output_format": "webp",
-        "prompt_drafting": false
+        "turbo": false
     });
 
     let mut parsed = Flux3KleinInputs::from_wire_value(payload).expect("valid payload parses");
@@ -281,7 +281,7 @@ fn full_roundtrip_resolve_staged_and_exhaustive_into_fields() {
         negative_prompt,
         seed,
         output_format,
-        prompt_drafting,
+        turbo,
     } = parsed.into_fields();
 
     assert_eq!(
@@ -315,7 +315,7 @@ fn full_roundtrip_resolve_staged_and_exhaustive_into_fields() {
     assert_eq!(negative_prompt.as_deref(), Some("blurry, watermark"));
     assert_eq!(seed, Some(42));
     assert_eq!(output_format, ImageFormat::Webp);
-    assert!(!prompt_drafting);
+    assert!(!turbo);
 }
 
 #[test]
@@ -333,7 +333,7 @@ fn defaults_apply_when_optional_fields_are_omitted() {
         negative_prompt,
         seed,
         output_format,
-        prompt_drafting,
+        turbo,
     } = parsed.into_fields();
 
     assert_eq!(prompt, PromptInput::default());
@@ -347,7 +347,7 @@ fn defaults_apply_when_optional_fields_are_omitted() {
     assert!(negative_prompt.is_none());
     assert!(seed.is_none());
     assert_eq!(output_format, ImageFormat::Png);
-    assert!(prompt_drafting);
+    assert!(turbo);
 }
 
 #[test]
@@ -716,7 +716,7 @@ fn emits_canonical_cozy_package_1_manifest_json() {
         "negative_prompt",
         "seed",
         "output_format",
-        "prompt_drafting",
+        "turbo",
         "width",
         "height",
         "aspect_ratio",

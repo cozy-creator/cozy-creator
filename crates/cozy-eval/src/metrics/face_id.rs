@@ -103,7 +103,7 @@ pub fn align_detected_face(
         AlignTemplate::ArcFace112,
         align_size,
     ) {
-        Ok(aligned) => aligned.image,
+        Ok(aligned) => aligned,
         Err(_) => {
             // Fallback: crop to the clamped face bounding box before bilinear resize rather than
             // squashing the entire scene frame.
@@ -176,16 +176,6 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
     pub fn with_align_size(mut self, align_size: usize) -> Self {
         self.align_size = align_size.max(16);
         self
-    }
-
-    /// Borrow the underlying face detector.
-    pub fn detector(&self) -> &D {
-        &self.detector
-    }
-
-    /// Borrow the underlying face embedder.
-    pub fn embedder(&self) -> &E {
-        &self.embedder
     }
 
     /// Detect -> Umeyama-align -> embed every face in `image`.

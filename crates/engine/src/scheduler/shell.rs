@@ -77,7 +77,7 @@ pub(crate) struct GpuOccupancy {
     pub(crate) worker_incarnation: u64,
 }
 
-/// Correlated `M07` yield/pause/resume lifecycle event emitted to `config::MACHINE` and optional
+/// Correlated yield/pause/resume lifecycle event emitted to `config::MACHINE` and optional
 /// run-log hooks (`cl-1445`, `cr-497`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PreemptionLogRecord {
@@ -4617,7 +4617,8 @@ mod tests {
                                         for step in 1..=steps as u64 {
                                             if !send_frame(&Frame {
                                                 event: Some(WireEvent::Progress), request_id: inv.request_id.clone(),
-                                                phase: Some(executor_api::StagePhase::Denoise), position: Some(step), total: Some(steps as u64),
+                                                // A count that isn't steps keeps a run alive too.
+                                                unit: "slices".into(), position: Some(step), total: Some(steps as u64),
                                                 ..Frame::default()
                                             }) { break; }
                                             if step < steps as u64 {

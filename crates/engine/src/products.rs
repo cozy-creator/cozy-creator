@@ -421,7 +421,7 @@ fn commit(
                 .iter()
                 .filter(|p| p.output == product.output && p.op == op as i32)
                 .count();
-            product.index = items as u32;
+            return Ok(Some(encode(&stored::RunProduct { index: items as u32, ..product.clone() })));
         } else if prior
             .iter()
             .rev()

@@ -261,7 +261,7 @@ fn cli_bare_filenames_lora_forwarding_and_multi_model_label_refusal() {
     };
     let models = vec!["flux-3-klein".to_owned()];
     let agg = aggregate_report(std::slice::from_ref(&row), &models, &Default::default());
-    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
     let report = EvalReport::build(
         proto,
         models,
@@ -576,7 +576,7 @@ fn cli_ev020_compare_indeterminate_paired_parity_and_uninspectable_video_fail_cl
             .collect();
         let model_names: Vec<String> = models.iter().map(|s| (*s).to_owned()).collect();
         let agg = aggregate_report(&rows, &model_names, &std::collections::BTreeMap::new());
-        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
         EvalReport::build(proto, model_names, vec![EvalTrack::TextToImage], agg, gate, rows).unwrap()
     };
 

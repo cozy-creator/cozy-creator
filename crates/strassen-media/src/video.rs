@@ -9,7 +9,7 @@ use crate::{MediaError, Result};
 #[cfg(feature = "ffmpeg")]
 use crate::fit::{FrameFit, fit_resampled_rgb8_frames, resample_frame_count_at_fps};
 #[cfg(feature = "ffmpeg")]
-use crate::mux::{Mp4Reader, try_decode_wav_stereo_f32};
+use crate::mux::{Mp4Reader, try_decode_wav_stereo_f32_at_rate};
 #[cfg(feature = "ffmpeg")]
 use std::fs;
 #[cfg(feature = "ffmpeg")]
@@ -218,22 +218,57 @@ pub fn decode_video_file_rgb8_with_audio(
 }
 
 /// Decode a staged audio or media file into stereo `f32` PCM at `sample_rate`, taking the zero-spawn
-/// WAV fast-path before falling back to [`Mp4Reader::read_audio_stereo_f32`].
+/// WAV fast-path (only when sample rate already matches) before falling back to
+/// [`Mp4Reader::read_audio_stereo_f32`].
 #[cfg(feature = "ffmpeg")]
 pub fn decode_audio_file_stereo_f32(
     path: &Path,
     sample_rate: u32,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
-    let raw = fs::read(path).map_err(|e| {
-        MediaError::Codec(format!("failed to read audio file {}: {e}", path.display()))
-    })?;
-    if let Some(wav) = try_decode_wav_stereo_f32(&raw) {
-        return Ok(wav);
+    decode_audio_file_stereo_f32_max_seconds(path, sample_rate, None)
+}
+
+/// Duration-capped variant of [`decode_audio_file_stereo_f32`], truncating decoded audio to at most
+/// `max_seconds` (when `Some(s)` with finite `s > 0.0`) on both the WAV fast-path and ffmpeg decode.
+#[cfg(feature = "ffmpeg")]
+pub fn decode_audio_file_stereo_f32_max_seconds(
+    path: &Path,
+    sample_rate: u32,
+    max_seconds: Option<f64>,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let cap_secs = max_seconds.filter(|s| s.is_finite() && *s > 0.0);
+    let max_samples = cap_secs.map(|s| (s * f64::from(sample_rate)).round() as usize);
+    let is_riff_wave = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+        && fs::File::open(path)
+            .and_then(|mut f| {
+                let mut hdr = [0u8; 12];
+                std::io::Read::read_exact(&mut f, &mut hdr)?;
+                Ok(&hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE")
+            })
+            .unwrap_or(false);
+    if is_riff_wave {
+        let raw = fs::read(path).map_err(|e| {
+            MediaError::Codec(format!("failed to read audio file {}: {e}", path.display()))
+        })?;
+        if let Some(wav) = try_decode_wav_stereo_f32_at_rate(&raw, Some(sample_rate), max_samples) {
+            return Ok(wav);
+        }
     }
-    let aud = Mp4Reader::read_audio_stereo_f32(path, sample_rate, None, None).map_err(|e| {
+    let aud = Mp4Reader::read_audio_stereo_f32(path, sample_rate, None, cap_secs).map_err(|e| {
         MediaError::Codec(format!("audio decode {} failed: {e}", path.display()))
     })?;
-    Ok((aud.left, aud.right))
+    let (mut left, mut right) = (aud.left, aud.right);
+    if let Some(limit) = max_samples {
+        if left.len() > limit {
+            left.truncate(limit);
+        }
+        if right.len() > limit {
+            right.truncate(limit);
+        }
+    }
+    Ok((left, right))
 }
 
 /// Decode up to `max_frames` of a video file as a `target_fps` clock from `from_s` shows them, each fitted to the
@@ -348,5 +383,79 @@ mod tests {
         let heard = &decoded.audio_stereo.unwrap().0[..4_800];
         let level = (heard.iter().map(|v| v * v).sum::<f32>() / 4_800.0).sqrt();
         assert!((level - 0.354).abs() < 0.03, "{level}");
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn decode_audio_file_stereo_f32_max_seconds_handles_48khz_wav_and_standalone_containers() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav_48k = dir.path().join("tone_48k_mono.wav");
+        let flac_44k = dir.path().join("tone_44k_stereo.flac");
+        let m4a_48k = dir.path().join("tone_48k_stereo.m4a");
+
+        for (out_path, args) in [
+            (
+                &wav_48k,
+                vec![
+                    "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=2.0",
+                    "-ac", "1", "-c:a", "pcm_s16le",
+                ],
+            ),
+            (
+                &flac_44k,
+                vec![
+                    "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "sine=frequency=523:sample_rate=44100:duration=2.0",
+                    "-ac", "2", "-c:a", "flac",
+                ],
+            ),
+            (
+                &m4a_48k,
+                vec![
+                    "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "sine=frequency=659:sample_rate=48000:duration=2.0",
+                    "-ac", "2", "-c:a", "aac", "-b:a", "128k",
+                ],
+            ),
+        ] {
+            let status = std::process::Command::new("ffmpeg")
+                .args(&args)
+                .arg(out_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "ffmpeg failed generating {}", out_path.display());
+        }
+
+        for path in [&wav_48k, &flac_44k, &m4a_48k] {
+            let (left, right) =
+                decode_audio_file_stereo_f32_max_seconds(path, 32_000, Some(0.5))
+                    .unwrap_or_else(|e| panic!("decode {} failed: {e}", path.display()));
+            assert_eq!(left.len(), right.len(), "{}", path.display());
+            assert!(
+                !left.is_empty() && left.len() <= 16_000,
+                "{}: expected (0, 16000] samples, got {}",
+                path.display(),
+                left.len()
+            );
+            assert!(left.iter().all(|v| v.is_finite()) && right.iter().all(|v| v.is_finite()));
+            let rms = (left.iter().map(|v| v * v).sum::<f32>() / left.len() as f32).sqrt();
+            // FFmpeg `lavfi` `sine` emits peak `0.125` (mono RMS `~0.0884`; `-ac 2` stereo encode
+            // splits power by `1/sqrt(2)` -> `~0.0625`).
+            assert!(
+                rms > 0.05,
+                "{}: unexpected near-silent RMS {rms}",
+                path.display()
+            );
+            if path == &wav_48k {
+                // Mono WAV upmixes via `pan=stereo|c0=c0|c1=c0` (equal L/R without -3 dB drop).
+                assert!(
+                    (rms - 0.0884).abs() < 0.015,
+                    "{}: expected ~0.0884 mono-upmix RMS, got {rms}",
+                    path.display()
+                );
+                assert_eq!(left, right);
+            }
+        }
     }
 }

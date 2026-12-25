@@ -260,8 +260,6 @@ pub struct Flux3KleinGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<Flux3KleinGenerateRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_drafting: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
@@ -312,8 +310,6 @@ pub struct Flux3KleinGenerateTurboRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<Flux3KleinGenerateTurboRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_drafting: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinGenerateTurboEditFrame>,
 }
 
@@ -360,8 +356,6 @@ pub struct Flux3KleinImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<Flux3KleinImageRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_drafting: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinImageEditFrame>,
 }
 
@@ -406,7 +400,9 @@ pub struct MinimaxH3EditRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio: Option<String>,
+    pub hear_source_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_audio: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -483,7 +479,9 @@ pub struct MinimaxH3GenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio: Option<String>,
+    pub hear_source_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_audio: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -542,15 +540,6 @@ pub struct MinimaxH3Ref2vaSegmentHeld {
     pub at: i64,
 }
 
-/// Structured field payload for `MinimaxH3Ref2vaSegmentSuffix`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct MinimaxH3Ref2vaSegmentSuffix {
-    pub video: MediaInput,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latents: Option<MediaInput>,
-    pub at: i64,
-}
-
 /// Structured field payload for `MinimaxH3Ref2vaSegmentAssetsItem`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3Ref2vaSegmentAssetsItem {
@@ -561,7 +550,7 @@ pub struct MinimaxH3Ref2vaSegmentAssetsItem {
     pub fidelity: Option<String>,
 }
 
-/// Request payload for `minimax-h3/ref2va_segment` [internal]: A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), a redo's suffix, and its successor's.
+/// Request payload for `minimax-h3/ref2va_segment` [internal]: A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), and its successor's.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3Ref2vaSegmentRequest {
     pub prompt: String,
@@ -590,12 +579,6 @@ pub struct MinimaxH3Ref2vaSegmentRequest {
     pub held: Option<MinimaxH3Ref2vaSegmentHeld>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_frames: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix: Option<MinimaxH3Ref2vaSegmentSuffix>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix_frames: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix_audio: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -870,6 +853,9 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loras: Option<Vec<String>>,
+    /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferable_params: Option<Vec<Value>>,
 }
 
 impl ModelRequest for PromptEnhancerEnhanceRequest {

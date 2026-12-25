@@ -1818,6 +1818,9 @@ pub trait RequestHost {
         self.on_progress(step, total, message);
     }
 
+    /// See [`Request::count`].
+    fn on_count(&mut self, _done: usize, _total: usize, _unit: &str) {}
+
     fn maybe_yield_step(&mut self, _step_idx: usize, _total_steps: usize) -> AuthorResult<bool> {
         Ok(false)
     }
@@ -1858,6 +1861,10 @@ pub trait RequestHost {
 
     fn dense_attention(&self) -> DenseAttention {
         DenseAttention::default()
+    }
+
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        crate::adapter::InferenceProfile::Quality
     }
 
     fn set_output_meta(&mut self, _key: &str, _value: serde_json::Value) {}
@@ -2738,6 +2745,32 @@ impl<'r> Request<'r> {
         self.host.borrow().dense_attention()
     }
 
+    /// Active [`crate::adapter::InferenceProfile`] (`Exact`, `Quality`, `Fast`, `Aggressive`)
+    /// configured on this request.
+    #[inline]
+    pub fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.host.borrow().inference_profile()
+    }
+
+    /// Wait for previously enqueued device compute work (such as async CUDA Graph replays) to
+    /// complete before measuring elapsed stage time, emitting step progress, or checking
+    /// step-boundary pause/yield gates (`cr-497`, `cr-612`). No-op on CPU hosts.
+    pub fn sync_compute(&mut self) -> AuthorResult<()> {
+        self.check_cancelled()?;
+        self.host.borrow_mut().sync_compute()
+    }
+
+    /// Query the encoded device byte footprint of weight `key` in `slot` (or the request's
+    /// default weight slot when `slot` is `None`), returning `None` if absent.
+    pub fn weight_bytes(&self, slot: Option<&str>, key: &str) -> Option<u64> {
+        let h = self.host.borrow();
+        let resolved_slot = slot.unwrap_or_else(|| h.default_weight_slot());
+        h.weight_resolver()
+            .resolve(resolved_slot, key)
+            .ok()
+            .map(|meta| meta.bytes)
+    }
+
     /// Attach structured JSON output metadata to the active request receipt.
     pub fn set_output_meta(&mut self, key: impl AsRef<str>, value: serde_json::Value) {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);
@@ -2914,6 +2947,12 @@ impl<'r> Request<'r> {
 
     pub fn progress(&mut self, step: usize, total: usize, message: &str) {
         self.host.borrow_mut().on_progress(step, total, message);
+    }
+
+    /// How far a stage is in something other than steps (`unit`: `slices`). It shows as that stage's share; the run's time left is
+    /// never worked out from it.
+    pub fn count(&mut self, done: usize, total: usize, unit: &str) {
+        self.host.borrow_mut().on_count(done, total, unit);
     }
 
     /// Reports a step of a sampling loop. `can_pause`: the loop checks [`Self::check_yield_at_step`] after it. A machine's scheduler asks a run to pause
@@ -6134,6 +6173,7 @@ pub struct SessionRequestHost<'a> {
     stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
     step_cb: Option<ProgressFn<'a>>,
+    count_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
@@ -6216,6 +6256,7 @@ impl<'a> SessionRequestHost<'a> {
             stage_cb: None,
             progress_cb: None,
             step_cb: None,
+            count_cb: None,
             preview_sink: None,
             text_delta_cb: None,
             logit_filter: None,
@@ -6556,6 +6597,14 @@ impl<'a> SessionRequestHost<'a> {
         F: FnMut(usize, usize, &str) + 'a,
     {
         self.step_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_count_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(usize, usize, &str) + 'a,
+    {
+        self.count_cb = Some(Box::new(f));
         self
     }
 
@@ -8350,6 +8399,12 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
+    fn on_count(&mut self, done: usize, total: usize, unit: &str) {
+        if let Some(cb) = self.count_cb.as_mut() {
+            cb(done, total, unit);
+        }
+    }
+
     fn maybe_yield_step(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool> {
         if self.is_cancelled() {
             return Err(AuthorError::Cancelled);
@@ -8369,7 +8424,7 @@ impl RequestHost for SessionRequestHost<'_> {
                 // Reclaim BOTH ephemeral arenas AND pinned weights + VMM/mempool VRAM back to
                 // CUDA/NVML so cross-process interactive borrowers see real freed VRAM on 24 GiB
                 // GPUs while live `Request` `DeviceBuf` tensors (`tensor_store`) stay intact and
-                // pinned weights re-upload cleanly from warm host RAM on resume (`M07`).
+                // pinned weights re-upload cleanly from warm host RAM on resume.
                 let engine = Arc::clone(sess.backend().engine());
                 let used_before = engine.mem_info().map_or(0, |(u, _)| u);
                 let pinned_before = sess.backend().resident_pinned_bytes();
@@ -8446,6 +8501,10 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn dense_attention(&self) -> DenseAttention {
         self.dense_attention.clone()
+    }
+
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.inference_profile
     }
 
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value) {
@@ -8542,7 +8601,17 @@ impl RequestHost for SessionRequestHost<'_> {
             }
         };
         let eng = self.session.backend().engine();
-        let vram_budget_bytes = eng.vram_budget_bytes();
+        let cap_from_eng = Some(eng.vram_budget_bytes()).filter(|&b| b > 0);
+        let cap_from_hw = self
+            .session
+            .request_spec()
+            .hw_budget
+            .vram_cap_bytes
+            .filter(|&b| b > 0);
+        let vram_budget_bytes = match (cap_from_eng, cap_from_hw) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b).unwrap_or(0),
+        };
         let free_vram_bytes = eng.mem_info().map_or(0, |(used, total)| {
             let ceiling = if vram_budget_bytes > 0 {
                 total.min(vram_budget_bytes)

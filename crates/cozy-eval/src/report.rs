@@ -1,5 +1,4 @@
-//! Structured JSON report persistence and clean Markdown Quality Scorecard, regression diff,
-//! and multi-checkpoint trajectory renderers.
+//! Structured JSON report persistence and the Markdown Quality Scorecard and regression diff.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,7 +10,7 @@ use crate::manifest::EvalTrack;
 use crate::protocols::ProtocolReports;
 use crate::validity::{
     ComparisonReport, EvalProtocol, FailureFlag, GateVerdict, ItemEvalScore, MetricStats,
-    ModelAggregate, NullControlReport, TrajectoryReport,
+    ModelAggregate,
 };
 use crate::Result;
 
@@ -795,123 +794,6 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
         lines.push(String::new());
         for w in &cmp.warnings {
             lines.push(format!("- {w}"));
-        }
-    }
-
-    lines.push(String::new());
-    lines.join("\n")
-}
-
-/// Render a multi-checkpoint fine-tuning / training trajectory analysis as Markdown.
-pub fn render_trajectory_markdown(traj: &TrajectoryReport) -> String {
-    let mut lines = vec![
-        format!("# Cozy Training Trajectory Report — `{}`", traj.series_name),
-        String::new(),
-        format!(
-            "- **Recommended Checkpoint:** `{}`",
-            traj.recommended_checkpoint
-                .as_deref()
-                .unwrap_or("none")
-        ),
-        format!("- **Pareto Frontier:** `{}`", traj.pareto_frontier.join(", ")),
-        String::new(),
-        "| Step | Checkpoint | Pareto | Identity | VLM SC | Diversity | Copy-Paste | Pass Rate |".to_owned(),
-        "|---:|---|---|---:|---:|---:|---:|---:|".to_owned(),
-    ];
-
-    for c in &traj.checkpoints {
-        let on_pareto = if traj.pareto_frontier.contains(&c.label) {
-            "YES"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "| {} | `{}` | {} | {} | {} | {} | {} | {:.1}% |",
-            c.step,
-            md_cell(&c.label),
-            on_pareto,
-            fmt_opt(c.identity_score, 3),
-            fmt_opt(c.adherence_sc, 2),
-            fmt_opt(c.diversity_score, 3),
-            c.copy_paste_flags,
-            c.pass_rate * 100.0,
-        ));
-    }
-
-    if !traj.alerts.is_empty() {
-        lines.push(String::new());
-        lines.push("## Overfitting & Mode-Collapse Alerts".to_owned());
-        lines.push(String::new());
-        for a in &traj.alerts {
-            lines.push(format!(
-                "- step `{}` (`{}`): **{}** — {}",
-                a.step, a.checkpoint, a.kind, a.detail
-            ));
-        }
-    }
-
-    lines.push(String::new());
-    lines.join("\n")
-}
-
-/// Render a zero-change (`seed-only`) [`NullControlReport`] as a concise Markdown summary.
-pub fn render_null_control_markdown(
-    report: &NullControlReport,
-    max_vlm_noise_budget: f64,
-    max_face_noise_budget: f64,
-) -> String {
-    let status = if report.disregarded_checks.is_empty() && report.sample_count > 0 {
-        "TRANSFERABLE"
-    } else {
-        "DISREGARDED_CHECKS"
-    };
-    let mut lines = vec![
-        "# Cozy Evaluation Null-Control Report".to_owned(),
-        String::new(),
-        format!("- **Status:** `{status}`"),
-        format!("- **Matched Samples:** `{}`", report.sample_count),
-        format!("- **Protocol Digest:** `{}`", report.protocol_digest),
-        String::new(),
-        "| Metric | Max Seed-Only Delta | Noise Budget | Status |".to_owned(),
-        "|---|---:|---:|---|".to_owned(),
-    ];
-
-    let vlm_status = if report
-        .disregarded_checks
-        .iter()
-        .any(|c| c == "vlm_overall")
-    {
-        "DISREGARDED"
-    } else if report.vlm_overall_delta_max.is_some() {
-        "OK"
-    } else {
-        "N/A"
-    };
-    lines.push(format!(
-        "| `vlm_overall` | {} | {:.3} | `{vlm_status}` |",
-        fmt_opt(report.vlm_overall_delta_max, 4),
-        max_vlm_noise_budget,
-    ));
-
-    let face_status = if report.disregarded_checks.iter().any(|c| c == "face_id") {
-        "DISREGARDED"
-    } else if report.face_id_delta_max.is_some() {
-        "OK"
-    } else {
-        "N/A"
-    };
-    lines.push(format!(
-        "| `face_id` | {} | {:.3} | `{face_status}` |",
-        fmt_opt(report.face_id_delta_max, 4),
-        max_face_noise_budget,
-    ));
-
-    if !report.disregarded_checks.is_empty() {
-        lines.push(String::new());
-        lines.push("## Disregarded Checks".to_owned());
-        lines.push(String::new());
-        for check in &report.disregarded_checks {
-            lines.push(format!("- `{}`", md_cell(check)));
         }
     }
 

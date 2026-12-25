@@ -19,6 +19,8 @@ export interface ModelPromptReference {
   media: ModelMediaInput;
   role?: string | null;
   description?: string | null;
+  use_audio?: boolean;
+  voice_owner?: string | null;
 }
 
 /** Structured prompt object or plain text string. */
@@ -322,7 +324,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "minimax-h3",
     function: "ref2va_segment",
     title: "MiniMax H3",
-    summary: "A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), a redo's suffix, and its successor's.",
+    summary: "A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), and its successor's.",
     runtime: "strassen",
     output: "video",
     internal: true,
@@ -699,7 +701,6 @@ export interface Flux3KleinGenerateRequest {
   boxes?: Record<string, number[]>;
   steps?: number | null;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  prompt_drafting?: boolean;
   guidance?: number | null;
   negative_prompt?: string | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
@@ -714,7 +715,6 @@ export interface Flux3KleinGenerateTurboRequest {
   boxes?: Record<string, number[]>;
   steps?: number | null;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  prompt_drafting?: boolean;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
@@ -727,7 +727,6 @@ export interface Flux3KleinImageRequest {
   seed?: number | null;
   boxes?: Record<string, number[]>;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  prompt_drafting?: boolean;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
@@ -751,7 +750,8 @@ export interface Flux3KleinUpscaleRequest {
 export interface MinimaxH3EditRequest {
   plate: ModelMediaInput;
   edit?: "character_swap" | "head_swap" | "motion_transfer" | "style_transfer" | "vfx_edit";
-  audio?: "original" | "generate" | "mute";
+  hear_source_audio?: boolean;
+  generate_audio?: boolean;
   prompt?: ModelPromptInput;
   duration_s?: number | null;
   turbo?: boolean;
@@ -783,7 +783,8 @@ export interface MinimaxH3GenerateRequest {
   first_frame?: ModelMediaInput | null;
   last_frame?: ModelMediaInput | null;
   turbo?: boolean;
-  audio?: "generate" | "original" | "mute";
+  hear_source_audio?: boolean;
+  generate_audio?: boolean;
   quality?: "draft" | "standard" | "full";
   steps?: number | null;
   carried_frames?: 22 | 39 | 56;
@@ -799,7 +800,7 @@ export interface MinimaxH3QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `minimax-h3/ref2va_segment` [internal]: A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), a redo's suffix, and its successor's. */
+/** Request payload for `minimax-h3/ref2va_segment` [internal]: A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), and its successor's. */
 export interface MinimaxH3Ref2vaSegmentRequest {
   prompt: string;
   seed: number;
@@ -817,9 +818,6 @@ export interface MinimaxH3Ref2vaSegmentRequest {
   context?: null | ModelMediaInput;
   held?: null | { video: ModelMediaInput; latents?: null | ModelMediaInput; at: number };
   new_frames?: number | null;
-  suffix?: null | { video: ModelMediaInput; latents?: null | ModelMediaInput; at: number };
-  suffix_frames?: 0 | 22 | 39 | 56;
-  suffix_audio?: boolean;
   tail?: number;
   lead?: boolean;
   closes?: boolean;
@@ -937,6 +935,8 @@ export interface PromptEnhancerEnhanceRequest {
   checkpoint?: string | null;
   /** Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot). */
   loras?: string[];
+  /** Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`). */
+  inferable_params?: JsonValue[];
 }
 
 /** Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model. */

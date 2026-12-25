@@ -236,6 +236,8 @@ pub(crate) fn tell(api: Arc<Api>) {
                 if PROJECTS.said.receiver_count() == 0 {
                     project::model::forget(&api, &id);
                     PROJECTS.history.lock().expect("history lock").remove(&id);
+                    // So that a history started anew begins after what a page heard before: it has missed this one.
+                    next_seq();
                     continue;
                 }
                 // Redundant work must leave Told untouched: a later commit can arrive

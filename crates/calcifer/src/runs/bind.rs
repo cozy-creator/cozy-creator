@@ -170,6 +170,8 @@ pub(crate) struct Bound {
     pub cut: Vec<String>,
     /// Each mention its function can't use, left out, as one line.
     pub unused: Vec<String>,
+    /// User-explicit fields captured before derived `seed`, normalization, or defaults (`xs-291`).
+    pub explicit_fields: BTreeSet<String>,
 }
 
 /// A file bound to a payload field, whose value is its digest: `path` holds it here, and `shown` is
@@ -302,6 +304,7 @@ pub(crate) async fn bind(
     let mut files = binder.attach().await?;
     binder.fidelities()?;
     let tree_files = binder.trees(&mut files)?;
+    let explicit_fields = api::param_inference::collect_explicit_fields(&binder.document);
     binder.seed();
     let mut unused = vec![];
     if let Some(project) = &terms.project {
@@ -343,6 +346,7 @@ pub(crate) async fn bind(
         notes: binder.notes,
         cut: binder.cut,
         unused,
+        explicit_fields,
     })
 }
 
@@ -2206,6 +2210,8 @@ const PROMPT_REF_KEYS: &[&str] = &[
     "role",
     "box",
     "asset_type",
+    "use_audio",
+    "voice_owner",
     "metadata",
 ];
 

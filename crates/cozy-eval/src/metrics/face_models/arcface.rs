@@ -503,17 +503,8 @@ impl ArcFaceResNet {
 
     /// Extract a unit-normalized host `Vec<f32>` embedding from an aligned RGB face crop.
     pub fn embed_aligned(&self, aligned_crop: &RgbImage) -> Result<Vec<f32>> {
-        self.embed_aligned_with_vram_cap(aligned_crop, None)
-    }
-
-    /// Extract a unit-normalized host `Vec<f32>` embedding with an optional software VRAM cap.
-    pub fn embed_aligned_with_vram_cap(
-        &self,
-        aligned_crop: &RgbImage,
-        vram_cap: Option<u64>,
-    ) -> Result<Vec<f32>> {
         let nchw = preprocess_arcface_112(aligned_crop, self.config.input_size)?;
-        let (emb, _) = self.forward_nchw(&nchw, 1, vram_cap)?;
+        let (emb, _) = self.forward_nchw(&nchw, 1, None)?;
         Ok(emb)
     }
 }
@@ -554,7 +545,6 @@ pub fn preprocess_arcface_112(image: &RgbImage, input_size: usize) -> Result<Vec
 #[derive(Debug, Clone)]
 pub struct ArcFaceEmbedder {
     model: ArcFaceResNet,
-    vram_cap: Option<u64>,
 }
 
 impl ArcFaceEmbedder {
@@ -562,25 +552,12 @@ impl ArcFaceEmbedder {
     pub fn new(model: ArcFaceResNet, engine: Arc<Engine>) -> Self {
         Self {
             model: model.with_engine(engine),
-            vram_cap: None,
         }
-    }
-
-    /// Configure an optional software VRAM cap forwarded to `OomStepDownRunner`.
-    pub fn with_vram_cap(mut self, vram_cap: Option<u64>) -> Self {
-        self.vram_cap = vram_cap;
-        self
-    }
-
-    /// Borrow the underlying [`ArcFaceResNet`] model.
-    pub fn model(&self) -> &ArcFaceResNet {
-        &self.model
     }
 
     /// Extract a unit-normalized embedding directly from an already-aligned square face crop.
     pub fn embed_aligned(&self, aligned_crop: &RgbImage) -> Result<Vec<f32>> {
-        self.model
-            .embed_aligned_with_vram_cap(aligned_crop, self.vram_cap)
+        self.model.embed_aligned(aligned_crop)
     }
 }
 
@@ -593,7 +570,7 @@ impl FaceEmbedder for ArcFaceEmbedder {
             AlignTemplate::ArcFace112,
             size,
         ) {
-            Ok(aligned) => aligned.image,
+            Ok(aligned) => aligned,
             Err(_) => {
                 let data = resize_bilinear_rgb8(
                     &face_crop.data,

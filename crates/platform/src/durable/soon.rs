@@ -2,7 +2,6 @@
 //! process's data at once, so one waits on everyone's. What asks `soon` returns at once, and one writer per
 //! process syncs each path in the order asked, many at a time.
 use std::{
-    fmt::Display,
     mem,
     path::{Path, PathBuf},
     sync::{Condvar, Mutex, PoisonError},
@@ -72,10 +71,10 @@ fn sync(paths: &[PathBuf]) {
 }
 
 /// A file replaced or removed since it was asked of needs nothing.
-fn said(path: &Path, synced: Result<(), impl Display>) {
+fn said(path: &Path, synced: crate::Result<()>) {
     if let Err(error) = synced
         && path.exists()
     {
-        warn!("{}: not made durable: {error}", path.display());
+        warn!("a saved file or its folder may not be on the disk yet: {}", error.cause());
     }
 }

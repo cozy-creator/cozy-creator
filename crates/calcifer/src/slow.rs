@@ -236,7 +236,7 @@ impl Calcifer {
             bar.basis,
             likely(&causes)
         );
-        self.say_slow(id, message, crate::project::vault::encrypted_within(&row.out_dir));
+        self.say_slow(id, message, !crate::project::vault::nameable(&row.out_dir));
     }
 
     /// As it ends with `outcome`, before it settles (what lands of it carries its warnings): far past its bar, it says so with what
@@ -275,7 +275,7 @@ impl Calcifer {
             bar.basis,
             likely(&causes)
         );
-        self.say_slow(id, message, crate::project::vault::encrypted_within(&row.out_dir));
+        self.say_slow(id, message, !crate::project::vault::nameable(&row.out_dir));
     }
 
     /// Said on the run's own record; logged too unless it's an encrypted project's, whose runs no log outside it names (cl-1060).

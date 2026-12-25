@@ -72,6 +72,8 @@ pub(crate) struct EnhancedPrompt {
     pub reused: Option<bool>,
     /// Preparation latency in milliseconds (`cl-1425` / `cl-1426`).
     pub timing_ms: Option<u64>,
+    /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
+    pub inferred_params: BTreeMap<String, Value>,
 }
 
 impl EnhancedPrompt {
@@ -115,6 +117,9 @@ impl EnhancedPrompt {
         }
         if let Some(ms) = self.timing_ms {
             map.insert("timing_ms".to_owned(), json!(ms));
+        }
+        if !self.inferred_params.is_empty() {
+            map.insert("inferred_params".to_owned(), json!(self.inferred_params));
         }
         Value::Object(map)
     }
@@ -218,6 +223,17 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                     Value::Null => {}
                     Value::Number(n) if n.as_u64().is_some() => ep.timing_ms = n.as_u64(),
                     _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
+                },
+                "inferred_params" => match v {
+                    Value::Null => {}
+                    Value::Object(obj) => {
+                        for (pk, pv) in obj {
+                            if !pk.trim().is_empty() && !pv.is_null() {
+                                ep.inferred_params.insert(pk.clone(), pv.clone());
+                            }
+                        }
+                    }
+                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
                 },
                 // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
                 // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
@@ -1082,6 +1098,18 @@ impl Doc {
         if let Some(ef) = written.get("edit_frame").filter(|v| !v.is_null()) {
             payload.insert("edit_frame".to_owned(), ef.clone());
         }
+        if let Some(dur) = written.get("duration_s").filter(|v| !v.is_null()) {
+            payload.insert("duration_s".to_owned(), dur.clone());
+        }
+        if let Some(dur) = written.get("duration").filter(|v| !v.is_null()) {
+            payload.insert("duration".to_owned(), dur.clone());
+        }
+        if let Some(hear) = written.get("hear_source_audio").filter(|v| !v.is_null()) {
+            payload.insert("hear_source_audio".to_owned(), hear.clone());
+        }
+        if let Some(gen_audio) = written.get("generate_audio").filter(|v| !v.is_null()) {
+            payload.insert("generate_audio".to_owned(), gen_audio.clone());
+        }
         if let Some(tool) = asset.tool.as_deref().filter(|s| !s.trim().is_empty()) {
             payload.insert("tool".to_owned(), json!(tool));
         }
@@ -1598,6 +1626,7 @@ impl Doc {
             let words = EnhancedPrompt {
                 prompt: ep.prompt.clone(),
                 negative_prompt: ep.negative_prompt.clone(),
+                inferred_params: ep.inferred_params.clone(),
                 ..Default::default()
             };
             own.insert(ENHANCED.into(), words.to_value());

@@ -544,15 +544,11 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
         Some(kept) => match read_rows(conn, at) {
             Ok((rows, read)) if read == kept => (rows, false),
             Ok(_) => {
-                tracing::warn!("{}: its rows aren't as its last commit left them; it's read from its document, and its next write writes them again", at.display());
+                tracing::warn!("a project: its rows aren't as its last commit left them; it's read from its document, and its next write writes them again");
                 (from_document(read_document(conn, at)?)?, true)
             }
             Err(error) => {
-                tracing::warn!(
-                    "{}: its cached rows couldn't be read ({}); rebuilding from its document",
-                    at.display(),
-                    error.message
-                );
+                crate::private_io::warn_of(at.parent().unwrap_or(at), &format!("its cached rows couldn't be read ({}); rebuilding from its document", error.code), || error.message.clone());
                 (from_document(read_document(conn, at)?)?, true)
             }
         },
@@ -577,10 +573,7 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
                 measured.insert(hash, entry);
             }
             Err(error) => {
-                tracing::warn!(
-                    "{}: skipping undecodable cached measurement for {hash} ({error})",
-                    at.display()
-                );
+                crate::private_io::warn_of(at.parent().unwrap_or(at), "skipping an undecodable cached measurement", || format!("{hash} ({error})"));
             }
         }
     }
@@ -849,6 +842,26 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
 /// The canonical document, decoded: what a write, a merge or history needs, and what `integrity` holds the rows to.
 pub(super) fn document(conn: &Connection, at: &Path) -> Result<crdt::Document, Error> {
     read_document(conn, at)
+}
+
+/// A version of a project, to tell which of two is the newer.
+pub(super) struct ProjectVersion { document: crdt::Document, seq: u64 }
+
+impl ProjectVersion {
+    /// The one in `at`, read as a whole and left as it is.
+    pub(super) fn of(at: &Path) -> Result<Self, Error> {
+        let conn = connect(at, true)?;
+        require_current(&conn, at)?;
+        let whole: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).map_err(|e| sql(at, e))?;
+        if whole != "ok" { return Err(err(at, "the database is damaged")); }
+        let seq = meta(&conn, "seq").and_then(|seq| seq.parse().ok()).unwrap_or(0);
+        Ok(Self { document: document(&conn, at)?, seq })
+    }
+
+    /// Whether it has all changes `other` has and more or, with the same ones, was saved since: a file that arrives is no change.
+    pub(super) fn newer(mut self, mut other: Self) -> bool {
+        self.document.has_all_of(&other.document) && (!other.document.has_all_of(&self.document) || self.seq > other.seq)
+    }
 }
 
 /// Where the rows a read takes differ from the document they were written with: none, always (each commit writes both). A difference
@@ -1335,7 +1348,7 @@ pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
 pub(crate) fn checkpoint(path: &Path) {
     let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).map_err(|error| sql(path, error)));
     if let Err(error) = done {
-        tracing::warn!("{}: checkpoint: {error}", path.display());
+        tracing::warn!("a project: checkpoint: {}", error.code);
     }
 }
 
@@ -1601,7 +1614,7 @@ pub(super) fn apply_synced_merge(
         false
     };
     let parted = doc.settle_names(&sides)?;
-    let settled = parted.is_some();
+    let settled = doc.part_words(&sides)? || parted.is_some();
     let after = doc.names();
     let held: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
     // A box whose name another has now: what mentions it is worth a look.

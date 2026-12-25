@@ -26,6 +26,8 @@ class PromptReference(TypedDict, total=False):
     media: MediaInput
     role: str | None
     description: str | None
+    use_audio: bool
+    voice_owner: str | None
 
 
 class PromptObject(TypedDict, total=False):
@@ -340,7 +342,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "minimax-h3",
         "function": "ref2va_segment",
         "title": "MiniMax H3",
-        "summary": "A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), a redo's suffix, and its successor's.",
+        "summary": "A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), and its successor's.",
         "runtime": "strassen",
         "output": "video",
         "internal": True,
@@ -736,7 +738,6 @@ class Flux3KleinGenerateRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateRegionsItem]
-    prompt_drafting: bool
     guidance: float | None
     negative_prompt: str | None
     edit_frame: None | Flux3KleinGenerateEditFrame
@@ -766,7 +767,6 @@ class Flux3KleinGenerateTurboRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateTurboRegionsItem]
-    prompt_drafting: bool
     edit_frame: None | Flux3KleinGenerateTurboEditFrame
 
 
@@ -794,7 +794,6 @@ class Flux3KleinImageRequest(TypedDict, total=False):
     seed: int | None
     boxes: Mapping[str, Sequence[float]]
     regions: None | Sequence[Flux3KleinImageRegionsItem]
-    prompt_drafting: bool
     edit_frame: None | Flux3KleinImageEditFrame
 
 
@@ -821,7 +820,8 @@ class MinimaxH3EditRequest(TypedDict, total=False):
 
     plate: MediaInput
     edit: Literal["character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit"]
-    audio: Literal["original", "generate", "mute"]
+    hear_source_audio: bool
+    generate_audio: bool
     prompt: PromptInput
     duration_s: float | None
     turbo: bool
@@ -865,7 +865,8 @@ class MinimaxH3GenerateRequest(TypedDict, total=False):
     first_frame: MediaInput | None
     last_frame: MediaInput | None
     turbo: bool
-    audio: Literal["generate", "original", "mute"]
+    hear_source_audio: bool
+    generate_audio: bool
     quality: Literal["draft", "standard", "full"]
     steps: int | None
     carried_frames: Literal[22, 39, 56]
@@ -899,12 +900,6 @@ class MinimaxH3Ref2vaSegmentHeld(TypedDict, total=False):
     at: int
 
 
-class MinimaxH3Ref2vaSegmentSuffix(TypedDict, total=False):
-    video: MediaInput
-    latents: None | MediaInput
-    at: int
-
-
 class MinimaxH3Ref2vaSegmentAssetsItem(TypedDict, total=False):
     asset: MediaInput
     label: str
@@ -912,7 +907,7 @@ class MinimaxH3Ref2vaSegmentAssetsItem(TypedDict, total=False):
 
 
 class MinimaxH3Ref2vaSegmentRequest(TypedDict, total=False):
-    """Request payload for `minimax-h3/ref2va_segment` [internal]: A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), a redo's suffix, and its successor's."""
+    """Request payload for `minimax-h3/ref2va_segment` [internal]: A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), and its successor's."""
 
     prompt: str
     seed: int
@@ -930,9 +925,6 @@ class MinimaxH3Ref2vaSegmentRequest(TypedDict, total=False):
     context: None | MediaInput
     held: None | MinimaxH3Ref2vaSegmentHeld
     new_frames: int | None
-    suffix: None | MinimaxH3Ref2vaSegmentSuffix
-    suffix_frames: Literal[0, 22, 39, 56]
-    suffix_audio: bool
     tail: int
     lead: bool
     closes: bool
@@ -1084,6 +1076,7 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     edit_mode: str | None
     checkpoint: str | None
     loras: Sequence[str]
+    inferable_params: Sequence[JsonValue]
 
 
 class QwenImage2GenerateEditFrame(TypedDict, total=False):
@@ -3178,7 +3171,6 @@ __all__: list[str] = [
     "MinimaxH3Ref2vaSegmentHeld",
     "MinimaxH3Ref2vaSegmentPreviousProvenance",
     "MinimaxH3Ref2vaSegmentRequest",
-    "MinimaxH3Ref2vaSegmentSuffix",
     "MinimaxH3Ref2vaSegmentVideosItem",
     "MinimaxH3RegenerateShotRequest",
     "MinimaxH3RetakeRequest",

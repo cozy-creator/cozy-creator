@@ -327,6 +327,9 @@ pub(crate) struct Version {
     /// Auto-routing provenance when this version was generated via `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<api::calcifer::project::AutoRouteProvenance>,
+    /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inferred_params: BTreeMap<String, serde_json::Value>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,
@@ -1563,7 +1566,7 @@ impl Drop for Shared {
         if writing.is_none() && reading.is_none() && held.is_none() && journal.is_empty() {
             return;
         }
-        let (dir, owner) = (self.key.1.clone(), self.key.0.clone());
+        let owner = self.key.0.clone();
         *CLOSING.lock().unwrap_or_else(PoisonError::into_inner).entry(owner.clone()).or_default() += 1;
         std::thread::spawn(move || {
             let resident = || platform::contain::host_memory::process(std::process::id()).map_or(0, |memory| memory.rss) >> 20;
@@ -1581,8 +1584,7 @@ impl Drop for Shared {
             super::vault::work_ended(&owner);
             platform::heap::give_back();
             tracing::info!(
-                "{} closed: resident {} → {} MiB, allocator committed {} → {} MiB, in use {} MiB",
-                dir.display(),
+                "a project closed: resident {} → {} MiB, allocator committed {} → {} MiB, in use {} MiB",
                 before.0,
                 resident(),
                 before.1,
@@ -2875,7 +2877,7 @@ impl Folder {
         if !elsewhere {
             return Ok(());
         }
-        warn!("{}: its walk is of another project or Calcifer, so it doesn't go on here", self.dir.display());
+        warn!("a project: its walk is of another project or Calcifer, so it doesn't go on here");
         self.act(|| {
             self.writing_walk(|walk| {
                 *walk = WalkFile::default();
@@ -4176,6 +4178,32 @@ mod audit_tests {
             .unwrap();
         assert!(wrote);
         assert_eq!(std::fs::read(&ro_at).unwrap(), ro_payload);
+    }
+
+    /// A file that comes from its machine changes no document, and takes its row away.
+    #[test]
+    fn a_version_from_before_a_file_came_is_the_older() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("film");
+        std::fs::create_dir(&root).unwrap();
+        let folder = init_project(&root);
+        let landed = dir.path().join("landed.txt");
+        std::fs::write(&landed, b"what the render made").unwrap();
+        let sha = hash(&landed).unwrap();
+        folder.update_lock(|lock| {
+            lock.asset_mut("shot", "text").versions.push(Version { number: 1, run: Some(7), files: Files::from([("text".into(), sha.clone())]), ..Default::default() });
+        }).unwrap();
+        folder.stays(&sha, "m1", 20).unwrap();
+        let copied = |to: &str| {
+            let to = dir.path().join(to);
+            rusqlite::Connection::open(root.join("project.db")).unwrap().execute("VACUUM INTO ?1", [to.to_str().unwrap()]).unwrap();
+            to
+        };
+        let before = copied("before.db");
+        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().1.is_none());
+        let after = copied("after.db");
+        let newer = |one: &Path, other: &Path| crate::project::db::ProjectVersion::of(one).unwrap().newer(crate::project::db::ProjectVersion::of(other).unwrap());
+        assert!(newer(&after, &before) && !newer(&before, &after));
     }
 
     #[test]

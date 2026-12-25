@@ -42,7 +42,9 @@ use crate::engine::Engine;
 use crate::telemetry;
 
 /// Default maximum compiled plans retained in [`AuthorSession`]'s bounded LRU cache.
-pub const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 64;
+/// Sized at `256` so per-block 32-layer DiT pipelines (prefix + step + VAE + VLM, ~70–100 graphs)
+/// stay warm across consecutive requests without self-evicting (`cr-612`).
+pub const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 256;
 /// Default maximum estimated host metadata bytes retained in [`AuthorSession`]'s plan cache
 /// (128 MiB — keeps Rank-0 / single-GPU multi-phase plans such as 50-block Dense DiT + 50-block
 /// Sparse DiT + 36-block Video VAE + Audio VAE simultaneously warm across clip lengths without
