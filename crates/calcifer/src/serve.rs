@@ -371,6 +371,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     }
     steps.done("home");
 
+    crate::project::vault::sweep_views(home);
     let calcifer = Calcifer::open(&home.calcifer()).map_err(|e| failed(Error::new(Kind::Internal, "calcifer_store", e.to_string())))?;
     steps.done("store");
     let listener = match listen(port, PORT).await {

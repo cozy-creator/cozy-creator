@@ -609,8 +609,9 @@ pub(super) async fn clone_vault(
     let (dest_dir, stage) = stage_clone(&raw_dest).map_err(Refusal)?;
     let mut result = if let Some(engine) = engine {
         let stage_path = stage.path().to_path_buf();
+        let owner = Arc::clone(&api);
         let (mounted, keybag, secret) = tokio::task::spawn_blocking(move || {
-            let mounted = vault::stage_cloned_mount(&stage_path, &keybag, &secret, &engine)?;
+            let mounted = vault::stage_cloned_mount(&owner, &stage_path, &keybag, &secret, &engine)?;
             Ok::<_, Error>((mounted, keybag, secret))
         })
         .await
