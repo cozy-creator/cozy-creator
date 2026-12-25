@@ -2366,7 +2366,8 @@ mod tests {
     /// Runs `test` on Calcifer's own stack size (`serve::runtime`).
     fn deep(test: impl Future<Output = ()> + Send + 'static) {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
-        runtime.block_on(async { tokio::spawn(test).await.unwrap() });
+        let ended = runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(200), tokio::spawn(test)).await });
+        ended.expect("it never ends").unwrap();
     }
 
     /// Signed out, with a Hub that doesn't answer: a run goes to its machine all the same.
