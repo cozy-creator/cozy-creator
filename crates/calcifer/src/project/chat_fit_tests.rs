@@ -565,31 +565,43 @@ fn stop_reaches_a_summary() {
     });
 }
 
-/// Calcifer restarts while older messages are summed up and a question waits for that: it goes on from the summary under way, and is
-/// answered once.
+/// Calcifer restarts, or the project's folder is moved by hand, while older messages are summed up and a question waits for that: it goes
+/// on from the summary under way, and is answered once.
 #[test]
-fn a_restart_goes_on_with_the_summary_under_way() {
+fn a_restart_or_a_move_goes_on_with_the_summary_under_way() {
     deep(async {
-        let chat = Chat::new(SMALL, 8_192).await;
-        chat.talks(5).await;
-        chat.model.sums(Sums::Later);
-        chat.sends("chat", &filler("Point 6."), Some(6), 1).await;
-        chat.till("its summary", |chat| chat.newest("chat") == 7 && chat.keyed_now("compact-") == 1).await;
-        chat.sends("chat", &long("RECALL"), Some(7), 1).await;
-        chat.till("the question to wait", |chat| chat.summing().is_some() && chat.keyed_now("compact-") == 2).await;
-        let id = chat.project.id.clone();
-        let (root, model) = chat.down().await;
-
-        let api = build_test_api(root.path());
-        drop(api.projects.store(&api, &id).await.unwrap());
-        let project = api.projects.open(&api, &root.path().join("project")).unwrap();
-        model.sums(Sums::Well);
-        let chat = Chat::open(root, api, project, model).await;
-        chat.till("the answer", |chat| chat.newest("chat") == 8 && chat.idle()).await;
-        let shown = chat.shown("chat").await;
-        assert_eq!((shown.len(), shown.last().unwrap().2.as_str()), (8, FACTS));
-        assert_eq!((chat.keyed_now("compact-"), chat.model.summaries()), (2, 1));
-        chat.down().await;
+        for moved in [false, true] {
+            let mut chat = Chat::new(SMALL, 8_192).await;
+            super::bind_calcifer(chat.root.path()).unwrap();
+            chat.talks(5).await;
+            chat.model.sums(Sums::Later);
+            chat.sends("chat", &filler("Point 6."), Some(6), 1).await;
+            chat.till("its summary", |chat| chat.newest("chat") == 7 && chat.keyed_now("compact-") == 1).await;
+            chat.sends("chat", &long("RECALL"), Some(7), 1).await;
+            chat.till("the question to wait", |chat| chat.summing().is_some() && chat.keyed_now("compact-") == 2).await;
+            let (id, was) = (chat.project.id.clone(), chat.root.path().join("project"));
+            if moved {
+                let now = was.with_file_name("elsewhere");
+                chat.answering.abort();
+                std::fs::rename(&was, &now).unwrap();
+                chat.project = chat.api.projects.open(&chat.api, &now).unwrap();
+                chat.model.sums(Sums::Well);
+                chat.answering = answering(chat.api.clone(), id, chat.model.clone());
+            } else {
+                let (root, model) = chat.down().await;
+                let api = build_test_api(root.path());
+                drop(api.projects.store(&api, &id).await.unwrap());
+                let project = api.projects.open(&api, &was).unwrap();
+                model.sums(Sums::Well);
+                chat = Chat::open(root, api, project, model).await;
+            }
+            chat.till("the answer", |chat| chat.newest("chat") == 8 && chat.idle()).await;
+            let shown = chat.shown("chat").await;
+            assert_eq!((shown.len(), shown.last().unwrap().2.as_str()), (8, FACTS));
+            assert_eq!((chat.keyed_now("compact-"), chat.model.summaries()), (2, 1));
+            assert_eq!(was.exists(), !moved);
+            chat.down().await;
+        }
     });
 }
 
