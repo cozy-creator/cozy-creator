@@ -118,8 +118,8 @@ jobs:
           set -a; . "$GITHUB_ENV"; set +a
           pnpm --dir web/app install --frozen-lockfile
           pnpm --dir web/app build
-          cargo build --locked -p cozy --bin cozy --features dev-unpinned-kernels
-          mkdir -p "$RUNNER_TEMP/out"; cp target/debug/cozy "$RUNNER_TEMP/out/cozy"; ls -la "$RUNNER_TEMP/out"
+          cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
+          mkdir -p "$RUNNER_TEMP/out"; cp target/rc-dev/cozy "$RUNNER_TEMP/out/cozy"; ls -la "$RUNNER_TEMP/out"
           rustup target add wasm32-wasip2 && cargo build --locked -p hero-shot-workflow --lib --release --target wasm32-wasip2 && cp target/wasm32-wasip2/release/hero_shot_workflow.wasm "$RUNNER_TEMP/out/" || echo "::warning::the example wasn't built"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: inputs[matrix.side] != ''
