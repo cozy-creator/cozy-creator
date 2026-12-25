@@ -21,11 +21,8 @@ use platform::release::{self, StrassenFileKind};
 use sha2::{Digest as _, Sha256};
 
 use super::update::{Paths, StrassenSwapItem, Updates};
-use crate::{
-    err::{Code, Refusal},
-    origin::Machine,
-    stop::Stop,
-};
+use crate::{origin::Machine, stop::Stop};
+use tensorfs::err::{Code, Refusal};
 
 /// Per-read silence bound for index lookups and binary downloads (category a, design/liveness.md §4 a):
 /// resets on every received byte so slow links never fail whole binary transfers.
