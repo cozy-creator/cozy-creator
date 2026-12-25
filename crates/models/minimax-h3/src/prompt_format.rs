@@ -1,15 +1,11 @@
-//! Single-field prompt normalization and Ref2VA/Base prompt synthesis for MiniMax-H3.
+//! What H3's text encoder is told: the author's text, with the parts it lacks inserted. Headers get
+//! upstream's form and `<Picture N>` and the like their slot's number; everything else stays as
+//! written, line breaks too.
 //!
-//! Upstream templates & rules:
-//! - Base (T2VA / I2VA / FL2VA / L2VA): `MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc`
-//!   `docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md` (`integrated_multimodal_description:`,
-//!   `overall_soundscape:`, `non_diegetic_music:`, plus keyframe alignment instructions).
-//! - Full-reference (Ref2VA): `MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc`
-//!   `docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` (6 colon-terminated sections).
-//!
-//! Cozy-specific shorthand: bracketed section headers such as `[summary]` and
-//! `[detailed_description]` are Cozy's own input shorthand (not upstream syntax); they are
-//! accepted gracefully and normalized to canonical upstream colon-terminated labels.
+//! Upstream: `MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc`,
+//! `docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md` (text, first and last frames) and
+//! `docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` (references, six sections). Headers in brackets,
+//! such as `[summary]`, are Cozy's own shorthand; starter and saved projects have them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,26 +16,12 @@ use crate::ref2va::{
     RefKind,
 };
 
-/// Upstream source citation for MiniMax-H3's T2VA / I2VA / FL2VA / L2VA prompt guide.
-pub const UPSTREAM_BASE_GUIDE_REF: &str =
-    "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc:docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md";
-
-/// Upstream source citation for MiniMax-H3's Ref2VA 6-section prompt guide.
-pub const UPSTREAM_REF_GUIDE_REF: &str =
-    "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc:docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md";
-
-/// Canonical upstream base-mode core fields (`VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §2.2).
-pub const BASE_SECTIONS: [&str; 3] = [
-    "integrated_multimodal_description",
-    "overall_soundscape",
-    "non_diegetic_music",
-];
-
 /// Verbatim upstream I2VA first-frame instruction (`VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §2.1).
 pub const I2VA_ALIGNMENT_INSTRUCTION: &str = crate::assets::I2VA_ALIGNMENT_INSTRUCTION;
 
-/// Canonical upstream Ref2VA 6-section headers (`VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` §1).
-pub const STORY_SECTIONS: [&str; 6] = [
+pub const KEEP_LOOK_RETENTION: &str = "fully_preserved - keep the look shown in the reference.";
+
+const REF2VA_SECTIONS: [&str; 6] = [
     "subject_definitions",
     "summary",
     "retention_analysis",
@@ -48,7 +30,7 @@ pub const STORY_SECTIONS: [&str; 6] = [
     "non_diegetic_music",
 ];
 
-pub const STORY_TASKS: [&str; 6] = [
+const REF2VA_TASKS: [&str; 6] = [
     "video editing",
     "video continuation",
     "keyframe completion",
@@ -56,8 +38,6 @@ pub const STORY_TASKS: [&str; 6] = [
     "audio reuse",
     "audio reference",
 ];
-
-pub const KEEP_LOOK_RETENTION: &str = "fully_preserved - keep the look shown in the reference.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,8 +51,7 @@ pub enum PromptReferenceKind {
     AnchorVideo,
     /// Soft set/layout picture (`attribute_transfer`, read at 512 px).
     WorldState,
-    /// Base image marked as an edit target (`role == "edit"`, `<edit:...>`); preserves scene,
-    /// background, framing, and lighting via `partially_preserved` while applying requested edits.
+    /// Edit target image (`role == "edit"`); uses `partially_preserved` while applying edits.
     EditImage,
 }
 
@@ -80,26 +59,18 @@ impl PromptReferenceKind {
     #[inline]
     pub const fn ref_kind(self) -> RefKind {
         match self {
-            Self::Character
-            | Self::Prop
-            | Self::Background
-            | Self::WorldState
-            | Self::EditImage => RefKind::Image,
             Self::Audio => RefKind::Audio,
             Self::Video | Self::AnchorVideo => RefKind::Video,
+            _ => RefKind::Image,
         }
     }
 
     #[inline]
     pub const fn slot_kind(self) -> &'static str {
         match self {
-            Self::Character
-            | Self::Prop
-            | Self::Background
-            | Self::WorldState
-            | Self::EditImage => "picture",
             Self::Audio => "audio",
             Self::Video | Self::AnchorVideo => "video",
+            _ => "picture",
         }
     }
 
@@ -159,25 +130,10 @@ impl PromptReference {
         }
     }
 
-    pub fn with_description(mut self, description: impl Into<String>) -> Self {
-        self.description = description.into();
-        self
-    }
-
-    pub fn with_use_audio(mut self, use_audio: bool) -> Self {
-        self.use_audio = use_audio;
-        self
-    }
-
-    pub fn with_voice(mut self, has_voice: bool) -> Self {
-        self.has_voice = has_voice;
-        self
-    }
-
-    pub fn with_source_index(mut self, index: usize) -> Self {
-        self.source_index = Some(index);
-        self
-    }
+    pub fn with_description(mut self, d: impl Into<String>) -> Self { self.description = d.into(); self }
+    pub fn with_use_audio(mut self, use_audio: bool) -> Self { self.use_audio = use_audio; self }
+    pub fn with_voice(mut self, has_voice: bool) -> Self { self.has_voice = has_voice; self }
+    pub fn with_source_index(mut self, index: usize) -> Self { self.source_index = Some(index); self }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -196,11 +152,7 @@ pub struct SegmentCall {
 
 /// Canonical match key: lowercase, `_` and `-` folded to space, whitespace collapsed.
 pub fn name_key(name: &str) -> String {
-    name.replace(['_', '-'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    name.replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// Deduplicate reference names by [`name_key`], renaming collisions (`<Bob>` -> `<Bob 2>`).
@@ -232,62 +184,33 @@ pub fn starts_with_section_header(text: &str) -> bool {
         .is_some()
 }
 
-/// Normalize Cozy's `[section]` bracket shorthand and upstream `integrated_multimodal_description:`
-/// into canonical Ref2VA `<section>:` headers without dropping user text or touching `[Shot N]` /
-/// `[task]` tags.
+/// Normalize Cozy `[section]` shorthand and `integrated_multimodal_description:` into canonical
+/// Ref2VA `<section>:` headers without touching `[Shot N]` / `[task]` tags.
 pub fn normalize_prompt_headers(text: &str) -> String {
-    let body = match split_alignment_instruction(text) {
-        (Some(_), rest) => rest,
-        (None, _) => text,
-    };
-    let mut out = String::with_capacity(body.len());
-    for raw in body.split_inclusive('\n') {
-        let (line, nl) = raw.strip_suffix('\n').map_or((raw, false), |s| (s, true));
-        let clean = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(p) = parse_section_line(clean)
-            && (p.is_bracket || p.is_imd)
-        {
-            out.push_str(p.canonical);
-            out.push(':');
-            let inline = clean[p.body_start..].trim_start_matches([' ', '\t']);
-            if !inline.is_empty() {
-                out.push('\n');
-                out.push_str(inline);
-            }
-        } else {
-            out.push_str(line);
-        }
-        if nl {
-            out.push('\n');
-        }
-    }
-    out
+    rewrite_headers(after_alignment_instruction(text).unwrap_or(text), false)
 }
 
-/// Return the highest `[Shot N]` number present in `text`, defaulting to `1` for single-shot prose.
+/// Return the highest `[Shot N]` number present in `text`, defaulting to `1`.
 pub fn final_shot_index(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut max_shot = 1usize;
-    for start in find_shot_markers(text, 0, text.len()) {
-        let mut j = start + 5;
-        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
-            j += 1;
+    let (bytes, mut max_shot, mut i) = (text.as_bytes(), 1usize, 0);
+    while i + 6 < bytes.len() {
+        if bytes[i] == b'[' && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"shot") {
+            let mut j = i + 5;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') { j += 1; }
+            let d0 = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
+            if j > d0 && j < bytes.len() && bytes[j] == b']' {
+                if let Ok(n) = text[d0..j].parse::<usize>() { max_shot = max_shot.max(n); }
+                i = j + 1;
+                continue;
+            }
         }
-        let d0 = j;
-        while j < bytes.len() && bytes[j].is_ascii_digit() {
-            j += 1;
-        }
-        if let Ok(n) = text[d0..j].parse::<usize>()
-            && n > max_shot
-        {
-            max_shot = n;
-        }
+        i += 1;
     }
     max_shot
 }
 
-/// Build the verbatim upstream keyframe alignment instruction line from
-/// `docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §2.1 for I2VA / FL2VA / L2VA (`None` for T2VA).
+/// Verbatim upstream keyframe alignment instruction (`VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §2.1).
 pub fn keyframe_alignment_instruction(
     has_first_frame: bool,
     has_last_frame: bool,
@@ -295,11 +218,7 @@ pub fn keyframe_alignment_instruction(
     duration_s: f64,
 ) -> Option<String> {
     let n = final_shot.max(1);
-    let dur = if duration_s.is_finite() && duration_s > 0.0 {
-        duration_s
-    } else {
-        5.0
-    };
+    let dur = if duration_s.is_finite() && duration_s > 0.0 { duration_s } else { 5.0 };
     match (has_first_frame, has_last_frame) {
         (false, false) => None,
         (true, false) => Some(I2VA_ALIGNMENT_INSTRUCTION.to_owned()),
@@ -328,25 +247,16 @@ pub fn encoder_prompt(is_fl2va: bool, prompt: &str) -> String {
     if trimmed.is_empty() { line.to_owned() } else { format!("{trimmed}\n\n{line}") }
 }
 
-/// Format a single-field base prompt (T2VA / I2VA / FL2VA / L2VA) using upstream
-/// `docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md`:
-/// - Emits the verbatim I2VA / FL2VA / L2VA keyframe alignment instruction line (unless already
-///   present in `text`) using the final `[Shot N]` index and effective `duration_s` (`S.SS`).
-/// - Normalizes Cozy's `[summary]` / `[detailed_description]` / `[overall_soundscape]` bracket
-///   shorthand into canonical upstream colon syntax (`integrated_multimodal_description:`,
-///   `overall_soundscape:`, `non_diegetic_music:`).
-/// - Never forces `overall_soundscape: N/A` (or non-upstream `audio: N/A`) when no explicit
-///   soundscape header is given, since upstream reserves `N/A` strictly for explicit user requests
-///   for complete silence; diegetic audio written in prose is preserved while `non_diegetic_music: N/A`
-///   remains the default guard against unrequested background score.
+/// Format a base T2VA/I2VA/FL2VA/L2VA prompt per upstream base guide (never forcing
+/// `overall_soundscape: N/A`, always guarding `non_diegetic_music: N/A`).
 pub fn fl2va_prompt(
     text: &str,
     has_first_frame: bool,
     has_last_frame: bool,
     duration_s: f64,
 ) -> String {
-    let stripped = strip_ref2va_headings(text);
-    let (_, rest) = split_alignment_instruction(&stripped);
+    let stripped = rewrite_headers(text, true);
+    let rest = after_alignment_instruction(&stripped).unwrap_or(stripped.trim());
     let body = if rest.is_empty() || has_imd_header(rest) || starts_with_base_audio_header(rest) {
         rest.to_owned()
     } else {
@@ -366,59 +276,54 @@ pub fn fl2va_prompt(
     encoder_prompt(true, &combined)
 }
 
-/// Format a single-field T2VA prompt (shorthand for [`fl2va_prompt`] without keyframes).
+/// Shorthand for [`fl2va_prompt`] without keyframes (T2VA).
 pub fn fl2va_text(text: &str) -> String {
     fl2va_prompt(text, false, false, 0.0)
 }
 
-/// Resolve single-field prompt references and synthesize the canonical 6-section Ref2VA prompt
-/// (or clean FL2VA / T2VA base prompt when no visual references remain).
+/// Bind prompt references deterministically to H3 tensor slots (`<Picture N>` / `<Video N>` /
+/// `<Audio N>`) and synthesize the canonical 6-section Ref2VA prompt (or base prompt when no
+/// visual references remain).
 pub fn segment_call(
     text: &str,
     references: &[PromptReference],
     options: &SegmentCallOptions,
 ) -> SegmentCall {
-    let pool = expand_voices(references);
-    if pool.is_empty() {
+    use PromptReferenceKind as K;
+
+    let index = RefIndex::new(references);
+    if index.pool.is_empty() {
         return SegmentCall { prompt: fl2va_text(text), references: Vec::new(), warnings: Vec::new() };
     }
 
-    let by_key: BTreeMap<String, usize> =
-        pool.iter().enumerate().map(|(i, r)| (name_key(&r.name), i)).collect();
-    let by_slot = build_numbering(&pool);
-
-    let (mut unmatched, mut unmatched_seen, mut warnings) = (Vec::new(), BTreeSet::new(), Vec::new());
-    for tok in find_mentions(text) {
-        if parse_media_label(&name_key(tok.inner)).is_some()
-            && lookup_mention(tok.inner, &by_key, &by_slot).is_none()
-        {
-            let full = format!("<{}>", tok.inner);
-            if unmatched_seen.insert(full.clone()) {
-                unmatched.push(full);
-            }
+    let (mut unmatched, mut unmatched_seen, mut warnings, mut named) =
+        (Vec::new(), BTreeSet::new(), Vec::new(), BTreeSet::new());
+    for (_, _, inner) in find_mentions(text) {
+        if let Some(idx) = index.lookup(inner) {
+            named.insert(index.pool[idx].name.clone());
+        } else if parse_media_label(&name_key(inner)).is_some() {
+            let full = format!("<{inner}>");
+            if unmatched_seen.insert(full.clone()) { unmatched.push(full); }
         }
     }
     if !unmatched.is_empty() {
         warnings.push(format!("{} match no reference; left as written.", unmatched.join(", ")));
     }
 
-    let mut named: BTreeSet<String> = mentioned_indices(text, &by_key, &by_slot)
-        .into_iter()
-        .map(|i| pool[i].name.clone())
-        .collect();
     let active_owners: BTreeSet<String> = named.union(&options.forced).cloned().collect();
-    for r in &pool {
+    for r in &index.pool {
         if r.voice_owner.as_ref().is_some_and(|o| active_owners.contains(o)) {
             named.insert(r.name.clone());
         }
     }
 
-    let mut used: Vec<PromptReference> = pool
+    let mut used: Vec<PromptReference> = index
+        .pool
         .iter()
         .filter(|r| named.contains(&r.name) || options.forced.contains(&r.name))
         .cloned()
         .collect();
-    used.sort_by_key(|r| r.kind == PromptReferenceKind::AnchorVideo);
+    used.sort_by_key(|r| r.kind == K::AnchorVideo);
 
     let (used, left) = within_limits(&used);
     if !left.is_empty() {
@@ -429,7 +334,7 @@ pub fn segment_call(
             dropped.join(", ")
         ));
     }
-    if used.iter().all(|r| r.kind == PromptReferenceKind::Audio) {
+    if used.iter().all(|r| r.kind == K::Audio) {
         warnings.push(if used.is_empty() {
             "Prompt names none of the shot's references, so it renders without them.".to_owned()
         } else {
@@ -441,19 +346,18 @@ pub fn segment_call(
     let mut work = fill_sections(&normalize_prompt_headers(text), &[("non_diegetic_music", "N/A")]);
     let sections = parse_sections(&work);
 
-    let mut retained = BTreeSet::new();
-    let mut copied_audio = BTreeSet::new();
+    let (mut retained, mut copied_audio) = (BTreeSet::new(), BTreeSet::new());
     if let Some(ra) = sections.get("retention_analysis") {
         for line in work[ra.body_start..ra.body_end].lines() {
             let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
-            if let Some(first) = match_leading_mention(trimmed)
-                && !trimmed[first.end..].split_once(':').is_some_and(|(_, r)| r.trim().is_empty())
-                && let Some(idx) = lookup_mention(first.inner, &by_key, &by_slot)
+            if let Some((inner, after)) = leading_mention(trimmed)
+                && !after.split_once(':').is_some_and(|(_, r)| r.trim().is_empty())
+                && let Some(idx) = index.lookup(inner)
             {
-                let part = mention_part(first.inner, &pool[idx], &by_key);
+                let part = index.part(inner, idx);
                 if part.1 == "audio"
-                    && let Some((_, value)) = trimmed[first.end..].split_once(':')
-                    && matches!(value.split_whitespace().next(), Some("fully_copy" | "partially_copy"))
+                    && let Some((_, val)) = after.split_once(':')
+                    && matches!(val.split_whitespace().next(), Some("fully_copy" | "partially_copy"))
                 {
                     copied_audio.insert(part.0.clone());
                 }
@@ -462,133 +366,108 @@ pub fn segment_call(
         }
     }
 
-    let editing = used.iter().any(|r| r.kind == PromptReferenceKind::AnchorVideo);
+    let editing = used.iter().any(|r| r.kind == K::AnchorVideo);
+    let has_characters = used.iter().any(|r| r.kind == K::Character);
+    let used_names: BTreeSet<String> = used.iter().map(|r| r.name.clone()).collect();
     let child: BTreeMap<(String, &'static str), usize> = build_numbering(&used)
         .into_iter()
         .map(|((k, num), idx)| ((used[idx].name.clone(), k), num))
         .collect();
-    let used_names: BTreeSet<String> = used.iter().map(|r| r.name.clone()).collect();
-    let has_characters = used.iter().any(|r| r.kind == PromptReferenceKind::Character);
     let voiced: BTreeMap<String, String> = used
         .iter()
-        .filter_map(|r| {
-            r.voice_owner.as_ref().map(|o| {
-                (r.name.clone(), find_speaker_tag(&work, o, &pool, &by_key, &by_slot))
-            })
-        })
+        .filter_map(|r| r.voice_owner.as_ref().map(|o| (r.name.clone(), index.speaker_tag(&work, o))))
         .collect();
 
-    let own = apply_author_subject_def_edits(
-        &mut work, &sections, &pool, &by_key, &by_slot, &used_names,
-    );
-    work = renumber_media_mentions(&work, &pool, &by_key, &by_slot, &child);
+    let own = apply_author_subject_def_edits(&mut work, &sections, &index, &used_names);
+    work = index.renumber(&work, &child);
 
     let (mut definitions, mut retention, mut tasks) = (Vec::new(), Vec::new(), BTreeSet::new());
     if editing { tasks.insert("video editing"); }
     if options.continues { tasks.insert("video continuation"); }
     if options.keyframes { tasks.insert("keyframe completion"); }
-    if used.iter().any(|r| !matches!(r.kind, PromptReferenceKind::Audio | PromptReferenceKind::AnchorVideo)) {
+    if used.iter().any(|r| !matches!(r.kind, K::Audio | K::AnchorVideo)) {
         tasks.insert("reference generation");
     }
 
     let slot_of = |name: &str, k: &'static str| format_media_tag(k, child[&(name.to_owned(), k)]);
 
-    for r in used.iter().filter(|r| r.kind != PromptReferenceKind::AnchorVideo) {
+    for r in used.iter().filter(|r| r.kind != K::AnchorVideo) {
         let slot = slot_of(&r.name, r.kind.slot_kind());
-        if r.kind == PromptReferenceKind::Audio || r.use_audio {
+        if r.kind == K::Audio || r.use_audio {
             tasks.insert(if r.voice_owner.is_none() && copied_audio.contains(&r.name) {
                 "audio reuse"
             } else {
                 "audio reference"
             });
         }
-        if r.kind == PromptReferenceKind::Video && r.use_audio
-            && !own.contains(&(r.name.clone(), "audio"))
-        {
-            let sound = slot_of(&r.name, "audio");
-            definitions.push(format!("{sound} is the synchronized audio track of {slot}."));
+        if r.kind == K::Video && r.use_audio && !own.contains(&(r.name.clone(), "audio")) {
+            definitions.push(format!("{} is the synchronized audio track of {slot}.", slot_of(&r.name, "audio")));
         }
         if own.contains(&(r.name.clone(), r.kind.slot_kind())) {
             continue;
         }
-        let def_idx = definitions.len();
-        if let Some(ref owner) = r.voice_owner {
+        let mut def = if let Some(ref owner) = r.voice_owner {
             let spk = voiced.get(&r.name).map(String::as_str).unwrap_or("");
-            definitions.push(format!("{slot} is the voice-timbre reference for <{owner}>{spk}."));
-        } else if r.kind == PromptReferenceKind::Audio {
-            definitions.push(format!("{slot} is the supplied audio reference for <{}>.", r.name));
-        } else if r.kind == PromptReferenceKind::Video {
-            // The same clip can supply camera motion, pacing, or a single performance.
-            // Co-occurrence in a shot says nothing about which actors should follow it.
-            definitions.push(if parse_media_label(&r.name).is_some() {
-                format!("{slot} is a video reference.")
-            } else {
-                format!("<{}> is the video reference in {slot}.", r.name)
-            });
-        } else if r.kind == PromptReferenceKind::WorldState {
-            let where_c = if !has_characters {
-                "where everything in it stands."
-            } else {
-                "where each person and object stands."
-            };
-            definitions.push(format!(
-                "<{}> is the world state shown in {slot}: how the set is arranged and {where_c}",
-                r.name
-            ));
-            if !retained.contains(&(r.name.clone(), "picture")) {
-                let layout = if !has_characters { "the set" } else { "characters and background" };
-                retention.push(format!(
-                    "<{}>: attribute_transfer - use the layout of {layout} in {slot} as a starting point, \
-                     not its exact frame, framing or moment.",
-                    r.name
-                ));
-            }
-        } else if r.kind == PromptReferenceKind::EditImage {
-            definitions.push(format!("<{}> is the base image to edit shown in {slot}.", r.name));
-            if !retained.contains(&(r.name.clone(), "picture")) {
-                retention.push(format!(
-                    "<{}>: partially_preserved - preserve the scene, background, framing, and \
-                     lighting from {slot} while applying the requested edits and subject \
-                     replacements.",
-                    r.name
-                ));
-            }
+            format!("{slot} is the voice-timbre reference for <{owner}>{spk}.")
         } else {
-            definitions.push(format!("<{}> is the {} shown in {slot}.", r.name, r.kind.role_name()));
-        }
-
+            match r.kind {
+                K::Audio => format!("{slot} is the supplied audio reference for <{}>.", r.name),
+                K::Video if parse_media_label(&r.name).is_some() => format!("{slot} is a video reference."),
+                K::Video => format!("<{}> is the video reference in {slot}.", r.name),
+                K::WorldState => {
+                    let where_c = if has_characters { "where each person and object stands." } else { "where everything in it stands." };
+                    if !retained.contains(&(r.name.clone(), "picture")) {
+                        let layout = if has_characters { "characters and background" } else { "the set" };
+                        retention.push(format!(
+                            "<{}>: attribute_transfer - use the layout of {layout} in {slot} as a \
+                             starting point, not its exact frame, framing or moment.",
+                            r.name
+                        ));
+                    }
+                    format!("<{}> is the world state shown in {slot}: how the set is arranged and {where_c}", r.name)
+                }
+                K::EditImage => {
+                    if !retained.contains(&(r.name.clone(), "picture")) {
+                        retention.push(format!(
+                            "<{}>: partially_preserved - preserve the scene, background, framing, \
+                             and lighting from {slot} while applying the requested edits and \
+                             subject replacements.",
+                            r.name
+                        ));
+                    }
+                    format!("<{}> is the base image to edit shown in {slot}.", r.name)
+                }
+                _ => format!("<{}> is the {} shown in {slot}.", r.name, r.kind.role_name()),
+            }
+        };
         if !r.description.trim().is_empty() {
-            definitions[def_idx].push_str(&format!(" {}\n", r.description.trim()));
+            def.push_str(&format!(" {}\n", r.description.trim()));
         }
+        definitions.push(def);
 
         if !retained.contains(&(r.name.clone(), r.kind.slot_kind()))
             && r.kind.ref_kind() == RefKind::Image
-            && !matches!(r.kind, PromptReferenceKind::WorldState | PromptReferenceKind::EditImage)
+            && !matches!(r.kind, K::WorldState | K::EditImage)
         {
             retention.push(format!("<{}>: {KEEP_LOOK_RETENTION}", r.name));
         }
     }
 
-    let tag = STORY_TASKS.iter().copied().filter(|t| tasks.contains(t)).collect::<Vec<_>>().join(" + ");
-    // A native task list is an instruction, not a guess based on attached media.
+    let tag = REF2VA_TASKS.into_iter().filter(|t| tasks.contains(t)).collect::<Vec<_>>().join(" + ");
+    // The author's own task list stays.
     let summary = parse_sections(&work).get("summary").copied();
-    if let Some(sum) = summary
-        && !has_summary_tasks(&work, sum)
-    {
+    if let Some(sum) = summary {
         let trimmed = work[sum.body_start..sum.body_end].trim_start();
         if trimmed.is_empty() {
             work.insert_str(sum.body_start, &format!("\n[{tag}]"));
-        } else {
+        } else if !has_summary_tasks(trimmed) {
             work.insert_str(sum.body_end - trimmed.len(), &format!("[{tag}] "));
         }
     }
 
-    let (defs, rets) = (definitions.join("\n"), retention.join("\n"));
+    // `overall_soundscape: N/A` asks for silence (base guide §4.6), so it is never added.
     let summary_add = if summary.is_some() { String::new() } else { format!("[{tag}]") };
-    // Per upstream `VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §4.6 ("Use `N/A` only when the user
-    // explicitly requests complete silence"), never synthesize `overall_soundscape:\nN/A` when
-    // the prompt omits an explicit soundscape section — leave diegetic audio to prose while
-    // keeping explicit user/Orbit `overall_soundscape: N/A` lines intact.
+    let (defs, rets) = (definitions.join("\n"), retention.join("\n"));
     let prompt = fill_sections(
         &work,
         &[
@@ -601,14 +480,90 @@ pub fn segment_call(
 }
 
 // ============================================================================
-// Internal zero-regex parsers & helpers
+// Internal reference index, sections & parsers
 // ============================================================================
 
-#[derive(Clone, Copy)]
-struct MentionSpan<'a> {
-    start: usize,
-    end: usize,
-    inner: &'a str,
+struct RefIndex {
+    pool: Vec<PromptReference>,
+    by_key: BTreeMap<String, usize>,
+    by_slot: BTreeMap<(&'static str, usize), usize>,
+}
+
+impl RefIndex {
+    fn new(references: &[PromptReference]) -> Self {
+        let mut pool = Vec::with_capacity(references.len());
+        for r in references {
+            pool.push(r.clone());
+            if r.has_voice && r.voice_owner.is_none() {
+                pool.push(PromptReference {
+                    name: format!("{}'s voice", r.name),
+                    kind: PromptReferenceKind::Audio,
+                    description: String::new(),
+                    use_audio: false,
+                    has_voice: false,
+                    source_index: r.source_index,
+                    voice_owner: Some(r.name.clone()),
+                });
+            }
+        }
+        let by_key = pool.iter().enumerate().map(|(i, r)| (name_key(&r.name), i)).collect();
+        let by_slot = build_numbering(&pool);
+        Self { pool, by_key, by_slot }
+    }
+
+    fn lookup(&self, inner: &str) -> Option<usize> {
+        let key = name_key(inner);
+        self.by_key.get(&key).copied().or_else(|| parse_media_label(&key).and_then(|m| self.by_slot.get(&m).copied()))
+    }
+
+    fn part(&self, inner: &str, idx: usize) -> (String, &'static str) {
+        let key = name_key(inner);
+        let slot = if !self.by_key.contains_key(&key)
+            && let Some((media_kind, _)) = parse_media_label(&key)
+        {
+            media_kind
+        } else {
+            self.pool[idx].kind.slot_kind()
+        };
+        (self.pool[idx].name.clone(), slot)
+    }
+
+    fn speaker_tag(&self, text: &str, owner: &str) -> String {
+        for (_, end, inner) in find_mentions(text) {
+            if self.lookup(inner).is_some_and(|i| self.pool[i].name == owner) {
+                let trimmed = text[end..].trim_start();
+                let b = trimmed.as_bytes();
+                if b.starts_with(b"(S") {
+                    let j = 2 + b[2..].iter().take_while(|c| c.is_ascii_digit()).count();
+                    if j > 2 && b.get(j) == Some(&b')') {
+                        return format!(" ({})", &trimmed[1..j]);
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn renumber(&self, text: &str, child: &BTreeMap<(String, &'static str), usize>) -> String {
+        let mentions = find_mentions(text);
+        if mentions.is_empty() {
+            return text.to_owned();
+        }
+        let (mut out, mut cursor) = (String::with_capacity(text.len()), 0usize);
+        for (start, end, inner) in mentions {
+            out.push_str(&text[cursor..start]);
+            let rep = parse_media_label(&name_key(inner))
+                .and_then(|_| self.lookup(inner))
+                .and_then(|idx| {
+                    let p = self.part(inner, idx);
+                    child.get(&p).map(|&num| format_media_tag(p.1, num))
+                });
+            out.push_str(rep.as_deref().unwrap_or(&text[start..end]));
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
+        out
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -616,276 +571,6 @@ struct SectionSpan {
     header_start: usize,
     body_start: usize,
     body_end: usize,
-}
-
-#[derive(Clone, Copy)]
-struct ParsedSectionLine {
-    canonical: &'static str,
-    body_start: usize,
-    is_bracket: bool,
-    is_imd: bool,
-}
-
-fn expand_voices(references: &[PromptReference]) -> Vec<PromptReference> {
-    let mut pool = Vec::with_capacity(references.len());
-    for r in references {
-        pool.push(r.clone());
-        if r.has_voice && r.voice_owner.is_none() {
-            pool.push(PromptReference {
-                name: format!("{}'s voice", r.name),
-                kind: PromptReferenceKind::Audio,
-                description: String::new(),
-                use_audio: false,
-                has_voice: false,
-                source_index: r.source_index,
-                voice_owner: Some(r.name.clone()),
-            });
-        }
-    }
-    pool
-}
-
-fn format_media_tag(slot_kind: &str, num: usize) -> String {
-    let cap = match slot_kind {
-        "picture" => "Picture",
-        "audio" => "Audio",
-        "video" => "Video",
-        other => other,
-    };
-    format!("<{cap} {num}>")
-}
-
-fn apply_author_subject_def_edits(
-    work: &mut String,
-    sections: &BTreeMap<&'static str, SectionSpan>,
-    pool: &[PromptReference],
-    by_key: &BTreeMap<String, usize>,
-    by_slot: &BTreeMap<(&'static str, usize), usize>,
-    used_names: &BTreeSet<String>,
-) -> BTreeSet<(String, &'static str)> {
-    let mut own: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let sd_start = sections.get("subject_definitions").map_or(0, |s| s.body_start);
-    if let Some(sd) = sections.get("subject_definitions") {
-        let mut cursor = sd.body_start;
-        for raw_line in work[sd.body_start..sd.body_end].split('\n') {
-            let line_start = cursor;
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let line_end = line_start + line.len();
-            cursor += raw_line.len() + 1;
-            let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
-            let Some(first) = match_leading_mention(trimmed) else { continue };
-            // Native subjects need not have the same names as the supplied files.
-            // One definition can consume multiple views and a picture can be shared.
-            for token in find_mentions(line) {
-                if let Some(label) = parse_media_label(token.inner)
-                    && let Some(&idx) = by_slot.get(&label)
-                    && used_names.contains(&pool[idx].name)
-                {
-                    own.entry((pool[idx].name.clone(), label.0)).or_insert(line_end);
-                }
-            }
-            let Some(ref_idx) = lookup_mention(first.inner, by_key, by_slot) else { continue };
-            let r = &pool[ref_idx];
-            if r.kind == PromptReferenceKind::AnchorVideo || !used_names.contains(&r.name) {
-                continue;
-            }
-            if r.kind.ref_kind() != RefKind::Image {
-                own.entry(mention_part(first.inner, r, by_key)).or_insert(line_end);
-            }
-        }
-    }
-    for ((name, kind), &at) in &own {
-        if let Some(&idx) = by_key.get(&name_key(name)) {
-            let desc = pool[idx].description.trim();
-            if *kind == pool[idx].kind.slot_kind() && !desc.is_empty() && !work[sd_start..at].contains(desc) {
-                edits.push((at, at, format!(" {desc}")));
-            }
-        }
-    }
-    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    for (s, e, rep) in edits {
-        work.replace_range(s..e, &rep);
-    }
-    own.into_keys().collect()
-}
-
-fn find_mentions(text: &str) -> Vec<MentionSpan<'_>> {
-    let (bytes, mut out, mut i) = (text.as_bytes(), Vec::new(), 0);
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let mut j = i + 1;
-            while j < bytes.len() && !matches!(bytes[j], b'>' | b'<' | b'\n') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'>' && j > i + 1 {
-                out.push(MentionSpan { start: i, end: j + 1, inner: &text[i + 1..j] });
-                i = j + 1;
-                continue;
-            }
-            if j < bytes.len() && bytes[j] == b'<' {
-                i = j;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-fn match_leading_mention(text: &str) -> Option<MentionSpan<'_>> {
-    let rest = text.strip_prefix('<')?;
-    let close = rest.find(['>', '<', '\n'])?;
-    (close > 0 && rest.as_bytes()[close] == b'>').then_some(MentionSpan {
-        start: 0,
-        end: close + 2,
-        inner: &rest[..close],
-    })
-}
-
-fn parse_media_label(raw: &str) -> Option<(&'static str, usize)> {
-    let mut parts = raw.split_whitespace();
-    let (k, n) = (parts.next()?, parts.next()?);
-    if parts.next().is_some() || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let kind = if k.eq_ignore_ascii_case("picture") {
-        "picture"
-    } else if k.eq_ignore_ascii_case("audio") {
-        "audio"
-    } else if k.eq_ignore_ascii_case("video") {
-        "video"
-    } else {
-        return None;
-    };
-    Some((kind, n.parse().ok()?))
-}
-
-fn build_numbering(references: &[PromptReference]) -> BTreeMap<(&'static str, usize), usize> {
-    let (mut counts, mut slots) = ([0usize; 3], BTreeMap::new());
-    for (idx, r) in references.iter().enumerate() {
-        if r.kind == PromptReferenceKind::AnchorVideo {
-            continue;
-        }
-        if r.kind == PromptReferenceKind::Video && r.use_audio {
-            counts[1] += 1;
-            slots.insert(("audio", counts[1]), idx);
-            counts[2] += 1;
-            slots.insert(("video", counts[2]), idx);
-        } else {
-            let slot = r.kind.slot_kind();
-            let ci = match slot { "picture" => 0, "audio" => 1, _ => 2 };
-            counts[ci] += 1;
-            slots.insert((slot, counts[ci]), idx);
-        }
-    }
-    slots
-}
-
-fn lookup_mention(
-    inner: &str,
-    by_key: &BTreeMap<String, usize>,
-    by_slot: &BTreeMap<(&'static str, usize), usize>,
-) -> Option<usize> {
-    let key = name_key(inner);
-    by_key.get(&key).copied().or_else(|| parse_media_label(&key).and_then(|m| by_slot.get(&m).copied()))
-}
-
-fn mention_part(
-    inner: &str,
-    reference: &PromptReference,
-    by_key: &BTreeMap<String, usize>,
-) -> (String, &'static str) {
-    let key = name_key(inner);
-    let slot = if !by_key.contains_key(&key)
-        && let Some((media_kind, _)) = parse_media_label(&key)
-    {
-        media_kind
-    } else {
-        reference.kind.slot_kind()
-    };
-    (reference.name.clone(), slot)
-}
-
-fn mentioned_indices(
-    span: &str,
-    by_key: &BTreeMap<String, usize>,
-    by_slot: &BTreeMap<(&'static str, usize), usize>,
-) -> Vec<usize> {
-    let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
-    for tok in find_mentions(span) {
-        if let Some(idx) = lookup_mention(tok.inner, by_key, by_slot) && seen.insert(idx) {
-            out.push(idx);
-        }
-    }
-    out
-}
-
-fn within_limits(used: &[PromptReference]) -> (Vec<PromptReference>, Vec<PromptReference>) {
-    let (mut kept_flags, mut left) = (vec![true; used.len()], Vec::new());
-    for idx in (0..used.len()).rev() {
-        if used[idx].kind == PromptReferenceKind::AnchorVideo {
-            continue;
-        }
-        let kind = used[idx].kind.ref_kind();
-        let limit = match kind {
-            RefKind::Image => H3_MAX_IMAGE_REFERENCES,
-            RefKind::Video => H3_MAX_VIDEO_REFERENCES,
-            RefKind::Audio => H3_MAX_AUDIO_REFERENCES,
-        };
-        let total = kept_flags.iter().filter(|&&k| k).count();
-        let of_kind = used.iter().enumerate().filter(|(i, r)| kept_flags[*i] && r.kind.ref_kind() == kind).count();
-        if of_kind > limit || total > H3_MAX_REFERENCES {
-            kept_flags[idx] = false;
-            left.push(used[idx].clone());
-        }
-    }
-    let kept = used.iter().enumerate().filter(|(i, _)| kept_flags[*i]).map(|(_, r)| r.clone()).collect();
-    (kept, left)
-}
-
-fn canonicalize_header_token(raw: &str) -> Option<(&'static str, bool)> {
-    let trimmed = raw.trim_matches([' ', '\t']);
-    if trimmed.is_empty() || trimmed.starts_with(['_', '-']) || trimmed.ends_with(['_', '-']) {
-        return None;
-    }
-    let (mut norm, mut prev_sep) = (String::with_capacity(trimmed.len()), false);
-    for ch in trimmed.chars() {
-        if matches!(ch, ' ' | '_' | '-') {
-            if !prev_sep {
-                norm.push('_');
-                prev_sep = true;
-            }
-        } else {
-            norm.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        }
-    }
-    if norm == "integrated_multimodal_description" {
-        return Some(("detailed_description", true));
-    }
-    STORY_SECTIONS.iter().copied().find(|&s| s == norm).map(|s| (s, false))
-}
-
-fn parse_section_line(line: &str) -> Option<ParsedSectionLine> {
-    let indent = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-    let rest = &line[indent..];
-    if let Some(after_open) = rest.strip_prefix('[')
-        && let Some(close) = after_open.find(']')
-        && let Some((canonical, is_imd)) = canonicalize_header_token(&after_open[..close])
-    {
-        let after = &after_open[close + 1..];
-        let extra = if after.starts_with(':') { 2 } else if after.is_empty() || after.starts_with([' ', '\t']) { 1 } else { 0 };
-        if extra > 0 {
-            return Some(ParsedSectionLine { canonical, body_start: indent + 1 + close + extra, is_bracket: true, is_imd });
-        }
-    }
-    if let Some(colon) = rest.find(':')
-        && let Some((canonical, is_imd)) = canonicalize_header_token(&rest[..colon])
-    {
-        return Some(ParsedSectionLine { canonical, body_start: indent + colon + 1, is_bracket: false, is_imd });
-    }
-    None
 }
 
 fn parse_sections(text: &str) -> BTreeMap<&'static str, SectionSpan> {
@@ -908,95 +593,8 @@ fn parse_sections(text: &str) -> BTreeMap<&'static str, SectionSpan> {
     found
 }
 
-fn find_shot_markers(text: &str, start: usize, end: usize) -> Vec<usize> {
-    let (bytes, mut out, mut i) = (text.as_bytes(), Vec::new(), start);
-    while i < end {
-        if bytes[i] == b'[' && i + 5 <= end && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"shot") {
-            let mut j = i + 5;
-            while j < end && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') { j += 1; }
-            let d0 = j;
-            while j < end && bytes[j].is_ascii_digit() { j += 1; }
-            if j > d0 && j < end && bytes[j] == b']' {
-                out.push(i);
-                i = j + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-fn find_speaker_tag(
-    span: &str,
-    owner_name: &str,
-    pool: &[PromptReference],
-    by_key: &BTreeMap<String, usize>,
-    by_slot: &BTreeMap<(&'static str, usize), usize>,
-) -> String {
-    for tok in find_mentions(span) {
-        if lookup_mention(tok.inner, by_key, by_slot).is_some_and(|i| pool[i].name == owner_name) {
-            let trimmed = span[tok.end..].trim_start();
-            let b = trimmed.as_bytes();
-            if b.first() == Some(&b'(') && b.get(1) == Some(&b'S') {
-                let j = 2 + b[2..].iter().take_while(|c| c.is_ascii_digit()).count();
-                if j > 2 && b.get(j) == Some(&b')') {
-                    return format!(" ({})", &trimmed[1..j]);
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-fn match_bracket_prefix(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
-    let slice = &text[start..end];
-    let open = start + (slice.len() - slice.trim_start().len());
-    if open >= end || text.as_bytes()[open] != b'[' {
-        return None;
-    }
-    let rest = &text[open + 1..end];
-    let close = rest.find([']', '\n'])?;
-    (rest.as_bytes()[close] == b']').then_some((open + 1, open + 1 + close))
-}
-
-fn has_summary_tasks(text: &str, sum: SectionSpan) -> bool {
-    match_bracket_prefix(text, sum.body_start, sum.body_end).is_some_and(|(a, b)| {
-        text[a..b].split('+').all(|task| {
-            STORY_TASKS.iter().any(|t| task.trim().eq_ignore_ascii_case(t))
-        })
-    })
-}
-
-fn renumber_media_mentions(
-    text: &str,
-    pool: &[PromptReference],
-    by_key: &BTreeMap<String, usize>,
-    by_slot: &BTreeMap<(&'static str, usize), usize>,
-    child: &BTreeMap<(String, &'static str), usize>,
-) -> String {
-    let mentions = find_mentions(text);
-    if mentions.is_empty() {
-        return text.to_owned();
-    }
-    let (mut out, mut cursor) = (String::with_capacity(text.len()), 0usize);
-    for tok in mentions {
-        out.push_str(&text[cursor..tok.start]);
-        let rep = parse_media_label(&name_key(tok.inner))
-            .and_then(|_| lookup_mention(tok.inner, by_key, by_slot))
-            .and_then(|idx| {
-                let p = mention_part(tok.inner, &pool[idx], by_key);
-                child.get(&p).map(|&num| format_media_tag(p.1, num))
-            });
-        out.push_str(rep.as_deref().unwrap_or(&text[tok.start..tok.end]));
-        cursor = tok.end;
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
 fn fill_sections(text: &str, raw_additions: &[(&'static str, &str)]) -> String {
-    let ordered: Vec<_> = STORY_SECTIONS
+    let ordered: Vec<_> = REF2VA_SECTIONS
         .iter()
         .filter_map(|&s| raw_additions.iter().find(|&&(n, v)| n == s && !v.is_empty()).copied())
         .collect();
@@ -1022,8 +620,8 @@ fn fill_sections(text: &str, raw_additions: &[(&'static str, &str)]) -> String {
             }
             continue;
         }
-        let sec_idx = STORY_SECTIONS.iter().position(|&s| s == name).unwrap_or(0);
-        let later = STORY_SECTIONS[sec_idx + 1..]
+        let sec_idx = REF2VA_SECTIONS.iter().position(|&s| s == name).unwrap_or(0);
+        let later = REF2VA_SECTIONS[sec_idx + 1..]
             .iter()
             .filter_map(|&n| found.get(n).map(|s| s.header_start))
             .min();
@@ -1048,28 +646,214 @@ fn fill_sections(text: &str, raw_additions: &[(&'static str, &str)]) -> String {
     out
 }
 
-fn strip_ref2va_headings(text: &str) -> String {
+fn apply_author_subject_def_edits(
+    work: &mut String,
+    sections: &BTreeMap<&'static str, SectionSpan>,
+    index: &RefIndex,
+    used_names: &BTreeSet<String>,
+) -> BTreeSet<(String, &'static str)> {
+    let mut own: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let sd_start = sections.get("subject_definitions").map_or(0, |s| s.body_start);
+    if let Some(sd) = sections.get("subject_definitions") {
+        let mut cursor = sd.body_start;
+        for raw_line in work[sd.body_start..sd.body_end].split('\n') {
+            let line_start = cursor;
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let line_end = line_start + line.len();
+            cursor += raw_line.len() + 1;
+            let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
+            let Some((first, _)) = leading_mention(trimmed) else { continue };
+            // Native subjects need not have the same names as the supplied files.
+            // One definition can consume multiple views and a picture can be shared.
+            for (_, _, inner) in find_mentions(line) {
+                if let Some(label) = parse_media_label(inner)
+                    && let Some(&idx) = index.by_slot.get(&label)
+                    && used_names.contains(&index.pool[idx].name)
+                {
+                    own.entry((index.pool[idx].name.clone(), label.0)).or_insert(line_end);
+                }
+            }
+            let Some(ref_idx) = index.lookup(first) else { continue };
+            let r = &index.pool[ref_idx];
+            if r.kind == PromptReferenceKind::AnchorVideo || !used_names.contains(&r.name) {
+                continue;
+            }
+            if r.kind.ref_kind() != RefKind::Image {
+                own.entry(index.part(first, ref_idx)).or_insert(line_end);
+            }
+        }
+    }
+    for ((name, kind), &at) in &own {
+        if let Some(&idx) = index.by_key.get(&name_key(name)) {
+            let desc = index.pool[idx].description.trim();
+            if *kind == index.pool[idx].kind.slot_kind() && !desc.is_empty() && !work[sd_start..at].contains(desc) {
+                edits.push((at, at, format!(" {desc}")));
+            }
+        }
+    }
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (s, e, rep) in edits {
+        work.replace_range(s..e, &rep);
+    }
+    own.into_keys().collect()
+}
+
+#[derive(Clone, Copy)]
+struct ParsedSectionLine {
+    canonical: &'static str,
+    body_start: usize,
+    is_bracket: bool,
+    is_imd: bool,
+}
+
+fn format_media_tag(slot_kind: &str, num: usize) -> String {
+    let cap = match slot_kind { "picture" => "Picture", "audio" => "Audio", "video" => "Video", k => k };
+    format!("<{cap} {num}>")
+}
+
+fn find_mentions(text: &str) -> Vec<(usize, usize, &str)> {
+    let (bytes, mut out, mut i) = (text.as_bytes(), Vec::new(), 0);
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && !matches!(bytes[j], b'>' | b'<' | b'\n') { j += 1; }
+            if j < bytes.len() && bytes[j] == b'>' && j > i + 1 {
+                out.push((i, j + 1, &text[i + 1..j]));
+                i = j + 1;
+                continue;
+            }
+            if j < bytes.len() && bytes[j] == b'<' { i = j; continue; }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn leading_mention(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix('<')?;
+    let i = rest.find(['>', '<', '\n'])?;
+    (i > 0 && rest.as_bytes()[i] == b'>').then(|| (&rest[..i], &rest[i + 1..]))
+}
+
+fn parse_media_label(raw: &str) -> Option<(&'static str, usize)> {
+    let mut parts = raw.split_whitespace();
+    let (k, n) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || !n.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let kind = ["picture", "audio", "video"].into_iter().find(|&c| k.eq_ignore_ascii_case(c))?;
+    Some((kind, n.parse().ok()?))
+}
+
+fn build_numbering(references: &[PromptReference]) -> BTreeMap<(&'static str, usize), usize> {
+    let (mut counts, mut slots) = ([0usize; 3], BTreeMap::new());
+    for (idx, r) in references.iter().enumerate() {
+        if r.kind == PromptReferenceKind::AnchorVideo { continue; }
+        if r.kind == PromptReferenceKind::Video && r.use_audio {
+            counts[1] += 1; slots.insert(("audio", counts[1]), idx);
+            counts[2] += 1; slots.insert(("video", counts[2]), idx);
+        } else {
+            let slot = r.kind.slot_kind();
+            let ci = match slot { "picture" => 0, "audio" => 1, _ => 2 };
+            counts[ci] += 1;
+            slots.insert((slot, counts[ci]), idx);
+        }
+    }
+    slots
+}
+
+fn within_limits(used: &[PromptReference]) -> (Vec<PromptReference>, Vec<PromptReference>) {
+    let (mut keep, mut left) = (vec![true; used.len()], Vec::new());
+    for i in (0..used.len()).rev() {
+        if used[i].kind == PromptReferenceKind::AnchorVideo { continue; }
+        let rk = used[i].kind.ref_kind();
+        let lim = match rk {
+            RefKind::Image => H3_MAX_IMAGE_REFERENCES,
+            RefKind::Video => H3_MAX_VIDEO_REFERENCES,
+            RefKind::Audio => H3_MAX_AUDIO_REFERENCES,
+        };
+        let total = keep.iter().filter(|&&k| k).count();
+        let of_kind = used.iter().enumerate().filter(|&(j, r)| keep[j] && r.kind.ref_kind() == rk).count();
+        if of_kind > lim || total > H3_MAX_REFERENCES {
+            keep[i] = false;
+            left.push(used[i].clone());
+        }
+    }
+    (used.iter().enumerate().filter(|&(i, _)| keep[i]).map(|(_, r)| r.clone()).collect(), left)
+}
+
+fn canonicalize_header_token(raw: &str) -> Option<(&'static str, bool)> {
+    let trimmed = raw.trim_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.starts_with(['_', '-']) || trimmed.ends_with(['_', '-']) {
+        return None;
+    }
+    let (mut norm, mut prev_sep) = (String::with_capacity(trimmed.len()), false);
+    for ch in trimmed.chars() {
+        if matches!(ch, ' ' | '_' | '-') {
+            if !prev_sep {
+                norm.push('_');
+                prev_sep = true;
+            }
+        } else {
+            norm.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        }
+    }
+    if norm == "integrated_multimodal_description" {
+        return Some(("detailed_description", true));
+    }
+    REF2VA_SECTIONS.iter().copied().find(|&s| s == norm).map(|s| (s, false))
+}
+
+fn parse_section_line(line: &str) -> Option<ParsedSectionLine> {
+    let indent = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let rest = &line[indent..];
+    if let Some(after_open) = rest.strip_prefix('[')
+        && let Some(close) = after_open.find(']')
+        && let Some((canonical, is_imd)) = canonicalize_header_token(&after_open[..close])
+    {
+        let after = &after_open[close + 1..];
+        let extra = if after.starts_with(':') { 2 } else if after.is_empty() || after.starts_with([' ', '\t']) { 1 } else { 0 };
+        if extra > 0 {
+            return Some(ParsedSectionLine { canonical, body_start: indent + 1 + close + extra, is_bracket: true, is_imd });
+        }
+    }
+    if let Some(colon) = rest.find(':')
+        && let Some((canonical, is_imd)) = canonicalize_header_token(&rest[..colon])
+    {
+        return Some(ParsedSectionLine { canonical, body_start: indent + colon + 1, is_bracket: false, is_imd });
+    }
+    None
+}
+
+fn has_summary_tasks(trimmed: &str) -> bool {
+    let Some((inside, _)) = trimmed.strip_prefix('[').and_then(|r| r.split_once(']')) else { return false };
+    !inside.contains('\n') && inside.split('+').all(|t| REF2VA_TASKS.iter().any(|k| t.trim().eq_ignore_ascii_case(k)))
+}
+
+fn rewrite_headers(text: &str, for_base: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for raw in text.split_inclusive('\n') {
         let (line, nl) = raw.strip_suffix('\n').map_or((raw, false), |s| (s, true));
         let clean = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(p) = parse_section_line(clean) {
-            let after = clean[p.body_start..].trim_start_matches([' ', '\t']);
-            if p.is_imd && p.is_bracket {
-                out.push_str("integrated_multimodal_description:");
-                if !after.is_empty() { out.push(' '); out.push_str(after); }
-            } else if !p.is_imd && matches!(p.canonical, "summary" | "detailed_description") {
-                if after.is_empty() { continue; }
-                out.push_str(after);
-            } else if p.is_bracket {
+        match parse_section_line(clean) {
+            Some(p) if !for_base && (p.is_bracket || p.is_imd) => {
                 out.push_str(p.canonical);
                 out.push(':');
-                if !after.is_empty() { out.push(' '); out.push_str(after); }
-            } else {
-                out.push_str(line);
+                let after = clean[p.body_start..].trim_start_matches([' ', '\t']);
+                if !after.is_empty() { out.push('\n'); out.push_str(after); }
             }
-        } else {
-            out.push_str(line);
+            Some(p) if for_base && !p.is_imd && matches!(p.canonical, "summary" | "detailed_description") => {
+                let after = clean[p.body_start..].trim_start_matches([' ', '\t']);
+                if after.is_empty() { continue; }
+                out.push_str(after);
+            }
+            Some(p) if for_base && p.is_bracket => {
+                out.push_str(if p.is_imd { "integrated_multimodal_description" } else { p.canonical });
+                out.push(':');
+                let after = clean[p.body_start..].trim_start_matches([' ', '\t']);
+                if !after.is_empty() { out.push(' '); out.push_str(after); }
+            }
+            _ => out.push_str(line),
         }
         if nl { out.push('\n'); }
     }
@@ -1132,21 +916,11 @@ fn is_generated_alignment_instruction(line: &str) -> bool {
     false
 }
 
-fn split_alignment_instruction(body: &str) -> (Option<&str>, &str) {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return (None, "");
-    }
-    let (first_line, rest) = match trimmed.find('\n') {
-        Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
-        None => (trimmed, ""),
-    };
-    let clean = first_line.strip_suffix('\r').unwrap_or(first_line).trim();
-    if is_generated_alignment_instruction(clean) {
-        (Some(clean), rest.trim_start())
-    } else {
-        (None, trimmed)
-    }
+/// What follows the line [`keyframe_alignment_instruction`] writes, if `body` starts with one.
+fn after_alignment_instruction(body: &str) -> Option<&str> {
+    let body = body.trim();
+    let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+    is_generated_alignment_instruction(first.trim()).then(|| rest.trim_start())
 }
 
 fn has_imd_header(text: &str) -> bool {
@@ -1196,6 +970,8 @@ mod tests {
         assert!(!p.contains("<Scene>: fully_preserved"));
         assert!(p.contains(&format!("<Woman1>: {KEEP_LOOK_RETENTION}")));
         assert!(p.contains(&format!("<Person2>: {KEEP_LOOK_RETENTION}")));
+        assert!(p.contains("non_diegetic_music:\nN/A"));
+        assert!(!p.contains("overall_soundscape:"));
     }
 
     #[test]
@@ -1256,5 +1032,44 @@ detailed_description:
         assert!(call.prompt.contains("[reference generation]"));
         assert!(!call.prompt.contains("base image to edit"));
         assert!(!call.prompt.contains("partially_preserved"));
+    }
+
+    #[test]
+    fn slot_renumbering_limits_anchor_voice_and_base_alignment_invariants() {
+        let refs = vec![
+            PromptReference::new("Unused", PromptReferenceKind::Character),
+            PromptReference::new("Plate", PromptReferenceKind::AnchorVideo),
+            PromptReference::new("Hero", PromptReferenceKind::Character).with_voice(true),
+            PromptReference::new("Set", PromptReferenceKind::WorldState),
+        ];
+        let mut opts = SegmentCallOptions::default();
+        opts.forced.insert("Plate".into());
+        let call = segment_call("In <Set>, <Hero> (S1) looks at <Picture 2>.", &refs, &opts);
+        assert!(call.warnings.is_empty(), "warnings: {:?}", call.warnings);
+        assert_eq!(call.references.last().unwrap().kind, PromptReferenceKind::AnchorVideo);
+        assert!(call.prompt.contains("<Hero> is the character shown in <Picture 1>."));
+        assert!(call.prompt.contains("<Audio 1> is the voice-timbre reference for <Hero> (S1)."));
+        assert!(call.prompt.contains("<Set> is the world state shown in <Picture 2>"));
+        assert!(call.prompt.contains("<Set>: attribute_transfer"));
+        assert!(call.prompt.contains("looks at <Picture 1>."));
+        assert!(call.prompt.contains("[video editing + reference generation + audio reference]"));
+
+        // Max-ref limit drops excess pictures while keeping AnchorVideo intact.
+        let many: Vec<_> = (1..=H3_MAX_IMAGE_REFERENCES + 2)
+            .map(|i| PromptReference::new(format!("P{i}"), PromptReferenceKind::Character))
+            .chain(std::iter::once(PromptReference::new("Plate", PromptReferenceKind::AnchorVideo)))
+            .collect();
+        let all_names = (1..=H3_MAX_IMAGE_REFERENCES + 2).map(|i| format!("<P{i}>")).collect::<Vec<_>>().join(" ");
+        let lim = segment_call(&all_names, &many, &opts);
+        assert_eq!(lim.warnings.len(), 1);
+        assert_eq!(lim.references.last().unwrap().kind, PromptReferenceKind::AnchorVideo);
+
+        // Keyframe alignment, Calcifer [summary] shorthand, and music guard idempotence.
+        let fl2va = fl2va_prompt("[summary]\nIntro.\n\n[detailed_description]\n[Shot 1] Wide.\n[Shot 2] Close.", true, true, 10.0);
+        assert!(fl2va.contains("Picture 2 (from Shot 2) aligns with the 10.00-second mark"));
+        assert!(fl2va.contains("integrated_multimodal_description:"));
+        assert!(fl2va.contains("non_diegetic_music: N/A"));
+        assert!(!fl2va.contains("overall_soundscape:"));
+        assert_eq!(fl2va_prompt(&fl2va, true, true, 10.0), fl2va);
     }
 }
