@@ -4244,7 +4244,7 @@ export type VaultEvent = { "type": "accepted", action: string, } | { "type": "pr
 export type VaultStatus = { encrypted: boolean,
 /**
  * plain, unlocked, locking (`holding` says what it waits for), locked: nothing of it is open or mounted, or
- * storage_update_required: its last storage change isn't finished, which its next unlock does.
+ * storage_update_required: its folder has an unfinished storage change, or readable files copied with it. Its next unlock sees to both.
  */
 state: string, path: string, view?: string | null, expires_at_ms?: number | null, idle_timeout_s: number, next?: Array<string>,
 /**
@@ -4259,7 +4259,7 @@ holding?: string,
 held_by?: string,
 /**
  * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
- * next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
+ * next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
  */
 kept?: Array<string>, };
 

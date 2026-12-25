@@ -1238,37 +1238,6 @@ impl Publisher {
     /// (`refresh`). A plan is this commit's work, so another commit makes its own, from the answers and files held.
     fn resolution_key(installation: &Installation, request: &Request, gpus: &str, catalog: u64) -> io::Result<String> {
         let alias = &installation.alias;
-        let choices: Vec<_> = request
-            .choices
-            .iter()
-            .map(|c| {
-                json!([
-                    c.parameter,
-                    c.model,
-                    c.release,
-                    c.lane,
-                    c.manifest
-                        .as_ref()
-                        .map(|m| (sha256::hex(&m.digest), m.length)),
-                    c.source,
-                    c.profiles,
-                    // Adapter order and strength are part of what the slot runs.
-                    c.adapters
-                        .iter()
-                        .map(|a| [
-                            &a.model,
-                            &a.release,
-                            &a.lane,
-                            &a.manifest,
-                            &a.component,
-                            &a.source_component,
-                            &a.strength,
-                            &a.source
-                        ])
-                        .collect::<Vec<_>>()
-                ])
-            })
-            .collect();
         let origin = request.origin();
         let package = request.installed.as_ref().map(|i| i.package.as_str()).unwrap_or(&request.package);
         let capability = request.source.as_ref().is_some_and(|source| source.capability.is_some());
@@ -1276,7 +1245,7 @@ impl Publisher {
             .ok()
             .map(|iface| unneeded_slots(&iface, &request.entrypoint, &request.input).into_iter().collect())
             .unwrap_or_default();
-        let mut key = json!({"cozy":api::VERSION,"installation":alias,"package":package,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
+        let mut key = json!({"cozy":api::VERSION,"installation":alias,"package":package,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":request.choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
         if !skipped.is_empty() {
             key["skipped"] = json!(skipped);
         }
@@ -4952,7 +4921,7 @@ mod tests {
         assert_ne!(row_single, row_multi);
         assert!(row_multi.ends_with(":mg=1"));
         assert!(!row_single.ends_with(":mg=1"));
-        let req = Request {
+        let mut req = Request {
             run: String::new(),
             source: None,
             package: "_/demo".into(),
@@ -4973,6 +4942,20 @@ mod tests {
         let key_single = Publisher::resolution_key(&valid_inst, &req, &row_single, 1).unwrap();
         let key_multi = Publisher::resolution_key(&valid_inst, &req, &row_multi, 1).unwrap();
         assert_ne!(key_single, key_multi);
+
+        // Whatever else a choice says is another plan's, too.
+        let mut key = |change: fn(&mut stored::ModelChoice)| {
+            let mut choice = stored::ModelChoice { model: "acme/demo".into(), adapters: vec![Default::default()], ..Default::default() };
+            change(&mut choice);
+            req.choices = vec![choice];
+            Publisher::resolution_key(&valid_inst, &req, &row_single, 1).unwrap()
+        };
+        let changes: [fn(&mut stored::ModelChoice); 5] = [
+            |_| {}, |c| c.components = vec!["vae".into()], |c| c.archs = [("*".into(), "acme/demo/1".into())].into(),
+            |c| c.trained_on = "transformer".into(), |c| c.adapters[0].profiles = vec!["bf16".into()],
+        ];
+        assert_eq!(changes.map(&mut key).into_iter().collect::<BTreeSet<_>>().len(), changes.len());
+        assert_eq!(key(|_| {}), key(|_| {}));
 
         pool_2gpu.stop().expect("stop 2gpu pool");
         pool_1gpu.stop().expect("stop 1gpu pool");
