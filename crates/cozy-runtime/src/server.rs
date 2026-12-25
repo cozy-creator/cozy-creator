@@ -12861,6 +12861,7 @@ mod tests {
 
     #[test]
     fn executor_api_full_lifecycle_round_trip_with_real_cozytensors_header() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("model.cozytensors");
         std::fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
@@ -13701,6 +13702,7 @@ mod tests {
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn map_ram_enforces_host_ram_budget_with_lru_eviction() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         use crate::warm_cache::WarmRunnerKey;
 
         let dir = tempfile::tempdir().unwrap();
@@ -14824,6 +14826,7 @@ mod tests {
 
     #[test]
     fn out_of_band_prewarm_resolves_model_and_cancels_cleanly() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().expect("tempdir");
         let flux_header = dir.path().join("prewarm-flux2.cozytensors");
         fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
@@ -14909,6 +14912,7 @@ mod tests {
 
     #[test]
     fn prewarm_clears_retained_on_map_ram_host_budget_and_invoke_exit() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().expect("tempdir");
         let flux_header = dir.path().join("prewarm-retain-flux2.cozytensors");
         fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
@@ -16108,6 +16112,7 @@ mod tests {
 
     #[test]
     fn map_reply_reports_gpu_ram_and_cross_gpu_vram_authority_residency() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("flux2-residency.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
@@ -16221,6 +16226,7 @@ mod tests {
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn on_map_ram_does_not_resurrect_host_ram_when_budget_evicts_to_cold() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         use crate::warm_cache::WarmRunnerKey;
 
         let dir = tempfile::tempdir().unwrap();
@@ -16392,6 +16398,7 @@ mod tests {
 
     #[test]
     fn on_map_ram_updates_vram_authority_to_zero_gpu_models() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("fibo2-map-ram.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
@@ -17542,6 +17549,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[test]
     fn prewarm_handover_grace_clears_on_cancelled_prepare_and_vram_pressure_cancel() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().expect("tempdir");
         let flux_header = dir.path().join("prewarm-cancel-flux2.cozytensors");
         fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
@@ -18451,6 +18459,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn a_chat_reports_where_each_model_is_when_it_ends() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         // cr-514: the memory records a chat starts with say its model is parked. Loaded since, it holds no RAM any more.
         use crate::warm_cache::WarmRunnerKey;
         let dir = tempfile::tempdir().unwrap();
@@ -18776,6 +18785,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     /// with a different base DiT stays isolated.
     #[test]
     fn qwen_image_2_turbo_construction_shares_base_warm_cache_without_evicting_base_dit() {
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
 
         const GIB: u64 = 1024 * 1024 * 1024;
