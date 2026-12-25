@@ -4818,10 +4818,8 @@ impl Pool {
                 Err(_) if root && pool.stopping() => {}
                 Err(mut reason) => {
                     let _ = crate::sealed_vault::within_optional_scope(scope, || {
-                        if let Ok(rec) = engine_cb.get(&run_id)
-                            && !rec.state.terminal()
-                            && rec.cancel_actor.is_none()
-                        {
+                        let waits = |rec: &Execution| !rec.state.terminal() && rec.cancel_actor.is_none();
+                        if let Some(rec) = engine_cb.get(&run_id).ok().filter(waits) {
                             let code = if reason.contains("worker initialization failed") {
                                 let stderr_tail = pool
                                     .worker_init_failure(1)
