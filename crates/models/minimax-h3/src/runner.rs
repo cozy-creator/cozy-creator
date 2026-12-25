@@ -3890,23 +3890,26 @@ mod tests {
             RefLayoutEntry::image(2, 2),       // 1 protected ref-image row
             RefLayoutEntry::video(3, 4, 4, 0), // 12 unprotected `<Video 1>` rows
         ];
-        let plan_of = |with_sound: bool| {
+        let plan_of = |refs: &[RefLayoutEntry], makes_sound: bool| {
             let mut plan =
-                Ref2VaPackedPlan::build_with_audio(&text_tags, &refs, 64, 64, 5, patch, v_dim, a_dim, with_sound).unwrap();
+                Ref2VaPackedPlan::build_with_audio(&text_tags, refs, 64, 64, 5, patch, v_dim, a_dim, makes_sound).unwrap();
             let total_v_len = plan.video_indices.len() * v_dim;
             let total_a_len = plan.audio_indices.len() * a_dim;
             plan.set_latents(det_vec(total_v_len, 301, 0.5), det_vec(total_a_len, 302, 0.5))
                 .unwrap();
-            let moved = plan.unprotect_reference_videos(&refs, 0).unwrap();
+            let moved = plan.unprotect_reference_videos(refs, 0).unwrap();
             assert_eq!(moved, 12);
             plan.build_timestep_plan(&schedule).unwrap();
             assert!(plan.protected_prefix() > 0);
             plan
         };
-        let plan = plan_of(true);
+        let plan = plan_of(&refs, true);
         // An edit that keeps its source's sound makes none.
-        let silent = plan_of(false);
-        assert_eq!(silent.target_audio_rows(), 0);
+        let silent = plan_of(&refs, false);
+        assert_eq!((silent.target_audio_rows(), silent.num_condition_audio_rows), (0, 0));
+        // Or it hears that sound and makes none.
+        let hears = plan_of(&[RefLayoutEntry::image(2, 2), RefLayoutEntry::video(3, 4, 4, 4)], false);
+        assert_eq!((hears.target_audio_rows(), hears.num_condition_audio_rows), (0, 4));
 
         let text_ht = HostTensor::from_f32_as(
             &det_vec(text_tags.len() * t_dim, 303, 0.5),
@@ -3917,6 +3920,7 @@ mod tests {
         let text_bytes = text_ht.bytes().to_vec();
         let adaln_src = build_synthetic_adaln_source(&cfg, &plan, &schedule);
         let silent_adaln = build_synthetic_adaln_source(&cfg, &silent, &schedule);
+        let hears_adaln = build_synthetic_adaln_source(&cfg, &hears, &schedule);
         let attn_policy = AttentionPolicy::auto();
         let outliers = vec![false; cfg.num_layers];
 
@@ -4007,14 +4011,14 @@ mod tests {
         for fold in [false, true] {
             // As the model runs it, but for clips this short.
             let as_shipped = H3CondOptConfig { pcrg: None, kv_min_cond_tokens: 1, kv_min_vram_bytes: 0, ..H3CondOptConfig::default() };
-            for (plan, adaln) in [(&plan, &adaln_src), (&silent, &silent_adaln)] {
+            for (plan, adaln) in [(&plan, &adaln_src), (&silent, &silent_adaln), (&hears, &hears_adaln)] {
                 let mut run = |card_mib: u64, opt: &H3CondOptConfig| {
                     let mut card = LocalRunHarness::new().with_engine(Engine::cpu_with_vram_budget(SmArch::Sm120, card_mib << 20));
                     let out = run_case(&mut host, &mut card, plan, adaln, &text_bytes, fold, opt);
                     assert_eq!(out.target_audio_f32.len(), plan.target_audio_rows() * a_dim);
                     out.target_video_f32
                 };
-                let case = format!("fold={fold}, {} audio rows", plan.target_audio_rows());
+                let case = format!("fold={fold}, sound heard {}, made {}", plan.num_condition_audio_rows, plan.target_audio_rows());
                 let whole_steps = run(8, &H3CondOptConfig::disabled());
                 let with_cache = run(8, &as_shipped);
                 assert_ne!(with_cache, whole_steps, "{case}: the card has room for the model, a step and the cache");
@@ -4555,9 +4559,9 @@ mod tests {
                     kv_cache_enabled: true,
                     kv_storage_dtype: KvStorageDType::Bf16,
                     kv_policy: KvResidencyPolicy::ForceVram,
-                    kv_encrypt_disk: false,
                     kv_refresh_step: Some(1),
                     kv_min_cond_tokens: 1,
+                    kv_min_vram_bytes: 0,
                 },
             );
             assert_eq!(
@@ -4577,9 +4581,9 @@ mod tests {
                     kv_cache_enabled: true,
                     kv_storage_dtype: KvStorageDType::Bf16,
                     kv_policy: KvResidencyPolicy::ForceVram,
-                    kv_encrypt_disk: false,
                     kv_refresh_step: None,
                     kv_min_cond_tokens: 1,
+                    kv_min_vram_bytes: 0,
                 },
             );
             let reuse_err = max_diff(&fallback.target_video_f32, &kv_reuse.target_video_f32);
