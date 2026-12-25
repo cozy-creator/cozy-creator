@@ -3878,16 +3878,23 @@ mod tests {
             RefLayoutEntry::image(2, 2),       // 1 protected ref-image row
             RefLayoutEntry::video(3, 4, 4, 0), // 12 unprotected `<Video 1>` rows
         ];
-        let mut plan =
-            Ref2VaPackedPlan::build(&text_tags, &refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
-        let total_v_len = plan.video_indices.len() * v_dim;
-        let total_a_len = plan.audio_indices.len() * a_dim;
-        plan.set_latents(det_vec(total_v_len, 301, 0.5), det_vec(total_a_len, 302, 0.5))
-            .unwrap();
-        let moved = plan.unprotect_reference_videos(&refs, 0).unwrap();
-        assert_eq!(moved, 12);
-        plan.build_timestep_plan(&schedule).unwrap();
-        assert!(plan.protected_prefix() > 0);
+        let plan_of = |with_sound: bool| {
+            let mut plan =
+                Ref2VaPackedPlan::build_with_audio(&text_tags, &refs, 64, 64, 5, patch, v_dim, a_dim, with_sound).unwrap();
+            let total_v_len = plan.video_indices.len() * v_dim;
+            let total_a_len = plan.audio_indices.len() * a_dim;
+            plan.set_latents(det_vec(total_v_len, 301, 0.5), det_vec(total_a_len, 302, 0.5))
+                .unwrap();
+            let moved = plan.unprotect_reference_videos(&refs, 0).unwrap();
+            assert_eq!(moved, 12);
+            plan.build_timestep_plan(&schedule).unwrap();
+            assert!(plan.protected_prefix() > 0);
+            plan
+        };
+        let plan = plan_of(true);
+        // An edit that keeps its source's sound makes none.
+        let silent = plan_of(false);
+        assert_eq!(silent.target_audio_rows(), 0);
 
         let text_ht = HostTensor::from_f32_as(
             &det_vec(text_tags.len() * t_dim, 303, 0.5),
@@ -3897,6 +3904,7 @@ mod tests {
         .unwrap();
         let text_bytes = text_ht.bytes().to_vec();
         let adaln_src = build_synthetic_adaln_source(&cfg, &plan, &schedule);
+        let silent_adaln = build_synthetic_adaln_source(&cfg, &silent, &schedule);
         let attn_policy = AttentionPolicy::auto();
         let outliers = vec![false; cfg.num_layers];
 
@@ -3987,19 +3995,24 @@ mod tests {
         for fold in [false, true] {
             // As the model runs it, but for clips this short.
             let as_shipped = H3CondOptConfig { pcrg: None, kv_min_cond_tokens: 1, ..H3CondOptConfig::default() };
-            let mut run = |card_mib: u64, opt: &H3CondOptConfig| {
-                let mut card = LocalRunHarness::new().with_engine(Engine::cpu_with_vram_budget(SmArch::Sm120, card_mib << 20));
-                run_case(&mut host, &mut card, &plan, &adaln_src, &text_bytes, fold, opt).target_video_f32
-            };
-            let whole_steps = run(8, &H3CondOptConfig::disabled());
-            let with_cache = run(8, &as_shipped);
-            assert_ne!(with_cache, whole_steps, "fold={fold}: the card has room for the model, a step and the cache");
-            assert_eq!(run(6, &as_shipped), whole_steps, "fold={fold}: this one hasn't");
-            // It has by the count, but is full when the second block is computed, writes its keys and values, or reads them.
-            for (step, doing) in [(0, "compute"), (0, "write"), (1, "read")] {
-                FULL_AT.set(Some((step, 1, doing)));
-                assert_eq!(run(8, &as_shipped), whole_steps, "fold={fold}, {doing}: the video goes on without the cache");
-                assert_eq!(FULL_AT.get(), None);
+            for (plan, adaln) in [(&plan, &adaln_src), (&silent, &silent_adaln)] {
+                let mut run = |card_mib: u64, opt: &H3CondOptConfig| {
+                    let mut card = LocalRunHarness::new().with_engine(Engine::cpu_with_vram_budget(SmArch::Sm120, card_mib << 20));
+                    let out = run_case(&mut host, &mut card, plan, adaln, &text_bytes, fold, opt);
+                    assert_eq!(out.target_audio_f32.len(), plan.target_audio_rows() * a_dim);
+                    out.target_video_f32
+                };
+                let case = format!("fold={fold}, {} audio rows", plan.target_audio_rows());
+                let whole_steps = run(8, &H3CondOptConfig::disabled());
+                let with_cache = run(8, &as_shipped);
+                assert_ne!(with_cache, whole_steps, "{case}: the card has room for the model, a step and the cache");
+                assert_eq!(run(6, &as_shipped), whole_steps, "{case}: this one hasn't");
+                // It has by the count, but is full when the second block is computed, writes its keys and values, or reads them.
+                for (step, doing) in [(0, "compute"), (0, "write"), (1, "read")] {
+                    FULL_AT.set(Some((step, 1, doing)));
+                    assert_eq!(run(8, &as_shipped), whole_steps, "{case}, {doing}: the video goes on without the cache");
+                    assert_eq!(FULL_AT.get(), None);
+                }
             }
 
             let baseline = run_case(
