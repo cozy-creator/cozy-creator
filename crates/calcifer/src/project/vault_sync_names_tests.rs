@@ -61,7 +61,7 @@ fn told(synced: &api::calcifer::project::VaultSyncResult) -> Vec<String> {
 }
 
 /// All of them reach `step` before any goes on: at `Listed` none sees what the others send, at `Merge` each merges what the others also do.
-async fn at_once(f: &Fixture, dirs: &[&PathBuf], step: Step) {
+pub(super) async fn at_once(f: &Fixture, dirs: &[&PathBuf], step: Step) {
     let holds: Vec<_> = dirs.iter().map(|dir| pause(dir, step)).collect();
     tokio::join!(futures_util::future::join_all(dirs.iter().map(|dir| f.sync(dir))), async {
         for hold in &holds {

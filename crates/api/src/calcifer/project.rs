@@ -2072,7 +2072,7 @@ pub struct VaultSyncResult {
     /// What the copy opens with now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<VaultCopyKeys>,
-    /// The copy isn't the one of this project's last sync there: it was lost, or an older one was put back. All of it was sent again.
+    /// The copy isn't the one of this project's last sync there: it was lost, or an older one was put back. What it lacked was sent again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replaced: bool,
 }

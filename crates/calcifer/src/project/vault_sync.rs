@@ -902,10 +902,12 @@ async fn sync_project_dir_with_gate(
     } else {
         None
     };
-    let another_log = remote_latest_seq < cursor.last_synced_seq || stopped_at != cursor.last_envelope;
-    let replaced = another_log && cursor.last_envelope.is_some() && cursor.generation == generation;
+    // A place from before an entry's id was kept with it. It counts for new keys: what the old ones wrote can't be read again.
+    let unknown = rotating && cursor.last_envelope.is_none();
+    let another_log = remote_latest_seq < cursor.last_synced_seq || (stopped_at != cursor.last_envelope && !unknown);
+    let mut replaced = another_log && cursor.last_envelope.is_some() && cursor.generation == generation;
     // Legacy cursors could have skipped a concurrent push or acknowledged unsent
-    // local edits. Replay and publish a full snapshot once on upgrade. Also reset
+    // local edits. Replay once on upgrade, and publish what the log lacks. Also reset
     // for another log or a committed rotation whose local ack was interrupted.
     if another_log || (!rotating && cursor.generation != generation) {
         cursor = PeerSyncCursor::default();
@@ -966,10 +968,21 @@ async fn sync_project_dir_with_gate(
         project_code: pulled_project_code,
         project_key: pulled_project_key,
     } = if remote_latest_seq > cursor.last_synced_seq {
-        pull_log(client, machine_name, &keys, &mut cursor).await?
+        let log = pull_log(client, machine_name, &keys, &mut cursor).await?;
+        // Read from its start, the log says itself what it holds. Only the rest is sent: all of a large project is more than one entry takes.
+        if cursor.synced_heads.is_empty() {
+            cursor.synced_heads = heads_of(&log.am_chunks)?;
+        }
+        log
     } else {
         PulledLog::default()
     };
+    // An entry this computer sent behind one it hadn't read, and that isn't in the log, now read to its end.
+    if !cursor.applied_envelopes.is_empty() {
+        cursor.applied_envelopes.clear();
+        cursor.synced_heads.clear();
+        (replaced, had_local_crdt_changes) = (true, true);
+    }
 
     if pulled_deltas > 0 {
         leave_purged(&snapshot.doc, &pulled_am_chunks, &mut pulled_media_files, &mut pulled_lock_files)?;
@@ -1370,6 +1383,7 @@ async fn pull_log(
     let mut after = initial_after;
     let mut pages: u64 = 0;
     let mut max_pages: Option<u64> = None;
+    let mut limit = LOG_PAGE_LIMIT;
     let mut seen_envelopes: HashSet<String> = HashSet::new();
     let mut deltas_applied = 0;
     let mut am_chunks = Vec::new();
@@ -1380,10 +1394,14 @@ async fn pull_log(
     let mut project_code = None;
     let mut project_key = None;
     loop {
-        let batch = client
-            .get_vault_log(&vault_id, after, LOG_PAGE_LIMIT)
-            .await
-            .map_err(|err| translate_peer_error(machine_name, err))?;
+        let batch = match client.get_vault_log(&vault_id, after, limit).await {
+            // Each entry lists all of the project's files, so an answer may be too large with fewer than were asked for.
+            Err(machine_client::Error::Answer(_)) if limit > 1 => {
+                limit /= 4;
+                continue;
+            }
+            batch => batch.map_err(|err| translate_peer_error(machine_name, err))?,
+        };
         if batch.entries.len() > LOG_PAGE_LIMIT as usize {
             return Err(Error::conflict(
                 "vault_log_page_too_large",
@@ -1398,8 +1416,7 @@ async fn pull_log(
             batch
                 .latest_seq
                 .saturating_sub(initial_after)
-                .div_ceil(u64::from(LOG_PAGE_LIMIT))
-                .saturating_add(1)
+                .saturating_add(u64::from(LOG_PAGE_LIMIT))
         });
         if pages > page_cap {
             return Err(Error::conflict(
@@ -1501,6 +1518,15 @@ async fn pull_log(
         project_code,
         project_key,
     })
+}
+
+/// What `chunks` hold by themselves. A change that needs one they don't have isn't counted.
+fn heads_of(chunks: &[Vec<u8>]) -> Result<Vec<String>, Error> {
+    let mut held = AutoCommit::new();
+    for chunk in chunks {
+        held.load_incremental(chunk).map_err(|e| Error::validation("project_crdt", e.to_string()))?;
+    }
+    Ok(held.get_heads().iter().map(ToString::to_string).collect())
 }
 
 /// What was deleted for good stays gone, though an older entry of the log or another computer still has it.

@@ -851,7 +851,8 @@ impl Machine {
                     .query(&[("after", after_s.as_str()), ("limit", limit_s.as_str())])
             })
             .await?;
-        json(resp).await
+        // One entry may be as large as any answer, with a little around it.
+        parse(&String::from_utf8_lossy(&bytes_bounded(resp, MAX_JSON_BYTES + 64 * 1024).await?))
     }
 
     /// Checks which opaque ciphertext blob identifiers the peer holds (`POST /v1/vaults/{vault_id}/blobs/held`).

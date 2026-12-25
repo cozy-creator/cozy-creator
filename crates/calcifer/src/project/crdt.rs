@@ -779,7 +779,12 @@ impl Document {
                 }
             }
         }
-        purged.retain(|file| !used.contains(super::folder::hex_of(file)));
+        // By their hash's prefix, as a box's `approved` has no more of it.
+        let wide = super::folder::PREFIX;
+        let prefixes: BTreeSet<&str> = purged.iter().map(|file| super::folder::prefix_of(file)).collect();
+        let hex = used.split(|c: char| !c.is_ascii_hexdigit()).flat_map(|run| (wide..=run.len()).map(|end| &run[end - wide..end]));
+        let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(at)).collect();
+        purged.retain(|file| !named.contains(super::folder::prefix_of(file)));
         Ok(purged)
     }
 
