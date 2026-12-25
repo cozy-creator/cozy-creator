@@ -2544,7 +2544,7 @@ fn unsigned(source: &hub::Source, failure: Failure, refusal: &tensorfs::err::Ref
 fn private(source: &hub::Source, named: &Named, failure: Failure, refusal: &tensorfs::err::Refusal) -> Failure {
     use tensorfs::err::Code;
     // An origin that only said "not now" said nothing about who may read it, nor does this machine's disk.
-    let silent = failure.0 == UNREACHABLE || matches!(refusal.code, Code::ORIGIN_REFUSED | Code::CAPACITY_EXHAUSTED | Code::IO_FAILED);
+    let silent = failure.0 == UNREACHABLE || matches!(refusal.code, Code::ORIGIN_REFUSED | Code::CAPACITY_EXHAUSTED | Code::DISK_FAILED);
     match source.capability.is_none() && !silent {
         true => (failure.0, format!("Checkpoint {} is unavailable without a sign-in. Run cozy login <email> on the computer that sent this run ({refusal})", named.shown())),
         false => unsigned(source, failure, refusal),
@@ -2556,7 +2556,7 @@ fn private(source: &hub::Source, named: &Named, failure: Failure, refusal: &tens
 fn refused(code: &'static str, refusal: tensorfs::err::Refusal) -> Failure {
     match refusal.code {
         tensorfs::err::Code::CAPACITY_EXHAUSTED => ("machine_disk_full", format!("This machine's disk is full ({}).", refusal.detail)),
-        tensorfs::err::Code::IO_FAILED => ("machine_disk_failed", format!("This machine's disk failed ({}).", refusal.detail)),
+        tensorfs::err::Code::DISK_FAILED => ("machine_disk_failed", format!("This machine's disk failed ({}).", refusal.detail)),
         // The run's capability was refused (expired); without one a private object is absent.
         tensorfs::err::Code::CREDENTIAL_REQUIRED => ("hub_credential_refused", refusal.detail),
         // A provider's own answer to a token it wants, or one it refused.

@@ -10,7 +10,8 @@
 //! - **Ephemeral** — tmpfs, ramfs, overlayfs. RAM, or a container's writable layer, which the
 //!   platform discards with the machine or container (a RunPod container disk is erased when
 //!   the pod stops). Nothing a crash could leave behind is ever read again, and a process
-//!   crash leaves the page cache intact, so no fsync buys anything.
+//!   crash leaves the page cache intact, so no fsync is made. What a flush would also say,
+//!   that the disk refused a write, isn't heard there (cl-1647).
 //! - **Network** — NFS, SMB/CIFS, FUSE, Ceph, 9p, AFS, Coda, GFS2, OCFS2, Lustre, GPFS.
 //!   Another machine may read it, and close-to-open is the only ordering that machine sees:
 //!   bytes are flushed before their name is published, as before.

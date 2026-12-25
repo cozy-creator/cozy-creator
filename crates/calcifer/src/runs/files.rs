@@ -322,7 +322,7 @@ fn refused(refusal: tensorfs::err::Refusal) -> Refusal {
         Code::OBJECT_ID_MISMATCH => (Kind::Validation, "file_digest_mismatch"),
         Code::CAPACITY_EXHAUSTED => (Kind::Capacity, "disk_full"),
         Code::STORE_BUSY => (Kind::Unavailable, "store_busy"),
-        Code::IO_FAILED => {
+        Code::DISK_FAILED => {
             let said = format!("This computer's disk failed ({})", refusal.detail);
             return Refusal(Error::new(Kind::Internal, "disk_failed", said));
         }

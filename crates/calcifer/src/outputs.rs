@@ -1443,6 +1443,7 @@ async fn resume_tree_from_vault_objects(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
+            check(&file, length, &digest).await?;
             continue;
         }
         let Some(member_sources) = resolve_vault_object_sources(&area, &digest, length) else {
@@ -1738,6 +1739,7 @@ async fn fetch_tree(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
+            check(&file, length, &digest).await?;
             continue;
         }
         let member = machine_client::OutputAt {

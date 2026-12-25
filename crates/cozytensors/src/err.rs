@@ -92,6 +92,8 @@ codes![
     NOT_REGULAR_FILE,
     PERMISSION_DENIED,
     IO_FAILED,
+    // The disk itself refused to write or to read. Nothing else is an advice to look at the disk.
+    DISK_FAILED,
     // ingest
     PICKLE_REFUSED,
     UNREGISTERED_ENCODING,
@@ -249,6 +251,19 @@ fn quota_or_space(error: &std::io::Error) -> bool {
     }
 }
 
+/// Whether the disk itself failed, or something around it.
+pub fn io_code(error: &std::io::Error) -> Code {
+    #[cfg(unix)]
+    let disk = error.raw_os_error() == Some(libc::EIO);
+    // ERROR_CRC, ERROR_WRITE_FAULT, ERROR_READ_FAULT, ERROR_IO_DEVICE
+    #[cfg(not(unix))]
+    let disk = matches!(error.raw_os_error(), Some(23 | 29 | 30 | 1117));
+    match disk || error.kind() == std::io::ErrorKind::ReadOnlyFilesystem {
+        true => Code::DISK_FAILED,
+        false => Code::IO_FAILED,
+    }
+}
+
 /// An I/O failure, classified: out of space and denied access need a change outside before a
 /// retry, so they are named apart from other failures (tfs-064).
 pub fn classify_io(what: impl AsRef<str>, e: impl Into<std::io::Error>) -> Refusal {
@@ -268,10 +283,9 @@ pub fn classify_io(what: impl AsRef<str>, e: impl Into<std::io::Error>) -> Refus
         };
     }
     Refusal {
-        code: if e.kind() == std::io::ErrorKind::PermissionDenied {
-            Code::PERMISSION_DENIED
-        } else {
-            Code::IO_FAILED
+        code: match e.kind() {
+            std::io::ErrorKind::PermissionDenied => Code::PERMISSION_DENIED,
+            _ => io_code(&e),
         },
         detail: format!("{}: {e}", what.as_ref()),
     }

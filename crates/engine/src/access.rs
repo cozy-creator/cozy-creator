@@ -213,7 +213,7 @@ fn clock(unix_ms: u64) -> String {
 pub(crate) fn failed(refusal: Refusal) -> io::Error {
     let failure = match refusal.code {
         Code::CAPACITY_EXHAUSTED => format!("machine_disk_full: This machine's disk is full ({}).", refusal.detail),
-        Code::IO_FAILED => format!("machine_disk_failed: This machine's disk failed ({}).", refusal.detail),
+        Code::DISK_FAILED => format!("machine_disk_failed: This machine's disk failed ({}).", refusal.detail),
         Code::CREDENTIAL_REQUIRED => format!("hub_credential_refused: The Hub refused access to a private model ({}).", refusal.detail),
         _ => format!("model_fetch_failed: Couldn't download the model ({refusal})."),
     };

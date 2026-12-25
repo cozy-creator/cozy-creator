@@ -127,7 +127,7 @@ impl Error {
         let code = match &self {
             Error::Io { source, .. } if source.kind() == io::ErrorKind::WouldBlock => Code::STORE_BUSY,
             Error::StoreBusy { .. } | Error::Reconciling { .. } => Code::STORE_BUSY,
-            Error::Io { .. } => Code::IO_FAILED,
+            Error::Io { source, .. } => crate::err::io_code(source),
             Error::Full { .. } | Error::Short { .. } => Code::CAPACITY_EXHAUSTED,
             Error::Absent(_) => Code::OBJECT_ABSENT,
             Error::Mismatch { .. } => Code::OBJECT_ID_MISMATCH,
@@ -1837,7 +1837,7 @@ mod tests {
         other.write_at(4096, &good[4096..]).unwrap();
 
         let refusal = told.refuse(io::Error::from_raw_os_error(5));
-        assert_eq!(refusal.code, Code::IO_FAILED);
+        assert_eq!(refusal.code, Code::DISK_FAILED);
         assert_eq!(other.write_at(0, &good).unwrap_err().detail, refusal.detail);
         drop((told, other));
         assert_eq!(partial.commit().unwrap_err().detail, refusal.detail);
