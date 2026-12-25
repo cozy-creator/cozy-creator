@@ -492,8 +492,8 @@ impl Walk {
         match came.await {
             Ok(summed) => self.keeps(answer, |turn| turn.ahead = summed),
             Err(_) if !stands(&self.folder().walk_now()?.walk) => Ok(()),
-            // What a closing project stops goes on once it's opened again.
-            Err(error) if vault::admit_work(&self.project).await.is_err() => Err(error),
+            // What a closed or moved project stops goes on where it's opened next.
+            Err(error) if stops(&self.project).await => Err(error),
             Err(error) if error.code == STOPPED => self.keeps(answer, |turn| turn.unsummed = Some(Unsummed::stopped(room))),
             Err(error) if passes(&error) || error.code == MACHINE_LOST => self.keeps(answer, |_| {}),
             Err(error) if self.held_up(&error) => Err(error),
@@ -522,6 +522,11 @@ impl Unsummed {
     }
 }
 
+/// Whether nothing goes on for `project` here: it's closing, or its folder was moved.
+async fn stops(project: &Arc<Project>) -> bool {
+    !project.in_place() || vault::admit_work(project).await.is_err()
+}
+
 /// Goes on with every summary `project` owes ahead of time, each in a task of its own.
 pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
     let Ok(walk) = project.folder.walk_now() else { return };
@@ -532,7 +537,7 @@ pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
         project.clone().spawn(async move {
             let walk = Walk::new(&api, &project);
             while let Err(error) = walk.sums_ahead(&answer).await {
-                if vault::admit_work(&project).await.is_err() {
+                if stops(&project).await {
                     break;
                 }
                 if walk.held_up(&error) {
