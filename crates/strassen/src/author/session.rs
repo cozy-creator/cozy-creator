@@ -2082,7 +2082,8 @@ impl AuthorSession {
     /// model's other steps once its own are there.
     fn keep_loaded_weights(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> AuthorResult<()> {
         let bytes = self.backend.bytes_beside_weights(graph, plan, self.largest_lm_step_bytes)?;
-        if self.backend.weights_stay_once_idle_tensors_left(bytes) {
+        self.backend.idle_tensors_make_way(bytes);
+        if self.backend.weights_stay_beside(bytes) {
             return Ok(());
         }
         self.lacked_room_bytes = Some(bytes);
