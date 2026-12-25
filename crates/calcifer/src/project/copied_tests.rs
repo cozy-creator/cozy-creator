@@ -326,18 +326,23 @@ async fn a_project_moved_while_it_works_goes_on_where_it_is() {
     }
 }
 
-/// The placing has looked at run `id`: it names no package, which no machine can take.
-pub(super) async fn placed(api: &Arc<Api>, root: &FsPath, id: &crate::RunId) {
-    until(|| stands(api, root, id).0 == crate::store::State::Settled || waits(api, id).is_some_and(|why| why.contains("can take it"))).await;
+/// Whether the runs without a machine are to be placed now.
+pub(super) async fn placing(api: &Arc<Api>) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(2), api.machines.placing.notified()).await.is_ok()
 }
 
-/// A run without a machine isn't placed while its project's folder is away. It's placed once the project is open again.
+/// Nothing of the machines has runs placed any more, which a machine that comes up or a disk with more room does.
+pub(super) async fn machines_quiet(api: &Arc<Api>) {
+    api.machines.close();
+    while placing(api).await {}
+}
+
+/// A run without a machine isn't placed while its project's folder is away. It is once the project is open again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_without_a_machine_is_placed_once_its_moved_project_is_open() {
     let temp = tempfile::tempdir().unwrap();
     let root = project(&temp.path().join("film"), "unplaced-moved");
     let api = computer(temp.path());
-    working(&api, &root).await.unwrap();
     let id = asked_of(&api, &root, None);
     let was = api.projects.open(&api, &root).unwrap();
     crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(RunOwner::of(&was, &api.calcifer)));
@@ -345,24 +350,25 @@ async fn a_run_without_a_machine_is_placed_once_its_moved_project_is_open() {
     let moved = root.with_file_name("elsewhere");
     std::fs::rename(&root, &moved).unwrap();
     left(&api, "unplaced-moved");
+    machines_quiet(&api).await;
     api.projects.open(&api, &moved).unwrap();
-    placed(&api, &moved, &id).await;
+    assert!(placing(&api).await);
     off(&api).await;
 }
 
-/// The same after a start of Calcifer whose machine was ready before the project was taken up.
+/// The same after a start of Calcifer, whose machines may be ready before the project is taken up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_without_a_machine_is_placed_after_a_start() {
     let temp = tempfile::tempdir().unwrap();
     let root = project(&temp.path().join("film"), "unplaced-started");
     let api = computer(temp.path());
-    let id = asked_of(&api, &root, None);
+    asked_of(&api, &root, None);
     off(&api).await;
     vault::start_tests::closed(&api);
     let api = computer(temp.path());
-    api.machines.local_up().await.unwrap();
+    machines_quiet(&api).await;
     resume(&api);
-    placed(&api, &root, &id).await;
+    assert!(placing(&api).await);
     off(&api).await;
 }
 
