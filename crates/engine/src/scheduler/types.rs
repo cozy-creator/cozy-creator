@@ -279,12 +279,6 @@ pub struct JobSpec {
     /// Optional total denoising step count for yield/expansion gating (`cr-497`).
     #[serde(default)]
     pub total_steps: Option<u64>,
-    /// Optional override for warm (VRAM/shared-host) expand attach latency in ms.
-    #[serde(default)]
-    pub est_attach_warm_ms: Option<u64>,
-    /// Optional override for cold expand attach latency in ms.
-    #[serde(default)]
-    pub est_attach_cold_ms: Option<u64>,
 }
 impl Default for JobSpec {
     fn default() -> Self {
@@ -312,8 +306,6 @@ impl Default for JobSpec {
             concurrency: api::ConcurrencyMode::Exclusive,
             yieldable: true,
             total_steps: None,
-            est_attach_warm_ms: None,
-            est_attach_cold_ms: None,
         }
     }
 }
@@ -352,6 +344,9 @@ pub struct PausedJob {
     pub last_step_ms: Option<u64>,
     #[serde(default)]
     pub last_width: u32,
+    /// Set when it paused to get more GPUs: when its last step ended, and the GPUs it had.
+    #[serde(default)]
+    pub grows_from: Option<(Tick, Vec<PhysicalGpuId>)>,
 }
 
 /// Pure input events processed by [`super::Core::apply`].
