@@ -2615,6 +2615,50 @@ mod tests {
     /// 3. Extreme floor caps where even `FullDoubleBuffered + QuantActScratch` cannot fit must
     ///    still succeed without inflating `min_floor_bytes`.
     #[test]
+    fn query_and_key_norms_with_a_weight_for_each_head_stay_out_of_the_attention() {
+        use crate::author::net::{MemoryWeightResolver, Net};
+        use crate::exec::graph::AttentionMask;
+        // As many of each as leaves the merge's four outputs apart in memory, which it asks for.
+        const HEADS: usize = 8;
+        const KV_HEADS: usize = 4;
+        const DIM: usize = 64;
+        let half = |rows: usize, heads: usize| TensorDesc::contiguous(vec![1, rows, heads, DIM], DType::Bf16);
+        let one = |dtype: DType| TensorDesc::contiguous(vec![1], dtype);
+        let inputs = [
+            ("q", half(1, HEADS)), ("k", half(1, KV_HEADS)), ("v", half(1, KV_HEADS)), ("k_kept", half(128, KV_HEADS)), ("v_kept", half(128, KV_HEADS)),
+            ("kept", one(DType::I64)), ("asked", one(DType::I64)), ("all", one(DType::I32)), ("pos", one(DType::I32)),
+        ];
+        let one_token = |for_q: usize, for_k: usize| {
+            let mut known = MemoryWeightResolver::new();
+            known.insert_shaped("llm", "q.weight", [for_q], WeightEncoding::Bf16).unwrap();
+            known.insert_shaped("llm", "k.weight", [for_k], WeightEncoding::Bf16).unwrap();
+            let graph = Net::record_multi_with_slot("llm", &inputs, &known, |n, x| {
+                let q = n.rms_norm_with_weight("q", "q.weight", &[for_q], x[0], 1e-6, false)?;
+                let k = n.rms_norm_with_weight("k", "k.weight", &[for_k], x[1], 1e-6, false)?;
+                let (q, k) = (n.rope_pos_sections(q, x[8], DIM, false, 1e4, [0; 4])?, n.rope_pos_sections(k, x[8], DIM, false, 1e4, [0; 4])?);
+                let out = n.kv_attention(
+                    "attn", q, Some(k), Some(x[2]), Some(x[3]), Some(x[4]), Some(x[5]), x[6], Some(x[7]), Some(x[8]), true, HEADS, KV_HEADS, DIM,
+                    AttentionMask::Causal, None, None, None, 0, None,
+                )?;
+                Ok(vec![out])
+            })
+            .unwrap();
+            let plan = compile_cuda_plan(&graph);
+            verify_schedule(&graph, &plan).unwrap();
+            (graph, plan)
+        };
+        let merged = |plan: &crate::exec::planner::CompiledPlan| plan.segment_opts[0].plan.decode_fusions.parallel_qk_attn.len();
+        let (_, shared) = one_token(DIM, DIM);
+        assert_eq!(merged(&shared), 1);
+        for (for_q, for_k) in [(HEADS * DIM, DIM), (DIM, KV_HEADS * DIM)] {
+            let (graph, mut by_head) = one_token(for_q, for_k);
+            assert_eq!(merged(&by_head), 0);
+            by_head.segment_opts = shared.segment_opts.clone();
+            assert!(matches!(verify_schedule(&graph, &by_head), Err(CheckError::InvalidScheduleOpt { .. })));
+        }
+    }
+
+    #[test]
     fn partial_resident_pin_reserves_quant_act_scratch_and_preserves_pass_b_across_caps() {
         const MIB: u64 = 1024 * 1024;
         const NUM_BLOCKS: usize = 6;

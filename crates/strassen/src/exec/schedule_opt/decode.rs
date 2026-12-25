@@ -4659,8 +4659,8 @@ pub(super) fn plan_analyzed_fusions(
             else {
                 continue;
             };
-            if !matches!(n_qn.op, OpKind::RmsNorm { .. })
-                || !matches!(n_kn.op, OpKind::RmsNorm { .. })
+            if !matches!(n_qn.op, OpKind::RmsNorm { streams: 1, .. })
+                || !matches!(n_kn.op, OpKind::RmsNorm { streams: 1, .. })
             {
                 continue;
             }

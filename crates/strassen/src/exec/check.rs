@@ -3489,8 +3489,8 @@ fn verify_decode_fusions(
         let (n_kr, _, _, _, _, _) = compute_at(fa.op_kr, &sub)?;
         let (n_attn, _, _, _, _, _) = compute_at(fa.op_attn, &sub)?;
         let (n_o, k_o, _, _, _, _) = compute_at(fa.op_o, &sub)?;
-        if !matches!(n_qn.op, OpKind::RmsNorm { .. })
-            || !matches!(n_kn.op, OpKind::RmsNorm { .. })
+        if !matches!(n_qn.op, OpKind::RmsNorm { streams: 1, .. })
+            || !matches!(n_kn.op, OpKind::RmsNorm { streams: 1, .. })
             || !matches!(n_qr.op, OpKind::RopePos { .. })
             || !matches!(n_kr.op, OpKind::RopePos { .. })
             || !matches!(
@@ -3757,7 +3757,7 @@ fn verify_decode_fusions(
             if !matches!(
                 ns.op,
                 OpKind::Slice { .. }
-                    | OpKind::RmsNorm { .. }
+                    | OpKind::RmsNorm { streams: 1, .. }
                     | OpKind::Elementwise(
                         ElementwiseOp::Scale(_)
                             | ElementwiseOp::Silu
@@ -3892,7 +3892,7 @@ fn verify_decode_fusions(
             return Err(err(sub, "op_emb is not Embedding".to_owned()));
         }
         let (n_fn, _, _, outs_fn, _, _) = compute_at(chain.op_first_norm, sub)?;
-        if !matches!(n_fn.op, OpKind::RmsNorm { .. })
+        if !matches!(n_fn.op, OpKind::RmsNorm { streams: 1, .. })
             || outs_fn[0].0 != chain.first_norm_out_val
             || chain.steps.is_empty()
         {
@@ -3930,7 +3930,7 @@ fn verify_decode_fusions(
                 &n_sub.op,
                 OpKind::Linear { out_features, bias: None, .. } if *out_features == chain.hidden_dim
             ) || !matches!(n_add.op, OpKind::Elementwise(ElementwiseOp::Add))
-                || !matches!(n_norm.op, OpKind::RmsNorm { .. })
+                || !matches!(n_norm.op, OpKind::RmsNorm { streams: 1, .. })
             {
                 return Err(err(&step_sub, "step op kinds/dims mismatch".to_owned()));
             }
@@ -3994,8 +3994,8 @@ fn verify_decode_fusions(
             }
         }
         let (n_norm, _, _, _, _, _) = compute_at(ar.op_norm, &sub)?;
-        if !matches!(n_norm.op, OpKind::RmsNorm { .. }) {
-            return Err(err(&sub, "op_norm is not RmsNorm".to_owned()));
+        if !matches!(n_norm.op, OpKind::RmsNorm { streams: 1, .. }) {
+            return Err(err(&sub, "op_norm is not RmsNorm with one weight for all rows".to_owned()));
         }
         claim_skip(ar.op_norm, &sub)?;
         let _ = check_slice_in_backing(
@@ -4091,8 +4091,8 @@ fn verify_decode_fusions(
         let (n_kn, _, ins_kn, outs_kn, _, _) = compute_at(pqk.op_kn, &sub)?;
         let (n_qr, _, _, outs_qr, _, _) = compute_at(pqk.op_qr, &sub)?;
         let (n_kr, _, _, outs_kr, _, _) = compute_at(pqk.op_kr, &sub)?;
-        if !matches!(n_qn.op, OpKind::RmsNorm { .. })
-            || !matches!(n_kn.op, OpKind::RmsNorm { .. })
+        if !matches!(n_qn.op, OpKind::RmsNorm { streams: 1, .. })
+            || !matches!(n_kn.op, OpKind::RmsNorm { streams: 1, .. })
             || !matches!(n_qr.op, OpKind::RopePos { .. })
             || !matches!(n_kr.op, OpKind::RopePos { .. })
             || !(pqk.op_qn < pqk.op_qr && pqk.op_qr < op_attn)

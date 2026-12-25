@@ -2349,8 +2349,8 @@ impl OpKind {
     /// Whether this op supports token/spatial activation striping without altering semantics.
     pub const fn is_stripeable(&self) -> bool {
         match self {
-            Self::RmsNorm { .. }
-            | Self::LayerNorm { .. }
+            Self::RmsNorm { streams, .. } => *streams == 1,
+            Self::LayerNorm { .. }
             | Self::Linear { .. }
             | Self::RoPE { .. }
             | Self::QkNormRope { .. }
