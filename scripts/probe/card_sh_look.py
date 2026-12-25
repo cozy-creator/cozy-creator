@@ -1,5 +1,5 @@
 """card.py without a card, to try it: the package that only says words stands for the model. `damaged_runs` may name a run with #5660's build."""
-import os; os.environ["ONLY"] = "chat"
+import os, threading; os.environ["ONLY"] = "chat"
 from lib import *
 exec((HERE / "words_chat.py").read_text().split("from playwright.sync_api")[0].split("from lib import *")[1].split("class Reader")[0])
 exec("from playwright.sync_api import sync_playwright\n" + "def installed" + (HERE / "records_shared.py").read_text().split("def installed")[1].split("def most")[0])
