@@ -187,7 +187,7 @@ impl Walk {
     /// `turn` then keeps, when all of it doesn't fit. `input` is its call of `package`'s function, whose question is its field `prompt`.
     /// `refused`: its model said it's too long, sent with that summary.
     pub(super) async fn fitted(&self, asking: &Asking<'_>, package: &Package, prompt: &str, input: &Map<String, Value>, refused: Option<(Room, Option<chat::Summed>)>, turn: &mut Turn, view: View) -> Result<View, Error> {
-        let Asking { key, name, doc, i, .. } = *asking;
+        let Asking { name, doc, i, .. } = *asking;
         let Some(after) = turn.after.clone() else { return Ok(view) };
         let made = &doc.assets[i].made;
         let tool = package.maker()?.map(|maker| maker.target()).unwrap_or_default();
