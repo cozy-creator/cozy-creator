@@ -37,6 +37,7 @@ struct Look<'a> {
     #[serde(default, borrow)]
     aliases: Vec<&'a str>,
     approved: Option<&'a str>,
+    description: Option<&'a str>,
     #[serde(borrow)]
     takes: Vec<Take<'a>>,
 }
@@ -107,9 +108,11 @@ impl Asset {
         }
         let selected = self.select_look(mention.part)?;
         for hash in [&selected.face, &selected.body] {
-            if !lock.files.get(hash).is_some_and(|file| {
-                (file.here || file.stays()) && file.media() == Some("image")
-            }) {
+            if !lock
+                .files
+                .get(hash)
+                .is_some_and(|file| (file.here || file.stays()) && file.media() == Some("image"))
+            {
                 return Err("an approved sheet is missing or is not a project image");
             }
         }
@@ -166,12 +169,15 @@ impl Asset {
         if matches.next().is_some() {
             return Err("the approved take ID is ambiguous");
         }
+        if take.face == take.body {
+            return Err("a Character needs separate face and body sheets");
+        }
         Ok(Selected {
             look: look.id,
             take: id,
             face: image(take.face)?,
             body: image(take.body)?,
-            description: description(take.description)?,
+            description: description(look.description.or(take.description))?,
         })
     }
 }

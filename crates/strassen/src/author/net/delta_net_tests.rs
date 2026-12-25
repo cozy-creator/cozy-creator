@@ -3,7 +3,8 @@ use crate::DType;
 use crate::author::{AuthorError, BiasMode, MemoryWeightResolver, Net};
 use crate::exec::{
     CompiledPlan, ElementwiseOp, ExecTarget, F32DecodeSlot, F32GdnLayerPlan, HardwareBudget,
-    OpGraph, TensorDesc, WeightEncoding, planner::compile_plan_ladder_prepared, verify_schedule,
+    OpGraph, TensorDesc, ValId, WeightEncoding, planner::compile_plan_ladder_prepared,
+    verify_schedule,
 };
 
 const HIDDEN: usize = 512;
@@ -126,6 +127,9 @@ fn planned(layer: Layer, copies: bool) -> (OpGraph, CompiledPlan) {
         Ok(vec![out, state])
     })
     .unwrap();
+    // Read and written where a language model keeps them.
+    let kept = [graph.inputs[1], graph.inputs[4]];
+    let graph = graph.with_in_place(kept.into_iter().collect());
     let budget = HardwareBudget {
         usable_vram_bytes: 512 * 1024 * 1024,
         vram_cap_bytes: None,
@@ -159,33 +163,36 @@ fn in_f32(plan: &CompiledPlan) -> &F32GdnLayerPlan {
 }
 
 #[test]
-fn a_projection_in_a_sibling_launch_is_not_kept_in_f32() {
-    // Of another encoding, the second projection can't join the first one's launch.
-    let (_, alone) = planned(Layer::Two(WeightEncoding::GgmlQ8_0), false);
-    let fused = &alone.segment_opts[0].plan.decode_fusions;
-    assert!(fused.fused_sibling_linear.is_empty());
-    let layer = in_f32(&alone);
-    assert_eq!(layer.out_gate.gate, ElementwiseOp::Sigmoid);
+fn projections_read_in_slices_each_have_a_launch_of_their_own() {
+    // Read where they lie, the slices have the launch write to the value's own place, not to the
+    // scratch that a joined launch fills.
+    for layer in [
+        Layer::Two(WeightEncoding::GgmlQ8_0),
+        Layer::Two(WeightEncoding::GgmlQ4K),
+        Layer::BetaFirst,
+    ] {
+        let (_, plan) = planned(layer, false);
+        let fused = &plan.segment_opts[0].plan.decode_fusions;
+        assert!(fused.fused_sibling_linear.is_empty());
+        assert_eq!(in_f32(&plan).out_gate.gate, ElementwiseOp::Sigmoid);
+    }
+}
 
-    // Keeping the launch of both in F32 all the same would leave beta and alpha unwritten.
-    let (graph, mut joined) = planned(Layer::Two(WeightEncoding::GgmlQ4K), false);
-    let why = refused(&graph, &mut joined, layer);
-    assert!(why.contains("kept in F32 but has no slot"), "{why}");
-
-    // Second in that launch, the projection has none of its own.
-    let (graph, mut second) = planned(Layer::BetaFirst, false);
-    let mut layer = layer.clone();
-    let launch = &second.segment_opts[0]
-        .plan
-        .decode_fusions
-        .fused_sibling_linear[&layer.op_sib];
-    let wide = &launch.members[1];
-    layer.op_sib = wide.op_idx;
-    let mut slots = layer.f32_val_slots.iter_mut();
-    let slot = slots.find(|(_, slot)| *slot == F32DecodeSlot::Lin(0));
-    slot.expect("the projection's own").0 = wide.out_val;
-    let why = refused(&graph, &mut second, &layer);
+#[test]
+fn a_projection_kept_in_f32_without_a_launch_or_a_place_is_refused() {
+    // One launch for four projections; `change` gets the second one.
+    let refusal = |change: fn(&mut F32GdnLayerPlan, usize, ValId)| {
+        let (graph, mut plan) = planned(Layer::Four, false);
+        let fused = &mut plan.segment_opts[0].plan.decode_fusions;
+        let layer = fused.f32_gdn_layers.values_mut().next().unwrap();
+        let second = &fused.fused_sibling_linear[&layer.op_sib].members[1];
+        change(layer, second.op_idx, second.out_val);
+        verify_schedule(&graph, &plan).unwrap_err().to_string()
+    };
+    let why = refusal(|layer, op, _| layer.op_sib = op);
     assert!(why.contains("another launch"), "{why}");
+    let why = refusal(|layer, _, out| layer.f32_val_slots.retain(|&(v, _)| v != out));
+    assert!(why.contains("kept in F32 but has no slot"), "{why}");
 }
 
 #[test]

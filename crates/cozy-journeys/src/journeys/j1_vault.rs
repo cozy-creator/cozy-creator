@@ -30,9 +30,9 @@ summary = "Answers its request"
 name = "echo"
 accelerator = false
 [functions.request]
-fields = [{ name = "input", type = "string", required = true }]
+fields = [{ name = "input", type = "str", wire = "required" }]
 [functions.result]
-fields = [{ name = "input", type = "string" }]
+fields = [{ name = "input", type = "str" }]
 "#;
 
 /// Without securefs's configuration nothing opens a project, and securefs never flushes it (cl-1531). The kernel says whether it has

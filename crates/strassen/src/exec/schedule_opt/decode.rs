@@ -22,7 +22,7 @@ use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp, SlotRef};
 
-use super::{ScheduleAnalysis, ScheduleOptPlan, ranges_overlap};
+use super::{ScheduleAnalysis, ScheduleOptPlan, overwrites_unread, ranges_overlap};
 
 /// Estimated `FullResident` optional decode scratch capacities derived purely from `(graph, schedule)`.
 ///
@@ -320,6 +320,12 @@ pub struct FusedAddRmsNormPlan {
     /// True when `weight` is F32 and runtime execution requires a bit-exact pinned `bf16_norm`
     /// mirror (otherwise this planned fusion cleanly deactivates so exact F32 math runs).
     pub requires_bf16_norm_mirror: bool,
+}
+
+/// Whether the merged convolution still reads `raw` once it has begun to write its result: up to 32
+/// rows it takes `raw` in one piece first, F32 values straight from their place.
+pub(in crate::exec) fn reads_raw_while_writing(rows: usize, dtype: DType) -> bool {
+    rows > 32 || dtype == DType::F32
 }
 
 /// Planner-verified Pass F_SSM_CONV: `Concat(hist, raw) + Permute + Conv2d(K=4) + Permute + Silu`.
@@ -734,34 +740,22 @@ fn decode_scratch<'a>(
                         kernel_id,
                         "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
                     ) {
-                        if rows <= GGML_MMVQ_MAX_BATCH_SIZE {
-                            let q8_need = ((rows as u64)
-                                .saturating_mul(GgmlType::q8_1_row_bytes(*in_features) as u64))
-                            .next_multiple_of(256);
-                            max_quant = max_quant.max(q8_need);
-                            let f32_need = ((rows as u64)
-                                .saturating_mul(*out_features as u64)
-                                .saturating_mul(4))
-                            .next_multiple_of(256);
-                            max_fused = max_fused.max(f32_need);
-                        } else {
+                        let q8_row = GgmlType::q8_1_row_bytes(*in_features) as u64;
+                        let q8_need = (rows as u64).saturating_mul(q8_row).next_multiple_of(256);
+                        max_quant = max_quant.max(q8_need);
+                        if rows > GGML_MMVQ_MAX_BATCH_SIZE {
                             let padded_m = rows.next_multiple_of(128).max(rows + 32);
-                            let q8_est = ((padded_m as u64)
-                                .saturating_mul(GgmlType::q8_1_row_bytes(*in_features) as u64))
-                            .next_multiple_of(256);
+                            let q8_est =
+                                (padded_m as u64).saturating_mul(q8_row).next_multiple_of(256);
                             if q8_est <= 64 * 1024 * 1024 {
                                 max_quant = max_quant.max(q8_est);
                             }
                         }
-                        let q8_need = ((rows as u64)
-                            .saturating_mul(GgmlType::q8_1_row_bytes(*in_features) as u64))
-                        .next_multiple_of(256);
-                        max_quant = max_quant.max(q8_need);
-                        let f32_need = ((rows as u64)
-                            .saturating_mul(*out_features as u64)
-                            .saturating_mul(4))
-                        .next_multiple_of(256);
-                        max_fused = max_fused.max(f32_need);
+                        // Only the linears of a one-token step are merged to write there.
+                        if rows == 1 {
+                            let f32_need = (*out_features as u64 * 4).next_multiple_of(256);
+                            max_fused = max_fused.max(f32_need);
+                        }
                     }
                     if rows == 1
                         && bias.is_none()
@@ -2094,6 +2088,13 @@ pub(super) fn plan_analyzed_fusions(
             let raw_sl = base.alias_slice.get(&raw_val).copied().unwrap_or(raw_sl_raw);
             let raw_sib_owner = sib_owner_of_origin.get(&origin_of(raw_val)).copied();
             let op_sl_idx = op_slice_next_opt.map(|(i, _)| i);
+            let raw_read_late = reads_raw_while_writing(seq_len, rd.dtype);
+            // The merged step writes the next history at `op_silu`, so its place has to be its own by then.
+            if op_sl_idx.is_some_and(|op_sl| op_sl > op_silu)
+                || raw_read_late && hist_out_slice.is_some_and(|next| overwrites_unread(next, raw_sl, false))
+            {
+                continue;
+            }
             let mut internal_ops: Vec<usize> = vec![op_cat, op_perm_in, op_conv];
             internal_ops.extend_from_slice(&r_before_pi);
             internal_ops.extend_from_slice(&r_before_cast_in);
@@ -2122,7 +2123,8 @@ pub(super) fn plan_analyzed_fusions(
             let mut requires_direct_inputs: Vec<ValId> = Vec::new();
             let mut depends_on_sibling_op: Option<usize> = None;
             let mut span_ok = true;
-            for mid in op_cat..op_silu {
+            let raw_until = op_silu + usize::from(raw_read_late);
+            for mid in op_cat..raw_until {
                 if internal_ops.contains(&mid) || base.skip_ops.contains(&mid) {
                     continue;
                 }
@@ -2252,7 +2254,8 @@ pub(super) fn plan_analyzed_fusions(
                 let mut req_dir: Option<ValId> = None;
                 let mut dep_sib: Option<usize> = None;
                 let mut safe = true;
-                for mid in (cand + 1)..anchor_op {
+                let until = anchor_op + usize::from(alpha_dtype == DType::F32);
+                for mid in (cand + 1)..until {
                     if base.skip_ops.contains(&mid) || ignored_ops.contains(&mid) {
                         continue;
                     }
@@ -2532,7 +2535,8 @@ pub(super) fn plan_analyzed_fusions(
                     let mut depends_on_sibling_ops: Vec<usize> = Vec::new();
                     let mut requires_direct_inputs: Vec<ValId> = Vec::new();
                     let mut alpha_ok = true;
-                    for mid in (op_add + 1)..idx {
+                    let until = idx + usize::from(ad.dtype == DType::F32);
+                    for mid in (op_add + 1)..until {
                         if decay_internal.contains(&mid) || base.skip_ops.contains(&mid) {
                             continue;
                         }

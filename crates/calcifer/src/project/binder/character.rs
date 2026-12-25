@@ -4,10 +4,12 @@ use super::{
     Binder, HashMap, PromptBindState, PromptToken, graph, json, name_key, render_tokenized_prompt,
 };
 
+use api::canonical_prompt::six_section;
+
 pub(super) struct Subject {
     asset: usize,
     face: String,
-    body: Option<String>,
+    body: String,
     description: String,
 }
 
@@ -58,9 +60,7 @@ impl Binder<'_> {
             Ok(key)
         };
         let face = add("face", &take.face, &take.description)?;
-        let body = (take.face != take.body)
-            .then(|| add("body", &take.body, ""))
-            .transpose()?;
+        let body = add("body", &take.body, "")?;
         let subject = Subject {
             asset: j,
             face,
@@ -89,9 +89,8 @@ impl PromptBindState {
             for subject in &mut self.characters {
                 let name = if key == subject.face {
                     &mut subject.face
-                } else if let Some(name) = subject.body.as_mut().filter(|name| key == name.as_str())
-                {
-                    name
+                } else if key == subject.body {
+                    &mut subject.body
                 } else {
                     continue;
                 };
@@ -100,11 +99,11 @@ impl PromptBindState {
                 break;
             }
         }
-        // Ref2VA limits in minimax-h3/src/ref2va.rs. A silent truncation here
-        // could turn one person's definition into a reference to somebody else.
-        if picture > 9 || self.references.len() > 12 {
-            return Err("the selected Looks exceed the six-section picture or media budget");
-        }
+        six_section::check_budget(
+            self.references
+                .iter()
+                .map(|r| r["type"].as_str().unwrap_or("")),
+        )?;
         let mut names: std::collections::HashSet<_> = (1..=self.characters.len())
             .map(|n| format!("subject {n}"))
             .collect();
@@ -127,122 +126,51 @@ impl PromptBindState {
         renders_description: bool,
     ) -> String {
         let mut definitions = vec![];
-        let mut retention = vec![];
-        let mut groups = vec![];
         for (i, subject) in self.characters.iter().enumerate() {
             let n = i + 1;
             let name = if six_section {
-                format!("<Subject {n}>")
+                six_section::subject(n)
             } else {
                 format!("Character {n}")
             };
             labels.insert(subject.token(), name.clone());
-            if six_section {
-                retention.push(format!(
-                    "{name}: fully_preserved - keep this person's appearance."
-                ));
-            }
-            let face = &labels[&subject.face];
-            let body = subject.body.as_ref().map(|key| labels[key].as_str());
-            if renders_description {
-                definitions.push(format!("{name}: {}", subject.description));
-                continue;
-            }
-            let mut line = match body {
-                Some(body) => format!(
-                    "{name} is one person with the face from {face} and the build and clothes from {body}."
-                ),
-                None => format!("{name} is the person in {face}."),
+            let mut line = if renders_description {
+                format!("{name}:")
+            } else {
+                format!(
+                    "{name} is one person. Use the facial features from {} and the build and clothing from {}. Show the person once, without the sheet layout.",
+                    labels[&subject.face], labels[&subject.body]
+                )
             };
             if !subject.description.is_empty() {
                 line.push(' ');
                 line.push_str(&subject.description);
             }
-            groups.push((face.clone(), body.map(str::to_owned)));
             definitions.push(line);
         }
         let mut text = render_tokenized_prompt(segments, &labels);
         if let Some(original) = original {
+            // Keep a rewrite only if it preserves all approved bindings.
             if six_section {
-                // The model appends each sheet's saved description to its
-                // definition unless the rewriter already included it.
-                if keeps_groups(&text, &groups) {
-                    return text;
+                let groups = self
+                    .characters
+                    .iter()
+                    .map(|s| (labels[&s.face].as_str(), labels[&s.body].as_str()))
+                    .collect::<Vec<_>>();
+                if six_section::keeps_groups(&text, &groups) {
+                    return six_section::render(&text, &definitions);
                 }
-                self.said.push(
-                    "The rewrite lost a Character grouping. Using the original prompt.".into(),
-                );
-                text = render_tokenized_prompt(original, &labels);
-            } else if self
-                .characters
-                .iter()
-                .all(|subject| text.contains(&subject.description))
-            {
+            } else if definitions.iter().all(|line| text.contains(line)) {
                 return text;
             }
+            self.said
+                .push("The rewrite lost a Character grouping. Using the original prompt.".into());
+            text = render_tokenized_prompt(original, &labels);
         }
-        let defs = definitions.join("\n");
-        if !six_section {
-            return format!("{defs}\n{text}");
-        }
-        let text = text.trim();
-        let rest = if let Some(body) = text.strip_prefix("subject_definitions:") {
-            format!("\n{}", body.trim_start())
-        } else if [
-            "summary:",
-            "retention_analysis:",
-            "detailed_description:",
-            "integrated_multimodal_description:",
-        ]
-        .iter()
-        .any(|h| text.starts_with(h))
-        {
-            format!("\n\n{text}")
+        if six_section {
+            six_section::render(&text, &definitions)
         } else {
-            let keep = retention.join("\n");
-            let shot = if text.starts_with("[Shot ") {
-                ""
-            } else {
-                "[Shot 1] "
-            };
-            format!(
-                "\n\nsummary:\n{text}\n\nretention_analysis:\n{keep}\n\ndetailed_description:\n{shot}{text}"
-            )
-        };
-        format!("subject_definitions:\n{defs}{rest}")
+            format!("{}\n{text}", definitions.join("\n"))
+        }
     }
-}
-
-/// The six-section formatter accepts a definition led by a subject label.
-/// Each actor's views must occur on one line, and that line must be theirs alone.
-fn keeps_groups(text: &str, groups: &[(String, Option<String>)]) -> bool {
-    let Some((_, section)) = text.split_once("subject_definitions:") else {
-        return false;
-    };
-    let Some((defs, _)) = section.split_once("summary:") else {
-        return false;
-    };
-    let mut claimed = std::collections::HashSet::new();
-    groups.iter().all(|(face, body)| {
-        let mut lines = defs.lines().filter(|line| {
-            line.contains(face) || body.as_ref().is_some_and(|label| line.contains(label))
-        });
-        let Some(line) = lines.next() else {
-            return false;
-        };
-        // Two separate lines can still collapse distinct actors by reusing
-        // the same subject name. Match the renderer's case and separator folds.
-        let Some((label, _)) = line
-            .trim_start_matches([' ', '\t', '-', '*'])
-            .strip_prefix('<')
-            .and_then(|s| s.split_once('>'))
-        else {
-            return false;
-        };
-        lines.next().is_none()
-            && !label.trim().is_empty()
-            && claimed.insert(name_key(label))
-            && line.contains(face)
-            && body.as_ref().is_none_or(|label| line.contains(label))
-    })
 }

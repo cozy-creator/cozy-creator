@@ -1618,6 +1618,25 @@ impl HostAuthorSession {
                     vec![single]
                 } else if let Ok(coll) = serde_json::from_value::<Images>(outcome.value.clone()) {
                     coll.0
+                } else if let Some(record) = outcome.value.as_object()
+                    && let Some(desc) = registry.describe(package, entrypoint)
+                    && desc.output_schema["kind"] == "record"
+                    && let Some(fields) = desc.output_schema["fields"].as_array()
+                {
+                    // Only declared Image fields convey an artifact. An arbitrary
+                    // JSON object with image-shaped metadata remains plain JSON.
+                    let mut images = Vec::new();
+                    for field in fields.iter().filter(|f| f["schema"]["asset"] == "image") {
+                        let name = field["name"].as_str().ok_or_else(|| {
+                            ModelError::Execution("image output is missing its field name".into())
+                        })?;
+                        let image = record.get(name)
+                            .and_then(|v| serde_json::from_value::<Image>(v.clone()).ok())
+                            .ok_or_else(|| ModelError::Execution(format!("missing image output {name:?}")))?;
+                        outcome.meta.named_image_outputs.push(name.to_owned());
+                        images.push(image);
+                    }
+                    images
                 } else {
                     serde_json::from_value::<Vec<Image>>(outcome.value.clone()).unwrap_or_default()
                 };
