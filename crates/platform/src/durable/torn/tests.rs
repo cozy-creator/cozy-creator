@@ -733,10 +733,15 @@ fn it_opens_only_as_a_save_left_it() {
         let (was, blocks) = (Was::of(&from), (end(&writer) - 1) / BLOCK + 1);
         let many = 1 + below(blocks.min(12));
         let first = [blocks - many, below(blocks - many + 1)][below(2) as usize];
+        // All in a row, or only some of them.
+        let some = below(2) == 0;
+        let blocks: Vec<_> = (first..first + many)
+            .filter(|_| !some || below(2) == 0)
+            .collect();
         was.put(&to);
         tear(&to, first);
         for (_, torn) in TORN.lock().unwrap().values_mut() {
-            torn.extend((first..first + many).map(|block| (block, ALWAYS)));
+            torn.extend(blocks.iter().map(|block| (*block, ALWAYS)));
         }
         let Ok(database) = try_open(&to) else {
             was.is(&to);
@@ -752,6 +757,92 @@ fn it_opens_only_as_a_save_left_it() {
     }
     let all = opened.iter().chain(&refused).all(|many| *many > 0);
     assert!(all, "{opened:?}, {refused:?}");
+}
+
+/// A page whose header is torn, and behind it the save's last one: that is no copy of it. Whichever two blocks can't be read any more, and
+/// if only the first of them, where a save ends with a block and so only once: the project opens as a save left it, or stays shut.
+#[test]
+fn a_page_behind_a_torn_one_passes_for_no_copy_of_it() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("to.db");
+    let (mut opened, mut whole) = (0, 0);
+    // The 340th page of a log ends with a block.
+    for before in [1, 2, 3, 4, 169] {
+        let from = dir.path().join(format!("{before}.db"));
+        let writer = create_as(&from, true);
+        let tables =
+            "CREATE TABLE one(n INTEGER PRIMARY KEY); CREATE TABLE two(n INTEGER PRIMARY KEY)";
+        writer.execute_batch(tables).unwrap();
+        copy_all(&writer, "TRUNCATE").unwrap();
+        for n in 1..=before {
+            writer.execute("INSERT INTO one VALUES (?1)", [n]).unwrap();
+        }
+        let begin = end(&writer);
+        assert_eq!(begin, 32 + 2 * PAGE * before as u64);
+        let both = "BEGIN; INSERT INTO one VALUES (1000); INSERT INTO two VALUES (1000); COMMIT";
+        writer.execute_batch(both).unwrap();
+        // All of it is in the database.
+        copy_all(&writer, "PASSIVE").unwrap();
+        let end = end(&writer);
+        assert_eq!(end.is_multiple_of(BLOCK), before == 169);
+        let was = Was::of(&from);
+        let first = if before == 169 { begin / BLOCK - 1 } else { 0 };
+        let blocks = first..(end - 1) / BLOCK + 1;
+        for (one, other) in blocks
+            .clone()
+            .flat_map(|one| (one..blocks.end).map(move |other| (one, other)))
+        {
+            was.put(&to);
+            tear(&to, one);
+            for (_, torn) in TORN.lock().unwrap().values_mut() {
+                torn.insert(other, ALWAYS);
+            }
+            let Ok(database) = try_open(&to) else {
+                was.is(&to);
+                continue;
+            };
+            assert_eq!(found(&database).unwrap(), 0);
+            let ask = "SELECT (SELECT COUNT(*) FROM one), (SELECT COUNT(*) FROM two)";
+            let there: (i64, i64) = database
+                .query_row(ask, [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            let what = format!("blocks {one} and {other} after {before} saves: {there:?}");
+            assert!(
+                there == (before + 1, 1) || there.1 == 0 && there.0 <= before,
+                "{what}"
+            );
+            (opened, whole) = (opened + 1, whole + i32::from(there.1 == 1));
+        }
+    }
+    assert!(whole > 0 && opened >= whole, "{whole} of {opened}");
+}
+
+/// A save's last page is torn where its header is, and its copy behind it isn't: nothing of the save is lost.
+#[test]
+fn a_last_page_is_found_again_in_its_copy() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_as(&from, true);
+    let mut found_again = 0;
+    for n in 1..=20 {
+        save(&writer, n);
+        let copy = end(&writer) - PAGE;
+        let block = (copy - PAGE) / BLOCK;
+        // Of a last page's copy whose header is torn too nothing is left to go by.
+        if (block + 1) * BLOCK > copy {
+            continue;
+        }
+        let was = Was::of(&from);
+        was.put(&to);
+        tear(&to, block);
+        // The page before it may lose its end in that block.
+        if let Ok(database) = try_open(&to) {
+            found_again += i64::from(found(&database).unwrap() == n);
+        }
+    }
+    assert!(found_again > 0);
 }
 
 /// A read that fails for a moment, or for as long as the disk doesn't answer, costs nothing: only a block that the disk has, and the
