@@ -283,6 +283,12 @@ impl Exact {
         sys::kill(&self.handle, &self.birth).map_err(Error::os("kill a process"))
     }
 
+    /// Stops it where it is, or lets it go on.
+    #[cfg(target_os = "linux")]
+    pub fn pause(&self, paused: bool) -> Result<()> {
+        sys::pause(&self.handle, paused).map_err(Error::os("pause a process"))
+    }
+
     pub fn ended(&self) -> bool {
         matches!(sys::wait(&self.handle, Some(Duration::ZERO)), Ok(true))
     }
@@ -407,6 +413,13 @@ pub fn become_subreaper() -> Result<()> {
 /// exec); Windows answers `Unsupported`.
 pub fn die_with_parent(parent: u32) -> Result<bool> {
     sys::die_with_parent(parent)
+}
+
+/// The program `command` starts is told to end (SIGTERM) once this process has (Linux). Linux goes by the thread that starts it, so
+/// this is for the main one, which lasts as long as its process and must start it too; any other gets an error.
+#[cfg(target_os = "linux")]
+pub fn end_with_this_process(command: &mut Command) -> Result<()> {
+    sys::end_with_this_process(command).map_err(Error::os("have a program end with this process"))
 }
 
 /// Descriptors a process hands itself across an exec (Unix): the slots [`hand_on_exec`] fills

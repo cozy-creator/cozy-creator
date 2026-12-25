@@ -896,6 +896,7 @@ mod tests {
             idle_timeout_s: 900,
             next: vec![],
             holding: String::new(),
+            held_by: String::new(),
             kept: vec![],
         };
         assert!(super::is_unlockable(&status(true, "locked")));

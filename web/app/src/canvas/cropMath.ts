@@ -12,6 +12,11 @@ export interface CropRect {
   y: number
   w: number
   h: number
+  /**
+   * When `true` on an outpaint frame, keeps original image pixels strictly untouched inside the
+   * frame (pure outpainting). Omitted or `false` allows editing across the expanded canvas.
+   */
+  preserve_interior?: boolean
 }
 
 export type CropHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w"
@@ -440,7 +445,26 @@ export function parseEditFrame(value: unknown, maxSpan = 8): CropRect | null {
   const ox = Math.min(x + w, 1) - Math.max(x, 0)
   const oy = Math.min(y + h, 1) - Math.max(y, 0)
   if (ox <= 1e-6 || oy <= 1e-6) return null
-  return { x, y, w, h }
+  const rect: CropRect = { x, y, w, h }
+  if (typeof obj.preserve_interior === "boolean" && isOutpaintRect(rect)) {
+    rect.preserve_interior = obj.preserve_interior
+  }
+  return rect
+}
+
+/**
+ * Resolves the initial `Lock interior` state when opening Dual-Box framing:
+ * - Reopening an already-saved outpaint frame restores its saved lock state (omitted means unlocked).
+ * - Fresh framing or reopening a pure crop uses the workflow's `defaultPreserveInterior`.
+ */
+export function resolveInitialPreserveInterior(
+  initialRect: CropRect | null | undefined,
+  defaultPreserveInterior = false,
+): boolean {
+  if (initialRect && isOutpaintRect(initialRect)) {
+    return Boolean(initialRect.preserve_interior)
+  }
+  return Boolean(defaultPreserveInterior)
 }
 
 /**
