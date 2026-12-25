@@ -1008,7 +1008,6 @@ pub(super) fn check_kernel_file_header(path: &Path, name: &str) -> Result<(), St
 #[allow(clippy::too_many_arguments)]
 pub(super) fn provision_cuda_runtime<CH>(
     target: &str,
-    backend: &GpuBackend,
     pins: &KernelPinsReport,
     force: bool,
     download_url_override: Option<&str>,
@@ -1292,12 +1291,8 @@ fn megabytes(done: u64, total: u64) -> String {
 }
 
 /// Why NVIDIA's libraries are downloaded.
-fn why_runtime(missing: &[String]) -> String {
-    match missing {
-        [] => "there are newer ones".into(),
-        [one] => format!("{one} is missing here"),
-        [one, rest @ ..] => format!("{one} and {} more are missing here", rest.len()),
-    }
+fn why_runtime(missing: &[String]) -> &'static str {
+    if missing.is_empty() { "there are newer ones" } else { "they aren't here yet" }
 }
 
 /// Entrypoint called during Engine boot after GPU discovery (both local machines and remote rentals).
@@ -1455,7 +1450,6 @@ pub(crate) fn ensure_on_boot(
         };
         match provision_cuda_runtime(
             release::TARGET,
-            &backend,
             &pins,
             replace_runtime,
             download_url_override,
@@ -1484,8 +1478,7 @@ pub(crate) fn ensure_on_boot(
             Err(err) => {
                 tracing::warn!(
                     target: crate::config::MACHINE,
-                    "CUDA runtime provisioning skipped (offline or unavailable), {}: {err}",
-                    why_runtime(&initial.missing_runtime_items)
+                    "NVIDIA's libraries aren't here and can't be downloaded: {err}"
                 );
             }
         }
@@ -1652,7 +1645,6 @@ fn provision_local_blocking(
     // Track 2: CUDA runtime libraries from the pinned `cuda-runtime` bundle.
     let runtime_installed = provision_cuda_runtime(
         release::TARGET,
-        &backend,
         &pins,
         replace_runtime,
         download_url_override,
@@ -2301,7 +2293,6 @@ mod tests {
         let run = |pins: &KernelPinsReport, force: bool, transport: &MockTransport| {
             provision_cuda_runtime(
                 target,
-                &backend,
                 pins,
                 force,
                 None,
@@ -2329,7 +2320,6 @@ mod tests {
         refused.set_blob(url, bundle.clone());
         let err = provision_cuda_runtime(
             target,
-            &backend,
             &pins,
             false,
             None,
@@ -2498,9 +2488,8 @@ mod tests {
             moved: &|done, total| first.call_once(|| println!("first {done} of {total}")),
         };
         let staging = staging_parent(&Home::under(&dir), &pins);
-        let backend = GpuBackend::Cuda(vec!["sm89".into()]);
         tidy_cuda_runtimes(&dirs, target, None);
-        provision_cuda_runtime(target, &backend, &pins, false, None, true, &dirs, &staging, &transport, |_, _| Ok(())).unwrap();
+        provision_cuda_runtime(target, &pins, false, None, true, &dirs, &staging, &transport, |_, _| Ok(())).unwrap();
     }
 
     /// One version's own folder under `home`, with the packages all of them share.
@@ -2522,7 +2511,7 @@ mod tests {
         tidy_cuda_runtimes(dirs, target, Some(&pins.pins[0].sha256));
         move_flat_cuda_runtime(dirs, target, Some(&pins.pins[0].sha256), true);
         let staging = dirs.lib_dir.with_file_name("staging");
-        provision_cuda_runtime(target, &GpuBackend::Cuda(vec![]), &pins, force, None, false, dirs, &staging, transport, |_, _| Ok(())).unwrap();
+        provision_cuda_runtime(target, &pins, force, None, false, dirs, &staging, transport, |_, _| Ok(())).unwrap();
         pins
     }
 
