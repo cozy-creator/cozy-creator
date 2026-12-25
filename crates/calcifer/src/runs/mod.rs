@@ -441,7 +441,7 @@ async fn request_inner(
             }
             if let Some(project) = project.filter(|_| !submitted.replay) {
                 // What Calcifer holds is in this computer's store.
-                let uploads = crate::project::private_upload_root(api,&project.to_string_lossy()).ok().flatten().map(|root|root.join(".vault-uploads"));
+                let uploads = crate::project::private_upload_root(api,&project.to_string_lossy()).ok().map(|(_,root)|root.join(".vault-uploads"));
                 if let Some(uploads) = uploads {
                     // Even if this request is canceled, the queued worker owns
                     // the lease until its retention work has finished.

@@ -349,7 +349,7 @@ pub(crate) fn register(
                 "close the previous private execution scope before replacing it",
             ));
         }
-        all.insert(
+        let was = all.insert(
             project.clone(),
             Arc::new(Verified {
                 descriptor: descriptor.clone(),
@@ -363,8 +363,19 @@ pub(crate) fn register(
                 unfinished: Mutex::default(),
             }),
         );
+        drop(all);
+        if let Some(was) = was {
+            // On the same drive, its records in the new place are these.
+            if let Some(records) = was.records.get() { records.leave(); }
+            closes(was);
+        }
         return Ok(true);
     }
+}
+
+/// Closes what a project had open in a folder it isn't in any more, on a thread of its own: that drive may never answer.
+fn closes(scope: Arc<Verified>) {
+    let _ = std::thread::Builder::new().name("project-closes".into()).spawn(move || drop(scope));
 }
 
 /// Resolve a verified current mount for a current or retained historical descriptor.
@@ -585,6 +596,7 @@ pub(crate) fn forget(project_id: &str, looked: &Looked) -> bool {
     drop(all);
     if let Some(scope) = gone {
         forget_births(&scope.descriptor.view_root);
+        closes(scope);
     }
     true
 }
@@ -942,6 +954,22 @@ mod tests {
         assert!(!writes(), "it goes on");
         last_ended(turn(&storage.project_id).unwrap());
         assert!(writes());
+    }
+
+    /// A project is moved with a run going, and what it had open where it was never closes: its records are kept where it is now.
+    #[test]
+    fn a_moved_projects_records_are_kept_where_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = opened_in(dir.path());
+        records(&storage).unwrap().keep().unwrap();
+        let _open = VERIFIED.lock().unwrap().get(&storage.project_id).cloned();
+        let now = storage.view_root.with_file_name("now");
+        fs::rename(&storage.view_root, &now).unwrap();
+        let moved = LocalPrivateStorage { view_root: now.clone(), ..storage };
+        let marker = LocalPrivateMarker { format_version: 1, storage: moved.clone(), token: "2".repeat(64) };
+        fs::write(now.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        register(&moved, &marker.token, "actor").unwrap();
+        records(&moved).unwrap().keep().unwrap();
     }
 
     /// A project's folder goes right after it was found there: nothing a run makes in it brings it back.
