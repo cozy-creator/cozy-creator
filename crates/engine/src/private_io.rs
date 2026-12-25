@@ -484,9 +484,9 @@ pub(crate) fn opens_anew(engine: &Engine, project_id: &str) {
 /// Whether `actor` opened the project here with this very proof and only its folder can't say so any more: its marker can't be read.
 pub(crate) fn unreadable(descriptor: &LocalPrivateStorage, token: &str, actor: &str) -> bool {
     let opened = VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
-    // It may never answer, so the list is free by now.
+    // It may never answer, so the list is free by now. Not let in is unread too.
     opened.is_some_and(|scope| scope.descriptor == *descriptor && scope.actor == actor && scope.token_hash == digest(token))
-        && fs::read(descriptor.view_root.join(LOCAL_PRIVATE_MARKER)).is_err()
+        && asking(Asked::Marker, &descriptor.view_root, || fs::read(descriptor.view_root.join(LOCAL_PRIVATE_MARKER))).is_err()
 }
 
 /// The project has no unfinished run here any more (`Journal::rested`).

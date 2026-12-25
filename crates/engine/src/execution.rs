@@ -4559,7 +4559,7 @@ impl Engine {
         self.flush_journal();
         let scope = self.current_vault_scope();
         let canceled: Vec<RunKey> = self.cancels.lock().unwrap().keys().filter(|key| key.scope == scope).cloned().collect();
-        // One whose end is kept is canceled as that is written (`ended_as`).
+        // One whose end is kept is canceled as that is written (`write_ends`).
         for key in canceled.iter().filter(|key| !self.owns_key(key) && !self.unwritten_ends.lock().unwrap().contains_key(key)) {
             self.write_cancel(key);
         }
@@ -4628,6 +4628,11 @@ impl Engine {
                 continue;
             }
             let written = record.and_then(|record| match record.state {
+                // As `ended_as` does for one that had started.
+                State::Queued if self.write_cancel(&key).is_some() => {
+                    self.unwritten_ends.lock().unwrap().remove(&key);
+                    Ok(true)
+                }
                 State::Queued => self.write_preparation_end(&key.id, outcome).map(|record| { self.ended(&record); true }),
                 // One stuck in the kernel runs nothing again (`settle`).
                 _ if all_ended(&processes) || platform::contain::all_stuck(&processes) => self.finish(&key.id, outcome).map(|_| {
@@ -5553,8 +5558,8 @@ pub(crate) mod tests {
         let storage = project_open(&project, &was, 1);
         let [runs, ended] = ["runs", "ended"].map(|id| goes_in(&engine, id, &storage));
         let accepted = |id: &str| engine.accept_runs("actor", vec![accepted_in(id, &storage)], true).unwrap().remove(0).unwrap().0.id;
-        let (prepares, uploads, waits) = (accepted("prepares"), accepted("uploads"), waits_in(&engine, "waits", &storage));
-        let (preparation, upload) = (engine.stoppable(&prepares), engine.stoppable(&uploads));
+        let (prepares, prepared, uploads, waits) = (accepted("prepares"), accepted("prepared"), accepted("uploads"), waits_in(&engine, "waits", &storage));
+        let [preparation, stopped, upload] = [&prepares, &prepared, &uploads].map(|id| engine.stoppable(id));
         assert!(upload.commit());
         let stops = [&runs, &ended].map(|id| engine.run_stop(id));
 
@@ -5564,11 +5569,12 @@ pub(crate) mod tests {
         assert_eq!(cancel("actor", "uploads").unwrap_err().kind(), io::ErrorKind::ResourceBusy);
         assert!(!stops[0].is_cancelled() && !upload.stop.is_cancelled());
         assert_eq!(cancel("actor", "runs").unwrap(), (runs.clone(), State::Starting));
-        for id in ["ended", "prepares", "waits"] {
+        for id in ["ended", "prepares", "prepared", "waits"] {
             cancel("actor", id).unwrap();
         }
-        assert!(stops.iter().all(|stop| stop.is_cancelled()) && preparation.stop.is_cancelled());
+        assert!(stops.iter().chain([&preparation.stop, &stopped.stop]).all(|stop| stop.is_cancelled()));
         ends_unwritten(&engine, &ended);
+        engine.end_preparation(&prepared, failed()).unwrap_err();
 
         fs::rename(&now, &was).unwrap();
         ends(&engine, &runs);
@@ -5576,7 +5582,7 @@ pub(crate) mod tests {
         assert!(!engine.dispatch_managed(&waits, 0, |_, _| Ok(())).unwrap(), "it doesn't start");
         is_found(&engine, &storage);
         engine.reconcile().unwrap();
-        for id in [&runs, &prepares, &waits, &ended] {
+        for id in [&runs, &prepares, &prepared, &waits, &ended] {
             let run = engine.get(id).unwrap();
             assert_eq!((run.state, run.cancel_actor.as_deref()), (State::Canceled, Some("actor")), "{id}");
         }
