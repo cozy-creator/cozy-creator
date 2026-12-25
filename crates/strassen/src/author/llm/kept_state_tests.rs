@@ -856,9 +856,8 @@ fn a_draft_head_without_room_pushes_no_weights_out() {
         let mut session = session_with(Arc::clone(&engine), &store);
         let (drafted, _) = ask(&mut session, None, &long, DraftPolicy::Auto);
         assert!(drafted.usage.drafted > 0);
-        // What one of them needs, and what `prepare` wants free beside that on a GPU.
-        let spare = if session.target().is_cuda { 2 << 30 } else { 0 };
-        let one = session.peak_plan_vram_bytes() + HEAVY_BYTES / 4 + spare;
+        // What one of them needs.
+        let one = session.peak_plan_vram_bytes() + HEAVY_BYTES / 4;
 
         for policies in [[(DraftPolicy::Auto, 0), (FORCED, 1)], [(FORCED, 1), (DraftPolicy::Auto, 0)]] {
             let mut session = session_with(Arc::clone(&engine), &store);

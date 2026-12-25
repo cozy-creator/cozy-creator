@@ -46,8 +46,8 @@ pub(super) struct PinnedEntry<V> {
     last_read: u64,
 }
 
-/// Pinned resident weights of the current plan; `prepare` evicts every key the next plan does
-/// not name, so nothing outlives the plan reservation that sized it (#5331).
+/// Pinned resident weights. Those of earlier plans stay while the next one fits beside them, or, without
+/// `retain_pinned_within_budget`, leave with their plan (#5331).
 pub(super) struct PinnedWeightCache<V> {
     entries: BTreeMap<WeightKey, PinnedEntry<V>>,
     total_bytes: u64,
@@ -373,9 +373,9 @@ mod tests {
     use crate::author::{MemoryWeightResolver, Net};
     use crate::exec::cuda_backend::LiveExecBackend;
     use crate::exec::executor::{ExecBackend, ExecError, OomStepDownRunner, execute_plan};
-    use crate::exec::graph::{DType, GraphBuilder, PrecisionReq, TensorDesc, WeightEncoding, WeightRef};
+    use crate::exec::graph::{DType, GraphBuilder, OpGraph, PrecisionReq, TensorDesc, ValId, WeightEncoding, WeightRef};
     use crate::exec::kernels::ExecTarget;
-    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+    use crate::exec::planner::{HardwareBudget, PlanLadder, compile_plan_ladder};
     use crate::engine::{Engine, GraphSlotTable};
     use std::sync::Arc;
 
@@ -432,37 +432,39 @@ mod tests {
         assert_eq!(cache.idle_victims(u64::MAX, |key| key.1 == "k"), BTreeSet::from([wkey("cold"), wkey("v")]));
     }
 
+    /// Three layers with a weight of `width` squared each, called `name`.0 to `name`.2, their plans and an input.
+    fn three_layers(name: &str, width: usize) -> (OpGraph, PlanLadder, BTreeMap<ValId, Vec<u8>>) {
+        let mut gb = GraphBuilder::new();
+        let mut x = gb.input("x", TensorDesc::contiguous([4, width], DType::F32));
+        for b in 0..3 {
+            let block = gb.block_enter(format!("block {b}"));
+            let w = WeightRef::new("model", format!("{name}.{b}"), 4 * (width * width) as u64, WeightEncoding::F32);
+            x = gb.linear(format!("linear {b}"), x, width, width, w, None, PrecisionReq::exact_dense());
+            gb.block_exit(block);
+        }
+        gb.mark_output(x);
+        let g = gb.finish().unwrap();
+        let b = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap();
+        let inputs = BTreeMap::from([(g.inputs[0], vec![0u8; 16 * width])]);
+        (g, ladder, inputs)
+    }
+
     #[test]
     fn a_step_that_lacks_memory_gives_back_unread_weights_and_keeps_its_own() {
-        let model = |name: &str| {
-            let mut gb = GraphBuilder::new();
-            let mut x = gb.input("x", TensorDesc::contiguous([4, 16], DType::F32));
-            for b in 0..3 {
-                let block = gb.block_enter(format!("block {b}"));
-                let w = WeightRef::new("model", format!("{name}.{b}"), 1024, WeightEncoding::F32);
-                x = gb.linear(format!("linear {b}"), x, 16, 16, w, None, PrecisionReq::exact_dense());
-                gb.block_exit(block);
-            }
-            gb.mark_output(x);
-            let g = gb.finish().unwrap();
-            let b = HardwareBudget {
-                usable_vram_bytes: 64 << 20,
-                vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
-                steps: 1,
-                block_compute_ms_hint: 1.0,
-            };
-            let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap();
-            let inputs = BTreeMap::from([(g.inputs[0], vec![0u8; 256])]);
-            (g, ladder, inputs)
-        };
         let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
         be.set_retain_pinned_within_budget(true);
         for (name, b) in ["a", "b"].into_iter().flat_map(|name| (0..3).map(move |b| (name, b))) {
             be.insert_weight_f32("model", format!("{name}.{b}"), &vec![1.0; 256]);
         }
-        let (ga, la, ia) = model("a");
-        let (gb, lb, ib) = model("b");
+        let (ga, la, ia) = three_layers("a", 16);
+        let (gb, lb, ib) = three_layers("b", 16);
         OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
         // An error names one allocation. Room is made for all weights that the plan still has to load.
         let (whole, none) = (&lb.plans[0], BTreeSet::new());
@@ -495,6 +497,39 @@ mod tests {
         assert_eq!(receipt.step_downs, 1);
         assert_eq!(be.resident_pinned_weight_count(), lb.plans[1].resident_weights(&gb).count());
         assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
+    }
+
+    #[test]
+    fn only_the_weights_unread_longest_leave_and_only_as_many_as_lack_room() {
+        // As large as two pages, so that the planner rounds nothing up.
+        const WEIGHT: u64 = 4 << 20;
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        be.set_retain_pinned_within_budget(true);
+        let steps = ["a", "b", "c"].map(|name| {
+            for b in 0..3 {
+                be.insert_weight_f32("model", format!("{name}.{b}"), &vec![0.001; 1 << 20]);
+            }
+            let (graph, mut ladder, inputs) = three_layers(name, 1 << 10);
+            (graph, ladder.plans.remove(0), inputs)
+        });
+        let state = be.import_tensor(TensorDesc::contiguous([1, 1 << 20], DType::F32), &vec![0; WEIGHT as usize]).unwrap();
+        // Beside the arena and what a chat keeps there is room for eight of the nine weights.
+        be.config.oom_limit_bytes = Some(steps[0].1.arena.total_arena_bytes + 9 * WEIGHT);
+        let mut run = |be: &mut LiveExecBackend, i: usize| {
+            let (graph, plan, inputs) = &steps[i];
+            execute_plan(graph, plan, be, inputs).unwrap();
+            be.stats().pinned_bytes_uploaded_last_run
+        };
+        assert_eq!([0, 1, 2].map(|i| run(&mut be, i)), [3 * WEIGHT; 3]);
+        assert_eq!(be.stats().pinned_weights_evicted_total, 1);
+        // `a` was unread longest, so it is what lacks one; then `b` is, and so on.
+        assert_eq!([1, 2, 1, 2].map(|i| run(&mut be, i)), [0; 4]);
+        assert_eq!([0, 1, 2, 0].map(|i| run(&mut be, i)), [WEIGHT; 4]);
+        // Two that take turns.
+        be.config.oom_limit_bytes = Some(steps[0].1.arena.total_arena_bytes + 6 * WEIGHT);
+        run(&mut be, 1);
+        assert_eq!([0, 1, 0, 1].map(|i| run(&mut be, i)), [WEIGHT; 4]);
+        be.release_tensor(&state).unwrap();
     }
 
     #[test]

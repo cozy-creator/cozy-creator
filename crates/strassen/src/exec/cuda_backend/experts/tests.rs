@@ -203,6 +203,19 @@ fn the_experts_in_ram_are_counted_until_the_model_goes() {
     assert_eq!(counted(), before);
 }
 
+/// Fails if the pages of weights that left still count: each step would push out more of them.
+#[test]
+fn weights_that_left_the_card_are_not_counted() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("weights_that_left_the_card_are_not_counted") else { return };
+    let (store, mut seed) = (mixture(), 41);
+    let mut be = backend(&engine, &store, true);
+    run(&mut be, &graph(&store, 1), &input(1, &mut seed)).unwrap();
+    let before = be.uncounted_bytes();
+    assert!(be.evict_pinned_to_free_bytes(u64::MAX) > 0);
+    assert!(be.uncounted_bytes() <= before);
+}
+
 /// Fails if the readers' threads don't know the call's flag.
 #[test]
 fn reading_the_experts_stops_with_the_call() {

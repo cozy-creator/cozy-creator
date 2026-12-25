@@ -830,7 +830,9 @@ impl AuthorSession {
                     let _ = engine.flush_pending_persistent_vram();
                     let free_now = self.query_free_vram_bytes().unwrap_or(0);
                     let needed_now = peak.saturating_sub(resident).saturating_sub(free_now);
-                    let evict_target = shortfall.max(needed_now);
+                    // The parent's scratch and arenas have just left.
+                    let still_short = shortfall.saturating_sub(arena.saturating_add(non_arena_scratch));
+                    let evict_target = still_short.max(needed_now);
                     if evict_target < parent.backend.resident_pinned_bytes() {
                         let partial_freed = parent.evict_pinned_to_free_bytes(evict_target);
                         let _ = engine.flush_pending_persistent_vram();
