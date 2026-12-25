@@ -1456,26 +1456,11 @@ fn try_prepare_h3_kv_cache_geometry(
     })
 }
 
-/// From RAM, one layer of the cache is read while the next is on its way.
-const KV_STAGING_SLOTS: usize = 2;
 /// Where blocks have to leave the card beside the cache, every step loads all of them again. That pays only for a long clip: with 14,919
 /// tokens (5 s) it cost more than it saved, with 43,143 (15 s) less. This lies between those two and isn't measured itself (cr-595).
 const KV_MIN_COND_TOKENS_IF_BLOCKS_LEAVE: usize = 32 * 1024;
 
-/// Where the cache of a clip of `tokens` lies that takes `cache` bytes, `layer` for each layer, and `beside` in a step, or `None` if there's
-/// better none. Whether there is one depends only on the clip and on how large card and RAM are, as it changes the video. Where it lies
-/// doesn't change it, so that depends on what is free now.
-fn h3_kv_cache_place(room: RoomBeside, tokens: usize, beside: u64, layer: u64, cache: u64) -> Option<KvResidencyPolicy> {
-    let blocks_stay = room.on_card >= beside + KV_STAGING_SLOTS as u64 * layer;
-    let from_ram = room.in_ram >= cache && (blocks_stay || tokens >= KV_MIN_COND_TOKENS_IF_BLOCKS_LEAVE);
-    let fits = room.on_card >= beside + cache;
-    if fits && (room.now >= beside + cache || !from_ram) {
-        return Some(KvResidencyPolicy::ForceVram);
-    }
-    from_ram.then_some(KvResidencyPolicy::ForceHost)
-}
-
-fn choose_h3_kv_cache_place(
+fn h3_kv_cache_place(
     req: &mut Request<'_>,
     cfg: &MinimaxH3Config,
     spec: &H3DitBlockSpec,
@@ -1484,10 +1469,13 @@ fn choose_h3_kv_cache_place(
 ) -> AuthorResult<Option<KvResidencyPolicy>> {
     let (h, layers) = (cfg.hidden_size as usize, cfg.num_layers);
     let values = 2 * geom.u_len as u64 * cfg.attn_inner_dim() as u64;
-    let layer = values * if dtype == KvStorageDType::Bf16 { 2 } else { 1 };
-    let cache = layers as u64 * layer;
-    // The clip's rows wait beside the steps, and the block at work has its K and V in BF16 as well, as they are read and as they are used.
-    let beside = 4 * values + (geom.full_len * h * 2) as u64;
+    let needs = KvCacheNeeds {
+        layers,
+        layer: values * if dtype == KvStorageDType::Bf16 { 2 } else { 1 },
+        // The clip's rows wait beside the steps, and the block at work has its K and V in BF16 as well, as they are read and as they are used.
+        beside: 4 * values + (geom.full_len * h * 2) as u64,
+        outweighs_loading: geom.u_len >= KV_MIN_COND_TOKENS_IF_BLOCKS_LEAVE,
+    };
     let rope = TensorDesc::contiguous([geom.full_len, cfg.rotary_dim() / 2], DType::F32);
     let inputs = [
         ("x", TensorDesc::contiguous([geom.full_len, h], DType::Bf16)),
@@ -1495,14 +1483,7 @@ fn choose_h3_kv_cache_place(
         ("cos", rope.clone()),
         ("sin", rope),
     ];
-    let room = req.room_beside(&inputs, beside + cache, |ops, v| forward_h3_dit_blocks(ops, cfg, spec, v[0], v[1], v[2], v[3]))?;
-    let place = h3_kv_cache_place(room, geom.u_len, beside, layer, cache);
-    let used = match place {
-        Some(KvResidencyPolicy::ForceVram) => "used, on the card",
-        Some(_) => "used, in RAM",
-        None => "not used: there's too little room for it",
-    };
-    tracing::info!(cache_mib = cache >> 20, ?room, "the clip's K/V cache is {used}");
+    let place = req.place_kv_cache(&inputs, needs, |ops, v| forward_h3_dit_blocks(ops, cfg, spec, v[0], v[1], v[2], v[3]))?;
     #[cfg(test)]
     tests::PLACE.set(place);
     Ok(place)
@@ -1923,7 +1904,7 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
         .with_policy(kv_policy)
         .with_disk_spill(true)
         .with_encrypt_disk(true)
-        .with_staging_slots(KV_STAGING_SLOTS);
+        .with_staging_slots(2);
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
 
     let (full_tv_spans, full_ta_spans) = collect_target_output_spans(&stage.pack_runs);
@@ -2485,7 +2466,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     };
     if (effective_vram == 0 || effective_vram > cond_opt.kv_min_vram_bytes)
         && let Some(kv_geom) = try_prepare_h3_kv_cache_geometry(cfg, plan, &stage, cond_opt, step_lo, step_hi, is_sp)
-        && let Some(place) = choose_h3_kv_cache_place(req, cfg, &whole_step, &kv_geom, cond_opt.kv_storage_dtype)?
+        && let Some(place) = h3_kv_cache_place(req, cfg, &whole_step, &kv_geom, cond_opt.kv_storage_dtype)?
     {
         let kv_policy = if cond_opt.kv_policy == KvResidencyPolicy::Auto { place } else { cond_opt.kv_policy };
         return denoise_h3_ref2va_with_kv_cache(
@@ -3722,26 +3703,6 @@ mod tests {
         }
         FULL_AT.set(None);
         Err(AuthorError::Exec(ExecError::OutOfMemory { location: "test".into(), requested_bytes: 1, available_bytes: 0 }))
-    }
-
-    #[test]
-    fn the_cache_lies_on_the_card_if_it_can_and_the_same_clip_always_has_one_or_never() {
-        use KvResidencyPolicy::{ForceHost, ForceVram};
-        // 50 layers of 2, and 10 for the step beside them.
-        let place = |on_card, now, in_ram| h3_kv_cache_place(RoomBeside { on_card, now, in_ram }, 15_000, 10, 2, 100);
-        assert_eq!(place(110, 110, 100), Some(ForceVram));
-        assert_eq!(place(110, 109, 100), Some(ForceHost), "another program holds some of the card");
-        assert_eq!(place(110, 0, 99), Some(ForceVram), "too little RAM: the card has to make room");
-        assert_eq!(place(109, 109, 100), Some(ForceHost));
-        assert_eq!(place(14, 0, 100), Some(ForceHost));
-        assert_eq!(place(109, 109, 99), None);
-        assert_eq!(place(13, 13, 100), None, "a block would have to leave the card");
-        let long = |on_card, in_ram| h3_kv_cache_place(RoomBeside { on_card, now: on_card, in_ram }, 43_000, 10, 2, 100);
-        assert_eq!((long(0, 100), long(0, 99)), (Some(ForceHost), None), "a long clip's cache is worth loading the blocks again");
-        for (on_card, in_ram) in [(110, 100), (110, 99), (109, 100), (109, 99), (14, 100), (13, 100)] {
-            let always = place(on_card, on_card, in_ram).is_some();
-            assert!((0..=on_card).all(|now| place(on_card, now, in_ram).is_some() == always), "{on_card}, {in_ram}");
-        }
     }
 
     fn tiny_dit_cfg_for_kv_tests() -> MinimaxH3Config {

@@ -36,7 +36,7 @@ use crate::author::child::{
 use crate::exec::GraphFingerprint;
 use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
 use crate::author::host_tensor::HostTensor;
-use crate::author::kv_cache::KvCache;
+use crate::author::kv_cache::{KvCache, KvCacheNeeds, KvResidencyPolicy};
 use crate::author::llm::{
     CachedPrefixEntry, Chat, DetokenizeOpts, FastGraphInput, GenerateOptions, Generating,
     LlmPrefixQuery, LlmRuntimeStats, LlmStatEvent, Lm, ModelState, Session, TextDelta, Tokens,
@@ -1297,7 +1297,7 @@ pub enum MemoryPhase {
     PreDenoise { rows: usize, ffn_dim: usize },
     /// Release finished ephemeral activation arenas while preserving warm pinned weights.
     ReleaseEphemera,
-    /// Preparing for (or retrying after typed OOM in) tiled VAE decode, or [`Request::room_beside`], with desired headroom.
+    /// Preparing for (or retrying after typed OOM in) tiled VAE decode, or [`Request::place_kv_cache`], with desired headroom.
     PreDecode {
         min_free_bytes: u64,
         aggressive: bool,
@@ -1315,7 +1315,7 @@ pub struct MemorySnapshot {
     pub ffn_row_stripes: usize,
 }
 
-/// The bytes there's room for beside a computation that has all its weights on the card ([`Request::room_beside`]).
+/// The bytes there's room for beside a computation that has all its weights on the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoomBeside {
     /// By the card's capacity: the same each time, and 0 if the computation alone is too large.
@@ -1355,7 +1355,8 @@ pub trait RequestHost {
         UlyssesRankConfig::single()
     }
     fn weight_resolver(&self) -> &dyn WeightResolver;
-    /// [`Request::room_beside`]. A host that knows no card has room for everything.
+    /// The room there is beside `graph` with all its weights on the card. If the card could have `wanted` bytes as well, models that nobody
+    /// uses at the moment leave for them, once. Nothing runs. A host that knows no card has room for everything.
     fn room_beside(&mut self, _graph: &OpGraph, _wanted: u64) -> AuthorResult<RoomBeside> {
         Ok(RoomBeside { on_card: u64::MAX, now: u64::MAX, in_ram: u64::MAX })
     }
@@ -3188,9 +3189,24 @@ impl<'r> Request<'r> {
         Pending::ready(res)
     }
 
-    /// The room there is beside `f`'s computation with all its weights on the card. If the card could have `wanted` bytes as well, models
-    /// that nobody uses at the moment leave for them, once. Nothing runs.
-    pub fn room_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], wanted: u64, f: F) -> AuthorResult<RoomBeside>
+    /// Where a cache goes that the steps `f` read: on the card if there's room for all of it now, otherwise in RAM, and `None` if it's better
+    /// to have none. The same model, inputs and machine always have one or never.
+    pub fn place_kv_cache<F>(&mut self, inputs: &[(&str, TensorDesc)], needs: KvCacheNeeds, f: F) -> AuthorResult<Option<KvResidencyPolicy>>
+    where
+        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Value<'g>>,
+    {
+        let room = self.room_beside(inputs, needs.beside + needs.all(), f)?;
+        let place = needs.place(room);
+        let used = match place {
+            Some(KvResidencyPolicy::ForceVram) => "used, on the card",
+            Some(_) => "used, in RAM",
+            None => "not used: there's too little room for it",
+        };
+        tracing::info!(?room, ?needs, "the K/V cache is {used}");
+        Ok(place)
+    }
+
+    fn room_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], wanted: u64, f: F) -> AuthorResult<RoomBeside>
     where
         F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Value<'g>>,
     {
