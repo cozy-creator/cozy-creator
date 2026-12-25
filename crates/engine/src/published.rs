@@ -210,6 +210,11 @@ pub(crate) struct Job {
     pub(crate) held: Mutex<Vec<tensorfs::store::Checkpoint>>,
 }
 impl Job {
+    /// What ends its waits: its run's stop, or `machine`'s for what is read ahead of a call, which has none.
+    fn ends<'a>(&'a self, machine: &'a Machine) -> &'a Stop {
+        self.stop.as_ref().unwrap_or(machine.ended())
+    }
+
     /// What ends a step of its build: its run's stop, or a run's install taking the line from a guess (`yields`), as one, with the
     /// wakes that tell it while they're held.
     pub(crate) fn stops(&self) -> Option<(Stop, Vec<crate::stop::OnCancel>)> {
@@ -512,7 +517,7 @@ impl Publisher {
             ));
         }
         let import = crate::activity::Import::new(&choice.source, &job.caller);
-        let made = self.make(ModelSource::Named(&choice.source), &choice.profiles, &choice.trained_on, providers, job.stop.as_ref(), &|stage, moved, total| {
+        let made = self.make(ModelSource::Named(&choice.source), &choice.profiles, &choice.trained_on, providers, job.ends(&self.machine), &|stage, moved, total| {
             import.moved(stage, moved, total);
             job.set(format!("{stage} for {path}"), moved, total)
         })?;
@@ -594,7 +599,7 @@ impl Publisher {
         profiles: &[String],
         trained_on: &str,
         providers: &Providers,
-        stop: Option<&Stop>,
+        stop: &Stop,
         progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Refused> {
         self.make(source, profiles, trained_on, providers, stop, progress)
@@ -603,7 +608,7 @@ impl Publisher {
 
     /// A provider source or a written file made into a local model (`make_source`), one maker per source.
     fn make(&self, source: ModelSource<'_>, profiles: &[String], trained_on: &str, providers: &Providers,
-        stop: Option<&Stop>, progress: &(dyn Fn(&str, u64, u64) + Sync),
+        stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
         let (source, written) = match source {
@@ -621,7 +626,7 @@ impl Publisher {
         let gate = self.making.lock().unwrap().entry(key.clone()).or_default().clone();
         let made = {
             let _one = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            make_source(&self.store, (source, written), profiles, trained_on, providers, stop.cloned(), progress)
+            make_source(&self.store, (source, written), profiles, trained_on, providers, stop, progress)
         };
         let mut making = self.making.lock().unwrap();
         if Arc::strong_count(&gate) == 2 {
@@ -905,7 +910,7 @@ impl Publisher {
         if named.tree.is_some() {
             return self.checkpoint(service, source, named, order);
         }
-        let (named, forward) = forward(source, named);
+        let (named, forward) = forward(source, named, self.machine.ended());
         let answer = if let Some(capability) = &source.capability {
             // An account's earlier read does not authorize this capability's frozen root set: what this one read is kept a while for it
             // alone, asked once however many plans want it at once (cl-1123: a list item's slots resolve while its code installs, and
@@ -1027,7 +1032,7 @@ impl Publisher {
         let held: Option<Held> = service.engine.read_journal(|j| j.named(&key)).map_err(io_failure)?
             .and_then(|(held, _)| serde_json::from_str(&held).ok());
         let reader = match &source.capability {
-            Some(capability) => capability.account(),
+            Some(capability) => capability.account(self.machine.ended()),
             None => Some(PUBLIC.to_string()),
         };
         let served = |held: &Held| source.capability.is_none() && held.readers.contains(PUBLIC);
@@ -1470,7 +1475,7 @@ impl Publisher {
         ))?;
         let catalog = || -> Result<Catalog, Failure> {
             let source = request.hub("a release")?;
-            Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
+            Catalog::new(source, self.machine.ended()).map_err(|e| ("catalog_read_failed", e.0))
         };
         let release = match request.release.is_empty() {
             true => newest_release(&catalog()?, org, name)
@@ -1609,25 +1614,24 @@ impl Publisher {
                 .map_err(io_failure)?;
             buf
         } else if !wasm.url.trim().is_empty() {
-            let mut buf = Vec::new();
-            let mut sink = |at: u64, chunk: &[u8]| -> Result<(), tensorfs::err::Refusal> {
-                if (at as usize).saturating_add(chunk.len()) > MAX_WASM_BYTES {
-                    return Err(tensorfs::err::Refusal {
-                        code: tensorfs::err::Code::SIZE_CAP,
-                        detail: "wasm artifact exceeds 32 MiB limit".into(),
-                    });
-                }
-                buf.truncate(at as usize);
-                buf.extend_from_slice(chunk);
-                Ok(())
-            };
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(io_failure)?;
-            rt.block_on(tensorfs::fetch::get_pinned_trusting(&wasm.url, None, &mut sink))
-                .map_err(|e| ("wasm_download_failed", format!("downloading {}: {e}", wasm.url)))?;
-            buf
+            let url = wasm.url.clone();
+            let download = self.machine.block(job.ends(&self.machine), async move {
+                let mut buf = Vec::new();
+                let mut sink = |at: u64, chunk: &[u8]| -> Result<(), tensorfs::err::Refusal> {
+                    if (at as usize).saturating_add(chunk.len()) > MAX_WASM_BYTES {
+                        return Err(tensorfs::err::Refusal {
+                            code: tensorfs::err::Code::SIZE_CAP,
+                            detail: "wasm artifact exceeds 32 MiB limit".into(),
+                        });
+                    }
+                    buf.truncate(at as usize);
+                    buf.extend_from_slice(chunk);
+                    Ok(())
+                };
+                tensorfs::fetch::get_pinned_trusting(&url, None, &mut sink).await?;
+                Ok(buf)
+            });
+            download.map_err(|e| ("wasm_download_failed", format!("downloading {}: {e}", wasm.url)))?
         } else {
             return Err((
                 "wasm_object_missing",
@@ -1908,7 +1912,7 @@ impl Publisher {
         let (org, name) = request.package.split_once('/').ok_or(("release_root_invalid", "Package name must be in `org/name` format.".to_string()))?;
         let catalog = || -> Result<Catalog, Failure> {
             let source = request.hub("a release")?;
-            Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
+            Catalog::new(source, self.machine.ended()).map_err(|e| ("catalog_read_failed", e.0))
         };
         let release = match request.release.is_empty() {
             true => newest_release(&catalog()?, org, name)
@@ -2113,7 +2117,7 @@ impl Publisher {
             // What it waits on shows: the Hub's grant of the run's reads, each attempt it doesn't answer (cl-1189), then the Hub's answer.
             let began = std::time::Instant::now();
             if let Some(capability) = &source.capability {
-                capability.granted(job.stop.as_ref(), &|said| job.stage(said));
+                capability.granted(job.ends(&self.machine), &|said| job.stage(said));
             }
             let granted = began.elapsed();
             job.stage(format!("resolving {}", named.shown()));
@@ -2197,6 +2201,10 @@ impl Publisher {
             })).collect();
             each.into_iter().map(|slot| slot.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
+        // No plan is made of reads its stop may have cut: a slot would be left out, or an older answer stand in (`forward`, `stays`).
+        if job.ends(&self.machine).is_cancelled() {
+            return Err(canceled());
+        }
         for (slot, bound) in slots.iter().zip(bound) {
             match bound {
                 Ok((grant, said, needs, imported)) => {
@@ -2284,8 +2292,8 @@ struct Granted {
 /// A named release as the newest of its series (xs-183): a model republished complete as a patch
 /// serves whatever names the old release, as cargo's `^` and PEP 440's `~=` read a version. The
 /// series is the release's prefix (`0.1` of `0.1.0`), and a prerelease is taken only for one. Its
-/// public releases are read at most once a minute; unread, the release stands.
-fn forward(source: &hub::Source, named: Named) -> (Named, Option<String>) {
+/// public releases are read at most once a minute; unread, the release stands. `stop` ends the read.
+fn forward(source: &hub::Source, named: Named, stop: &Stop) -> (Named, Option<String>) {
     static READ: Mutex<BTreeMap<(String, String), (Instant, Vec<String>)>> = Mutex::new(BTreeMap::new());
     let Some((org, name)) = named.model.split_once('/').filter(|_| !named.release.is_empty() && !named.model.starts_with("local/")) else {
         return (named, None);
@@ -2295,7 +2303,7 @@ fn forward(source: &hub::Source, named: Named) -> (Named, Option<String>) {
     let releases = match held {
         Some(releases) => releases,
         None => {
-            let card = hub::Catalog::new(source).ok().and_then(|catalog| catalog.model(org, name).ok());
+            let card = hub::Catalog::new(source, stop).ok().and_then(|catalog| catalog.model(org, name).ok());
             let Some(card) = card else { return (named, None) };
             let releases: Vec<String> = card.releases.into_iter().map(|r| r.version).collect();
             READ.lock().unwrap().insert(key, (Instant::now(), releases.clone()));
@@ -2417,14 +2425,14 @@ pub(crate) struct Made {
 }
 
 /// The providers as `providers`' tokens open them, until `stop`.
-fn provider_access(providers: &Providers, stop: Option<&Stop>) -> tensorfs_tools::import::Access {
+fn provider_access(providers: &Providers, stop: &Stop) -> tensorfs_tools::import::Access {
     let bearer = |token: &str| if token.is_empty() { String::new() } else { format!("bearer {token}") };
-    let (cancelled, cancel_notify) = stop.map(Stop::flag).unzip();
+    let (cancelled, cancel_notify) = stop.flag();
     tensorfs_tools::import::Access {
         huggingface_token: bearer(&providers.huggingface),
         civitai_token: bearer(&providers.civitai),
-        cancelled,
-        cancel_notify,
+        cancelled: Some(cancelled),
+        cancel_notify: Some(cancel_notify),
         ..Default::default()
     }
 }
@@ -2433,7 +2441,7 @@ fn provider_access(providers: &Providers, stop: Option<&Stop>) -> tensorfs_tools
 /// of who may have it, and a listing little: Civitai lists what it won't serve, and a URL isn't asked at all.
 pub(crate) fn served(source: &str, providers: &Providers, stop: &Stop) -> Result<(), Failure> {
     use tensorfs_tools::import::remote;
-    let access = provider_access(providers, Some(stop));
+    let access = provider_access(providers, stop);
     let read = || {
         let spec = remote::parse(source)?;
         if matches!(spec, remote::Spec::Local(_)) {
@@ -2461,10 +2469,14 @@ fn make_source(
     profiles: &[String],
     trained_on: &str,
     providers: &Providers,
-    cancellation: Option<Stop>,
+    stop: &Stop,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> Result<Made, Failure> {
-    let access = provider_access(providers, cancellation.as_ref());
+    let access = provider_access(providers, stop);
+    let failed = |e: Refusal| match stop.is_cancelled() {
+        true => canceled(),
+        false => refused("model_source_failed", e),
+    };
     let [converter] = match profiles {
         [] => [None],
         [one] => [Some(one.as_str())],
@@ -2472,7 +2484,7 @@ fn make_source(
     };
     let listed = tensorfs_tools::import::remote::parse(source)
         .and_then(|spec| tensorfs_tools::import::remote::list(&spec, &access))
-        .map_err(|e| refused("model_source_failed", e))?;
+        .map_err(failed)?;
     let pinned = written.unwrap_or(&listed.pinned);
     let tables = tensorfs_tools::import::tables_digest();
     let families = tensorfs_tools::family::families_digest();
@@ -2497,7 +2509,6 @@ fn make_source(
         crate::storage::transport(store, "import", tensorfs::fetch::shown(source), &format!("header={} reused", local.header.id()));
         return Ok(made(local.header));
     }
-    let stop = || cancellation.as_ref().is_some_and(Stop::is_cancelled);
     // What the import downloaded, for its transport line.
     let downloaded = std::sync::atomic::AtomicU64::new(0);
     let counted = |stage: &str, done: u64, total: u64| {
@@ -2520,10 +2531,7 @@ fn make_source(
     let started = Instant::now();
     let (header, files) = tensorfs_tools::import::into_store(store, &request, Some(&name)).map_err(|e| {
         crate::storage::transport(store, "import-failed", tensorfs::fetch::shown(source), &e.to_string());
-        match stop() {
-            true => canceled(),
-            false => refused("model_source_failed", e),
-        }
+        failed(e)
     })?;
     let closure = store.closure(&header).unwrap_or_default();
     let detail = format!(
@@ -3371,7 +3379,7 @@ fn apply_adapters(
         } else {
             // A provider-source LoRA (civitai://, hf://) is made here, normalized at ingest.
             let import = crate::activity::Import::new(&adapter.source, &job.caller);
-            let made = publisher.make(ModelSource::Named(&adapter.source), &adapter.profiles, "", providers, job.stop.as_ref(), &|stage, moved, total| {
+            let made = publisher.make(ModelSource::Named(&adapter.source), &adapter.profiles, "", providers, job.ends(&publisher.machine), &|stage, moved, total| {
                 import.moved(stage, moved, total);
                 job.set(format!("{stage} for an adapter of {}", grant.slot), moved, total)
             })?;
@@ -3382,7 +3390,7 @@ fn apply_adapters(
         };
         // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
         let strength = if adapter.strength.is_empty() {
-            match carded.zip(source).map(|(model, source)| release_strength(source, &model)) {
+            match carded.zip(source).map(|(model, source)| release_strength(source, &model, publisher.machine.ended())) {
                 Some(Ok(strength)) => strength.unwrap_or(1.0),
                 Some(Err(why)) => {
                     unread.push(format!("{name}: its release's strength wasn't read ({why}), so it ran at 1"));
@@ -3435,8 +3443,9 @@ fn apply_adapters(
 
 /// A LoRA's recommended strength, as its Hub card says (none: unread, or none set), kept 10 minutes: its owner can change it.
 /// A pull records no card (`held_models::Pulled`: model, release, lane, tree), so this is the one read of it. Ok(None): the card names
-/// none. A failed read is kept the same 10 minutes (Err: why), so a run in them asks the Hub once and its notes say why it ran at 1.
-fn release_strength(source: &hub::Source, model: &str) -> Result<Option<f64>, String> {
+/// none. A failed read is kept the same 10 minutes (Err: why), so a run in them asks the Hub once and its notes say why it ran at 1;
+/// one `stop` ended isn't.
+fn release_strength(source: &hub::Source, model: &str, stop: &Stop) -> Result<Option<f64>, String> {
     type Read = (Instant, Result<Option<f64>, String>);
     static READ: std::sync::LazyLock<Mutex<HashMap<String, Read>>> = std::sync::LazyLock::new(Default::default);
     let key = format!("{} {model}", source.origin);
@@ -3445,10 +3454,12 @@ fn release_strength(source: &hub::Source, model: &str) -> Result<Option<f64>, St
     }
     let read = (|| {
         let (org, name) = model.split_once('/').ok_or_else(|| format!("{model} names no org"))?;
-        let card = hub::Catalog::new(source).map_err(|e| e.0)?.model(org, name).map_err(|e| e.to_string())?;
+        let card = hub::Catalog::new(source, stop).map_err(|e| e.0)?.model(org, name).map_err(|e| e.to_string())?;
         Ok(card.model.strength.filter(|strength| strength.is_finite()))
     })();
-    READ.lock().unwrap().insert(key, (Instant::now(), read.clone()));
+    if !stop.is_cancelled() {
+        READ.lock().unwrap().insert(key, (Instant::now(), read.clone()));
+    }
     read
 }
 
@@ -4334,7 +4345,7 @@ mod tests {
             ca_der: None,
             capability: None,
         };
-        let catalog = Catalog::new(&source).expect("mock catalog");
+        let catalog = Catalog::new(&source, &crate::stop::Stop::default()).expect("mock catalog");
         let expected_rel = api::builtins::find("_/qwen3.5").unwrap().release;
 
         // 1. Live Hub returning `200 {"releases": []}` for built-in `_/qwen3.5` falls back cleanly

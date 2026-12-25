@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(asks(&any, Some("valen"), on(&["aresh"]), same), alone);
         assert_eq!(asks(&on(&["aresh"]), None, on(&["aresh"]), same), joined);
         assert_eq!(asks(&any, None, on(&["aresh"]), same), alone);
-        assert_eq!(asks(&any, Some("aresh"), Target { on: vec![On::New(None)], ..Target::default() }, same), alone);
+        assert_eq!(asks(&any, Some("aresh"), Target { on: vec![On::New("rtx-4090".into())], ..Target::default() }, same), alone);
         assert_eq!(asks(&on(&["aresh"]), Some("aresh"), Target { on: vec![On::Any], ..Target::default() }, same), joined);
         assert_eq!(asks(&any, Some("aresh"), any.clone(), &|ask| ask.takes[0].rewriter = Some("no-such".into())), alone);
 

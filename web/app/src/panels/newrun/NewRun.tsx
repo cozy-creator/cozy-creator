@@ -75,7 +75,6 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
   const [modelTerms, setModelTerms] = useState<Record<string, string>>({})
   const [loras, setLoras] = useState("")
   const [lane, setLane] = useState("")
-  const [gpus, setGpus] = useState("")
   const [switchNote, setSwitchNote] = useState("")
   const initialValues = useMemo(() => JSON.stringify(startInput ?? {}), [startInput])
   const hasUnsentInput =
@@ -85,8 +84,7 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
     JSON.stringify(values) !== initialValues ||
     Object.values(modelTerms).some((v) => v.trim() !== "") ||
     loras.trim() !== "" ||
-    lane.trim() !== "" ||
-    gpus.trim() !== ""
+    lane.trim() !== ""
   useReloadHold(hasUnsentInput)
 
   // What Run again brought that this release doesn't declare goes on being sent, and says so. `models` is what it chose, which `input` takes.
@@ -123,9 +121,8 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
       ...(terms.length ? { terms } : {}),
       ...(loraList.length ? { loras: loraList } : {}),
       ...(lane.trim() ? { lane: lane.trim() } : {}),
-      ...(Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
     }
-  }, [target, id, mode, values, text, modelTerms, loras, lane, gpus])
+  }, [target, id, mode, values, text, modelTerms, loras, lane])
 
   const done = ({ run, notes, replay }: Submitted) => {
     // One note for one run, whatever it has to say.
@@ -210,7 +207,7 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
         </>
       )}
       <details className="sect">
-        <summary>Models, precision and GPUs</summary>
+        <summary>Models and precision</summary>
         <div className="stack">
           {entry?.models?.map((slot) => {
             const param = slot.slot ?? slot.path?.split(".models.")[1] ?? slot.path ?? ""
@@ -235,10 +232,6 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
           <label>
             Precision
             <input className="field" spellCheck={false} placeholder="Best for the machine (the Hub picks)" value={lane} onChange={(event) => setLane(event.target.value)} />
-          </label>
-          <label>
-            GPUs
-            <input className="field" type="number" min={1} placeholder="As many as it can use" value={gpus} onChange={(event) => setGpus(event.target.value)} />
           </label>
         </div>
       </details>
@@ -309,7 +302,7 @@ export function NewRun() {
       )}
       <Failure error={askedError} lead={`Couldn't load run ${again}`} />
       {again && asked && !asked.request && <p className="warn">Cozy has no record of what run {again} was asked to do.</p>}
-      {again && asked?.request && <p className="muted">Copied from run {again}: its input, models and LoRAs. Its precision, GPUs and attention kernel aren't copied; set them below if you need to.</p>}
+      {again && asked?.request && <p className="muted">Copied from run {again}: its input, models and LoRAs. Its precision, GPUs and attention kernel aren't copied.</p>}
       {!picked && !again && <Picker onPick={setPicked} />}
       {local && picked && (
         <p className="muted">{picked} is a path on this computer, so it can only run from a terminal.</p>

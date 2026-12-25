@@ -36,13 +36,14 @@ export interface GlimpseFrame {
   readonly sha256?: string
 }
 
-/** What goes with one render: a pickup, its take's id, and optional new rental with agreed price. */
+/** What goes with one render: a pickup, its take's id, and optional new rental: its card, count and agreed price. */
 export interface Also {
   readonly characterLook?: string
   readonly videoSpan?: string
   readonly pickup?: Pickup
   readonly take?: string
   readonly on?: string
+  readonly gpus?: number
   readonly agreed?: Agreed
   /** What a chat is asked: its prompt field is only the composer. */
   readonly question?: string

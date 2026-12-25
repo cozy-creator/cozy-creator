@@ -2,7 +2,7 @@
 //! booting or ordered, quoted as its machine will quote once it serves. It should serve when its Hub's word says
 //! (`Hubs::on_its_way`); then it is quoted as a machine that holds nothing (`placement::Picture`, `api::estimate::quote`), the runs
 //! already sent to it ahead of the jobs asked, each timed by this computer's runs on its card, else its release's benchmarks (cl-1024:
-//! of that card, else another's scaled by the Hub's speeds), else unknown.
+//! of that card, else another's scaled to it), else unknown.
 use std::sync::Arc;
 
 use api::{

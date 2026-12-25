@@ -1,6 +1,6 @@
 //! Live GPU/CPU execution engine for pure `#[entrypoint]` **MiniMax-H3** (`_/minimax-h3` +
 //! `_/orbit`) on ONE unified host & `CheckpointWeightStore` (`Request<'r>` + `Ops<'g>`):
-//! - ZERO `ModelPlugin`, ZERO `ModelSession`, ZERO dual-host (`dit_host`/`aux_host`) split!
+//! - ZERO dual-host (`dit_host`/`aux_host`) split!
 //! - All networks (`model` DiT, `vae_encoder`, `vae_decoder`, `audio_vae`, `latent_upscaler`)
 //!   share ONE `CheckpointWeightStore` (0 bytes GPU VRAM at mount!).
 //! - `execute_minimax_h3_on_request`: `generate`, `edit`, `retake`, `fl2va_segment`,
@@ -30,13 +30,14 @@ use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::fit::{FrameFit, cover_within_aspect, fit_resampled_rgb8_frames};
 use strassen_media::mux::{
-    Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available,
+    Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, ffmpeg_available,
 };
 use strassen_media::splice::{SpliceAt, splice_video};
 use strassen_media::video::{
     center_crop_rgb8_frames, decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8,
     extract_stereo_audio_window,
 };
+use strassen_model::tiled_vae::decode_tiled_distributed;
 use strassen_model::{
     BinaryPacketReader, BinaryPacketWriter, EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY,
     ModelError, PeftParseOptions, ResolvedRequestAdapters, Result as ModelResult,
@@ -97,24 +98,17 @@ use crate::runner::{
 };
 use crate::story as h3_story;
 use crate::video_io::{
-    load_safetensors_5d_latents_f32, readback_tensor_bf16_bytes,
-    recover_streaming_mp4_writer_on_oom, verify_mp4_mux_summary,
+    load_safetensors_5d_latents_f32, readback_tensor_bf16_bytes, verify_mp4_mux_summary,
 };
 use crate::video_vae::decoder::{
-    H3DecoderMode, H3ViTDecoderConfig, Rgb8FrameChunk, decode_h3_video_temporal_plan,
-    decode_h3_vit_video_follower_slice, decode_h3_vit_video_slice_streaming_rgb8,
-    denormalize_h3_video_latents_f32, estimate_h3_video_decode_working_set_bytes,
-    select_h3_video_decode_tiling,
-};
-use crate::video_vae::distributed::{
-    H3TemporalWindowPlan, H3TemporalWindowSlice, H3VaeControl, H3VaeDecodePacket,
-    gather_and_emit_h3_video_follower_slices, send_h3_video_follower_slice,
+    H3DecoderMode, H3VaeTileContext, H3ViTDecoderConfig, Rgb8FrameChunk,
+    denormalize_h3_video_latents_f32, prepare_h3_video_tiled_plan,
 };
 use crate::video_vae::encoder::{
     H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_condition_f32_with_stage,
 };
 use crate::video_vae::tiling::{
-    CONDITION_POSTERIOR_SEED, H3SpatialDecodePlan, LatentStats, normalize_rgb8_frames_to_ncthw,
+    CONDITION_POSTERIOR_SEED, LatentStats, normalize_rgb8_frames_to_ncthw,
 };
 use crate::{
     H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
@@ -1824,384 +1818,152 @@ async fn decode_audio_stereo_on_request(
     ))
 }
 
-/// VRAM headroom (`2 GiB`) above Video VAE working-set estimate required to skip
-/// `MemoryPhase::ReleaseEphemera` ahead of decode (`cr-469`), preserving warm DiT activation arenas
-/// and captured CUDA graphlets on datacenter GPUs (`80 GiB` H100) while keeping 24–32 GiB / 6 GiB
-/// VRAM-cap behavior unchanged.
-const H3_VAE_RETAIN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
-/// Free VRAM threshold (`1 GiB`) below which Video VAE releases ephemera before multi-GPU P2P
-/// gather (sufficient for the `<= 64 MiB` gather staging buffer without triggering an 8-process
-/// `varena` unmap + `cuDeviceGraphMemTrim` storm when ample VRAM is already free).
-const H3_VAE_GATHER_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
-
-#[inline]
-fn should_release_ephemera_for_vram(
-    free_vram: u64,
-    required_bytes: u64,
-    headroom_bytes: u64,
-) -> bool {
-    // On CUDA (`meta.is_cuda`), `free_vram == 0` means VRAM is exhausted or at the configured
-    // `--gpu-memory-limit` cap and MUST release ephemera rather than skipping it.
-    free_vram < required_bytes.saturating_add(headroom_bytes)
+struct H3VideoDecodeState<'r, 'm, S> {
+    tile_ctx: H3VaeTileContext<'r>,
+    user: &'m mut S,
+    mp4: Option<(&'m Mp4StreamWriterConfig, &'m mut Option<Mp4StreamWriter>)>,
 }
 
-async fn run_h3_video_vae_follower_after_probe(
-    req: &mut Request<'_>,
+/// Unified symmetric single-GPU & multi-GPU MiniMax-H3 tiled Video VAE decode on
+/// [`strassen_model::tiled_vae::decode_tiled_distributed`]: called by both rank 0 (`rank0 = Some(...)`)
+/// and every follower rank (`rank0 = None`), preserving warm DiT arenas on spacious GPUs,
+/// direct P2P `<= 64 MiB` gather, and gang-coordinated OOM retry with zero-duplicate MP4 restart.
+async fn decode_h3_video_tiled_on_request<'r, S>(
+    req: &mut Request<'r>,
     meta: &H3VideoSessionMeta,
-) -> AuthorResult<()> {
-    let rank_cfg = req.distributed().rank();
-    let world_size = rank_cfg.world_size;
-    let local_ready = u8::from(
-        meta.video_dec_cfg.mode == H3DecoderMode::Video3d && meta.has_decoder_proj_in,
-    );
-    let _ = req
-        .distributed()
-        .gather_bytes_ragged(&[local_ready], &vec![1usize; world_size])?;
-
-    let raw = req.distributed().broadcast_bytes(None)?;
-    let Some(pkt) = H3VaeDecodePacket::unpack(&raw)
-        .map_err(|e| invalid_op("unpack_h3_vae_decode_packet", e))?
-    else {
-        return Ok(());
-    };
-    let dec_cfg = &meta.video_dec_cfg;
-    let temporal_plan = decode_h3_video_temporal_plan(dec_cfg, pkt.shape[2])
-        .map_err(|e| e.into_author_error("h3_vae_follower_temporal_plan"))?;
-    let win_plan = H3TemporalWindowPlan::build(temporal_plan.windows.len(), world_size);
-    let my_slice = win_plan.slice_for_rank(rank_cfg.rank);
-    if my_slice.is_empty() {
-        return Ok(());
-    }
-
-    req.stage("decoding");
-    let z_denorm = HostTensor::from_raw(
-        TensorDesc::contiguous(pkt.shape.to_vec(), pkt.act_dtype),
-        pkt.z_denorm_bytes,
-    )?
-    .to_f32()?;
-    let pix_h = pkt.shape[3].saturating_mul(dec_cfg.patch_size_s.max(1));
-    let pix_w = pkt.shape[4].saturating_mul(dec_cfg.patch_size_s.max(1));
-    let mut free_vram = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
-    // Size against unthrottled full-batch VRAM (`u64::MAX`) when deciding whether to keep DiT
-    // ephemera so 24–32 GiB GPUs never self-throttle to a degraded half-batch instead of releasing
-    // DiT's arena to get full tile batching (`cr-469`).
-    let full_batch_needed_bytes = estimate_h3_video_decode_working_set_bytes(
-        dec_cfg,
-        pix_h,
-        pix_w,
-        pkt.spatial_plan,
-        u64::MAX,
-    );
-    if meta.is_cuda
-        && should_release_ephemera_for_vram(
-            free_vram,
-            full_batch_needed_bytes,
-            H3_VAE_RETAIN_HEADROOM_BYTES,
-        )
-    {
-        free_vram = req
-            .memory_phase(MemoryPhase::ReleaseEphemera)
-            .free_vram_bytes;
-    }
-    let min_tiled_bytes =
-        estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, pkt.spatial_plan, 0);
-    if meta.is_cuda && free_vram < min_tiled_bytes {
-        free_vram = req
-            .memory_phase(MemoryPhase::PreDecode {
-                min_free_bytes: min_tiled_bytes,
-                aggressive: true,
-            })
-            .free_vram_bytes;
-    }
-
-    let mut retried = false;
-    let payload = loop {
-        match decode_h3_vit_video_follower_slice(
-            req,
-            VAE_DECODER_SLOT,
-            dec_cfg,
-            &z_denorm,
-            pkt.shape,
-            &temporal_plan,
-            my_slice,
-            pkt.act_dtype,
-            pkt.spatial_plan,
-            free_vram,
-        )
-        .await
-        .map_err(|e| e.into_author_error("h3_vit_video_follower_decode"))
-        {
-            Ok(p) => break p,
-            Err(AuthorError::Cancelled) => return Err(AuthorError::Cancelled),
-            Err(ref err) if !retried && err.is_oom() && req.check_cancelled().is_ok() => {
-                retried = true;
-                tracing::warn!(
-                    rank = rank_cfg.rank,
-                    error = %err,
-                    "H3ViTDecoder follower hit VRAM OOM; relieving VRAM aggressively and retrying local slice"
-                );
-                free_vram = req
-                    .memory_phase(MemoryPhase::PreDecode {
-                        min_free_bytes: min_tiled_bytes,
-                        aggressive: true,
-                    })
-                    .free_vram_bytes;
-            }
-            Err(other) => return Err(other),
-        }
-    };
-    drop(z_denorm);
-
-    if meta.is_cuda
-        && should_release_ephemera_for_vram(
-            req.memory_phase(MemoryPhase::Inspect).free_vram_bytes,
-            0,
-            H3_VAE_GATHER_HEADROOM_BYTES,
-        )
-    {
-        let _ = req.memory_phase(MemoryPhase::ReleaseEphemera);
-    }
-    send_h3_video_follower_slice(
-        req,
-        &temporal_plan,
-        &win_plan,
-        pix_h,
-        pix_w,
-        dec_cfg.out_channels,
-        &payload,
-    )
-}
-
-async fn run_h3_video_vae_follower_on_request(
-    req: &mut Request<'_>,
-    meta: &H3VideoSessionMeta,
-) -> AuthorResult<()> {
-    let raw = req.distributed().broadcast_bytes(None)?;
-    match H3VaeControl::unpack(&raw)
-        .map_err(|e| invalid_op("unpack_h3_vae_control_packet", e))?
-    {
-        H3VaeControl::Skip => Ok(()),
-        H3VaeControl::Probe => run_h3_video_vae_follower_after_probe(req, meta).await,
-    }
-}
-
-/// Stream-decode normalized video latents on ONE unified [`Request<'_>`] with canonical
-/// `256×256` tiling, preserving pinned DiT weights whenever VRAM headroom permits (e.g. 32 GB
-/// RTX 5090), automatically relieving VRAM + restarting `Mp4StreamWriter` on typed VRAM OOM,
-/// and parallelizing independent temporal windows across Ulysses ranks when `world_size > 1`.
-#[allow(clippy::too_many_arguments)]
-async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
-    req: &mut Request<'_>,
-    meta: &H3VideoSessionMeta,
-    z_host_f32: &[f32],
-    latent_shape: [usize; 5],
-    mp4_cfg: &Mp4StreamWriterConfig,
-    mp4_writer_slot: &mut Option<Mp4StreamWriter>,
+    rank0: Option<(&[f32], [usize; 5], &Mp4StreamWriterConfig, &mut Option<Mp4StreamWriter>)>,
     state: &mut S,
     mut on_reset: impl FnMut(&mut S),
     mut on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>,
 ) -> AuthorResult<usize> {
-    let dec_cfg = &meta.video_dec_cfg;
-    let pix_h = latent_shape[3].saturating_mul(dec_cfg.patch_size_s.max(1));
-    let pix_w = latent_shape[4].saturating_mul(dec_cfg.patch_size_s.max(1));
-
-    // Release DiT's ephemeral activation arena ahead of video decode ONLY when free VRAM is tight
-    // relative to the unthrottled full-batch VAE working set (`24–32 GiB` consumer GPUs / `6 GiB`
-    // cap). On `80 GiB` datacenter GPUs with `> full_batch_needed + 2 GiB` already free, skipping
-    // `ReleaseEphemera` keeps DiT arenas and all 51+51 captured CUDA graphlets warm (`cr-469`).
-    let mut free_vram = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
-    let full_batch_plan = select_h3_video_decode_tiling(dec_cfg, pix_h, pix_w, u64::MAX);
-    let full_batch_needed_bytes = estimate_h3_video_decode_working_set_bytes(
-        dec_cfg,
-        pix_h,
-        pix_w,
-        full_batch_plan,
-        u64::MAX,
-    );
-    if meta.is_cuda
-        && should_release_ephemera_for_vram(
-            free_vram,
-            full_batch_needed_bytes,
-            H3_VAE_RETAIN_HEADROOM_BYTES,
-        )
-    {
-        free_vram = req
-            .memory_phase(MemoryPhase::ReleaseEphemera)
-            .free_vram_bytes;
-    }
-    let plan = select_h3_video_decode_tiling(dec_cfg, pix_h, pix_w, free_vram);
-    let needed_bytes =
-        estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, plan, free_vram);
-    let min_tiled_bytes =
-        estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, plan, 0);
-
-    if meta.is_cuda && free_vram < min_tiled_bytes {
-        free_vram = req
-            .memory_phase(MemoryPhase::PreDecode {
-                min_free_bytes: min_tiled_bytes,
-                aggressive: true,
-            })
-            .free_vram_bytes;
-    }
-
-    tracing::info!(
-        pix_h,
-        pix_w,
-        free_mib = free_vram >> 20,
-        needed_mib = needed_bytes >> 20,
-        min_tiled_mib = min_tiled_bytes >> 20,
-        plan = ?plan,
-        "H3ViTDecoder selected spatial video decode plan"
-    );
-
-    let temporal_plan = decode_h3_video_temporal_plan(dec_cfg, latent_shape[2])
-        .map_err(|e| e.into_author_error("h3_vit_video_temporal_plan"))?;
-    let z_denorm = denormalize_h3_video_latents_f32(dec_cfg, z_host_f32)
-        .map_err(|e| e.into_author_error("h3_vit_video_denorm"))?;
-
-    let rank_cfg = req.distributed().rank();
-    let distributed_win_plan = if rank_cfg.is_distributed() && rank_cfg.rank == 0 {
-        let can_parallel = dec_cfg.mode == H3DecoderMode::Video3d
-            && latent_shape[0] == 1
-            && temporal_plan.windows.len() >= 2
-            && meta.has_decoder_proj_in;
-        if !can_parallel {
-            let skip_pkt = H3VaeControl::Skip
-                .pack()
-                .map_err(|e| invalid_op("pack_h3_vae_skip_packet", e))?;
-            let _ = req.distributed().broadcast_bytes(Some(&skip_pkt))?;
-            None
-        } else {
-            let probe_pkt = H3VaeControl::Probe
-                .pack()
-                .map_err(|e| invalid_op("pack_h3_vae_probe_packet", e))?;
-            let _ = req.distributed().broadcast_bytes(Some(&probe_pkt))?;
-            let gathered = req
-                .distributed()
-                .gather_bytes_ragged(&[1u8], &vec![1usize; rank_cfg.world_size])?;
-            let all_ready = gathered.as_deref().is_some_and(|flags| {
-                flags.len() == rank_cfg.world_size && flags.iter().all(|&b| b == 1)
-            });
-            if !all_ready {
-                tracing::warn!(
-                    world_size = rank_cfg.world_size,
-                    "multi-GPU temporal Video VAE fallback to single-GPU rank 0: follower missing vae_decoder slot"
-                );
-                let skip_dec = H3VaeDecodePacket::pack_skip()
-                    .map_err(|e| invalid_op("pack_h3_vae_skip_decode_packet", e))?;
-                let _ = req.distributed().broadcast_bytes(Some(&skip_dec))?;
-                None
-            } else {
-                let z_wire = HostTensor::from_f32_as(
-                    &z_denorm,
-                    latent_shape.to_vec(),
-                    meta.video_dec_dtype,
-                )?;
-                let dec_pkt = H3VaeDecodePacket::pack(
-                    latent_shape,
-                    meta.video_dec_dtype,
-                    plan,
-                    z_wire.bytes(),
-                )
-                .map_err(|e| invalid_op("pack_h3_vae_decode_packet", e))?;
-                let _ = req.distributed().broadcast_bytes(Some(&dec_pkt))?;
-                let win_plan =
-                    H3TemporalWindowPlan::build(temporal_plan.windows.len(), rank_cfg.world_size);
-                tracing::info!(
-                    world_size = win_plan.world_size,
-                    active_ranks = win_plan.active_ranks(),
-                    windows = temporal_plan.windows.len(),
-                    rank0_windows = win_plan.slice_for_rank(0).len(),
-                    pix_h,
-                    pix_w,
-                    "H3ViTDecoder dispatching parallel multi-GPU temporal Video VAE decode"
-                );
-                Some(win_plan)
+    let (rank0_plan, rank0_oom, z_denorm_owned, rank0_shape, mp4) = match rank0 {
+        Some((z_host_f32, latent_shape, mp4_cfg, mp4_writer_slot)) => {
+            let prep = (|| {
+                let z_denorm = denormalize_h3_video_latents_f32(&meta.video_dec_cfg, z_host_f32)
+                    .map_err(|e| e.into_author_error("h3_vit_video_denorm"))?;
+                let (plan, oom) =
+                    prepare_h3_video_tiled_plan(req, &meta.video_dec_cfg, latent_shape)?;
+                Ok::<_, AuthorError>((plan, oom, z_denorm))
+            })();
+            match prep {
+                Ok((plan, oom, z_denorm)) => (
+                    Some(plan),
+                    Some(oom),
+                    Some(z_denorm),
+                    Some(latent_shape),
+                    Some((mp4_cfg, mp4_writer_slot)),
+                ),
+                Err(err) => {
+                    if req.distributed().rank().is_distributed() {
+                        let _ = req.distributed().all_true(false);
+                    }
+                    return Err(err);
+                }
             }
         }
-    } else {
-        None
+        None => (None, None, None, None, None),
     };
-
-    let local_slice = distributed_win_plan.as_ref().map_or_else(
-        || H3TemporalWindowSlice::all(temporal_plan.windows.len()),
-        |wp| wp.slice_for_rank(0),
-    );
-    let mut retried = false;
-    let (rank0_emitted, rank0_tail_overlap) = loop {
-        match decode_h3_vit_video_slice_streaming_rgb8(
-            req,
-            VAE_DECODER_SLOT,
-            dec_cfg,
-            &z_denorm,
-            latent_shape,
-            &temporal_plan,
-            local_slice,
-            meta.video_dec_dtype,
-            plan,
-            free_vram,
-            |chunk| {
-                let w = mp4_writer_slot
+    let local_ready =
+        meta.video_dec_cfg.mode == H3DecoderMode::Video3d && meta.has_decoder_proj_in;
+    let mut decode_state = H3VideoDecodeState {
+        tile_ctx: H3VaeTileContext::new(),
+        user: state,
+        mp4,
+    };
+    decode_tiled_distributed(
+        req,
+        rank0_plan,
+        rank0_oom,
+        local_ready,
+        meta.video_dec_dtype,
+        z_denorm_owned.as_deref().zip(rank0_shape),
+        &mut decode_state,
+        |st| {
+            st.tile_ctx.clear();
+            on_reset(st.user);
+            if let Some((mp4_cfg, writer_slot)) = st.mp4.as_mut() {
+                drop(writer_slot.take());
+                **writer_slot = Some(Mp4StreamWriter::start((*mp4_cfg).clone()).map_err(|e| {
+                    invalid_op("Mp4StreamWriter::start", format!("retry failed: {e}"))
+                })?);
+            }
+            Ok(())
+        },
+        |st, chunk| {
+            if let Some((_, writer_slot)) = st.mp4.as_mut() {
+                let w = writer_slot
                     .as_mut()
                     .expect("mp4_writer initialized before streaming decode");
-                on_frames(state, w, chunk)
-            },
-        )
-        .await
-        .map_err(|e| e.into_author_error("h3_vit_video_decode"))
-        {
-            Ok(res) => break res,
-            Err(AuthorError::Cancelled) => return Err(AuthorError::Cancelled),
-            Err(ref err) if !retried && err.is_oom() && req.check_cancelled().is_ok() => {
-                retried = true;
-                tracing::warn!(
-                    error = %err,
-                    plan = ?plan,
-                    distributed = distributed_win_plan.is_some(),
-                    "H3ViTDecoder hit VRAM OOM; relieving VRAM aggressively and retrying canonical tiled decode"
-                );
-                on_reset(state);
-                free_vram = recover_streaming_mp4_writer_on_oom(
-                    req,
-                    min_tiled_bytes,
-                    mp4_cfg,
-                    mp4_writer_slot,
-                )?;
+                on_frames(st.user, w, chunk)
+                    .map_err(|e| e.into_author_error("h3_vit_video_decode"))?;
             }
-            Err(other) => return Err(other),
+            Ok(())
+        },
+        async |req, st, tiles, tile_shape| {
+            st.tile_ctx
+                .decode_tile_chunk(
+                    req,
+                    VAE_DECODER_SLOT,
+                    &meta.video_dec_cfg,
+                    tiles,
+                    tile_shape,
+                    meta.video_dec_dtype,
+                )
+                .await
+        },
+    )
+    .await
+}
+
+/// Stream-decode normalized H3 video latents with canonical `256×256` spatial tiling, typed
+/// VRAM OOM retry, optional multi-GPU temporal window parallelism, audio muxing, and verification.
+#[allow(clippy::too_many_arguments)]
+async fn stream_decode_and_mux_h3_mp4<'r, S>(
+    req: &mut Request<'r>,
+    meta: &H3VideoSessionMeta,
+    z_host_f32: &[f32],
+    latent_shape: [usize; 5],
+    mp4_cfg: &Mp4StreamWriterConfig,
+    audio: Option<(&[f32], &[f32])>,
+    expected_frames: usize,
+    state: &mut S,
+    on_reset: impl FnMut(&mut S),
+    on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>,
+) -> AuthorResult<Mp4WriteSummary> {
+    let mut mp4_writer = match (|| {
+        if !ffmpeg_available() {
+            return Err(invalid_op(
+                "ffmpeg",
+                "ffmpeg is required on PATH for MiniMax-H3 BT.709 H.264+AAC MP4 muxing",
+            ));
+        }
+        Mp4StreamWriter::start(mp4_cfg.clone())
+            .map(Some)
+            .map_err(|e| invalid_op("Mp4StreamWriter::start", e))
+    })() {
+        Ok(w) => w,
+        Err(err) => {
+            if req.distributed().rank().is_distributed() {
+                let _ = req.distributed().all_true(false);
+            }
+            return Err(err);
         }
     };
-    drop(z_denorm);
-
-    if let Some(win_plan) = distributed_win_plan {
-        if meta.is_cuda
-            && should_release_ephemera_for_vram(
-                req.memory_phase(MemoryPhase::Inspect).free_vram_bytes,
-                0,
-                H3_VAE_GATHER_HEADROOM_BYTES,
-            )
-        {
-            let _ = req.memory_phase(MemoryPhase::ReleaseEphemera);
-        }
-        return gather_and_emit_h3_video_follower_slices(
-            req,
-            &temporal_plan,
-            &win_plan,
-            pix_h,
-            pix_w,
-            dec_cfg.out_channels,
-            rank0_emitted,
-            rank0_tail_overlap,
-            |chunk| {
-                let w = mp4_writer_slot
-                    .as_mut()
-                    .expect("mp4_writer initialized before follower gather emit");
-                on_frames(state, w, chunk)
-            },
-        );
-    }
-    Ok(rank0_emitted)
+    let _ = decode_h3_video_tiled_on_request(
+        req,
+        meta,
+        Some((z_host_f32, latent_shape, mp4_cfg, &mut mp4_writer)),
+        state,
+        on_reset,
+        on_frames,
+    )
+    .await?;
+    finish_h3_mp4_writer(
+        mp4_writer.take().expect("mp4_writer initialized"),
+        audio,
+        expected_frames,
+        true,
+    )
 }
 
 fn extract_h3_audio_window_at_frame(
@@ -2221,6 +1983,22 @@ fn extract_h3_audio_window_at_frame(
     })
 }
 
+fn finish_h3_mp4_writer(
+    mut writer: Mp4StreamWriter,
+    audio: Option<(&[f32], &[f32])>,
+    expected_frames: usize,
+    verify: bool,
+) -> AuthorResult<Mp4WriteSummary> {
+    if let Some((l, r)) = audio {
+        writer.push_audio_stereo_f32(l, r).map_err(|e| invalid_op("Mp4StreamWriter::push_audio_stereo_f32", e))?;
+    }
+    let summary = writer.finish().map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
+    if verify {
+        verify_mp4_mux_summary(&summary, expected_frames, audio.is_some(), "check_mux")?;
+    }
+    Ok(summary)
+}
+
 fn mux_rgb8_mp4_bytes(
     cfg: Mp4StreamWriterConfig,
     frames_rgb: &[u8],
@@ -2229,22 +2007,9 @@ fn mux_rgb8_mp4_bytes(
     verify: bool,
 ) -> AuthorResult<Vec<u8>> {
     let out_path = cfg.output_path.clone();
-    let mut writer =
-        Mp4StreamWriter::start(cfg).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?;
-    writer
-        .push_rgb8_chunk(frames_rgb, frame_count)
-        .map_err(|e| invalid_op("Mp4StreamWriter::push_rgb8_chunk", e))?;
-    if let Some((l, r)) = audio {
-        writer
-            .push_audio_stereo_f32(l, r)
-            .map_err(|e| invalid_op("Mp4StreamWriter::push_audio_stereo_f32", e))?;
-    }
-    let summary = writer
-        .finish()
-        .map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
-    if verify {
-        verify_mp4_mux_summary(&summary, frame_count, audio.is_some(), "check_mux")?;
-    }
+    let mut writer = Mp4StreamWriter::start(cfg).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?;
+    writer.push_rgb8_chunk(frames_rgb, frame_count).map_err(|e| invalid_op("Mp4StreamWriter::push_rgb8_chunk", e))?;
+    let _ = finish_h3_mp4_writer(writer, audio.map(|(l, r)| (l.as_slice(), r.as_slice())), frame_count, verify)?;
     fs::read(&out_path).map_err(|e| invalid_op("read_mp4", e))
 }
 
@@ -2279,6 +2044,10 @@ pub struct MinimaxH3ExecOutput {
     pub warnings: Vec<String>,
     pub upscale_resolution: Option<RegenerateResolution>,
     pub upscale_strength: Option<f64>,
+    /// When `Some`, replaces the standard `duration_s`/`audio_sample_rate` entries in `video_meta`.
+    pub override_video_meta: Option<BTreeMap<String, Value>>,
+    /// When `Some`, replaces the standard `prompt`/`width`/`height`/etc. entries in `output_meta`.
+    pub override_output_meta: Option<BTreeMap<String, Value>>,
     pub follower_completed: bool,
 }
 
@@ -2292,8 +2061,8 @@ impl MinimaxH3ExecOutput {
     }
 }
 
-/// Execute a standard MiniMax-H3 request on ONE unified [`Request<'_>`] (ZERO `ModelSession`,
-/// ZERO `dit_host`/`aux_host` split!).
+/// Execute a standard MiniMax-H3 request on ONE unified [`Request<'_>`] (ZERO
+/// `dit_host`/`aux_host` split!).
 struct RetakeExecutionPlan {
     plan: RetakePlan,
     /// The frames of the take around the redo, the first of them its frame `source_from`.
@@ -3339,12 +3108,6 @@ async fn decode_and_mux_h3_video_audio(
     }
 
     let raw_mp4_path = work_dir.join("minimax-h3-out.mp4");
-    if !ffmpeg_available() {
-        return Err(invalid_op(
-            "ffmpeg",
-            "ffmpeg is required on PATH for MiniMax-H3 BT.709 H.264+AAC MP4 muxing",
-        ));
-    }
     let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, eff_req.width, eff_req.height)
         .with_metadata_tag("title", "cozy-runtime minimax-h3")
         .with_preset("ultrafast");
@@ -3352,22 +3115,35 @@ async fn decode_and_mux_h3_video_audio(
     if post_meta.splice.is_some() {
         mp4_cfg = mp4_cfg.for_splicing();
     }
-    let mut mp4_writer = Some(
-        Mp4StreamWriter::start(mp4_cfg.clone())
-            .map_err(|e| invalid_op("Mp4StreamWriter::start", e))?,
-    );
 
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
+    let audio_slice: (&[f32], &[f32]) =
+        if deliver_start_frame == 0 && deliver_end_frame == effective_num_frames as usize {
+            (&audio_left, &audio_right)
+        } else {
+            let max_len = audio_left.len().min(audio_right.len());
+            let a_start = (((deliver_start_frame as f64) / f64::from(H3_FPS))
+                * f64::from(H3_AUDIO_SAMPLING_RATE))
+            .round() as usize;
+            let a_end = (((deliver_end_frame as f64) / f64::from(H3_FPS))
+                * f64::from(H3_AUDIO_SAMPLING_RATE))
+            .round() as usize;
+            let lo = a_start.min(max_len);
+            let hi = a_end.min(max_len).max(lo);
+            (&audio_left[lo..hi], &audio_right[lo..hi])
+        };
+
     let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
     let mut decode_state: (usize, Option<(usize, usize, Vec<f32>)>) = (0, None);
     let capture_tap = req.tap_enabled();
-    decode_h3_video_with_canonical_tiling_and_oom_retry_on_request(
+    let _ = stream_decode_and_mux_h3_mp4(
         req,
         meta,
         &video_ncthw_f32,
         latent_shape,
         &mp4_cfg,
-        &mut mp4_writer,
+        Some(audio_slice),
+        delivered_video_frames as usize,
         &mut decode_state,
         |state| {
             state.0 = 0;
@@ -3405,31 +3181,6 @@ async fn decode_and_mux_h3_video_audio(
     if let Some((th, tw, frame_f32)) = decode_state.1 {
         req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
     }
-
-    let mut mp4_writer = mp4_writer.take().expect("mp4_writer initialized");
-    let (audio_left_slice, audio_right_slice): (&[f32], &[f32]) =
-        if deliver_start_frame == 0 && deliver_end_frame == effective_num_frames as usize {
-            (&audio_left, &audio_right)
-        } else {
-            let max_len = audio_left.len().min(audio_right.len());
-            let a_start = (((deliver_start_frame as f64) / f64::from(H3_FPS))
-                * f64::from(H3_AUDIO_SAMPLING_RATE))
-            .round() as usize;
-            let a_end = (((deliver_end_frame as f64) / f64::from(H3_FPS))
-                * f64::from(H3_AUDIO_SAMPLING_RATE))
-            .round() as usize;
-            let lo = a_start.min(max_len);
-            let hi = a_end.min(max_len).max(lo);
-            (&audio_left[lo..hi], &audio_right[lo..hi])
-        };
-
-    mp4_writer
-        .push_audio_stereo_f32(audio_left_slice, audio_right_slice)
-        .map_err(|e| invalid_op("Mp4StreamWriter::push_audio_stereo_f32", e))?;
-    let summary = mp4_writer
-        .finish()
-        .map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
-    verify_mp4_mux_summary(&summary, delivered_video_frames as usize, true, "check_mux")?;
 
     let (mp4_path, video, seams) = match post_meta.splice {
         Some(at) => {
@@ -3703,7 +3454,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     H3DenoiseOutcome::Completed(out) => out,
                     H3DenoiseOutcome::FollowerCompleted => {
                         req.check_cancelled()?;
-                        run_h3_video_vae_follower_on_request(req, &meta).await?;
+                        decode_h3_video_tiled_on_request(req, &meta, None, &mut (), |_| {}, |_, _, _| Ok(())).await?;
                         req.check_cancelled()?;
                         return Ok(MinimaxH3ExecOutput::follower_completed(0));
                     }
@@ -3848,60 +3599,57 @@ pub fn emit_minimax_h3_video_on_request(
         (whole, 1) => json!(whole),
         (num, den) => json!(RationalFps::new(num, den).as_f64()),
     };
-    let mut video_meta = BTreeMap::new();
-    video_meta.insert("has_audio".into(), json!(out.has_audio));
-    video_meta.insert("num_frames".into(), json!(out.num_frames));
-    video_meta.insert("fps".into(), fps.clone());
-    video_meta.insert("duration_s".into(), json!(out.duration_s));
-    video_meta.insert("seed".into(), json!(out.seed));
-    video_meta.insert("audio_sample_rate".into(), json!(out.audio_sample_rate));
+    let mut video_meta = BTreeMap::from([
+        ("has_audio".into(), json!(out.has_audio)),
+        ("num_frames".into(), json!(out.num_frames)),
+        ("fps".into(), fps.clone()),
+        ("seed".into(), json!(out.seed)),
+    ]);
+    if let Some(ov) = out.override_video_meta {
+        video_meta.extend(ov);
+    } else {
+        video_meta.insert("duration_s".into(), json!(out.duration_s));
+        video_meta.insert("audio_sample_rate".into(), json!(out.audio_sample_rate));
+    }
 
-    let mut sidecars = Vec::new();
-    if let Some(ctx_bytes) = out.av_context_safetensors {
-        let mut extra_fields = BTreeMap::new();
-        extra_fields.insert("filename".into(), json!("tensor-av_context.safetensors"));
-        extra_fields.insert("version".into(), json!(3));
-        extra_fields.insert("provenance".into(), json!(out.av_context_provenance));
-        sidecars.push(SidecarArtifactSpec {
+    let sidecars: Vec<_> = out
+        .av_context_safetensors
+        .into_iter()
+        .map(|bytes| SidecarArtifactSpec {
             output_id: "av_context".into(),
             ref_name: "av_context.safetensors".into(),
             spool_filename: "tensor-av_context.safetensors".into(),
             kind: "tensor".into(),
             media_type: "application/x-safetensors".into(),
-            bytes: ctx_bytes,
-            extra_fields,
-        });
-    }
+            bytes,
+            extra_fields: BTreeMap::from([
+                ("filename".into(), json!("tensor-av_context.safetensors")),
+                ("version".into(), json!(3)),
+                ("provenance".into(), json!(out.av_context_provenance)),
+            ]),
+        })
+        .collect();
 
-    let mut output_meta = BTreeMap::new();
-    output_meta.insert("prompt".into(), json!(out.effective_prompt));
-    output_meta.insert("width".into(), json!(out.width));
-    output_meta.insert("height".into(), json!(out.height));
-    output_meta.insert("num_frames".into(), json!(out.num_frames));
-    output_meta.insert("fps".into(), fps);
-    if !out.seams.is_empty() {
-        output_meta.insert("seams".into(), json!(out.seams));
-    }
-    output_meta.insert("turbo".into(), json!(out.turbo));
-    output_meta.insert("steps".into(), json!(out.steps));
-    output_meta.insert("seed".into(), json!(out.seed));
-    if let Some(mode) = out.plate_mode {
-        output_meta.insert("plate".into(), json!(mode));
-    }
-    if let Some(receipt) = out.plate_adapter {
-        output_meta.insert("plate_adapter".into(), receipt);
-    }
-    if !out.adapter_names.is_empty() {
-        output_meta.insert("adapters".into(), json!(out.adapter_names));
-    }
-    if !out.warnings.is_empty() {
-        output_meta.insert("warnings".into(), json!(out.warnings));
-    }
-    if let Some(res) = out.upscale_resolution {
-        output_meta.insert("resolution".into(), json!(res));
-    }
-    if let Some(st) = out.upscale_strength {
-        output_meta.insert("denoise".into(), json!(st));
+    let mut output_meta = BTreeMap::from([("seed".into(), json!(out.seed))]);
+    if let Some(ov) = out.override_output_meta {
+        output_meta.extend(ov);
+    } else {
+        output_meta.extend([
+            ("prompt".into(), json!(out.effective_prompt)),
+            ("width".into(), json!(out.width)),
+            ("height".into(), json!(out.height)),
+            ("num_frames".into(), json!(out.num_frames)),
+            ("fps".into(), fps),
+            ("turbo".into(), json!(out.turbo)),
+            ("steps".into(), json!(out.steps)),
+        ]);
+        if !out.seams.is_empty() { output_meta.insert("seams".into(), json!(out.seams)); }
+        if let Some(mode) = out.plate_mode { output_meta.insert("plate".into(), json!(mode)); }
+        if let Some(receipt) = out.plate_adapter { output_meta.insert("plate_adapter".into(), receipt); }
+        if !out.adapter_names.is_empty() { output_meta.insert("adapters".into(), json!(out.adapter_names)); }
+        if !out.warnings.is_empty() { output_meta.insert("warnings".into(), json!(out.warnings)); }
+        if let Some(res) = out.upscale_resolution { output_meta.insert("resolution".into(), json!(res)); }
+        if let Some(st) = out.upscale_strength { output_meta.insert("denoise".into(), json!(st)); }
     }
 
     req.emit_encoded_video(EncodedVideoOutput {
@@ -4393,7 +4141,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
 
     if !is_leader {
         req.check_cancelled()?;
-        run_h3_video_vae_follower_on_request(req, meta).await?;
+        decode_h3_video_tiled_on_request(req, meta, None, &mut (), |_| {}, |_, _, _| Ok(())).await?;
         req.check_cancelled()?;
         return Ok(MinimaxH3ExecOutput::follower_completed(0));
     }
@@ -4415,13 +4163,17 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
     if local.src.audio_stereo.is_none() {
         mp4_cfg.audio = None;
     }
-    let mut mp4_writer = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?);
-
     let target_frames = local.src.orig_frames.max(1);
     let mut delivered = 0usize;
-    decode_h3_video_with_canonical_tiling_and_oom_retry_on_request(
-        req, meta, &refined_ncthw, [1, v_channels, latent_frames, target_lat_h, target_lat_w],
-        &mp4_cfg, &mut mp4_writer, &mut delivered,
+    let summary = stream_decode_and_mux_h3_mp4(
+        req,
+        meta,
+        &refined_ncthw,
+        [1, v_channels, latent_frames, target_lat_h, target_lat_w],
+        &mp4_cfg,
+        local.src.audio_stereo.as_ref().map(|(l, r)| (l.as_slice(), r.as_slice())),
+        target_frames,
+        &mut delivered,
         |del| *del = 0,
         |del, writer, chunk| {
             let take = chunk.num_frames.min(target_frames.saturating_sub(*del));
@@ -4432,14 +4184,8 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
             }
             Ok(())
         },
-    ).await?;
-
-    let mut mp4_writer = mp4_writer.take().expect("upscale mp4_writer initialized");
-    if let Some((ref left, ref right)) = local.src.audio_stereo {
-        mp4_writer.push_audio_stereo_f32(left, right).map_err(|e| invalid_op("upscale_audio_mux", e))?;
-    }
-    let summary = mp4_writer.finish().map_err(|e| invalid_op("upscale_mp4_finish", e))?;
-    verify_mp4_mux_summary(&summary, target_frames, local.src.audio_stereo.is_some(), "check_mux")?;
+    )
+    .await?;
     let mp4_bytes = fs::read(&out_mp4_path).map_err(|e| invalid_op("read_upscale_mp4", e))?;
     req.progress(1, 1, "decoding");
 
@@ -4579,43 +4325,39 @@ pub async fn execute_orbit_on_request(
     req.progress(1, 1, "muxing");
 
     let orbit_meta = orbit_metadata_json();
-    let mut video_meta = BTreeMap::new();
-    video_meta.insert("num_frames".into(), json!(loop_frame_count as u32));
-    video_meta.insert("fps".into(), json!(24));
-    video_meta.insert("has_audio".into(), json!(false));
-    video_meta.insert("keyframe_interval".into(), json!(1));
-    video_meta.insert("seed".into(), json!(orbit_req.seed));
-    video_meta.insert("metadata".into(), orbit_meta.clone());
-
-    let mut output_meta = BTreeMap::new();
-    output_meta.insert("orbit".into(), orbit_meta["orbit"].clone());
-    output_meta.insert("backdrop".into(), json!(plan.backdrop.as_str()));
-    output_meta.insert(
-        "loop_mode".into(),
-        json!(match orbit_req.loop_mode {
-            OrbitLoopMode::Pinned => "pinned",
-            OrbitLoopMode::Bridged => "bridged",
-        }),
-    );
-    output_meta.insert("seam_psnr_db".into(), json!(seam_psnr_db));
-    output_meta.insert("caption".into(), json!(plan.caption));
-    output_meta.insert("seed".into(), json!(orbit_req.seed));
     let active_variant =
         minimax_h3_active_variant_name(&meta.fallback_variant, MinimaxH3Variant::Ref2va);
-
-    req.emit_encoded_video(EncodedVideoOutput {
-        bytes: mp4_bytes,
-        media_type: "video/mp4".into(),
-        width: probe.width,
-        height: probe.height,
-        fps: RationalFps::new(24, 1),
-        frame_count: loop_frame_count as u32,
-        has_audio: false,
-        video_meta,
-        output_meta,
-        model_override: Some(active_variant),
-        sidecars: Vec::new(),
-    })
+    emit_minimax_h3_video_on_request(
+        req,
+        active_variant,
+        MinimaxH3ExecOutput {
+            mp4_bytes,
+            has_audio: false,
+            width: probe.width,
+            height: probe.height,
+            num_frames: loop_frame_count as u32,
+            fps: (24, 1),
+            seed: orbit_req.seed,
+            override_video_meta: Some(BTreeMap::from([
+                ("keyframe_interval".into(), json!(1)),
+                ("metadata".into(), orbit_meta.clone()),
+            ])),
+            override_output_meta: Some(BTreeMap::from([
+                ("orbit".into(), orbit_meta["orbit"].clone()),
+                ("backdrop".into(), json!(plan.backdrop.as_str())),
+                (
+                    "loop_mode".into(),
+                    json!(match orbit_req.loop_mode {
+                        OrbitLoopMode::Pinned => "pinned",
+                        OrbitLoopMode::Bridged => "bridged",
+                    }),
+                ),
+                ("seam_psnr_db".into(), json!(seam_psnr_db)),
+                ("caption".into(), json!(plan.caption)),
+            ])),
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -4667,6 +4409,10 @@ mod tests {
 
     #[test]
     fn tile_oom_after_partial_output_resets_mp4_writer_and_retries_once_without_duplication() {
+        use strassen_media::tiling::CausalTemporalDecodePlan;
+        use strassen_model::tiled_vae::{SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan};
+        use strassen_model::{HostAuthorSession, LocalRunHarness};
+
         if !ffmpeg_available() {
             return;
         }
@@ -4679,132 +4425,106 @@ mod tests {
             channels: 2,
             bitrate_kbps: 128,
         });
-        let mut writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).unwrap());
+        let writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).unwrap());
 
-        let mut emitted_state = 0usize;
-        let mut reset_count = 0usize;
-        let mut drain_count = 0usize;
-        let mut attempts = 0usize;
-        let total_frames = 12usize;
-        let frame_bytes = 64 * 64 * 3;
+        let temporal = CausalTemporalDecodePlan::with_params(12, 17, 4, 3).unwrap();
+        let total_frames = temporal.output_frames; // 39 frames across 2 temporal windows
+        let latent_shape = [1usize, 3, 12, 4, 4];
+        let z = vec![0.1_f32; latent_shape.iter().product()];
+        let plan = TiledVaePlan {
+            pix_h: 64,
+            pix_w: 64,
+            out_channels: 3,
+            spatial_ratio: 16,
+            tile_size_px: None,
+            min_overlap_px: 0,
+            blend_mode: SpatialBlendMode::EndpointRamp,
+            tile_batch_size: 1,
+            temporal: Some(temporal),
+            pixel_mean: [0.5; 3],
+            pixel_std: [0.5; 3],
+        };
+        let oom = TiledVaeOomPolicy {
+            max_retries: 1,
+            ..Default::default()
+        };
 
-        let mut cancelled_flag = false;
-        let frames_out = crate::video_io::retry_streaming_mp4_on_typed_oom(
-            &mut cancelled_flag,
-            |c| *c,
-            &mp4_cfg,
-            &mut writer_slot,
-            &mut emitted_state,
-            |st| {
-                *st = 0;
-                reset_count += 1;
-            },
-            |_, _err| {
-                drain_count += 1;
-            },
-            |_c, is_retry, w_slot, st| {
-                attempts += 1;
-                let w = w_slot.as_mut().unwrap();
-                // Push 6 partial frames before failing on attempt 1 with a typed tile ExecError::OutOfMemory!
-                let partial = vec![0x42u8; 6 * frame_bytes];
-                w.push_rgb8_chunk(&partial, 6).unwrap();
-                *st += 6;
-                if !is_retry {
-                    let inner: crate::Result<usize> = Err(crate::MinimaxH3Error::Author(
-                        AuthorError::Exec(ExecError::OutOfMemory {
-                            location: "h3_vit_tile_window_1".into(),
-                            requested_bytes: 512 << 20,
-                            available_bytes: 128 << 20,
-                        }),
-                    ));
-                    return inner.map_err(|e| e.into_author_error("h3_vit_video_decode"));
-                }
-                let rest = vec![0x84u8; (total_frames - 6) * frame_bytes];
-                w.push_rgb8_chunk(&rest, total_frames - 6).unwrap();
-                *st += total_frames - 6;
-                Ok(*st)
-            },
+        let mut harness = LocalRunHarness::new();
+        let mut host = HostAuthorSession::open_cpu(
+            Arc::clone(&harness.engine),
+            Arc::new(CheckpointWeightStore::new()),
         )
-        .expect("single retry after typed tile OOM must succeed");
+        .unwrap();
+        let mut env = harness.env();
+        let mp4_cfg_run = mp4_cfg.clone();
+        let (frames_out, emitted_state, reset_count, window_calls, mut writer_slot) = host
+            .run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let mut st = (0usize, 0usize, 0usize, writer_slot);
+                    let frames = decode_tiled_distributed(
+                        req,
+                        Some(plan),
+                        Some(oom),
+                        true,
+                        DType::Bf16,
+                        Some((&z, latent_shape)),
+                        &mut st,
+                        |s| {
+                            s.0 = 0;
+                            s.1 += 1;
+                            drop(s.3.take());
+                            s.3 = Some(
+                                Mp4StreamWriter::start(mp4_cfg_run.clone())
+                                    .map_err(|e| invalid_op("Mp4StreamWriter::start", e))?,
+                            );
+                            Ok(())
+                        },
+                        |s, ch| {
+                            s.0 += ch.num_frames;
+                            s.3.as_mut()
+                                .unwrap()
+                                .push_rgb8_chunk_owned(ch.data, ch.num_frames)
+                                .map_err(|e| invalid_op("push_rgb8_chunk_owned", e))
+                        },
+                        async |_, s, _, sh| {
+                            s.2 += 1;
+                            // Window 1 succeeds and streams partial frames; window 2 injects typed OOM!
+                            if s.2 == 2 {
+                                return Err(AuthorError::Exec(ExecError::OutOfMemory {
+                                    location: "h3_vit_tile_window_1".into(),
+                                    requested_bytes: 512 << 20,
+                                    available_bytes: 128 << 20,
+                                }));
+                            }
+                            let ot = sh[2] * 4;
+                            HostTensor::from_f32(&vec![0.0_f32; sh[0] * 3 * ot * 64 * 64], [sh[0], 3, ot, 64, 64])
+                        },
+                    )
+                    .await?;
+                    Ok((frames, st.0, st.1, st.2, st.3))
+                })
+            })
+            .expect("single retry after typed tile OOM must succeed");
 
-        assert_eq!(attempts, 2, "must execute initial attempt + 1 retry");
-        assert_eq!(drain_count, 1, "must drain/relieve VRAM once on OOM");
+        assert_eq!(window_calls, 4, "window 0 + OOM window 1 + retried windows 0..2");
         assert_eq!(reset_count, 1, "must reset writer state once on OOM");
         assert_eq!(frames_out, total_frames);
         assert_eq!(emitted_state, total_frames);
 
-        // Push 0.5s stereo audio ONCE after decode succeeds and finish MP4.
         let mut writer = writer_slot.take().unwrap();
-        let half_sec = (H3_AUDIO_SAMPLING_RATE / 2) as usize;
-        let left: Vec<f32> = (0..half_sec).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
-        let right: Vec<f32> = (0..half_sec).map(|i| (i as f32 * 0.07).cos() * 0.25).collect();
+        let audio_len = ((total_frames as f64 / 24.0) * H3_AUDIO_SAMPLING_RATE as f64).round() as usize;
+        let left: Vec<f32> = (0..audio_len).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
+        let right: Vec<f32> = (0..audio_len).map(|i| (i as f32 * 0.07).cos() * 0.25).collect();
         writer.push_audio_stereo_f32(&left, &right).unwrap();
         let summary = writer.finish().unwrap();
         assert_eq!(
             summary.frames_written, total_frames,
-            "restarted Mp4StreamWriter must emit exactly 12 frames (zero partial-attempt duplication)"
+            "restarted Mp4StreamWriter must emit exact frames with zero partial-attempt duplication"
         );
-        assert_eq!(
-            summary.audio_samples_written, half_sec,
-            "audio must be written exactly once with zero duplication"
-        );
+        assert_eq!(summary.audio_samples_written, audio_len);
         let probe = Mp4Reader::probe(&mp4_path).unwrap();
         assert_eq!(probe.frame_count, Some(total_frames as u64));
-        assert!(probe.has_audio, "output MP4 must contain stereo audio");
-        let dur = probe.duration_secs.expect("probe duration_secs");
-        assert!(
-            (dur - 0.5).abs() < 0.12,
-            "audio/video duration must be ~0.5s with zero duplication, got {:.3}s",
-            dur
-        );
-    }
-
-    #[test]
-    fn tile_cancellation_never_retries_streaming_decode() {
-        if !ffmpeg_available() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let mp4_path = tmp.path().join("cancel_test.mp4");
-        let mp4_cfg = Mp4StreamWriterConfig::new(&mp4_path, 64, 64).with_preset("ultrafast");
-
-        for cancel_err in [
-            AuthorError::Cancelled,
-            AuthorError::Exec(ExecError::Cancelled),
-        ] {
-            let mut writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).unwrap());
-            let mut state = 0usize;
-            let mut attempts = 0usize;
-            let mut resets = 0usize;
-            let mut cancelled_flag = false;
-            let res: AuthorResult<usize> = crate::video_io::retry_streaming_mp4_on_typed_oom(
-                &mut cancelled_flag,
-                |c| *c,
-                &mp4_cfg,
-                &mut writer_slot,
-                &mut state,
-                |_| resets += 1,
-                |_, _| panic!("cancellation must never trigger OOM drain"),
-                |_, _, _, _| {
-                    attempts += 1;
-                    let ce = match &cancel_err {
-                        AuthorError::Cancelled => AuthorError::Cancelled,
-                        _ => AuthorError::Exec(ExecError::Cancelled),
-                    };
-                    let inner: crate::Result<usize> = Err(crate::MinimaxH3Error::Author(ce));
-                    inner.map_err(|e| e.into_author_error("h3_vit_video_decode"))
-                },
-            );
-            assert!(
-                matches!(
-                    res,
-                    Err(AuthorError::Cancelled | AuthorError::Exec(ExecError::Cancelled))
-                ),
-                "expected Cancelled, got {res:?}"
-            );
-            assert_eq!(attempts, 1, "cancel must NEVER retry");
-            assert_eq!(resets, 0, "cancel must NEVER reset/restart writer");
-        }
+        assert!(probe.has_audio);
     }
 
     #[test]
@@ -4877,52 +4597,6 @@ mod tests {
         let cancel_m = crate::MinimaxH3Error::Author(strassen::author::AuthorError::Cancelled)
             .into_model_error();
         assert!(matches!(cancel_m, ModelError::Cancelled));
-    }
-
-    #[test]
-    fn vae_broadcast_packets_round_trip_control_decode_and_skip() {
-        assert_eq!(
-            H3VaeControl::unpack(&H3VaeControl::Skip.pack().unwrap()).unwrap(),
-            H3VaeControl::Skip
-        );
-        assert_eq!(
-            H3VaeControl::unpack(&H3VaeControl::Probe.pack().unwrap()).unwrap(),
-            H3VaeControl::Probe
-        );
-        assert!(
-            H3VaeDecodePacket::unpack(&H3VaeDecodePacket::pack_skip().unwrap())
-                .unwrap()
-                .is_none()
-        );
-
-        let shape = [1usize, 24, 7, 2, 2];
-        let numel: usize = shape.iter().product();
-        let vals: Vec<f32> = (0..numel).map(|i| ((i as f32) * 0.031).sin() * 1.75).collect();
-        for (dt, spatial_plan) in [
-            (DType::Bf16, H3SpatialDecodePlan::canonical()),
-            (DType::Fp16, H3SpatialDecodePlan::Untiled),
-            (DType::F32, H3SpatialDecodePlan::canonical()),
-        ] {
-            let wire_ht = HostTensor::from_f32_as(&vals, shape.to_vec(), dt).unwrap();
-            let raw = H3VaeDecodePacket::pack(shape, dt, spatial_plan, wire_ht.bytes()).unwrap();
-            let decoded = H3VaeDecodePacket::unpack(&raw)
-                .unwrap()
-                .expect("proceed packet");
-            assert_eq!(decoded.shape, shape);
-            assert_eq!(decoded.act_dtype, dt);
-            assert_eq!(decoded.spatial_plan, spatial_plan);
-            assert_eq!(decoded.z_denorm_bytes, wire_ht.bytes());
-            // Verify BF16/FP16/F32 round-trip through `to_f32` -> `from_f32_as` is bit-exact.
-            let back_f32 = HostTensor::from_raw(
-                TensorDesc::contiguous(decoded.shape.to_vec(), decoded.act_dtype),
-                decoded.z_denorm_bytes,
-            )
-            .unwrap()
-            .to_f32()
-            .unwrap();
-            let re_wire = HostTensor::from_f32_as(&back_f32, shape.to_vec(), dt).unwrap();
-            assert_eq!(re_wire.bytes(), wire_ht.bytes());
-        }
     }
 
     #[test]
@@ -5172,45 +4846,5 @@ mod tests {
         assert_eq!(dk.len(), 1);
         assert_eq!(dq[0].effective_scale, PlateMode::VfxEdit.default_strength() * 4.0);
         assert_eq!(dk[0].effective_scale, PlateMode::VfxEdit.default_strength() * 6.0);
-    }
-
-    #[test]
-    fn should_release_ephemera_for_vram_handles_zero_tight_and_spacious_vram() {
-        let gib = 1024 * 1024 * 1024_u64;
-        // `free_vram == 0` means VRAM is exhausted or at the configured `--gpu-memory-limit` cap:
-        // MUST release ephemera (both pre-decode and pre-gather).
-        assert!(should_release_ephemera_for_vram(
-            0,
-            2 * gib,
-            H3_VAE_RETAIN_HEADROOM_BYTES
-        ));
-        assert!(should_release_ephemera_for_vram(
-            0,
-            0,
-            H3_VAE_GATHER_HEADROOM_BYTES
-        ));
-        // Tight consumer GPU headroom (< needed + 2 GiB) releases ephemera.
-        assert!(should_release_ephemera_for_vram(
-            3 * gib,
-            2 * gib,
-            H3_VAE_RETAIN_HEADROOM_BYTES
-        ));
-        // Exact boundary and spacious datacenter GPU (80 GiB H100) keep DiT ephemera warm.
-        assert!(!should_release_ephemera_for_vram(
-            4 * gib,
-            2 * gib,
-            H3_VAE_RETAIN_HEADROOM_BYTES
-        ));
-        assert!(!should_release_ephemera_for_vram(
-            40 * gib,
-            2 * gib,
-            H3_VAE_RETAIN_HEADROOM_BYTES
-        ));
-        // Saturating addition avoids wrap-around overflow.
-        assert!(should_release_ephemera_for_vram(
-            100 * gib,
-            u64::MAX,
-            H3_VAE_RETAIN_HEADROOM_BYTES
-        ));
     }
 }

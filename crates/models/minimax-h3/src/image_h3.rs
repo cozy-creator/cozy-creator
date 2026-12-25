@@ -5,18 +5,17 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::AttentionPolicy;
-use strassen::author::{BiasMode, ProbeWeightResolver, derive_manifest_from_graphs};
+use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::*;
 use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 
 use crate::pdd::AdalnTableLayout;
-use crate::ref2va::{GaussianRng, StepTimestepPlan, frame_position_grid};
+use crate::ref2va::{GaussianRng, frame_position_grid};
 use crate::runner::{
-    H3DitBlockSpec, H3PackedSegment, dynamic_linear_f32, forward_h3_adaln_block_proj,
-    forward_h3_adaln_time_embed, forward_h3_dit_blocks, forward_h3_token_refiner,
-    linear_auto_cast,
+    H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec, forward_h3_adaln_block_proj,
+    forward_h3_adaln_time_embed, forward_h3_ref2va_dit_velocities, forward_h3_token_refiner,
 };
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
 use crate::video_vae::encoder::{H3VaeEncoderConfig, encode_h3_vae_clip_f32};
@@ -623,49 +622,6 @@ pub fn build_h3_image_packed_layout_with_offsets(
     })
 }
 
-pub fn h3_image_step_timesteps(
-    layout: &H3ImagePackedLayout,
-    step_idx: usize,
-) -> Result<StepTimestepPlan> {
-    if step_idx >= H3_IMAGE_STEPS {
-        return Err(MinimaxH3Error::Schedule(format!("h3-image step_idx {step_idx} out of bounds")));
-    }
-    let t = h3_image_timesteps()[step_idx];
-    let mut row_ts = vec![t; layout.total_tokens];
-    let ref_start = layout.image_indices.start;
-    for slot in &mut row_ts[ref_start..ref_start + layout.reference_rows] {
-        *slot = H3_IMAGE_NOISE_AUG;
-    }
-    let mut unique = Vec::new();
-    for &v in &row_ts {
-        if !unique.iter().any(|&u: &f32| u.to_bits() == v.to_bits()) { unique.push(v); }
-    }
-    unique.sort_by(|a, b| a.total_cmp(b));
-    let timestep_indices = row_ts
-        .iter()
-        .map(|&v| unique.iter().position(|&u| u.to_bits() == v.to_bits()).unwrap())
-        .collect();
-    Ok(StepTimestepPlan { unique_timesteps: unique, timestep_indices })
-}
-
-pub fn h3_image_text_tag_runs(token_tags: &[u8], text_len: usize) -> Result<Vec<(Range<usize>, u8)>> {
-    if text_len == 0 || token_tags.len() < text_len {
-        return Err(MinimaxH3Error::Geometry(format!("invalid text_len={text_len}")));
-    }
-    let mut runs: Vec<(Range<usize>, u8)> = Vec::new();
-    for (idx, &tag) in token_tags[..text_len].iter().enumerate() {
-        if tag > H3_IMAGE_TEXT_TAG {
-            return Err(MinimaxH3Error::InvalidRequest(format!("invalid image token tag {tag}")));
-        }
-        if let Some((r, t)) = runs.last_mut() && *t == tag && r.end == idx {
-            r.end = idx + 1;
-        } else {
-            runs.push((idx..idx + 1, tag));
-        }
-    }
-    Ok(runs)
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3ImageRngDraws {
     pub posterior_noise: Vec<(u32, u32, Vec<f32>)>,
@@ -700,18 +656,21 @@ pub fn draw_h3_image_rng<R: GaussianRng>(
     Ok(H3ImageRngDraws { posterior_noise, target_noise, reference_noise })
 }
 
-pub fn pack_h3_image_latents(
+/// Mix reference conditioning latents with Gaussian `noise_aug` and patchify condition + target
+/// latents for both `minimax-h3-image` and `p-h3-image`, returning `(cond_rows, target_rows, cond_row_count)`.
+pub fn pack_h3_image_condition_and_target_latents(
     references: &[(u32, u32, &[f32])],
     reference_noise: &[(u32, u32, &[f32])],
-    target_noise: &[f32],
+    target_init: &[f32],
     target_latent_h: u32,
     target_latent_w: u32,
-) -> Result<(Vec<f32>, usize)> {
+    noise_aug: f32,
+) -> Result<(Option<Vec<f32>>, Vec<f32>, usize)> {
     if references.len() != reference_noise.len() {
         return Err(MinimaxH3Error::Geometry("references/noise len mismatch".into()));
     }
-    let (level, inv_level) = (H3_IMAGE_NOISE_AUG, 1.0f32 - H3_IMAGE_NOISE_AUG);
-    let (mut rows, mut ref_row_count) = (Vec::new(), 0usize);
+    let (level, inv_level) = (noise_aug, 1.0f32 - noise_aug);
+    let (mut cond_rows, mut ref_row_count) = (Vec::new(), 0usize);
     for (&(rh, rw, r_vals), &(nh, nw, n_vals)) in references.iter().zip(reference_noise.iter()) {
         if rh != nh || rw != nw || r_vals.len() != n_vals.len() {
             return Err(MinimaxH3Error::Geometry("reference latent/noise shape mismatch".into()));
@@ -719,11 +678,16 @@ pub fn pack_h3_image_latents(
         let mixed: Vec<f32> = r_vals.iter().zip(n_vals.iter()).map(|(&l, &e)| level * l + inv_level * e).collect();
         let patched = patchify_video_latents(&mixed, H3_IMAGE_LATENT_CHANNELS, 1, rh as usize, rw as usize)?;
         ref_row_count += ((rh / 2) * (rw / 2)) as usize;
-        rows.extend_from_slice(&patched);
+        cond_rows.extend_from_slice(&patched);
     }
-    let tgt = patchify_video_latents(target_noise, H3_IMAGE_LATENT_CHANNELS, 1, target_latent_h as usize, target_latent_w as usize)?;
-    rows.extend_from_slice(&tgt);
-    Ok((rows, ref_row_count))
+    let target_rows = patchify_video_latents(
+        target_init,
+        H3_IMAGE_LATENT_CHANNELS,
+        1,
+        target_latent_h as usize,
+        target_latent_w as usize,
+    )?;
+    Ok(((ref_row_count > 0).then_some(cond_rows), target_rows, ref_row_count))
 }
 
 pub fn unpatchify_h3_image_rows(rows: &[f32], latent_h: u32, latent_w: u32) -> Result<Vec<f32>> {
@@ -795,86 +759,16 @@ pub async fn encode_h3_image_reference_rgb8(
     Ok((cw, even_h as u32, even_w as u32))
 }
 
-/// One complete on-device `minimax-h3-image` 6-step PDD denoising step (`Ops<'g>`):
-/// projects `[refs | target_x]` -> packs `[text | refs | target]` -> 50 shared DiT blocks ->
-/// `norm_out.norm` -> strict-FP32 `pdd_proj_out` (dynamic `(w, b)` for shared `GraphFingerprint`
-/// across all 6 steps, or static `pdd_proj_out.{step_idx}` for manifest derivation) -> Euler update.
-#[allow(clippy::too_many_arguments)]
-pub fn forward_h3_image_dit_step<'g>(
-    ops: &Ops<'g>,
-    cfg: &MinimaxH3ImageConfig,
-    spec: &H3DitBlockSpec,
-    step_idx: usize,
-    text_len: usize,
-    ref_len: usize,
-    target_len: usize,
-    target_x_f32: Value<'g>,
-    ref_x_f32: Option<Value<'g>>,
-    refined_text: Option<Value<'g>>,
-    adaln_step: Value<'g>,
-    norm_out_step: Value<'g>,
-    rope_cos: Value<'g>,
-    rope_sin: Value<'g>,
-    dt_scalar: Value<'g>,
-    dynamic_head: Option<(Value<'g>, Value<'g>)>,
-) -> AuthorResult<Value<'g>> {
-    let act_dtype = ops.dtype(adaln_step)?;
-    let h = cfg.dit.hidden_size as usize;
-    let patch_dim = cfg.dit.video_patch_dim() as usize;
-
-    let mut parts = Vec::with_capacity(3);
-    if let Some(txt) = refined_text && text_len > 0 {
-        parts.push(if ops.dtype(txt)? != act_dtype { ops.cast(txt, act_dtype)? } else { txt });
-    }
-    if let Some(rf) = ref_x_f32 && ref_len > 0 {
-        let r_h = linear_auto_cast(ops, "proj_in", rf, h, BiasMode::Required)?;
-        parts.push(if ops.dtype(r_h)? != act_dtype { ops.cast(r_h, act_dtype)? } else { r_h });
-    }
-    let tgt_offset = parts.iter().try_fold(0usize, |acc, &v| Ok::<_, AuthorError>(acc + ops.shape(v)?[0]))?;
-    if target_len > 0 {
-        let t_h = linear_auto_cast(ops, "proj_in", target_x_f32, h, BiasMode::Required)?;
-        parts.push(if ops.dtype(t_h)? != act_dtype { ops.cast(t_h, act_dtype)? } else { t_h });
-    }
-    let packed_in = if parts.len() == 1 { parts[0] } else { ops.concat(&parts, 0)? };
-    let hidden = forward_h3_dit_blocks(ops, &cfg.dit, spec, packed_in, adaln_step, rope_cos, rope_sin)?;
-
-    if target_len == 0 {
-        return Ok(target_x_f32);
-    }
-    let row = ops.reshape(ops.slice(norm_out_step, 0, 0, 1)?, [2, h])?;
-    let (sh, sc) = (ops.slice(row, 0, 0, 1)?, ops.slice(row, 0, 1, 1)?);
-    let tgt_h = ops.reshape(ops.slice(hidden, 0, tgt_offset, target_len)?, [1, target_len, h])?;
-    let normed = ops.reshape(
-        ops.modulate(
-            tgt_h,
-            &Mod {
-                shift: Some(sh),
-                scale: sc,
-                rows: Rows::PerBatch,
-            },
-            Norm::rms(NormWeight::Plain("norm_out.norm")),
-            cfg.dit.final_norm_eps,
-        )?,
-        [target_len, h],
-    )?;
-    let pred_f32 = if let Some((hw, hb)) = dynamic_head {
-        dynamic_linear_f32(ops, normed, hw, hb)?
-    } else {
-        let pred = linear_auto_cast(ops, &format!("pdd_proj_out.{step_idx}"), normed, patch_dim, BiasMode::Required)?;
-        if ops.dtype(pred)? != DType::F32 { ops.cast(pred, DType::F32)? } else { pred }
-    };
-    ops.add(target_x_f32, ops.scale_by(pred_f32, dt_scalar)?)
-}
-
 /// Derive the single-source-of-truth [`WeightManifest`] for `MiniMaxH3ImageTransformer2DModel`
-/// purely from `Ops::record`.
+/// purely from `Ops::record` using the shared [`forward_h3_ref2va_dit_velocities`] forward pass
+/// (with `fold_norm_weights: false` so `norm1.weight`/`norm2.weight` stay in the derived manifest).
 pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<WeightManifest> {
     config.validate()?;
     let probe = ProbeWeightResolver;
     let h = config.dit.hidden_size as usize;
     let t_dim = config.dit.text_dim as usize;
     let patch_dim = config.dit.video_patch_dim() as usize;
-    let half = config.dit.rotary_dim() as usize / 2;
+    let half = config.dit.rotary_dim() / 2;
 
     let refiner_g = Ops::record(
         &[("text", TensorDesc::contiguous(vec![2, t_dim], DType::Bf16))],
@@ -884,7 +778,7 @@ pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<Wei
     .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;
 
     let mut graphs = vec![refiner_g];
-    let spec = H3DitBlockSpec {
+    let blocks = H3DitBlockSpec {
         segments: vec![
             H3PackedSegment { start: 0, len: 2, t_slot: 0, tag: H3_IMAGE_TEXT_TAG },
             H3PackedSegment { start: 2, len: 2, t_slot: 0, tag: H3_IMAGE_TAG },
@@ -900,6 +794,18 @@ pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<Wei
         fold_norm_weights: false,
     };
     for step_idx in 0..config.num_pdd_heads {
+        let step_spec = H3Ref2VaStepSpec {
+            blocks: blocks.clone(),
+            pack_runs: vec![
+                H3PackRun::Static { offset: 0, len: 2 },
+                H3PackRun::TargetVideo { offset: 0, len: 2 },
+            ],
+            target_video_len: 2,
+            target_audio_len: 0,
+            update_video: true,
+            update_audio: false,
+            video_proj_name: Some(format!("pdd_proj_out.{step_idx}")),
+        };
         let g = Ops::record(
             &[
                 ("target", TensorDesc::contiguous(vec![2, patch_dim], DType::F32)),
@@ -908,11 +814,13 @@ pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<Wei
                 ("norm_out", TensorDesc::contiguous(vec![1, 2, h], DType::Bf16)),
                 ("cos", TensorDesc::contiguous(vec![4, half], DType::F32)),
                 ("sin", TensorDesc::contiguous(vec![4, half], DType::F32)),
-                ("dt", TensorDesc::contiguous(vec![1], DType::F32)),
             ],
             &probe,
             |ops, xs| {
-                forward_h3_image_dit_step(ops, config, &spec, step_idx, 2, 0, 2, xs[0], None, Some(xs[1]), xs[2], xs[3], xs[4], xs[5], xs[6], None)
+                let (vp, _) = forward_h3_ref2va_dit_velocities(
+                    ops, &config.dit, &step_spec, xs[0], None, Some(xs[1]), None, xs[2], xs[3], xs[4], xs[5], None, None,
+                )?;
+                Ok(vp.expect("video velocity"))
             },
         )
         .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;

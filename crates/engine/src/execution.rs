@@ -230,9 +230,12 @@ pub(crate) struct Engine {
     settled: OnceLock<Settled>,
     /// Each preparing run's stop, and whether it has begun what cannot stop (`Stoppable`).
     preparations: Mutex<HashMap<RunKey, Preparation>>,
+    /// The machine stops (`stop_preparations`). Set and read under `preparations`.
+    preparations_stopped: AtomicBool,
     /// Runs a GPU fault failed (`fault`): their failure, whatever their executor said after.
     faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
-    /// How each run ended whose end the journal didn't take, until it does (`reconcile`), and its processes still to end, if any.
+    /// How each run ended that can't be finished yet, until it is (`reconcile`): processes of its still have to end, or the journal
+    /// didn't take its end.
     unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
     /// Each running run's previews (cr-282), dropped at its end.
     previews: Mutex<HashMap<RunKey, Previewing>>,
@@ -256,6 +259,8 @@ impl Drop for Engine {
 struct Preparation {
     stop: Cancel,
     committed: bool,
+    /// The machine's stop ended it, not its run's cancel.
+    interrupted: bool,
     halt: Option<Halt>,
 }
 
@@ -292,6 +297,11 @@ impl Stoppable {
         };
         stop.cancel();
         if let Some(halt) = halt { let _ = halt(); }
+    }
+
+    /// Whether the machine's stop ended it: its run stays preparing, for the next start.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.engine.preparations.lock().unwrap().get(&self.key).is_some_and(|preparation| preparation.interrupted)
     }
 
     /// From here on the run cannot stop (an upload finalizing at its Hub): it refuses
@@ -485,6 +495,7 @@ impl Engine {
             memo: OnceLock::new(),
             settled: OnceLock::new(),
             preparations: Mutex::new(HashMap::new()),
+            preparations_stopped: AtomicBool::new(false),
             faults: Mutex::new(HashMap::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
@@ -1072,11 +1083,38 @@ impl Engine {
     pub(crate) fn stoppable(self: &Arc<Self>, id: &str) -> Stoppable {
         let key = self.run_key(id);
         let stop = Cancel::default();
-        self.preparations.lock().unwrap().insert(key.clone(), Preparation { stop: stop.clone(), committed: false, halt: None });
+        {
+            let mut preparations = self.preparations.lock().unwrap();
+            let interrupted = self.preparations_stopped.load(Ordering::Relaxed);
+            if interrupted {
+                stop.cancel();
+            }
+            preparations.insert(key.clone(), Preparation { stop: stop.clone(), committed: false, interrupted, halt: None });
+        }
         if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) {
             stop.cancel();
         }
         Stoppable { engine: self.clone(), key, stop }
+    }
+
+    /// The machine stops: each preparation ends, and one that registers later at once. One past its point of no return ends too, as
+    /// the next start asks its Hub to finalize the same again.
+    pub(crate) fn stop_preparations(&self) {
+        let halts: Vec<Halt> = {
+            let mut preparations = self.preparations.lock().unwrap();
+            self.preparations_stopped.store(true, Ordering::Relaxed);
+            (preparations.values_mut())
+                .filter(|preparation| !preparation.stop.is_cancelled())
+                .filter_map(|preparation| {
+                    preparation.interrupted = true;
+                    preparation.stop.cancel();
+                    preparation.halt.clone()
+                })
+                .collect()
+        };
+        for halt in halts {
+            let _ = halt();
+        }
     }
 
     /// A memoizable run's success is kept by `objects` from now on (`Objects::keep`).
@@ -3297,7 +3335,8 @@ impl Engine {
     pub(crate) fn finish(&self, id: &str, outcome: Outcome) -> io::Result<Execution> {
         let key = self.run_key(id);
         if self.run_table.is_ephemeral_child(&key) {
-            let outcome = self.faulted(id, outcome);
+            let (outcome, _) = self.ended_as(&key, outcome, vec![]);
+            self.unwritten_ends.lock().unwrap().remove(&key);
             // Pin completed output blobs under the parent BEFORE transitioning to terminal and
             // firing completion callbacks (preventing `Calls::ended(&child_id)` from racing to
             // free the child's output blob before `deliver_child_result` pins it, `cl-1495`).
@@ -3501,20 +3540,21 @@ impl Engine {
         Ok(record)
     }
 
-    /// Custody is durable before post-response cleanup; no terminal or public result yet.
+    /// Custody is durable before post-response cleanup; no terminal or public result yet. The dispatch loop finishes it once
+    /// `processes` have ended (`write_ends`).
     pub(crate) fn defer_completion(
         &self, id: &str, outcome: Outcome, processes: Vec<Birth>,
     ) -> io::Result<()> {
         let key = self.run_key(id);
         if self.run_table.is_ephemeral_child(&key) {
-            let outcome = self.faulted(id, outcome);
+            let (outcome, processes) = self.ended_as(&key, outcome, processes);
             if processes.is_empty() {
                 return self.finish(id, outcome).map(drop);
             }
-            if let Some(((), waiters)) = self.run_table.mutate(&key, |live| {
+            if let Some((held, waiters)) = self.run_table.mutate(&key, |live| {
                 let record = &mut live.record;
                 if record.state.terminal() || record.pending_completion.is_some() {
-                    return Ok(());
+                    return Ok(!record.state.terminal());
                 }
                 if !matches!(record.state, State::Starting | State::Running) {
                     return Err(io::Error::other("only an active attempt can hold an outcome"));
@@ -3532,9 +3572,12 @@ impl Engine {
                     outcome: outcome.clone(),
                     processes: processes.clone(),
                 });
-                Ok(())
+                Ok(true)
             })? {
                 waiters.fire();
+                if held {
+                    return self.keep_end(&key, outcome, processes, Ok(()));
+                }
             }
             return Ok(());
         }
@@ -3546,10 +3589,12 @@ impl Engine {
             let progress = self.progress.lock();
             self.with_journal_deferred(|j| j.defer_completion(id, outcome.clone(), processes.clone(), progress.get(&key)))
         };
+        let ended = deferred.as_ref().is_ok_and(|(record, _)| record.state.terminal());
+        let processes = if ended { vec![] } else { processes };
         self.keep_end(&key, outcome, processes, deferred.and_then(|(_, flush)| flush.wait()))
     }
 
-    /// How run `key` ended and its processes still to end: as when that couldn't be written, whatever failed after, else as given.
+    /// How run `key` ended and its processes still to end: as it was kept, whatever failed after, else as given.
     fn ended_as(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>) -> (Outcome, Vec<Birth>) {
         let kept = self.unwritten_ends.lock().unwrap().get(key).cloned();
         kept.unwrap_or_else(|| (self.faulted(&key.id, outcome), processes))
@@ -3560,22 +3605,15 @@ impl Engine {
         self.unwritten_ends.lock().unwrap().get(key).is_some_and(|(_, processes)| all_ended(processes))
     }
 
-    /// Keeps how run `key` ended if the journal didn't take it now, and forgets it if it did or never will.
+    /// Keeps how run `key` ended while `processes` still have to end or if the journal didn't take it now, else forgets it.
     fn keep_end<T>(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>, written: io::Result<T>) -> io::Result<T> {
         let mut ends = self.unwritten_ends.lock().unwrap();
-        match &written {
-            Err(error) if crate::journal::unwritten(error) => ends.insert(key.clone(), (outcome, processes)),
-            _ => ends.remove(key),
+        let keeps = match &written {
+            Ok(_) => !processes.is_empty(),
+            Err(error) => crate::journal::unwritten(error),
         };
+        if keeps { ends.insert(key.clone(), (outcome, processes)) } else { ends.remove(key) };
         written
-    }
-
-    /// The caller has proved that the executor is idle in its pool, or its teardown ended.
-    pub(crate) fn finish_pending(&self, id: &str) -> io::Result<()> {
-        if let Some(pending) = self.get(id)?.pending_completion {
-            self.finish(id, pending.outcome)?;
-        }
-        Ok(())
     }
 
     /// A memoizable run's success, its files kept for its signer, to hold as it completes: a
@@ -4077,7 +4115,7 @@ impl Engine {
 
     /// Fast-path steady-state reconcile check for `Service::dispatch_loop`: once boot-time
     /// reconciliation confirms zero prior-incarnation orphans remain and no `unwritten_ends`
-    /// await retry, returns immediately with zero SQLite lock contention (`cl-1495`, `cl-1474`).
+    /// await their processes' exit or a retry, returns immediately with zero SQLite lock contention (`cl-1495`, `cl-1474`).
     pub(crate) fn reconcile_if_needed(&self) -> io::Result<()> {
         if !self.has_unowned_orphans.load(Ordering::Acquire)
             && self.unwritten_ends.lock().unwrap().is_empty()
@@ -4133,7 +4171,7 @@ impl Engine {
         failed.map_or_else(|| self.nonterminal(1024), Err)
     }
 
-    /// Writes how runs of this scope ended that the journal didn't take then (`keep_end`): whether it took any, and the first error. If it
+    /// Finishes the runs of this scope that couldn't be when they ended (`keep_end`): whether any changed, and the first error. If it
     /// `waits` for another program, then for all together as long as for one.
     fn write_ends(&self, mut waits: bool) -> (bool, Option<io::Error>) {
         let (scope, mut changed, mut failed) = (self.current_vault_scope(), false, None);
@@ -4143,13 +4181,25 @@ impl Engine {
             // Its own thread may still be ending it.
             if self.owns_key(&key) { continue; }
             let open = if waits { Ok(()) } else { self.writable(&key.id) };
-            let written = open.and_then(|()| self.get(&key.id)).and_then(|record| match record.state {
-                State::Queued => self.write_preparation_end(&key.id, outcome).map(drop),
-                _ if all_ended(&processes) => self.finish(&key.id, outcome).map(drop),
-                _ => self.defer_completion(&key.id, outcome, processes),
+            let record = open.and_then(|()| self.get(&key.id));
+            if record.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+                // Forgotten with its project.
+                self.unwritten_ends.lock().unwrap().remove(&key);
+                continue;
+            }
+            let written = record.and_then(|record| match record.state {
+                State::Queued => self.write_preparation_end(&key.id, outcome).map(|_| true),
+                // One stuck in the kernel runs nothing again (`settle`).
+                _ if all_ended(&processes) || platform::contain::all_stuck(&processes) => self.finish(&key.id, outcome).map(|_| {
+                    self.prune_if_parent_terminal(&key.id);
+                    true
+                }),
+                // Their exit wakes dispatch (`watch_process`), and so does one found stuck (`Pool::watch_stuck`).
+                _ if record.pending_completion.is_some() => Ok(false),
+                _ => self.defer_completion(&key.id, outcome, processes).map(|()| true),
             });
             match written {
-                Ok(()) => changed = true,
+                Ok(took) => changed |= took,
                 Err(error) => {
                     waits &= !crate::journal::unwritten(&error);
                     crate::journal::missed(&mut failed, &key.id, &error);
@@ -4666,6 +4716,17 @@ fn holds_project(root: &Path, project_id: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A run accepted just before the machine stops registers its preparation after the stop went by.
+    #[test]
+    fn a_preparation_that_registers_after_the_stop_ends_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        engine.stop_preparations();
+        let late = engine.stoppable("late");
+        assert!(late.stop.is_cancelled() && late.interrupted());
+    }
 
     /// A worker counts each part's bytes from its own start: an answer said in two parts, one after a thought, is whole, and words
     /// it says again are told once.
@@ -5780,5 +5841,41 @@ mod tests {
             State::Failed,
             "unowned Birth::own() orphan must settle cleanly on same-process Engine reboot"
         );
+    }
+
+    /// cl-1596: a machine that stops while a killed worker still exits ends its run at the next start, as it ended.
+    #[cfg(unix)]
+    #[test]
+    fn how_a_run_ended_outlives_a_stop_before_its_worker_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Engine::open(&dir.path().join("exec"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+        let mut worker = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let birth = Birth::of(worker.id()).unwrap();
+        let engine = open();
+        let accepting = crate::journal::Accepting { id: "faulted", digest: "sha256:faulted", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let run = engine.accept_runs("u", vec![accepting], false).unwrap().remove(0).unwrap().0.id;
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&run, 0)?);
+                j.register_process(&run, birth.clone())?;
+                j.running(&run, None).map(drop)
+            })
+            .unwrap();
+        let broke = crate::journal::Failure::abandoned("the attention kernel broke the GPU");
+        engine.defer_completion(&run, Outcome::Failed(broke), vec![birth.clone()]).unwrap();
+        engine.write_last();
+        assert_eq!(engine.get(&run).unwrap().state, State::Running);
+        drop(engine);
+
+        // As `Service::open` does.
+        let engine = open();
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&run).unwrap().state, State::Running);
+        engine.end_orphan(birth).unwrap();
+        worker.wait().unwrap();
+        engine.reconcile_if_needed().unwrap();
+        let ended = engine.get(&run).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        assert!(ended.failure.unwrap().contains("the attention kernel broke the GPU"));
     }
 }

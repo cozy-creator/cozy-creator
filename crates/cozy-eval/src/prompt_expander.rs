@@ -2183,6 +2183,7 @@ impl CalciferRewriteHttpClient {
                 character_look: None, video_span: None,
                 seeds: Vec::new(),
                 takes: Vec::new(),
+                gpus: None,
                 agreed: None,
                 rewriter: None,
                 no_enhance: false,

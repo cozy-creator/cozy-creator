@@ -262,6 +262,8 @@ pub struct Writer {
     format_version: format::HeaderVersion,
     spool: File,
     spool_len: u64,
+    /// Set once an ephemeral commit starts hole-punching consumed spool ranges; poisons retry.
+    spool_reclaimed: bool,
     journal: Option<File>,
     /// Journal lines whose bytes are not yet durable.
     pending: Vec<u8>,
@@ -325,6 +327,7 @@ impl Writer {
             format_version: base.map_or(format::HeaderVersion::V1, |b| b.header().version()),
             spool,
             spool_len: 0,
+            spool_reclaimed: false,
             journal,
             pending: Vec::new(),
             unflushed: 0,
@@ -636,11 +639,15 @@ impl Writer {
             .sum();
         let mut packed = 0;
         progress(packed, total);
+        if self.key.is_none() {
+            // Drop any speculative EOF preallocation (e.g. XFS delayed allocation) before packing.
+            let _ = self.spool.set_len(self.spool_len);
+        }
         for (chunk, mut slices) in packs {
             slices.sort_by_key(|s| s.dst_offset);
             let mut admit = self.dest.admit(self.hold.as_ref())?;
             let mut end = 0;
-            for slice in slices {
+            for slice in &slices {
                 write_zeros(&mut admit, slice.dst_offset - end, &self.dir)?;
                 let mut spool = &self.spool;
                 spool
@@ -654,6 +661,12 @@ impl Writer {
             let object = admit.finish()?;
             debug_assert_eq!(object.length, plan.chunks[chunk]);
             chunks[chunk] = Some(object);
+            if self.key.is_none() {
+                for slice in &slices {
+                    self.spool_reclaimed = true;
+                    punch_consumed_spool_range(&self.spool, slice.spool_offset, slice.length);
+                }
+            }
             progress(packed, total);
         }
 
@@ -796,6 +809,10 @@ impl Writer {
         let total: u64 = packs.values().flatten().map(|slice| slice.length).sum();
         let mut packed = 0u64;
         progress(packed, total);
+        if self.key.is_none() {
+            // Drop any speculative EOF preallocation (e.g. XFS delayed allocation) before packing.
+            let _ = self.spool.set_len(self.spool_len);
+        }
 
         let mut chunks: Vec<ObjectRef> = Vec::with_capacity(plan.chunks.len());
         for (chunk, &chunk_len) in plan.chunks.iter().enumerate() {
@@ -803,7 +820,7 @@ impl Writer {
             slices.sort_by_key(|s| s.dst_offset);
             let mut admit = self.dest.admit(self.hold.as_ref())?;
             let mut end = 0u64;
-            for slice in slices {
+            for slice in &slices {
                 write_zeros(&mut admit, slice.dst_offset - end, &self.dir)?;
                 let mut spool = &self.spool;
                 spool
@@ -820,6 +837,12 @@ impl Writer {
             let object = admit.finish()?;
             debug_assert_eq!(object.length, chunk_len);
             chunks.push(object);
+            if self.key.is_none() {
+                for slice in &slices {
+                    self.spool_reclaimed = true;
+                    punch_consumed_spool_range(&self.spool, slice.spool_offset, slice.length);
+                }
+            }
             progress(packed, total);
         }
 
@@ -1045,10 +1068,15 @@ impl Writer {
     }
 
     fn live(&mut self) -> Result<()> {
-        match self.fence {
-            Some(_) => Ok(()),
-            None => Err(bad("the writer has committed")),
+        if self.fence.is_none() {
+            return Err(bad("the writer has committed"));
         }
+        if self.spool_reclaimed {
+            return Err(bad(
+                "ephemeral writer spool was reclaimed during an interrupted commit",
+            ));
+        }
+        Ok(())
     }
 
     fn ready(&mut self, component: &str, key: &str) -> Result<()> {
@@ -1831,5 +1859,393 @@ fn sweep_anonymous(writers: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Best-effort reclamation of consumed spool blocks during a non-resumable commit.
+///
+/// Only strictly interior 4 KiB-aligned blocks (`[ceil_4k(offset) .. floor_4k(offset + length))`)
+/// are punched so adjacent unconsumed slices sharing a boundary block are never touched. Drops peak
+/// disk usage during `Writer::commit` / `commit_v2` on large checkpoints (e.g. 190 GB models) from
+/// `2x` (`spool + blobs`) to `1x` (`blobs`), keeping `tfs migrate-v2` within `2x` total disk.
+#[cfg(target_os = "linux")]
+fn punch_consumed_spool_range(spool: &File, offset: u64, length: u64) {
+    const BLOCK: u64 = 4096;
+    let Some(end) = offset.checked_add(length) else {
+        return;
+    };
+    let Some(start_aligned) = offset.checked_add(BLOCK - 1).map(|v| v & !(BLOCK - 1)) else {
+        return;
+    };
+    let end_aligned = end & !(BLOCK - 1);
+    if end_aligned <= start_aligned {
+        return;
+    }
+    let _ = rustix::fs::fallocate(
+        spool,
+        rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE,
+        start_aligned,
+        end_aligned - start_aligned,
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn punch_consumed_spool_range(_spool: &File, _offset: u64, _length: u64) {}
+
 #[cfg(test)]
 mod group_tests;
+
+#[cfg(test)]
+mod spool_reclaim_tests {
+    use super::*;
+    use crate::format::{ClassRef, Config, Dtype, GroupKind};
+    use crate::store::StoreWriter;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn punch_consumed_spool_range_preserves_boundary_bytes_and_reclaims_blocks() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.bin");
+        let mut file = open(&path, true, false).unwrap();
+
+        // 1 MiB file filled with deterministic non-zero sentinel bytes.
+        let total = 1024 * 1024usize;
+        let prefix_len = 4096 - 17;
+        let punched_len = 512 * 1024 + 30;
+        let mut data = vec![0xA5u8; total];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i % 251) + 1) as u8;
+        }
+        file.write_all(&data).unwrap();
+        file.sync_data().unwrap();
+        let blocks_before = file.metadata().unwrap().blocks();
+
+        punch_consumed_spool_range(&file, prefix_len as u64, punched_len as u64);
+
+        let mut after = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut after).unwrap();
+        assert_eq!(after.len(), total);
+
+        // Strictly interior 4 KiB-aligned range [4096 .. 4096 + 512*1024) was punched (reads as 0).
+        let start_aligned = 4096usize;
+        let end_aligned = (prefix_len + punched_len) & !4095;
+        assert!(end_aligned > start_aligned);
+        // Every byte outside the strictly interior aligned range MUST be 100% intact.
+        assert_eq!(&after[..start_aligned], &data[..start_aligned]);
+        assert_eq!(&after[end_aligned..], &data[end_aligned..]);
+        assert!(after[start_aligned..end_aligned].iter().all(|&b| b == 0));
+
+        let blocks_after = file.metadata().unwrap().blocks();
+        assert!(
+            blocks_after < blocks_before,
+            "expected blocks_after ({blocks_after}) < blocks_before ({blocks_before})"
+        );
+    }
+
+    #[derive(Debug)]
+    struct FaultyUpload {
+        fail_sealed_on: usize,
+        fail_commit_once: std::sync::atomic::AtomicBool,
+        sealed_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FaultyUpload {
+        fn fail_chunk(call: usize) -> Arc<Self> {
+            Arc::new(Self {
+                fail_sealed_on: call,
+                fail_commit_once: std::sync::atomic::AtomicBool::new(false),
+                sealed_calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn fail_commit_once() -> Arc<Self> {
+            Arc::new(Self {
+                fail_sealed_on: 0,
+                fail_commit_once: std::sync::atomic::AtomicBool::new(true),
+                sealed_calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl Upload for FaultyUpload {
+        fn sealed(&self, _store: &Store, _object: &ObjectRef) -> err::Result<()> {
+            let call = self.sealed_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_sealed_on != 0 && call == self.fail_sealed_on {
+                return err::refuse(err::Code::TRANSFER_FAILED, "injected chunk upload failure");
+            }
+            Ok(())
+        }
+
+        fn commit(
+            &self,
+            header: Vec<u8>,
+            repo: &BTreeMap<String, ObjectRef>,
+        ) -> err::Result<Tree> {
+            if self.fail_commit_once.swap(false, Ordering::SeqCst) {
+                return err::refuse(err::Code::TRANSFER_FAILED, "injected commit upload failure");
+            }
+            let header_ref = ObjectRef {
+                sha256: crate::sha256::hex_digest(&header),
+                length: header.len() as u64,
+            };
+            Tree::of("", header_ref, repo).map_err(|e| err::Refusal {
+                code: err::Code::IO_FAILED,
+                detail: e.to_string(),
+            })
+        }
+    }
+
+    fn open_test_store(dir: &Path) -> (StoreWriter, Store) {
+        let mut handle = StoreWriter::open_exclusive(dir).unwrap();
+        handle
+            .complete_reconciliation(&Default::default(), &Default::default())
+            .unwrap();
+        let store = handle.store().clone();
+        (handle, store)
+    }
+
+    fn non_zero_bytes(len: usize, seed: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (((i.wrapping_mul(seed).wrapping_add(seed)) % 251) + 1) as u8)
+            .collect()
+    }
+
+    fn write_two_chunk_model(
+        w: &mut Writer,
+        version: format::HeaderVersion,
+        a_bytes: &[u8],
+        b_bytes: &[u8],
+    ) {
+        w.set_format_version(version);
+        w.component(
+            "model",
+            ClassRef::new("cozy", "1", "Test"),
+            Config::new(),
+            None,
+        )
+        .unwrap();
+        if version == format::HeaderVersion::V2 {
+            w.set_component_arch("model", "cozy.test/1").unwrap();
+        }
+        w.get("model")
+            .with_group(1, GroupKind::StreamedBlock { index: 0 })
+            .unwrap()
+            .put(
+                "blk.0.w",
+                &Dtype::U8,
+                &[a_bytes.len() as u64],
+                Data::Plain(Source::Read(&mut &a_bytes[..])),
+            )
+            .unwrap();
+        w.get("model")
+            .with_group(2, GroupKind::StreamedBlock { index: 1 })
+            .unwrap()
+            .put(
+                "blk.1.w",
+                &Dtype::U8,
+                &[b_bytes.len() as u64],
+                Data::Plain(Source::Read(&mut &b_bytes[..])),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn ephemeral_mid_commit_failure_poisons_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_handle, store) = open_test_store(dir.path());
+        // 32 KiB per tensor (well over 4 KiB) so Linux PUNCH_HOLE zeroes interior spool blocks.
+        let a_bytes = non_zero_bytes(32 * 1024, 3);
+        let b_bytes = non_zero_bytes(32 * 1024, 7);
+
+        // 1. Mid-chunk failure on chunk 2 poisons retry in both V1 and V2.
+        for version in [format::HeaderVersion::V1, format::HeaderVersion::V2] {
+            let mut w = Writer::open(&store, None, None).unwrap();
+            let upload = FaultyUpload::fail_chunk(2);
+            w.uploading(Arc::clone(&upload) as Arc<dyn Upload>);
+            write_two_chunk_model(&mut w, version, &a_bytes, &b_bytes);
+
+            assert!(w.commit().is_err(), "{version:?}: chunk 2 upload must fail");
+            assert_eq!(upload.sealed_calls.load(Ordering::SeqCst), 2);
+            assert!(w.spool_reclaimed);
+            assert!(w.committed().is_none());
+            assert!(w.fence.is_some());
+            assert!(w.hold.is_some());
+
+            let retry = w.commit();
+            let err = retry.expect_err("retrying poisoned ephemeral writer must fail");
+            assert!(
+                err.to_string()
+                    .contains("ephemeral writer spool was reclaimed during an interrupted commit"),
+                "unexpected retry error: {err}"
+            );
+            assert_eq!(
+                upload.sealed_calls.load(Ordering::SeqCst),
+                2,
+                "poisoned retry must not repack or upload zeroed chunks"
+            );
+        }
+
+        // 2. Failure during upload.commit keeps fence/hold and raw.committed() intact while poisoning retry.
+        let mut w = Writer::open(&store, None, None).unwrap();
+        w.uploading(FaultyUpload::fail_commit_once());
+        write_two_chunk_model(&mut w, format::HeaderVersion::V2, &a_bytes, &b_bytes);
+
+        assert!(w.commit().is_err(), "upload.commit failure must propagate");
+        assert!(w.spool_reclaimed);
+        assert!(w.fence.is_some());
+        assert!(w.hold.is_some());
+        let local_header = w
+            .committed()
+            .cloned()
+            .expect("local checkpoint remains inspectable via committed() on upload.commit error");
+        let ck = store.checkpoint(&local_header).unwrap();
+        assert_eq!(ck.read("model", "blk.0.w").unwrap(), a_bytes);
+        assert_eq!(ck.read("model", "blk.1.w").unwrap(), b_bytes);
+
+        let retry = w.commit();
+        let err = retry.expect_err("retrying after upload.commit failure must fail");
+        assert!(
+            err.to_string()
+                .contains("ephemeral writer spool was reclaimed during an interrupted commit"),
+            "unexpected retry error: {err}"
+        );
+    }
+
+    #[test]
+    fn resumable_mid_commit_failure_preserves_spool_and_commits_exact_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_handle, store) = open_test_store(dir.path());
+        let a_bytes = non_zero_bytes(32 * 1024, 5);
+        let b_bytes = non_zero_bytes(32 * 1024, 11);
+        let mut expected_spool = Vec::with_capacity(a_bytes.len() + b_bytes.len());
+        expected_spool.extend_from_slice(&a_bytes);
+        expected_spool.extend_from_slice(&b_bytes);
+
+        // 1. Same-writer retry after chunk 2 failure preserves spool and commits exact bytes (V1 & V2).
+        for (idx, version) in [format::HeaderVersion::V1, format::HeaderVersion::V2]
+            .into_iter()
+            .enumerate()
+        {
+            let key = format!("resumable-retry-{idx}");
+            let mut w = Writer::open(&store, None, Some(&key)).unwrap();
+            let upload = FaultyUpload::fail_chunk(2);
+            w.uploading(Arc::clone(&upload) as Arc<dyn Upload>);
+            write_two_chunk_model(&mut w, version, &a_bytes, &b_bytes);
+
+            assert!(w.commit().is_err(), "{version:?}: chunk 2 upload must fail");
+            assert_eq!(upload.sealed_calls.load(Ordering::SeqCst), 2);
+            assert!(!w.spool_reclaimed);
+
+            let mut spool_bytes = Vec::new();
+            w.spool.seek(SeekFrom::Start(0)).unwrap();
+            w.spool.read_to_end(&mut spool_bytes).unwrap();
+            assert_eq!(
+                spool_bytes, expected_spool,
+                "{version:?}: resumable spool must remain 100% unpunched"
+            );
+
+            let header_ref = w.commit().unwrap();
+            let ck = store.checkpoint(&header_ref).unwrap();
+            assert_eq!(ck.read("model", "blk.0.w").unwrap(), a_bytes);
+            assert_eq!(ck.read("model", "blk.1.w").unwrap(), b_bytes);
+        }
+
+        // 2. Drop + reopen by key after chunk 2 failure resumes cleanly with intact spool bytes.
+        let key = "resumable-reopen-v2";
+        {
+            let mut w = Writer::open(&store, None, Some(key)).unwrap();
+            let upload = FaultyUpload::fail_chunk(2);
+            w.uploading(Arc::clone(&upload) as Arc<dyn Upload>);
+            write_two_chunk_model(&mut w, format::HeaderVersion::V2, &a_bytes, &b_bytes);
+            assert!(w.commit().is_err());
+            assert_eq!(upload.sealed_calls.load(Ordering::SeqCst), 2);
+            assert!(!w.spool_reclaimed);
+        }
+        let mut resumed = Writer::open(&store, None, Some(key)).unwrap();
+        assert!(resumed.has("model", "blk.0.w"));
+        assert!(resumed.has("model", "blk.1.w"));
+        resumed.set_format_version(format::HeaderVersion::V2);
+        resumed
+            .component(
+                "model",
+                ClassRef::new("cozy", "1", "Test"),
+                Config::new(),
+                None,
+            )
+            .unwrap();
+        resumed.set_component_arch("model", "cozy.test/1").unwrap();
+        resumed
+            .set_group_kind("model", 1, GroupKind::StreamedBlock { index: 0 })
+            .unwrap();
+        resumed
+            .set_group_kind("model", 2, GroupKind::StreamedBlock { index: 1 })
+            .unwrap();
+        let header_ref = resumed.commit().unwrap();
+        let ck = store.checkpoint(&header_ref).unwrap();
+        assert!(ck.header().is_v2());
+        assert_eq!(ck.read("model", "blk.0.w").unwrap(), a_bytes);
+        assert_eq!(ck.read("model", "blk.1.w").unwrap(), b_bytes);
+    }
+
+    #[test]
+    fn ephemeral_commit_v2_preserves_exact_bytes_across_unaligned_spool_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handle = StoreWriter::open_exclusive(dir.path()).unwrap();
+        handle
+            .complete_reconciliation(&Default::default(), &Default::default())
+            .unwrap();
+        let store = handle.store().clone();
+
+        // Write tensors with unaligned sizes sharing spool 4 KiB blocks and out-of-order groups so
+        // earlier-spooled and later-spooled tensors pack into different chunks.
+        let mut w = Writer::open(&store, None, None).unwrap();
+        w.set_format_version(format::HeaderVersion::V2);
+        let a_bytes: Vec<u8> = (0..10002).map(|i| (i % 251) as u8).collect(); // unaligned, group 2
+        let b_bytes: Vec<u8> = (0..20004).map(|i| ((i * 7) % 251) as u8).collect(); // unaligned, group 1
+        let c_bytes: Vec<u8> = (0..15006).map(|i| ((i * 13) % 251) as u8).collect(); // unaligned, group 0
+        w.component(
+            "model",
+            ClassRef::new("cozy", "1", "Test"),
+            Config::new(),
+            None,
+        )
+        .unwrap();
+        w.set_component_arch("model", "cozy.test/1").unwrap();
+        w.get("model")
+            .with_group(2, GroupKind::StreamedBlock { index: 1 })
+            .unwrap()
+            .put(
+                "blk.1.w",
+                &Dtype::BF16,
+                &[5001],
+                Data::Plain(Source::Read(&mut &a_bytes[..])),
+            )
+            .unwrap();
+        w.get("model")
+            .with_group(1, GroupKind::StreamedBlock { index: 0 })
+            .unwrap()
+            .put(
+                "blk.0.w",
+                &Dtype::BF16,
+                &[10002],
+                Data::Plain(Source::Read(&mut &b_bytes[..])),
+            )
+            .unwrap();
+        w.get("model")
+            .with_group(0, GroupKind::PinnedShared)
+            .unwrap()
+            .put(
+                "shared.w",
+                &Dtype::BF16,
+                &[7503],
+                Data::Plain(Source::Read(&mut &c_bytes[..])),
+            )
+            .unwrap();
+        let header_ref = w.commit().unwrap();
+        let ck = store.checkpoint(&header_ref).unwrap();
+        assert!(ck.header().is_v2());
+        assert_eq!(ck.read("model", "blk.1.w").unwrap(), a_bytes);
+        assert_eq!(ck.read("model", "blk.0.w").unwrap(), b_bytes);
+        assert_eq!(ck.read("model", "shared.w").unwrap(), c_bytes);
+    }
+}

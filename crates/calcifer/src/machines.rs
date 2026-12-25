@@ -1089,11 +1089,18 @@ impl Machines {
             return Ok(());
         }
         let key = self.owner_key()?;
+        let machines = Arc::downgrade(self);
+        let downloads = Arc::new(move |words| {
+            if let Some(me) = machines.upgrade() {
+                me.local.downloads.send_replace(words);
+                me.calcifer.machine_changed();
+            }
+        });
         let started = self
             .local
             .start_or_attach(key, |generation| {
                 (self.local_restart_hook(generation), self.local_idle_hook(generation))
-            })
+            }, downloads)
             .await
             .inspect_err(|refusal| {
                 if refusal.code == "machine_not_answering" {
@@ -1798,6 +1805,11 @@ impl Machines {
             machine.unreachable_since_ms = seen.since;
             machine.boot = seen.boot;
             machine.attempt = seen.attempt;
+        }
+        if row.kind == MachineKind::Local
+            && let Some(words) = self.local.downloads.borrow().clone()
+        {
+            (machine.state, machine.boot) = (MachineState::Booting, Some(words));
         }
         if let Some(status) = &mut machine.status {
             let listed: HashSet<String> = held.iter().map(|run| crate::store::calcifer_id(&run.id).to_owned()).collect();
@@ -2758,7 +2770,7 @@ impl Machines {
 
     /// Calcifer's queue, placed (cl-1132, Paul 11-17: "calcifer has a queue of jobs, it gives that queue of jobs to a machine"): each
     /// job goes where it finishes soonest of its machines (`project::queued_on`), said in its log, or waits in the queue saying why
-    /// while none can take it. `new` rents what the Hub places it on; `new:<sku>` that product.
+    /// while none can take it. `new:<sku>` rents that product.
     /// What calls no function (a package's install or sync, a model's download, a warm set) has no finish to quote (cl-1244): it
     /// takes the first of its machines that takes work now (`placement::takes`), as the install of a run naming none does. A job
     /// every machine refuses for the request itself fails with that refusal, once.
@@ -2770,7 +2782,7 @@ impl Machines {
         let Some(api) = self.calcifer.api.get().and_then(std::sync::Weak::upgrade) else { return };
         for run in unplaced {
             if run.wants != "any" {
-                self.rent_for(&run, run.wants.strip_prefix("new:"));
+                self.rent_for(&run, run.wants.strip_prefix("new:").unwrap_or_default());
                 continue;
             }
             let set = Box::pin(crate::project::queue_set(&api, &run)).await;
@@ -2819,6 +2831,7 @@ impl Machines {
     /// refuses `new` before the run is recorded from a computer not signed in to the run's Hub
     /// (it could only fail once it was), and without the quote its renter agreed to.
     pub(crate) async fn admit(self: &Arc<Self>, submit: &SubmitRun) -> Result<Option<String>, Error> {
+        ::api::calcifer::machine_set(std::slice::from_ref(&submit.on))?;
         match &submit.on {
             On::Machine(name) => self.reach(name).await.map(Some),
             On::New(_) => match self.hubs.client(&submit.hub).map(|_| submit.agreed) {

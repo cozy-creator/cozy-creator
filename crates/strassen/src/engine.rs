@@ -9,34 +9,24 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cuda")]
 use crate::dist::UlyssesCrossPlan;
 use crate::dist::UlyssesPlan;
 use crate::kernels::SmArch;
-#[cfg(feature = "cuda")]
-use crate::models::BlockGroupKind;
-use crate::shape::DimVec;
 use crate::{Error, Result};
 
 #[cfg(feature = "cuda")]
-use std::collections::HashSet;
-#[cfg(feature = "cuda")]
-use crate::cuda_ffi::varena_bridge::{
-    VarenaUploadContext, map_varena_err, release_pin_fenced, use_region_on,
-};
+use crate::cuda_ffi::map_varena_err;
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
     CapturedBlockGraph, ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime,
-    CudaDriver, CudaScratchSlab, DeviceBuf, GraphReader, OwnedStream, PinnedDtoHBatch,
-    PinnedHostBuf, StrassenConvVaeOps, StrassenKernelOps, StreamHandle, SyncEvent,
+    CudaDriver, DeviceBuf, GraphReader, OwnedStream, PinnedHostBuf, StrassenConvVaeOps,
+    StrassenKernelOps, StreamHandle, SyncEvent,
 };
 #[cfg(feature = "cuda")]
 use crate::graph_nodes::{Launch, Node};
@@ -46,12 +36,10 @@ use crate::dist::gpu::UlyssesRankWorkspace;
 use crate::nccl_ffi::{NcclDataType, NcclRankComm};
 #[cfg(feature = "cuda")]
 pub use crate::nccl_ffi::{NcclProcessRankComm, NcclUniqueId};
-#[cfg(feature = "cuda")]
-use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalContext, map_metal_err};
 #[cfg(feature = "metal")]
-use varena::metal::{MetalBufferHandle, MetalBufferPool};
+use varena::metal::MetalBufferPool;
 
 /// VRAM budget of an engine opened without one and without a device to ask (6 GiB).
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
@@ -61,110 +49,6 @@ pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Default maximum per-block/phase `CUgraphExec` slots managed by an [`Engine`].
 pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 1024;
-
-/// Maximum physical bytes targeted per deficit-eviction batch before re-checking live free VRAM
-/// (`2 GiB`). Amortizes batched D2H pinned capture into one `stream_synchronize` per batch while
-/// stopping as soon as the caller's live headroom shortfall is satisfied.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-const VMM_DEFICIT_EVICT_BATCH_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
-/// Eviction candidate metadata for deficit-sized per-engine VMM weight reclamation.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VmmEvictCandidate {
-    pub index: usize,
-    pub region_id: u64,
-    pub name: String,
-    pub is_pinned_shared: bool,
-    pub has_host_backing: bool,
-    pub resident_bytes: usize,
-}
-
-/// Parse a trailing numeric block index from a region name (e.g. `"blocks.49"` -> `Some(49)`,
-/// `"layers.43"` -> `Some(43)`, `"pinned_shared"` -> `None`).
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-pub(crate) fn parse_trailing_block_index(name: &str) -> Option<usize> {
-    let tail = name.rsplit(['.', '_', '-', '/']).next()?;
-    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    tail.parse::<usize>().ok()
-}
-
-/// Sort resident VMM weight regions in deficit-eviction priority order (best victim first):
-/// 1. `StreamedBlock` before `PinnedShared` (keep shared embedders/final heads resident).
-/// 2. Already host-backed (pinned or packed) before unpinned Direct-backed regions (0 D2H / 0 disk).
-/// 3. Farthest-next-use / highest trailing block index first (`blocks.49` before `blocks.0`),
-///    so early blocks run at full VRAM speed while `varena` prefetches evicted late blocks behind
-///    compute.
-/// 4. Highest `region_id` (later registered) then descending `name` as deterministic tie-breakers.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-pub(crate) fn sort_vmm_evict_candidates(candidates: &mut [VmmEvictCandidate]) {
-    candidates.sort_by(|a, b| {
-        a.is_pinned_shared
-            .cmp(&b.is_pinned_shared)
-            .then_with(|| b.has_host_backing.cmp(&a.has_host_backing))
-            .then_with(|| {
-                parse_trailing_block_index(&b.name).cmp(&parse_trailing_block_index(&a.name))
-            })
-            .then_with(|| b.region_id.cmp(&a.region_id))
-            .then_with(|| b.name.cmp(&a.name))
-    });
-}
-
-/// Execute deficit-sized batched eviction over prioritized `candidates`, calling
-/// `remaining_shortfall(total_freed)` before every batch (so callers can re-check live free VRAM
-/// between batches) and stopping as soon as `remaining_shortfall(total_freed) == 0` or all
-/// candidates are exhausted.
-///
-/// Returning `usize::MAX` from `remaining_shortfall` evicts all remaining candidates in a single
-/// batch (preserving single-sync D2H capture for full sibling demotions).
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-pub(crate) fn run_deficit_eviction_batches(
-    candidates: &[VmmEvictCandidate],
-    mut remaining_shortfall: impl FnMut(usize) -> usize,
-    mut evict_batch: impl FnMut(&[VmmEvictCandidate]) -> usize,
-) -> usize {
-    let mut cursor = 0usize;
-    let mut total_freed = 0usize;
-    while cursor < candidates.len() {
-        let rem = remaining_shortfall(total_freed);
-        if rem == 0 {
-            break;
-        }
-        let end = if rem == usize::MAX {
-            candidates.len()
-        } else {
-            let batch_goal = rem.min(VMM_DEFICIT_EVICT_BATCH_MAX_BYTES);
-            let mut batch_bytes = 0usize;
-            let mut idx = cursor;
-            while idx < candidates.len() {
-                batch_bytes = batch_bytes.saturating_add(candidates[idx].resident_bytes);
-                idx += 1;
-                if batch_bytes >= batch_goal {
-                    break;
-                }
-            }
-            idx
-        };
-        let freed = evict_batch(&candidates[cursor..end]);
-        total_freed = total_freed.saturating_add(freed);
-        cursor = end;
-    }
-    total_freed
-}
-
-/// Vendor-neutral VMM streaming & DMA telemetry snapshot returned by [`Engine::vmm_telemetry`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct VmmTelemetry {
-    pub resident_bytes: u64,
-    pub filled_bytes: u64,
-    pub evictions: u64,
-    pub active_regions: usize,
-    pub leaked_pages: u64,
-    pub h2d_bytes_moved: u64,
-}
 
 /// Process-wide default for `varena::activate(device, shared)` populated from `Start.shared`
 /// so shared desktop GPUs properly yield idle VRAM to foreign programs (display/games/browsers)
@@ -264,9 +148,6 @@ impl EngineConfig {
         self
     }
 }
-
-type CpuWeightMap = HashMap<(String, String), Arc<Vec<u8>>>;
-type CpuWeightSeedMap = HashMap<(String, String), (u64, DimVec)>;
 
 /// Structural engine-level CUDA graph slot key `(slot_namespace, block_id, phase_id, seg_idx, structural_fp)`.
 pub(crate) type GraphSlotKey = (u16, usize, u16, u16, u64);
@@ -418,50 +299,12 @@ impl GraphSlotTable {
         detached
     }
 
-    pub(crate) fn trim_to(&mut self, target_active: usize) -> Vec<usize> {
-        let mut evicted = self.reclaim_dead_owners();
-        while self.entries.len() > target_active {
-            let Some(k) = self.entries.iter().min_by_key(|(_, e)| e.last_used_tick).map(|(k, _)| *k) else { break };
-            if let Some(v) = self.entries.remove(&k) {
-                self.alloc_gen(v.slot_idx);
-                self.lru_evictions += 1;
-                if !self.free_slots.contains(&v.slot_idx) { self.free_slots.push(v.slot_idx); }
-                evicted.push(v.slot_idx);
-            }
-        }
-        evicted
-    }
-
-    #[inline] pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
     #[cfg(test)] pub(crate) fn active_slots(&self) -> usize { self.entries.len() }
     #[cfg(test)] pub(crate) fn free_slots(&self) -> usize { self.free_slots.len() }
     #[cfg(test)] pub(crate) fn lru_evictions(&self) -> u64 { self.lru_evictions }
     #[cfg(test)] pub(crate) fn dead_reclaimed(&self) -> u64 { self.dead_reclaimed }
 
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        for slot in 0..self.capacity { self.alloc_gen(slot); }
-        self.free_slots = (0..self.capacity).rev().collect();
-    }
 }
-
-/// CPU in-memory slab & weight storage backing [`Engine::cpu`].
-#[derive(Debug, Default)]
-pub(crate) struct CpuEngineInner {
-    scratch_slabs: Mutex<HashMap<u64, Vec<u8>>>,
-    weight_bufs: Mutex<CpuWeightMap>,
-    weight_seeds: Mutex<CpuWeightSeedMap>,
-    scratch_generation: AtomicU64,
-}
-
-#[cfg(feature = "cuda")]
-type LoraBufCache = HashMap<String, (Arc<DeviceBuf>, Arc<DeviceBuf>)>;
-
-#[cfg(feature = "cuda")]
-type ConvOhwiCache = HashMap<(u64, usize, usize, usize, usize), Arc<DeviceBuf>>;
-
-#[cfg(feature = "cuda")]
-type BicubicWeightCache = HashMap<(usize, usize, bool), Arc<DeviceBuf>>;
 
 /// Classified failure from starting, ending, instantiating, or launching a CUDA graph capture
 /// segment.
@@ -476,211 +319,17 @@ pub(crate) enum CaptureSegmentError {
     Fatal(Error),
 }
 
-/// Fallback denoising step count used by [`choose_lora_execution_mode`] when a caller has not
-/// explicitly configured a step count via [`Engine::set_planned_denoise_steps`].
-pub const DEFAULT_LORA_EXECUTION_STEPS: usize = 20;
-
-/// Active residency guard for either a base `BoundBlockRegion` or a copy-on-write
-/// `BakedBlockOverlay` `varena::Region`, releasing via stream-fenced `release_pin_fenced` on drop.
-#[cfg(feature = "cuda")]
-pub struct ActiveWeightPin(ActiveWeightPinInner);
-
-#[cfg(feature = "cuda")]
-enum ActiveWeightPinInner {
-    Base(#[allow(dead_code)] ActiveRegionPin),
-    Baked {
-        pin: Option<varena::Pin>,
-        stream: StreamHandle,
-    },
-}
-
-#[cfg(feature = "cuda")]
-impl ActiveWeightPin {
-    #[inline]
-    pub(crate) fn from_base(pin: ActiveRegionPin) -> Self {
-        Self(ActiveWeightPinInner::Base(pin))
-    }
-
-    #[inline]
-    pub(crate) fn from_baked_pin(pin: varena::Pin, stream: StreamHandle) -> Self {
-        Self(ActiveWeightPinInner::Baked {
-            pin: Some(pin),
-            stream,
-        })
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for ActiveWeightPin {
-    fn drop(&mut self) {
-        if let ActiveWeightPinInner::Baked { pin, stream } = &mut self.0
-            && let Some(p) = pin.take()
-        {
-            release_pin_fenced(p, *stream);
-        }
-    }
-}
-
-/// Host-RAM backing for a copy-on-write GPU-baked `varena::Region` overlay, populated lazily
-/// strictly before first eviction (0 B host RAM when the model fits in VRAM!).
-#[cfg(feature = "cuda")]
-#[derive(Clone)]
-enum BakedOverlayHostBuf {
-    /// Budgeted page-locked host RAM (`GlobalPinnedHostBudget`, ~50 GB/s async `Fill::into_async`).
-    Pinned(Arc<PinnedHostBuf>),
-}
-
-#[cfg(feature = "cuda")]
-struct BakedOverlayHostState {
-    host_buf: Mutex<Option<BakedOverlayHostBuf>>,
-    has_host_buf: AtomicBool,
-    unbacked_evicted: AtomicBool,
-}
-
-#[cfg(feature = "cuda")]
-impl BakedOverlayHostState {
-    #[inline]
-    fn has_host_buf(&self) -> bool {
-        self.has_host_buf.load(Ordering::Acquire)
-    }
-
-    fn set_host_buf(&self, buf: BakedOverlayHostBuf) {
-        let mut guard = self.host_buf.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(buf);
-        self.has_host_buf.store(true, Ordering::Release);
-        self.unbacked_evicted.store(false, Ordering::Release);
-    }
-
-    fn drop_host_buf(&self) -> usize {
-        let prev = { let mut g = self.host_buf.lock().unwrap_or_else(|e| e.into_inner()); let p = g.take(); if p.is_some() { self.has_host_buf.store(false, Ordering::Release); } p };
-        match prev {
-            Some(BakedOverlayHostBuf::Pinned(b)) => Arc::try_unwrap(b).map_or(0, |o| o.len()),
-            None => 0,
-        }
-    }
-}
-
-/// Copy-on-write `varena::Region` overlay shadowing an immutable base `BoundBlockRegion` for one
-/// active `LoraSet::fingerprint()`.
-///
-/// Mirrors the exact `BlockRegionLayout` and byte offsets of the base region (preserving norms,
-/// biases, and unbaked tensors verbatim via fast GPU D2D copy while baking all EagerBake-eligible
-/// quantized linears in-place inside this private `varena::Region`). Immediately after baking, the
-/// shadowed base `varena::Region`'s GPU physical pages are evicted (`1-for-1` swap -> `~0 B` net
-/// extra VRAM), while base host/disk backing stays 100% pure for lossless `0 ULP` LoRA detach.
-#[cfg(feature = "cuda")]
-pub(crate) struct BakedBlockOverlay {
-    pub(crate) group: String,
-    pub(crate) lora_fingerprint: u64,
-    pub(crate) region: Arc<varena::Region>,
-    host_state: Arc<BakedOverlayHostState>,
-    pub(crate) is_pinned_shared: bool,
-    alloc_len: usize,
-}
-
-#[cfg(feature = "cuda")]
-impl BakedBlockOverlay {
-
-    #[inline]
-    pub(crate) fn stable_va(&self) -> CuDevicePtr {
-        self.region.ptr()
-    }
-
-    #[inline]
-    pub(crate) fn has_host_buf(&self) -> bool {
-        self.host_state.has_host_buf()
-    }
-
-    #[inline]
-    pub(crate) fn is_pinned_ready(&self) -> bool {
-        self.region.state() == varena::RegionState::Pinned
-    }
-
-    pub(crate) fn needs_pinned_host_capture(&self) -> Option<usize> {
-        if self.host_state.has_host_buf() {
-            return None;
-        }
-        if !self.region.holds_contents() {
-            return None;
-        }
-        Some(self.alloc_len)
-    }
-
-    pub(crate) fn attach_captured_pinned_buf(&self, buf: PinnedHostBuf) {
-        self.host_state
-            .set_host_buf(BakedOverlayHostBuf::Pinned(Arc::new(buf)));
-        self.region.set_evict_capture_needed(false);
-    }
-
-    pub(crate) fn mark_unbacked_evicted(&self) {
-        self.host_state.unbacked_evicted.store(true, Ordering::Release);
-        self.region.set_evict_capture_needed(false);
-    }
-    pub(crate) fn drop_host_buf_preserving_invariants(&self) -> usize {
-        let freed = self.host_state.drop_host_buf();
-        if !self.host_state.has_host_buf() {
-            if self.region.holds_contents() { self.region.set_evict_capture_needed(true); } else { self.mark_unbacked_evicted(); }
-        }
-        freed
-    }
-
-    pub(crate) fn acquire_pin(&self, stream: StreamHandle) -> Result<ActiveWeightPin> {
-        let pin = use_region_on(&self.region, stream)?;
-        Ok(ActiveWeightPin::from_baked_pin(pin, stream))
-    }
-}
-
 /// Live CUDA backend owned by [`Engine`] under `--features cuda`.
 ///
 /// Field declaration order enforces exact safe Rust teardown order:
 /// 1. `Drop::drop` explicitly destroys all `CUgraphExec` handles on `runtime` FIRST while
 ///    sidecar fatbins (`ops`, `conv_vae_ops`) and `cublas` are still loaded.
-/// 2. GPU buffers (`lora_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`,
-///    `conv_im2col_buf`, `conv_out_buf`, `cublas_workspace`, `scratch_slabs`) and `weight_regions`
-///    (`varena::Region` / standalone `DeviceBuf`) drop.
-/// 3. `cublas`, `ops`, `conv_vae_ops`, `varena_upload` drop.
-/// 4. `runtime` (retaining the CUDA primary context) drops LAST.
+/// 2. `cublas_workspace` drops, then `cublas`, `ops` and `conv_vae_ops`.
+/// 3. `runtime` (retaining the CUDA primary context) drops LAST.
 #[cfg(feature = "cuda")]
 pub(crate) struct CudaEngineInner {
-    lora_cache: Mutex<LoraBufCache>,
-    conv_ohwi_cache: Mutex<ConvOhwiCache>,
-    bicubic_weights_cache: Mutex<BicubicWeightCache>,
-    conv_im2col_buf: Mutex<Option<Arc<CudaScratchSlab>>>,
-    conv_out_buf: Mutex<Option<Arc<CudaScratchSlab>>>,
-    conv_slabs_unmapped: AtomicBool,
-    conv_scratch_generation: AtomicU64,
     cublas_workspace: DeviceBuf,
-    /// Active-use leases (`varena::ScratchUseGuard`) held for live `StepCtx` scratch arenas and
-    /// in-flight conv2d scratch slabs so Rung 1 / `WarmCache` reclaim can NEVER evict live scratch
-    /// during active step execution (`var-044`). Declared BEFORE `scratch_slabs` for clean drop.
-    active_scratch_leases: Mutex<HashMap<u64, varena::ScratchUseGuard>>,
-    active_conv_leases: Mutex<HashMap<u64, varena::ScratchUseGuard>>,
-    scratch_slabs: Mutex<HashMap<u64, Arc<CudaScratchSlab>>>,
-    /// Centralized step/engine-scoped VMM pins acquired automatically by `resolve_va` /
-    /// `resolve_weight_part_va` whenever an unpinned `BoundBlockRegion` (e.g. a `PinnedModule`
-    /// that did not explicitly call `.acquire_pin(ctx)`) is accessed after `reclaim_own_vmm_weights`.
-    /// Declared strictly BEFORE `baked_block_overlays`, `weight_regions`, and `runtime` for safe
-    /// teardown order.
-    auto_pinned_regions: Mutex<HashMap<String, ActiveWeightPin>>,
-    /// Weight group names whose auto-pins were released by `release_ephemeral_buffers`
-    /// or `reclaim_own_vmm_weights` while captured graphs may still exist;
-    /// re-pinned automatically by `launch_graph` before `cuGraphLaunch`.
-    evicted_auto_pin_groups: Mutex<HashSet<String>>,
-    auto_pins_evicted: AtomicBool,
     capturing: AtomicBool,
-    /// Active `LoraSet` fingerprint (`0` when no runtime LoRAs are active) governing
-    /// `baked_block_overlays`. Checked lock-free via 1 atomic load on `resolve_va` hot path.
-    active_baked_fp: AtomicU64,
-    /// Planned denoising step count for the active run (`0` = unspecified, falls back to
-    /// [`DEFAULT_LORA_EXECUTION_STEPS`]) passed to [`choose_lora_execution_mode`].
-    planned_denoise_steps: AtomicUsize,
-    /// Copy-on-write `varena::Region` overlays shadowing base `weight_regions` with quantized
-    /// LoRAs baked in-place so shadowed base regions evict immediately (`~0 B` net extra VRAM)
-    /// and stable VAs survive DiT<->VAE transitions without graph recapture.
-    baked_block_overlays: Mutex<HashMap<String, Arc<BakedBlockOverlay>>>,
-    /// Negative cache of `(group, lora_fingerprint)` pairs verified to have zero EagerBake targets.
-    baked_block_no_targets: Mutex<HashSet<(String, u64)>>,
-    weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
     graph_slots: Mutex<GraphSlotTable>,
     max_graph_slots: usize,
     cublas: CublasLt,
@@ -691,7 +340,6 @@ pub(crate) struct CudaEngineInner {
     /// `false` so GPU argmax stays disabled and falls back to host-validated logits.
     argmax_f32_nan_safe: bool,
     conv_vae_ops: Option<StrassenConvVaeOps>,
-    varena_upload: Arc<VarenaUploadContext>,
     varena_owner: varena::OwnerHandle,
     varena_device: Arc<varena::GpuMemoryManager>,
     _reclaim_hooks: Vec<varena::HookGuard>,
@@ -716,15 +364,6 @@ impl Drop for CudaEngineInner {
         if let Ok(mut rt) = self.runtime.lock() {
             rt.destroy_block_graphs();
         }
-        self.release_auto_pinned_regions(false);
-        if let Ok(mut overlays) = self.baked_block_overlays.lock() {
-            for overlay in overlays.values() {
-                overlay.region.set_evict_capture_needed(false);
-            }
-            overlays.clear();
-        }
-        self.varena_upload.set_ahead_enabled(false);
-        let _ = self.varena_upload.sync_copy_stream();
     }
 }
 
@@ -733,68 +372,16 @@ impl fmt::Debug for CudaEngineInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CudaEngineInner")
             .field("device", &self.device)
-            .field("use_vmm_streaming", &true)
             .field("max_graph_slots", &self.max_graph_slots)
             .finish()
     }
 }
 
-#[cfg(feature = "metal")]
-pub(crate) struct MetalWeightGroup {
-    tensors: HashMap<String, (Arc<MetalBufferHandle>, usize, usize)>,
-}
-
-/// ABA-safe cache mapping live `Arc<Vec<u8>>` host buffers to unified-memory [`MetalBufferHandle`]s.
-///
-/// Each entry retains a `Weak<Vec<u8>>` alongside the GPU buffer so recycled heap addresses
-/// (after an earlier `Arc<Vec<u8>>` was dropped) can NEVER alias stale GPU bytes, and dead
-/// entries are pruned so dropped host tensors never leak `MetalBufferPool` working-set budget.
-#[cfg(feature = "metal")]
-#[derive(Default)]
-struct MetalHostBufCache {
-    entries: HashMap<usize, (Weak<Vec<u8>>, Arc<MetalBufferHandle>)>,
-}
-
-#[cfg(feature = "metal")]
-impl MetalHostBufCache {
-    fn get_or_insert(
-        &mut self,
-        host_vec: &Arc<Vec<u8>>,
-        pool: &MetalBufferPool,
-    ) -> Result<Arc<MetalBufferHandle>> {
-        let key = Arc::as_ptr(host_vec) as usize;
-        let target_weak = Arc::downgrade(host_vec);
-        if let Some((weak, existing)) = self.entries.get(&key)
-            && weak.strong_count() > 0
-            && Weak::ptr_eq(weak, &target_weak)
-            && existing.len() == host_vec.len()
-        {
-            return Ok(Arc::clone(existing));
-        }
-        // Prune dead host buffers before allocating so dropped host tensors
-        // immediately return their bytes to `MetalBufferPool` and cannot cause ABA aliasing.
-        self.entries.retain(|_, (weak, _)| weak.strong_count() > 0);
-        let buf = pool.alloc_with_bytes(host_vec).map_err(map_metal_err)?;
-        self.entries.insert(key, (target_weak, Arc::clone(&buf)));
-        Ok(buf)
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-    }
-}
-
 /// Live Apple Silicon Metal backend owned by [`Engine`] under `--features metal`.
 ///
-/// Field declaration order guarantees buffers (`scratch_slabs`, `weight_groups`, `host_buf_cache`)
-/// drop while `ctx` (`MTLDevice` / `MTLCommandQueue` / `MetalBufferPool`) is still alive, and
-/// `Drop::drop` syncs any pending command buffer first.
+/// Dropping it waits for any pending command buffer.
 #[cfg(feature = "metal")]
 pub(crate) struct MetalEngineInner {
-    scratch_slabs: Mutex<HashMap<u64, Arc<MetalBufferHandle>>>,
-    weight_groups: Mutex<HashMap<String, MetalWeightGroup>>,
-    host_buf_cache: Mutex<MetalHostBufCache>,
-    scratch_generation: AtomicU64,
     ctx: Arc<MetalContext>,
 }
 
@@ -816,38 +403,11 @@ impl fmt::Debug for MetalEngineInner {
 
 #[derive(Debug)]
 pub(crate) enum EngineBackend {
-    Cpu(CpuEngineInner),
+    Cpu,
     #[cfg(feature = "cuda")]
     Cuda(Box<CudaEngineInner>),
     #[cfg(feature = "metal")]
     Metal(Box<MetalEngineInner>),
-}
-
-/// Summary of an [`Engine::pin_loop_prefix_for_groups`] residency partition over an ordered
-/// sequence of VMM-backed block groups (e.g. MiniMax-H3's 50 DiT blocks).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LoopPrefixPinResult {
-    pub total_regions: usize,
-    pub pinned_count: usize,
-    pub streamed_count: usize,
-    pub prefix_pinned_bytes: usize,
-    pub tail_streamed_bytes: usize,
-    pub reserved_stream_window_bytes: usize,
-    pub full_resident: bool,
-}
-
-/// RAII guard returned by [`Engine::denoise_plan_guard`] that deactivates all active
-/// `varena::plan::Plan`s registered on that [`Engine`] on drop (covering normal completion,
-/// early cancellation, and error returns).
-#[derive(Debug)]
-pub struct DenoisePlanGuard {
-    engine: Arc<Engine>,
-}
-
-impl Drop for DenoisePlanGuard {
-    fn drop(&mut self) {
-        self.engine.deactivate_vmm_plans();
-    }
 }
 
 /// RAII guard unregistering a `HookPriority::WarmCache` reclaim hook registered via
@@ -902,21 +462,6 @@ where
     }
 }
 
-/// RAII guard returned by [`Engine::idle_run_lease_guard`] that invokes
-/// [`Engine::release_all_idle_run_leases`] on drop (covering normal completion, early `?` error,
-/// cancellation, and panic/unwind).
-#[derive(Debug)]
-#[must_use = "dropping IdleRunLeaseGuard immediately releases idle run leases"]
-pub struct IdleRunLeaseGuard {
-    engine: Arc<Engine>,
-}
-
-impl Drop for IdleRunLeaseGuard {
-    fn drop(&mut self) {
-        let _ = self.engine.release_all_idle_run_leases();
-    }
-}
-
 /// Unified safe execution engine wrapping either a live CUDA runtime (`--features cuda`) or a
 /// deterministic CPU reference/dry-run backend ([`Engine::cpu`]).
 #[derive(Debug)]
@@ -925,15 +470,6 @@ pub struct Engine {
     device_ordinal: i32,
     sm_count: i32,
     vram_budget_bytes: u64,
-    next_weight_group_token: AtomicU64,
-    /// Monotonic counter bumped whenever [`Self::release_ephemeral_buffers`] drops `scratch_slabs`,
-    /// so live scratch users re-materialize their backing slab lazily on
-    /// the next `begin_step()` / `alloc()` with a single atomic load on the hot path.
-    scratch_slab_epoch: AtomicU64,
-    /// Planned denoising step count (`0` = unspecified -> [`DEFAULT_LORA_EXECUTION_STEPS`]) used
-    /// by [`choose_lora_execution_mode`] instead of a hardcoded `20`.
-    planned_denoise_steps: AtomicUsize,
-    weight_group_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) backend: EngineBackend,
 }
 
@@ -944,23 +480,19 @@ impl Engine {
             device_ordinal: -1,
             sm_count: 1,
             vram_budget_bytes,
-            next_weight_group_token: AtomicU64::new(1),
-            scratch_slab_epoch: AtomicU64::new(0),
-            planned_denoise_steps: AtomicUsize::new(0),
-            weight_group_tokens: Mutex::new(HashMap::new()),
             backend,
         })
     }
 
     /// Construct a deterministic CPU reference execution engine targeting `arch`.
     pub fn cpu(arch: SmArch) -> Arc<Self> {
-        Self::new_host_backend(arch, DEFAULT_VRAM_BUDGET_BYTES, EngineBackend::Cpu(CpuEngineInner::default()))
+        Self::new_host_backend(arch, DEFAULT_VRAM_BUDGET_BYTES, EngineBackend::Cpu)
     }
 
     /// Construct a CPU engine with an explicit VRAM budget override (useful for testing
     /// 6 GiB streaming & chunking heuristics offline).
     pub fn cpu_with_vram_budget(arch: SmArch, vram_budget_bytes: u64) -> Arc<Self> {
-        Self::new_host_backend(arch, vram_budget_bytes, EngineBackend::Cpu(CpuEngineInner::default()))
+        Self::new_host_backend(arch, vram_budget_bytes, EngineBackend::Cpu)
     }
 
     /// Initialize a live CUDA execution engine with primary context, `cuBLASLt`, precompiled
@@ -1042,8 +574,6 @@ impl Engine {
                 .max(1024 * 1024),
             compute_stream,
         )?;
-        let varena_upload = Arc::new(VarenaUploadContext::from_runtime(&runtime)?);
-
         let physical_total_vram_bytes = runtime
             .mem_info()
             .map(|(_, total)| total as u64)
@@ -1055,12 +585,15 @@ impl Engine {
 
         let eng = Arc::new_cyclic(|weak_eng: &Weak<Self>| {
             let weak_for_hook = weak_eng.clone();
-            let hook_name = format!("gpu{}:strassen_engine_ephemera", config.device);
-            let ephemera_guard = varena_device.register_hook(Arc::new(
+            let hook_name = format!("gpu{}:strassen_engine_trim", config.device);
+            let trim_guard = varena_device.register_hook(Arc::new(
                 varena::FnReclaimHook::new(hook_name, varena::HookPriority::WarmCache, move |_| {
-                    if let Some(e) = weak_for_hook.upgrade() {
-                        return e.release_ephemeral_buffers_from_reclaim_hook() as usize;
+                    if let Some(e) = weak_for_hook.upgrade()
+                        && !e.cuda_inner().is_ok_and(|c| c.capturing.load(Ordering::Acquire))
+                    {
+                        e.trim_vram();
                     }
+                    // varena counts the freed slabs itself.
                     0
                 })
                 .with_owner_id(varena_owner.id()),
@@ -1070,41 +603,18 @@ impl Engine {
                 device_ordinal: config.device,
                 sm_count,
                 vram_budget_bytes,
-                next_weight_group_token: AtomicU64::new(1),
-                scratch_slab_epoch: AtomicU64::new(0),
-                planned_denoise_steps: AtomicUsize::new(0),
-                weight_group_tokens: Mutex::new(HashMap::new()),
                 backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
-                    lora_cache: Mutex::new(HashMap::new()),
-                    conv_ohwi_cache: Mutex::new(HashMap::new()),
-                    bicubic_weights_cache: Mutex::new(HashMap::new()),
-                    conv_im2col_buf: Mutex::new(None),
-                    conv_out_buf: Mutex::new(None),
-                    conv_slabs_unmapped: AtomicBool::new(false),
-                    conv_scratch_generation: AtomicU64::new(0),
                     cublas_workspace,
-                    active_scratch_leases: Mutex::new(HashMap::new()),
-                    active_conv_leases: Mutex::new(HashMap::new()),
-                    scratch_slabs: Mutex::new(HashMap::new()),
-                    auto_pinned_regions: Mutex::new(HashMap::new()),
-                    evicted_auto_pin_groups: Mutex::new(HashSet::new()),
-                    auto_pins_evicted: AtomicBool::new(false),
                     capturing: AtomicBool::new(false),
-                    active_baked_fp: AtomicU64::new(0),
-                    planned_denoise_steps: AtomicUsize::new(0),
-                    baked_block_overlays: Mutex::new(HashMap::new()),
-                    baked_block_no_targets: Mutex::new(HashSet::new()),
-                    weight_regions: Mutex::new(HashMap::new()),
                     graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
                     max_graph_slots: config.max_graph_slots,
                     cublas,
                     ops,
                     argmax_f32_nan_safe,
                     conv_vae_ops,
-                    varena_upload,
                     varena_owner,
                     varena_device: Arc::clone(&varena_device),
-                    _reclaim_hooks: vec![ephemera_guard],
+                    _reclaim_hooks: vec![trim_guard],
                     device,
                     context,
                     compute_stream,
@@ -1139,17 +649,7 @@ impl Engine {
             device_ordinal: 0,
             sm_count: 1,
             vram_budget_bytes,
-            next_weight_group_token: AtomicU64::new(1),
-            scratch_slab_epoch: AtomicU64::new(0),
-            planned_denoise_steps: AtomicUsize::new(0),
-            weight_group_tokens: Mutex::new(HashMap::new()),
-            backend: EngineBackend::Metal(Box::new(MetalEngineInner {
-                scratch_slabs: Mutex::new(HashMap::new()),
-                weight_groups: Mutex::new(HashMap::new()),
-                host_buf_cache: Mutex::new(MetalHostBufCache::default()),
-                scratch_generation: AtomicU64::new(0),
-                ctx,
-            })),
+            backend: EngineBackend::Metal(Box::new(MetalEngineInner { ctx })),
         }))
     }
 
@@ -1205,7 +705,7 @@ impl Engine {
 
     #[inline]
     pub fn is_cpu(&self) -> bool {
-        matches!(self.backend, EngineBackend::Cpu(_))
+        matches!(self.backend, EngineBackend::Cpu)
     }
 
     /// Returns `true` when CUDA demand-paged VMM streaming is enabled on this engine
@@ -1213,28 +713,6 @@ impl Engine {
     #[inline]
     pub fn use_vmm_streaming(&self) -> bool {
         self.is_cuda()
-    }
-
-    /// Deactivate all active `varena::plan::Plan`s registered
-    /// on this engine and drain background lookahead prefetching without dropping host-RAM weights
-    /// or VA reservations.
-    ///
-    /// Safe no-op on CPU / Metal.
-    pub fn deactivate_vmm_plans(&self) {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ctx = cuda.driver.push_context(cuda.context).ok();
-            cuda.deactivate_vmm_plans();
-        }
-    }
-
-    /// Return an RAII guard that calls [`Self::deactivate_vmm_plans`] on drop (covering normal
-    /// denoise completion, early cancellation, and error paths) so a denoise `varena::plan::Plan`
-    /// never leaks into VAE decode or across warm invokes / model switches.
-    pub fn denoise_plan_guard(self: &Arc<Self>) -> DenoisePlanGuard {
-        DenoisePlanGuard {
-            engine: Arc::clone(self),
-        }
     }
 
     /// Register a `HookPriority::WarmCache` reclaim hook owned by this engine's `varena` owner
@@ -1317,622 +795,15 @@ impl Engine {
         0
     }
 
-    /// Number of cached cuBLASLt matmul plans (`0` on CPU).
-    pub fn cublas_cached_plans(&self) -> usize {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(c) = &self.backend {
-            return c.cublas.cached_plan_count();
-        }
-        0
-    }
-
-    /// Monotonic epoch bumped whenever [`Self::release_ephemeral_buffers`] clears `scratch_slabs`.
-    #[inline]
-    pub fn scratch_slab_epoch(&self) -> u64 {
-        self.scratch_slab_epoch.load(Ordering::Acquire)
-    }
-
-    /// Record the planned denoising step count for the active generation run so
-    /// [`choose_lora_execution_mode`] uses the actual step count (e.g., 1–3 steps ->
-    /// `LiveLowRank`, 4+ quantized steps -> `EagerBake`) rather than a hardcoded `20`.
-    /// Passing `None` resets to [`DEFAULT_LORA_EXECUTION_STEPS`].
-    pub fn set_planned_denoise_steps(&self, steps: Option<usize>) {
-        let encoded = steps.map_or(0, |s| s.max(1));
-        self.planned_denoise_steps.store(encoded, Ordering::Release);
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(ref cuda) = self.backend {
-            cuda.set_planned_denoise_steps(encoded);
-        }
-    }
-
-    /// Effective denoising step count used for [`choose_lora_execution_mode`] decisions
-    /// ([`DEFAULT_LORA_EXECUTION_STEPS`] when unspecified).
-    #[inline]
-    pub fn planned_denoise_steps(&self) -> usize {
-        let raw = self.planned_denoise_steps.load(Ordering::Acquire);
-        if raw == 0 {
-            DEFAULT_LORA_EXECUTION_STEPS
-        } else {
-            raw
-        }
-    }
-
-    /// Whether cuDNN scratch cannot silently reallocate behind captured CUDA graphs.
-    ///
-    /// Since P0.37 removed cuDNN's hidden per-device fallback workspace completely (every cuDNN
-    /// op takes explicit caller-owned workspace/scratch), CUDA engines always uphold this invariant.
-    pub fn has_cudnn_scratch_generation(&self) -> bool {
-        self.is_cuda()
-    }
-
-    /// Whether runtime-loaded cuDNN 9 bottom-right causal Flash SDPA is available on this engine.
-    pub fn has_cudnn_sdpa_causal(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ = self.bind_current_thread_context();
-            return cuda.ops.cudnn_sdpa_causal_available();
-        }
-        false
-    }
-
     /// Whether this engine loaded the ggml kernels.
     pub fn has_ggml_kernels(&self) -> bool {
         match &self.backend {
-            EngineBackend::Cpu(_) => false,
+            EngineBackend::Cpu => false,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => cuda.ops.has_ggml(),
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => metal.ctx.has_ggml_kernels(),
         }
-    }
-
-    /// Pre-warm cuDNN 9 NHWC Graph Conv2d plan and persistent NHWC scratch for an NCHW BF16
-    /// convolution shape outside CUDA Graph capture (no-op on CPU or if cuDNN Conv2d is unavailable).
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_cudnn_conv2d(
-        &self,
-        n: usize,
-        c_in: usize,
-        h_in: usize,
-        w_in: usize,
-        c_out: usize,
-        kh: usize,
-        kw: usize,
-        stride_h: usize,
-        stride_w: usize,
-        pad_h: usize,
-        pad_w: usize,
-    ) -> bool {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ = self.bind_current_thread_context();
-            if cuda.ops.cudnn_conv2d_available() {
-                return cuda
-                    .ops
-                    .cudnn_conv2d_prepare(
-                        n as i32,
-                        c_in as i32,
-                        h_in as i32,
-                        w_in as i32,
-                        c_out as i32,
-                        kh as i32,
-                        kw as i32,
-                        stride_h as i32,
-                        stride_w as i32,
-                        pad_h as i32,
-                        pad_w as i32,
-                        1,
-                        1,
-                    )
-                    .is_ok();
-            }
-        }
-        #[cfg(not(feature = "cuda"))]
-        let _ = (
-            n, c_in, h_in, w_in, c_out, kh, kw, stride_h, stride_w, pad_h, pad_w,
-        );
-        false
-    }
-
-    /// Query VMM device residency telemetry for `device` (useful after dropping a runner to verify
-    /// zero leaked regions/pages).
-    pub fn vmm_device_telemetry(#[allow(unused_variables)] device: i32) -> Option<VmmTelemetry> {
-        #[cfg(feature = "cuda")]
-        if let Ok(vdev) = varena::GpuMemoryManager::open(device) {
-            let st = vdev.stats();
-            let gran = vdev.granularity().max(1);
-            return Some(VmmTelemetry {
-                resident_bytes: st.resident_bytes as u64,
-                filled_bytes: st.filled_bytes,
-                evictions: st.evictions,
-                active_regions: st.regions,
-                leaked_pages: (st.resident_bytes / gran) as u64,
-                h2d_bytes_moved: 0,
-            });
-        }
-        None
-    }
-
-    /// Execute a splittable GPU operation at the coarsest (fastest) granularity that fits live
-    /// VRAM without OOM, stepping down reactively on `Error::OutOfMemory` via `varena::run_adaptive`
-    /// on CUDA (suppressing pinned-host spillover while stepping down, caching proven levels per
-    /// `room_epoch`, releasing partial ephemeral scratch before each retry, and unlocking
-    /// pinned-host spillover at the minimum atomic unit where `step_down(level).is_none()`).
-    pub fn run_adaptive<L, T>(
-        &self,
-        site_key: impl Into<String>,
-        max_level: L,
-        step_down: impl Fn(L) -> Option<L>,
-        mut execute: impl FnMut(L) -> Result<T>,
-    ) -> Result<T>
-    where
-        L: Copy + Eq + Ord + Hash + fmt::Debug + Send + Sync + 'static,
-    {
-        let site_key = site_key.into();
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            struct EngineAdaptiveAdapter<'a, L, S, F> {
-                engine: &'a Engine,
-                site_key: String,
-                max_level: L,
-                step_down: S,
-                execute: F,
-                last_non_oom_err: Option<Error>,
-                last_oom_err: Option<Error>,
-            }
-            impl<L, T, S, F> varena::AdaptiveOp for EngineAdaptiveAdapter<'_, L, S, F>
-            where
-                L: Copy + Eq + Ord + Hash + fmt::Debug + Send + Sync + 'static,
-                S: Fn(L) -> Option<L>,
-                F: FnMut(L) -> Result<T>,
-            {
-                type Level = L;
-                type Output = T;
-
-                fn site_key(&self) -> String {
-                    self.site_key.clone()
-                }
-
-                fn max_level(&self) -> Self::Level {
-                    self.max_level
-                }
-
-                fn step_down(&self, current: Self::Level) -> Option<Self::Level> {
-                    (self.step_down)(current)
-                }
-
-                fn execute(
-                    &mut self,
-                    level: Self::Level,
-                    _scope: &mut varena::WorkingScope<'_>,
-                ) -> varena::Result<Self::Output> {
-                    match (self.execute)(level) {
-                        Ok(out) => Ok(out),
-                        Err(err @ Error::OutOfMemory(_)) => {
-                            if let Some(next) = (self.step_down)(level) {
-                                tracing::warn!(
-                                    site = %self.site_key,
-                                    failed_level = ?level,
-                                    next_level = ?next,
-                                    error = %err,
-                                    "reactive OOM step-down via varena::run_adaptive; releasing partial scratch and retrying"
-                                );
-                                self.engine.release_ephemeral_buffers();
-                                let _ = self.engine.release_cudnn_scratch();
-                            }
-                            self.last_oom_err = Some(err);
-                            Err(varena::Error::OutOfMemory { requested_bytes: 0 })
-                        }
-                        Err(
-                            err @ Error::ForeignMemoryPressure {
-                                requested_bytes,
-                                available_driver_bytes,
-                                cap_remaining_bytes,
-                                foreign_used_bytes,
-                            },
-                        ) => {
-                            self.last_non_oom_err = Some(err);
-                            Err(varena::Error::ForeignMemoryPressure {
-                                requested_bytes,
-                                available_driver_bytes,
-                                cap_remaining_bytes,
-                                foreign_used_bytes,
-                            })
-                        }
-                        Err(err) => {
-                            self.last_non_oom_err = Some(err);
-                            Err(varena::Error::Invalid("strassen adaptive op failed"))
-                        }
-                    }
-                }
-            }
-
-            let mut adapter = EngineAdaptiveAdapter {
-                engine: self,
-                site_key,
-                max_level,
-                step_down,
-                execute,
-                last_non_oom_err: None,
-                last_oom_err: None,
-            };
-            return match varena::run_adaptive(
-                &cuda.varena_owner,
-                cuda.compute_stream.raw() as u64,
-                &mut adapter,
-            ) {
-                Ok(out) => Ok(out),
-                Err(verr) => {
-                    if let Some(err) = adapter.last_non_oom_err.take() {
-                        Err(err)
-                    } else if let Some(err) = adapter.last_oom_err.take() {
-                        Err(err)
-                    } else {
-                        Err(map_varena_err(verr))
-                    }
-                }
-            };
-        }
-
-        let mut level = max_level;
-        loop {
-            match execute(level) {
-                Ok(out) => return Ok(out),
-                Err(err @ Error::OutOfMemory(_)) => {
-                    let Some(next) = step_down(level) else {
-                        return Err(err);
-                    };
-                    if next >= level {
-                        return Err(Error::Config(format!(
-                            "adaptive op {site_key:?} step_down must return a strictly smaller level (got {next:?} >= {level:?})"
-                        )));
-                    }
-                    tracing::warn!(
-                        site = %site_key,
-                        failed_level = ?level,
-                        next_level = ?next,
-                        error = %err,
-                        "reactive OOM step-down; releasing partial scratch and retrying"
-                    );
-                    self.release_ephemeral_buffers();
-                    let _ = self.release_cudnn_scratch();
-                    level = next;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
-    /// Targeted per-engine VMM weight reclaim: unmaps and releases ONLY the idle, unpinned
-    /// `varena::Region` physical VRAM pages owned by this `Engine`'s `weight_regions` while
-    /// leaving every sibling model's resident VMM pages untouched.
-    ///
-    /// Virtual address reservations and pre-packed host-RAM weight backing remain intact so
-    /// re-promoting this model reloads over PCIe into identical VAs with zero graph recapture.
-    /// Returns exact physical bytes released (`0` on CPU / Metal).
-    pub fn reclaim_own_vmm_weights(&self) -> usize {
-        self.reclaim_own_vmm_weights_deficit(|_| usize::MAX)
-    }
-
-    /// Deficit-sized per-engine VMM weight reclaim stopping once at least `target_bytes` of
-    /// physical VRAM have been reclaimed (leaving early / already-resident blocks warm in VRAM).
-    ///
-    /// Returns exact physical bytes released (`0` on CPU / Metal or when `target_bytes == 0`).
-    pub fn reclaim_own_vmm_weights_up_to(&self, target_bytes: usize) -> usize {
-        if target_bytes == 0 {
-            return 0;
-        }
-        self.reclaim_own_vmm_weights_deficit(|freed| target_bytes.saturating_sub(freed))
-    }
-
-    /// Deficit-sized per-engine VMM weight reclaim driven by a caller-provided
-    /// `remaining_shortfall(freed_so_far)` callback (which may re-query live free VRAM between
-    /// eviction batches).
-    ///
-    /// Prioritizes victims in eviction-friendly order:
-    /// 1. `StreamedBlock` before `PinnedShared` (preserving shared embedders/norms/final heads),
-    /// 2. Already host-backed (pinned or packed) regions before unpinned Direct-backed regions,
-    /// 3. Farthest-next-use / highest trailing block index first (e.g. `blocks.49` before
-    ///    `blocks.0`) so early blocks run at full VRAM speed while `varena` prefetches late blocks.
-    ///
-    /// Batched D2H pinned capture (Trigger 2) runs ONLY for the evicted batch, stopping as soon as
-    /// `remaining_shortfall(freed_so_far) == 0`. Returning `usize::MAX` performs a full single-batch
-    /// reclaim of all regions owned by this engine (identical to [`Self::reclaim_own_vmm_weights`]).
-    pub fn reclaim_own_vmm_weights_deficit(&self, mut remaining_shortfall: impl FnMut(usize) -> usize) -> usize {
-        let initial_shortfall = remaining_shortfall(0);
-        if initial_shortfall == 0 {
-            return 0;
-        }
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ctx = cuda.driver.push_context(cuda.context).ok();
-            cuda.deactivate_vmm_plans();
-            let _ = cuda.sync_compute_stream();
-            let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-            let _ = cuda.varena_upload.sync_copy_stream();
-            cuda.release_auto_pinned_regions(true);
-            enum EvictableRegion {
-                Base(Arc<BoundBlockRegion>),
-                Baked(Arc<BakedBlockOverlay>),
-            }
-
-            let mut evictables: Vec<EvictableRegion> = {
-                let map = cuda
-                    .weight_regions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.values().cloned().map(EvictableRegion::Base).collect()
-            };
-            {
-                let overlays = cuda
-                    .baked_block_overlays
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                evictables.extend(overlays.values().cloned().map(EvictableRegion::Baked));
-            }
-            if evictables.is_empty() {
-                return 0;
-            }
-
-            let full_reclaim = initial_shortfall == usize::MAX;
-            let mut candidates: Vec<VmmEvictCandidate> = Vec::with_capacity(evictables.len());
-            for (index, item) in evictables.iter().enumerate() {
-                match item {
-                    EvictableRegion::Base(bound) => {
-                        let Some(region) = bound.varena_region() else {
-                            continue;
-                        };
-                        let holds = region.holds_contents();
-                        let resident_bytes = if holds {
-                            region.rounded_bytes()
-                        } else {
-                            0
-                        };
-                        if !full_reclaim && resident_bytes == 0 {
-                            continue;
-                        }
-                        if bound.needs_pinned_host_capture().is_some() {
-                            let _ = bound.try_attach_existing_pool_pinned();
-                        }
-                        candidates.push(VmmEvictCandidate {
-                            index,
-                            region_id: region.id(),
-                            name: bound.layout.name.clone(),
-                            is_pinned_shared: bound.layout.kind == BlockGroupKind::PinnedShared,
-                            has_host_backing: bound.needs_pinned_host_capture().is_none(),
-                            resident_bytes,
-                        });
-                    }
-                    EvictableRegion::Baked(overlay) => {
-                        let holds = overlay.region.holds_contents();
-                        let resident_bytes = if holds {
-                            overlay.region.rounded_bytes()
-                        } else {
-                            0
-                        };
-                        if !full_reclaim && resident_bytes == 0 {
-                            continue;
-                        }
-                        candidates.push(VmmEvictCandidate {
-                            index,
-                            region_id: overlay.region.id(),
-                            name: overlay.group.clone(),
-                            is_pinned_shared: overlay.is_pinned_shared,
-                            has_host_backing: overlay.has_host_buf(),
-                            resident_bytes,
-                        });
-                    }
-                }
-            }
-            if candidates.is_empty() {
-                return 0;
-            }
-            sort_vmm_evict_candidates(&mut candidates);
-
-            let total_candidates = candidates.len();
-            let mut evicted_regions = 0usize;
-            let pinned_budget = crate::raw_weights::global_pinned_host_budget();
-            let mut first_batch = true;
-            let total_released = run_deficit_eviction_batches(
-                &candidates,
-                |freed| {
-                    if first_batch {
-                        first_batch = false;
-                        initial_shortfall
-                    } else if full_reclaim {
-                        usize::MAX
-                    } else {
-                        remaining_shortfall(freed)
-                    }
-                },
-                |batch_candidates| {
-                    // Trigger 2 (Fast D2H Capture before demotion): for resident Direct-backed or
-                    // CoW-baked VMM regions in THIS batch that do not yet hold a cached host slab,
-                    // copy them from VRAM -> pinned host RAM via one batched `cuMemcpyDtoHAsync_v2`
-                    // pass on `copy_stream` (one `stream_synchronize` per batch), gated strictly by
-                    // GlobalPinnedHostBudget AND live `host::admission >= alloc_len + 6 GiB`.
-                    let batch_ids: Vec<u64> =
-                        batch_candidates.iter().map(|c| c.region_id).collect();
-                    let mut batch = PinnedDtoHBatch::new(Arc::clone(&cuda.driver), cuda.copy_stream);
-                    for cand in batch_candidates {
-                        match &evictables[cand.index] {
-                            EvictableRegion::Base(bound) => {
-                                let Some(alloc_len) = bound.needs_pinned_host_capture() else {
-                                    continue;
-                                };
-                                if bound.try_attach_existing_pool_pinned() {
-                                    continue;
-                                }
-                                if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                        alloc_len,
-                                        bound.pinned_owner_tag(),
-                                    );
-                                    if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                                        break;
-                                    }
-                                }
-                                if pinned_budget.remaining_bytes() < alloc_len {
-                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                        alloc_len,
-                                        bound.pinned_owner_tag(),
-                                    );
-                                }
-                                let Some(pin) = bound.begin_d2h_capture_pin(cuda.copy_stream) else {
-                                    continue;
-                                };
-                                match batch.alloc_and_enqueue_budgeted(
-                                    bound.stable_va,
-                                    alloc_len,
-                                    pinned_budget,
-                                    (EvictableRegion::Base(Arc::clone(bound)), ActiveWeightPin::from_base(pin)),
-                                ) {
-                                    Ok(true) => {}
-                                    Ok(false) => break,
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            region = %bound.layout.name,
-                                            error = %err,
-                                            "skipping remaining D2H pinned captures on demotion"
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                            EvictableRegion::Baked(overlay) => {
-                                let Some(alloc_len) = overlay.needs_pinned_host_capture() else {
-                                    continue;
-                                };
-                                if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                        alloc_len,
-                                        None,
-                                    );
-                                    if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                                        break;
-                                    }
-                                }
-                                if pinned_budget.remaining_bytes() < alloc_len {
-                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                        alloc_len,
-                                        None,
-                                    );
-                                }
-                                let Some(raw_pin) = overlay.region.try_pin().ok().flatten() else {
-                                    continue;
-                                };
-                                let pin = ActiveWeightPin::from_baked_pin(raw_pin, cuda.copy_stream);
-                                match batch.alloc_and_enqueue_budgeted(
-                                    overlay.stable_va(),
-                                    alloc_len,
-                                    pinned_budget,
-                                    (EvictableRegion::Baked(Arc::clone(overlay)), pin),
-                                ) {
-                                    Ok(true) => {}
-                                    Ok(false) => break,
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            region = %overlay.group,
-                                            error = %err,
-                                            "skipping remaining D2H pinned captures on baked overlay demotion"
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !batch.is_empty() {
-                        match batch.finish() {
-                            Ok(captured) => {
-                                let captured_regions = captured.len();
-                                let mut captured_bytes = 0usize;
-                                for (buf, (item, pin)) in captured {
-                                    captured_bytes = captured_bytes.saturating_add(buf.len());
-                                    match item {
-                                        EvictableRegion::Base(bound) => {
-                                            bound.attach_captured_pinned_buf(buf);
-                                        }
-                                        EvictableRegion::Baked(overlay) => {
-                                            overlay.attach_captured_pinned_buf(buf);
-                                        }
-                                    }
-                                    drop(pin);
-                                }
-                                tracing::debug!(
-                                    captured_regions,
-                                    captured_mib = captured_bytes / (1024 * 1024),
-                                    "captured demoted VMM weight regions into pinned host RAM via batched D2H"
-                                );
-                            }
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "batched D2H pinned capture sync failed; continuing VMM reclaim"
-                                );
-                            }
-                        }
-                    }
-                    evicted_regions = evicted_regions.saturating_add(batch_ids.len());
-                    cuda.varena_device
-                        .reclaim_regions_on_stream(&batch_ids, true, cuda.compute_stream.as_u64())
-                        .unwrap_or(0)
-                },
-            );
-            if !full_reclaim && evicted_regions > 0 {
-                tracing::debug!(
-                    evicted_regions,
-                    retained_regions = total_candidates.saturating_sub(evicted_regions),
-                    total_candidates,
-                    reclaimed_mib = total_released >> 20,
-                    target_mib = initial_shortfall >> 20,
-                    "deficit-sized VMM weight reclaim stopped early after meeting headroom shortfall"
-                );
-            }
-            return total_released;
-        }
-        0
-    }
-
-    /// Drop clean re-bakeable host-RAM buffers on this engine's `BakedBlockOverlay`s up to `target_bytes`.
-    pub fn release_baked_overlay_host_cache(&self, target_bytes: usize) -> usize {
-        if target_bytes == 0 { return 0; }
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let overlays: Vec<_> = cuda.baked_block_overlays.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
-            if overlays.iter().any(|o| o.has_host_buf()) {
-                let _ctx = cuda.driver.push_context(cuda.context).ok();
-                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-                let _ = cuda.varena_upload.sync_copy_stream();
-            }
-            return overlays.into_iter().fold(0usize, |freed, o| {
-                if freed >= target_bytes || !o.has_host_buf() || o.is_pinned_ready() { freed }
-                else { freed.saturating_add(o.drop_host_buf_preserving_invariants()) }
-            });
-        }
-        0
-    }
-
-    /// Compatibility no-op (`P0.37`): cuDNN holds zero persistent per-device fallback workspace
-    /// (every cuDNN call uses explicit caller-owned workspace/scratch).
-    pub fn release_cudnn_scratch(&self) -> bool {
-        false
-    }
-
-    /// Drop all copy-on-write quantized baked weight overlays (`Fp8Rowwise`, `Int8ConvRot`,
-    /// `Nvfp4`), instantly reverting back to the untouched immutable `varena` base weights with
-    /// zero ULP drift and zero PCIe/NVMe reload.
-    ///
-    /// Synchronizes streams and destroys any captured `CUgraphExec` handles that may have
-    /// referenced the freed overlay pointers. Returns the number of overlay entries dropped
-    /// (`0` on CPU/Metal or when no quantized overlays are cached).
-    pub fn clear_baked_quant_weights(&self) -> usize {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ctx = cuda.driver.push_context(cuda.context).ok();
-            return cuda.reset_baked_block_overlays(0);
-        }
-        0
     }
 
     /// Trim unused physical VRAM trapped in the CUDA driver's per-device Graph mempool
@@ -1944,6 +815,29 @@ impl Engine {
             return cuda.driver.device_graph_mem_trim(cuda.device).is_ok();
         }
         false
+    }
+
+    /// Wait for both streams, then hand the driver back what nothing uses: free blocks in the graph
+    /// memory pool and the allocator's empty slabs.
+    pub fn trim_vram(&self) {
+        match &self.backend {
+            EngineBackend::Cpu => {}
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let _ctx = cuda.driver.push_context(cuda.context).ok();
+                let _ = cuda.sync_compute_stream();
+                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+                let _ = self.trim_device_graph_mempool();
+                // varena refuses this inside a reclaim hook, where it frees the slabs itself.
+                let _ = cuda
+                    .varena_device
+                    .trim_fast_on_stream(cuda.compute_stream.as_u64());
+            }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                let _ = metal.ctx.sync();
+            }
+        }
     }
 
     /// Destroy ONLY instantiated `CUgraphExec` slots whose `(slot_idx, slot_gen)` lease still
@@ -1977,888 +871,6 @@ impl Engine {
             return cuda.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).is_lease_live(lease);
         }
         true
-    }
-
-    /// Trim LRU / dead-owner CUDA graph slots down to `target_active`, tearing down evicted executables.
-    pub fn trim_graph_slots(&self, #[allow(unused_variables)] target_active: usize) -> usize {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let evicted = cuda.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).trim_to(target_active);
-            if !evicted.is_empty() {
-                let _ = cuda.sync_compute_stream();
-                if let Ok(mut rt) = cuda.runtime.lock() { rt.destroy_block_graph_slots(&evicted); }
-                let _ = cuda.driver.device_graph_mem_trim(cuda.device);
-            }
-            return evicted.len();
-        }
-        0
-    }
-
-    /// Exact live ephemeral GPU bytes currently mapped/allocated on this engine across
-    /// `scratch_slabs` (`VmmScratchSlab` + fallback slabs), `conv_im2col_buf`, `conv_out_buf`,
-    /// `lora_cache`, `conv_ohwi_cache`, and `bicubic_weights_cache`.
-    pub fn ephemeral_vram_bytes(&self) -> u64 {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => cpu
-                .scratch_slabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .map(|v| v.len() as u64)
-                .fold(0u64, u64::saturating_add),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                let mut total = 0u64;
-                total = total.saturating_add(
-                    cuda.scratch_slabs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .values()
-                        .map(|s| s.mapped_bytes() as u64)
-                        .fold(0u64, u64::saturating_add),
-                );
-                if let Some(ref s) = *cuda
-                    .conv_im2col_buf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                {
-                    total = total.saturating_add(s.mapped_bytes() as u64);
-                }
-                if let Some(ref s) = *cuda.conv_out_buf.lock().unwrap_or_else(|e| e.into_inner()) {
-                    total = total.saturating_add(s.mapped_bytes() as u64);
-                }
-                total = total.saturating_add(
-                    cuda.lora_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .values()
-                        .map(|(a, b)| (a.bytes() as u64).saturating_add(b.bytes() as u64))
-                        .fold(0u64, u64::saturating_add),
-                );
-                total = total.saturating_add(
-                    cuda.conv_ohwi_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .values()
-                        .map(|b| b.bytes() as u64)
-                        .fold(0u64, u64::saturating_add),
-                );
-                total = total.saturating_add(
-                    cuda.bicubic_weights_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .values()
-                        .map(|b| b.bytes() as u64)
-                        .fold(0u64, u64::saturating_add),
-                );
-                total
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                let slabs: u64 = metal
-                    .scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .values()
-                    .map(|b| b.len() as u64)
-                    .fold(0u64, u64::saturating_add);
-                slabs
-            }
-        }
-    }
-
-    /// Exact live GPU weight bytes currently resident in VRAM for this engine's registered
-    /// `weight_regions` and copy-on-write `baked_block_overlays` (counting `varena::Region`s
-    /// currently `is_resident() == Ok(true)` plus standalone `DeviceBuf`-backed regions).
-    pub fn vmm_weight_vram_bytes(&self) -> u64 {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let base_bytes = {
-                let map = cuda
-                    .weight_regions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.values()
-                    .map(|bound| match bound.varena_region() {
-                        Some(region) => {
-                            if region.holds_contents() {
-                                region.rounded_bytes() as u64
-                            } else {
-                                0
-                            }
-                        }
-                        None => bound.layout.aligned_bytes,
-                    })
-                    .fold(0u64, u64::saturating_add)
-            };
-            let baked_bytes = {
-                let overlays = cuda
-                    .baked_block_overlays
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                overlays
-                    .values()
-                    .map(|overlay| {
-                        if overlay.region.holds_contents() {
-                            overlay.region.rounded_bytes() as u64
-                        } else {
-                            0
-                        }
-                    })
-                    .fold(0u64, u64::saturating_add)
-            };
-            return base_bytes.saturating_add(baked_bytes);
-        }
-        0
-    }
-
-    /// Resident VMM weight bytes on this engine that do NOT yet have a cached pinned host slab
-    /// (i.e. bytes requiring new pinned host-RAM allocation during D2H capture on
-    /// [`Self::reclaim_own_vmm_weights`]). Returns `0` when all resident regions already hold
-    /// pinned host backing (e.g. Invoke #2+ after D2H capture) or on CPU / Metal.
-    pub fn unpinned_vmm_weight_vram_bytes(&self) -> u64 {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let base_unpinned = {
-                let map = cuda
-                    .weight_regions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.values()
-                    .map(|bound| match bound.varena_region() {
-                        Some(region) if region.holds_contents() => {
-                            bound.needs_pinned_host_capture().unwrap_or(0) as u64
-                        }
-                        _ => 0,
-                    })
-                    .fold(0u64, u64::saturating_add)
-            };
-            let baked_unpinned = {
-                let overlays = cuda
-                    .baked_block_overlays
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                overlays
-                    .values()
-                    .map(|overlay| {
-                        if overlay.region.holds_contents() {
-                            overlay.needs_pinned_host_capture().unwrap_or(0) as u64
-                        } else {
-                            0
-                        }
-                    })
-                    .fold(0u64, u64::saturating_add)
-            };
-            return base_unpinned.saturating_add(baked_unpinned);
-        }
-        0
-    }
-
-    /// Release ephemeral GPU scratch buffers via [`Self::release_ephemeral_buffers`] and return
-    /// the exact ephemeral bytes freed.
-    pub fn release_ephemeral_buffers_reporting(&self) -> u64 {
-        let before = self.ephemeral_vram_bytes();
-        let _ = self.release_ephemeral_buffers_inner(false);
-        let after = self.ephemeral_vram_bytes();
-        before.saturating_sub(after)
-    }
-
-    /// Reclaim-hook entrypoint (`HookPriority::WarmCache`): skips if this engine is capturing or
-    /// actively executing a step with live scratch leases, never re-enters `varena::trim_fast()`,
-    /// and credits ONLY synchronous non-`PersistentPool` VMM unmaps (returning `0` for
-    /// `PersistentPool`-backed `DeviceBuf` drops so `varena` polls and credits their slabs once
-    /// retirement fences complete).
-    pub fn release_ephemeral_buffers_from_reclaim_hook(&self) -> u64 {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend
-            && (cuda.capturing.load(Ordering::Acquire) || cuda.has_active_scratch_leases())
-        {
-            return 0;
-        }
-        self.release_ephemeral_buffers_inner(true)
-    }
-
-    /// Release ephemeral GPU scratch physical backing (`scratch_slabs`, `conv_im2col_buf`,
-    /// `conv_out_buf`) while keeping `weight_regions` (including active `varena` `LoopPrefix`
-    /// pins and `LoopPlan`s), `lora_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`, and
-    /// captured `CUgraphExec` block graphs intact for fast warm reuse (`2eb14e403`).
-    ///
-    /// When every active scratch & conv buffer is backed by a stable-VA [`VmmScratchSlab`],
-    /// physical VRAM pages are unmapped via `cuMemUnmap` + `cuMemRelease` while preserving exact
-    /// virtual address reservations — so captured `CUgraphExec` block graphs survive
-    /// `release_ephemera_on` / `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with **zero graph
-    /// recapture** even when runtime LoRA / conv weight caches are populated!
-    ///
-    /// Always bumps `scratch_slab_epoch` so live scratch users remap
-    /// physical pages back into the identical VAs before executing any kernel or `cuGraphLaunch`.
-    /// Only destroys captured graphs and bumps `graph_scratch_generation` when a genuine non-VMM
-    /// (`cuMemAlloc`) scratch/conv fallback buffer is freed or a VMM unmap fails.
-    pub fn release_ephemeral_buffers(&self) {
-        let _ = self.release_ephemeral_buffers_inner(false);
-    }
-
-    fn release_ephemeral_buffers_inner(
-        &self,
-        #[allow(unused_variables)] from_reclaim_hook: bool,
-    ) -> u64 {
-        let vmm_unmapped_bytes = match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                cpu.scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
-                0
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                // Push this engine's retained CUDA primary context before syncing streams or
-                // unmapping idle VMM scratch chunks — callers (e.g. RPC/demote threads) may have
-                // no active CUDA context bound.
-                //
-                // Owner decision (2026-12-21, tracker `2eb14e403`): model cache, persistent
-                // `varena` `LoopPrefix` residency, small weight-derived caches (`lora_cache`,
-                // `conv_ohwi_cache`, `bicubic_weights_cache`), and captured `CUgraphExec`s with
-                // stable VMM addresses are engine-owned and MUST NOT be wiped by ephemeral
-                // scratch release (they are torn down explicitly by `clear_weight_regions` /
-                // `reclaim_own_vmm_weights` / `DenoisePlanGuard`).
-                let _ctx = cuda.driver.push_context(cuda.context).ok();
-                let _ = cuda.sync_compute_stream();
-                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-                let _ = cuda.varena_upload.sync_copy_stream();
-                // Streams are now drained: for explicit demotion, release step scratch leases so
-                // idle VMM scratch arenas can unmap cleanly.
-                if !from_reclaim_hook {
-                    cuda.clear_active_scratch_leases();
-                }
-                cuda.release_auto_pinned_regions(true);
-
-                let mut any_non_vmm_freed = false;
-                let mut unmapped_vmm = 0u64;
-
-                // 1. Unmap physical pages from VMM-backed scratch slabs STRICTLY OFF-LOCK while
-                //    keeping their exact VA reservations intact; drop any raw `DeviceBuf` fallback slabs.
-                let slab_snapshot: Vec<(u64, Arc<CudaScratchSlab>)> = {
-                    let slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                    slabs.iter().map(|(&id, s)| (id, Arc::clone(s))).collect()
-                };
-                let mut remove_ids = Vec::new();
-                for (id, slab) in slab_snapshot {
-                    match slab.as_ref() {
-                        CudaScratchSlab::Vmm(vmm) => {
-                            if vmm.is_in_use() {
-                                continue;
-                            }
-                            match vmm.unmap_physical() {
-                                Ok(bytes) => {
-                                    unmapped_vmm = unmapped_vmm.saturating_add(bytes as u64);
-                                }
-                                Err(_) => {
-                                    any_non_vmm_freed = true;
-                                    remove_ids.push(id);
-                                }
-                            }
-                        }
-                        CudaScratchSlab::Raw(_) => {
-                            any_non_vmm_freed = true;
-                            remove_ids.push(id);
-                        }
-                    }
-                }
-                if !remove_ids.is_empty() {
-                    let mut slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                    for id in remove_ids {
-                        slabs.remove(&id);
-                    }
-                }
-
-                // 2. Unmap physical pages from VMM-backed conv2d scratch buffers STRICTLY OFF-LOCK
-                //    while keeping their exact VA reservations intact; drop any raw `DeviceBuf` fallback.
-                let mut unmapped_conv_vmm = false;
-                let im2col_snap = cuda
-                    .conv_im2col_buf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(slab) = im2col_snap {
-                    let drop_im2col = match slab.as_ref() {
-                        CudaScratchSlab::Vmm(vmm) => {
-                            if vmm.mapped_bytes() > 0 && !vmm.is_in_use() {
-                                match vmm.unmap_physical() {
-                                    Ok(bytes) => {
-                                        unmapped_vmm = unmapped_vmm.saturating_add(bytes as u64);
-                                        unmapped_conv_vmm = true;
-                                        false
-                                    }
-                                    Err(_) => {
-                                        any_non_vmm_freed = true;
-                                        true
-                                    }
-                                }
-                            } else {
-                                false
-                            }
-                        }
-                        CudaScratchSlab::Raw(_) => {
-                            any_non_vmm_freed = true;
-                            true
-                        }
-                    };
-                    if drop_im2col {
-                        let mut im2col =
-                            cuda.conv_im2col_buf.lock().unwrap_or_else(|e| e.into_inner());
-                        if im2col
-                            .as_ref()
-                            .is_some_and(|cur| Arc::ptr_eq(cur, &slab))
-                        {
-                            let _ = im2col.take();
-                        }
-                    }
-                }
-                let out_snap = cuda
-                    .conv_out_buf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(slab) = out_snap {
-                    let drop_out = match slab.as_ref() {
-                        CudaScratchSlab::Vmm(vmm) => {
-                            if vmm.mapped_bytes() > 0 && !vmm.is_in_use() {
-                                match vmm.unmap_physical() {
-                                    Ok(bytes) => {
-                                        unmapped_vmm = unmapped_vmm.saturating_add(bytes as u64);
-                                        unmapped_conv_vmm = true;
-                                        false
-                                    }
-                                    Err(_) => {
-                                        any_non_vmm_freed = true;
-                                        true
-                                    }
-                                }
-                            } else {
-                                false
-                            }
-                        }
-                        CudaScratchSlab::Raw(_) => {
-                            any_non_vmm_freed = true;
-                            true
-                        }
-                    };
-                    if drop_out {
-                        let mut out_b = cuda.conv_out_buf.lock().unwrap_or_else(|e| e.into_inner());
-                        if out_b.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &slab)) {
-                            let _ = out_b.take();
-                        }
-                    }
-                }
-                if unmapped_conv_vmm {
-                    cuda.conv_slabs_unmapped.store(true, Ordering::Release);
-                }
-
-                // 3. Only destroy captured `CUgraphExec`s and bump `conv_scratch_generation` when
-                //    non-stable-VA working buffers were actually freed. When all scratch slabs &
-                //    conv buffers are stable-VA `VmmScratchSlab`, every baked VA (including
-                //    preserved `lora_cache` / conv weight caches and VMM weights) stays identical!
-                if any_non_vmm_freed {
-                    if let Ok(mut rt) = cuda.runtime.lock() {
-                        rt.destroy_block_graphs();
-                    }
-                    cuda.graph_slots
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clear();
-                    cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                }
-                // Trim unused physical VRAM trapped in the driver's per-device CUDA Graph mempool
-                // and completed 2 MiB `PersistentPool` slabs (zero weight evictions). Skip calling
-                // back into `varena::trim_fast()` when already running inside a `ReclaimHook`.
-                let _ = cuda.driver.device_graph_mem_trim(cuda.device);
-                if !from_reclaim_hook {
-                    let _ = cuda
-                        .varena_device
-                        .trim_fast_on_stream(cuda.compute_stream.as_u64());
-                }
-                unmapped_vmm
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                let _ = metal.ctx.sync();
-                metal
-                    .scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                metal
-                    .host_buf_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                metal.scratch_generation.fetch_add(1, Ordering::AcqRel);
-                0
-            }
-        };
-        self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
-        vmm_unmapped_bytes
-    }
-
-    /// Release all registered weight regions, captured CUDA graphs, and cached conv/LoRA scratch
-    /// buffers on this engine after draining GPU streams.
-    ///
-    /// Call after dropping model handles (e.g. UNet) and before loading the next stage (e.g. VAE)
-    /// on memory-constrained GPUs (6 GiB floor) so 100% of prior weight VRAM is returned.
-    pub fn clear_weight_regions(&self) {
-        self.weight_group_tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                cpu.weight_bufs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                cpu.weight_seeds
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                let _ctx = cuda.driver.push_context(cuda.context).ok();
-                cuda.deactivate_vmm_plans();
-                let _ = cuda.sync_compute_stream();
-                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-                let _ = cuda.varena_upload.sync_copy_stream();
-                cuda.release_auto_pinned_regions(false);
-                if let Ok(mut rt) = cuda.runtime.lock() {
-                    rt.destroy_block_graphs();
-                }
-                cuda.graph_slots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                cuda.lora_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                {
-                    let drained_overlays: Vec<Arc<BakedBlockOverlay>> = {
-                        let mut overlays = cuda
-                            .baked_block_overlays
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        overlays.drain().map(|(_, v)| v).collect()
-                    };
-                    cuda.baked_block_no_targets
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clear();
-                    cuda.active_baked_fp.store(0, Ordering::Release);
-                    let mut ids = Vec::with_capacity(drained_overlays.len());
-                    for overlay in &drained_overlays {
-                        overlay.region.set_evict_capture_needed(false);
-                        ids.push(overlay.region.id());
-                    }
-                    if !ids.is_empty() {
-                        let _ = cuda.varena_device.reclaim_regions_on_stream(
-                            &ids,
-                            true,
-                            cuda.compute_stream.as_u64(),
-                        );
-                    }
-                    drop(drained_overlays);
-                }
-                cuda.conv_ohwi_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                cuda.bicubic_weights_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                let _ = cuda
-                    .conv_im2col_buf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                let _ = cuda
-                    .conv_out_buf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                cuda.conv_slabs_unmapped.store(false, Ordering::Release);
-                cuda.weight_regions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                let _ = cuda.driver.device_graph_mem_trim(cuda.device);
-                let _ = cuda
-                    .varena_device
-                    .trim_fast_on_stream(cuda.compute_stream.as_u64());
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                let _ = metal.ctx.sync();
-                metal
-                    .weight_groups
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                metal
-                    .host_buf_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                metal.scratch_generation.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-    }
-
-    /// Record a unique ownership generation token for a newly bound weight group so
-    /// [`Self::release_weight_group_if_token`] only drops the exact binding owned by the caller
-    /// and never evicts a newer reload of the same group name.
-    pub fn mark_weight_group(&self, group: &str) -> u64 {
-        let token = self.next_weight_group_token.fetch_add(1, Ordering::Relaxed);
-        self.weight_group_tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(group.to_owned(), token);
-        token
-    }
-
-    /// Release a single named weight group (`group`) from this engine if its active binding still
-    /// matches `token` (returning `true` if released).
-    ///
-    /// On CUDA, drains `compute_stream`, `copy_stream`, and `varena_upload` strictly before
-    /// dropping the `BoundBlockRegion` while leaving all other models' weight regions and captured
-    /// graphs untouched.
-    pub fn release_weight_group_if_token(&self, group: &str, token: u64) -> bool {
-        let should_release = {
-            let mut tokens = self
-                .weight_group_tokens
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if tokens.get(group).copied() == Some(token) {
-                tokens.remove(group);
-                true
-            } else {
-                false
-            }
-        };
-        if !should_release {
-            return false;
-        }
-        self.release_weight_group_backing(group)
-    }
-
-    /// Unconditionally release a single named weight group (`group`) from this engine, draining
-    /// GPU streams before dropping its backing region.
-    pub fn release_weight_group(&self, group: &str) -> bool {
-        self.weight_group_tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(group);
-        self.release_weight_group_backing(group)
-    }
-
-    fn release_weight_group_backing(&self, group: &str) -> bool {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => {
-                let mut bufs = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
-                let before = bufs.len();
-                bufs.retain(|(g, _), _| g != group);
-                let removed_bufs = bufs.len() != before;
-                drop(bufs);
-                let mut seeds = cpu.weight_seeds.lock().unwrap_or_else(|e| e.into_inner());
-                let before_s = seeds.len();
-                seeds.retain(|(g, _), _| g != group);
-                removed_bufs || seeds.len() != before_s
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                let removed = {
-                    let mut regions = cuda
-                        .weight_regions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    regions.remove(group)
-                };
-                if let Some(region) = removed {
-                    let _ctx = cuda.driver.push_context(cuda.context).ok();
-                    let _ = cuda.sync_compute_stream();
-                    let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-                    let _ = cuda.varena_upload.sync_copy_stream();
-                    cuda.release_auto_pinned_group(group);
-                    let removed_overlay = cuda
-                        .baked_block_overlays
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(group);
-                    cuda.baked_block_no_targets
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|(g, _)| g != group);
-                    if let Some(overlay) = removed_overlay {
-                        overlay.region.set_evict_capture_needed(false);
-                        let _ = cuda.varena_device.reclaim_regions_on_stream(
-                            &[overlay.region.id()],
-                            true,
-                            cuda.compute_stream.as_u64(),
-                        );
-                        drop(overlay);
-                    }
-                    let mut ohwi = cuda
-                        .conv_ohwi_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if !ohwi.is_empty() {
-                        if let Ok(mut rt) = cuda.runtime.lock() {
-                            rt.destroy_block_graphs();
-                        }
-                        cuda.graph_slots
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clear();
-                        ohwi.clear();
-                        cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                    }
-                    drop(ohwi);
-                    drop(region);
-                    true
-                } else {
-                    false
-                }
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                let removed = metal
-                    .weight_groups
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(group);
-                if let Some(wg) = removed {
-                    let _ = metal.ctx.sync();
-                    drop(wg);
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    /// Number of currently bound weight regions (CUDA/Metal) or weight entries (CPU) on this engine.
-    pub fn weight_region_count(&self) -> usize {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => cpu
-                .weight_bufs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => cuda
-                .weight_regions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => metal
-                .weight_groups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
-        }
-    }
-
-    /// Fence pending GPU work and release ALL idle scratch leases (across every `StepCtx` bound to
-    /// this `Engine`, including session-owned contexts such as audio VAE or pipeline contexts) and
-    /// all auto-pinned weight regions while preserving fixed-VA scratch reservations and captured
-    /// `StepGraph`s.
-    ///
-    /// Bumps [`Self::scratch_slab_epoch`] so every retained `StepCtx` bound to this `Engine`
-    /// transparently verifies, remaps, and re-acquires its `ScratchUseGuard` lease on its next
-    /// `begin_step()`, `alloc()`, or `StepGraph::run()`.
-    pub fn release_all_idle_run_leases(&self) -> Result<()> {
-        match &self.backend {
-            EngineBackend::Cpu(_) => {
-                self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            }
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                if cuda.capturing.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let _ctx = cuda.driver.push_context(cuda.context).ok();
-                cuda.sync_compute_stream()?;
-                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-                let _ = cuda.varena_upload.sync_copy_stream();
-                cuda.clear_active_scratch_leases();
-                cuda.conv_slabs_unmapped.store(true, Ordering::Release);
-                cuda.release_auto_pinned_regions(true);
-                self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                metal.ctx.sync()?;
-                self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            }
-        }
-    }
-
-    /// Create an RAII guard that releases all idle scratch leases and auto-pinned weight regions
-    /// on this `Engine` when dropped.
-    pub fn idle_run_lease_guard(self: &Arc<Self>) -> IdleRunLeaseGuard {
-        IdleRunLeaseGuard {
-            engine: Arc::clone(self),
-        }
-    }
-
-    /// Returns `true` if this `Engine` currently holds any active CUDA scratch or conv2d lease.
-    pub fn has_active_scratch_leases(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            return cuda.has_active_scratch_leases();
-        }
-        false
-    }
-
-    /// Return `varena::RegionId`s owned by this `Engine` (`weight_regions` + `baked_block_overlays`)
-    /// ordered soonest-needed first (`PinnedShared` first, then ascending block index `0..N`),
-    /// suitable for `varena::protect_reclaim_regions` and `set_upcoming_region_order`.
-    pub fn varena_weight_region_ids(&self) -> Vec<u64> {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let mut entries: Vec<(bool, Option<usize>, String, u64)> = Vec::new();
-            {
-                let map = cuda
-                    .weight_regions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                for bound in map.values() {
-                    if let Some(region) = bound.varena_region() {
-                        entries.push((
-                            bound.layout.kind == BlockGroupKind::PinnedShared,
-                            parse_trailing_block_index(&bound.layout.name),
-                            bound.layout.name.clone(),
-                            region.id(),
-                        ));
-                    }
-                }
-            }
-            {
-                let overlays = cuda
-                    .baked_block_overlays
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                for overlay in overlays.values() {
-                    entries.push((
-                        overlay.is_pinned_shared,
-                        parse_trailing_block_index(&overlay.group),
-                        overlay.group.clone(),
-                        overlay.region.id(),
-                    ));
-                }
-            }
-            entries.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.cmp(&b.2))
-                    .then_with(|| a.3.cmp(&b.3))
-            });
-            let mut out = Vec::with_capacity(entries.len());
-            for (_, _, _, id) in entries {
-                if !out.contains(&id) {
-                    out.push(id);
-                }
-            }
-            return out;
-        }
-        Vec::new()
-    }
-
-    /// Partition an ordered sequence of VMM weight groups (`group_names`, e.g. MiniMax-H3's 50
-    /// DiT blocks `transformer_blocks.0..49`) into a permanently resident
-    /// `varena::PinClass::LoopPrefix` prefix (`0..K`) and ring-streamed `PinClass::StreamTail`
-    /// tail (`K..N`) against `usable_capacity_bytes() - reserve_activation_bytes - pinned_shared_bytes`
-    /// (reserving `stream_slots` concurrent streaming window slots when the sequence exceeds budget).
-    ///
-    /// Returns `None` on CPU / Metal or when none of `group_names` resolve to live VMM regions.
-    pub fn pin_loop_prefix_for_groups(
-        &self,
-        #[allow(unused_variables)] group_names: &[&str],
-        #[allow(unused_variables)] reserve_activation_bytes: usize,
-        #[allow(unused_variables)] stream_slots: usize,
-    ) -> Option<LoopPrefixPinResult> {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let group_set: std::collections::HashSet<&str> = group_names.iter().copied().collect();
-            let overlay_ids: HashMap<String, u64> = {
-                let overlays = cuda
-                    .baked_block_overlays
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                overlays
-                    .iter()
-                    .filter(|(k, _)| group_set.contains(k.as_str()))
-                    .map(|(k, ov)| (k.clone(), ov.region.id()))
-                    .collect()
-            };
-            let mut region_ids = Vec::with_capacity(group_names.len());
-            let mut pinned_shared_bytes = 0usize;
-            {
-                let base_map = cuda
-                    .weight_regions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                for (name, bound) in base_map.iter() {
-                    if !group_set.contains(name.as_str())
-                        && bound.layout.kind == BlockGroupKind::PinnedShared
-                    {
-                        let bytes = bound
-                            .varena_region()
-                            .map_or(bound.layout.aligned_bytes as usize, |r| r.rounded_bytes());
-                        pinned_shared_bytes = pinned_shared_bytes.saturating_add(bytes);
-                    }
-                }
-                for &name in group_names {
-                    let id_opt = overlay_ids.get(name).copied().or_else(|| {
-                        base_map
-                            .get(name)
-                            .and_then(|b| b.varena_region().map(|r| r.id()))
-                    });
-                    if let Some(id) = id_opt {
-                        region_ids.push(id);
-                    }
-                }
-            }
-            if region_ids.is_empty() {
-                return None;
-            }
-            let budget = cuda
-                .varena_device
-                .usable_capacity_bytes()
-                .saturating_sub(reserve_activation_bytes)
-                .saturating_sub(pinned_shared_bytes);
-            let summary = cuda.varena_device.pin_loop_prefix_with_stream_slots(
-                &region_ids,
-                budget,
-                stream_slots.max(1),
-            );
-            return Some(LoopPrefixPinResult {
-                total_regions: summary.total_regions,
-                pinned_count: summary.pinned_count,
-                streamed_count: summary.streamed_count,
-                prefix_pinned_bytes: summary.prefix_pinned_bytes,
-                tail_streamed_bytes: summary.tail_streamed_bytes,
-                reserved_stream_window_bytes: summary.reserved_stream_window_bytes,
-                full_resident: summary.full_resident,
-            });
-        }
-        None
     }
 
     /// Return this `Engine`'s `varena::OwnerHandle::id()` on CUDA (`None` on CPU / Metal) so
@@ -2896,7 +908,7 @@ impl Engine {
     /// Synchronize the compute stream (no-op on CPU).
     pub fn sync_compute(&self) -> Result<()> {
         match &self.backend {
-            EngineBackend::Cpu(_) => Ok(()),
+            EngineBackend::Cpu => Ok(()),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(c) => c.sync_compute_stream(),
             #[cfg(feature = "metal")]
@@ -2907,7 +919,7 @@ impl Engine {
     /// Synchronize the async H2D copy stream (no-op on CPU).
     pub fn sync_copy(&self) -> Result<()> {
         match &self.backend {
-            EngineBackend::Cpu(_) => Ok(()),
+            EngineBackend::Cpu => Ok(()),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(c) => c.driver.synchronize_stream(c.copy_stream),
             #[cfg(feature = "metal")]
@@ -3129,12 +1141,6 @@ impl CudaEngineInner {
         &self.cublas_workspace
     }
 
-    /// Stop background lookahead prefetching.
-    pub(crate) fn deactivate_vmm_plans(&self) {
-        self.varena_upload.set_ahead_enabled(false);
-        let _ = self.varena_upload.sync_copy_stream();
-    }
-
     /// Lock-free async D2D copy on `compute_stream` (safe during CUDA Graph capture!).
     pub(crate) fn dtod_async(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> Result<()> {
         self.driver
@@ -3167,359 +1173,9 @@ impl CudaEngineInner {
         )
     }
 
-    /// Synchronize `compute_stream` directly through `CudaDriver` (no runtime mutex needed)
-    /// and release transient per-kernel conv2d scratch leases once the stream drains.
+    /// Synchronize `compute_stream` directly through `CudaDriver` (no runtime mutex needed).
     pub(crate) fn sync_compute_stream(&self) -> Result<()> {
-        self.driver.synchronize_stream(self.compute_stream)?;
-        let had_conv = {
-            let mut leases = self
-                .active_conv_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let had = !leases.is_empty();
-            leases.clear();
-            had
-        };
-        if had_conv {
-            self.conv_slabs_unmapped.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
-
-    /// Install an already-acquired active-use lease for a VMM conv2d scratch slab keyed by its
-    /// invariant base VA (bounded O(1), deduplicated across repeated conv launches).
-    fn install_conv_lease(&self, va: u64, guard: varena::ScratchUseGuard) {
-        let mut leases = self
-            .active_conv_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        leases.entry(va).or_insert(guard);
-    }
-
-    fn clear_active_scratch_leases(&self) {
-        let drained = std::mem::take(
-            &mut *self
-                .active_scratch_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        let conv = std::mem::take(
-            &mut *self
-                .active_conv_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        drop(drained);
-        drop(conv);
-    }
-
-    fn has_active_scratch_leases(&self) -> bool {
-        !self
-            .active_scratch_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-            || !self
-                .active_conv_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-    }
-
-    /// Guarantee `region` is physically mapped & pinned on `compute_stream` before returning its VA
-    /// to any GPU kernel, preventing Xid 31 GPU page faults for `PinnedModule`s that did not call
-    /// `.acquire_pin(ctx)` after `reclaim_own_vmm_weights()`.
-    ///
-    /// - Fast path: two atomic loads (`region.is_pinned_ready()`) with zero mutex locks (~1 ns).
-    /// - Slow path (unpinned / demoted region): fails closed during active CUDA graph capture;
-    ///   otherwise acquires a fenced `ActiveWeightPin::Base` outside all Engine locks and retains
-    ///   it in `self.auto_pinned_regions` until step/engine teardown or explicit VMM reclaim.
-    fn ensure_weight_region_pinned(&self, group: &str, region: &Arc<BoundBlockRegion>) -> Result<()> {
-        if region.is_pinned_ready() {
-            return Ok(());
-        }
-        if self.capturing.load(Ordering::Acquire) {
-            return Err(Error::Schedule(format!(
-                "VMM weight group {group:?} is not pinned/resident during CUDA graph capture; \
-                 acquire_pin before capture or run an eager warmup step first"
-            )));
-        }
-        let pin = ActiveWeightPin::from_base(region.acquire_pin(self.compute_stream)?);
-        let prev = {
-            let mut pins = self
-                .auto_pinned_regions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            pins.insert(group.to_owned(), pin)
-        };
-        drop(prev);
-        Ok(())
-    }
-
-    /// Guarantee a copy-on-write `BakedBlockOverlay` is physically mapped & pinned on
-    /// `compute_stream` before returning its VA to any GPU kernel.
-    fn ensure_baked_overlay_pinned(
-        &self,
-        group: &str,
-        overlay: &Arc<BakedBlockOverlay>,
-    ) -> Result<()> {
-        if overlay.is_pinned_ready() {
-            return Ok(());
-        }
-        if self.capturing.load(Ordering::Acquire) {
-            return Err(Error::Schedule(format!(
-                "VMM baked weight overlay {group:?} is not pinned/resident during CUDA graph capture; \
-                 acquire_pin before capture or run an eager warmup step first"
-            )));
-        }
-        let pin = overlay.acquire_pin(self.compute_stream)?;
-        let prev = {
-            let mut pins = self
-                .auto_pinned_regions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            pins.insert(group.to_owned(), pin)
-        };
-        drop(prev);
-        Ok(())
-    }
-
-    /// Release all auto-acquired `ActiveRegionPin`s outside the mutex lock so `varena` can
-    /// reclaim their physical pages cleanly. When `record_for_replay` is `true`, records the
-    /// released group names so `launch_graph` re-pins them before any preserved `CUgraphExec`
-    /// replay.
-    fn release_auto_pinned_regions(&self, record_for_replay: bool) {
-        let drained = {
-            let mut pins = self
-                .auto_pinned_regions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *pins)
-        };
-        if record_for_replay {
-            if !drained.is_empty() {
-                let mut evicted = self
-                    .evicted_auto_pin_groups
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                for group in drained.keys() {
-                    evicted.insert(group.clone());
-                }
-                self.auto_pins_evicted.store(true, Ordering::Release);
-            }
-        } else {
-            self.evicted_auto_pin_groups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            self.auto_pins_evicted.store(false, Ordering::Release);
-        }
-        drop(drained);
-    }
-
-    /// Release a single group's auto-pin (if held) outside all locks before dropping that group.
-    fn release_auto_pinned_group(&self, group: &str) {
-        let removed = {
-            let mut pins = self
-                .auto_pinned_regions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            pins.remove(group)
-        };
-        {
-            let mut evicted = self
-                .evicted_auto_pin_groups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            evicted.remove(group);
-            if evicted.is_empty() {
-                self.auto_pins_evicted.store(false, Ordering::Release);
-            }
-        }
-        drop(removed);
-    }
-
-    /// Re-pin any previously auto-pinned `PinnedModule` weight groups whose physical pages were
-    /// unmapped by `reclaim_own_vmm_weights()` / `release_ephemeral_buffers()` before replaying a
-    /// preserved `CUgraphExec`. Single atomic load on the hot path when nothing was evicted.
-    fn ensure_auto_pinned_for_replay(&self) -> Result<()> {
-        if !self.auto_pins_evicted.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let groups: Vec<String> = {
-            let evicted = self
-                .evicted_auto_pin_groups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            evicted.iter().cloned().collect()
-        };
-        for group in &groups {
-            if let Some(overlay) = self.active_baked_overlay(group) {
-                self.ensure_baked_overlay_pinned(group, &overlay)?;
-                continue;
-            }
-            let region = {
-                let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(group).cloned()
-            };
-            if let Some(region) = region {
-                self.ensure_weight_region_pinned(group, &region)?;
-            }
-        }
-        {
-            let mut evicted = self
-                .evicted_auto_pin_groups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for group in &groups {
-                evicted.remove(group);
-            }
-            if evicted.is_empty() {
-                self.auto_pins_evicted.store(false, Ordering::Release);
-            }
-        }
-        Ok(())
-    }
-
-    /// Remap any previously unmapped VMM conv scratch slabs (`conv_im2col_buf`, `conv_out_buf`)
-    /// back to their high-water physical size at their exact preserved VAs before replaying a
-    /// captured `CUgraphExec`, holding active-use leases continuously across remap and launch.
-    pub(crate) fn ensure_conv_scratch_rematerialized(&self) -> Result<()> {
-        if !self.conv_slabs_unmapped.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _protect = self.varena_owner.protect_reclaim();
-        let im2col = self
-            .conv_im2col_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(ref slab) = im2col
-            && let CudaScratchSlab::Vmm(vmm) = slab.as_ref()
-        {
-            let lease = vmm.acquire_use();
-            let _ = vmm.remap_high_water()?;
-            self.install_conv_lease(vmm.ptr(), lease);
-        }
-        let out_b = self
-            .conv_out_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(ref slab) = out_b
-            && let CudaScratchSlab::Vmm(vmm) = slab.as_ref()
-        {
-            let lease = vmm.acquire_use();
-            let _ = vmm.remap_high_water()?;
-            self.install_conv_lease(vmm.ptr(), lease);
-        }
-        self.conv_slabs_unmapped.store(false, Ordering::Release);
-        Ok(())
-    }
-
-    /// Update the planned denoising step count (`0` = unspecified ->
-    /// [`DEFAULT_LORA_EXECUTION_STEPS`]). Clears negative overlay caches whenever the step count
-    /// changes and drops stale overlays if the quantized `EagerBake` threshold (`steps >= 4`) is
-    /// crossed so a 1–3 step run never reuses an overlay baked for a longer run.
-    pub(crate) fn set_planned_denoise_steps(&self, encoded: usize) {
-        let prev = self.planned_denoise_steps.swap(encoded, Ordering::AcqRel);
-        if prev != encoded {
-            self.baked_block_no_targets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            let prev_steps = if prev == 0 {
-                DEFAULT_LORA_EXECUTION_STEPS
-            } else {
-                prev
-            };
-            let next_steps = if encoded == 0 {
-                DEFAULT_LORA_EXECUTION_STEPS
-            } else {
-                encoded
-            };
-            if (prev_steps >= 4) != (next_steps >= 4) && !self.capturing.load(Ordering::Acquire) {
-                let _ = self.reset_baked_block_overlays(0);
-            }
-        }
-    }
-
-    /// Drop every active `BakedBlockOverlay` (immediately releasing 100% of their physical VRAM
-    /// without D2H capture), update `active_baked_fp` to `next_fp`, and invalidate any captured
-    /// graphs referencing prior weight VAs. Returns the number of dropped overlay regions.
-    pub(crate) fn reset_baked_block_overlays(&self, next_fp: u64) -> usize {
-        let prev_fp = self.active_baked_fp.load(Ordering::Acquire);
-        let has_overlays = !self
-            .baked_block_overlays
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        if prev_fp == next_fp && !has_overlays {
-            return 0;
-        }
-        self.deactivate_vmm_plans();
-        let _ = self.sync_compute_stream();
-        let _ = self.driver.synchronize_stream(self.copy_stream);
-        let _ = self.varena_upload.sync_copy_stream();
-        self.release_auto_pinned_regions(false);
-        let drained: Vec<Arc<BakedBlockOverlay>> = {
-            let mut overlays = self
-                .baked_block_overlays
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            overlays.drain().map(|(_, v)| v).collect()
-        };
-        self.baked_block_no_targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        let dropped = drained.len();
-        let mut ids = Vec::with_capacity(dropped);
-        for overlay in &drained {
-            overlay.region.set_evict_capture_needed(false);
-            ids.push(overlay.region.id());
-        }
-        if !ids.is_empty() {
-            let _ = self.varena_device.reclaim_regions_on_stream(
-                &ids,
-                true,
-                self.compute_stream.as_u64(),
-            );
-        }
-        drop(drained);
-        let had_graphs = {
-            let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
-            let had = !slots.is_empty();
-            if had || dropped > 0 {
-                slots.clear();
-            }
-            had
-        };
-        if dropped > 0 || had_graphs {
-            if let Ok(mut rt) = self.runtime.lock() {
-                rt.destroy_block_graphs();
-            }
-            self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-        }
-        self.active_baked_fp.store(next_fp, Ordering::Release);
-        dropped
-    }
-
-    /// Lock-free-guarded lookup of the active copy-on-write `BakedBlockOverlay` for `group`.
-    #[inline]
-    pub(crate) fn active_baked_overlay(&self, group: &str) -> Option<Arc<BakedBlockOverlay>> {
-        let fp = self.active_baked_fp.load(Ordering::Acquire);
-        if fp == 0 {
-            return None;
-        }
-        let overlays = self
-            .baked_block_overlays
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        overlays
-            .get(group)
-            .filter(|o| o.lora_fingerprint == fp)
-            .cloned()
+        self.driver.synchronize_stream(self.compute_stream)
     }
 
     /// Assign or retrieve a bounded-LRU `CUgraphExec` slot lease for
@@ -3586,14 +1242,6 @@ impl CudaEngineInner {
     pub(crate) fn begin_capture(
         &self,
     ) -> std::result::Result<Option<varena::CaptureGuard>, CaptureSegmentError> {
-        // Ensure any VMM conv scratch or auto-pinned weight regions unmapped by
-        // `release_ephemeral_buffers()` / `reclaim_own_vmm_weights()` / `release_all_idle_run_leases()`
-        // between Warmup and Capture are remapped/re-pinned at their preserved VAs BEFORE entering
-        // stream capture (and AFTER any prior-graph stream sync so fresh conv leases stay held!).
-        self.ensure_conv_scratch_rematerialized()
-            .map_err(CaptureSegmentError::Fatal)?;
-        self.ensure_auto_pinned_for_replay()
-            .map_err(CaptureSegmentError::Fatal)?;
         let cap_guard = Some(
             self.varena_device
                 .enter_capture(self.compute_stream.as_u64())
@@ -3684,8 +1332,6 @@ impl CudaEngineInner {
     /// Replay a previously captured `CUgraphExec` slot on the compute stream under
     /// `enter_replay` so concurrent graph capture waits for replay to finish.
     pub(crate) fn launch_graph(&self, slot: usize) -> Result<()> {
-        self.ensure_conv_scratch_rematerialized()?;
-        self.ensure_auto_pinned_for_replay()?;
         let _replay_guard = self
             .varena_device
             .enter_replay(self.compute_stream.as_u64())
@@ -3829,7 +1475,7 @@ impl HostTransferScratch {
                 let _ = cuda.driver.synchronize_stream(cuda.compute_stream);
                 self.pinned_buf = None;
             }
-            let budget = crate::raw_weights::global_pinned_host_budget();
+            let budget = varena::global_pinned_host_budget();
             if let Ok(Some(pinned)) = PinnedHostBuf::try_alloc_zeroed_budgeted(
                 Arc::clone(&cuda.driver),
                 target_bytes,
@@ -5288,44 +2934,11 @@ mod tests {
         // EngineConfig::with_shared_gpu + process-wide default_shared_gpu
         let cfg = EngineConfig::new().with_shared_gpu(true);
         assert!(cfg.shared_gpu);
-        assert!(!engine.use_vmm_streaming());
-        assert_eq!(engine.reclaim_own_vmm_weights(), 0);
-        assert!(!engine.release_cudnn_scratch());
         assert!(!default_shared_gpu());
         set_default_shared_gpu(true);
         assert!(default_shared_gpu());
         set_default_shared_gpu(false);
         assert!(!default_shared_gpu());
-
-        // Engine::run_adaptive steps down reactively on OutOfMemory and propagates non-OOM immediately.
-        let mut attempts = Vec::new();
-        let chosen = engine
-            .run_adaptive(
-                "unit_test_adaptive",
-                256usize,
-                |cur| if cur <= 32 { None } else { Some(cur / 2) },
-                |lvl| {
-                    attempts.push(lvl);
-                    if lvl > 64 {
-                        Err(Error::OutOfMemory(format!("tile {lvl} OOM")))
-                    } else {
-                        Ok(lvl)
-                    }
-                },
-            )
-            .unwrap();
-        assert_eq!(chosen, 64);
-        assert_eq!(attempts, vec![256, 128, 64]);
-
-        let err = engine
-            .run_adaptive(
-                "unit_test_adaptive_non_oom",
-                128usize,
-                |cur| Some(cur / 2),
-                |_| Err::<usize, _>(Error::Config("bad shape".into())),
-            )
-            .unwrap_err();
-        assert!(matches!(err, Error::Config(_)));
     }
 
     #[cfg(feature = "cuda")]
@@ -5356,11 +2969,9 @@ mod tests {
         assert!(table.release_leases(&[l3]).is_empty());
         assert!(table.is_lease_live(l5));
         assert_eq!((table.active_slots(), table.free_slots()), (2, 0));
-        // Release, trim and clear free the slots.
+        // Release frees the slot.
         assert_eq!(table.release_leases(&[l4]), vec![l4.slot_idx]);
-        assert_eq!((!table.is_lease_live(l4), table.trim_to(0), table.active_slots(), table.free_slots()), (true, vec![l5.slot_idx], 0, 2));
-        table.clear();
-        assert!(table.is_empty());
+        assert_eq!((table.is_lease_live(l4), table.active_slots(), table.free_slots()), (false, 1, 1));
 
         // `preferred` spares the caller's other slots while another owner has one, then falls back to LRU.
         let mut table = GraphSlotTable::new(2);
@@ -5376,158 +2987,6 @@ mod tests {
         assert!(!table.is_lease_live(a0) && table.is_lease_live(a1) && table.is_lease_live(a2));
         // `hard` slots, an in-flight capture's own, are never evicted.
         assert!(resolve(&mut table, &a, 20, 3, &[a1.slot_idx, a2.slot_idx], &[]).is_err());
-    }
-
-    #[cfg(feature = "metal")]
-    #[test]
-    fn metal_host_buf_cache_prunes_dead_entries_and_prevents_aba() {
-        let pool = MetalBufferPool::new_in_memory(512);
-        let mut cache = MetalHostBufCache::default();
-
-        let h1 = Arc::new(vec![1u8; 256]);
-        let b1 = cache.get_or_insert(&h1, &pool).unwrap();
-        let b1_again = cache.get_or_insert(&h1, &pool).unwrap();
-        assert!(Arc::ptr_eq(&b1, &b1_again));
-        assert_eq!(pool.used_bytes(), 256);
-
-        // Drop the host Arc and our handles; next insert must prune the dead cache entry so
-        // budget (512 B) never leaks and a new host buffer with different contents gets fresh GPU
-        // bytes even if the allocator reuses the exact same heap address.
-        drop(b1);
-        drop(b1_again);
-        drop(h1);
-
-        let h2 = Arc::new(vec![2u8; 256]);
-        let b2 = cache.get_or_insert(&h2, &pool).unwrap();
-        let mut readback = [0u8; 4];
-        b2.read_bytes(0, &mut readback).unwrap();
-        assert_eq!(readback, [2, 2, 2, 2]);
-        assert_eq!(pool.used_bytes(), 256);
-
-        drop(b2);
-        cache.clear();
-        assert_eq!(pool.used_bytes(), 0);
-    }
-
-    #[test]
-    fn deficit_vmm_eviction_prioritizes_backed_farthest_blocks_and_stops_at_shortfall() {
-        const MIB: usize = 1024 * 1024;
-        const GIB: usize = 1024 * MIB;
-
-        assert_eq!(parse_trailing_block_index("blocks.49"), Some(49));
-        assert_eq!(parse_trailing_block_index("layers.0"), Some(0));
-        assert_eq!(parse_trailing_block_index("pinned_shared"), None);
-
-        // Simulate P-H3 Image's 89 resident regions (~24,030 MiB): 1 PinnedShared + 88 blocks
-        // (each 270 MiB). Blocks 0..44 are unpinned Direct; blocks 44..88 already have pinned host
-        // backing. A 5 GiB shortfall must evict ONLY ~19 already-backed late blocks, keeping
-        // early blocks and `pinned_shared` warm in VRAM!
-        let mut candidates = Vec::with_capacity(89);
-        candidates.push(VmmEvictCandidate {
-            index: 0,
-            region_id: 1,
-            name: "pinned_shared".into(),
-            is_pinned_shared: true,
-            has_host_backing: true,
-            resident_bytes: 270 * MIB,
-        });
-        for b in 0..88usize {
-            candidates.push(VmmEvictCandidate {
-                index: b + 1,
-                region_id: (b + 2) as u64,
-                name: format!("blocks.{b}"),
-                is_pinned_shared: false,
-                has_host_backing: b >= 44,
-                resident_bytes: 270 * MIB,
-            });
-        }
-        sort_vmm_evict_candidates(&mut candidates);
-
-        // Ordering invariants:
-        // - First victim: already-backed farthest-next-use block (`blocks.87`)
-        // - Then already-backed blocks descending down to `blocks.44`
-        // - Then unpinned blocks descending (`blocks.43` down to `blocks.0`)
-        // - Last victim: `pinned_shared`
-        assert_eq!(candidates[0].name, "blocks.87");
-        assert_eq!(candidates[43].name, "blocks.44");
-        assert_eq!(candidates[44].name, "blocks.43");
-        assert_eq!(candidates[87].name, "blocks.0");
-        assert_eq!(candidates[88].name, "pinned_shared");
-
-        let shortfall = 5 * GIB;
-        let mut evicted_names = Vec::new();
-        let mut batch_count = 0usize;
-        let freed = run_deficit_eviction_batches(
-            &candidates,
-            |so_far| shortfall.saturating_sub(so_far),
-            |batch| {
-                batch_count += 1;
-                let mut b_freed = 0usize;
-                for c in batch {
-                    evicted_names.push(c.name.clone());
-                    b_freed += c.resident_bytes;
-                }
-                b_freed
-            },
-        );
-        assert!(
-            freed >= shortfall,
-            "deficit reclaim must satisfy 5 GiB shortfall, got {} MiB",
-            freed >> 20
-        );
-        assert!(
-            batch_count >= 2,
-            "5 GiB deficit must run in bounded <=2 GiB batches so live VRAM is rechecked between batches"
-        );
-        // 5 GiB = 5120 MiB; 5120 / 270 = 18.96 -> 19 or 20 regions (far fewer than all 89!).
-        assert!(
-            evicted_names.len() <= 21,
-            "deficit reclaim must stop near 5 GiB (~19–21 regions), evicted {} of 89",
-            evicted_names.len()
-        );
-        assert_eq!(evicted_names[0], "blocks.87");
-        assert!(
-            !evicted_names.iter().any(|n| n == "blocks.0" || n == "pinned_shared"),
-            "early blocks and pinned_shared must stay resident"
-        );
-
-        // External VRAM relief arriving after batch 1 stops eviction immediately on recheck.
-        let mut external_batches = 0usize;
-        let freed_ext = run_deficit_eviction_batches(
-            &candidates,
-            |so_far| if so_far == 0 { 6 * GIB } else { 0 },
-            |batch| {
-                external_batches += 1;
-                batch.iter().map(|c| c.resident_bytes).sum()
-            },
-        );
-        assert_eq!(external_batches, 1);
-        assert!(freed_ext < 3 * GIB);
-
-        // Zero shortfall performs 0 batches; `usize::MAX` evicts all 89 regions in 1 single batch.
-        assert_eq!(
-            run_deficit_eviction_batches(&candidates, |_| 0, |_| panic!("must not evict")),
-            0
-        );
-        let mut full_batches = 0usize;
-        let mut full_evicted = 0usize;
-        let full_freed = run_deficit_eviction_batches(
-            &candidates,
-            |_| usize::MAX,
-            |batch| {
-                full_batches += 1;
-                full_evicted += batch.len();
-                batch.iter().map(|c| c.resident_bytes).sum()
-            },
-        );
-        assert_eq!(full_batches, 1);
-        assert_eq!(full_evicted, 89);
-        assert_eq!(full_freed, 89 * 270 * MIB);
-
-        // CPU Engine safely returns 0 on deficit APIs.
-        let cpu = Engine::cpu(SmArch::Sm90);
-        assert_eq!(cpu.reclaim_own_vmm_weights_up_to(0), 0);
-        assert_eq!(cpu.reclaim_own_vmm_weights_up_to(5 * GIB), 0);
     }
 
     #[test]

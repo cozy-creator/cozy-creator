@@ -56,11 +56,11 @@ struct RunArgs {
     /// Inputs as `key=value`, `key:=json`, `model.<slot>=<ref>`, or files.
     #[arg(value_name = "INPUT", value_hint = ValueHint::FilePath)]
     inputs: Vec<String>,
-    /// Run on `local`, a machine, several (`a,b`: whichever finishes first), `any`, or `new[:sku]`. Default: the project's
-    /// machines (`cozy machine use`), else any.
+    /// Run on `local`, a machine, several (`a,b`: whichever finishes first), `any`, or `new:<card>`, a rental at a
+    /// price you agree to first (`cozy machine rent` lists the cards). Default: the project's machines (`cozy machine use`), else any.
     #[arg(long = "on", value_name = "MACHINE[,MACHINE]")]
     on: Option<String>,
-    /// With --on new[:sku], rent this many GPUs. Refused for existing machines (multi-GPU scheduling is automatic).
+    /// With --on new:<card>, rent this many GPUs. Refused for existing machines (multi-GPU scheduling is automatic).
     #[arg(long, value_name = "N", value_parser = api::calcifer::gpu_count)]
     gpus: Option<u32>,
     /// Main model precision lane (bf16, fp8 or int8). Auto-selected when omitted.
@@ -131,7 +131,7 @@ fn model_override(raw: &str) -> Result<String, String> {
 /// Where one of Calcifer's jobs goes (an install, a download, a quantization): one place, shared by those verbs.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub(crate) struct Placement {
-    /// Run on `local`, a machine name, `any`, or `new[:sku]`.
+    /// Run on `local`, a machine name, `any`, or `new:<card>`, a rental (`cozy machine rent` lists the cards and prices).
     #[arg(long = "on", value_name = "MACHINE")]
     on: Option<String>,
 }
@@ -141,7 +141,9 @@ impl Placement {
     pub(crate) fn on(&self) -> Result<Option<On>, Error> {
         let Some(on) = &self.on else { return Ok(None) };
         api::calcifer::local_usable(on)?;
-        Ok(Some(On::from(on.clone())))
+        let on = On::from(on.clone());
+        api::calcifer::machine_set(std::slice::from_ref(&on))?;
+        Ok(Some(on))
     }
 }
 
@@ -414,7 +416,6 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
             && args.assets.is_empty()
             && args.loras.is_empty()
             && args.fidelities.is_empty()
-            && args.gpus.is_none()
             && args.lane.is_none()
             && args.attention_kernel.is_none()
             && args.attention_capture.is_none()
@@ -429,6 +430,7 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
                 ctx,
                 node,
                 args.on,
+                args.gpus,
                 args.detach,
                 args.rewriter,
                 args.no_enhance,
@@ -831,16 +833,16 @@ fn set_inline_json_path(
     Ok(())
 }
 
-/// `--gpus` on `cozy run` is strictly for provisioning a new rental (`--on new[:sku]`); runtime
+/// `--gpus` is strictly for provisioning a new rental (`--on new:<card>`); runtime
 /// multi-GPU parallelism on existing machines is selected automatically.
-fn validate_run_gpus(on: &[On], gpus: Option<u32>) -> Result<(), Error> {
+pub(crate) fn validate_run_gpus(on: &[On], gpus: Option<u32>) -> Result<(), Error> {
     if gpus.is_some() && !matches!(on, [On::New(_)]) {
         return Err(Error::new(
             Kind::Usage,
             "gpus_requires_new",
-            "--gpus only sets the GPU count when provisioning a new machine with --on new[:sku]; multi-GPU execution on existing machines is automatic.",
+            "--gpus only sets the GPU count when renting a new machine with --on new:<card>; multi-GPU execution on existing machines is automatic.",
         )
-        .next("cozy machine rent <sku> --gpus <N>"));
+        .next("cozy machine rent"));
     }
     Ok(())
 }
@@ -1136,8 +1138,7 @@ mod tests {
     fn run_gpus_requires_on_new_provisioning() {
         assert!(validate_run_gpus(&[], None).is_ok());
         assert!(validate_run_gpus(&[On::Machine("pod-a".into())], None).is_ok());
-        assert!(validate_run_gpus(&[On::New(None)], Some(4)).is_ok());
-        assert!(validate_run_gpus(&[On::New(Some("h100".into()))], Some(4)).is_ok());
+        assert!(validate_run_gpus(&[On::New("h100".into())], Some(4)).is_ok());
 
         for target in [
             vec![],

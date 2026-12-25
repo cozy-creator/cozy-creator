@@ -265,12 +265,7 @@ impl Provider {
                 .read_to_end(&mut bytes)
                 .map_err(io_error("read bundled securefs"))?;
             let executable = directory.join(name);
-            let matches = fs::read(&executable)
-                .ok()
-                .is_some_and(|existing| Sha256::digest(&existing) == Sha256::digest(&bytes));
-            if !matches {
-                install(&executable, &bytes, true)?;
-            }
+            install(&executable, &bytes, true)?;
             install(
                 &directory.join("LICENSE.securefs.md"),
                 LICENSE.as_bytes(),
@@ -1517,7 +1512,11 @@ fn write_secret(output: &mut impl Write, secret: &[u8], copies: usize) -> Result
         .map_err(io_error("send project unlock material"))
 }
 
+/// `bytes` as the file `path`, unless it holds them already.
 fn install(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
+    if fs::read(path).is_ok_and(|held| held == bytes) {
+        return Ok(());
+    }
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = format!(
         ".install-{}-{}",
@@ -1620,5 +1619,26 @@ mod windows_isolation_tests {
                 "expected SID {bad:?} to be rejected"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod install_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt as _;
+
+    #[test]
+    fn a_file_is_installed_only_when_it_differs() {
+        let dir = std::env::temp_dir().join(format!("cozy-install-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("LICENSE");
+        install(&path, b"words", false).unwrap();
+        let first = fs::metadata(&path).unwrap().ino();
+        install(&path, b"words", false).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), first);
+        fs::write(&path, b"damaged").unwrap();
+        install(&path, b"words", false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"words");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

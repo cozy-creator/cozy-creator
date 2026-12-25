@@ -31,7 +31,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt as _;
 use project_vault::{
-    Credential, KEYBAG_FILE, Keybag, KeybagSlots, ProjectSecret, SecretString,
+    CreatedKeybag, Credential, KEYBAG_FILE, Keybag, KeybagSlots, ProjectSecret, SecretString,
     sync::{EnvelopeKind, SealedEnvelope, SyncKeys, opaque_vault_id},
 };
 use serde::{Deserialize, Serialize};
@@ -152,46 +152,52 @@ fn slots(keybag: &Keybag) -> Result<KeybagSlots, Error> {
     keybag.slots().map_err(|e| Error::unavailable("vault_key", e.to_string()))
 }
 
-/// Records what the project in `view_dir` is about to replace in its keybag `old`, before it saves `new`. Answers the machines
-/// whose copies that leaves out of date.
-pub(super) fn keybag_replaced(view_dir: &FsPath, old: &Keybag, new: &Keybag) -> Result<Vec<String>, Error> {
-    let (old, new) = (slots(old)?, slots(new)?);
+/// Records what the project in `view_dir` is about to replace in its keybag `old`, before it saves `new`. A decrypted project has none,
+/// and may still have copies from before. Answers the machines whose copies that leaves out of date.
+pub(super) fn keybag_replaced(view_dir: &FsPath, old: Option<&Keybag>, new: &Keybag) -> Result<Vec<String>, Error> {
+    let (old, new) = (old.map(slots).transpose()?, slots(new)?);
     let mut copies = vec![];
     db::update_sync_meta(&view_dir.join(db::DB), |existing| {
         let mut store = parse_sync_meta(existing);
         let slot: [fn(&KeybagSlots) -> &String; 2] = [|slots| &slots.passphrase, |slots| &slots.recovery];
         for of in slot {
-            if of(&old) == of(&new) {
+            let old = old.as_ref().map(of);
+            if old == Some(of(&new)) {
                 continue;
             }
-            let mut before = store.came_after.get(of(&old)).cloned().unwrap_or_default();
-            before.insert(of(&old).clone());
+            let mut before = old.and_then(|old| store.came_after.get(old)).cloned().unwrap_or_default();
+            before.extend(old.cloned());
             before.extend(store.peers.values().filter_map(|cursor| cursor.keybag.as_ref()).map(|held| of(held).clone()));
             store.came_after.insert(of(&new).clone(), before);
         }
         // `old`'s stay: it is still the project's if `new` is never saved.
-        store.came_after.retain(|kept, _| slot.iter().any(|of| kept == of(&old) || kept == of(&new)));
+        store.came_after.retain(|kept, _| slot.iter().any(|of| kept == of(&new) || old.as_ref().is_some_and(|old| kept == of(old))));
         copies = store.peers.keys().cloned().collect();
         serde_json::to_string(&store).map_err(|e| Error::internal("vault_sync_meta", e.to_string()))
     })?;
     Ok(copies)
 }
 
-/// The machines the project in `view_dir` has synced a copy to.
-pub(super) fn copies(view_dir: &FsPath) -> Vec<String> {
-    let meta = db::sync_meta(&view_dir.join(db::DB)).ok().flatten();
-    parse_sync_meta(meta.as_deref()).peers.into_keys().collect()
+/// New keys for the project in `view_dir`, recorded there as coming after `old`'s, and the machines whose copies that leaves out of date.
+pub(super) fn new_generation(view_dir: &FsPath, old: &Keybag, passphrase: SecretString) -> Result<(CreatedKeybag, Vec<String>), Error> {
+    recorded(view_dir, Some(old), old.new_generation(passphrase))
 }
 
-/// The keybag a copy holds, if this build can read it and it is for the same key as `ours`. Any other may be all that opens the
-/// copy's content.
-fn same_key(raw: &[u8], ours: &Keybag) -> Option<Keybag> {
-    Keybag::from_bytes(raw).ok().filter(|held| held.info().key_id == ours.info().key_id)
+/// As [`new_generation`], for a project that isn't encrypted and may have been before.
+pub(super) fn first_generation(view_dir: &FsPath, project_id: &str, generation: u64, passphrase: SecretString) -> Result<(CreatedKeybag, Vec<String>), Error> {
+    recorded(view_dir, None, Keybag::create_generation(project_id, generation, passphrase))
+}
+
+fn recorded(view_dir: &FsPath, old: Option<&Keybag>, created: project_vault::Result<CreatedKeybag>) -> Result<(CreatedKeybag, Vec<String>), Error> {
+    let created = created.map_err(|e| Error::unavailable("vault_key", e.to_string()))?;
+    let copies = keybag_replaced(view_dir, old, &created.keybag)?;
+    Ok((created, copies))
 }
 
 type CameAfter = BTreeMap<String, BTreeSet<String>>;
 
-/// How the slots a copy holds stand to the project's. `held` is none for a keybag that isn't [`same_key`].
+/// How the slots a copy holds stand to the project's. `held` is none for a keybag this build can't read, or for another
+/// key: it may be all that opens the copy's content.
 fn copy_keys(ours: &KeybagSlots, held: Option<&KeybagSlots>, came_after: &CameAfter) -> VaultCopyKeys {
     let slot = |ours: &String, held: Option<&String>| match held {
         Some(held) if held == ours => VaultCopyKey::Current,
@@ -204,12 +210,28 @@ fn copy_keys(ours: &KeybagSlots, held: Option<&KeybagSlots>, came_after: &CameAf
     }
 }
 
+fn too_old(machine_name: &str) -> Error {
+    Error::conflict(
+        "vault_keybag_unsupported",
+        format!("The Cozy on {machine_name} is too old to sync with: it can't tell whether another computer is changing this project's keys."),
+    ).remedy(format!("Update Cozy on {machine_name}, then sync again."))
+}
+
+fn other_key(machine_name: &str) -> Error {
+    Error::conflict(
+        "vault_copy_other_key",
+        format!("The copy of this project on {machine_name} is from another computer, which encrypted the project with a key of its own. Nothing was sent. That computer's project and its copy stay as they are."),
+    ).remedy("To keep a copy of this project too, sync it to another machine. With only this one, make it a project of its own first: decrypt it, open a copy of its folder in Cozy and encrypt that. To go on with the other computer's, clone it with that computer's passphrase.")
+}
+
 const CURRENT: VaultCopyKeys = VaultCopyKeys { passphrase: VaultCopyKey::Current, recovery: VaultCopyKey::Current };
 
 /// Gives the copy this project's keybag when it holds none, and otherwise only the slots that came after the copy's: the other
-/// stays as the copy has it. The project's key is the same in both, so none of its content is sent again. Answers what the copy
-/// opens with then, and its slots.
+/// stays as the copy has it. The project's key is the same in both, so none of its content is sent again. Another computer's sync
+/// may change the copy's meanwhile: what it left is read and merged anew. Answers what the copy opens with then, and its slots.
+/// Where the copy is of the project under another key, or the machine can't compare, nothing more may be sent.
 async fn publish_keybag(
+    view_dir: &FsPath,
     client: &Machine,
     machine_name: &str,
     vault_id: &str,
@@ -218,33 +240,50 @@ async fn publish_keybag(
 ) -> Result<(VaultCopyKeys, Option<KeybagSlots>), Error> {
     let unreadable = |e: project_vault::Error| Error::unavailable("vault_key", e.to_string());
     let ours = Keybag::from_bytes(raw).map_err(unreadable)?;
-    let mut keys = CURRENT;
-    let publish = match client.get_vault_keybag(vault_id).await {
-        Ok(held) => {
-            let held = same_key(&held, &ours);
-            let theirs = held.as_ref().map(slots).transpose()?;
-            keys = copy_keys(&slots(&ours)?, theirs.as_ref(), came_after);
-            let replaces = |key: &mut VaultCopyKey| {
-                let outdated = *key == VaultCopyKey::Outdated;
-                if outdated {
-                    *key = VaultCopyKey::Current;
+    let mut refused: Option<(_, Error)> = None;
+    loop {
+        let mut keys = CURRENT;
+        let (publish, replaces) = match client.get_vault_keybag(vault_id).await {
+            Ok((_, None)) => return Err(too_old(machine_name)),
+            Ok((held, tag)) => {
+                let held = Keybag::from_bytes(&held).ok();
+                if held.as_ref().is_some_and(|held| held.info().key_id != ours.info().key_id) {
+                    return Err(other_key(machine_name));
                 }
-                outdated
-            };
-            let (passphrase, recovery) = (replaces(&mut keys.passphrase), replaces(&mut keys.recovery));
-            match held {
-                Some(held) if passphrase || recovery => ours.with_slots_of(&held, !passphrase, !recovery).map_err(unreadable)?,
-                _ => return Ok((keys, theirs)),
+                let theirs = held.as_ref().map(slots).transpose()?;
+                keys = copy_keys(&slots(&ours)?, theirs.as_ref(), came_after);
+                let replaces = |key: &mut VaultCopyKey| {
+                    let outdated = *key == VaultCopyKey::Outdated;
+                    if outdated {
+                        *key = VaultCopyKey::Current;
+                    }
+                    outdated
+                };
+                let (passphrase, recovery) = (replaces(&mut keys.passphrase), replaces(&mut keys.recovery));
+                match held {
+                    Some(held) if passphrase || recovery => (ours.clone().with_slots_of(&held, !passphrase, !recovery).map_err(unreadable)?, tag),
+                    _ => return Ok((keys, theirs)),
+                }
             }
+            Err(machine_client::Error::Refused { status: 404, error }) if error.code == "vault_keybag_not_found" => (ours.clone(), None),
+            Err(err) => return Err(translate_peer_error(machine_name, err)),
+        };
+        // Refused, though nobody replaced what it names.
+        if let Some((_, why)) = refused.take_if(|(named, _)| *named == replaces) {
+            return Err(why);
         }
-        Err(machine_client::Error::Refused { status: 404, error }) if error.code == "vault_keybag_not_found" => ours,
-        Err(err) => return Err(translate_peer_error(machine_name, err)),
-    };
-    client
-        .put_vault_keybag(vault_id, publish.to_bytes().map_err(unreadable)?)
-        .await
-        .map_err(|err| translate_peer_error(machine_name, err))?;
-    Ok((keys, Some(slots(&publish)?)))
+        #[cfg(test)]
+        tests::checkpoint(view_dir, tests::Step::Held).await;
+        match client.put_vault_keybag(vault_id, publish.to_bytes().map_err(unreadable)?, replaces.as_ref()).await {
+            Ok(Some(_)) => return Ok((keys, Some(slots(&publish)?))),
+            Ok(None) => return Err(too_old(machine_name)),
+            Err(machine_client::Error::Refused { error, .. }) if error.code == "vault_keybag_changed" => {
+                crate::private_io::diagnose(view_dir, || format!("another computer changed the keys of the copy on {machine_name} during this sync"));
+                refused = Some((replaces, *error));
+            }
+            Err(err) => return Err(translate_peer_error(machine_name, err)),
+        }
+    }
 }
 
 /// Within one generation, only a contiguous log may advance the cursor. After
@@ -436,8 +475,11 @@ pub(super) async fn status(
                         state.remote_quota_bytes = Some(list.quota_bytes);
                         match summary {
                             Some(summary) => {
-                                if let Ok(raw) = client.get_vault_keybag(&vault_id).await {
-                                    held = Some((summary.generation, same_key(&raw, &keybag).and_then(|held| held.slots().ok())));
+                                if let Ok((raw, _)) = client.get_vault_keybag(&vault_id).await {
+                                    let held_slots = Keybag::from_bytes(&raw).ok()
+                                        .filter(|held| summary.generation < generation || held.info().key_id == keybag.info().key_id)
+                                        .and_then(|held| held.slots().ok());
+                                    held = Some((summary.generation, held_slots));
                                 }
                             }
                             None => held = None,
@@ -453,12 +495,10 @@ pub(super) async fn status(
                 state.remote_error = Some(err.into_message());
             }
         }
-        state.keys = held.map(|(held_generation, held)| {
-            // The next sync gives a copy of an earlier generation this one's keybag whole.
-            if held_generation < generation {
-                return VaultCopyKeys { passphrase: VaultCopyKey::Outdated, recovery: VaultCopyKey::Outdated };
-            }
-            copy_keys(&ours, held.as_ref().filter(|_| held_generation == generation), &meta.came_after)
+        state.keys = held.map(|(held_generation, held)| match held {
+            // The next sync gives a copy of an earlier generation this one's keybag whole, unless it holds what another computer set.
+            None if held_generation < generation => VaultCopyKeys { passphrase: VaultCopyKey::Outdated, recovery: VaultCopyKey::Outdated },
+            held => copy_keys(&ours, held.as_ref().filter(|_| held_generation <= generation), &meta.came_after),
         });
         // Locked, the project can't say what its own came after.
         state.keys = state.keys.filter(|keys| {
@@ -706,6 +746,44 @@ pub(crate) async fn sync_project_dir(
     sync_project_dir_with_gate(Project::Plain(keybag_bytes, None), view_dir, keys, machine_name, client).await
 }
 
+/// The tag of the copy's keybag, for a rotation to name. It replaces only a passphrase and recovery secret this project's own came
+/// after, as [`publish_keybag`] does: any other stays, and is remembered, so that one set here from then on replaces it.
+async fn replaced_keybag(
+    gate_root: Option<&FsPath>,
+    view_dir: &FsPath,
+    client: &Machine,
+    machine_name: &str,
+    vault_id: &str,
+    raw: &[u8],
+    meta: &SyncMetaStore,
+) -> Result<String, Error> {
+    let ours = slots(&Keybag::from_bytes(raw).map_err(|e| Error::unavailable("vault_key", e.to_string()))?)?;
+    let (held, tag) = client.get_vault_keybag(vault_id).await.map_err(|err| translate_peer_error(machine_name, err))?;
+    let tag = tag.as_ref().and_then(|tag| tag.to_str().ok()).ok_or_else(|| too_old(machine_name))?.to_owned();
+    let held = Keybag::from_bytes(&held).and_then(|keybag| keybag.slots()).map_err(|_| {
+        Error::conflict("vault_keybag_unknown", format!("The keys of the copy on {machine_name} were made by a newer Cozy, and this one can't read them. Nothing was sent, and the copy still opens as it did."))
+            .remedy("Update Cozy on this computer, then sync again.")
+    })?;
+    let keys = copy_keys(&ours, Some(&held), &meta.came_after);
+    let (named, set) = match (keys.passphrase == VaultCopyKey::Different, keys.recovery == VaultCopyKey::Different) {
+        (false, false) => return Ok(tag),
+        _ if !meta.peers.contains_key(machine_name) => return Err(other_key(machine_name)),
+        (true, false) => ("a passphrase", "a new passphrase here (cozy vault passphrase)"),
+        (false, true) => ("a recovery secret", "a new recovery secret here (cozy vault recovery)"),
+        (true, true) => ("a passphrase and a recovery secret", "a new passphrase and a new recovery secret here (cozy vault passphrase, cozy vault recovery)"),
+    };
+    let _read = admit_opt(gate_root).await?;
+    db::update_sync_meta(&view_dir.join(db::DB), |existing| {
+        let mut store = parse_sync_meta(existing);
+        if let Some(cursor) = store.peers.get_mut(machine_name) {
+            cursor.keybag = Some(held);
+        }
+        serde_json::to_string(&store).map_err(|e| Error::internal("vault_sync_meta", e.to_string()))
+    })?;
+    Err(Error::conflict("vault_copy_keys", format!("The copy on {machine_name} has {named} set on another computer. Nothing was sent, and the copy still opens as it did."))
+        .remedy(format!("To replace it, set {set}, then sync again.")))
+}
+
 /// What a sync reads its project's keybag from.
 #[derive(Clone, Copy)]
 enum Project<'a> {
@@ -829,9 +907,12 @@ async fn sync_project_dir_with_gate(
     // A changed passphrase or recovery secret goes first: nothing that stops the rest of this sync holds it back. During a
     // rotation the old keybag and log stay active until every upload has been verified, and the new ones replace both at once.
     let mut copy_opens_with = None;
-    if !rotating {
+    let mut replaces = String::new();
+    if rotating {
+        replaces = replaced_keybag(gate_root, view_dir, client, machine_name, &vault_id, &keybag, &meta_store).await?;
+    } else {
         let (keys, held) =
-            publish_keybag(client, machine_name, &vault_id, &keybag, &meta_store.came_after).await?;
+            publish_keybag(view_dir, client, machine_name, &vault_id, &keybag, &meta_store.came_after).await?;
         cursor.keybag = held;
         copy_opens_with = Some(keys);
     }
@@ -1108,6 +1189,7 @@ async fn sync_project_dir_with_gate(
                 keybag: String::from_utf8(keybag.clone()).map_err(|_| {
                     Error::validation("vault_keybag_invalid", "Invalid portable keybag.")
                 })?,
+                replaces: replaces.clone(),
                 snapshot: wire_env,
                 blob_ids: media_with_ids.into_iter().map(|(_, _, id, _)| id).collect(),
             };
@@ -1215,7 +1297,7 @@ pub(crate) async fn fetch_and_unlock_keybag(
     vault_id: &str,
     credential: Credential,
 ) -> Result<(Keybag, ProjectSecret, SyncKeys), Error> {
-    let raw_keybag = client
+    let (raw_keybag, _) = client
         .get_vault_keybag(vault_id)
         .await
         .map_err(|err| translate_peer_error(machine_name, err))?;
@@ -1329,7 +1411,7 @@ async fn pull_log(
             let payload: SyncEnvelopePayload = serde_json::from_slice(&plaintext).map_err(|e| {
                 Error::validation(
                     "vault_envelope_invalid",
-                    format!("corrupt decrypted sync envelope payload: {e}"),
+                    format!("corrupt decrypted sync envelope payload: {}", super::unparsed(&e)),
                 )
             })?;
             if !matches!(payload.version, 1 | SYNC_PAYLOAD_VERSION) {

@@ -344,7 +344,7 @@ pub(crate) struct RunRow {
     pub inputs: Vec<(Digest, u64)>,
     /// Its machine's outcome, once settled by one.
     pub outcome: Option<v1::Outcome>,
-    /// Where an unplaced run goes: `any`, or `new[:sku]` to rent one.
+    /// Where an unplaced run goes: `any`, or `new:<sku>` to rent one.
     pub wants: String,
     /// The quote a `new` run's renter agreed to.
     pub agreed: Option<Agreed>,
@@ -427,7 +427,7 @@ pub(crate) struct NewRun {
     pub out_dir: PathBuf,
     pub warnings: Vec<Warning>,
     pub inputs: Vec<(Digest, u64)>,
-    /// Where an unpinned run may go: `any`, `new` or `new:<sku>`.
+    /// Where an unpinned run may go: `any`, or `new:<sku>` to rent one.
     pub wants: Option<String>,
     /// The quote a `new` run's renter agreed to.
     pub agreed: Option<Agreed>,
@@ -599,7 +599,7 @@ pub(crate) struct Store {
 }
 
 /// How many reads go on at once: a slow one (a scan on a cold, busy disk) holds up only itself (cl-1010).
-const READERS: usize = 8;
+pub(crate) const READERS: usize = 8;
 
 /// state.db's WAL, emptied once a deletion takes what must leave no trace (cl-984, cl-1031).
 static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("state.db");
@@ -3338,7 +3338,7 @@ fn retried(tx: &Transaction, id: &str, why: &str) -> Result<()> {
 /// machine's own job (an install, a warm set, an update: it was for that machine, and what asked for it places its work again), or a
 /// call its caller pinned to the machine (`--on <machine>`: it measures that machine, and another may be another session's: cl-1316),
 /// it fails in one line. A pin is to a machine: a rental whose order never filled (it never served) was none yet, so a call asked of
-/// it is placed again, as `--on new`'s is (Paul 11-19). One its asker canceled ends canceled. What it `said` goes into its journal first,
+/// it is placed again, as `--on new:<sku>`'s is (Paul 11-19). One its asker canceled ends canceled. What it `said` goes into its journal first,
 /// for whichever end it comes to, now or from the queue.
 fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Said<'_>) -> Result<Vec<Event>> {
     let id = row.id.as_str();

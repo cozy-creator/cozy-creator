@@ -14,7 +14,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tensorfs::format::{Body, Component, Dtype, Header, ObjectRef, Tensor};
+use tensorfs::format::{
+    Body, Component, ComponentV2, Dtype, GroupKind, GroupMeta, Header, ObjectRef, Tensor,
+    GROUP_ADAPTER_STAGE_BASE, SLAB_ALIGN,
+};
 use tensorfs::store::{Checkpoint, Store};
 
 use crate::storage;
@@ -660,10 +663,45 @@ pub(crate) fn compose(store: &Store, base: &ObjectRef, selections: &[Selection])
     Ok(Composed { name: id, checkpoint, adapted: each, warnings, layers })
 }
 
+/// Allocate the next unused `GroupKind::StageOnly` `group_id` for a grafted adapter overlay,
+/// strictly within the reserved adapter overlay namespace (`GROUP_ADAPTER_STAGE_BASE..=u32::MAX`)
+/// so it can never collide with base static `StageOnly` slots (`0x8000_0000..=0x8000_0FFF`).
+fn alloc_stage_only_gid(groups: &BTreeMap<u32, GroupMeta>) -> io::Result<u32> {
+    if let Some(next) = groups
+        .keys()
+        .copied()
+        .filter(|&gid| gid >= GROUP_ADAPTER_STAGE_BASE)
+        .max()
+        .map_or(Some(GROUP_ADAPTER_STAGE_BASE), |m| m.checked_add(1))
+    {
+        return Ok(next);
+    }
+    (GROUP_ADAPTER_STAGE_BASE..=u32::MAX)
+        .find(|gid| !groups.contains_key(gid))
+        .ok_or_else(|| io::Error::other("no free cozytensors/2 adapter StageOnly group_id available"))
+}
+
+/// First non-empty stored location `(chunk, offset)` of `tensor` in its source header, used to
+/// sort grafted adapter tensors in physical byte order.
+fn first_location(tensor: &Tensor) -> (u64, u64) {
+    tensor
+        .locations()
+        .into_iter()
+        .find(|(_, at)| at.length > 0)
+        .map_or((u64::MAX, u64::MAX), |(_, at)| (at.chunk, at.offset))
+}
+
 /// The view's header: each take's tensor as its source header has it, renamed, its parts in the
 /// source's own chunks. Every source's chunks that a take touches keep their order (a range runs
 /// on into the next chunk); no byte is read. The base's components, its pipeline and metadata
 /// (less the recipe that wrote its lane), and `graph` as each adapted component's asset.
+///
+/// When `base` is `cozytensors/2`, constructs a validated `cozytensors/2` header via
+/// [`Header::new_v2`] preserving every base component's `arch`, `groups`, `config_file`, `config`,
+/// `assets`, and per-tensor `group_id` (across `.base_layer.` renames), while assigning grafted
+/// adapter tensors per `(target_component, source, source_component)` to dedicated non-colliding
+/// [`GroupKind::StageOnly`] groups with disjoint contiguous chunk slices. When `base` is
+/// `cozytensors/1`, preserves legacy [`Header::new`] behavior.
 fn by_reference(
     sources: &[&Header],
     takes: &[Take],
@@ -678,6 +716,15 @@ fn by_reference(
         Ok(Tensor { key: key.clone(), ..tensor.clone() })
     };
     let tensors = takes.iter().map(found).collect::<io::Result<Vec<_>>>()?;
+    // A composition is not the lane its base's recipe wrote.
+    let mut metadata = base.metadata.clone();
+    metadata.remove(tensorfs::format::Provenance::KEY);
+
+    if base.is_v2() {
+        metadata.remove("native_quantization");
+        return by_reference_v2(sources, takes, tensors, adapted, graph, extra_assets, metadata);
+    }
+
     let mut touched = vec![BTreeSet::new(); sources.len()];
     for (take, tensor) in takes.iter().zip(&tensors) {
         for (_, at) in tensor.locations() {
@@ -726,16 +773,174 @@ fn by_reference(
             component
         })
         .collect();
-    // A composition is not the lane its base's recipe wrote.
-    let mut metadata = base.metadata.clone();
-    metadata.remove(tensorfs::format::Provenance::KEY);
     Header::new(chunks, base.pipeline().cloned(), components, metadata).map_err(io::Error::other)
+}
+
+/// Construct a validated `cozytensors/2` composed view header over a `cozytensors/2` base.
+fn by_reference_v2(
+    sources: &[&Header],
+    takes: &[Take],
+    tensors: Vec<Tensor>,
+    adapted: &BTreeSet<&str>,
+    graph: ObjectRef,
+    extra_assets: &ExtraAssets,
+    metadata: tensorfs::format::Metadata,
+) -> io::Result<Header> {
+    let base = sources[0];
+    type AdapterKey<'a> = (&'a str, usize, &'a str);
+
+    let mut base_touched: BTreeSet<u64> = BTreeSet::new();
+    let mut adapter_touched: BTreeMap<AdapterKey<'_>, BTreeSet<u64>> = BTreeMap::new();
+    for (take, tensor) in takes.iter().zip(&tensors) {
+        let spans = sources[take.2]
+            .tensor_reserved_spans(tensor)
+            .map_err(io::Error::other)?;
+        if take.2 == 0 {
+            base_touched.extend(spans.into_iter().map(|s| s.chunk as u64));
+        } else {
+            let set = adapter_touched
+                .entry((take.0.as_str(), take.2, take.3.as_str()))
+                .or_default();
+            set.extend(spans.into_iter().map(|s| s.chunk as u64));
+        }
+    }
+
+    let mut chunks: Vec<ObjectRef> = Vec::new();
+    let mut base_index: BTreeMap<u64, u64> = BTreeMap::new();
+    for old_chunk in &base_touched {
+        base_index.insert(*old_chunk, chunks.len() as u64);
+        chunks.push(base.chunks[*old_chunk as usize].clone());
+    }
+
+    let mut adapter_index: BTreeMap<AdapterKey<'_>, BTreeMap<u64, u64>> = BTreeMap::new();
+    let mut adapter_owned_bytes: BTreeMap<AdapterKey<'_>, u64> = BTreeMap::new();
+    for (key, used) in &adapter_touched {
+        let mut map = BTreeMap::new();
+        let mut owned = 0u64;
+        for old_chunk in used {
+            let chunk_ref = &sources[key.1].chunks[*old_chunk as usize];
+            map.insert(*old_chunk, chunks.len() as u64);
+            chunks.push(chunk_ref.clone());
+            owned = owned
+                .checked_add(chunk_ref.length)
+                .ok_or_else(|| io::Error::other("composed adapter chunk bytes overflow"))?;
+        }
+        adapter_index.insert(*key, map);
+        adapter_owned_bytes.insert(*key, owned);
+    }
+
+    let place: BTreeMap<(&str, &str), usize> = (base.components().iter())
+        .flat_map(|c| c.tensors.iter().enumerate().map(move |(i, t)| ((c.name.as_str(), t.key.as_str()), i)))
+        .collect();
+    type GraftedBySource<'a> = BTreeMap<(usize, &'a str), Vec<(u64, u64, usize, Tensor)>>;
+    let mut base_by_component: BTreeMap<&str, Vec<(usize, &Take, Tensor)>> = BTreeMap::new();
+    let mut grafted_by_component: BTreeMap<&str, GraftedBySource<'_>> = BTreeMap::new();
+
+    for (i, (take, tensor)) in takes.iter().zip(tensors).enumerate() {
+        if take.2 == 0 {
+            let pos = place.get(&(take.3.as_str(), take.4.as_str())).copied().unwrap_or(usize::MAX);
+            base_by_component.entry(take.0.as_str()).or_default().push((pos, take, tensor));
+        } else {
+            let (orig_chunk, orig_off) = first_location(&tensor);
+            grafted_by_component
+                .entry(take.0.as_str())
+                .or_default()
+                .entry((take.2, take.3.as_str()))
+                .or_default()
+                .push((orig_chunk, orig_off, i, tensor));
+        }
+    }
+
+    let remap_body = |body: &mut Body, map: &BTreeMap<u64, u64>| {
+        let moved = |chunk: u64| map.get(&chunk).copied().unwrap_or_default();
+        match body {
+            Body::Data(at) => at.chunk = moved(at.chunk),
+            Body::Encoded { parts, .. } => parts.iter_mut().for_each(|p| p.chunk = moved(p.chunk)),
+        }
+    };
+
+    let mut components_v2 = Vec::with_capacity(base.components().len());
+    for c in base.components() {
+        let arch = base
+            .component_arch(&c.name)
+            .ok_or_else(|| io::Error::other(format!("cozytensors/2 base component {:?} missing arch", c.name)))?
+            .to_owned();
+        let mut groups = base
+            .component_groups(&c.name)
+            .ok_or_else(|| io::Error::other(format!("cozytensors/2 base component {:?} missing groups", c.name)))?
+            .clone();
+
+        let mut comp_tensors = Vec::new();
+        let mut tensor_groups = Vec::new();
+
+        let mut base_entries = base_by_component.remove(c.name.as_str()).unwrap_or_default();
+        base_entries.sort_by_key(|(pos, _, _)| *pos);
+        for (_, take, mut tensor) in base_entries {
+            let gid = base.tensor_group_id(&c.name, &take.4).ok_or_else(|| {
+                io::Error::other(format!(
+                    "cozytensors/2 base tensor {}/{} missing group_id",
+                    c.name, take.4
+                ))
+            })?;
+            remap_body(&mut tensor.body, &base_index);
+            comp_tensors.push(tensor);
+            tensor_groups.push(gid);
+        }
+
+        if let Some(adapter_groups) = grafted_by_component.remove(c.name.as_str()) {
+            for ((source, source_component), mut entries) in adapter_groups {
+                if entries.is_empty() {
+                    continue;
+                }
+                entries.sort_by_key(|(orig_chunk, orig_off, i, _)| (*orig_chunk, *orig_off, *i));
+                let key = (c.name.as_str(), source, source_component);
+                let map = adapter_index.get(&key);
+                let owned = adapter_owned_bytes.get(&key).copied().unwrap_or(0);
+                let aligned_bytes = owned
+                    .checked_next_multiple_of(SLAB_ALIGN)
+                    .ok_or_else(|| io::Error::other("composed adapter aligned_bytes overflows"))?;
+                let gid = alloc_stage_only_gid(&groups)?;
+                groups.insert(
+                    gid,
+                    GroupMeta {
+                        kind: GroupKind::StageOnly,
+                        aligned_bytes,
+                    },
+                );
+                for (_, _, _, mut tensor) in entries {
+                    if let Some(map) = map {
+                        remap_body(&mut tensor.body, map);
+                    }
+                    comp_tensors.push(tensor);
+                    tensor_groups.push(gid);
+                }
+            }
+        }
+
+        let mut component = Component { tensors: comp_tensors, ..c.clone() };
+        if adapted.contains(c.name.as_str()) {
+            component.assets.insert(GRAPH_FILE.into(), graph.clone());
+        }
+        if let Some(assets) = extra_assets.get(c.name.as_str()) {
+            for (name, obj) in assets {
+                component.assets.insert(name.clone(), obj.clone());
+            }
+        }
+        components_v2.push(ComponentV2 {
+            component,
+            arch,
+            groups,
+            tensor_groups,
+        });
+    }
+
+    Header::new_v2(chunks, base.pipeline().cloned(), components_v2, metadata).map_err(io::Error::other)
 }
 
 #[cfg(test)]
 mod pdd_compose_tests {
     use super::*;
-    use tensorfs::format::{ClassRef, Config, Location, Metadata};
+    use tensorfs::format::{ClassRef, Config, Location, Metadata, GROUP_STAGE_ONLY_BASE};
 
     #[test]
     fn compose_preserves_pdd_heads_and_config_for_lora_overlay() {
@@ -826,6 +1031,7 @@ mod pdd_compose_tests {
         .expect("compose PDD LoRA overlay must succeed");
 
         let tf = composed.checkpoint.header().component("transformer").unwrap();
+        assert!(!composed.checkpoint.header().is_v2(), "v1 base must preserve cozytensors/1 behavior");
         assert!(tf.tensors.iter().any(|t| t.key == "img_in.base_layer.weight"));
         assert!(tf.tensors.iter().any(|t| t.key == "img_in.lora_A.adapter_0.weight"));
         assert!(tf.tensors.iter().any(|t| t.key == "img_in.lora_B.adapter_0.weight"));
@@ -840,5 +1046,748 @@ mod pdd_compose_tests {
         let graph_bytes = composed.checkpoint.asset("transformer", GRAPH_FILE).unwrap();
         let graph_val: serde_json::Value = serde_json::from_slice(&graph_bytes).unwrap();
         assert_eq!(graph_val["adapters"][0]["pdd"], serde_json::Value::Bool(true));
+    }
+
+    fn push_slab_256(buf: &mut Vec<u8>, bytes: &[u8]) -> u64 {
+        let rem = buf.len() % (SLAB_ALIGN as usize);
+        if rem != 0 {
+            buf.resize(buf.len() + ((SLAB_ALIGN as usize) - rem), 0);
+        }
+        let off = buf.len() as u64;
+        buf.extend_from_slice(bytes);
+        off
+    }
+
+    fn finish_slab_256(mut buf: Vec<u8>) -> Vec<u8> {
+        let rem = buf.len() % (SLAB_ALIGN as usize);
+        if rem != 0 {
+            buf.resize(buf.len() + ((SLAB_ALIGN as usize) - rem), 0);
+        }
+        buf
+    }
+
+    /// Build a multi-group `cozytensors/2` base checkpoint with:
+    /// - `transformer` (`cozy.minimax_h3.dit/1`): group 0 (`PinnedShared`, 256B intra-slab),
+    ///   group 1 (`StreamedBlock { index: 0 }`, `fp8.rowwise` with `F32` scale + BF16 weight),
+    ///   group `GROUP_STAGE_ONLY_BASE` (`StageOnly` AdaLN), custom `config_file`, `config`, and asset
+    /// - `text_encoder` (`cozy.qwen3.lm/1`): group 0 (`PinnedShared`)
+    /// - `tokenizer` (`cozy.tokenizer/1`): weightless component with empty `groups`
+    fn make_v2_base(store: &Store) -> (ObjectRef, Vec<u8>, Vec<u8>) {
+        use tensorfs::format::{Encoding, Part, GROUP_PINNED_SHARED};
+
+        // Group 0 (PinnedShared): img_in.weight [4, 4] BF16 @ 0, norm.weight [4] BF16 @ 256.
+        let img_in_bytes: Vec<u8> = (0u16..16).flat_map(|i| (0x3f80u16 + i).to_le_bytes()).collect();
+        let norm_bytes = vec![0x00u8, 0x3f, 0x00, 0x3f, 0x00, 0x3f, 0x00, 0x3f];
+        let mut g0_blob = Vec::new();
+        let img_in_off = push_slab_256(&mut g0_blob, &img_in_bytes);
+        let norm_off = push_slab_256(&mut g0_blob, &norm_bytes);
+        let g0_blob = finish_slab_256(g0_blob);
+        let g0_obj = store.put_bytes(&g0_blob).unwrap();
+
+        // Group 1 (StreamedBlock 0): blocks.0.to_q.weight (fp8.rowwise + F32 scale), blocks.0.to_k.weight (BF16).
+        let q_fp8 = vec![0x38u8; 4 * 4];
+        let q_scale: Vec<u8> = [1.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
+        let k_bf16 = vec![0x3fu8; 4 * 4 * 2];
+        let mut g1_blob = Vec::new();
+        let q_w_off = push_slab_256(&mut g1_blob, &q_fp8);
+        let q_s_off = push_slab_256(&mut g1_blob, &q_scale);
+        let k_off = push_slab_256(&mut g1_blob, &k_bf16);
+        let g1_blob = finish_slab_256(g1_blob);
+        let g1_obj = store.put_bytes(&g1_blob).unwrap();
+
+        // Group GROUP_STAGE_ONLY_BASE (StageOnly AdaLN): adaln.weight [4, 4] BF16.
+        let adaln_bytes = vec![0x11u8; 4 * 4 * 2];
+        let g_stage_blob = finish_slab_256(adaln_bytes.clone());
+        let g_stage_obj = store.put_bytes(&g_stage_blob).unwrap();
+
+        // text_encoder group 0: te_proj.weight [4, 4] BF16.
+        let te_bytes = vec![0x22u8; 4 * 4 * 2];
+        let te_blob = finish_slab_256(te_bytes);
+        let te_obj = store.put_bytes(&te_blob).unwrap();
+
+        let extra_asset = store.put_bytes(br#"{"keep":true}"#).unwrap();
+        let tok_asset = store.put_bytes(br#"{"vocab":{}}"#).unwrap();
+
+        let mut tf_cfg = Config::new();
+        tf_cfg.insert("num_layers".into(), serde_json::json!(1));
+        tf_cfg.insert("hidden_size".into(), serde_json::json!(4));
+
+        let tf_v2 = ComponentV2 {
+            component: Component {
+                name: "transformer".into(),
+                class: ClassRef::default(),
+                config: tf_cfg,
+                tensors: vec![
+                    Tensor {
+                        key: "img_in.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: img_in_off,
+                            length: img_in_bytes.len() as u64,
+                        }),
+                    },
+                    Tensor {
+                        key: "norm.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: norm_off,
+                            length: norm_bytes.len() as u64,
+                        }),
+                    },
+                    Tensor {
+                        key: "blocks.0.to_q.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Encoded {
+                            encoding: Encoding::fp8_rowwise(),
+                            parts: vec![
+                                Part {
+                                    role: "weight".into(),
+                                    dtype: Dtype::F8_E4M3,
+                                    shape: vec![4, 4],
+                                    chunk: 1,
+                                    offset: q_w_off,
+                                    length: q_fp8.len() as u64,
+                                },
+                                Part {
+                                    role: "scale".into(),
+                                    dtype: Dtype::F32,
+                                    shape: vec![4],
+                                    chunk: 1,
+                                    offset: q_s_off,
+                                    length: q_scale.len() as u64,
+                                },
+                            ],
+                        },
+                    },
+                    Tensor {
+                        key: "blocks.0.to_k.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location {
+                            chunk: 1,
+                            offset: k_off,
+                            length: k_bf16.len() as u64,
+                        }),
+                    },
+                    Tensor {
+                        key: "adaln.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location {
+                            chunk: 2,
+                            offset: 0,
+                            length: adaln_bytes.len() as u64,
+                        }),
+                    },
+                ],
+                assets: BTreeMap::from([("extra.json".into(), extra_asset)]),
+                config_file: Some("transformer_config.json".into()),
+            },
+            arch: "cozy.minimax_h3.dit/1".into(),
+            groups: BTreeMap::from([
+                (
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: g0_obj.length,
+                    },
+                ),
+                (
+                    1,
+                    GroupMeta {
+                        kind: GroupKind::StreamedBlock { index: 0 },
+                        aligned_bytes: g1_obj.length,
+                    },
+                ),
+                (
+                    GROUP_STAGE_ONLY_BASE,
+                    GroupMeta {
+                        kind: GroupKind::StageOnly,
+                        aligned_bytes: g_stage_obj.length,
+                    },
+                ),
+            ]),
+            tensor_groups: vec![
+                GROUP_PINNED_SHARED,
+                GROUP_PINNED_SHARED,
+                1,
+                1,
+                GROUP_STAGE_ONLY_BASE,
+            ],
+        };
+
+        let te_v2 = ComponentV2 {
+            component: Component {
+                name: "text_encoder".into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: "te_proj.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 4],
+                    body: Body::Data(Location {
+                        chunk: 3,
+                        offset: 0,
+                        length: 4 * 4 * 2,
+                    }),
+                }],
+                ..Component::default()
+            },
+            arch: "cozy.qwen3.lm/1".into(),
+            groups: BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: te_obj.length,
+                },
+            )]),
+            tensor_groups: vec![GROUP_PINNED_SHARED],
+        };
+
+        let tok_v2 = ComponentV2 {
+            component: Component {
+                name: "tokenizer".into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors: vec![],
+                assets: BTreeMap::from([("tokenizer.json".into(), tok_asset)]),
+                config_file: None,
+            },
+            arch: "cozy.tokenizer/1".into(),
+            groups: BTreeMap::new(),
+            tensor_groups: vec![],
+        };
+
+        let base_hdr = Header::new_v2(
+            vec![g0_obj, g1_obj, g_stage_obj, te_obj],
+            None,
+            vec![tf_v2, te_v2, tok_v2],
+            Metadata::new(),
+        )
+        .unwrap();
+        let base_ref = store.put_bytes(&base_hdr.to_cbor().unwrap()).unwrap();
+        (base_ref, img_in_bytes, k_bf16)
+    }
+
+    #[test]
+    fn compose_v2_lora_onto_v2_base_preserves_v2_metadata_and_roundtrips_cbor() {
+        use tensorfs::format::{HeaderVersion, GROUP_PINNED_SHARED};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let (base_ref, img_in_bytes, _k_bf16) = make_v2_base(&store);
+
+        // v2 LoRA chunk 0 (group 0): `.alpha` at offset 0 (NOT grafted) -> first grafted tensor
+        // `img_in.lora_A.weight` sits at 256B intra-slab offset 256 (not 4 KiB)!
+        let alpha_bytes = 4.0f32.to_le_bytes().to_vec();
+        let img_a_bytes: Vec<u8> = (0u16..8).flat_map(|i| (0x3c00u16 + i).to_le_bytes()).collect();
+        let img_b_bytes: Vec<u8> = (0u16..8).flat_map(|i| (0x3d00u16 + i).to_le_bytes()).collect();
+        let mut l0_blob = Vec::new();
+        let alpha_off = push_slab_256(&mut l0_blob, &alpha_bytes);
+        let img_a_off = push_slab_256(&mut l0_blob, &img_a_bytes);
+        let img_b_off = push_slab_256(&mut l0_blob, &img_b_bytes);
+        let l0_obj = store.put_bytes(&finish_slab_256(l0_blob)).unwrap();
+
+        // v2 LoRA chunk 1 (group 1): store lora_B BEFORE lora_A in physical bytes to verify
+        // by_reference_v2 sorts grafted tensors monotonically by (chunk, offset).
+        let q_b_bytes: Vec<u8> = (0u16..8).flat_map(|i| (0x3e00u16 + i).to_le_bytes()).collect();
+        let q_a_bytes: Vec<u8> = (0u16..8).flat_map(|i| (0x3e80u16 + i).to_le_bytes()).collect();
+        let mut l1_blob = Vec::new();
+        let q_b_off = push_slab_256(&mut l1_blob, &q_b_bytes);
+        let q_a_off = push_slab_256(&mut l1_blob, &q_a_bytes);
+        let l1_obj = store.put_bytes(&finish_slab_256(l1_blob)).unwrap();
+
+        let adapter_v2 = ComponentV2 {
+            component: Component {
+                name: "transformer".into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors: vec![
+                    Tensor {
+                        key: "img_in.alpha".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![1],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: alpha_off,
+                            length: alpha_bytes.len() as u64,
+                        }),
+                    },
+                    Tensor {
+                        key: "img_in.lora_A.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![2, 4],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: img_a_off,
+                            length: img_a_bytes.len() as u64,
+                        }),
+                    },
+                    Tensor {
+                        key: "img_in.lora_B.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 2],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: img_b_off,
+                            length: img_b_bytes.len() as u64,
+                        }),
+                    },
+                    Tensor {
+                        key: "blocks.0.to_q.lora_B.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 2],
+                        body: Body::Data(Location {
+                            chunk: 1,
+                            offset: q_b_off,
+                            length: q_b_bytes.len() as u64,
+                        }),
+                    },
+                    Tensor {
+                        key: "blocks.0.to_q.lora_A.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![2, 4],
+                        body: Body::Data(Location {
+                            chunk: 1,
+                            offset: q_a_off,
+                            length: q_a_bytes.len() as u64,
+                        }),
+                    },
+                ],
+                ..Component::default()
+            },
+            arch: "cozy.lora/1".into(),
+            groups: BTreeMap::from([
+                (
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: l0_obj.length,
+                    },
+                ),
+                (
+                    1,
+                    GroupMeta {
+                        kind: GroupKind::StreamedBlock { index: 0 },
+                        aligned_bytes: l1_obj.length,
+                    },
+                ),
+            ]),
+            tensor_groups: vec![GROUP_PINNED_SHARED, GROUP_PINNED_SHARED, GROUP_PINNED_SHARED, 1, 1],
+        };
+        let adapter_hdr = Header::new_v2(
+            vec![l0_obj.clone(), l1_obj.clone()],
+            None,
+            vec![adapter_v2],
+            Metadata::new(),
+        )
+        .unwrap();
+        let adapter_ref = store.put_bytes(&adapter_hdr.to_cbor().unwrap()).unwrap();
+
+        let composed = compose(
+            &store,
+            &base_ref,
+            &[Selection {
+                checkpoint: adapter_ref,
+                component: String::new(),
+                source_component: String::new(),
+                strength: 1.0,
+                runs: vec!["transformer".into()],
+            }],
+        )
+        .expect("composing cozytensors/2 LoRA onto cozytensors/2 base must succeed");
+
+        let hdr = composed.checkpoint.header();
+        assert!(hdr.is_v2());
+        assert_eq!(hdr.version(), HeaderVersion::V2);
+        assert_eq!(hdr.format_tag(), tensorfs::format::HEADER_FORMAT_V2);
+
+        // All base component arches, configs, config_files, and assets preserved.
+        assert_eq!(hdr.component_arch("transformer"), Some("cozy.minimax_h3.dit/1"));
+        assert_eq!(hdr.component_arch("text_encoder"), Some("cozy.qwen3.lm/1"));
+        assert_eq!(hdr.component_arch("tokenizer"), Some("cozy.tokenizer/1"));
+        let tf = hdr.component("transformer").unwrap();
+        assert_eq!(tf.config_file.as_deref(), Some("transformer_config.json"));
+        assert_eq!(tf.config.get("num_layers"), Some(&serde_json::json!(1)));
+        assert!(tf.assets.contains_key("extra.json"));
+        assert!(tf.assets.contains_key(GRAPH_FILE));
+        assert!(hdr.component_groups("tokenizer").unwrap().is_empty());
+
+        // Renamed and untouched base tensors keep their exact original group_ids.
+        assert_eq!(hdr.tensor_group_id("transformer", "img_in.base_layer.weight"), Some(GROUP_PINNED_SHARED));
+        assert_eq!(hdr.tensor_group_id("transformer", "norm.weight"), Some(GROUP_PINNED_SHARED));
+        assert_eq!(hdr.tensor_group_id("transformer", "blocks.0.to_q.base_layer.weight"), Some(1));
+        assert_eq!(hdr.tensor_group_id("transformer", "blocks.0.to_k.weight"), Some(1));
+        assert_eq!(hdr.tensor_group_id("transformer", "adaln.weight"), Some(GROUP_STAGE_ONLY_BASE));
+
+        // Grafted LoRA tensors live in a dedicated StageOnly group in GROUP_ADAPTER_STAGE_BASE..
+        let lora_gid = hdr.tensor_group_id("transformer", "img_in.lora_A.adapter_0.weight").unwrap();
+        assert!(lora_gid >= GROUP_ADAPTER_STAGE_BASE);
+        assert_eq!(hdr.tensor_group_id("transformer", "img_in.lora_B.adapter_0.weight"), Some(lora_gid));
+        assert_eq!(hdr.tensor_group_id("transformer", "blocks.0.to_q.lora_A.adapter_0.weight"), Some(lora_gid));
+        assert_eq!(hdr.tensor_group_id("transformer", "blocks.0.to_q.lora_B.adapter_0.weight"), Some(lora_gid));
+        let tf_groups = hdr.component_groups("transformer").unwrap();
+        assert_eq!(
+            tf_groups.get(&lora_gid),
+            Some(&GroupMeta {
+                kind: GroupKind::StageOnly,
+                aligned_bytes: l0_obj.length + l1_obj.length,
+            })
+        );
+
+        // CBOR roundtrip is bit-exact and re-validates strictly under Header::new_v2.
+        let cbor = hdr.to_cbor().unwrap();
+        let decoded = Header::from_cbor(&cbor).unwrap();
+        assert_eq!(&decoded, hdr);
+
+        // Data reads return exact original base and LoRA bytes.
+        assert_eq!(composed.checkpoint.read("transformer", "img_in.base_layer.weight").unwrap(), img_in_bytes);
+        assert_eq!(composed.checkpoint.read("transformer", "img_in.lora_A.adapter_0.weight").unwrap(), img_a_bytes);
+        assert_eq!(composed.checkpoint.read("transformer", "blocks.0.to_q.lora_B.adapter_0.weight").unwrap(), q_b_bytes);
+    }
+
+    #[test]
+    fn compose_v1_lora_onto_v2_base_produces_valid_v2_header() {
+        use tensorfs::format::GROUP_PINNED_SHARED;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let (base_ref, img_in_bytes, _) = make_v2_base(&store);
+
+        // Legacy cozytensors/1 LoRA with an unpadded chunk length (8320, not divisible by 256)
+        // plus PDD heads & pdd_config.json.
+        let a_bytes = vec![0x40u8; 2 * 4 * 2];
+        let b_bytes = vec![0x41u8; 4 * 2 * 2];
+        let heads_bytes = vec![0x42u8; 4 * 4 * 4 * 2];
+        let pdd_cfg = br#"{"pdd_num_steps":4,"pdd_block_size":1,"pdd_sigmas":[1.0,0.75,0.5,0.25,0.0]}"#;
+        let mut lora_blob = Vec::new();
+        let mut push_4k = |bytes: &[u8]| -> u64 {
+            let rem = lora_blob.len() % 4096;
+            if rem != 0 {
+                lora_blob.resize(lora_blob.len() + (4096 - rem), 0);
+            }
+            let off = lora_blob.len() as u64;
+            lora_blob.extend_from_slice(bytes);
+            off
+        };
+        let a_off = push_4k(&a_bytes);
+        let b_off = push_4k(&b_bytes);
+        let h_off = push_4k(&heads_bytes);
+        assert_ne!(lora_blob.len() as u64 % SLAB_ALIGN, 0, "fixture must exercise unpadded v1 tail");
+        let lora_obj = store.put_bytes(&lora_blob).unwrap();
+        let pdd_asset = store.put_bytes(pdd_cfg).unwrap();
+
+        let adapter_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::default(),
+            config: Config::default(),
+            tensors: vec![
+                Tensor {
+                    key: "img_in.lora_A.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location { chunk: 0, offset: a_off, length: a_bytes.len() as u64 }),
+                },
+                Tensor {
+                    key: "img_in.lora_B.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 2],
+                    body: Body::Data(Location { chunk: 0, offset: b_off, length: b_bytes.len() as u64 }),
+                },
+                Tensor {
+                    key: "proj_out.heads".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 4, 4],
+                    body: Body::Data(Location { chunk: 0, offset: h_off, length: heads_bytes.len() as u64 }),
+                },
+            ],
+            assets: BTreeMap::from([("pdd_config.json".into(), pdd_asset)]),
+            ..Component::default()
+        };
+        let adapter_hdr = Header::new(vec![lora_obj.clone()], None, vec![adapter_comp], Metadata::new()).unwrap();
+        assert!(!adapter_hdr.is_v2());
+        let adapter_ref = store.put_bytes(&adapter_hdr.to_cbor().unwrap()).unwrap();
+
+        let composed = compose(
+            &store,
+            &base_ref,
+            &[Selection {
+                checkpoint: adapter_ref,
+                component: String::new(),
+                source_component: String::new(),
+                strength: 0.75,
+                runs: vec!["transformer".into()],
+            }],
+        )
+        .expect("composing cozytensors/1 LoRA onto cozytensors/2 base must produce valid cozytensors/2 view");
+
+        let hdr = composed.checkpoint.header();
+        assert!(hdr.is_v2());
+        assert_eq!(hdr.component_arch("transformer"), Some("cozy.minimax_h3.dit/1"));
+        assert_eq!(hdr.tensor_group_id("transformer", "img_in.base_layer.weight"), Some(GROUP_PINNED_SHARED));
+        let lora_gid = hdr.tensor_group_id("transformer", "img_in.lora_A.adapter_0.weight").unwrap();
+        assert_eq!(hdr.tensor_group_id("transformer", "proj_out.heads"), Some(lora_gid));
+        let meta = hdr.component_groups("transformer").unwrap()[&lora_gid];
+        assert_eq!(meta.kind, GroupKind::StageOnly);
+        assert_eq!(meta.aligned_bytes, lora_obj.length.next_multiple_of(SLAB_ALIGN));
+
+        // CBOR roundtrip + reads.
+        let decoded = Header::from_cbor(&hdr.to_cbor().unwrap()).unwrap();
+        assert_eq!(&decoded, hdr);
+        assert_eq!(composed.checkpoint.read("transformer", "img_in.base_layer.weight").unwrap(), img_in_bytes);
+        assert_eq!(composed.checkpoint.read("transformer", "proj_out.heads").unwrap(), heads_bytes);
+        assert!(hdr.component("transformer").unwrap().assets.contains_key("pdd_config.json"));
+    }
+
+    #[test]
+    fn compose_multi_component_and_stacked_loras_onto_v2_base_keeps_groups_disjoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let (base_ref, _, _) = make_v2_base(&store);
+
+        // One single-chunk v1 LoRA adapting BOTH `transformer` and `text_encoder`, applied twice!
+        let a_bytes = vec![0x38u8; 2 * 4 * 2];
+        let b_bytes = vec![0x39u8; 4 * 2 * 2];
+        let mut blob = Vec::new();
+        let mut push_4k = |bytes: &[u8]| -> u64 {
+            let rem = blob.len() % 4096;
+            if rem != 0 {
+                blob.resize(blob.len() + (4096 - rem), 0);
+            }
+            let off = blob.len() as u64;
+            blob.extend_from_slice(bytes);
+            off
+        };
+        let tf_a = push_4k(&a_bytes);
+        let tf_b = push_4k(&b_bytes);
+        let te_a = push_4k(&a_bytes);
+        let te_b = push_4k(&b_bytes);
+        let lora_obj = store.put_bytes(&blob).unwrap();
+
+        let adapter_hdr = Header::new(
+            vec![lora_obj],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    tensors: vec![
+                        Tensor {
+                            key: "img_in.lora_A.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![2, 4],
+                            body: Body::Data(Location { chunk: 0, offset: tf_a, length: a_bytes.len() as u64 }),
+                        },
+                        Tensor {
+                            key: "img_in.lora_B.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![4, 2],
+                            body: Body::Data(Location { chunk: 0, offset: tf_b, length: b_bytes.len() as u64 }),
+                        },
+                    ],
+                    ..Component::default()
+                },
+                Component {
+                    name: "text_encoder".into(),
+                    tensors: vec![
+                        Tensor {
+                            key: "te_proj.lora_A.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![2, 4],
+                            body: Body::Data(Location { chunk: 0, offset: te_a, length: a_bytes.len() as u64 }),
+                        },
+                        Tensor {
+                            key: "te_proj.lora_B.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![4, 2],
+                            body: Body::Data(Location { chunk: 0, offset: te_b, length: b_bytes.len() as u64 }),
+                        },
+                    ],
+                    ..Component::default()
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let adapter_ref = store.put_bytes(&adapter_hdr.to_cbor().unwrap()).unwrap();
+
+        let composed = compose(
+            &store,
+            &base_ref,
+            &[
+                Selection {
+                    checkpoint: adapter_ref.clone(),
+                    component: String::new(),
+                    source_component: String::new(),
+                    strength: 0.5,
+                    runs: vec![],
+                },
+                Selection {
+                    checkpoint: adapter_ref,
+                    component: "transformer".into(),
+                    source_component: "transformer".into(),
+                    strength: 0.25,
+                    runs: vec![],
+                },
+            ],
+        )
+        .expect("stacked multi-component LoRA composition over v2 base must succeed");
+
+        let hdr = composed.checkpoint.header();
+        assert!(hdr.is_v2());
+        let g0 = hdr.tensor_group_id("transformer", "img_in.lora_A.adapter_0.weight").unwrap();
+        let g1 = hdr.tensor_group_id("transformer", "img_in.lora_A.adapter_2.weight").unwrap();
+        assert_ne!(g0, g1, "stacked selections must occupy distinct StageOnly groups");
+        let te_g = hdr.tensor_group_id("text_encoder", "te_proj.lora_A.adapter_1.weight").unwrap();
+        assert!(te_g >= GROUP_ADAPTER_STAGE_BASE);
+        assert_eq!(&Header::from_cbor(&hdr.to_cbor().unwrap()).unwrap(), hdr);
+    }
+
+    #[test]
+    fn compose_v2_lora_onto_v2_base_preserves_ggml_row_tail_spill_chunk() {
+        use tensorfs::format::{Encoding, Part, GROUP_PINNED_SHARED};
+        use tensorfs::GgmlQuant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+
+        // Base group 0 (PinnedShared): img_in.weight [4, 4] BF16.
+        let img_bytes = vec![0x3fu8; 4 * 4 * 2];
+        let g0_obj = store.put_bytes(&finish_slab_256(img_bytes)).unwrap();
+
+        // Base group 1 (StreamedBlock 0): BF16 tensor @ 0 + GGML Q8_0 [2, 256] @ 256 whose
+        // 544-byte `blocks` payload fills chunk 1 to byte 800, spilling its 272-byte 512-elem
+        // zeroed row tail into dedicated chunk 2 (480 zero bytes; 800 + 480 = 1280, % 256 == 0).
+        let mut c1 = vec![0u8; 800];
+        c1[..32].fill(0x3f);
+        c1[256..800].fill(0x55);
+        let c1_obj = store.put_bytes(&c1).unwrap();
+        let c2_tail_obj = store.put_bytes(&vec![0u8; 480]).unwrap();
+
+        let base_comp = ComponentV2 {
+            component: Component {
+                name: "transformer".into(),
+                tensors: vec![
+                    Tensor {
+                        key: "img_in.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 32 }),
+                    },
+                    Tensor {
+                        key: "blocks.0.norm.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location { chunk: 1, offset: 0, length: 32 }),
+                    },
+                    Tensor {
+                        key: "blocks.0.attn_q.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![2, 256],
+                        body: Body::Encoded {
+                            encoding: Encoding::ggml(GgmlQuant::Q8_0),
+                            parts: vec![Part {
+                                role: "blocks".into(),
+                                dtype: Dtype::U8,
+                                shape: vec![2, 8, 34],
+                                chunk: 1,
+                                offset: 256,
+                                length: 544,
+                            }],
+                        },
+                    },
+                ],
+                ..Component::default()
+            },
+            arch: "cozy.qwen4.lm/1".into(),
+            groups: BTreeMap::from([
+                (
+                    GROUP_PINNED_SHARED,
+                    GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: g0_obj.length },
+                ),
+                (
+                    1,
+                    GroupMeta {
+                        kind: GroupKind::StreamedBlock { index: 0 },
+                        aligned_bytes: c1_obj.length + c2_tail_obj.length,
+                    },
+                ),
+            ]),
+            tensor_groups: vec![GROUP_PINNED_SHARED, 1, 1],
+        };
+        let base_hdr = Header::new_v2(
+            vec![g0_obj, c1_obj, c2_tail_obj.clone()],
+            None,
+            vec![base_comp],
+            Metadata::new(),
+        )
+        .unwrap();
+        let base_ref = store.put_bytes(&base_hdr.to_cbor().unwrap()).unwrap();
+
+        // Simple v2 LoRA adapting img_in.weight.
+        let a_bytes = vec![0x3cu8; 2 * 4 * 2];
+        let b_bytes = vec![0x3du8; 4 * 2 * 2];
+        let mut l_blob = Vec::new();
+        let a_off = push_slab_256(&mut l_blob, &a_bytes);
+        let b_off = push_slab_256(&mut l_blob, &b_bytes);
+        let l_obj = store.put_bytes(&finish_slab_256(l_blob)).unwrap();
+        let adapter_hdr = Header::new_v2(
+            vec![l_obj.clone()],
+            None,
+            vec![ComponentV2 {
+                component: Component {
+                    name: "transformer".into(),
+                    tensors: vec![
+                        Tensor {
+                            key: "img_in.lora_A.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![2, 4],
+                            body: Body::Data(Location { chunk: 0, offset: a_off, length: a_bytes.len() as u64 }),
+                        },
+                        Tensor {
+                            key: "img_in.lora_B.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![4, 2],
+                            body: Body::Data(Location { chunk: 0, offset: b_off, length: b_bytes.len() as u64 }),
+                        },
+                    ],
+                    ..Component::default()
+                },
+                arch: "cozy.lora/1".into(),
+                groups: BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: l_obj.length },
+                )]),
+                tensor_groups: vec![GROUP_PINNED_SHARED, GROUP_PINNED_SHARED],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let adapter_ref = store.put_bytes(&adapter_hdr.to_cbor().unwrap()).unwrap();
+
+        let composed = compose(
+            &store,
+            &base_ref,
+            &[Selection {
+                checkpoint: adapter_ref,
+                component: String::new(),
+                source_component: String::new(),
+                strength: 1.0,
+                runs: vec!["transformer".into()],
+            }],
+        )
+        .expect("compose over v2 base with GGML row-tail spill chunk must retain tail chunk");
+
+        let hdr = composed.checkpoint.header();
+        assert!(hdr.is_v2());
+        assert!(
+            hdr.chunks.contains(&c2_tail_obj),
+            "dedicated GGML zeroed row-tail spill chunk must be preserved in composed chunks"
+        );
+        assert_eq!(&Header::from_cbor(&hdr.to_cbor().unwrap()).unwrap(), hdr);
     }
 }
