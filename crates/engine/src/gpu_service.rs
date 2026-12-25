@@ -360,9 +360,8 @@ impl Plan {
         };
         Ok(self)
     }
-    /// The request's weight precision (`PrepareRequest::bits`): its main model's lane width, the
-    /// first slot built up front (the one `--lane` names). At 16 the Runtime attends exactly. Read
-    /// from the slot's precision family, which a plan journaled by an earlier Engine carries too.
+    /// The request's weight precision (`PrepareRequest::bits`): the lane width of the first slot
+    /// built up front, not always the one `--lane` names. The Runtime reads it nowhere.
     pub(crate) fn bits(&self) -> u32 {
         self.slots.iter().find(|slot| !slot.on_demand).map_or(0, |slot| crate::precision::bits(&slot.precision))
     }
