@@ -85,14 +85,14 @@ fn hub_update_components(
 
 /// `pod runs Cozy 0.29.0, and this computer 0.30.0`.
 pub(crate) fn both_versions(name: &str, version: &str) -> String {
-    format!("{name} runs Cozy {version}, and this computer {}", this_release())
+    format!("{name} runs Cozy {version}, and this computer {}", ::api::RELEASE)
 }
 
 /// What work for a machine waits for ([`Machines::current`]).
 pub(crate) enum Before {
     Nothing,
     Update(Run),
-    /// Nothing, though it's on another minor: what the run says about it.
+    /// Nothing, though it's on an older minor: what the run says about it.
     AsItIs(String),
 }
 
@@ -105,8 +105,7 @@ impl Before {
     }
 
     pub(crate) fn as_it_is(name: &str, version: &str, why: &str) -> Self {
-        tracing::warn!(machine = name, "work goes to it as it is, on cozy {version}: {why}");
-        if same_minor(version, this_release()) {
+        if !older_minor(version, ::api::RELEASE) {
             return Self::Nothing;
         }
         let why = why.trim_end_matches('.');
@@ -154,7 +153,10 @@ impl Machines {
         }
         let id = row.as_ref().and_then(|row| row.rental_id.clone()).unwrap_or_else(|| name.to_owned());
         let key = format!("minor-{id}-{}-{own}", frame.boot_id);
-        let as_is = |why: String| Ok(Before::as_it_is(name, &frame.node.version, &why));
+        let as_is = |why: String| {
+            tracing::warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.node.version);
+            Ok(Before::as_it_is(name, &frame.node.version, &why))
+        };
         if let Some(row) = self.store().keyed(&key).map_err(internal)? {
             let run = self.calcifer.record(&row).map_err(|e| Refusal::from(e).0)?;
             return match run.status {

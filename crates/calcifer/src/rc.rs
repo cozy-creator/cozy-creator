@@ -413,7 +413,10 @@ impl Machines {
             // conflict never bypasses an active bootstrap/update run created by a sibling caller.
             match active_update() {
                 Some(run) => Before::Update(run),
-                None => Before::as_it_is(name, &frame.node.version, &why),
+                None => {
+                    warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.node.version);
+                    Before::as_it_is(name, &frame.node.version, &why)
+                }
             }
         };
         match self.store().keyed(&key) {
@@ -453,7 +456,7 @@ impl Machines {
             Err(e) => return as_is(format!("checking whether work is running on it failed: {e}")),
         };
         if working || self.others_on(frame) > 0 {
-            return as_is("it has other work, so its update waits".into());
+            return Before::as_it_is(name, &frame.node.version, "it has other work, so its update waits");
         }
         let sums = match self.rc.now().await {
             Ok(sums) => sums,
@@ -461,10 +464,11 @@ impl Machines {
         };
         let behind = sums.behind(&frame.node.platform, frame.node.version.as_str(), false);
         if behind.is_empty() {
-            return as_is(format!("the open RC {} has no build for {}", sums.rc, frame.node.platform));
+            let why = format!("the open RC {} has no build for {}", sums.rc, frame.node.platform);
+            return Before::as_it_is(name, &frame.node.version, &why);
         }
         if let Err(e) = rc_cozy(&sums, &frame.node.platform).await {
-            return as_is(format!("to the open RC {}: {}", sums.rc, e.message));
+            return as_is(format!("the open RC {} couldn't be fetched: {}", sums.rc, e.message));
         }
         if self.held_by_hand(name).is_some() {
             return Before::Nothing;
@@ -481,7 +485,7 @@ impl Machines {
                     _ => Before::Nothing,
                 }
             }
-            Err(e) => as_is(format!("to the open RC {}: {}", sums.rc, e.message)),
+            Err(e) => as_is(format!("its update was refused: {}", e.message)),
         }
     }
 
@@ -954,9 +958,11 @@ mod tests {
         })
         .await
         .expect("the job says that its machine is on an older cozy");
-        // On this computer's own minor there's nothing to say.
-        machines.record_test_frame(arm_name, ready_frame(&open(), "boot-2", "linux/aarch64"));
-        assert!(matches!(machines.current(arm_name).await.unwrap(), Before::Nothing));
+        // On this computer's own minor there's nothing to say, nor on a newer one.
+        for (version, boot) in [(open().as_str(), "boot-2"), ("99.0.0", "boot-3")] {
+            machines.record_test_frame(arm_name, ready_frame(version, boot, "linux/aarch64"));
+            assert!(matches!(machines.current(arm_name).await.unwrap(), Before::Nothing), "{version}");
+        }
 
         // Non-dev homes (`dev = false`) never bootstrap rentals onto the RC.
         let (stable_calcifer, stable_machines, _) = test_machines(&root, "stable", false).await;
