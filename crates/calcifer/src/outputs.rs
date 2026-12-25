@@ -984,6 +984,7 @@ pub(crate) async fn serve(
     let row = api::find_scoped(&api, project, run).await?;
     crate::project::vault::require_path(&row.out_dir).map_err(Refusal)?;
     let readable = crate::project::vault::readable_token(&row.out_dir);
+    let _open = api.calcifer.row_owner(&row)?;
     let number = api.calcifer.run_name(&row);
     let (item, file, landed_folder) = {
         // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).

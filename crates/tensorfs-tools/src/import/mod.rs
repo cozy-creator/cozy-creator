@@ -1125,7 +1125,15 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         inputs.entry(component).or_default().extend(tensors.iter().map(|t| held::Input::Gguf(*file, t)));
     }
     let held = held::hold(&mut layout.components, inputs, req.archs, &imported.metadata()).map_err(Error::refusal)?;
+    // Where a run looks for a tokenizer before it takes a GGUF's own (strassen-model's `native_llm`).
+    let another = layout.components.iter().any(|folder| {
+        let has = |file: &str| ["", "processor/"].iter().any(|at| folder.assets.contains_key(&format!("{at}{file}")));
+        has("tokenizer.json") || (has("vocab.json") && has("merges.txt"))
+    });
     for (component, record, meta) in records {
+        if let Some(doubt) = meta.tokenizer_doubt().filter(|_| !another) {
+            progress(&format!("warning: {}: {doubt}", record.trim_end_matches(".json")), 0, 0);
+        }
         let kept = held.iter().find(|h| h.comp.name == component).map(held::Held::kept).unwrap_or_default();
         let folder = layout.components.iter_mut().find(|f| f.name == component);
         folder.expect("a GGUF's component").assets.insert(record, meta.stored(&kept).to_bytes());
@@ -1613,6 +1621,41 @@ mod tests {
         let out = dir.path().join("out");
         crate::export::gguf(&checkpoint, &out).unwrap();
         assert!(std::fs::read(out.join("model.gguf")).unwrap() == file);
+    }
+
+    #[test]
+    fn a_gguf_whose_tokenizer_is_of_an_unknown_kind_says_so_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let q8 = crate::format::decode::ggml::Type::by_name("q8_0").unwrap();
+        let said = |folder: &str, kind: &str, documents: &[&str]| {
+            let kv = [("general.type", "model"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", kind)]
+                .map(|(key, value)| (key.to_owned(), "string".to_owned(), json!(value)));
+            let mut file = super::gguf::header(3, &kv, &[("w.weight".into(), vec![32, 1], q8)]).unwrap();
+            file.resize(file.len() + 64, 1);
+            let source = dir.path().join(folder);
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("model.gguf"), file).unwrap();
+            for document in documents {
+                std::fs::create_dir_all(source.join(document).parent().unwrap()).unwrap();
+                std::fs::write(source.join(document), "{}").unwrap();
+            }
+            let said = std::sync::Mutex::new(Vec::new());
+            convert(&Request {
+                sources: &[source.display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: false,
+                archs: &Default::default(), access: &Access::default(), tmp: &dir.path().join(format!("{folder}-staging")),
+                progress: &|stage, _, _| said.lock().unwrap().push(stage.to_owned()), stop: None,
+            }, &mut Collected::default()).unwrap();
+            let said = said.into_inner().unwrap();
+            let at = |what: &str| said.iter().position(|line| line.contains(what));
+            [at("doesn't know its kind of tokenizer (\"glm4\")"), at("doesn't say how its tokenizer cuts a text"), at("converting")]
+        };
+        let [unknown, unsaid, converting] = said("unknown", "glm4", &[]);
+        assert!(unknown.is_some() && unknown < converting && unsaid.is_none(), "{unknown:?} {converting:?}");
+        assert!(matches!(said("unsaid", "default", &[]), [None, Some(_), _]));
+        assert!(matches!(said("its-own", "glm4", &["tokenizer.json"]), [None, None, _]));
+        assert!(matches!(said("in-two", "glm4", &["vocab.json", "merges.txt"]), [None, None, _]));
+        assert!(matches!(said("where-no-run-looks", "glm4", &["original/tokenizer.json"]), [Some(_), None, _]));
+        assert!(matches!(said("known", "qwen2", &[]), [None, None, _]));
     }
 
     /// The file is 15 GB, and its server gives no more than the first MiB.

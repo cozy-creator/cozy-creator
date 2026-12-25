@@ -80,6 +80,7 @@ pub(crate) struct FieldArgs {
     pub(crate) min_length: Option<(usize, Span)>,
     pub(crate) max_length: Option<(usize, Span)>,
     pub(crate) choices: Option<ChoicesSpec>,
+    pub(crate) choice: Option<Span>,
     pub(crate) staged_media: Option<(Vec<MediaKindArg>, Span)>,
     pub(crate) max_items: Option<(usize, Span)>,
     pub(crate) flatten: Option<Span>,
@@ -347,6 +348,7 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
         min_length: None,
         max_length: None,
         choices: None,
+        choice: None,
         staged_media: None,
         max_items: None,
         flatten: None,
@@ -447,6 +449,15 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
                         let content;
                         parenthesized!(content in input);
                         out.choices = Some(parse_choices(&content, key.span())?);
+                    }
+                    "choice" => {
+                        if out.choice.is_some() {
+                            return Err(syn::Error::new(
+                                key.span(),
+                                "duplicate `choice` in #[cozy(...)]",
+                            ));
+                        }
+                        out.choice = Some(key.span());
                     }
                     "staged_media" => {
                         if out.staged_media.is_some() {

@@ -1040,6 +1040,15 @@ impl DefaultValue {
     }
 }
 
+/// Optional per-variant UI display metadata for a [`crate::ModelChoice`] enum, projected into
+/// `cozy.package/1` `extra.options.<value>` (`xs-292`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChoiceOptionSpec {
+    pub value: &'static str,
+    pub label: Option<&'static str>,
+    pub description: Option<&'static str>,
+}
+
 /// Static schema descriptor for a single model input field.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputFieldSpec {
@@ -1061,6 +1070,9 @@ pub struct InputFieldSpec {
     /// Optional JSON object fragment merged into `"extra"` (`ratios`, `unit`, `step`, `options`,
     /// `placeholder`, `label`, `spans`, `description`).
     pub extra_json: Option<&'static str>,
+    /// Optional per-variant UI display metadata emitted by `#[derive(ModelChoice)]`
+    /// (`label` -> `extra.options.<v>.words`, `description` -> `extra.options.<v>.description`).
+    pub choice_options: &'static [ChoiceOptionSpec],
 }
 
 impl InputFieldSpec {
@@ -1079,6 +1091,7 @@ impl InputFieldSpec {
         hidden: false,
         type_json: None,
         extra_json: None,
+        choice_options: &[],
     };
 }
 
@@ -1813,11 +1826,50 @@ impl ModelSpec {
         }
 
         let mut extra = Map::new();
+        if !f.choice_options.is_empty() {
+            let mut opts = Map::new();
+            for opt in f.choice_options {
+                let mut entry = Map::new();
+                if let Some(label) = opt.label {
+                    entry.insert("words".into(), Value::String(label.to_owned()));
+                }
+                if let Some(desc) = opt.description {
+                    entry.insert("description".into(), Value::String(desc.to_owned()));
+                }
+                if !entry.is_empty() {
+                    opts.insert(opt.value.to_owned(), Value::Object(entry));
+                }
+            }
+            if !opts.is_empty() {
+                extra.insert("options".into(), Value::Object(opts));
+            }
+        }
         if let Some(raw_extra) = f.extra_json {
             let parsed: Value = serde_json::from_str(raw_extra).expect("valid static extra_json");
             if let Value::Object(map) = parsed {
                 for (k, v) in map {
-                    extra.insert(k, v);
+                    if k == "options"
+                        && let Some(Value::Object(existing_opts)) = extra.get_mut("options")
+                        && let Value::Object(override_opts) = v
+                    {
+                        for (opt_key, opt_val) in override_opts {
+                            match (existing_opts.get_mut(&opt_key), opt_val) {
+                                (
+                                    Some(Value::Object(existing_entry)),
+                                    Value::Object(override_entry),
+                                ) => {
+                                    for (sub_k, sub_v) in override_entry {
+                                        existing_entry.insert(sub_k, sub_v);
+                                    }
+                                }
+                                (_, other) => {
+                                    existing_opts.insert(opt_key, other);
+                                }
+                            }
+                        }
+                    } else {
+                        extra.insert(k, v);
+                    }
                 }
             }
         }
@@ -2081,14 +2133,22 @@ fn emit_recipe_json(recipe: &RecipeSpec) -> Value {
 
 fn emit_field_type_json(f: &InputFieldSpec, edit_first: bool) -> Value {
     for c in f.constraints {
-        match *c {
-            FieldConstraint::ChoicesStr(choices) if matches!(f.ty, FieldType::String) => {
+        match (*c, f.ty) {
+            (FieldConstraint::ChoicesStr(choices), FieldType::String) => {
                 return json!({ "literal": choices });
             }
-            FieldConstraint::ChoicesI64(choices)
-                if matches!(f.ty, FieldType::I64 | FieldType::U64) =>
+            (FieldConstraint::ChoicesStr(choices), FieldType::List(inner))
+                if matches!(*inner, FieldType::String) =>
             {
+                return json!({ "list": { "literal": choices } });
+            }
+            (FieldConstraint::ChoicesI64(choices), FieldType::I64 | FieldType::U64) => {
                 return json!({ "literal": choices });
+            }
+            (FieldConstraint::ChoicesI64(choices), FieldType::List(inner))
+                if matches!(*inner, FieldType::I64 | FieldType::U64) =>
+            {
+                return json!({ "list": { "literal": choices } });
             }
             _ => {}
         }

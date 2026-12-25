@@ -22,6 +22,7 @@ globalThis.addEventListener ??= () => {}
 globalThis.document ??= { visibilityState: "visible", addEventListener() {} }
 globalThis.window ??= globalThis
 const { Outbox } = await import("../src/api/outbox.ts")
+const { ApiError } = await import("../src/api/client.ts")
 
 const settle = () => new Promise((done) => setImmediate(done))
 
@@ -121,6 +122,25 @@ describe("Outbox: what waits for an upload", () => {
     again.resolve()
     await settle()
     assert.deepEqual([sent, refused], [["words in b", "video", "rename a"], []])
+  })
+
+  it("keeps a dropped file, and the render that waits for it, while the disk refuses the save", async () => {
+    let full = true
+    const video = upload("video", ["a"], {
+      brings: "video",
+      send: async () => {
+        if (full) throw new ApiError(503, { kind: "unavailable", code: "disk_failed", message: "This computer's disk refused a save." })
+        sent.push("video")
+      },
+    })
+    add("render with a", [], { uses: ["a"] })
+    video.resolve()
+    await settle()
+    assert.deepEqual([sent, refused, outbox.owed.get()], [[], [], { count: 2, slow: true, held: "This computer's disk refused a save." }])
+    full = false
+    outbox.back()
+    await settle()
+    assert.deepEqual([sent, refused, outbox.owed.get().count], [["video", "render with a"], [], 0])
   })
 
   it("sends nothing of a project that was locked, and says so once it's open again", async () => {

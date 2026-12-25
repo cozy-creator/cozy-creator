@@ -48,6 +48,20 @@ const CLASSES: [(&str, &str); 25] = [
     ("QwenImageTransformer2DModel", "cozy.qwen_image.dit/1"),
 ];
 
+/// A language model's name, and the one it has with experts: that's another architecture, which the first one's loader can't run.
+const WITH_EXPERTS: [(&str, &str); 5] = [
+    ("cozy.gemma4.lm/1", "cozy.gemma4_moe.lm/1"),
+    ("cozy.mistral3.lm/1", "cozy.mistral3_moe.lm/1"),
+    (COZY_ARCH_QWEN3_LM, "cozy.qwen3_moe.lm/1"),
+    (COZY_ARCH_QWEN3_VL_LM, "cozy.qwen3_vl_moe.lm/1"),
+    (COZY_ARCH_QWEN3_5_LM, "cozy.qwen3_5_moe.lm/1"),
+];
+
+/// The architecture whose tensors are named and whose config is written as `arch`'s are: with experts, the one without.
+pub(crate) fn without_experts(arch: &str) -> &str {
+    WITH_EXPERTS.iter().find(|(_, with)| *with == arch).map_or(arch, |(without, _)| without)
+}
+
 /// The tag of a component that holds files and no weights.
 pub(crate) fn files_arch(name: &str, class: &str) -> &'static str {
     let (name, class) = (name.to_ascii_lowercase(), class.to_ascii_lowercase());
@@ -74,6 +88,16 @@ pub(crate) fn declared<'a>(comp: &'a Component, config: &'a Config) -> Vec<&'a s
 
 /// `comp`'s architecture, `config` being its own or the one its files hold, or `None` when nothing here knows it.
 pub(crate) fn detect(comp: &Component, config: &Config, siblings: &[Component], metadata: &Metadata) -> Option<&'static str> {
+    let arch = known(comp, config, siblings, metadata)?;
+    // By the weights: published mixtures declare the plain model's class (Gemma 4 26B-A4B), and plain models a count of experts.
+    // `experts.0.up_proj`, `experts.gate_up_proj` and GGUF's `ffn_up_exps`.
+    let experts = || comp.tensors.iter().flat_map(|t| t.key.split('.')).any(|part| part == "experts" || part.ends_with("_exps"));
+    let with = WITH_EXPERTS.iter().find(|(without, _)| *without == arch);
+    Some(with.filter(|_| experts()).map_or(arch, |(_, with)| with))
+}
+
+/// [`detect`], a mixture of experts by the name of the model without.
+fn known(comp: &Component, config: &Config, siblings: &[Component], metadata: &Metadata) -> Option<&'static str> {
     if comp.tensors.is_empty() {
         return Some(files_arch(&comp.name, &comp.class.name));
     }
@@ -256,10 +280,11 @@ fn language(declared: &[&str], config: &Config, keys: &BTreeSet<String>) -> Opti
         if said == "clip" && projector == Some("qwen3vl_merger") {
             return Some(COZY_ARCH_QWEN3_VL_VISION);
         }
-        if said.starts_with("qwen3vl") && !said.contains("moe") {
+        if said.starts_with("qwen3vl") {
             return Some(if text { COZY_ARCH_QWEN3_VL_LM } else { COZY_ARCH_QWEN3_VL_VISION });
         }
-        return matches!(said.as_str(), "qwen3" | "qwen3model" | "qwen3forcausallm").then_some(COZY_ARCH_QWEN3_LM);
+        let qwen3 = matches!(said.replacen("qwen3moe", "qwen3", 1).as_str(), "qwen3" | "qwen3model" | "qwen3forcausallm");
+        return qwen3.then_some(COZY_ARCH_QWEN3_LM);
     }
     if any(".hc_attn_") || any(".ple_key.") || keys.contains("output_hc_norm.weight") {
         return Some(COZY_ARCH_QWEN4_LM);

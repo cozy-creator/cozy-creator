@@ -1,6 +1,7 @@
 //! End-to-end SeedVR2 7B restoration & streaming video/image upscaling pipeline on
 //! `strassen::prelude::Request<'r>`.
 
+use rayon::prelude::*;
 use strassen::prelude::*;
 use strassen::toolkit::noise::Noise;
 use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas};
@@ -159,45 +160,67 @@ pub async fn restore_window<'r>(
     drop(restored_latent);
     debug_assert!(t_out >= orig_count && h_out == canvas_h && w_out == canvas_w);
 
-    // Crop, colour-correct against resized source, and quantize to RGB8 (truncating toward zero
-    // like `torchvision`'s `to(torch.uint8)`).
+    req.stage("matching colors");
+    match_colors(
+        req,
+        &Decoded { cthw: &sample_cthw, frames: t_out, width: w_out, height: h_out, left, top },
+        &resized_src_rgb,
+        width,
+        height,
+        options.color_correction,
+    )
+}
+
+/// The decoder's video, `[3, frames, height, width]`, and where the picture begins within its border.
+pub(crate) struct Decoded<'a> {
+    pub cthw: &'a [f32],
+    pub frames: usize,
+    pub width: usize,
+    pub height: usize,
+    pub left: usize,
+    pub top: usize,
+}
+
+/// Crops each decoded frame, matches its colors to its source and quantizes it to RGB8 (truncating toward zero like `torchvision`'s
+/// `to(torch.uint8)`). The processor does it, which gives no signs of its own, so each frame is counted (cr-607).
+pub(crate) fn match_colors(
+    req: &mut Request<'_>,
+    decoded: &Decoded<'_>,
+    sources: &[Vec<u8>],
+    width: usize,
+    height: usize,
+    method: ColorCorrection,
+) -> AuthorResult<Vec<RgbImage>> {
     let hw = width * height;
-    let mut out_frames = Vec::with_capacity(orig_count);
-    for (ti, src_rgb) in resized_src_rgb.iter().enumerate() {
+    let mut out_frames = Vec::with_capacity(sources.len());
+    for (ti, src_rgb) in sources.iter().enumerate() {
         req.check_cancelled()?;
         let mut res_chw = vec![0.0_f32; 3 * hw];
         let mut src_chw = vec![0.0_f32; 3 * hw];
-        for y in 0..height {
-            let cy = top + y;
-            let row_hw = y * width;
-            let row_rgb = row_hw * 3;
-            for x in 0..width {
-                let cx = left + x;
-                let dst_px = row_hw + x;
-                for ch in 0..3 {
-                    let s_idx = ((ch * t_out + ti) * h_out + cy) * w_out + cx;
-                    res_chw[ch * hw + dst_px] = sample_cthw[s_idx].clamp(-1.0, 1.0);
+        res_chw
+            .par_chunks_mut(width)
+            .zip(src_chw.par_chunks_mut(width))
+            .enumerate()
+            .for_each(|(row, (res, src))| {
+                let (ch, y) = (row / height, row % height);
+                let at = ((ch * decoded.frames + ti) * decoded.height + decoded.top + y)
+                    * decoded.width
+                    + decoded.left;
+                for x in 0..width {
+                    res[x] = decoded.cthw[at + x].clamp(-1.0, 1.0);
+                    src[x] = f32::from(src_rgb[(y * width + x) * 3 + ch]) / 127.5 - 1.0;
                 }
-                src_chw[dst_px] = f32::from(src_rgb[row_rgb + x * 3]) / 127.5 - 1.0;
-                src_chw[hw + dst_px] = f32::from(src_rgb[row_rgb + x * 3 + 1]) / 127.5 - 1.0;
-                src_chw[2 * hw + dst_px] = f32::from(src_rgb[row_rgb + x * 3 + 2]) / 127.5 - 1.0;
+            });
+        let corrected = correct_frame_chw_f32(&res_chw, &src_chw, height, width, method);
+        let mut data = vec![0u8; hw * 3];
+        data.par_chunks_mut(width * 3).enumerate().for_each(|(y, out)| {
+            for (k, px) in out.iter_mut().enumerate() {
+                let v = corrected[(k % 3) * hw + y * width + k / 3];
+                *px = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0) as u8;
             }
-        }
-        let corrected =
-            correct_frame_chw_f32(&res_chw, &src_chw, height, width, options.color_correction);
-        let mut out_rgb = vec![0u8; hw * 3];
-        for i in 0..hw {
-            for ch in 0..3 {
-                let v = ((corrected[ch * hw + i].clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0)
-                    .clamp(0.0, 255.0);
-                out_rgb[i * 3 + ch] = v as u8;
-            }
-        }
-        out_frames.push(RgbImage {
-            width,
-            height,
-            data: out_rgb,
         });
+        out_frames.push(RgbImage { width, height, data });
+        req.progress(ti + 1, sources.len(), "");
     }
 
     Ok(out_frames)

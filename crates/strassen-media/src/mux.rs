@@ -1646,6 +1646,106 @@ impl Mp4StreamWriter {
     }
 }
 
+/// Mux a video-only MP4 (`video_mp4_path`, stream-copied via `-c:v copy`) with the original audio
+/// track of `source_media_path` trimmed to `[start_s, start_s + duration_s)`.
+///
+/// Returns `Ok(false)` without creating `output_path` when `source_media_path` has no audio
+/// stream (silent source stays video-only) or `start_s` starts at/past the source duration.
+/// Never passes `-shortest`, so a shorter source audio track never truncates the generated video.
+/// When `lossless_audio` is true (intermediate before `splice_video`), normalizes to stereo `s32p`
+/// ALAC so non-standard channel layouts (e.g. `5.1(side)`, `2.1`, `quad`) never fail encoding.
+#[cfg(feature = "ffmpeg")]
+pub fn mux_video_with_source_audio(
+    video_mp4_path: &Path,
+    source_media_path: &Path,
+    output_path: &Path,
+    start_s: f64,
+    duration_s: f64,
+    lossless_audio: bool,
+    metadata: &BTreeMap<String, String>,
+) -> Result<bool> {
+    validate_local_path_no_nul(video_mp4_path)?;
+    validate_local_path_no_nul(source_media_path)?;
+    validate_local_path_no_nul(output_path)?;
+    reject_if_symlink(video_mp4_path)?;
+    reject_if_symlink(source_media_path)?;
+    reject_if_symlink(output_path)?;
+    let output_key = comparable_path_key(output_path)?;
+    if output_key == comparable_path_key(video_mp4_path)?
+        || output_key == comparable_path_key(source_media_path)?
+    {
+        return Err(MediaError::Config(format!(
+            "{} cannot overwrite its own input during source-audio mux",
+            output_path.display()
+        )));
+    }
+
+    let probe = Mp4Reader::probe(source_media_path)?;
+    if !probe.has_audio {
+        return Ok(false);
+    }
+    let clean_start = if start_s.is_finite() && start_s > 0.0 { start_s } else { 0.0 };
+    if probe.duration_secs.is_some_and(|d| d.is_finite() && clean_start >= d) {
+        return Ok(false);
+    }
+
+    let vid_in_args = ffmpeg_input_args(video_mp4_path, false, true)?;
+    let src_in_args = ffmpeg_input_args(source_media_path, false, true)?;
+    let out_arg = ffmpeg_file_arg(output_path)?;
+    let seek_s = clean_start + probe.picture_from_s.max(0.0);
+
+    let mut audio_filters: Vec<String> = Vec::with_capacity(3);
+    audio_filters.push("asetpts=PTS-STARTPTS".to_owned());
+    if duration_s.is_finite() && duration_s > 0.0 {
+        audio_filters.push(format!("atrim=end={duration_s:.6}"));
+    }
+    if lossless_audio {
+        audio_filters.push("aformat=sample_fmts=s32p:channel_layouts=stereo".to_owned());
+    }
+    let af = audio_filters.join(",");
+
+    let mut mux = Command::new("ffmpeg");
+    mux.args(["-y", "-loglevel", "error", "-nostdin"])
+        .args(vid_in_args);
+    if seek_s > 0.0 {
+        mux.args(["-ss", &format!("{seek_s:.6}")]);
+    }
+    mux.args(src_in_args).args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "copy",
+        "-af",
+        &af,
+    ]);
+    if lossless_audio {
+        mux.args(["-c:a", "alac"]);
+    } else {
+        mux.args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    mux.args(["-movflags", "+faststart+use_metadata_tags"]);
+    for (k, v) in metadata {
+        mux.args(["-metadata", &format!("{k}={v}")]);
+    }
+    mux.arg(&out_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let out = mux.output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(MediaError::Runtime(format!(
+            "ffmpeg source-audio mux failed ({}): {}",
+            out.status,
+            stderr.trim()
+        )));
+    }
+    Ok(true)
+}
+
 #[cfg(feature = "ffmpeg")]
 impl Drop for Mp4StreamWriter {
     fn drop(&mut self) {

@@ -32,5 +32,5 @@ Stay **strictly grounded** in what is visible in the attached media plus only th
 2. `summary:` — one concise overview line prefixed with `[reference generation]` (or `[video editing]` when editing a plate with `role: "edit"`).
 3. `retention_analysis:` — state `fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` for each defined media label according to the user's intent (use `partially_preserved` when a subject/edit-plate adapts into motion or receives requested changes; group multiple photos of the same person together and never invent `attribute_transfer` between them). Preserve untouched elements only where the user did not ask to change them.
 4. `detailed_description:` — concise shot description starting with `[Shot 1] ...` faithfully carrying out the user's requested action/edit (with consistent visible skin tone on character swaps where exposed) without inventing unrequested motion, outfits, or extra subjects.
-5. `overall_soundscape:` — natural ambient/diegetic sound implied directly by the scene, or `N/A` if silence was requested or none is implied.
-6. `non_diegetic_music:` — music only if the user asked for music; otherwise `N/A`.
+5. `overall_soundscape:` — `N/A` when editing a video plate with original audio preserved, when the clip is silent, or when no sound is implied; otherwise natural ambient/diegetic sound implied directly by the scene. Never invent unrequested speech or lip-syncing.
+6. `non_diegetic_music:` — music only if the user explicitly asked for music; otherwise `N/A`.
