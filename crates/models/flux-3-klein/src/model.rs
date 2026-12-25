@@ -508,7 +508,7 @@ mod tests {
             }
             let g = record_manifest_graph(&cfg, &r).unwrap();
             let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
-            for plan in &ladder.plans {
+            for plan in ladder.plans().unwrap() {
                 bind_cuda_plan(&g, plan).unwrap();
             }
         }
@@ -532,7 +532,7 @@ mod tests {
         let streamed = [[1024, 512, 0], [4096, 512, 0], [1024, 512, 1024], [4096, 512, 1024]].map(|tokens| {
             let g = record_graph(&cfg, &r, tokens).unwrap();
             let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
-            ladder.plans[0].segment_opts.iter().map(|s| s.plan.segmented_broadcast.len()).sum::<usize>()
+            ladder.primary().unwrap().segment_opts.iter().map(|s| s.plan.segmented_broadcast.len()).sum::<usize>()
         });
         assert_eq!(streamed, [3; 4]);
     }

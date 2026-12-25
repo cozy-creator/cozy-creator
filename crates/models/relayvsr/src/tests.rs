@@ -142,8 +142,7 @@ fn sm89_and_sm120_plan_and_bind_covers_wan_and_flash_na3d_and_bicubic() {
     for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
         let ladder = compile_plan_ladder_prepared(&g, target, &budget, |_, _| Ok(4 << 20))
             .unwrap_or_else(|e| panic!("plan RelayVSR NA3D + bicubic graph on {target}: {e}"));
-        assert!(!ladder.plans.is_empty());
-        for plan in &ladder.plans {
+        for plan in ladder.plans().unwrap() {
             assert!(plan.arena.kernel_choices.iter().all(|c| c.capture_safe));
             bind_cuda_plan(&g, plan)
                 .unwrap_or_else(|e| panic!("bind RelayVSR NA3D + bicubic graph on {target}: {e}"));
