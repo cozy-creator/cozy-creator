@@ -52,6 +52,9 @@ pub const COMMIT: &str = env!("COZY_COMMIT");
 /// This cozy's version (`build.rs`): a release (`0.25.0`), the open RC's dev version with its commit
 /// (`0.29.0-dev+g1a2b3c4d`), or a monotonic SemVer RC prerelease (`0.29.0-rc.18+g1a2b3c4d`).
 pub const VERSION: &str = env!("COZY_VERSION");
+/// The release this cozy is, or a dev build was built from ([`VERSION`] without its commit: `0.25.0`, `0.29.0-dev`, `0.29.0-rc.18`):
+/// what a release can fetch, and the release of every built-in package.
+pub const RELEASE: &str = env!("COZY_RELEASE");
 
 #[cfg(test)]
 mod commit_tests {

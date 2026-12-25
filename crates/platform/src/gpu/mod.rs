@@ -11,8 +11,8 @@ pub use cuda::{open as open_cuda, probe_cudnn_version};
 pub use faults::{Fault, unwatched_gpus, watch_faults};
 pub use monitor::{
     DeviceSnapshot, after_each_sample, cached_display_active, cached_gauge, cached_reading, cached_utilization,
-    is_monitored, monitor_has_nvml, nvml_in_flight_since_ms, nvml_last_ok_ms, nvml_wedge_age_ms,
-    start_monitor,
+    first_pass_pending, is_monitored, monitor_has_nvml, nvml_in_flight_since_ms, nvml_last_ok_ms, nvml_wedge_age_ms,
+    reading_asked, start_monitor,
 };
 
 use crate::{Error, Result};
@@ -280,6 +280,8 @@ pub struct Device {
 pub struct Reading {
     pub total: u64,
     pub free: u64,
+    /// What every program holds, without the driver's reserve.
+    pub used: u64,
     /// A desktop is initialized on it.
     pub display: bool,
     /// Device bytes the driver charges each process (pid -> bytes), compute and graphics (a
@@ -321,7 +323,10 @@ impl Device {
             .nvml
             .device_by_index(self.index)
             .map_err(failed("open device"))?;
-        let (total, free) = memory(device.memory_info())?;
+        let info = device.memory_info();
+        let used = info.as_ref().ok().map(|info| info.used);
+        let (total, free) = memory(info)?;
+        let used = used.unwrap_or(total.saturating_sub(free));
         let charged = |rows: Vec<ProcessInfo>| -> Option<Vec<(u32, u64)>> {
             rows.into_iter()
                 .map(|row| match row.used_gpu_memory {
@@ -353,6 +358,7 @@ impl Device {
         Ok(Reading {
             total,
             free,
+            used,
             display: device.is_display_active().unwrap_or(false),
             processes,
         })

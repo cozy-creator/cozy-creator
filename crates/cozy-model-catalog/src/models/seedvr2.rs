@@ -101,9 +101,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/seedvr2",
     aliases: &["_/seedvr2-7b", "_/seed-vr2"],
-    release: "0.2.0",
-    revision: 1,
-    updated_at: "2026-12-24T00:00:00Z",
     title: "SeedVR2 7B",
     summary: "SeedVR2 7B one-step diffusion restoration and upscaling for videos and images",
     runtime: RuntimeKind::Strassen,

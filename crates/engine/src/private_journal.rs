@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::project_objects::failed;
 use api::machine::LocalPrivateStorage;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -27,9 +28,6 @@ fn invalid() -> io::Error {
 }
 fn lost() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "private journal payload is missing: lost with the power, or its earlier file couldn't be read")
-}
-fn failed(error: rusqlite::Error) -> io::Error {
-    crate::journal::said_of("private journal", &crate::journal::db_error(error))
 }
 
 fn reference(value: &[u8]) -> io::Result<Option<Reference>> {

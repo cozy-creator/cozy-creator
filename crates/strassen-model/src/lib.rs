@@ -217,9 +217,6 @@ mod tests {
     const DUMMY_SPEC: ModelSpec = ModelSpec {
         id: "_/dummy-standalone",
         aliases: &["dummy-standalone"],
-        release: "0.30.0",
-        revision: 1,
-        updated_at: "2026-12-22",
         title: "Dummy Standalone Entrypoint Package",
         summary: "Proves #[entrypoint] + EntrypointPackage executes with ZERO cozy-runtime dependency",
         runtime: RuntimeKind::Strassen,

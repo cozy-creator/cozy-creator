@@ -56,9 +56,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/qwen4",
     aliases: &["_/qwen-4"],
-    release: "0.1.0",
-    revision: 2,
-    updated_at: "2026-12-18T00:00:00Z",
     title: "Qwen4",
     summary: "Qwen4: questions and conversations about text, images and videos with Qwen4-35B-A3B",
     runtime: RuntimeKind::NativeLlm,
