@@ -259,6 +259,11 @@ target_compile_options(sk_exact PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relax
 # 2. sk_cudnn: NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (host C++20, zero DT_NEEDED libcudnn/libnvrtc)
 add_library(sk_cudnn OBJECT "${CSRC_DIR}/shims/cudnn_fe.cpp" "${CSRC_DIR}/shims/cudnn_dlopen_trampoline.cpp")
 sk_apply_common(sk_cudnn 20 FALSE)
+# A compiled plan on disk is only read again by the graph code that made it.
+file(SHA256 "${CSRC_DIR}/shims/cudnn_fe.cpp" _cudnn_graphs)
+string(SUBSTRING "${_cudnn_graphs}" 0 16 _cudnn_graphs)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CSRC_DIR}/shims/cudnn_fe.cpp")
+target_compile_definitions(sk_cudnn PRIVATE STRASSEN_CUDNN_GRAPHS="${_cudnn_graphs}")
 target_include_directories(sk_cudnn PRIVATE "${CSRC_DIR}/shims" "${CUDNN_FRONTEND_DIR}/include")
 if(CUDNN_INCLUDE_DIR)
     target_include_directories(sk_cudnn PRIVATE "${CUDNN_INCLUDE_DIR}")

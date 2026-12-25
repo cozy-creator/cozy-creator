@@ -394,7 +394,7 @@ std::string disk_plan_filename(GlobalState& g, const char* kind, Key k) {
         std::lock_guard<std::mutex> lk(g.mu); auto& ds = g.devices[k.device]; ds.cc_major = maj; ds.cc_minor = min; ds.cc_queried = true;
     }
     k.device = 0; char buf[160];
-    std::snprintf(buf, sizeof(buf), "cudnn_plan_v1_sm%d%d_cudnn%zu_%s_%016llx%016llx.ubjson", maj, min, strassen_cudnn_loader::loaded_version(), kind,
+    std::snprintf(buf, sizeof(buf), "cudnn_plan_" STRASSEN_CUDNN_GRAPHS "_fe%d_sm%d%d_cudnn%zu_%s_%016llx%016llx.ubjson", CUDNN_FRONTEND_VERSION, maj, min, strassen_cudnn_loader::loaded_version(), kind,
                   static_cast<unsigned long long>(fnv1a_hash_seeded(&k, sizeof(Key), 0xcbf29ce484222325ULL)),
                   static_cast<unsigned long long>(fnv1a_hash_seeded(&k, sizeof(Key), 0xaf63dc4c8601ec8cULL)));
     return buf;
