@@ -4053,9 +4053,18 @@ async fn retry(
     };
     // One that ended before its prompt was rewritten has that done now.
     let prompt = api.calcifer.prompt(&row).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
-    let rewriter = prompt.unwritten.map(|unwritten| unwritten.rewriting.mode.to_string());
+    let mut retry_input = asked.input;
+    let rewriter = prompt.unwritten.map(|unwritten| {
+        if unwritten.has_explicit_field("edit_frame.preserve_interior")
+            && let Some(serde_json::Value::Object(ef)) = retry_input.get_mut("edit_frame")
+        {
+            ef.entry("preserve_interior".to_owned())
+                .or_insert(serde_json::Value::Bool(false));
+        }
+        unwritten.rewriting.mode.to_string()
+    });
     // Its input as it was bound: what its words named is in it already.
-    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
+    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(retry_input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
     vault::project_reply(&api, Some(&id), async {
         let submitted = crate::runs::request_again(&api, &key, ask, prompt.asked).await.map_err(Refusal)?;
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
@@ -7125,13 +7134,25 @@ impl Walk {
                                     && !ep.is_empty()
                                     && ep.basis.as_deref() == standing.basis.as_deref()
                                     && ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ep.inferred_params.keys().all(|k| !explicit_fields.contains(k))
+                                    && ep.inferred_params.keys().all(|k| {
+                                        !::api::param_inference::is_param_locked(
+                                            &callable,
+                                            k,
+                                            &explicit_fields,
+                                        )
+                                    })
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
                                 ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ep.inferred_params.keys().all(|k| !explicit_fields.contains(k))
+                                    && ep.inferred_params.keys().all(|k| {
+                                        !::api::param_inference::is_param_locked(
+                                            &callable,
+                                            k,
+                                            &explicit_fields,
+                                        )
+                                    })
                             })
                     };
                     if let Some(ep) = cached_ep {

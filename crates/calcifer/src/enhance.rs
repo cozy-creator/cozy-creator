@@ -1166,9 +1166,11 @@ pub(crate) fn apply_inferred_params_to_payload(
     allowed_specs: &[InferableParamSpec],
     explicit_fields: &BTreeSet<String>,
 ) -> BTreeMap<String, Value> {
+    let has_edit_frame = explicit_fields.contains("edit_frame")
+        || payload.get("edit_frame").is_some_and(|v| !v.is_null());
     let mut applied = BTreeMap::new();
     for (key, raw_val) in inferred {
-        if explicit_fields.contains(key) {
+        if explicit_fields.contains(key) || (key == "aspect_ratio" && has_edit_frame) {
             continue;
         }
         let Some(spec) = allowed_specs.iter().find(|s| s.name == *key) else {
@@ -1964,9 +1966,12 @@ mod tests {
                 ty: "bool".into(),
                 choices: vec![],
                 min: None,
+                min_exclusive: false,
                 max: None,
+                max_exclusive: false,
                 min_ratio: None,
                 max_ratio: None,
+                allowed_ratios: vec![],
                 default: Some(json!(false)),
             },
         ];

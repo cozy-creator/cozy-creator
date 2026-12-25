@@ -561,6 +561,12 @@ impl<'a> Binder<'a> {
         if !field.is_inferable() {
             return None;
         }
+        // Never override an explicit `edit_frame`'s geometry with an inferred `aspect_ratio`.
+        if field.name == "aspect_ratio"
+            && self.call.fields.get(EDIT_FRAME_FIELD).is_some_and(|v| !v.is_null())
+        {
+            return None;
+        }
         if self.call.fields.get(&field.name).is_some_and(|v| !v.is_null()) {
             return None;
         }
@@ -5956,11 +5962,11 @@ mod tests {
         assert_eq!(bound_locked.payload["aspect_ratio"], json!("1:1"));
         assert!(bound_locked.inferred_params.is_empty());
 
-        // 3. Outpainting `edit_frame` without explicit `preserve_interior` applies inferred `true`;
-        //    explicit `preserve_interior: false` strictly wins.
+        // 3. Outpainting `edit_frame` without explicit `aspect_ratio` or `preserve_interior`:
+        //    must apply inferred `preserve_interior: true` and must NEVER apply inferred `aspect_ratio`
+        //    over an explicit `edit_frame`.
         let outpaint_unset: Map<String, Value> = serde_json::from_value(json!({
             "prompt": "Extend <edit:src> into a wide valley",
-            "aspect_ratio": "2:1",
             "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
         }))
         .unwrap();
@@ -5982,6 +5988,7 @@ mod tests {
             enhanced: Some(&enhanced),
         })
         .unwrap();
+        assert!(!bound_outpaint.payload.contains_key("aspect_ratio"));
         assert_eq!(bound_outpaint.payload["edit_frame"]["preserve_interior"], json!(true));
         assert_eq!(
             bound_outpaint.inferred_params,

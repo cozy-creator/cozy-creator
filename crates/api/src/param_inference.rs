@@ -34,18 +34,27 @@ pub struct InferableParamSpec {
     /// Allowed discrete values for `"choice"` fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<Value>,
-    /// Optional inclusive lower bound for numeric fields.
+    /// Optional inclusive lower bound for numeric fields (or exclusive when `min_exclusive` is true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
-    /// Optional inclusive upper bound for numeric fields.
+    /// Whether `min` is a strict lower bound (`>` rather than `>=`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub min_exclusive: bool,
+    /// Optional inclusive upper bound for numeric fields (or exclusive when `max_exclusive` is true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+    /// Whether `max` is a strict upper bound (`<` rather than `<=`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub max_exclusive: bool,
     /// Optional minimum width/height ratio for `"aspect_ratio"` fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_ratio: Option<f64>,
     /// Optional maximum width/height ratio for `"aspect_ratio"` fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ratio: Option<f64>,
+    /// Optional explicit allowlist of aspect ratios (`extra.ratios.allowed`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ratios: Vec<String>,
     /// Optional default value when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
@@ -78,14 +87,29 @@ impl InferableParamSpec {
             .ge
             .or(field.constraints.gt)
             .or_else(|| field.extra.get("min").and_then(Value::as_f64));
+        let min_exclusive = field.constraints.ge.is_none() && field.constraints.gt.is_some();
         let max = field
             .constraints
             .le
             .or(field.constraints.lt)
             .or_else(|| field.extra.get("max").and_then(Value::as_f64));
+        let max_exclusive = field.constraints.le.is_none() && field.constraints.lt.is_some();
         let ratios = field.extra.get("ratios").and_then(Value::as_object);
         let min_ratio = ratios.and_then(|r| r.get("min")).and_then(Value::as_f64);
         let max_ratio = ratios.and_then(|r| r.get("max")).and_then(Value::as_f64);
+        let allowed_ratios = ratios
+            .and_then(|r| r.get("allowed"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let default = field.default.as_ref().filter(|v| !v.is_null()).cloned();
 
         Some(Self {
@@ -93,9 +117,12 @@ impl InferableParamSpec {
             ty: ty.to_owned(),
             choices,
             min,
+            min_exclusive,
             max,
+            max_exclusive,
             min_ratio,
             max_ratio,
+            allowed_ratios,
             default,
         })
     }
@@ -112,12 +139,26 @@ impl InferableParamSpec {
             meta.push(format!("choices: {}", vals.join(" | ")));
         }
         match (self.min, self.max) {
-            (Some(lo), Some(hi)) => meta.push(format!("range {lo}..={hi}")),
-            (Some(lo), None) => meta.push(format!(">={lo}")),
-            (None, Some(hi)) => meta.push(format!("<={hi}")),
+            (Some(lo), Some(hi)) => {
+                let lo_cmp = if self.min_exclusive { ">" } else { ">=" };
+                let hi_cmp = if self.max_exclusive { "<" } else { "<=" };
+                if !self.min_exclusive && !self.max_exclusive {
+                    meta.push(format!("range {lo}..={hi}"));
+                } else {
+                    meta.push(format!("{lo_cmp}{lo} and {hi_cmp}{hi}"));
+                }
+            }
+            (Some(lo), None) => {
+                meta.push(format!("{}{lo}", if self.min_exclusive { ">" } else { ">=" }));
+            }
+            (None, Some(hi)) => {
+                meta.push(format!("{}{hi}", if self.max_exclusive { "<" } else { "<=" }));
+            }
             (None, None) => {}
         }
-        if let (Some(lo), Some(hi)) = (self.min_ratio, self.max_ratio) {
+        if !self.allowed_ratios.is_empty() {
+            meta.push(format!("allowed: {}", self.allowed_ratios.join(" | ")));
+        } else if let (Some(lo), Some(hi)) = (self.min_ratio, self.max_ratio) {
             meta.push(format!("ratio {lo}..={hi}"));
         }
         if let Some(def) = &self.default {
@@ -174,11 +215,29 @@ fn edit_frame_has_outpaint(obj: &Map<String, Value>) -> bool {
     w > 0.0 && h > 0.0 && (x < -EPS || y < -EPS || x + w > 1.0 + EPS || y + h > 1.0 + EPS)
 }
 
+/// Returns `true` when `param_key` (canonical top-level name, declared alias, or dotted
+/// `"parent.child"`) is explicitly locked in `explicit_fields`.
+pub fn is_param_locked(
+    callable: &Callable,
+    param_key: &str,
+    explicit_fields: &BTreeSet<String>,
+) -> bool {
+    if explicit_fields.contains(param_key) {
+        return true;
+    }
+    if let Some(field) = callable.field(param_key) {
+        return field.aliases().any(|alias| explicit_fields.contains(alias));
+    }
+    false
+}
+
 /// Collect all declared `extra.inferable` parameters on `callable` that are NOT present in
 /// `explicit_fields`.
 ///
 /// - Top-level inferable fields are included only if neither their canonical name nor any declared
 ///   alias is in `explicit_fields`.
+/// - `aspect_ratio` is never offered when an explicit `edit_frame` is present (so inferred aspect
+///   ratios cannot override explicit `edit_frame` crop/outpaint geometry).
 /// - Nested struct inferable sub-fields (such as `edit_frame.preserve_interior`) are included only
 ///   when the parent struct is already present as a JSON object in `raw_inputs` (and for
 ///   `edit_frame`, actually outpaints outside `[0, 1]`) and the sub-field is not in
@@ -188,12 +247,15 @@ pub fn collect_inferable_params(
     raw_inputs: &Map<String, Value>,
     explicit_fields: &BTreeSet<String>,
 ) -> Vec<InferableParamSpec> {
+    let has_edit_frame = explicit_fields.contains("edit_frame")
+        || raw_inputs.get("edit_frame").is_some_and(|v| !v.is_null());
     let mut out = Vec::new();
     for field in &callable.request.fields {
         if field.is_inferable() {
-            let locked = explicit_fields.contains(&field.name)
-                || field.aliases().any(|alias| explicit_fields.contains(alias));
-            if !locked
+            if field.name == "aspect_ratio" && has_edit_frame {
+                continue;
+            }
+            if !is_param_locked(callable, &field.name, explicit_fields)
                 && let Some(spec) = InferableParamSpec::from_interface_field(&field.name, field)
             {
                 out.push(spec);
@@ -327,7 +389,13 @@ pub fn sanitize_param_value_with_policy(
             }
             match policy {
                 BoundsPolicy::Reject => {
-                    if spec.min.is_some_and(|lo| n < lo) || spec.max.is_some_and(|hi| n > hi) {
+                    let below = spec
+                        .min
+                        .is_some_and(|lo| if spec.min_exclusive { n <= lo } else { n < lo });
+                    let above = spec
+                        .max
+                        .is_some_and(|hi| if spec.max_exclusive { n >= hi } else { n > hi });
+                    if below || above {
                         return None;
                     }
                 }
@@ -340,7 +408,15 @@ pub fn sanitize_param_value_with_policy(
                     }
                 }
             }
-            Some(json!(n.round() as i64))
+            let rounded = n.round();
+            // `i64::MAX as f64` rounds up to 2^63 (9_223_372_036_854_775_808.0), so require strict `<`.
+            if !rounded.is_finite()
+                || rounded < (i64::MIN as f64)
+                || rounded >= 9_223_372_036_854_775_808.0
+            {
+                return None;
+            }
+            Some(json!(rounded as i64))
         }
         "float" => {
             let mut n = val.as_f64()?;
@@ -349,7 +425,13 @@ pub fn sanitize_param_value_with_policy(
             }
             match policy {
                 BoundsPolicy::Reject => {
-                    if spec.min.is_some_and(|lo| n < lo) || spec.max.is_some_and(|hi| n > hi) {
+                    let below = spec
+                        .min
+                        .is_some_and(|lo| if spec.min_exclusive { n <= lo } else { n < lo });
+                    let above = spec
+                        .max
+                        .is_some_and(|hi| if spec.max_exclusive { n >= hi } else { n > hi });
+                    if below || above {
                         return None;
                     }
                 }
@@ -368,6 +450,13 @@ pub fn sanitize_param_value_with_policy(
         "aspect_ratio" => {
             let s = val.as_str()?.trim();
             let ratio = parse_aspect_ratio(s)?;
+            if !spec.allowed_ratios.is_empty() {
+                let matched = spec
+                    .allowed_ratios
+                    .iter()
+                    .find(|allowed| allowed.trim() == s)?;
+                return Some(Value::String(matched.trim().to_owned()));
+            }
             if spec.min_ratio.is_some_and(|lo| ratio < lo)
                 || spec.max_ratio.is_some_and(|hi| ratio > hi)
             {
@@ -380,7 +469,7 @@ pub fn sanitize_param_value_with_policy(
                 return Some(val.clone());
             }
             if spec.choices.is_empty() {
-                return Some(val.clone());
+                return None;
             }
             if let Some(exact) = spec.choices.iter().find(|opt| *opt == val) {
                 return Some(exact.clone());
@@ -466,9 +555,12 @@ pub fn sanitize_tool_param_value(
             .and_then(|f| f.options.clone())
             .unwrap_or_default(),
         min: full_field.and_then(|f| f.min),
+        min_exclusive: false,
         max: full_field.and_then(|f| f.max),
+        max_exclusive: false,
         min_ratio: None,
         max_ratio: None,
+        allowed_ratios: Vec::new(),
         default: None,
     };
     let allow_open_choices = full_field.is_some_and(|f| f.presets)
@@ -487,9 +579,12 @@ mod tests {
             ty: "float".into(),
             choices: vec![],
             min: Some(5.0),
+            min_exclusive: false,
             max: Some(15.0),
+            max_exclusive: false,
             min_ratio: None,
             max_ratio: None,
+            allowed_ratios: vec![],
             default: Some(json!(5.0)),
         };
         assert_eq!(sanitize_param_value(&json!(10), &dur_spec), Some(json!(10.0)));
@@ -499,6 +594,36 @@ mod tests {
         assert_eq!(sanitize_param_value(&json!(15.1), &dur_spec), None);
         assert_eq!(sanitize_param_value(&json!(999), &dur_spec), None);
         assert_eq!(sanitize_param_value(&json!("10"), &dur_spec), None);
+
+        // Strict exclusive bounds (`gt` / `lt`) reject boundary equality.
+        let strict_gt_spec = InferableParamSpec {
+            min: Some(0.0),
+            min_exclusive: true,
+            max: Some(16.0),
+            max_exclusive: true,
+            ..dur_spec.clone()
+        };
+        assert_eq!(sanitize_param_value(&json!(0.0), &strict_gt_spec), None);
+        assert_eq!(sanitize_param_value(&json!(16.0), &strict_gt_spec), None);
+        assert_eq!(sanitize_param_value(&json!(4.0), &strict_gt_spec), Some(json!(4.0)));
+
+        // Out-of-i64-range float rejected on `"int"` instead of saturating.
+        let int_spec = InferableParamSpec {
+            name: "count".into(),
+            ty: "int".into(),
+            choices: vec![],
+            min: None,
+            min_exclusive: false,
+            max: None,
+            max_exclusive: false,
+            min_ratio: None,
+            max_ratio: None,
+            allowed_ratios: vec![],
+            default: None,
+        };
+        assert_eq!(sanitize_param_value(&json!(1e30), &int_spec), None);
+        assert_eq!(sanitize_param_value(&json!(-1e30), &int_spec), None);
+        assert_eq!(sanitize_param_value(&json!(42), &int_spec), Some(json!(42)));
 
         let edit_spec = InferableParamSpec {
             name: "edit".into(),
@@ -511,9 +636,12 @@ mod tests {
                 json!("vfx_edit"),
             ],
             min: None,
+            min_exclusive: false,
             max: None,
+            max_exclusive: false,
             min_ratio: None,
             max_ratio: None,
+            allowed_ratios: vec![],
             default: Some(json!("vfx_edit")),
         };
         assert_eq!(
@@ -527,14 +655,24 @@ mod tests {
         assert_eq!(sanitize_param_value(&json!("invented_mode"), &edit_spec), None);
         assert_eq!(sanitize_param_value(&json!(42), &edit_spec), None);
 
+        // Closed `"choice"` with empty choices must reject arbitrary values.
+        let empty_choice_spec = InferableParamSpec {
+            choices: vec![],
+            ..edit_spec.clone()
+        };
+        assert_eq!(sanitize_param_value(&json!("anything"), &empty_choice_spec), None);
+
         let ar_spec = InferableParamSpec {
             name: "aspect_ratio".into(),
             ty: "aspect_ratio".into(),
             choices: vec![],
             min: None,
+            min_exclusive: false,
             max: None,
+            max_exclusive: false,
             min_ratio: Some(0.0625),
             max_ratio: Some(16.0),
+            allowed_ratios: vec![],
             default: None,
         };
         assert_eq!(sanitize_param_value(&json!("16:9"), &ar_spec), Some(json!("16:9")));
@@ -544,14 +682,25 @@ mod tests {
         assert_eq!(sanitize_param_value(&json!("100:1"), &ar_spec), None);
         assert_eq!(sanitize_param_value(&json!("wide"), &ar_spec), None);
 
+        // Explicit `allowed_ratios` enforces allowlist membership.
+        let allowed_ar_spec = InferableParamSpec {
+            allowed_ratios: vec!["1:1".into(), "16:9".into(), "9:16".into()],
+            ..ar_spec.clone()
+        };
+        assert_eq!(sanitize_param_value(&json!("16:9"), &allowed_ar_spec), Some(json!("16:9")));
+        assert_eq!(sanitize_param_value(&json!("4:3"), &allowed_ar_spec), None);
+
         let bool_spec = InferableParamSpec {
             name: "edit_frame.preserve_interior".into(),
             ty: "bool".into(),
             choices: vec![],
             min: None,
+            min_exclusive: false,
             max: None,
+            max_exclusive: false,
             min_ratio: None,
             max_ratio: None,
+            allowed_ratios: vec![],
             default: Some(json!(false)),
         };
         assert_eq!(sanitize_param_value(&json!(true), &bool_spec), Some(json!(true)));
@@ -600,10 +749,11 @@ mod tests {
         let specs_locked = collect_inferable_params(qwen_image, &raw_locked, &explicit_locked);
         assert!(specs_locked.is_empty());
 
-        // 3. Outpainting edit_frame without explicit preserve_interior -> offers edit_frame.preserve_interior.
+        // 3. Outpainting edit_frame without explicit aspect_ratio or preserve_interior:
+        //    must offer ONLY `edit_frame.preserve_interior` (NOT `aspect_ratio`, because
+        //    `edit_frame` owns the explicit framing geometry).
         let raw_outpaint = Map::from_iter([
             ("prompt".into(), json!("extend the sky")),
-            ("aspect_ratio".into(), json!("16:9")),
             (
                 "edit_frame".into(),
                 json!({"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0}),
@@ -618,7 +768,6 @@ mod tests {
         // 4. Outpainting edit_frame WITH explicit preserve_interior: false -> user-locked!
         let raw_locked_pi = Map::from_iter([
             ("prompt".into(), json!("extend the sky")),
-            ("aspect_ratio".into(), json!("16:9")),
             (
                 "edit_frame".into(),
                 json!({"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0, "preserve_interior": false}),
@@ -630,10 +779,9 @@ mod tests {
             collect_inferable_params(qwen_image, &raw_locked_pi, &explicit_locked_pi).is_empty()
         );
 
-        // 5. Pure crop edit_frame (no outpaint) -> does NOT offer preserve_interior.
+        // 5. Pure crop edit_frame (no outpaint) -> suppresses BOTH `aspect_ratio` and `preserve_interior`.
         let raw_crop = Map::from_iter([
             ("prompt".into(), json!("zoom in")),
-            ("aspect_ratio".into(), json!("1:1")),
             (
                 "edit_frame".into(),
                 json!({"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}),

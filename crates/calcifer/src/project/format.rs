@@ -1098,6 +1098,12 @@ impl Doc {
         if let Some(ef) = written.get("edit_frame").filter(|v| !v.is_null()) {
             payload.insert("edit_frame".to_owned(), ef.clone());
         }
+        if let Some(dur) = written.get("duration_s").filter(|v| !v.is_null()) {
+            payload.insert("duration_s".to_owned(), dur.clone());
+        }
+        if let Some(dur) = written.get("duration").filter(|v| !v.is_null()) {
+            payload.insert("duration".to_owned(), dur.clone());
+        }
         if let Some(tool) = asset.tool.as_deref().filter(|s| !s.trim().is_empty()) {
             payload.insert("tool".to_owned(), json!(tool));
         }

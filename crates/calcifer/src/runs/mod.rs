@@ -1061,6 +1061,12 @@ pub(crate) struct Unwritten {
 }
 
 impl Unwritten {
+    /// Whether `field` (canonical top-level name or dotted `"parent.child"`) was explicitly set
+    /// by the user before binding/normalization.
+    pub(crate) fn has_explicit_field(&self, field: &str) -> bool {
+        self.explicit_fields.contains(field)
+    }
+
     /// What `run` is sent with once its prompt is `words` and its inferred parameters are
     /// `inferred_params`, along with the typed prompt words and exact applied inferred parameters.
     pub(crate) fn payload(

@@ -4,7 +4,7 @@ use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, 
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
-    QUANTIZE_SOURCE_SLOTS, QuantizeInput, weights_output,
+    QUANTIZE_SOURCE_SLOTS, QuantizeInput, RATIO_16_EXTRA_JSON, weights_output,
 };
 
 const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}";
@@ -14,7 +14,7 @@ const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"label
 pub struct GenerateInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = QWEN2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(inferable)]
+    #[cozy(inferable, extra_json = RATIO_16_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
     pub megapixels: f64,
@@ -28,7 +28,7 @@ pub struct GenerateInput {
 pub struct GenerateTurboInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = QWEN2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(inferable)]
+    #[cozy(inferable, extra_json = RATIO_16_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
     pub megapixels: f64,
