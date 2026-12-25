@@ -1480,20 +1480,21 @@ impl Mp4StreamWriter {
                 }
             }
         }
-        if let Some(mut child) = self.video_child.take() {
-            let status = child.wait()?;
-            let stderr_bytes = self
-                .stderr_thread
-                .take()
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            if !status.success() {
-                let stderr = String::from_utf8_lossy(&stderr_bytes);
-                return Err(MediaError::Runtime(format!(
-                    "ffmpeg video encode failed ({status}): {}",
-                    stderr.trim()
-                )));
-            }
+        let Some(mut child) = self.video_child.take() else {
+            return Err(MediaError::Runtime("ffmpeg has already ended".into()));
+        };
+        let status = child.wait()?;
+        let stderr_bytes = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg video encode failed ({status}): {}",
+                stderr.trim()
+            )));
         }
         deferred_broken_pipe.map_or(Ok(()), |err| Err(err.into()))
     }
@@ -2668,7 +2669,7 @@ mod tests {
         let mut bw = Mp4StreamWriter::start(Mp4StreamWriterConfig::all_intra(dir.path().join("bad_preset.mp4"), w, h).with_preset("nonexistent_preset_ev025"), Some((&audio, &audio))).unwrap();
         let said = (0..100_000).find_map(|_| bw.push_rgb8_chunk_owned(vec![32u8; 2 * frame_bytes], 2).err()).expect("ffmpeg refuses the preset").to_string();
         assert!(said.contains("preset"), "{said}");
-        drop(bw);
+        assert!(bw.finish().is_err(), "a video ffmpeg gave up isn't finished");
         assert!(!sound_left(), "a failed one too");
 
         // 5. Hardened video frame sampling: scale, even temporal_patch=2 alignment, timestamps, cancel.
