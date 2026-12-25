@@ -2686,9 +2686,7 @@ fn populate_bound_slots_and_tokenizers(
         tokenizers.entry(tok_key).or_default().push(Arc::clone(tok));
     }
     for (tok_key, in_order) in tokenizers {
-        load_weights.insert_lazy_resource(tok_key.clone(), move || {
-            in_order.iter().find_map(|tok| (***tok).clone())
-        });
+        load_weights.insert_resource(tok_key.clone(), Arc::new(in_order));
     }
 }
 
@@ -3889,11 +3887,13 @@ mod tests {
         let te_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["te_second"]));
         let comp_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["comp_second"]));
 
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let lazy = |tok: Option<&Arc<Tokenizer>>| {
-            let tok = tok.cloned();
-            Arc::new(strassen_model::LazyResource::new(
-                Box::new(move || tok) as Box<dyn FnOnce() -> _ + Send>
-            ))
+            let (tok, reads) = (tok.cloned(), Arc::clone(&reads));
+            Arc::new(strassen_model::LazyResource::new(move || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tok.clone()
+            }))
         };
         let comp_toks = BTreeMap::from([
             ("tokenizer".to_owned(), lazy(Some(&comp_tok))),
@@ -3945,10 +3945,8 @@ mod tests {
 
         let mut load_weights = strassen_model::WeightSlots::new();
         populate_bound_slots_and_tokenizers(&mut load_weights, &bind, &ck);
-        assert!(
-            std::sync::LazyLock::get(&*primary_toks["tokenizer"]).is_none(),
-            "a tokenizer is read only once a model asks for it"
-        );
+        let read = || reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(read(), 0, "a tokenizer is read once a model asks for it");
 
         // Pass 2 must NOT re-inject explicitly unbound `vae_encoder`, while keeping bound `audio_vae`.
         assert!(
@@ -3975,6 +3973,12 @@ mod tests {
         assert!(
             Arc::ptr_eq(&selected_tok2, &te_tok2),
             "SlotRole::TextEncoder tokenizer_2 must beat lexicographically earlier Companion slot"
+        );
+        load_weights.resource::<Tokenizer>("tokenizer_2");
+        assert_eq!(
+            read(),
+            4,
+            "one that's read is kept, a slot that had none is asked again"
         );
     }
 }

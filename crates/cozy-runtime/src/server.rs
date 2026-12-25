@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub use executor_api::{
@@ -431,7 +431,7 @@ impl LoadedConstruction {
         self.slots
             .values()
             .filter_map(|s| {
-                let tok = (***s.tokenizers.get("tokenizer")?).clone()?;
+                let tok = s.tokenizers.get("tokenizer")?.get()?;
                 Some((s.role.tokenizer_priority(), s.slot_name.as_str(), tok))
             })
             .min_by_key(|(prio, name, _)| (*prio, *name))
@@ -3292,10 +3292,15 @@ impl ExecutorSession {
                     ("tokenizer", load_tokenizer_from_checkpoint),
                     ("tokenizer_2", load_second_tokenizer_from_checkpoint),
                 ];
+                // All they read of it; the whole can hold a LoRA's graph.
+                let from = Arc::new(executor_api::Binding {
+                    components: binding.components.clone(),
+                    snapshot: binding.snapshot.clone(),
+                    ..Default::default()
+                });
                 for (key, read) in reads {
-                    let (ck, binding) = (Arc::clone(&ck), (*binding).clone());
-                    let tokenizer: LazyResource<Tokenizer> =
-                        LazyLock::new(Box::new(move || read(&ck, &binding).map(Arc::new)));
+                    let (ck, from) = (Arc::clone(&ck), Arc::clone(&from));
+                    let tokenizer = LazyResource::new(move || read(&ck, &from).map(Arc::new));
                     slot_tokenizers.insert(key.to_owned(), Arc::new(tokenizer));
                 }
             }
@@ -11371,17 +11376,15 @@ fn load_tokenizer_from_checkpoint(
                     continue;
                 }
                 match checkpoint.asset(&comp.name, asset_name) {
-                    Ok(bytes) => {
-                        if let Ok(tok) = Tokenizer::from_json_bytes(&bytes) {
-                            return Some(tok);
+                    Ok(bytes) => match Tokenizer::from_json_bytes(&bytes) {
+                        Ok(tok) => return Some(tok),
+                        Err(e) => {
+                            tracing::warn!(component = %comp.name, asset = %asset_name, "tokenizer refused: {e}")
                         }
-                    }
+                    },
                     Err(err) => {
                         let detail = strassen::internal::weights::describe_checkpoint_asset_error(
-                            checkpoint,
-                            &comp.name,
-                            asset_name,
-                            err,
+                            checkpoint, &comp.name, asset_name, err,
                         );
                         tracing::warn!(
                             component = %comp.name,
@@ -11425,18 +11428,17 @@ fn load_second_tokenizer_from_checkpoint(
                         continue;
                     }
                     match checkpoint.asset(&comp.name, asset_name) {
-                        Ok(bytes) => {
-                            if let Ok(tok) = Tokenizer::from_json_bytes(&bytes) {
-                                return Some(tok);
+                        Ok(bytes) => match Tokenizer::from_json_bytes(&bytes) {
+                            Ok(tok) => return Some(tok),
+                            Err(e) => {
+                                tracing::warn!(component = %comp.name, asset = %asset_name, "tokenizer refused: {e}")
                             }
-                        }
+                        },
                         Err(err) => {
-                            let detail = strassen::internal::weights::describe_checkpoint_asset_error(
-                                checkpoint,
-                                &comp.name,
-                                asset_name,
-                                err,
-                            );
+                            let detail =
+                                strassen::internal::weights::describe_checkpoint_asset_error(
+                                    checkpoint, &comp.name, asset_name, err,
+                                );
                             tracing::warn!(
                                 component = %comp.name,
                                 asset = %asset_name,

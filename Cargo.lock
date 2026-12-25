@@ -4163,6 +4163,7 @@ dependencies = [
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
+ "tracing",
  "varena",
 ]
 

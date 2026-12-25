@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tensorfs::store::Checkpoint;
 
@@ -97,8 +97,28 @@ impl std::fmt::Debug for BoundWeightSlot {
     }
 }
 
-/// A shared resource that is made when it's first asked for.
-pub type LazyResource<T> = LazyLock<Option<Arc<T>>, Box<dyn FnOnce() -> Option<Arc<T>> + Send>>;
+/// A shared resource that is made when it's first asked for. If that fails, the next to ask tries again.
+pub struct LazyResource<T> {
+    made: Mutex<Option<Arc<T>>>,
+    make: Box<dyn Fn() -> Option<Arc<T>> + Send + Sync>,
+}
+
+impl<T> LazyResource<T> {
+    pub fn new(make: impl Fn() -> Option<Arc<T>> + Send + Sync + 'static) -> Self {
+        Self {
+            made: Mutex::new(None),
+            make: Box::new(make),
+        }
+    }
+
+    pub fn get(&self) -> Option<Arc<T>> {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if made.is_none() {
+            *made = (self.make)();
+        }
+        made.clone()
+    }
+}
 
 /// Named collection of bound weight slots, TensorFS checkpoints, and host-shared sub-model
 /// resources (such as a pooled shared VAE) available to a [`crate::ModelPlugin`].
@@ -203,23 +223,14 @@ impl WeightSlots {
         self
     }
 
-    /// Attach a resource that [`Self::resource`] makes when it's first asked for.
-    pub fn insert_lazy_resource<T: Any + Send + Sync + 'static>(
-        &mut self,
-        key: impl Into<String>,
-        make: impl FnOnce() -> Option<Arc<T>> + Send + 'static,
-    ) -> &mut Self {
-        let resource: LazyResource<T> = LazyLock::new(Box::new(make));
-        self.insert_resource(key, Arc::new(resource))
-    }
-
-    /// Look up a typed shared resource previously registered under `key`.
+    /// Look up a typed shared resource previously registered under `key`: a `T`, or the first of a
+    /// `Vec<Arc<LazyResource<T>>>` that can be made.
     pub fn resource<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
         match Arc::clone(self.resources.get(key)?).downcast::<T>() {
             Ok(resource) => Some(resource),
             Err(other) => {
-                let lazy = other.downcast_ref::<LazyResource<T>>()?;
-                (**lazy).clone()
+                let lazy = other.downcast_ref::<Vec<Arc<LazyResource<T>>>>()?;
+                lazy.iter().find_map(|resource| resource.get())
             }
         }
     }
@@ -351,10 +362,14 @@ pub fn load_checkpoint_tokenizer(
         for asset in comp.assets.keys() {
             if (asset == "tokenizer.json" || asset.ends_with("/tokenizer.json"))
                 && let Ok(bytes) = checkpoint.asset(&comp.name, asset)
-                && let Ok(tokenizer) = Tokenizer::from_json_bytes(&bytes)
-                && compatible(&tokenizer)
             {
-                return Ok(Arc::new(tokenizer));
+                match Tokenizer::from_json_bytes(&bytes) {
+                    Ok(tokenizer) if compatible(&tokenizer) => return Ok(Arc::new(tokenizer)),
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(component = %comp.name, %asset, "tokenizer refused: {e}")
+                    }
+                }
             }
         }
     }
