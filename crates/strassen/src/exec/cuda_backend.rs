@@ -1482,6 +1482,9 @@ pub struct LiveExecBackend {
     retain_pinned_within_budget: bool,
     /// Tensors of the running request, which stay on the card while experts can make way for its steps.
     pub(crate) running: BTreeSet<u64>,
+    /// Whether layers are streamed for now whose experts are to come back.
+    #[cfg(feature = "cuda")]
+    pub(crate) experts_streamed: bool,
     // Fields drop in declaration order. Every live `DeviceBuf` in `cuda_state` and `tensor_store`
     // records its final event on an engine stream, so release them before dropping `engine` (`#5369`).
     engine: Arc<Engine>,
@@ -1549,6 +1552,8 @@ impl LiveExecBackend {
             active_direct_input_ids: BTreeSet::new(),
             retain_pinned_within_budget: false,
             running: BTreeSet::new(),
+            #[cfg(feature = "cuda")]
+            experts_streamed: false,
             engine,
         }
     }
