@@ -3180,9 +3180,11 @@ mod tests {
         let leaf = host.live().unwrap().identity.cert_der.to_vec();
         let _connection = crate::machine::probe::connect(port, &leaf).await.expect("the listener answers");
 
-        // One that runs, and one the stop meets while it compiles.
+        // One that runs, and one the stop meets while it compiles. Each on its own: a computer with few cores runs one at a time.
         let slow_to_compile = "(drop (i32.const 1))".repeat(200_000);
+        let mut host = host;
         for (id, ahead) in [("running", ""), ("compiling", &*slow_to_compile)] {
+            let machine = host.machine();
             let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
             let (wasm_path, card_path) = (dir.path().join(format!("{id}.wasm")), dir.path().join(format!("{id}.card.json")));
             std::fs::write(&wasm_path, &wasm).unwrap();
@@ -3198,18 +3200,20 @@ mod tests {
             machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap();
             let mut events = machine.events(id, 0).await.unwrap();
             while !matches!(events.next().await.unwrap().unwrap().event, v1::Event::State(run) if run.state == "running") {}
-        }
+            let compiled = |host: &InProcessHost| host.live().unwrap().runs.service.pool().unwrap().wasm_packages().cached_count();
+            while id == "running" && compiled(&host) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
 
-        // Its own thread: a stop that never ends fails this test instead of hanging it.
-        let (stopped, stop) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            host.shutdown();
-            let _ = stopped.send(());
-        });
-        assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
-        let next = InProcessMachine::boot_local(opts()).await.unwrap();
-        for id in ["running", "compiling"] {
-            let mut events = next.machine().events(id, 0).await.unwrap();
+            // Its own thread: a stop that never ends fails this test instead of hanging it.
+            let (stopped, stop) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                host.shutdown();
+                let _ = stopped.send(());
+            });
+            assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
+            host = InProcessMachine::boot_local(opts()).await.unwrap();
+            let mut events = host.machine().events(id, 0).await.unwrap();
             let ended = loop {
                 if let v1::Event::Outcome(ended) = events.next().await.unwrap().unwrap().event {
                     break ended;
@@ -3217,7 +3221,7 @@ mod tests {
             };
             assert_eq!(ended.reason.unwrap().code, "machine_stopped", "{id} went on until its fuel was gone");
         }
-        next.shutdown();
+        host.shutdown();
     }
 
     #[tokio::test]
