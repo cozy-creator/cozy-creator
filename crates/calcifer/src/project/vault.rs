@@ -4967,7 +4967,7 @@ fn records(view: &FsPath) -> PathBuf { view.join(api::machine::project_area::DIR
 /// Whether `error` is that nothing can open this project, as its database can't be read or put right (cl-1535). Then
 /// nothing has it to save first, and it locks as it is.
 fn stays_shut(api: &Arc<Api>, root: &FsPath, error: &Error) -> bool {
-    matches!(error.code.as_str(), "project_db" | "project_unknown" | "vault_database") && !api.projects.now_open().iter().any(|project| project.root == root)
+    matches!(error.code.as_str(), "project_db" | super::db::SHUT | "project_unknown" | "vault_database") && !api.projects.now_open().iter().any(|project| project.root == root)
 }
 
 /// What to tell the person of each log in the open project at `view` whose last save was torn (`platform::durable::torn`), for as long as

@@ -39,7 +39,7 @@ const LONGEST_PAUSE_MS = 5000
 /** Waiting this long on one is worth a word. */
 const SLOW_MS = 2000
 /** What keeps it from saving that a person can do something about. */
-const HELD = new Set(["file_held", "disk_failed"])
+const HELD = new Set(["file_held", "disk_failed", "project_shut"])
 
 /** A try that didn't reach Calcifer, or whose answer never came back: the same ask goes again. */
 export function lost(error: unknown): boolean {

@@ -166,6 +166,7 @@ fn skippable_project_error(code: &str) -> bool {
             | "project_db_version"
             | "project_db_invalid"
             | "project_db"
+            | "project_shut"
             | "disk_failed"
             | "project_format_unsupported"
             | "project_crdt"
