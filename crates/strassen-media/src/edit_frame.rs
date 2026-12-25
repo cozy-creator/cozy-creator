@@ -276,26 +276,33 @@ pub fn outpaint_paste_allowed(
 /// (`cr-584`).
 pub fn is_blank_edit_prompt(prompt: &str) -> bool {
     let mut stripped = String::with_capacity(prompt.len());
-    let mut depth = 0usize;
-    for ch in prompt.chars() {
-        match ch {
-            '<' => {
-                depth += 1;
-                stripped.push(' ');
+    let bytes = prompt.as_bytes();
+    let mut pos = 0usize;
+    while pos < prompt.len() {
+        if bytes[pos] == b'<' {
+            let rest = &prompt[pos + 1..];
+            if let Some(close_rel) = rest.find('>') {
+                let inner = &rest[..close_rel];
+                if !inner.contains('<') && !inner.contains('\n') {
+                    stripped.push(' ');
+                    pos += 1 + close_rel + 1;
+                    continue;
+                }
             }
-            '>' if depth > 0 => {
-                depth -= 1;
-                stripped.push(' ');
-            }
-            _ if depth == 0 => stripped.push(ch),
-            _ => {}
         }
+        let ch = prompt[pos..].chars().next().unwrap();
+        stripped.push(ch);
+        pos += ch.len_utf8();
     }
     let mut tokens = Vec::new();
     let mut cur = String::new();
     for ch in stripped.chars() {
         if ch.is_ascii_alphanumeric() {
             cur.push(ch.to_ascii_lowercase());
+        } else if ch.is_alphanumeric() {
+            // Any non-ASCII letter/digit (CJK, Cyrillic, Arabic, accented Latin, etc.)
+            // outside a media reference tag is a real edit instruction (`cr-584`).
+            return false;
         } else if !cur.is_empty() {
             tokens.push(std::mem::take(&mut cur));
         }
@@ -1729,7 +1736,19 @@ mod tests {
         assert!(is_pure_outpaint(Some(headlock_frame), "   ", 1));
         assert!(is_pure_outpaint(Some(headlock_frame), "<Picture 1>", 1));
         assert!(is_pure_outpaint(Some(headlock_frame), "<image1>", 1));
+        assert!(is_pure_outpaint(Some(headlock_frame), "<edit:写真>", 1));
         assert!(is_pure_outpaint(Some(headlock_frame), "image 1", 1));
+
+        // Non-ASCII / CJK / Unicode prompts and unmatched `<` MUST be treated as real edit
+        // instructions, NEVER misclassified as blank prompts (`cr-584`).
+        assert!(!is_blank_edit_prompt("<image1> 把背景换成暗黑地牢"));
+        assert!(!is_blank_edit_prompt("<edit:写真> 背景を暗黒の地下牢に変更"));
+        assert!(!is_blank_edit_prompt("<image1> café"));
+        assert!(!is_blank_edit_prompt("<image1> < 20°C"));
+        assert!(!is_blank_edit_prompt("< 20°C"));
+        assert!(!is_blank_edit_prompt("<a < b>"));
+        assert!(!is_pure_outpaint(Some(headlock_frame), "<image1> 把背景换成暗黑地牢", 1));
+        assert!(!is_pure_outpaint(Some(headlock_frame), "< 20°C", 1));
 
         // Workflow (2) Edit-with-outpainting: multi-ref edits ALWAYS disable interior locking
         // (even if `preserve_interior: true`), and non-empty prompts with `preserve_interior: false`

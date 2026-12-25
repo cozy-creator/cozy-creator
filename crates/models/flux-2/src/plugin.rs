@@ -1178,7 +1178,7 @@ impl Flux2Plugin {
 
         let mut outpaint_mask: Option<Vec<u8>> = None;
         let interior_preserve =
-            is_pure_outpaint(req.edit_frame, &req.prompt, decoded_refs.len());
+            is_pure_outpaint(req.edit_frame, &req.prompt_text, decoded_refs.len());
         if !req.upscale
             && (req.has_edit_target || req.edit_frame.is_some())
             && let Some((w0, h0, rgb0)) = decoded_refs.first_mut()

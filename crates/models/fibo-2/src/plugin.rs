@@ -2398,8 +2398,9 @@ impl Fibo2Plugin {
 
         let mut outpaint_mask: Option<Vec<u8>> = None;
         let mut paste_allowed = false;
+        let mut unpadded_outpaint_edit = false;
         let interior_preserve =
-            is_pure_outpaint(req.edit_frame, &req.prompt, edit_images.len());
+            is_pure_outpaint(req.edit_frame, &req.prompt_text, edit_images.len());
         if (req.has_edit_target || req.edit_frame.is_some())
             && let Some(edit0) = edit_images.first_mut()
         {
@@ -2408,6 +2409,7 @@ impl Fibo2Plugin {
             let effective_frame =
                 resolve_effective_edit_frame(req.edit_frame, rw, rh, effective_w, effective_h);
             if effective_frame.has_outpaint() && !interior_preserve {
+                unpadded_outpaint_edit = true;
                 if let Some(explicit) = req.edit_frame {
                     let (ov_rgb, ov_w, ov_h) =
                         crop_edit_frame_overlap_rgb8(&edit0.data, rw, rh, &explicit)
@@ -2476,11 +2478,16 @@ impl Fibo2Plugin {
         } else {
             (effective_w, effective_h)
         };
+        let (preprocess_w, preprocess_h) = if unpadded_outpaint_edit && edit_images.len() == 1 {
+            (None, None)
+        } else {
+            (Some(pass1_w), Some(pass1_h))
+        };
         let processor = BriaFibo2ImageProcessor::default();
         let (vae_crops, te_edit_images) = processor.preprocess(
             &edit_images,
-            Some(pass1_w),
-            Some(pass1_h),
+            preprocess_w,
+            preprocess_h,
             mask_image.as_ref(),
         )?;
 

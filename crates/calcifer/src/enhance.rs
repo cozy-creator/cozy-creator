@@ -688,6 +688,28 @@ fn resolve_guide_override(package: &str, interface: Option<&Interface>) -> Optio
     None
 }
 
+/// Returns `true` for Workflow (1) blank-prompt single-image outpaints (`cr-584`): e.g. a box
+/// whose prompt is only `<edit:hold>` / `<image1>` / `<Picture 1>` with an outpainting
+/// `edit_frame`. Skipping prompt enhancement prevents the default rewriter from expanding a
+/// blank pure-outpaint request into prose that would flip runtime `is_blank_edit_prompt` to
+/// `false`.
+fn is_blank_single_image_outpaint(
+    edit_frame_val: Option<&Value>,
+    prompt_text: &str,
+    media: &[CanonicalMedia],
+) -> bool {
+    let Some(ef_val) = edit_frame_val else {
+        return false;
+    };
+    let Ok(Some(ef)) = strassen_media::edit_frame::EditFrame::from_value(ef_val) else {
+        return false;
+    };
+    ef.has_outpaint()
+        && media.len() == 1
+        && media[0].kind.eq_ignore_ascii_case("image")
+        && strassen_media::edit_frame::is_blank_edit_prompt(prompt_text)
+}
+
 /// Layer 1: Deterministically compiles a project box's Cozy canvas prompt (`<Edit:Photo>`,
 /// `<Woman1>`, `<text_box>`) into a project-agnostic [`CanonicalPrompt`] using `project::binder`
 /// and the target model manifest's declared reference label format.
@@ -850,6 +872,17 @@ pub(crate) fn compile_project_prompt(
                 });
             }
         }
+    }
+
+    if is_blank_single_image_outpaint(
+        bound
+            .payload
+            .get("edit_frame")
+            .or_else(|| call.fields.get("edit_frame")),
+        &prompt_text,
+        &media,
+    ) {
+        return Ok(None);
     }
 
     let negative_prompt = bound
@@ -1060,6 +1093,10 @@ pub(crate) fn compile_bound_prompt(
                 });
             }
         }
+    }
+
+    if is_blank_single_image_outpaint(payload.get("edit_frame"), &prompt_text, &media) {
+        return None;
     }
 
     let negative_prompt = payload
@@ -1710,5 +1747,71 @@ mod tests {
         assert_eq!(plate_canonical.media[0].asset, "sha256:cccc");
         assert_eq!(plate_canonical.media[1].slot, 2);
         assert_eq!(plate_canonical.media[1].asset, "sha256:dddd");
+    }
+
+    #[test]
+    fn blank_single_image_outpaint_skips_enhancement_while_prompted_and_cjk_edits_enhance() {
+        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        let qwen2_call = qwen2_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .expect("qwen-image-2/image");
+        let outpaint = json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0});
+
+        // 1. Bare `<image1>` + single image + outpaint `edit_frame` -> skip enhancement (`None`)
+        //    so default Qwen-4 does not expand a blank pure outpaint into an edit paragraph.
+        let blank_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "<image1>",
+                "references": [
+                    {"key": "hold", "type": "image", "role": "edit", "file": "sha256:1111"}
+                ]
+            },
+            "edit_frame": outpaint,
+        }))
+        .unwrap();
+        assert!(compile_bound_prompt(qwen2_call, &blank_payload).is_none());
+
+        // 2. CJK edit prompt + outpaint `edit_frame` -> NOT blank, still enhances.
+        let cjk_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "<image1> 把背景换成暗黑地牢",
+                "references": [
+                    {"key": "hold", "type": "image", "role": "edit", "file": "sha256:1111"}
+                ]
+            },
+            "edit_frame": outpaint,
+        }))
+        .unwrap();
+        assert!(compile_bound_prompt(qwen2_call, &cjk_payload).is_some());
+
+        // 3. Prompted pure outpaint (`preserve_interior: true` + extension guidance) -> enhances.
+        let guided_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "Extend <image1> into a sunlit courtyard",
+                "references": [
+                    {"key": "hold", "type": "image", "role": "edit", "file": "sha256:1111"}
+                ]
+            },
+            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": true},
+        }))
+        .unwrap();
+        assert!(compile_bound_prompt(qwen2_call, &guided_payload).is_some());
+
+        // 4. Multi-ref outpaint -> always enhances (Workflow 2).
+        let multi_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "<image1> <image2>",
+                "references": [
+                    {"key": "hold", "type": "image", "role": "edit", "file": "sha256:1111"},
+                    {"key": "sophia", "type": "image", "role": "reference", "file": "sha256:2222"}
+                ]
+            },
+            "edit_frame": outpaint,
+        }))
+        .unwrap();
+        assert!(compile_bound_prompt(qwen2_call, &multi_payload).is_some());
     }
 }

@@ -403,7 +403,7 @@ async fn run_qwen2_entrypoint<'r>(
         )
     } else {
         // 1. Preprocess staged references for VLM + 4-channel RGBA QwenImage21VAE + edit preservation.
-        let interior_preserve = layout.has_edit_target
+        let interior_preserve = !layout.upscale
             && is_pure_outpaint(
                 layout.edit_frame,
                 &layout.effective_prompt,
@@ -588,8 +588,7 @@ async fn run_qwen2_entrypoint<'r>(
         let picture = req.open_image(&picture).await?;
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         keep_outline(&mut rgba, (out_w as usize, out_h as usize), &picture.to_rgba8()?, (width, height))?;
-    } else if layout.has_edit_target
-        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, layout.references.len())
+    } else if is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, layout.references.len())
     {
         rgba = preserve_outpaint_rgba8(
             rgba, out_w, out_h, outpaint_mask.as_deref(), edit_source.as_ref(), "qwen_image_2::edit_preserve",
@@ -723,7 +722,7 @@ fn build_qwen2_layout(
     };
 
     let interior_preserve =
-        has_edit_target && is_pure_outpaint(f.edit_frame, &effective_prompt, references.len());
+        !f.upscale && is_pure_outpaint(f.edit_frame, &effective_prompt, references.len());
     let planned = plan_image_dit_geometry(
         ImageDitGeometryPolicy {
             model_name: "Qwen-Image 2.1", ref_id_prefix: "qwen2_ref", init_id_prefix: "qwen2_init",
@@ -1966,5 +1965,26 @@ mod tests {
         // Rightmost column in outpaint margin is solid white (`[255, 255, 255, 255]`).
         let right_px = &prep_1.rgba[(64 * 128 + 127) * 4..(64 * 128 + 127) * 4 + 4];
         assert_eq!(right_px, &[255, 255, 255, 255]);
+
+        // 3. Direct single-ref `role: "reference"` + `edit_frame.preserve_interior: true`
+        //    (without `role: "edit"`) also honors Workflow (1) Pure Outpainting consistently.
+        let hints_ref = pkg
+            .prepare_invocation(
+                "image",
+                json!({
+                    "prompt": {
+                        "text": pure_prompt,
+                        "references": [
+                            {"key": "hold", "type": "image", "file": "hold", "role": "reference"}
+                        ]
+                    },
+                    "aspect_ratio": "1:1",
+                    "edit_frame": &pure_frame_json
+                }),
+                &meta,
+                Some(&staged_1),
+            )
+            .unwrap();
+        assert_eq!(hints_ref.features.get("edit_preserve"), Some(&json!(true)));
     }
 }

@@ -622,7 +622,7 @@ impl Ideogram46Plugin {
         }
 
         let interior_preserve =
-            is_pure_outpaint(req.edit_frame, &req.prompt, ref_images.len());
+            is_pure_outpaint(req.edit_frame, &req.prompt_text, ref_images.len());
         let outpaint_mask = apply_explicit_edit_frame(
             &mut ref_images,
             req.edit_frame,
