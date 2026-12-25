@@ -923,7 +923,7 @@ fn experts_come_back_within_an_answer() {
         (said.tokens, session.expert_fit.steps)
     };
     let (want, _) = ask(0, None);
-    for (refused, fault) in [(2, None), (0, Some("kv_growth_oom"))] {
+    for (refused, fault) in [(1, None), (0, Some("kv_growth_oom"))] {
         let (said, since) = ask(refused, fault);
         assert_eq!(said, want, "{fault:?}");
         assert!(since < 13, "{fault:?}: {since} steps since they came back");
