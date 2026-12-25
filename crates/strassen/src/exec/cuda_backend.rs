@@ -9973,6 +9973,11 @@ impl ExecBackend for LiveExecBackend {
         self.room_for_model()
     }
 
+    /// Not [`Self::memory_limit`]: captured graphs and other programs lower that, and they can leave.
+    fn limit(&self) -> Option<u64> {
+        [self.config.oom_limit_bytes, self.engine.model_ceiling_bytes()].into_iter().flatten().min()
+    }
+
     fn kept_bytes(&self, in_use: &BTreeSet<u64>) -> u64 {
         self.tensor_store.bytes_of(&in_use.union(&self.running).copied().collect())
     }
@@ -29434,7 +29439,7 @@ mod cr444_runtime_safety_tests {
         be.config_mut().oom_limit_bytes = Some(plan.peak_total_vram_bytes + 64);
         let idle = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[0; 64]).unwrap();
         let result = crate::exec::OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &dev_out);
-        assert!(matches!(result, Err(ExecError::LadderExhausted { .. })));
+        assert!(matches!(result, Err(ExecError::OutOfMemory { .. })));
         assert!(!be.tensor_store.is_in_host_ram_tier(&idle).unwrap());
         be.release_tensor(&idle).unwrap();
 
@@ -32074,6 +32079,73 @@ mod cr444_runtime_safety_tests {
             .expect("unpublished copy HostRamTier -> CudaDevice must succeed");
         assert_eq!(be.readback_tensor(&dst_small_dev).unwrap(), row_bytes);
         eprintln!("[pass] HostRamTier <-> CudaDevice KV copy + transactional undo verified on live CUDA");
+    }
+
+    /// Fails if a step is given up for memory that another program held while it was planned.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_step_runs_once_another_program_has_left_the_card() {
+        use std::io::BufRead;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] a_step_runs_once_another_program_has_left_the_card: no CUDA GPU");
+            return;
+        };
+        let mut be = LiveExecBackend::new(Arc::clone(&engine));
+        let name = "exec::cuda_backend::cr444_runtime_safety_tests::another_program_fills_the_card";
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture", name])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = std::io::BufReader::new(other.stdout.take().unwrap()).lines();
+        assert!(said.any(|line| line.unwrap().contains("the card is full")));
+
+        const N: usize = 32 << 20;
+        let desc = TensorDesc::contiguous([1, N], DType::F32);
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", desc.clone());
+        let add = OpKind::Elementwise(ElementwiseOp::Add);
+        let y = gb.push_op("add", add, vec![x, x], vec![("y".to_owned(), desc)], PrecisionReq::exact_dense(), &[], &[])[0];
+        gb.mark_output(y);
+        let g = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let whole = PlanSearchPolicy { allow_activation_striped: false, ..Default::default() };
+        let ladder = compile_plan_ladder_prepared_with_policy(&g, be.target(), &budget, whole, |_, _| Ok(0)).unwrap();
+        let least = ladder.peak(ladder.last()) + CompiledPlan::surviving_output_bytes(&g, [y]);
+        varena::GpuMemoryManager::get(engine.device_ordinal()).unwrap().free_bytes();
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+
+        assert!(be.memory_limit().unwrap() < least, "nobody has looked at the card since");
+        let ones: Vec<u8> = 1f32.to_le_bytes().repeat(N);
+        let inputs = BTreeMap::from([(x, ExecInput::Host(&ones))]);
+        let on_card = BTreeMap::from([(y, ExecOutputBinding::Device)]);
+        let (out, _) = OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &inputs, &on_card).unwrap();
+        assert_eq!(be.readback_tensor(&out.device_outputs[&y]).unwrap(), 2f32.to_le_bytes().repeat(N));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "a_step_runs_once_another_program_has_left_the_card starts it"]
+    fn another_program_fills_the_card() {
+        let engine = Engine::cuda(crate::EngineConfig::default()).unwrap();
+        let cuda = engine.cuda_inner().unwrap();
+        let card = varena::GpuMemoryManager::get(engine.device_ordinal()).unwrap();
+        let mut held = Vec::new();
+        while card.free_bytes() > 128 << 20 {
+            let bytes = (card.free_bytes() - (64 << 20)).min(1 << 30);
+            held.push(DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), bytes, cuda.compute_stream()).unwrap());
+        }
+        println!("the card is full");
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
     }
 
     /// The card picks the pools the reference's plain sort picks, at any length, also where equal
