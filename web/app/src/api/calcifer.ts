@@ -3502,6 +3502,10 @@ question?: string | null,
  */
 character_look?: string | null,
 /**
+ * Render the selected edit by stable span ID, keeping the source outside the interval.
+ */
+video_span?: string | null,
+/**
  * What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
  */
 returned?: Array<Returned>,

@@ -1361,6 +1361,9 @@ pub struct Runs {
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_span: Option<String>,
     /// What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
