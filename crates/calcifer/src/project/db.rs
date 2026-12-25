@@ -428,6 +428,12 @@ pub(crate) fn identity(conn: &Connection) -> Option<(String, String)> {
     crdt::identity_bytes(&bytes, &heads)
 }
 
+/// The project's id, and its public code if it holds one. None while either can't be read.
+pub(crate) fn address(conn: &Connection) -> Option<(String, Option<String>)> {
+    let (id, _) = identity(conn)?;
+    Some((id, conn.query_row("SELECT value FROM meta WHERE key = 'code'", [], |row| row.get(0)).optional().ok()?))
+}
+
 /// Keeps the project's identity and optional public code in one transaction.
 pub(crate) fn set_identity(conn: &mut Connection, at: &Path, id: &str, name: &str, code: Option<&str>) -> Result<(), Error> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| sql(at, e))?;

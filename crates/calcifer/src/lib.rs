@@ -1446,7 +1446,7 @@ impl Calcifer {
             agreed: submit.agreed,
             stays: submit.stays,
             batch: batch.to_owned(),
-            job: unwritten.map(|unwritten| serde_json::to_vec(&unwritten).expect("serializes")),
+            job: runs::Prompt { unwritten, asked: submit.prompt }.job(),
             task,
         };
         let (me, key, given, held, digest) = (self.clone(), key.to_owned(), submit.inputs, submit.held, digest.to_owned());
@@ -2561,10 +2561,10 @@ impl Calcifer {
         }
     }
 
-    /// The prompt of call `id` still to be rewritten, if it is.
-    pub(crate) fn unwritten(&self, id: &RunId) -> store::Result<Option<runs::Unwritten>> {
+    /// What the record of call `id` keeps of its prompt.
+    pub(crate) fn prompt(&self, id: &RunId) -> store::Result<runs::Prompt> {
         let job = self.with_run_store(id.as_str(), |store| store.job(id.as_str()))?;
-        job.map(|job| serde_json::from_slice(&job).map_err(|_| StoreError::Corrupt("what a run waits for".into()))).transpose()
+        job.map_or_else(|| Ok(Default::default()), |job| serde_json::from_slice(&job).map_err(|_| StoreError::Corrupt("a run's prompt".into())))
     }
 
     /// Has the prompt of `run` rewritten if that's still to be done (`runs::Unwritten`), on `machine`, where the run goes, and puts the words
@@ -2572,7 +2572,7 @@ impl Calcifer {
     async fn write_prompt(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify) -> store::Result<bool> {
         use crate::enhance::{EnhanceOutcome, Place};
         let id = &run.id;
-        let Some(unwritten) = self.unwritten(id)? else { return Ok(false) };
+        let runs::Prompt { unwritten: Some(unwritten), mut asked } = self.prompt(id)? else { return Ok(false) };
         let Some(api) = self.api() else {
             wake.notified().await;
             return Ok(true);
@@ -2600,7 +2600,11 @@ impl Calcifer {
         let (payload, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
                 let said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
-                (unwritten.payload(run, &made.prompt), "info", said)
+                let payload = unwritten.payload(run, &made.prompt).map(|(payload, typed)| {
+                    asked.typed = typed;
+                    payload
+                });
+                (payload, "info", said)
             }
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
             Ok(EnhanceOutcome::Skipped { note }) => {
@@ -2621,7 +2625,7 @@ impl Calcifer {
                 return Ok(true);
             }
         };
-        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, level, &said))?;
+        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, runs::Prompt { unwritten: None, asked }.job(), level, &said))?;
         self.publish(id, noted);
         Ok(true)
     }
@@ -4744,7 +4748,7 @@ pub(crate) fn should_stop_at_machine(state: State) -> bool {
 
 /// The ask `submit` is: the same run asked again is the same submission whatever price it was quoted since.
 fn digest_of(submit: &SubmitRun) -> String {
-    let asked = SubmitRun { agreed: None, ..submit.clone() };
+    let asked = SubmitRun { agreed: None, prompt: Default::default(), ..submit.clone() };
     format!("sha256:{}", hex::encode(Sha256::digest(serde_json::to_vec(&asked).expect("serializes"))))
 }
 

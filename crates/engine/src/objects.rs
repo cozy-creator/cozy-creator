@@ -31,7 +31,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tensorfs::format::ObjectRef;
@@ -86,7 +86,9 @@ impl From<io::Error> for Refused {
                 locked: Some(locked.clone()),
             };
         }
-        refused(if crate::project_objects::held_open(&error) { "file_held" } else { "object_storage_failed" }, error.to_string())
+        // Both are waited out by whoever asked, which says why.
+        let held = crate::project_objects::held_open(&error) || crate::private_io::silent(&error);
+        refused(if held { "file_held" } else { "object_storage_failed" }, error.to_string())
     }
 }
 
@@ -401,9 +403,9 @@ fn root(engine: &Engine, unused: Duration, room: u64) -> io::Result<Vec<ObjectRe
     };
     let encrypted = crate::private_io::current().is_none() && engine.is_encrypted_fallback();
     let unsaved = engine.read_journal(|j| j.unsaved_output_digests())?;
-    let mut keep = engine.with_journal(|j| j.needed_objects(since(crate::reclaim::IDLE)))?;
+    let mut keep = engine.needed_objects(since(crate::reclaim::IDLE))?;
     let mut spare = vec![];
-    for record in engine.with_journal(|j| j.native_outputs())? {
+    for record in engine.read_journal(|j| j.native_outputs())? {
         let request =
             crate::stored::decode::<crate::stored::NativeByteRetentionRequest>(&record).ok();
         let Some(manifest) = request.and_then(|r| r.source?.manifest) else {
@@ -441,8 +443,7 @@ fn root(engine: &Engine, unused: Duration, room: u64) -> io::Result<Vec<ObjectRe
             .max();
         let mut free = used.is_none_or(|at| at.elapsed().is_ok_and(|idle| idle >= unused));
         for root in &roots {
-            free =
-                free && engine.with_journal(|j| j.object_releasable(&root.sha256, since(unused)))?;
+            free = free && engine.object_releasable(&root.sha256, since(unused))?;
         }
         match free {
             true => spare.push((used, roots)),
@@ -462,7 +463,7 @@ fn root(engine: &Engine, unused: Duration, room: u64) -> io::Result<Vec<ObjectRe
 }
 
 /// Recomputes live object roots after a purge and updates the store's holds/leases.
-/// Caller MUST hold `engine.object_custody`.
+/// Caller MUST hold `engine.hold_objects()`.
 pub(crate) fn reroot_live(engine: &Engine) -> io::Result<Vec<ObjectRef>> {
     let room = if engine.is_encrypted_fallback() { 0 } else { u64::MAX };
     root(engine, crate::reclaim::TTL, room)
@@ -470,7 +471,7 @@ pub(crate) fn reroot_live(engine: &Engine) -> io::Result<Vec<ObjectRef>> {
 
 /// At the machine's start, before anything is admitted: what must not be evicted is held (`root`).
 pub(crate) fn restore(engine: &Engine) -> io::Result<()> {
-    let _custody = engine.object_custody.lock().unwrap();
+    let _custody = engine.hold_objects();
     let room = if engine.is_encrypted_fallback() { 0 } else { u64::MAX };
     root(engine, crate::reclaim::TTL, room)?;
     Ok(())
@@ -502,8 +503,8 @@ impl Objects {
     }
 
     /// Excludes root release while a Write or an acceptance takes references.
-    pub(crate) fn guard(&self) -> MutexGuard<'_, ()> {
-        self.engine.object_custody.lock().unwrap()
+    pub(crate) fn guard(&self) -> crate::execution::Custody<'_> {
+        self.engine.hold_objects()
     }
 
     /// Renews `objects`, each here, and holds them, so nothing evicts them before their run is
@@ -589,16 +590,6 @@ impl Objects {
             crate::activity::status_changed();
         }
         Ok(count)
-    }
-
-    /// Lists non-ephemeral completed run outputs that have not yet been marked durably saved via
-    /// `POST /v1/outputs/saved` (`GET /v1/outputs/unsaved`, `cl-1374`), scoped to `reader` when
-    /// `Some` (non-owner paired peers) or across the scope when `None` (owner).
-    pub(crate) fn unsaved_outputs(
-        &self,
-        reader: Option<&str>,
-    ) -> io::Result<Vec<api::machine::UnsavedOutput>> {
-        self.engine.read_journal(|j| j.unsaved_outputs(reader))
     }
 
     /// Holds what is needed now without any TTL-based deletion of rental/encrypted runs, inputs,
@@ -726,14 +717,11 @@ impl Objects {
             && self.engine.sealed_vault().is_some()
             && crate::sealed_vault::current_scope()
                 .is_some_and(|s| s.starts_with("project:"));
-        let Some((length, client_sealed)) = self.engine.read_journal(|j| {
-            match j.object_meta(actor, &hex)? {
-                Some(meta) => Ok(Some(meta)),
-                None if shared_project_scope => j.object_meta_any(&hex),
-                None => Ok(None),
-            }
-        })?
-        else {
+        let meta = match self.engine.object_meta(actor, &hex)? {
+            None if shared_project_scope => self.engine.read_journal(|j| j.object_meta_any(&hex))?,
+            meta => meta,
+        };
+        let Some((length, client_sealed)) = meta else {
             return Ok(None);
         };
         let present =
@@ -1044,10 +1032,7 @@ impl Objects {
         }
         let actor = scoped_actor;
         let _custody = self.guard();
-        let Some(raw) = self
-            .engine
-            .read_journal(|j| j.held_memo(actor, computation))?
-        else {
+        let Some(raw) = self.engine.memo_of(actor, computation)? else {
             return Ok(None);
         };
         let Ok(mut record) = serde_json::from_slice::<ResultRecord>(&raw) else {
@@ -1215,8 +1200,8 @@ impl Objects {
         &self, actor: &str, parent: &str, file: &Path, object: &ObjectRef,
         after_put: impl FnOnce(), after_keep: impl FnOnce(),
     ) -> io::Result<()> {
-        let _custody = self.guard();
         let scope = self.engine.private_storage(parent)?;
+        let _custody = crate::private_io::within(scope.clone(), || self.guard());
         let key = crate::private_io::within(scope.clone(), || resource_actor(actor));
         let _pin = if scope.is_none() && self.engine.is_encrypted_fallback() {
             self.engine.put_run_object(Some(parent), File::open(file)?, Some(object))?;

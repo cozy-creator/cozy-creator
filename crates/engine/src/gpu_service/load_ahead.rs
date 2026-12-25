@@ -9,10 +9,10 @@ use crate::scheduler::types::{JobPriority, JobSpec};
 use std::collections::BTreeSet;
 use std::sync::mpsc;
 
-/// A predicted request the machine may load: its list item's run, by its caller's id, and the call it plans.
+/// A predicted request the machine may load: its list item's run, and the call it plans.
 pub(crate) struct Predicted {
-    /// `cozy:upcoming:<key>` or `cozy:prepare:<key>`.
-    pub caller: String,
+    /// Sent as `cozy:upcoming:<key>` or `cozy:prepare:<key>`.
+    pub caller: crate::execution::RunName,
     pub actor: String,
     /// Its local private project.
     pub project: Option<String>,
@@ -49,7 +49,7 @@ struct ItemState {
 
 struct Loading {
     actor: String,
-    caller: String,
+    caller: crate::execution::RunName,
     construction: String,
     job_id: crate::scheduler::JobId,
     gpus: Vec<u32>,
@@ -105,12 +105,12 @@ impl Pool {
             .planned
             .lock()
             .unwrap()
-            .insert((predicted.actor.clone(), predicted.caller.clone()));
+            .insert((predicted.actor.clone(), predicted.caller.sent_as().to_owned()));
         {
             let mut items = self.ahead.items.lock().unwrap();
             items.retain(|item| {
                 !(item.predicted.actor == predicted.actor
-                    && item.predicted.caller == predicted.caller)
+                    && item.predicted.caller.sent_as() == predicted.caller.sent_as())
             });
             items.push(Arc::new(Item {
                 predicted,
@@ -134,7 +134,7 @@ impl Pool {
     pub(crate) fn unlist(&self, actor: &str) {
         let named = |item: &Arc<Item>| {
             item.predicted.actor != actor
-                || crate::ahead::rank(actor, &item.predicted.caller).is_some()
+                || crate::ahead::rank(actor, item.predicted.caller.sent_as()).is_some()
         };
         self.ahead.items.lock().unwrap().retain(named);
         self.ahead
@@ -244,7 +244,7 @@ impl Pool {
             .lock()
             .unwrap()
             .iter()
-            .find(|item| item.predicted.actor == actor && item.predicted.caller == caller)
+            .find(|item| item.predicted.actor == actor && item.predicted.caller.sent_as() == caller)
             .cloned()?;
         let at = |stage: &str, reason: String| {
             Some(api::machine::Readiness {
@@ -260,7 +260,7 @@ impl Pool {
             .lock()
             .unwrap()
             .as_ref()
-            .filter(|loading| loading.actor == actor && loading.caller == caller)
+            .filter(|loading| loading.actor == actor && loading.caller.sent_as() == caller)
             .map(|loading| loading.gpus.clone());
         if let Some(gpus) = loading {
             return Some(api::machine::Readiness {
@@ -300,10 +300,10 @@ impl Pool {
     fn ranked(&self) -> Vec<Arc<Item>> {
         let mut items = self.ahead.items.lock().unwrap();
         items.retain(|item| {
-            crate::ahead::rank(&item.predicted.actor, &item.predicted.caller).is_some()
+            crate::ahead::rank(&item.predicted.actor, item.predicted.caller.sent_as()).is_some()
         });
         let mut ranked = items.clone();
-        ranked.sort_by_key(|item| crate::ahead::rank(&item.predicted.actor, &item.predicted.caller));
+        ranked.sort_by_key(|item| crate::ahead::rank(&item.predicted.actor, item.predicted.caller.sent_as()));
         ranked
     }
 
@@ -402,11 +402,11 @@ impl Pool {
                 if let Some(pool) = pool.upgrade() {
                     pool.notes.note(serde_json::json!({
                         "event": "stage_ahead",
-                        "run": caller,
+                        "run": caller.to_string(),
                         "plan": construction,
-                        "total": stage.total(),
-                        "cached": stage.cached(),
-                        "read": read,
+                        "total_mib": stage.total() >> 20,
+                        "cached_mib": stage.cached() >> 20,
+                        "read_mib": read >> 20,
                         "ms": ms,
                         "stopped": stage.stopped(),
                         "short": stage.short(),

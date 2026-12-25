@@ -320,7 +320,12 @@ pub(crate) async fn request_with_priority(
     ask: RunRequest,
     priority: v1::RequestPriority,
 ) -> Result<Submitted, Error> {
-    request_inner(api, key, ask, priority, false).await
+    request_inner(api, key, ask, priority, false, None).await
+}
+
+/// A run's own request once more, whose prompt was `asked` that way.
+pub(crate) async fn request_again(api: &Arc<Api>, key: &str, ask: RunRequest, asked: api::calcifer::AskedPrompt) -> Result<Submitted, Error> {
+    request_inner(api, key, ask, v1::RequestPriority::Background, false, Some(asked)).await
 }
 
 /// Internal submission entry for Calcifer's own VLM calls (`vlm.rs`). `placed`: nobody named its machine (`SubmitRun::placed`).
@@ -331,7 +336,7 @@ pub(crate) async fn request_vlm(
     priority: v1::RequestPriority,
     placed: bool,
 ) -> Result<Submitted, Error> {
-    request_inner(api, key, ask, priority, placed).await
+    request_inner(api, key, ask, priority, placed, None).await
 }
 
 async fn request_inner(
@@ -340,6 +345,7 @@ async fn request_inner(
     ask: RunRequest,
     priority: v1::RequestPriority,
     placed: bool,
+    asked: Option<api::calcifer::AskedPrompt>,
 ) -> Result<Submitted, Error> {
     // A job that plans a call (a quantization) goes on as that call, here: Calcifer's job of that type (cl-1028).
     let job = crate::store::Task::of_job(&ask.target);
@@ -397,6 +403,7 @@ async fn request_inner(
         }
         Prepared::Run { mut submit, mut notes, offers, unwritten } => {
             submit.spec.priority = priority;
+            submit.prompt = asked.clone().unwrap_or(submit.prompt);
             // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
             submit.placed |= placed || as_new.is_some();
             if let Some(auto) = auto_note {
@@ -419,6 +426,7 @@ async fn request_inner(
                     }
                     let Prepared::Run { mut submit, unwritten, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
                     submit.spec.priority = priority;
+                    submit.prompt = asked.unwrap_or(submit.prompt);
                     offer = None;
                     calcifer.submit_under(key, &digest, submit, task, unwritten).await.map_err(refused)?
                 }
@@ -1015,7 +1023,7 @@ pub(crate) fn asked(row: &crate::store::RunRow) -> Option<api::calcifer::RunAske
     if !models.is_empty() {
         input.insert("models".into(), models.into());
     }
-    Some(api::calcifer::RunAsked { target: row.target.clone(), input, seed })
+    Some(api::calcifer::RunAsked { target: row.target.clone(), input, seed, prompt: Default::default() })
 }
 
 /// The ask's identity: what it asks, whatever price it was quoted since.
@@ -1024,7 +1032,23 @@ pub(crate) fn digest(ask: &RunRequest) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(serde_json::to_vec(&asked).expect("serializes"))))
 }
 
-/// A run's prompt still to be rewritten. The run is recorded with it, as its job, and its driver has it done before it sends the run (cl-1578).
+/// What a call's record keeps of its prompt beside its input, as its job.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Prompt {
+    #[serde(flatten)]
+    pub(crate) unwritten: Option<Unwritten>,
+    #[serde(default)]
+    pub(crate) asked: api::calcifer::AskedPrompt,
+}
+
+impl Prompt {
+    /// The job that keeps it; none when there's nothing to keep.
+    pub(crate) fn job(&self) -> Option<Vec<u8>> {
+        (self.unwritten.is_some() || !self.asked.is_empty()).then(|| serde_json::to_vec(self).expect("serializes"))
+    }
+}
+
+/// A run's prompt still to be rewritten: its driver has it done before it sends the run (cl-1578).
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Unwritten {
     pub(crate) rewriting: crate::enhance::Rewriting,
@@ -1033,10 +1057,12 @@ pub(crate) struct Unwritten {
 }
 
 impl Unwritten {
-    /// What `run` is sent with once its prompt is `words`.
-    pub(crate) fn payload(&self, run: &crate::store::RunRow, words: &str) -> Option<v1::Json> {
-        let mut payload: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
-        crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut payload, words).then(|| bind::json_object(&payload))
+    /// What `run` is sent with once its prompt is `words`, and the words it held.
+    pub(crate) fn payload(&self, run: &crate::store::RunRow, words: &str) -> Option<(v1::Json, std::collections::BTreeMap<String, String>)> {
+        let typed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
+        let mut sent = typed.clone();
+        crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words)
+            .then(|| (bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent)))
     }
 
     /// Holds the pictures its rewriter reads where the rewrite's run finds them, from the run's own inputs in `given`: `cozy run` may have
@@ -1331,6 +1357,12 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // a warm set, a quantization or a plain call that names no rewriter.
     let bound = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
     let mut unwritten = None;
+    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
+        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
+            true => Some(direct_enhancer_mode.to_string()),
+            false => ask.plain.then(|| "off".into()),
+        };
+    }
     if purpose == For::Run
         && ask.warm.is_none()
         && !ask.recipes
@@ -2418,7 +2450,13 @@ pub(crate) mod tests {
                 });
                 let sent = run_that(&api, &id, "is sent", |row| row.id.as_str() == run && row.state == crate::store::State::Accepted).await;
                 assert_eq!(sent_prompt(&sent), if fails { "a cat" } else { REWRITTEN });
-                assert_eq!(store.job(&run).unwrap(), None);
+                // What Run again starts from: the words as typed, wherever others were sent.
+                let asked = client.get(format!("{runs}/{run}?detail=full")).send().await.unwrap().json::<serde_json::Value>().await.unwrap()["request"].take();
+                assert_eq!((asked["input"]["prompt"]["text"].as_str(), asked["prompt"]["typed"]["prompt"].as_str()), match fails {
+                    false => (Some(REWRITTEN), Some("a cat")),
+                    true => (Some("a cat"), None),
+                });
+                assert!(api.calcifer.prompt(&sent.id).unwrap().unwritten.is_none());
                 let log = serde_json::to_string(&store.events_after(&run, 0).unwrap()).unwrap();
                 assert!(log.contains(if fails { "It wrote nothing." } else { "Prompt enhanced by" }), "{log}");
                 api.down().await.unwrap();
@@ -2493,7 +2531,7 @@ pub(crate) mod tests {
                 if kept.len() == 1 {
                     let left = run_that(&api, &id, "left the rental", |row| row.id == run && row.machine.is_none()).await;
                     assert_eq!((left.state, sent_prompt(&left)), (State::Queued, "a cat".into()));
-                    assert!(api.calcifer.unwritten(&run).unwrap().is_some());
+                    assert!(api.calcifer.prompt(&run).unwrap().unwritten.is_some());
                     // Long enough for it to go there again and again, as it once did.
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     second();
@@ -2512,7 +2550,8 @@ pub(crate) mod tests {
         });
     }
 
-    /// Canceled while its prompt is rewritten, a run ends with its rewrite. Retried, it has its prompt rewritten.
+    /// Canceled while its prompt is rewritten, a run ends with its rewrite. Retried, it has its prompt rewritten. Failed after that and
+    /// retried, it's sent the same words, and still knows the ones that were typed.
     #[test]
     fn a_run_canceled_before_its_prompt_is_rewritten_ends_its_rewrite() {
         deep(async {
@@ -2539,6 +2578,32 @@ pub(crate) mod tests {
             api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"prompt": REWRITTEN})));
             let sent = run_that(&api, &id, "is sent", |row| row.id.as_str() == retried && row.state == crate::store::State::Accepted).await;
             assert_eq!(sent_prompt(&sent), REWRITTEN);
+            api.calcifer.ended_here(&sent.id, Err(::api::error::Error::new(::api::error::Kind::Unavailable, "no_picture", "It made nothing.")));
+            let _ = run_that(&api, &id, "failed", |row| row.id == sent.id && row.state == crate::store::State::Settled).await;
+
+            let retried = post(format!("{runs}/{}/retry", sent.id), serde_json::json!({})).await;
+            let again = run_that(&api, &id, "is sent again", |row| retried["run"]["id"] == row.id.as_str() && row.state == crate::store::State::Accepted).await;
+            assert_eq!(sent_prompt(&again), REWRITTEN);
+            assert_eq!(serde_json::json!(api.calcifer.prompt(&again.id).unwrap().asked), serde_json::json!({"typed": {"prompt": "a cat"}}));
+            api.down().await.unwrap();
+        });
+    }
+
+    /// A run that was to go out as typed says so, for the one asked again from it.
+    #[test]
+    fn a_run_keeps_that_its_prompt_was_not_to_be_rewritten() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            let ask = RunRequest {
+                target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()), no_enhance: true,
+                input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+            };
+            let run = super::request(&api, "cat", ask).await.unwrap().run.id;
+            let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
+            assert_eq!(sent_prompt(&sent), "a cat");
+            assert_eq!(serde_json::json!(api.calcifer.prompt(&run).unwrap().asked), serde_json::json!({"rewriter": "off"}));
             api.down().await.unwrap();
         });
     }

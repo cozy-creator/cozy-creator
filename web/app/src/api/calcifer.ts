@@ -166,6 +166,19 @@ next?: Array<string>,
 board: Board, };
 
 /**
+ * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
+ */
+export type AskedPrompt = {
+/**
+ * The words they typed, by field, where the input holds a rewriter's. Empty for a field they left out.
+ */
+typed?: { [key in string]: string },
+/**
+ * The rewriter they chose for this run, as `RunRequest.rewriter` takes it; `off` for none.
+ */
+rewriter?: string | null, };
+
+/**
  * An asset: a stable name holding a set of files.
  */
 export type Asset = { name: string, standing: Standing,
@@ -3189,8 +3202,7 @@ number: number,
  */
 name: string,
 /**
- * One another client of this account sent, as the machine it runs on numbers it: read there,
- * never held here.
+ * Its number on its machine, whose log names it so; none until the machine has taken it.
  */
 machine_number?: number | null, kind: RunKind, target: string,
 /**
@@ -3308,7 +3320,7 @@ input: { [key in string]: JsonValue },
 /**
  * Its integer seed, given or derived from its key.
  */
-seed?: number | null, };
+seed?: number | null, prompt?: AskedPrompt, };
 
 /**
  * One event of a run's stream.
