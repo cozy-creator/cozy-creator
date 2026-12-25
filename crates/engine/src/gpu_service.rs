@@ -778,15 +778,28 @@ impl Postprocess {
         note("begin", None);
         // Its outputs encoded, then saved: the end of a run says what it does too (cl-921).
         say(engine, id, "encoding the outputs");
-        let encoded = device_executor::postprocess(&self.spool.0, &self.reply);
+        let blob_scope = engine.blob_scope_for_run(id)?;
+        let blob_auth = device_executor::BlobAuth {
+            store: engine.blobs(),
+            scope: &blob_scope,
+            owner: id,
+        };
+        let encoded = device_executor::postprocess_inline(&self.spool.0, &self.reply, Some(&blob_auth));
         note("end", Some(encoded.is_ok()));
         let outcome = if engine.get(id)?.cancel_actor.is_some() {
             Outcome::Canceled
         } else {
-            let result = encoded.and_then(|(value, bindings)| {
+            let result = encoded.and_then(|(value, bindings, inline_blobs)| {
                 say(engine, id, "saving the outputs");
                 let adjusted = device_executor::adjustments(id, &self.reply);
-                engine.managed_result_record(id, &self.spool.0, value, output_bindings(bindings), adjusted)
+                engine.managed_result_record_inline(
+                    id,
+                    &self.spool.0,
+                    value,
+                    output_bindings(bindings),
+                    &inline_blobs,
+                    adjusted,
+                )
             });
             match result {
                 Ok(result) => Outcome::Completed(result),
@@ -1569,7 +1582,7 @@ impl Drop for WakeOnExit {
 fn gpu_request_queued(engine: &Engine, root: Option<&RootKey>) -> bool {
     for scope in engine.dispatch_scopes() {
         let matched = crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
-            engine.read_journal(|j| j.ready()).is_ok_and(|ready| {
+            engine.ready().is_ok_and(|ready| {
                 ready.iter().any(|record| {
                     if record.invocation.degree == 0 {
                         return false;
@@ -5087,14 +5100,6 @@ impl Pool {
             .or_else(|| engine.current_vault_scope().filter(|s| !s.is_empty()))
             .or_else(|| record.invocation.project_scope.clone().filter(|s| !s.is_empty()));
         let prepare = prepare_request(&record, plan, project_scope.clone());
-        let spool = engine.staging(id)?;
-        let spool_owner = crate::execution::Spool(spool.clone());
-        let input_store = engine.store_for(id)?;
-        let scratch = engine.scratch(id)?;
-        let private_store = engine
-            .private_storage(id)?
-            .map(|_| input_store.root().to_path_buf());
-        let inputs = stage_inputs(engine, id, &spool, &record.invocation.inputs)?;
         let document = held
             .record
             .app(&record.invocation.module)
@@ -5103,9 +5108,29 @@ impl Pool {
         let entry = api::interface::entrypoint(document, &plan.entrypoint)
             .cloned()
             .unwrap_or_default();
-        let weights = api::interface::weights_outputs(&entry)
+        let weights: BTreeMap<String, u64> = api::interface::weights_outputs(&entry)
             .filter_map(|(output, max_bytes)| Some((output.to_owned(), max_bytes?)))
             .collect();
+        let inline_only = engine.is_ephemeral_child(id)
+            && record.invocation.inputs.is_empty()
+            && weights.is_empty()
+            && !entrypoint_declares_binary_output(&entry);
+        let spool = if inline_only {
+            PathBuf::new()
+        } else {
+            engine.staging(id)?
+        };
+        let spool_owner = crate::execution::Spool(spool.clone());
+        let input_store = engine.store_for(id)?;
+        let scratch = if inline_only {
+            None
+        } else {
+            Some(engine.scratch(id)?)
+        };
+        let private_store = engine
+            .private_storage(id)?
+            .map(|_| input_store.root().to_path_buf());
+        let inputs = stage_inputs(engine, id, &spool, &record.invocation.inputs)?;
         let operation = crate::call_memo::operation(
             &held.record,
             &record.invocation.module,
@@ -5124,6 +5149,11 @@ impl Pool {
                 .filter(|d| !load_lease_digests.contains(d))
                 .collect();
 
+        let disk_measure_path = if spool.as_os_str().is_empty() {
+            engine.run_data_root()
+        } else {
+            spool.as_path()
+        };
         let invoke_template = Invoke {
             tensorfs: calls.and_then(|c| c.tensorfs(id)),
             destination: String::new(),
@@ -5133,7 +5163,7 @@ impl Pool {
             max_output_bytes: crate::output_capacity::for_callable(
                 document,
                 &plan.entrypoint,
-                crate::reclaim::measure(&spool).map_or(0, |disk| disk.free()),
+                crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
             )?,
             request_id: id.into(),
             construction: plan.construction.clone(),
@@ -5153,7 +5183,7 @@ impl Pool {
             unbound: plan.unbound.clone(),
             weights,
             display_limit: self.display_limit(&lane_str),
-            scratch: Some(scratch),
+            scratch,
             store: private_store,
             target_devices: vec![0],
             project_scope,
@@ -5283,12 +5313,12 @@ impl Pool {
             let spool = spool.clone();
             let calls = calls.cloned();
             let caller = caller.clone();
-            Arc::new(move |_rank, frame, descriptor| {
+            Arc::new(move |_rank, frame, descriptor, push| {
                 drop(descriptor);
                 crate::sealed_vault::within_optional_scope(vs.clone(), || {
                     crate::private_io::within(pr.clone(), || {
                         if let Some(Request::Publish(publish)) = &frame.request {
-                            return Ok((
+                            return Ok(device_executor::SeamReply::Immediate(
                                 crate::products::publish(
                                     &engine,
                                     &generation,
@@ -5297,7 +5327,7 @@ impl Pool {
                                     frame.seq,
                                     publish,
                                 ),
-                                None,
+                                device_executor::SeamAttachments::none(),
                             ));
                         }
                         if let Some(Request::CheckpointItem(item)) = &frame.request {
@@ -5305,7 +5335,7 @@ impl Pool {
                                 Some(calls) => calls.publish(&id, tree, &item.output),
                                 None => Ok(None),
                             };
-                            return Ok((
+                            return Ok(device_executor::SeamReply::Immediate(
                                 crate::products::checkpoint(
                                     &engine,
                                     &generation,
@@ -5314,7 +5344,7 @@ impl Pool {
                                     item,
                                     &publish,
                                 ),
-                                None,
+                                device_executor::SeamAttachments::none(),
                             ));
                         }
                         if let Some(Request::ModelNeed(need)) = &frame.request {
@@ -5322,11 +5352,17 @@ impl Pool {
                                 Some(calls) => calls.model_need_for(&id, frame.seq, need),
                                 None => Answer::unavailable(frame.seq),
                             };
-                            return Ok((ans, None));
+                            return Ok(device_executor::SeamReply::Immediate(
+                                ans,
+                                device_executor::SeamAttachments::none(),
+                            ));
                         }
                         match caller.as_deref() {
-                            Some(c) => c.seam(frame),
-                            None => Ok((Answer::unavailable(frame.seq), None)),
+                            Some(c) => c.seam_async(frame, push),
+                            None => Ok(device_executor::SeamReply::Immediate(
+                                Answer::unavailable(frame.seq),
+                                device_executor::SeamAttachments::none(),
+                            )),
                         }
                     })
                 })
@@ -6228,29 +6264,42 @@ impl Pool {
                 shape: shape.clone(),
             },
         );
-        let spool = engine.staging(id)?;
-        let spool_owner = crate::execution::Spool(spool.clone());
-        let input_store = engine.store_for(id)?;
-        let scratch = engine.scratch(id)?;
-        worker.executor.scratch_call(&scratch);
-        let store = engine
-            .private_storage(id)?
-            .map(|_| input_store.root().to_path_buf());
-        let inputs = stage_inputs(engine, id, &spool, &record.invocation.inputs)?;
-        callbacks.spool = Some(spool.clone());
         let document = held
             .record
             .app(&record.invocation.module)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "installed output App is absent"))?
             .2;
-        let caller = calls.map(|c| c.caller(&record, held, document, &spool));
-        callbacks.caller = caller.as_ref();
         let entry = api::interface::entrypoint(document, &plan.entrypoint)
             .cloned()
             .unwrap_or_default();
-        let weights = api::interface::weights_outputs(&entry)
+        let weights: BTreeMap<String, u64> = api::interface::weights_outputs(&entry)
             .filter_map(|(output, max_bytes)| Some((output.to_owned(), max_bytes?)))
             .collect();
+        let inline_only = engine.is_ephemeral_child(id)
+            && record.invocation.inputs.is_empty()
+            && weights.is_empty()
+            && !entrypoint_declares_binary_output(&entry);
+        let spool = if inline_only {
+            PathBuf::new()
+        } else {
+            engine.staging(id)?
+        };
+        let spool_owner = crate::execution::Spool(spool.clone());
+        let input_store = engine.store_for(id)?;
+        let scratch = if inline_only {
+            None
+        } else {
+            let s = engine.scratch(id)?;
+            worker.executor.scratch_call(&s);
+            Some(s)
+        };
+        let store = engine
+            .private_storage(id)?
+            .map(|_| input_store.root().to_path_buf());
+        let inputs = stage_inputs(engine, id, &spool, &record.invocation.inputs)?;
+        callbacks.spool = (!spool.as_os_str().is_empty()).then(|| spool.clone());
+        let caller = calls.map(|c| c.caller(&record, held, document, &spool));
+        callbacks.caller = caller.as_ref();
         let operation = crate::call_memo::operation(
             &held.record,
             &record.invocation.module,
@@ -6291,6 +6340,11 @@ impl Pool {
             invoke_store_leases.push(lease_id);
         }
         invoke_store_leases.extend(invoke_lease_guard.lease_ids());
+        let disk_measure_path = if spool.as_os_str().is_empty() {
+            engine.run_data_root()
+        } else {
+            spool.as_path()
+        };
         let invoke_cmd = Command::Invoke(Box::new(Invoke {
             tensorfs: calls.and_then(|c| c.tensorfs(id)),
             destination: String::new(),
@@ -6304,7 +6358,7 @@ impl Pool {
             max_output_bytes: crate::output_capacity::for_callable(
                 document,
                 &plan.entrypoint,
-                crate::reclaim::measure(&spool).map_or(0, |disk| disk.free()),
+                crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
             )?,
             request_id: id.into(),
             construction: construction.clone(),
@@ -6324,7 +6378,7 @@ impl Pool {
             unbound: plan.unbound.clone(),
             weights,
             display_limit: self.display_limit(&lane_str),
-            scratch: Some(scratch),
+            scratch,
             store,
             target_devices: if degree > 0 { vec![0] } else { Vec::new() },
             project_scope,
@@ -7679,6 +7733,7 @@ pub(crate) fn stage_inputs(
                 digest: input.digest.clone(),
                 length: input.length,
                 order: input.order.into(),
+                ..Default::default()
             },
         );
     }
@@ -7899,10 +7954,40 @@ pub(crate) fn record_measurements(engine: &Engine, id: &str, plan: &Plan, reply:
     }
     let recorded = serde_json::to_vec(&measurements)
         .map_err(io::Error::other)
-        .and_then(|bytes| engine.with_journal_coalesced(|journal| journal.record_measurements(id, &bytes)));
+        .and_then(|bytes| engine.record_measurements(id, bytes));
     if let Err(error) = recorded {
         tracing::warn!("run {id}: measurements not kept: {error}");
     }
+}
+
+/// True when an entrypoint declares binary/media/tree outputs or mid-run publishing (`cl-1495`),
+/// requiring a spool directory for outputs that may exceed the `< 4 MiB` inline fast path.
+fn entrypoint_declares_binary_output(entry: &serde_json::Value) -> bool {
+    fn type_is_binary(ty: &serde_json::Value) -> bool {
+        match ty {
+            serde_json::Value::String(s) => {
+                matches!(s.as_str(), "file" | "tree" | "image" | "video" | "audio" | "bytes" | "weights")
+            }
+            serde_json::Value::Object(obj) => {
+                obj.contains_key("media")
+                    || obj.contains_key("asset")
+                    || obj.get("list").is_some_and(type_is_binary)
+                    || obj.get("optional").is_some_and(type_is_binary)
+                    || obj
+                        .get("fields")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|fs| fs.iter().any(|f| type_is_binary(&f["type"])))
+            }
+            _ => false,
+        }
+    }
+    if api::interface::publishes(entry) {
+        return true;
+    }
+    let Some(fields) = api::interface::result(entry).and_then(|r| r["fields"].as_array()) else {
+        return false;
+    };
+    fields.iter().any(|field| type_is_binary(&field["type"]))
 }
 
 /// The call's memory: torch's high-water marks over the call and varena's record of the request
@@ -8026,13 +8111,27 @@ impl Services for Callbacks<'_> {
         frame: &Frame,
         descriptor: Option<File>,
     ) -> io::Result<(Answer, Option<File>)> {
+        match self.request_async(frame, descriptor, None)? {
+            device_executor::SeamReply::Immediate(ans, attachments) => Ok((ans, attachments.fd)),
+            device_executor::SeamReply::Deferred => Ok((Answer::ok(frame.seq), None)),
+        }
+    }
+    fn request_async(
+        &mut self,
+        frame: &Frame,
+        descriptor: Option<File>,
+        push: Option<&device_executor::AnswerPush>,
+    ) -> io::Result<device_executor::SeamReply> {
         if let Some(Request::Publish(publish)) = &frame.request {
             drop(descriptor);
             let answer = match &self.spool {
                 Some(spool) => crate::products::publish(self.engine, self.generation, self.id, spool, frame.seq, publish),
                 None => Answer::unavailable(frame.seq),
             };
-            return Ok((answer, None));
+            return Ok(device_executor::SeamReply::Immediate(
+                answer,
+                device_executor::SeamAttachments::none(),
+            ));
         }
         if let Some(Request::CheckpointItem(item)) = &frame.request {
             drop(descriptor);
@@ -8040,7 +8139,10 @@ impl Services for Callbacks<'_> {
                 Some(calls) => calls.publish(self.id, tree, &item.output),
                 None => Ok(None),
             };
-            return Ok((crate::products::checkpoint(self.engine, self.generation, self.id, frame.seq, item, &publish), None));
+            return Ok(device_executor::SeamReply::Immediate(
+                crate::products::checkpoint(self.engine, self.generation, self.id, frame.seq, item, &publish),
+                device_executor::SeamAttachments::none(),
+            ));
         }
         if let Some(Request::ModelNeed(need)) = &frame.request {
             drop(descriptor);
@@ -8048,12 +8150,18 @@ impl Services for Callbacks<'_> {
                 Some(calls) => calls.model_need_for(self.id, frame.seq, need),
                 None => Answer::unavailable(frame.seq),
             };
-            return Ok((answer, None));
+            return Ok(device_executor::SeamReply::Immediate(
+                answer,
+                device_executor::SeamAttachments::none(),
+            ));
         }
         drop(descriptor);
         match self.caller {
-            Some(caller) => caller.seam(frame),
-            None => Ok((Answer::unavailable(frame.seq), None)),
+            Some(caller) => caller.seam_async(frame, push),
+            None => Ok(device_executor::SeamReply::Immediate(
+                Answer::unavailable(frame.seq),
+                device_executor::SeamAttachments::none(),
+            )),
         }
     }
 }
@@ -9672,7 +9780,7 @@ mod option_b_pool_tests {
                                 let _ = send(&executor_api::Frame {
                                     reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true,
                                     outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
-                                    result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }),
+                                    result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64, inline_json: None }),
                                     ..Default::default()
                                 });
                             }
@@ -9813,7 +9921,7 @@ mod option_b_pool_tests {
                                 append(ALPHA_CANARY);
                                 let body = br#"{"outputs":{}}"#;
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
-                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }), ..Default::default() });
+                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64, inline_json: None }), ..Default::default() });
                             }
                             executor_api::Command::Invoke(inv) if inv.construction == "c-klein-silent-refusal" => {
                                 let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "refused".into(), origin: "runtime".into(), code: "unresolved_plan_unknowns".into(), message: "klein admission refused: 2 unknowns".into(), traceback: String::new(), paused_checkpoint: None }), ..Default::default() });
@@ -9944,7 +10052,7 @@ mod option_b_pool_tests {
                                 let _ = send(&executor_api::Frame {
                                     reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true,
                                     outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
-                                    result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }),
+                                    result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64, inline_json: None }),
                                     ..Default::default()
                                 });
                             }
@@ -10222,7 +10330,7 @@ mod option_b_pool_tests {
                             let _ = send(&executor_api::Frame {
                                 reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, resident_models: Some(res),
                                 outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
-                                result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }), ..Default::default()
+                                result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64, inline_json: None }), ..Default::default()
                             });
                         }
                         _ => {}

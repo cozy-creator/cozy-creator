@@ -1714,7 +1714,7 @@ impl PluginHost {
             resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
             pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
         };
-        let work_dir = run_ctx.create_work_dir()?;
+        let work_dir = run_ctx.create_optional_work_dir()?;
         let cancel_token = run_ctx.cancel_token();
         let child_dispatcher = run_ctx.child_dispatcher().cloned();
         let wait_permit = run_ctx.wait_permit().cloned();
@@ -1739,13 +1739,15 @@ impl PluginHost {
             yield_gate,
             Arc::clone(&cancel_token),
         )
-        .with_work_dir(work_dir.path().to_path_buf())
         .with_policies(
             call.profile,
             call.attention_backend,
             strassen::adapter::QuantPolicy::auto(),
         )
         .with_invoke_meta(invoke_meta);
+        if let Some(ref wd) = work_dir {
+            env = env.with_work_dir(wd.path().to_path_buf());
+        }
         if let Some(dispatcher) = child_dispatcher {
             env = env.with_child_dispatcher(dispatcher);
         }
@@ -2380,7 +2382,7 @@ impl PluginHost {
                 resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
                 pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
             };
-            let work_dir = run_ctx.create_work_dir()?;
+            let work_dir = run_ctx.create_optional_work_dir()?;
             let cancel_token = run_ctx.cancel_token();
             let active_pg = run_ctx.process_group().cloned();
             let is_follower = active_pg
@@ -2445,7 +2447,6 @@ impl PluginHost {
                     Arc::clone(&cancel_token),
                 )
                 .with_vram_monitor(&vram_monitor)
-                .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
                 .with_policies(
                     call.profile,
@@ -2454,6 +2455,9 @@ impl PluginHost {
                 )
                 .with_vram_reliever(&vram_reliever)
                 .with_invoke_meta(invoke_meta);
+                if let Some(ref wd) = work_dir {
+                    env = env.with_work_dir(wd.path().to_path_buf());
+                }
                 if let Some(pg) = active_pg {
                     env = env.with_ulysses(UlyssesContext::new(pg));
                 }
@@ -3370,6 +3374,7 @@ mod tests {
                 media_type: "image/png".to_owned(),
                 length: png.len() as u64,
                 order: 0,
+                ..executor_api::InputFile::default()
             },
         );
         host.resolve_prepared_inputs("flux3-klein", &mut call, &inputs)
