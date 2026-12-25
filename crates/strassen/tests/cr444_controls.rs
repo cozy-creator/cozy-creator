@@ -9,7 +9,7 @@
 //! 5. `control_sampler_guided_steps_and_one_slope_refusal` (`sampler.rs`)
 //! 6. `control_metric_rejects_nan_and_inf` (`metric.rs`)
 //! 7. `control_dma_ring_fences_prior_upload_after_second_launch_failure` (`dma-repro.sh`)
-//! 8. `control_audio_istft_partial_tail_covered` (`audio-repro.sh` + `strassen-components::audio_dsp`)
+//! 8. `control_audio_istft_partial_tail_covered` (`audio-repro.sh` + `strassen-media::audio`)
 //! 9. `control_entrypoint_registration_and_no_direct_bypass` (`pkg.rs`, `caller.rs`, + `prelude.rs` doctest #11)
 //! 10. `control_session_scratch_settled_on_error_and_cancel_keeping_pinned_weights` (`cr-444` Standards #2)
 
@@ -192,7 +192,7 @@ fn control_checkpoint_store_shared_lora_cache_isolation() {
         let src = CheckpointWeightStore::new();
         src.insert_f32("model", "proj.weight", [1, 1], &[base])
             .unwrap();
-        src.attach_baked_cache(Arc::clone(cache), None);
+        src.attach_baked_cache(Arc::clone(cache));
         src.set_adapters(make_plus_one_loras()).unwrap();
         src
     };
@@ -666,12 +666,9 @@ fn control_dma_ring_fences_prior_upload_after_second_launch_failure() {
 
 #[test]
 fn control_audio_istft_partial_tail_covered() {
-    // Full complex `stft_complex` + `istft` unit-impulse reconstruction at `n - 1` for
-    // `n = 1600` (hop-aligned), `n = 1601` (+1 sample), and `n = 1759` (hop - 1) PLUS NOLA
-    // hole refusal is directly unit-tested in:
-    //   `crates/strassen-components/src/audio_dsp.rs::tests::istft_reconstructs_final_partial_hop_impulses_and_rejects_nola_violation`
-    // (strassen-components depends on strassen, so here we also verify the shared `strassen-media`
-    // periodic Hann window & centered reflect-padded STFT frame coverage for 1600, 1601, 1759).
+    // Verify the shared `strassen-media::audio` periodic Hann window & centered reflect-padded
+    // STFT frame coverage for `n = 1600` (hop-aligned), `n = 1601` (+1 sample), and `n = 1759`
+    // (hop - 1).
     use strassen_media::audio::{StftPadMode, hann_window_periodic, stft_magnitude};
 
     assert_eq!(hann_window_periodic(1024).len(), 1024);

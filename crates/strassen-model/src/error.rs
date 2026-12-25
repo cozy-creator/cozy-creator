@@ -23,6 +23,12 @@ pub enum ModelError {
     OracleMismatch(String),
     #[error("execution cancelled")]
     Cancelled,
+    #[error("execution paused at step {next_step}/{total_steps}")]
+    Paused {
+        checkpoint_path: Option<std::path::PathBuf>,
+        next_step: usize,
+        total_steps: usize,
+    },
     #[error("invalid model input: {0}")]
     InvalidInput(String),
     #[error("model execution error: {0}")]

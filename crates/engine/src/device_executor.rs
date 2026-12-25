@@ -61,9 +61,53 @@ fn spool(command: &Command) -> Option<(&str, &Path)> {
     }
 }
 
-/// Full-duplex callback receiving unsolicited Option B scheduler/residency/NCCL/preemption
-/// events (`ResidencyReport`, `Nccl*`, `Gang*`, `Ack*`, `LenderRestored`) pushed by a worker.
+/// Full-duplex callback receiving unsolicited Option B scheduler/residency/NCCL
+/// events (`ResidencyReport`, `Nccl*`) pushed by a worker.
 pub(crate) type EventSink = Arc<dyn Fn(Frame) + Send + Sync>;
+
+/// Bounded write timeout on worker IPC sockets so a stalled worker with a full socket buffer
+/// can never deadlock an `AnswerPush` or `NodeScheduler` reactor thread (`cl-1495`).
+pub(crate) const WORKER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Optional OS handles transferred immediately after an `Answer` frame on the worker IPC stream:
+/// a legacy single `File` descriptor (`answer.descriptor = true`) and/or read-only `SharedSlabRo`
+/// (`memfd`/shm) handles for `ByteGrant { slab_fd: true }` (`cl-1495`).
+#[derive(Default)]
+pub(crate) struct SeamAttachments {
+    pub fd: Option<File>,
+    pub slabs: Vec<Arc<platform::shm::SharedSlabRo>>,
+}
+
+impl SeamAttachments {
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn slabs(slabs: Vec<Arc<platform::shm::SharedSlabRo>>) -> Self {
+        Self { fd: None, slabs }
+    }
+}
+
+/// Authorized tenant & run ownership context required before postprocessing may bind any
+/// worker-reported `blob_id` / `sha256:` reference from Engine's `BlobStore` (`cl-1495`).
+pub(crate) struct BlobAuth<'a> {
+    pub store: &'a crate::blob_store::BlobStore,
+    pub scope: &'a crate::blob_store::BlobScope,
+    pub owner: &'a str,
+}
+
+/// Direct asynchronous push callback for single-hop multiplexed worker answers (`cl-1495`).
+/// Writes an `Answer` frame (plus optional fd / `SCM_RIGHTS` slabs) directly on the active
+/// worker IPC socket.
+pub(crate) type AnswerPush = Arc<dyn Fn(Answer, SeamAttachments) + Send + Sync>;
+
+/// Disposition returned by [`Services::request_async`] (`cl-1495`).
+pub(crate) enum SeamReply {
+    /// Answer ready immediately; write it on the worker socket now.
+    Immediate(Answer, SeamAttachments),
+    /// Answer will be pushed asynchronously on the original `seq` via [`AnswerPush`].
+    Deferred,
+}
 
 pub(crate) trait Services {
     fn progress(&mut self, _: &Frame) {}
@@ -78,6 +122,24 @@ pub(crate) trait Services {
     ) -> io::Result<(Answer, Option<File>)> {
         drop(descriptor);
         Ok((Answer::unavailable(frame.seq), None))
+    }
+    /// Multiplexed async request handler (`cl-1495`). Implementations that support single-hop
+    /// deferred push (e.g. `ChildCall`) may register completion callbacks on `push` and return
+    /// [`SeamReply::Deferred`] so the reader loop never blocks waiting for a child call.
+    fn request_async(
+        &mut self,
+        frame: &Frame,
+        descriptor: Option<File>,
+        _push: Option<&AnswerPush>,
+    ) -> io::Result<SeamReply> {
+        let (answer, out_fd) = self.request(frame, descriptor)?;
+        Ok(SeamReply::Immediate(
+            answer,
+            SeamAttachments {
+                fd: out_fd,
+                slabs: Vec::new(),
+            },
+        ))
     }
 }
 
@@ -595,20 +657,33 @@ pub(crate) fn postprocess(
     spool: &Path,
     reply: &Frame,
 ) -> io::Result<(Value, Vec<AssetBinding>)> {
+    let (result, bindings, _) = postprocess_inline(spool, reply, None)?;
+    Ok((result, bindings))
+}
+
+/// Postprocess an invoke reply, reading inline `< 4 MiB` JSON (`ResultRef::inline_json`),
+/// inline `< 4 MiB` output artifacts (`Output::inline_bytes_b64`), and Engine `BlobStore`-held
+/// artifacts (`Output::blob_id` / forwarded `sha256:` digests) owned by this run in its own
+/// tenant scope without requiring spool files on disk (`cl-1495`).
+pub(crate) fn postprocess_inline(
+    spool: &Path,
+    reply: &Frame,
+    blobs: Option<&BlobAuth<'_>>,
+) -> io::Result<(Value, Vec<AssetBinding>, std::collections::HashMap<String, Vec<u8>>)> {
     let result = read_result(spool, reply)?;
     // A tree is held as its manifest and member files; native executors encode every other output directly.
-    // Custody (`Engine::managed_result`) reads each bound file once, hashing as it copies.
+    // Custody (`Engine::managed_result_record_inline`) reads each bound file/blob once, hashing as it copies.
     let (trees, files): (Vec<_>, Vec<_>) =
         reply.outputs.iter().cloned().partition(|o| o.kind == "tree");
     let reply = &Frame {
         outputs: files,
         ..reply.clone()
     };
-    let mut bindings = bind(spool, reply)?;
+    let (mut bindings, inline_blobs) = bind_inline(spool, reply, blobs)?;
     for tree in &trees {
-        bindings.push(tree_binding(spool, tree)?);
+        bindings.push(tree_binding(spool, tree, blobs)?);
     }
-    Ok((result, bindings))
+    Ok((result, bindings, inline_blobs))
 }
 enum TreeSource { Manifest(String), Directory(String) }
 fn tree_source(reference: &str) -> io::Result<TreeSource> {
@@ -624,8 +699,13 @@ fn tree_source(reference: &str) -> io::Result<TreeSource> {
 
 /// An output tree as the machine holds it: each regular file of its spool directory linked as
 /// the spool's `sha256-<hex>`, and a manifest naming them by path (`api::tree`), which the
-/// output binds to. A tree forwarded from a child (`sha256:<manifest>`) is already both.
-fn tree_binding(spool: &Path, output: &Output) -> io::Result<AssetBinding> {
+/// output binds to. A tree forwarded from a child (`sha256:<manifest>`) is already both (in
+/// Engine's zero-copy `BlobStore` or the spool).
+fn tree_binding(
+    spool: &Path,
+    output: &Output,
+    blobs: Option<&BlobAuth<'_>>,
+) -> io::Result<AssetBinding> {
     let invalid = |why: &str| io::Error::new(io::ErrorKind::InvalidData, format!("output tree: {why}"));
     let hash = |path: &Path| -> io::Result<(String, u64)> {
         let mut file = open_artifact(spool, path)?;
@@ -655,13 +735,44 @@ fn tree_binding(spool: &Path, output: &Output) -> io::Result<AssetBinding> {
             name
         }
     };
-    let mut bytes = Vec::new();
-    open_artifact(spool, Path::new(&name))?.read_to_end(&mut bytes)?;
+    let blob_manifest = name
+        .strip_prefix("sha256-")
+        .and_then(crate::blob_store::BlobId::from_digest_str)
+        .and_then(|hex| {
+            blobs.and_then(|auth| {
+                let key = auth.scope.key(hex);
+                auth.store.is_owned_by(&key, auth.owner).then_some((auth.store, key))
+            })
+        });
+    let bytes = if let Some((store, key)) = blob_manifest {
+        store.read_bytes(&key)?
+    } else {
+        let mut bytes = Vec::new();
+        open_artifact(spool, Path::new(&name))?.read_to_end(&mut bytes)?;
+        bytes
+    };
     let files = crate::trees::parse(&bytes).map_err(|e| invalid(&e.to_string()))?;
     let mut content = 0;
     for object in files.values() {
-        let member = format!("sha256-{}", object.sha256);
-        if open_artifact(spool, Path::new(&member))?.metadata()?.len() != object.length {
+        let blob_meta = crate::blob_store::BlobId::from_digest_str(&object.sha256).and_then(
+            |blob_id| {
+                blobs.and_then(|auth| {
+                    let key = auth.scope.key(blob_id);
+                    if auth.store.is_owned_by(&key, auth.owner) {
+                        auth.store.meta(&key)
+                    } else {
+                        None
+                    }
+                })
+            },
+        );
+        let member_len = if let Some(meta) = blob_meta {
+            meta.length
+        } else {
+            let member = format!("sha256-{}", object.sha256);
+            open_artifact(spool, Path::new(&member))?.metadata()?.len()
+        };
+        if member_len != object.length {
             return Err(invalid("a file in the output folder did not match its manifest"));
         }
         content += object.length;
@@ -706,15 +817,51 @@ fn spool_name(reference: &str) -> io::Result<String> {
     }
 }
 
-/// Binds every output to its spool file.
-fn bind(spool: &Path, reply: &Frame) -> io::Result<Vec<AssetBinding>> {
+/// Binds every output to its inline buffer, authorized Engine `BlobStore` handle, or spool file (`cl-1495`).
+fn bind_inline(
+    spool: &Path,
+    reply: &Frame,
+    blobs: Option<&BlobAuth<'_>>,
+) -> io::Result<(Vec<AssetBinding>, std::collections::HashMap<String, Vec<u8>>)> {
+    use base64::Engine as _;
     let invalid = |detail: &str| io::Error::new(io::ErrorKind::InvalidData, detail.to_string());
     let mut total = 0u64;
     let mut bindings = vec![];
+    let mut inline_blobs = std::collections::HashMap::new();
     for output in &reply.outputs {
-        let name = spool_name(&output.asset_ref)?;
-        // Its bytes are read once, by custody; here only their length is bound.
-        let length = open_artifact(spool, Path::new(&name))?.metadata()?.len();
+        let name = if !output.blob_id.is_empty() {
+            let hex = output.blob_id.trim_start_matches("sha256:");
+            format!("blob:{hex}")
+        } else {
+            spool_name(&output.asset_ref)?
+        };
+        let blob_meta = name
+            .strip_prefix("blob:")
+            .or_else(|| name.strip_prefix("sha256-"))
+            .and_then(crate::blob_store::BlobId::from_digest_str)
+            .and_then(|blob_id| {
+                blobs.and_then(|auth| {
+                    let key = auth.scope.key(blob_id);
+                    if auth.store.is_owned_by(&key, auth.owner) {
+                        auth.store.meta(&key)
+                    } else {
+                        None
+                    }
+                })
+            });
+        let length = if let Some(b64) = output.inline_bytes_b64.as_deref() {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|_| invalid("An inline output artifact carried invalid base64."))?;
+            let len = decoded.len() as u64;
+            inline_blobs.insert(name.clone(), decoded);
+            len
+        } else if let Some(meta) = blob_meta {
+            meta.length
+        } else {
+            // Its bytes are read once, by custody; here only their length is bound.
+            open_artifact(spool, Path::new(&name))?.metadata()?.len()
+        };
         if output.size_bytes.is_some_and(|n| n != length) {
             return Err(invalid("An output file changed size before it could be saved."));
         }
@@ -733,7 +880,7 @@ fn bind(spool: &Path, reply: &Frame) -> io::Result<Vec<AssetBinding>> {
             length,
         });
     }
-    Ok(bindings)
+    Ok((bindings, inline_blobs))
 }
 
 /// Fail closed (`cl-1446`, reopens `cr-397`): refuse starting a strict-pinned GPU executor
@@ -941,10 +1088,12 @@ impl DeviceExecutor {
             ));
         }
         let parent = unready.parent;
+        let writer_stream = stream.try_clone()?;
+        let _ = writer_stream.set_write_timeout(Some(WORKER_WRITE_TIMEOUT));
         let mut executor = Self {
             child: None,
             exact,
-            writer: Arc::new(Mutex::new(stream.try_clone()?)),
+            writer: Arc::new(Mutex::new(writer_stream)),
             stream,
             birth,
             hello: Hello::default(),
@@ -1010,7 +1159,7 @@ impl DeviceExecutor {
     }
 
     /// Register a persistent full-duplex sink receiving unsolicited Option B events pushed by this
-    /// worker (`ResidencyReport`, `Nccl*`, `Gang*`, `Ack*`, `LenderRestored`).
+    /// worker (`ResidencyReport`, `Nccl*`).
     pub(crate) fn set_event_sink(&mut self, sink: Option<EventSink>) {
         self.event_sink = sink;
     }
@@ -1226,6 +1375,7 @@ impl DeviceExecutor {
             "executor stalled on liveness evidence; stopping"
         );
         let _ = self.cancellation.kill();
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
         io::Error::new(
             io::ErrorKind::TimedOut,
             ExecutorStalled { pid, report },
@@ -1271,6 +1421,29 @@ impl DeviceExecutor {
         let initial_obs = sampler.sample(progress_count);
         let initial_report = tracker.observe(&initial_obs, Instant::now());
         services.liveness(&initial_report);
+        // Gate asynchronous single-hop `AnswerPush` frames to this command's lifetime (`cl-1495`).
+        struct PushGuard {
+            active: Arc<AtomicBool>,
+            killed: Arc<AtomicBool>,
+            writer: Arc<Mutex<LocalStream>>,
+        }
+        impl Drop for PushGuard {
+            fn drop(&mut self) {
+                self.active.store(false, Ordering::Release);
+                // Only wait on `writer` to drain when the worker is still healthy and will be
+                // reused; never deadlock teardown on a stalled/killed worker socket.
+                if !self.killed.load(Ordering::Acquire) {
+                    let _drain = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        let invoke_active = Arc::new(AtomicBool::new(true));
+        let _push_guard = PushGuard {
+            active: Arc::clone(&invoke_active),
+            killed: Arc::clone(&self.cancellation.killed),
+            writer: Arc::clone(&self.writer),
+        };
+        let deferred_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // Sample cadence is resolution for OS/GPU meter reads, never a timeout verdict.
         self.stream.set_read_timeout(Some(sample_interval))?;
         let mut reader = seam::FrameReader::default();
@@ -1296,7 +1469,15 @@ impl DeviceExecutor {
                             "The run was canceled and its model worker stopped.",
                         ));
                     }
-                    let obs = sampler.sample(progress_count);
+                    let obs = if deferred_in_flight.load(Ordering::Acquire) > 0 {
+                        platform::liveness::Observation {
+                            progress: progress_count,
+                            waits_on: Some("child call".into()),
+                            ..Default::default()
+                        }
+                    } else {
+                        sampler.sample(progress_count)
+                    };
                     let report = tracker.observe(&obs, Instant::now());
                     services.liveness(&report);
                     if report.is_stalled() {
@@ -1331,16 +1512,7 @@ impl DeviceExecutor {
                     | Event::NcclUniqueIdMinted
                     | Event::NcclCommReady
                     | Event::NcclInitFailed
-                    | Event::NcclCommAborted
-                    | Event::GangStepStopped
-                    | Event::AckYielded
-                    | Event::AckNotYieldable
-                    | Event::LenderRestored
-                    | Event::GangResumed
-                    | Event::ExpandRankStaged
-                    | Event::GangReconfigStopped
-                    | Event::GangReconfigResumed
-                    | Event::GangReconfigRejected,
+                    | Event::NcclCommAborted,
                 ) => {
                     if frame.malformed.is_empty() {
                         services.event(&frame);
@@ -1355,7 +1527,7 @@ impl DeviceExecutor {
                 Some(Event::Request) if outside => {
                     // A queued preflight has no current attempt's spool or child-call grants.
                     noted_progress = true;
-                    self.answer(&frame, &mut Baseline)?;
+                    self.answer(&frame, &mut Baseline, None, None)?;
                 }
                 Some(Event::Request)
                     if matches!(frame.request, Some(Request::StageMemoLookup(_) | Request::StageMemoStore(_))) =>
@@ -1369,7 +1541,12 @@ impl DeviceExecutor {
                 }
                 Some(Event::Request) => {
                     noted_progress = true;
-                    self.answer(&frame, services)?;
+                    self.answer(
+                        &frame,
+                        services,
+                        Some(&invoke_active),
+                        Some(&deferred_in_flight),
+                    )?;
                 }
                 Some(Event::Unknown) => (),
                 None if frame.reply == command.name() && request.is_none_or(|id|
@@ -1400,21 +1577,77 @@ impl DeviceExecutor {
         }
     }
 
-    fn answer(&mut self, frame: &Frame, services: &mut impl Services) -> io::Result<()> {
+    fn answer(
+        &mut self,
+        frame: &Frame,
+        services: &mut impl Services,
+        invoke_active: Option<&Arc<AtomicBool>>,
+        deferred_in_flight: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> io::Result<()> {
+        struct DeferredGuard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for DeferredGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let descriptor = match frame.descriptor {
             true => Some(File::from(platform::handles::recv_fd(&self.stream)?)),
             false => None,
         };
-        let (mut answer, descriptor) = services.request(frame, descriptor)?;
-        answer.event = "answer".into();
-        answer.seq = frame.seq;
-        answer.descriptor = descriptor.is_some();
-        let mut writer = self.writer.lock().unwrap();
-        write_frame(&mut writer, &answer)?;
-        if let Some(descriptor) = descriptor {
-            platform::handles::send_fd(&writer, &descriptor)?;
+        let hold = deferred_in_flight.map(|counter| {
+            counter.fetch_add(1, Ordering::AcqRel);
+            Arc::new(Mutex::new(Some(DeferredGuard(Arc::clone(counter)))))
+        });
+        let push = invoke_active.map(|active| -> AnswerPush {
+            let writer = Arc::clone(&self.writer);
+            let active = Arc::clone(active);
+            let seq = frame.seq;
+            let hold_for_push = hold.clone();
+            Arc::new(move |mut answer: Answer, attachments: SeamAttachments| {
+                let is_progress = answer.ok && answer.state == "progress";
+                if active.load(Ordering::Acquire) {
+                    answer.event = "answer".into();
+                    answer.seq = seq;
+                    answer.descriptor = attachments.fd.is_some();
+                    let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+                    if active.load(Ordering::Acquire) && write_frame(&mut guard, &answer).is_ok() {
+                        if let Some(fd) = attachments.fd {
+                            let _ = platform::handles::send_fd(&guard, &fd);
+                        }
+                        for slab in &attachments.slabs {
+                            if platform::shm::send_slab_fd(&guard, slab).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !is_progress {
+                    if let Some(h) = &hold_for_push {
+                        h.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    }
+                }
+            })
+        });
+        match services.request_async(frame, descriptor, push.as_ref())? {
+            SeamReply::Immediate(mut answer, attachments) => {
+                if let Some(h) = &hold {
+                    h.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+                answer.event = "answer".into();
+                answer.seq = frame.seq;
+                answer.descriptor = attachments.fd.is_some();
+                let mut writer = self.writer.lock().unwrap();
+                write_frame(&mut writer, &answer)?;
+                if let Some(descriptor) = attachments.fd {
+                    platform::handles::send_fd(&writer, &descriptor)?;
+                }
+                for slab in &attachments.slabs {
+                    platform::shm::send_slab_fd(&writer, slab).map_err(io::Error::from)?;
+                }
+                Ok(())
+            }
+            SeamReply::Deferred => Ok(()),
         }
-        Ok(())
     }
 
     /// Its Start's `memo`: the tiers its stage memo serves, when this machine memoizes.
@@ -1624,8 +1857,19 @@ pub(crate) fn read_result(spool: &Path, reply: &Frame) -> io::Result<Value> {
         .result_ref
         .as_ref()
         .ok_or_else(|| io::Error::other("The model run completed without returning a result payload."))?;
-    let mut bytes = Vec::new();
-    open_artifact(spool, Path::new(RESULT_DOCUMENT))?.read_to_end(&mut bytes)?;
+    let bytes: Vec<u8> = if let Some(inline) = reference.inline_json.as_deref() {
+        // Inline `< 4 MiB` canonical result JSON (`cl-1495`): zero spool disk read.
+        inline.as_bytes().to_vec()
+    } else if spool.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The model worker omitted inline_json for an inline-only result without a spool directory.",
+        ));
+    } else {
+        let mut buf = Vec::new();
+        open_artifact(spool, Path::new(RESULT_DOCUMENT))?.read_to_end(&mut buf)?;
+        buf
+    };
     if bytes.len() as u64 != reference.length
         || format!("sha256:{}", tensorfs::sha256::hex_digest(&bytes)) != reference.digest
     {
@@ -1665,15 +1909,6 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
         Some("nccl_comm_ready") => Some(Event::NcclCommReady),
         Some("nccl_init_failed") => Some(Event::NcclInitFailed),
         Some("nccl_comm_aborted") => Some(Event::NcclCommAborted),
-        Some("gang_step_stopped") => Some(Event::GangStepStopped),
-        Some("ack_yielded") => Some(Event::AckYielded),
-        Some("ack_not_yieldable") => Some(Event::AckNotYieldable),
-        Some("lender_restored") => Some(Event::LenderRestored),
-        Some("gang_resumed") => Some(Event::GangResumed),
-        Some("expand_rank_staged") => Some(Event::ExpandRankStaged),
-        Some("gang_reconfig_stopped") => Some(Event::GangReconfigStopped),
-        Some("gang_reconfig_resumed") => Some(Event::GangReconfigResumed),
-        Some("gang_reconfig_rejected") => Some(Event::GangReconfigRejected),
         _ => None,
     };
     let seq = fields.get("seq").and_then(Value::as_u64);
@@ -1701,16 +1936,7 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
                 | Event::NcclUniqueIdMinted
                 | Event::NcclCommReady
                 | Event::NcclInitFailed
-                | Event::NcclCommAborted
-                | Event::GangStepStopped
-                | Event::AckYielded
-                | Event::AckNotYieldable
-                | Event::LenderRestored
-                | Event::GangResumed
-                | Event::ExpandRankStaged
-                | Event::GangReconfigStopped
-                | Event::GangReconfigResumed
-                | Event::GangReconfigRejected,
+                | Event::NcclCommAborted,
             ),
             _,
         ) => Ok(Frame {

@@ -35,6 +35,10 @@ pub use crate::llm_arch::{
     register_global_prompt_asset_loader, with_global_llm_arch_registry,
 };
 
+/// In every config handed to an [`LlmArchSpec`]: whether the weights hold llama.cpp's converter's values
+/// (`tensorfs::format::Component::gguf_values`) or Hugging Face's.
+pub use tensorfs::format::GGUF_VALUES;
+
 /// Summary returned after mounting a native LLM / text-encoder checkpoint into a
 /// [`CheckpointWeightStore`] slot.
 #[derive(Clone)]
@@ -50,7 +54,6 @@ pub struct MountedNativeLlm {
     pub hidden_size: usize,
     pub has_vision: bool,
     pub has_output_norm: bool,
-    pub uses_gguf_keys: bool,
     pub approx_weight_bytes: u64,
 }
 
@@ -63,7 +66,6 @@ impl std::fmt::Debug for MountedNativeLlm {
             .field("hidden_size", &self.hidden_size)
             .field("has_vision", &self.has_vision)
             .field("has_output_norm", &self.has_output_norm)
-            .field("uses_gguf_keys", &self.uses_gguf_keys)
             .field("approx_weight_bytes", &self.approx_weight_bytes)
             .finish()
     }
@@ -472,10 +474,16 @@ pub fn gguf_kv_json_to_common_hf_json(raw: &Json) -> Result<Json> {
         obj.get(&format!("{arch}.{suffix}")).and_then(Json::as_f64)
     };
     let mut out = serde_json::Map::new();
-    out.insert("cozy_gguf_canonical".into(), Json::Bool(true));
+    // The checkpoint may say otherwise: its tensors can be another file's than its GGUF metadata (`--base`).
+    out.insert(GGUF_VALUES.into(), obj.get(GGUF_VALUES).cloned().unwrap_or(Json::Bool(true)));
     out.insert("model_type".into(), Json::String(arch.to_owned()));
+    // `block_count` counts the MTP head's layers too.
+    let mtp_layers = get_u64("nextn_predict_layers").unwrap_or(0);
+    if mtp_layers > 0 {
+        out.insert("mtp_num_hidden_layers".into(), Json::from(mtp_layers));
+    }
     if let Some(v) = get_u64("block_count") {
-        out.insert("num_hidden_layers".into(), Json::from(v));
+        out.insert("num_hidden_layers".into(), Json::from(v.saturating_sub(mtp_layers)));
     }
     if let Some(v) = get_u64("embedding_length") {
         out.insert("hidden_size".into(), Json::from(v));
@@ -567,7 +575,7 @@ pub fn gguf_meta_to_common_hf_json(meta: &GgufMetadata) -> Result<Json> {
     )
     .map_err(|e| Error::Config(format!("parse synthesized GGUF config json: {e}")))?;
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("cozy_gguf_canonical".into(), Json::Bool(true));
+        obj.insert(GGUF_VALUES.into(), Json::Bool(true));
         if let Some(sections) = meta.rope_dimension_sections() {
             obj.insert(
                 "rope_scaling".into(),
@@ -863,7 +871,13 @@ fn load_cozytensors_llm_tokenizer(
         return apply_extras(tok);
     }
 
-    // 3. Fallback path: GGUF KV JSON embedded tokenizer arrays
+    // 3. Fallback path: the tokenizer in a GGUF's own metadata, which a v2 config leaves to the import's record
+    let record = (comp.assets.keys())
+        .filter(|_| raw_cfg.get("tokenizer.ggml.tokens").is_none())
+        .find(|name| tensorfs::format::is_gguf_record(name))
+        .and_then(|name| serde_json::from_slice(&ckpt.asset(&comp.name, name).ok()?).ok())
+        .map(normalize_gguf_kv_json);
+    let raw_cfg = record.as_ref().unwrap_or(raw_cfg);
     if let Some(tokens_arr) = raw_cfg
         .get("tokenizer.ggml.tokens")
         .and_then(Json::as_array)
@@ -975,6 +989,36 @@ pub fn has_mtp_draft_weights(store: &CheckpointWeightStore, slot: &str, retained
         || (store.contains(slot, "mtp.enorm.weight") && store.contains(slot, "mtp.eh_proj.weight"))
 }
 
+/// Whether to draft with the MTP head that the config declares: `false` if its weights aren't there. An error if
+/// a GGUF counts the head's layer otherwise than `block_count` does, which includes it: a layer of the model would
+/// be lost, or the head would run as one.
+pub fn resolve_mtp_draft(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    declares_head: bool,
+    declared: usize,
+    retained: usize,
+) -> Result<bool> {
+    let has = |n: usize, part: &str| store.contains(slot, &format!("blk.{n}.{part}.weight"));
+    let is_layer = |n| has(n, "attn_norm") || has(n, "hc_attn_norm");
+    let is_head = |n| has(n, "nextn.enorm") || has(n, "nextn.eh_proj");
+    if retained == declared {
+        if declares_head && is_layer(declared) && !is_head(declared) {
+            return Err(Error::Config(format!(
+                "this model file's header is wrong: it says that blk.{declared} is the MTP head, but that is a layer \
+                 of the model. `block_count` has to include the head's layers"
+            )));
+        }
+        if let Some(last) = declared.checked_sub(1).filter(|&n| is_head(n)) {
+            return Err(Error::Config(format!(
+                "this model file's header is wrong: it counts blk.{last} as a layer of the model, but that is an MTP \
+                 head. `nextn_predict_layers` has to say how many layers the head has"
+            )));
+        }
+    }
+    Ok(declares_head && has_mtp_draft_weights(store, slot, retained))
+}
+
 fn resolve_arch_spec_for_config(
     registry: &LlmArchRegistry,
     ckpt: &Checkpoint,
@@ -1015,13 +1059,12 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
     }
     validate_cozytensors_component_encodings(comp, headless)?;
 
-    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
+    let mut raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
     let spec = resolve_arch_spec_for_config(registry, ckpt, &raw_cfg, &comp.name)?;
-
-    let uses_gguf_keys = comp
-        .tensors
-        .iter()
-        .any(|t| t.key == "token_embd.weight" || t.key.starts_with("blk."));
+    let gguf_values = comp.gguf_values();
+    if let Some(config) = raw_cfg.as_object_mut() {
+        config.insert(GGUF_VALUES.into(), gguf_values.into());
+    }
 
     let approx_weight_bytes: u64 = comp
         .tensors
@@ -1039,7 +1082,14 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
     let key_map = spec.weight_key_map();
     let mut mount = CheckpointMount::new(slot, Arc::clone(ckpt), &comp.name);
     if let Some(mapper) = key_map {
-        mount = mount.with_key_map(mapper);
+        mount = mount.with_key_map(move |raw| {
+            let key = mapper(raw)?;
+            // `tfs import` calls a GGUF's `ssm_a`, which is `-exp(A_log)`, `A_log`.
+            match key.strip_suffix(".ssm_a_log") {
+                Some(block) if gguf_values => Some(format!("{block}.ssm_a")),
+                _ => Some(key),
+            }
+        });
     }
     if headless {
         mount = mount.without_lm_head();
@@ -1088,7 +1138,6 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
         raw_config: &raw_cfg,
         sibling_mmproj_json: sibling_mmproj_json.as_ref(),
         tokenizer: &tokenizer,
-        uses_gguf_keys,
     })?;
 
     let has_output_norm =
@@ -1106,7 +1155,6 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
         has_vision: parsed.facts.has_vision,
         facts: parsed.facts,
         has_output_norm,
-        uses_gguf_keys,
         approx_weight_bytes,
     })
 }
@@ -1227,7 +1275,6 @@ pub fn mount_gguf_llm_into_store_with_registry(
         facts: parsed.facts,
         has_output_norm: store.contains(slot, "output_norm.weight")
             || store.contains(slot, "output_hc_norm.weight"),
-        uses_gguf_keys: true,
         approx_weight_bytes,
     })
 }
@@ -1512,6 +1559,7 @@ mod tests {
         forward: mock_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     struct MockArchSpec;

@@ -295,11 +295,11 @@ impl Drop for Within<'_> {
 pub(crate) type Failure = (&'static str, String);
 
 /// What a model is made from: a source a run names, or a file written to this machine
-/// (`object://`), the only way a local file reaches it.
+/// (`object://sha256:<hex>/<name>`), the only way a local file reaches it.
 #[derive(Clone, Copy)]
 pub(crate) enum ModelSource<'a> {
     Named(&'a str),
-    Written(&'a Path),
+    Written { file: &'a Path, object: &'a str },
 }
 
 /// A source a run names: `hf://`, `civitai://`, an https URL, or a file written to this machine
@@ -606,12 +606,12 @@ impl Publisher {
         stop: Option<&Stop>, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
-        let source = match source {
+        let (source, written) = match source {
             ModelSource::Named(named) if named.starts_with("object://") || named.starts_with("input://") => {
                 return Err(("invalid_request", format!("{named} is a written file, which only a model upload makes into a model")));
             }
-            ModelSource::Named(named) => named_source(named).map(|()| named.to_owned())?,
-            ModelSource::Written(file) => file.display().to_string(),
+            ModelSource::Named(named) => named_source(named).map(|()| (named.to_owned(), None))?,
+            ModelSource::Written { file, object } => (file.display().to_string(), Some(object)),
         };
         let source = source.as_str();
         crate::private_io::check_model_source(source).map_err(|error| ("private_model_import_unsupported", error.to_string()))?;
@@ -621,7 +621,7 @@ impl Publisher {
         let gate = self.making.lock().unwrap().entry(key.clone()).or_default().clone();
         let made = {
             let _one = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            make_source(&self.store, source, profiles, trained_on, providers, stop.cloned(), progress)
+            make_source(&self.store, (source, written), profiles, trained_on, providers, stop.cloned(), progress)
         };
         let mut making = self.making.lock().unwrap();
         if Arc::strong_count(&gate) == 2 {
@@ -2378,7 +2378,7 @@ pub(crate) struct Made {
     /// `local/source-<hash>`, named by the source's pinned spelling and converter.
     pub model: String,
     pub header: ObjectRef,
-    /// The pinned source the provider resolved.
+    /// The pinned source the provider resolved, or a written file's object.
     pub resolved: String,
     pub profiles: Vec<String>,
     /// How TensorFS read the source's layout, and what it verified it as: `detected h3.lora
@@ -2425,10 +2425,11 @@ pub(crate) fn served(source: &str, providers: &Providers, stop: &Stop) -> Result
 
 /// `source` imported into a local model (normalized at ingest, design §6), or the one already
 /// made from its pinned spelling by the same converter tables: a moving revision is read again,
-/// a pinned one is reused.
+/// a pinned one is reused. A `written` file is pinned by its object, its digest and name: its path
+/// is this machine's alone.
 fn make_source(
     store: &Store,
-    source: &str,
+    (source, written): (&str, Option<&str>),
     profiles: &[String],
     trained_on: &str,
     providers: &Providers,
@@ -2444,9 +2445,10 @@ fn make_source(
     let listed = tensorfs_tools::import::remote::parse(source)
         .and_then(|spec| tensorfs_tools::import::remote::list(&spec, &access))
         .map_err(|e| refused("model_source_failed", e))?;
+    let pinned = written.unwrap_or(&listed.pinned);
     let tables = tensorfs_tools::import::tables_digest();
     let families = tensorfs_tools::family::families_digest();
-    let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/1", listed.pinned, converter, tables, families, trained_on]))
+    let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/1", pinned, converter, tables, families, trained_on]))
         .map_err(|e| io_failure(io::Error::other(e)))?;
     let name = format!("source-{}", &sha256::hex_digest(&identity)[..40]);
     let made = |header: ObjectRef| {
@@ -2457,7 +2459,7 @@ fn make_source(
             model: format!("local/{name}"),
             format: family.map_or(format.clone(), |f| format!("{format}; {f}")),
             header,
-            resolved: listed.pinned.clone(),
+            resolved: pinned.to_owned(),
             profiles: profiles.to_vec(),
             trigger: listed.trigger.clone(),
         }
@@ -4187,41 +4189,40 @@ mod tests {
     fn builtin_fallback_strictly_gates_error_codes_release_version_and_digest() {
         // Release fallback only triggers on `package_absent`, never on yanked `release_absent` or network errors.
         assert_eq!(
-            builtin_fallback_release("_/ideogram-4-6", ("package_absent", "no pkg".into())).unwrap(),
-            "0.1.0"
+            builtin_fallback_release("_/p-h3-image", ("package_absent", "no pkg".into())).unwrap(),
+            "0.6.1"
         );
-        assert!(builtin_fallback_release("_/ideogram-4-6", ("release_absent", "yanked".into())).is_err());
-        assert!(builtin_fallback_release("_/ideogram-4-6", ("catalog_read_failed", "503".into())).is_err());
+        assert!(builtin_fallback_release("_/p-h3-image", ("release_absent", "yanked".into())).is_err());
+        assert!(builtin_fallback_release("_/p-h3-image", ("catalog_read_failed", "503".into())).is_err());
         assert!(builtin_fallback_release("alice/unknown", ("package_absent", "no pkg".into())).is_err());
 
         // Card fallback requires absent package/release, empty digest, and matching release version.
-        let ok = builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("package_absent", "no pkg".into()))
+        let ok = builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("package_absent", "no pkg".into()))
             .expect("matching builtin card fallback");
         assert!(ok.wasm.is_none());
-        assert!(builtin_fallback_card("_/ideogram-4-6", "v0.1.0", "", ("release_absent", "no rel".into())).is_ok());
+        assert!(builtin_fallback_card("_/p-h3-image", "v0.6.1", "", ("release_absent", "no rel".into())).is_ok());
         // Mismatched version must fail loudly (never poison cache under 9.9.9).
-        assert!(builtin_fallback_card("_/ideogram-4-6", "9.9.9", "", ("release_absent", "no rel".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "9.9.9", "", ("release_absent", "no rel".into())).is_err());
         // Non-empty pinned digest must never be bypassed.
-        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "sha256:abc", ("package_absent", "no pkg".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "sha256:abc", ("package_absent", "no pkg".into())).is_err());
         // Transient errors & integrity refusals must never be swallowed.
-        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("release_changed", "tampered".into())).is_err());
-        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("catalog_read_failed", "timeout".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("release_changed", "tampered".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("catalog_read_failed", "timeout".into())).is_err());
     }
 
     #[test]
-    fn renamed_moss_resolves_after_engine_promotes_real_child_models() {
-        let mut doc = api::builtins::find("_/moss-image").unwrap().interface_value();
-        let package = "acme/preview";
-        doc["package"] = json!(package);
+    fn minimax_h3_keeps_its_application_after_engine_promotes_real_child_models() {
+        let package = "_/minimax-h3";
+        let doc = api::builtins::find(package).unwrap().interface_value();
         let native = NativeExecutor::Strassen("cozy-runtime".into());
-        assert_eq!(api::interface::application(&doc), Some("moss_image:app"));
+        assert_eq!(api::interface::application(&doc), Some("h3:app"));
         let promoted = execution_interface(package, &doc, Some(&native)).unwrap();
-        for function in ["generate", "image"] {
+        for function in ["generate", "edit"] {
             let entry = api::interface::entrypoint(&promoted, function).unwrap();
             let slots = api::interface::models(entry);
-            assert!(slots.iter().any(|s| s["slot"] == "model" && s["source_path"].is_string()));
+            assert!(slots.iter().any(|s| s["slot"] == "base_model" && s["source_path"].is_string()));
         }
-        assert_eq!(api::interface::application(&promoted), Some("moss_image:app"));
+        assert_eq!(api::interface::application(&promoted), Some("h3:app"));
     }
 
     #[test]
@@ -4916,14 +4917,14 @@ mod tests {
         // `Value::Null` (e.g. warm sets with no request input) skips nothing.
         assert!(unneeded_slots(&h3_iface, "generate", &Value::Null).is_empty());
 
-        // Fibo 2.0 default requests skip both `upsampler` and `edit_upsampler` on-demand slots.
-        let fibo = api::builtins::find("fibo-2").expect("fibo-2 builtin");
-        let fibo_iface = fibo.interface_value();
+        // Qwen-Image 2.1 default requests skip both `expander_t2i` and `expander_i2i` on-demand slots.
+        let qwen = api::builtins::find("qwen-image-2").expect("qwen-image-2 builtin");
+        let qwen_iface = qwen.interface_value();
         for ep in ["generate", "generate_turbo", "image"] {
-            let skipped = unneeded_slots(&fibo_iface, ep, &json!({}));
+            let skipped = unneeded_slots(&qwen_iface, ep, &json!({}));
             assert!(
-                skipped.contains("upsampler") && skipped.contains("edit_upsampler"),
-                "fibo-2/{ep} default request must skip upsampler and edit_upsampler: {skipped:?}"
+                skipped.contains("expander_t2i") && skipped.contains("expander_i2i"),
+                "qwen-image-2/{ep} default request must skip expander_t2i and expander_i2i: {skipped:?}"
             );
         }
     }

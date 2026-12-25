@@ -336,6 +336,11 @@ pub(crate) fn authorized(home: &Home) -> bool {
     peer_entries(home).is_ok_and(|entries| !entries.is_empty())
 }
 
+/// Whether nobody is admitted. An unreadable file doesn't say so, and the listener paired computers use stays open.
+pub(crate) fn unshared(home: &Home) -> bool {
+    peer_entries(home).is_ok_and(|entries| entries.is_empty())
+}
+
 pub(crate) fn parse_peer_entry(entry: &PeerEntry) -> io::Result<MlDsa65VerifyingKey> {
     let spelled = entry.public_key.trim();
     match entry.alg.as_deref() {

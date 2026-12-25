@@ -3,7 +3,7 @@
 //! Runs HuggingFace `facebook/dinov2-base` (ViT-B/14), `facebook/dinov2-large` (ViT-L/14),
 //! `facebook/dinov2-with-registers-base`, `facebook/dinov2-with-registers-large`, and SwiGLU
 //! variants (`facebook/dinov2-giant`, `facebook/dinov2-with-registers-giant`) directly on
-//! `strassen::v1` (CPU & CUDA, `#![forbid(unsafe_code)]`, zero Python / PyTorch / ONNX):
+//! Strassen (CPU & CUDA, `#![forbid(unsafe_code)]`, zero Python / PyTorch / ONNX):
 //!
 //! - **Zero `config.json` required**: auto-detects `hidden_size`, `num_hidden_layers`,
 //!   `patch_size`, `num_attention_heads`, `num_register_tokens`, `use_swiglu_ffn`, and source
@@ -24,22 +24,21 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::f16_bits_to_f32;
-use strassen::ctx::StepCtx;
-use strassen::nn::{
-    self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, LayerScale, Linear, UlyssesMode,
+use strassen::author::{
+    AuthorResult, BiasMode, CheckpointWeightStore, HostNet, Net, OperationId, Value, decode_f32_slice,
+    encode_f32_slice,
 };
-use strassen::diffusion::f32_to_bf16_bits;
-use strassen::engine::Engine;
-use strassen::{DType, Layout};
+use strassen::exec::{GateMode, TensorDesc};
 use strassen::shape::DimVec;
-use strassen::tensor::Tensor;
-use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
+use strassen::{DType, Engine, Layout};
 use strassen_media::RgbImage;
 
 use crate::metrics::clip::{clip_cosine_similarity, l2_normalize_f64};
 use crate::metrics::face_id::{TensorMap, parse_safetensors_file_with_limit};
 use crate::metrics::similarity::SubjectSimilarityScorer;
+use crate::metrics::vit::{
+    author_err, cast_float_tensors, compute_dtype, pixel_tensor, self_attention, weight_store,
+};
 use crate::{EvalError, Result};
 
 /// Standard ImageNet RGB channel mean used by DINOv2 (`BitImageProcessor` default).
@@ -61,9 +60,6 @@ pub const DEFAULT_DINOV2_RESIZE_SHORTEST_EDGE: usize = 256;
 /// Hardened upper bound for DINOv2 `.safetensors` files (5 GiB covers full F32 DINOv2-giant
 /// checkpoints while rejecting runaway allocations).
 pub const MAX_DINOV2_SAFETENSORS_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-
-/// Default Strassen scratch buffer size per forward step (128 MiB).
-const DEFAULT_DINOV2_SCRATCH_BYTES: usize = 128 * 1024 * 1024;
 
 // ============================================================================
 // Pure-Rust DINOv2 Image Preprocessor
@@ -298,230 +294,6 @@ pub fn interpolate_dinov2_pos_embeddings(
     }
 
     Ok(out)
-}
-
-// ============================================================================
-// Tensor Dtype Conversion Helpers
-// ============================================================================
-
-fn decode_tensor_bytes_to_f32(bytes: &[u8], dtype: DType) -> Result<Vec<f32>> {
-    match dtype {
-        DType::F32 => {
-            let (chunks, rem) = bytes.as_chunks::<4>();
-            if !rem.is_empty() {
-                return Err(EvalError::Config(format!(
-                    "DINOv2 F32 tensor byte length {} is not divisible by 4",
-                    bytes.len()
-                )));
-            }
-            Ok(chunks
-                .iter()
-                .map(|&chunk| f32::from_le_bytes(chunk))
-                .collect())
-        }
-        DType::Bf16 => {
-            let (chunks, rem) = bytes.as_chunks::<2>();
-            if !rem.is_empty() {
-                return Err(EvalError::Config(format!(
-                    "DINOv2 BF16 tensor byte length {} is not divisible by 2",
-                    bytes.len()
-                )));
-            }
-            Ok(chunks
-                .iter()
-                .map(|&chunk| f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16))
-                .collect())
-        }
-        DType::Fp16 => {
-            let (chunks, rem) = bytes.as_chunks::<2>();
-            if !rem.is_empty() {
-                return Err(EvalError::Config(format!(
-                    "DINOv2 FP16 tensor byte length {} is not divisible by 2",
-                    bytes.len()
-                )));
-            }
-            Ok(chunks
-                .iter()
-                .map(|&chunk| f16_bits_to_f32(u16::from_le_bytes(chunk)))
-                .collect())
-        }
-        other => Err(EvalError::Config(format!(
-            "unsupported DINOv2 floating-point tensor dtype `{other}`"
-        ))),
-    }
-}
-
-fn encode_f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-    }
-    out
-}
-
-fn convert_float_tensors_to_bf16(map: &mut TensorMap) {
-    for (bytes, _shape, dtype) in map.values_mut() {
-        match *dtype {
-            DType::F32 => {
-                let mut bf16_bytes = Vec::with_capacity(bytes.len() / 2);
-                for &chunk in bytes.as_chunks::<4>().0 {
-                    let v = f32::from_le_bytes(chunk);
-                    bf16_bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                }
-                *bytes = bf16_bytes;
-                *dtype = DType::Bf16;
-            }
-            DType::Fp16 => {
-                let mut bf16_bytes = Vec::with_capacity(bytes.len());
-                for &chunk in bytes.as_chunks::<2>().0 {
-                    let v = f16_bits_to_f32(u16::from_le_bytes(chunk));
-                    bf16_bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                }
-                *bytes = bf16_bytes;
-                *dtype = DType::Bf16;
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Keep F32 weights intact on CPU and upcast any BF16/FP16 tensors to F32 so CPU embeddings match
-/// upstream FP32 precision without unnecessary BF16 truncation.
-fn convert_float_tensors_to_f32(map: &mut TensorMap) {
-    for (bytes, _shape, dtype) in map.values_mut() {
-        match *dtype {
-            DType::Bf16 => {
-                let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
-                for &chunk in bytes.as_chunks::<2>().0 {
-                    let v = f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16);
-                    f32_bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                *bytes = f32_bytes;
-                *dtype = DType::F32;
-            }
-            DType::Fp16 => {
-                let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
-                for &chunk in bytes.as_chunks::<2>().0 {
-                    let v = f16_bits_to_f32(u16::from_le_bytes(chunk));
-                    f32_bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                *bytes = f32_bytes;
-                *dtype = DType::F32;
-            }
-            _ => {}
-        }
-    }
-}
-
-fn load_linear_dtype(
-    w: &WeightLoader,
-    name: &str,
-    in_features: usize,
-    out_features: usize,
-    has_bias: bool,
-    dtype: DType,
-) -> strassen::Result<Linear> {
-    if dtype == DType::Bf16 {
-        return if has_bias {
-            w.linear_bias(name, in_features, out_features)
-        } else {
-            w.linear(name, in_features, out_features)
-        };
-    }
-    let sub = w.pp(name);
-    let weight = sub.tensor_dtype("weight", [out_features, in_features], dtype)?;
-    let bias = if has_bias {
-        Some(sub.tensor_dtype("bias", [out_features], dtype)?)
-    } else {
-        None
-    };
-    Ok(Linear {
-        weight,
-        bias,
-        in_features,
-        out_features,
-        quantizable: false,
-        lora_target: name.to_owned(),
-    })
-}
-
-fn load_conv2d_dtype(
-    w: &WeightLoader,
-    name: &str,
-    cfg: Conv2dConfig,
-    dtype: DType,
-) -> strassen::Result<Conv2d> {
-    if dtype == DType::Bf16 {
-        return w.conv2d(name, cfg);
-    }
-    let sub = w.pp(name);
-    let weight = sub.tensor_dtype(
-        "weight",
-        [
-            cfg.out_channels,
-            cfg.in_channels / cfg.groups,
-            cfg.kernel.0,
-            cfg.kernel.1,
-        ],
-        dtype,
-    )?;
-    let bias = if cfg.bias {
-        Some(sub.tensor_dtype("bias", [cfg.out_channels], dtype)?)
-    } else {
-        None
-    };
-    Ok(Conv2d {
-        weight,
-        bias,
-        config: cfg,
-        lora_target: name.to_owned(),
-    })
-}
-
-fn load_layer_norm_dtype(
-    w: &WeightLoader,
-    name: &str,
-    dim: usize,
-    eps: f32,
-    affine: bool,
-    dtype: DType,
-) -> strassen::Result<LayerNorm> {
-    if dtype == DType::Bf16 {
-        return w.layer_norm(name, dim, eps, affine);
-    }
-    let sub = w.pp(name);
-    let (weight, bias) = if affine {
-        (
-            Some(sub.tensor_dtype("weight", [dim], dtype)?),
-            Some(sub.tensor_dtype("bias", [dim], dtype)?),
-        )
-    } else {
-        (None, None)
-    };
-    Ok(LayerNorm {
-        weight,
-        bias,
-        dim,
-        eps,
-        affine,
-    })
-}
-
-fn f32_slice_to_host_tensor(
-    values: &[f32],
-    shape: DimVec,
-    dtype: DType,
-) -> strassen::Result<Tensor> {
-    match dtype {
-        DType::Bf16 => {
-            let bytes = encode_f32_to_bf16_bytes(values);
-            Tensor::from_host_bf16(&bytes, shape)
-        }
-        DType::F32 => Tensor::from_host_f32(values, shape),
-        other => Err(strassen::Error::Unsupported(format!(
-            "DINOv2 tensor conversion expects F32 or BF16, got {other}"
-        ))),
-    }
 }
 
 // ============================================================================
@@ -863,382 +635,68 @@ fn infer_dinov2_heads(hidden_size: usize) -> usize {
 }
 
 // ============================================================================
-// Native Strassen DINOv2 Encoder Blocks
+// DINOv2 Encoder
 // ============================================================================
 
-#[derive(Debug)]
-struct Dinov2Attention {
-    query: Linear,
-    key: Linear,
-    value: Linear,
-    out_proj: Linear,
-    attn: Attention,
-}
+/// Record the encoder over `[1, C, image_size, image_size]` pixels and return
+/// `layernorm(CLS)` as `[1, hidden]`.
+fn dinov2_forward<'p>(net: &Net<'p>, pixels: Value<'p>, cfg: &Dinov2Config) -> AuthorResult<Value<'p>> {
+    let (hidden, patches, patch, eps) =
+        (cfg.hidden_size, cfg.num_patches(), cfg.patch_size, cfg.layer_norm_eps);
+    let dtype = net.dtype(pixels)?;
 
-impl Dinov2Attention {
-    fn load(
-        w: &WeightLoader,
-        hidden_size: usize,
-        num_heads: usize,
-        qkv_bias: bool,
-        dtype: DType,
-    ) -> strassen::Result<Self> {
-        let head_dim = hidden_size / num_heads;
-        let qkv = w.pp("attention");
-        Ok(Self {
-            query: load_linear_dtype(&qkv, "query", hidden_size, hidden_size, qkv_bias, dtype)?,
-            key: load_linear_dtype(&qkv, "key", hidden_size, hidden_size, qkv_bias, dtype)?,
-            value: load_linear_dtype(&qkv, "value", hidden_size, hidden_size, qkv_bias, dtype)?,
-            out_proj: load_linear_dtype(
-                &w.pp("output"),
-                "dense",
-                hidden_size,
-                hidden_size,
-                true,
-                dtype,
-            )?,
-            attn: Attention::new(num_heads, head_dim),
-        })
+    // Order of HF `Dinov2WithRegistersEmbeddings`: positions are added to [CLS, patches], then
+    // the register tokens go in after CLS without a position.
+    let emb = net.sub("embeddings");
+    let grid = emb.sub("patch_embeddings").conv2d_grouped(
+        "projection",
+        pixels,
+        hidden,
+        [patch, patch],
+        [patch, patch],
+        [0, 0],
+        1,
+        if cfg.patch_bias { BiasMode::Required } else { BiasMode::None },
+    )?;
+    let grid = emb.permute(emb.reshape(grid, [1, hidden, patches])?, &[0, 2, 1])?;
+    let cls = emb.weight_tensor("cls_token", &[1, 1, hidden], dtype)?;
+    let pos = emb.weight_tensor("position_embeddings", &[1, 1 + patches, hidden], dtype)?;
+    let mut x = emb.add(emb.concat(&[cls, grid], 1)?, pos)?;
+    if cfg.num_register_tokens > 0 {
+        let registers = emb.weight_tensor("register_tokens", &[1, cfg.num_register_tokens, hidden], dtype)?;
+        x = emb.concat(&[emb.slice(x, 1, 0, 1)?, registers, emb.slice(x, 1, 1, patches)?], 1)?;
     }
 
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let (n, seq, hidden) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        let (h, hd) = (self.attn.heads, self.attn.head_dim);
-        ctx.scoped_out([n, seq, hidden], x.dtype(), |s, out| {
-            let flat = x.view([n * seq, hidden])?;
-            let q = self.query.forward(s, &flat)?.view([n, seq, h, hd])?;
-            let k = self.key.forward(s, &flat)?.view([n, seq, h, hd])?;
-            let v = self.value.forward(s, &flat)?.view([n, seq, h, hd])?;
-            let spec = AttnSpec::new().with_ulysses(UlyssesMode::Disabled);
-            let ao = self
-                .attn
-                .forward(s, &q, &k, &v, spec)?
-                .view([n * seq, hidden])?;
-            let proj = self.out_proj.forward(s, &ao)?.view([n, seq, hidden])?;
-            nn::copy_into(s, &proj, out)
-        })
-    }
-}
+    let encoder = net.sub("encoder");
+    for i in 0..cfg.num_hidden_layers {
+        x = encoder.block(i, "layer", |blk| {
+            let scaled_residual = |x: Value<'p>, y: Value<'p>, lambda: &str| {
+                let lambda = blk.weight_tensor(lambda, &[hidden], dtype)?;
+                blk.gate_residual(x, y, lambda, GateMode::Linear)
+            };
+            let normed = blk.layer_norm("norm1", x, eps, true)?;
+            let attn = blk.sub("attention");
+            let names = ["query", "key", "value"];
+            let attended =
+                self_attention(&attn.sub("attention"), names, normed, cfg.num_attention_heads, cfg.qkv_bias)?;
+            let h = scaled_residual(x, attn.linear_bias("output.dense", attended, hidden)?, "layer_scale1.lambda1")?;
 
-#[derive(Debug)]
-enum Dinov2Mlp {
-    Gelu {
-        fc1: Linear,
-        fc2: Linear,
-    },
-    SwiGlu {
-        weights_in: Linear,
-        weights_out: Linear,
-    },
-}
-
-impl Dinov2Mlp {
-    fn load(
-        w: &WeightLoader,
-        hidden_size: usize,
-        intermediate_size: usize,
-        use_swiglu_ffn: bool,
-        dtype: DType,
-    ) -> strassen::Result<Self> {
-        if use_swiglu_ffn {
-            Ok(Self::SwiGlu {
-                weights_in: load_linear_dtype(
-                    w,
-                    "weights_in",
-                    hidden_size,
-                    2 * intermediate_size,
-                    true,
-                    dtype,
-                )?,
-                weights_out: load_linear_dtype(
-                    w,
-                    "weights_out",
-                    intermediate_size,
-                    hidden_size,
-                    true,
-                    dtype,
-                )?,
-            })
-        } else {
-            Ok(Self::Gelu {
-                fc1: load_linear_dtype(w, "fc1", hidden_size, intermediate_size, true, dtype)?,
-                fc2: load_linear_dtype(w, "fc2", intermediate_size, hidden_size, true, dtype)?,
-            })
-        }
-    }
-
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        ctx.scoped_out(x.dim_vec(), x.dtype(), |s, out| match self {
-            Self::Gelu { fc1, fc2 } => {
-                let h = fc1.forward(s, x)?;
-                let act = match nn::gelu(s, &h) {
-                    Ok(t) => t,
-                    Err(strassen::Error::Kernel(_)) => nn::gelu_tanh(s, &h)?,
-                    Err(e) => return Err(e),
-                };
-                fc2.forward_into(s, &act, out)
-            }
-            Self::SwiGlu {
-                weights_in,
-                weights_out,
-            } => {
-                let h = weights_in.forward(s, x)?;
-                // HF Dinov2SwiGLUFFN: x1, x2 = chunk(2); silu(x1) * x2 => gate_first = true.
-                let act = nn::swiglu(s, &h, true)?;
-                weights_out.forward_into(s, &act, out)
-            }
-        })
-    }
-}
-
-#[derive(Debug)]
-struct Dinov2EncoderLayer {
-    norm1: LayerNorm,
-    attention: Dinov2Attention,
-    layer_scale1: LayerScale,
-    norm2: LayerNorm,
-    mlp: Dinov2Mlp,
-    layer_scale2: LayerScale,
-}
-
-impl Dinov2EncoderLayer {
-    fn load(cfg: &Dinov2Config, dtype: DType, w: &WeightLoader) -> strassen::Result<Self> {
-        Ok(Self {
-            norm1: load_layer_norm_dtype(
-                w,
-                "norm1",
-                cfg.hidden_size,
-                cfg.layer_norm_eps,
-                true,
-                dtype,
-            )?,
-            attention: Dinov2Attention::load(
-                &w.pp("attention"),
-                cfg.hidden_size,
-                cfg.num_attention_heads,
-                cfg.qkv_bias,
-                dtype,
-            )?,
-            layer_scale1: w.layer_scale_dtype("layer_scale1.lambda1", cfg.hidden_size, dtype)?,
-            norm2: load_layer_norm_dtype(
-                w,
-                "norm2",
-                cfg.hidden_size,
-                cfg.layer_norm_eps,
-                true,
-                dtype,
-            )?,
-            mlp: Dinov2Mlp::load(
-                &w.pp("mlp"),
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                cfg.use_swiglu_ffn,
-                dtype,
-            )?,
-            layer_scale2: w.layer_scale_dtype("layer_scale2.lambda1", cfg.hidden_size, dtype)?,
-        })
-    }
-
-    fn forward_in_place(&self, ctx: &StepCtx, x: &mut Tensor) -> strassen::Result<()> {
-        ctx.scope(|s| {
-            let n1 = self.norm1.forward(s, x)?;
-            let attn_out = self.attention.forward(s, &n1)?;
-            self.layer_scale1.apply_residual_in_place(s, x, &attn_out)
+            let normed = blk.layer_norm("norm2", h, eps, true)?;
+            let mlp = blk.sub("mlp");
+            let out = if cfg.use_swiglu_ffn {
+                // HF `Dinov2SwiGLUFFN`: `x1, x2 = chunk(2); silu(x1) * x2`.
+                let up = mlp.linear_bias("weights_in", normed, 2 * cfg.intermediate_size)?;
+                mlp.linear_bias("weights_out", mlp.swiglu_packed(up, true)?, hidden)?
+            } else {
+                let up = mlp.linear_bias("fc1", normed, cfg.intermediate_size)?;
+                mlp.linear_bias("fc2", mlp.gelu_erf(up)?, hidden)?
+            };
+            scaled_residual(h, out, "layer_scale2.lambda1")
         })?;
-        ctx.scope(|s| {
-            let n2 = self.norm2.forward(s, x)?;
-            let mlp_out = self.mlp.forward(s, &n2)?;
-            self.layer_scale2.apply_residual_in_place(s, x, &mlp_out)
-        })
-    }
-}
-
-#[derive(Debug)]
-struct Dinov2Inner {
-    cls_token: WeightTensor,
-    register_tokens: Option<WeightTensor>,
-    patch_embedding: Conv2d,
-    position_embeddings: WeightTensor,
-    layers: Vec<Dinov2EncoderLayer>,
-    layernorm: LayerNorm,
-}
-
-impl Dinov2Inner {
-    fn load(cfg: &Dinov2Config, dtype: DType, w: &WeightLoader) -> strassen::Result<Self> {
-        let emb = w.pp("embeddings");
-        let cls_token = emb.tensor_dtype("cls_token", [1, 1, cfg.hidden_size], dtype)?;
-        let register_tokens = if cfg.num_register_tokens > 0 {
-            Some(emb.tensor_dtype(
-                "register_tokens",
-                [1, cfg.num_register_tokens, cfg.hidden_size],
-                dtype,
-            )?)
-        } else {
-            None
-        };
-        let patch_embedding = load_conv2d_dtype(
-            &emb.pp("patch_embeddings"),
-            "projection",
-            Conv2dConfig::new(
-                cfg.num_channels,
-                cfg.hidden_size,
-                (cfg.patch_size, cfg.patch_size),
-            )
-            .with_stride((cfg.patch_size, cfg.patch_size))
-            .with_bias(cfg.patch_bias),
-            dtype,
-        )?;
-        let pos_tokens = 1 + cfg.pos_grid_size * cfg.pos_grid_size;
-        let position_embeddings =
-            emb.tensor_dtype("position_embeddings", [1, pos_tokens, cfg.hidden_size], dtype)?;
-
-        let enc = w.pp("encoder");
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(Dinov2EncoderLayer::load(
-                cfg,
-                dtype,
-                &enc.pp(format!("layer.{i}")),
-            )?);
-        }
-        let layernorm = load_layer_norm_dtype(
-            w,
-            "layernorm",
-            cfg.hidden_size,
-            cfg.layer_norm_eps,
-            true,
-            dtype,
-        )?;
-
-        Ok(Self {
-            cls_token,
-            register_tokens,
-            patch_embedding,
-            position_embeddings,
-            layers,
-            layernorm,
-        })
-    }
-}
-
-#[derive(Debug)]
-struct Dinov2VisionTower {
-    config: Dinov2Config,
-    dtype: DType,
-    inner: PinnedModule<Dinov2Inner>,
-}
-
-impl Dinov2VisionTower {
-    fn load(config: Dinov2Config, dtype: DType, w: &WeightLoader) -> Result<Self> {
-        config.validate()?;
-        let inner = w
-            .pinned_group("dinov2_vision_tower", |g| {
-                Dinov2Inner::load(&config, dtype, g)
-            })
-            .map_err(|e| EvalError::Metric(format!("failed to load DINOv2 vision weights: {e}")))?;
-        let _ = w.finish_manifest();
-        Ok(Self {
-            config,
-            dtype,
-            inner,
-        })
     }
 
-    /// Encode one preprocessed NCHW `[1, 3, image_size, image_size]` buffer and return the raw
-    /// unnormalized post-`layernorm` CLS feature vector (`[hidden_size]`).
-    fn encode_preprocessed(&self, ctx: &StepCtx, pixel_values_f32: &[f32]) -> Result<Vec<f32>> {
-        let img_sz = self.config.image_size;
-        let dst_grid = self.config.grid_size();
-        let num_patches = self.config.num_patches();
-        let num_tokens = self.config.num_tokens();
-        let hidden = self.config.hidden_size;
-        let shape = DimVec::from_slice(&[1, self.config.num_channels, img_sz, img_sz])
-            .map_err(|e| EvalError::Metric(e.to_string()))?;
-
-        let host_px = f32_slice_to_host_tensor(pixel_values_f32, shape, self.dtype)
-            .map_err(|e| EvalError::Metric(e.to_string()))?
-            .with_layout(Layout::Nchw);
-
-        let cls_f32 = self
-            .inner
-            .with_pinned(ctx, |v| {
-                let mut cur = ctx.alloc([1, num_tokens, hidden], self.dtype)?;
-                ctx.scope(|s| {
-                    let mut px = s.alloc(shape, self.dtype)?.with_layout(Layout::Nchw);
-                    nn::copy_into(s, &host_px, &mut px)?;
-                    let patches = v
-                        .patch_embedding
-                        .forward(s, &px)?
-                        .to_layout(s, Layout::Nhwc)?
-                        .view([1, num_patches, hidden])?;
-                    let cls = v.cls_token.as_tensor().view([1, 1, hidden])?;
-                    // Exact HF Dinov2Embeddings / Dinov2WithRegistersEmbeddings order:
-                    // 1. cat([cls, patches], dim=1)
-                    // 2. add interpolated position_embeddings to [cls, patches]
-                    // 3. insert register_tokens right after cls and before patches (no pos emb on registers)
-                    let mut cls_and_patches = Tensor::cat(s, &[&cls, &patches], 1)?;
-
-                    if self.config.pos_grid_size == dst_grid {
-                        let pos = v.position_embeddings.as_tensor().view([
-                            1,
-                            1 + num_patches,
-                            hidden,
-                        ])?;
-                        nn::add_in_place(s, &mut cls_and_patches, &pos)?;
-                    } else {
-                        // Programmatic fallback when WeightLoader carries un-interpolated pos_emb.
-                        let pos_host = s.to_host_f32(v.position_embeddings.as_tensor())?;
-                        let interp = interpolate_dinov2_pos_embeddings(
-                            &pos_host,
-                            self.config.pos_grid_size,
-                            dst_grid,
-                            hidden,
-                        )
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                        let pos_shape = DimVec::from_slice(&[1, 1 + num_patches, hidden])?;
-                        let host_pos = f32_slice_to_host_tensor(&interp, pos_shape, self.dtype)?;
-                        let mut dev_pos = s.alloc(pos_shape, self.dtype)?;
-                        nn::copy_into(s, &host_pos, &mut dev_pos)?;
-                        nn::add_in_place(s, &mut cls_and_patches, &dev_pos)?;
-                    }
-
-                    if let Some(ref regs) = v.register_tokens {
-                        let cls_tok = cls_and_patches.narrow(1, 0, 1)?.contiguous(s)?;
-                        let patch_toks = cls_and_patches.narrow(1, 1, num_patches)?.contiguous(s)?;
-                        let reg_toks = regs
-                            .as_tensor()
-                            .view([1, self.config.num_register_tokens, hidden])?;
-                        let full = Tensor::cat(s, &[&cls_tok, &reg_toks, &patch_toks], 1)?;
-                        nn::copy_into(s, &full, &mut cur)
-                    } else {
-                        nn::copy_into(s, &cls_and_patches, &mut cur)
-                    }
-                })?;
-
-                for layer in &v.layers {
-                    layer.forward_in_place(ctx, &mut cur)?;
-                }
-
-                // Final layernorm over CLS token (exact equivalence to layernorm(cur)[:, 0, :] since
-                // LayerNorm operates independently per token along the last dimension).
-                let cls_normed = ctx.scoped_out([1, hidden], self.dtype, |s, out| {
-                    let cls = cur.narrow(1, 0, 1)?.contiguous(s)?.view([1, hidden])?;
-                    let normed = v.layernorm.forward(s, &cls)?;
-                    nn::copy_into(s, &normed, out)
-                })?;
-                ctx.to_host_f32(&cls_normed)
-            })
-            .map_err(|e| EvalError::Metric(format!("DINOv2 vision forward failed: {e}")))?;
-
-        for &val in &cls_f32 {
-            if !val.is_finite() {
-                return Err(EvalError::Metric(
-                    "DINOv2 forward produced non-finite activation".into(),
-                ));
-            }
-        }
-        Ok(cls_f32)
-    }
+    let cls = net.reshape(net.slice(x, 1, 0, 1)?, [1, hidden])?;
+    net.layer_norm("layernorm", cls, eps, true)
 }
 
 // ============================================================================
@@ -1257,44 +715,41 @@ impl Dinov2VisionTower {
 #[derive(Debug)]
 pub struct NativeDinov2Scorer {
     label: String,
-    vision: Dinov2VisionTower,
-    engine: Arc<Engine>,
-    scratch_bytes: usize,
+    config: Dinov2Config,
+    dtype: DType,
+    net: HostNet,
 }
 
 impl NativeDinov2Scorer {
-    /// Construct from an already-built Strassen [`WeightLoader`] (ideal for synthetic tests and
-    /// programmatic callers).
-    pub fn from_strassen_weights(
-        wl: &WeightLoader,
-        cfg: Dinov2Config,
+    /// Bind `store` (HuggingFace `Dinov2Model` keys, floats in `dtype`, positions already on the
+    /// evaluation grid) to `engine`, checking every weight the encoder reads.
+    pub fn from_store(
+        store: Arc<CheckpointWeightStore>,
+        config: Dinov2Config,
         dtype: DType,
         engine: Arc<Engine>,
     ) -> Result<Self> {
+        config.validate()?;
         if engine.is_cuda() && dtype != DType::Bf16 {
             return Err(EvalError::Config(format!(
                 "CUDA DINOv2 execution requires BF16 weights, got {dtype}"
             )));
         }
-        let vision = Dinov2VisionTower::load(cfg, dtype, wl)?;
-        let reg_suffix = if vision.config.num_register_tokens > 0 {
-            format!("-reg{}", vision.config.num_register_tokens)
+        let net = HostNet::new(engine, store, OperationId::new("cozy_eval", "dinov2"));
+        let side = config.image_size;
+        let pixels = TensorDesc::new(vec![1, config.num_channels, side, side], dtype, Layout::Nchw);
+        net.check(&[("pixels", pixels)], |net, x| Ok(vec![dinov2_forward(net, x[0], &config)?]))
+            .map_err(author_err("load DINOv2 weights"))?;
+        let reg_suffix = if config.num_register_tokens > 0 {
+            format!("-reg{}", config.num_register_tokens)
         } else {
             String::new()
         };
         let label = format!(
             "strassen:dinov2(vit-p{}-h{}-l{}{})",
-            vision.config.patch_size,
-            vision.config.hidden_size,
-            vision.config.num_hidden_layers,
-            reg_suffix
+            config.patch_size, config.hidden_size, config.num_hidden_layers, reg_suffix
         );
-        Ok(Self {
-            label,
-            vision,
-            engine,
-            scratch_bytes: DEFAULT_DINOV2_SCRATCH_BYTES,
-        })
+        Ok(Self { label, config, dtype, net })
     }
 
     /// Load a HuggingFace `facebook/dinov2-*` or `facebook/dinov2-with-registers-*` `.safetensors`
@@ -1325,7 +780,8 @@ impl NativeDinov2Scorer {
                         "DINOv2 safetensors missing `embeddings.position_embeddings`".into(),
                     )
                 })?;
-            let src_f32 = decode_tensor_bytes_to_f32(bytes, *dt)?;
+            let src_f32 =
+                decode_f32_slice(bytes, *dt).map_err(author_err("read DINOv2 position embeddings"))?;
             let interp_f32 = interpolate_dinov2_pos_embeddings(
                 &src_f32,
                 cfg.pos_grid_size,
@@ -1335,10 +791,8 @@ impl NativeDinov2Scorer {
             let new_tokens = 1 + dst_grid * dst_grid;
             let new_shape = DimVec::from_slice(&[1, new_tokens, cfg.hidden_size])
                 .map_err(|e| EvalError::Config(format!("invalid interpolated pos shape: {e}")))?;
-            let mut f32_bytes = Vec::with_capacity(interp_f32.len() * 4);
-            for &v in &interp_f32 {
-                f32_bytes.extend_from_slice(&v.to_le_bytes());
-            }
+            let f32_bytes = encode_f32_slice(&interp_f32, DType::F32)
+                .map_err(author_err("pack DINOv2 position embeddings"))?;
             map.insert(
                 "embeddings.position_embeddings".to_owned(),
                 (f32_bytes, new_shape, DType::F32),
@@ -1346,36 +800,14 @@ impl NativeDinov2Scorer {
             cfg.pos_grid_size = dst_grid;
         }
 
-        // Keep full F32 precision on CPU so CPU embeddings match upstream FP32 references;
-        // downcast to BF16 only when running on CUDA BF16.
-        if engine.is_cuda() {
-            convert_float_tensors_to_bf16(&mut map);
-        } else {
-            convert_float_tensors_to_f32(&mut map);
-        }
-        let default_dtype = if engine.is_cuda() {
-            DType::Bf16
-        } else {
-            DType::F32
-        };
-        let dtype = map
-            .get("embeddings.patch_embeddings.projection.weight")
-            .map(|(_, _, dt)| *dt)
-            .unwrap_or(default_dtype);
-        let wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), map)
-            .map_err(|e| EvalError::Metric(format!("failed to load DINOv2 weights: {e}")))?;
-        Self::from_strassen_weights(&wl, cfg, dtype, engine)
-    }
-
-    /// Override scratch workspace size (bytes) allocated per Strassen forward pass.
-    pub fn with_scratch_bytes(mut self, scratch_bytes: usize) -> Self {
-        self.scratch_bytes = scratch_bytes.max(1024 * 1024);
-        self
+        let dtype = compute_dtype(&engine);
+        cast_float_tensors(&mut map, dtype)?;
+        Self::from_store(weight_store(map)?, cfg, dtype, engine)
     }
 
     /// Borrow the loaded [`Dinov2Config`].
     pub fn config(&self) -> &Dinov2Config {
-        &self.vision.config
+        &self.config
     }
 
     /// Backend identifier string for protocol provenance.
@@ -1383,34 +815,28 @@ impl NativeDinov2Scorer {
         &self.label
     }
 
-    /// Allocate a reusable Strassen [`StepCtx`] sized for this DINOv2 encoder so batch / video
-    /// callers can amortize scratch buffer allocation across frames via [`Self::extract_features_with_ctx`].
-    pub fn new_step_ctx(&self) -> Result<StepCtx> {
-        StepCtx::with_engine(self.engine.clone(), self.scratch_bytes)
-            .map_err(|e| EvalError::Metric(format!("DINOv2 StepCtx init failed: {e}")))
-    }
-
-    /// Extract the raw unnormalized post-`layernorm` CLS feature vector (`[hidden_size]`),
-    /// reusing a caller-owned [`StepCtx`] across multiple images (`ctx.begin_step()` resets scratch
-    /// between calls).
-    pub fn extract_features_with_ctx(&self, ctx: &StepCtx, rgb: &RgbImage) -> Result<Vec<f32>> {
-        rgb.validate()?;
-        let pre = preprocess_dinov2_image_rgb_u8(
-            &rgb.data,
-            rgb.width,
-            rgb.height,
-            self.vision.config.resize_shortest_edge,
-            self.vision.config.image_size,
-        )?;
-        let _ = ctx.begin_step();
-        self.vision.encode_preprocessed(ctx, &pre)
-    }
-
     /// Extract the raw unnormalized post-`layernorm` CLS feature vector (`[hidden_size]`),
     /// suitable for DINOv2-FID and DINOv2-KID population drift computation.
     pub fn extract_features(&self, rgb: &RgbImage) -> Result<Vec<f32>> {
-        let ctx = self.new_step_ctx()?;
-        self.extract_features_with_ctx(&ctx, rgb)
+        rgb.validate()?;
+        let side = self.config.image_size;
+        let chw = preprocess_dinov2_image_rgb_u8(
+            &rgb.data,
+            rgb.width,
+            rgb.height,
+            self.config.resize_shortest_edge,
+            side,
+        )?;
+        let pixels = pixel_tensor(&chw, self.config.num_channels, side, self.dtype)?;
+        let (outputs, _) = self
+            .net
+            .run(&[("pixels", &pixels)], None, |net, x| Ok(vec![dinov2_forward(net, x[0], &self.config)?]))
+            .map_err(author_err("run DINOv2 encoder"))?;
+        let cls = outputs[0].to_f32().map_err(author_err("read DINOv2 features"))?;
+        if cls.iter().any(|v| !v.is_finite()) {
+            return Err(EvalError::Metric("DINOv2 forward produced non-finite activation".into()));
+        }
+        Ok(cls)
     }
 
     /// Extract the L2-normalized unit-sphere CLS embedding vector (`[hidden_size]`).
@@ -1424,14 +850,13 @@ impl NativeDinov2Scorer {
     /// Compute **DINOv2-I**: L2-normalized CLS cosine similarity in `[-1.0, 1.0]` between
     /// `reference` and `output` (rounded to 4 decimal places).
     pub fn dinov2_i(&self, reference: &RgbImage, output: &RgbImage) -> Result<f64> {
-        let ctx = self.new_step_ctx()?;
         let emb_ref: Vec<f64> = self
-            .extract_features_with_ctx(&ctx, reference)?
+            .extract_features(reference)?
             .into_iter()
             .map(f64::from)
             .collect();
         let emb_out: Vec<f64> = self
-            .extract_features_with_ctx(&ctx, output)?
+            .extract_features(output)?
             .into_iter()
             .map(f64::from)
             .collect();
@@ -1455,10 +880,9 @@ impl NativeDinov2Scorer {
             frames[0].validate()?;
             return Ok(1.0);
         }
-        let ctx = self.new_step_ctx()?;
         let mut embs: Vec<Vec<f64>> = Vec::with_capacity(frames.len());
         for frame in frames {
-            let raw = self.extract_features_with_ctx(&ctx, frame)?;
+            let raw = self.extract_features(frame)?;
             let raw_f64: Vec<f64> = raw.into_iter().map(f64::from).collect();
             embs.push(l2_normalize_f64(&raw_f64)?);
         }

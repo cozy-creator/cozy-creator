@@ -184,8 +184,8 @@ fn mean_clip_i_across_refs(
     Ok(Some(round4(sum / (refs.len() as f64))))
 }
 
-/// Compute mean DINOv2-I cosine similarity across ALL input references in `refs` (reusing one
-/// `StepCtx` and encoding `output` once). Identical to single-ref when `refs.len() == 1`.
+/// Compute mean DINOv2-I cosine similarity across ALL input references in `refs`,
+/// encoding `output` once. Identical to single-ref when `refs.len() == 1`.
 fn mean_dinov2_i_across_refs(
     dinov2: &NativeDinov2Scorer,
     refs: &[RgbImage],
@@ -197,16 +197,15 @@ fn mean_dinov2_i_across_refs(
     if refs.len() == 1 {
         return Ok(Some(dinov2.dinov2_i(&refs[0], output)?));
     }
-    let ctx = dinov2.new_step_ctx()?;
     let emb_out: Vec<f64> = dinov2
-        .extract_features_with_ctx(&ctx, output)?
+        .extract_features(output)?
         .into_iter()
         .map(f64::from)
         .collect();
     let mut sum = 0.0_f64;
     for r_img in refs {
         let emb_ref: Vec<f64> = dinov2
-            .extract_features_with_ctx(&ctx, r_img)?
+            .extract_features(r_img)?
             .into_iter()
             .map(f64::from)
             .collect();

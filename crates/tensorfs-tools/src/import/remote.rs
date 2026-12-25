@@ -194,6 +194,21 @@ pub(crate) fn index_folders(doc: &[u8]) -> Result<Vec<String>> {
     Ok(folders)
 }
 
+/// What a header records of a source the import took `taken` of: a remote one's `pinned` address; of a local one the file's name, or the
+/// paths its weights (all its files, when it has none) have inside the folder. Never where it is: a header gets published, and one
+/// file is one checkpoint wherever it was imported from.
+pub(crate) fn recorded(spec: &Spec, (pinned, exact): (&str, bool), taken: &[Member]) -> Vec<String> {
+    let Spec::Local(_) = spec else { return vec![pinned.to_owned()] };
+    if let (true, Some(name)) = (exact, std::path::Path::new(pinned).file_name()) {
+        return vec![name.to_string_lossy().into_owned()];
+    }
+    let paths = |only: fn(&str) -> bool| taken.iter().map(|m| m.path.clone()).filter(|p| only(p)).collect::<Vec<_>>();
+    match paths(|p| p.ends_with(".safetensors") || super::is_gguf(p)) {
+        weights if weights.is_empty() => paths(|_| true),
+        weights => weights,
+    }
+}
+
 /// What the import takes: the named file, else the weights of the layout under the root (a
 /// Diffusers pipeline's indexed components, a Transformers model's root files, or every weights
 /// file), one variant per folder, and the other files `files` asks for.

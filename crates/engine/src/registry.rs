@@ -1,8 +1,8 @@
 //! Single Engine package registry and `--describe` runner/cache (`cr-426`).
 //!
-//! Queries `<runtime> [__cozy_runtime] --describe` at most once per unique binary SHA-256
-//! digest, parses the output through the single [`api::registry::Registry::from_describe`]
-//! parser, and refreshes automatically whenever the binary on disk changes (including hot-swap).
+//! Queries `<runtime> [__cozy_runtime] --describe` once per binary, parses the output through the single
+//! [`api::registry::Registry::from_describe`] parser, and refreshes whenever the binary on disk changes (including hot-swap):
+//! its file's [`Stamp`] says so. Every job asks, so the binary (hundreds of MB) is hashed only when its stamp moved (cl-1481).
 
 use std::{
     collections::BTreeMap,
@@ -15,6 +15,7 @@ use std::{
 };
 
 use api::registry::Registry;
+use platform::durable::Stamp;
 
 use crate::native_executor::{
     NativeDiscovery, NativeExecutor, RUNTIME_SUBCOMMAND, ResolvedRuntime, is_executable_file,
@@ -22,7 +23,7 @@ use crate::native_executor::{
 
 #[derive(Clone)]
 struct CachedDescribe {
-    digest: String,
+    stamp: Stamp,
     registry: Arc<Registry>,
 }
 
@@ -31,7 +32,7 @@ struct BuiltinsState {
     by_target: BTreeMap<(PathBuf, bool), CachedDescribe>,
 }
 
-/// Engine's built-in package discovery cache keyed by runtime binary SHA-256 digest.
+/// Engine's built-in package discovery cache, each binary's while its file is the one described.
 #[derive(Clone)]
 pub(crate) struct Builtins {
     state: Arc<Mutex<BuiltinsState>>,
@@ -135,8 +136,8 @@ impl Builtins {
         self.describe_runtime(&target, false)
     }
 
-    /// Describe `runtime` using its exact on-disk SHA-256 content digest, hitting the cache when
-    /// unchanged and re-running `--describe` automatically when the binary changes on disk.
+    /// Describe `runtime` with its on-disk SHA-256 content digest, hitting the cache while the
+    /// file is unchanged and re-running `--describe` automatically when the binary changes on disk.
     pub(crate) fn describe_runtime(
         &self,
         runtime: &ResolvedRuntime,
@@ -145,7 +146,7 @@ impl Builtins {
         self.describe_binary_inner(&runtime.binary, runtime.multi_call, publish)
     }
 
-    /// Describe `binary` directly (`<binary> [__cozy_runtime] --describe`), cached by SHA-256.
+    /// Describe `binary` directly (`<binary> [__cozy_runtime] --describe`), cached while it's unchanged.
     #[cfg(test)]
     pub(crate) fn describe_binary(
         &self,
@@ -167,7 +168,7 @@ impl Builtins {
                 binary.display()
             ));
         }
-        let digest = sha256_file(binary)?;
+        let stamp = Stamp::at(binary).map_err(|e| format!("cannot read runtime binary {}: {e}", binary.display()))?;
         let key = (binary.to_path_buf(), multi_call);
         if let Some(cached) = self
             .state
@@ -175,11 +176,12 @@ impl Builtins {
             .unwrap_or_else(|e| e.into_inner())
             .by_target
             .get(&key)
-            .filter(|entry| entry.digest == digest)
+            .filter(|entry| entry.stamp == stamp)
             .map(|entry| Arc::clone(&entry.registry))
         {
             return Ok(cached);
         }
+        let digest = sha256_file(binary)?;
 
         let mut cmd = Command::new(binary);
         if multi_call {
@@ -227,7 +229,7 @@ impl Builtins {
             .insert(
                 key,
                 CachedDescribe {
-                    digest,
+                    stamp,
                     registry: Arc::clone(&registry),
                 },
             );
@@ -286,7 +288,6 @@ mod tests {
 
     #[cfg(unix)]
     fn write_describe_script(path: &Path, counter_path: &Path, expect_multi_call: bool, payload: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let check = if expect_multi_call {
             format!(
                 "[ \"$1\" = \"{RUNTIME_SUBCOMMAND}\" ] && [ \"$2\" = \"--describe\" ]"
@@ -305,8 +306,7 @@ mod tests {
             counter_path.display(),
             payload.replace('\'', "'\\''"),
         );
-        fs::write(path, script).expect("write mock describe binary");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        crate::program(path, &script);
     }
 
     #[cfg(unix)]

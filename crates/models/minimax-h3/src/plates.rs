@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{
-    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, SafetensorsArchive, canonicalize_module_key,
+    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, SafetensorsArchive,
+    canonicalize_module_key_with_prefixes,
 };
 use strassen_model::{
     assemble_lokr_factor, decode_checkpoint_tensor_f32, decode_checkpoint_tensor_i32,
@@ -278,6 +279,16 @@ pub struct ParsedH3AdapterKey {
     pub adapter_slot: Option<String>,
 }
 
+/// Model-specific wrapper prefixes stripped from MiniMax-H3 plate and Orbit LoRA keys.
+pub const H3_PLATE_STRIP_PREFIXES: &[&str] = &[
+    "plates.minimax_h3.",
+    "plates.minimax-h3.",
+    "minimax_plate.",
+    "h3_plate.",
+    "plate.",
+    "orb360.",
+];
+
 const WRAPPER_PREFIXES: &[(&str, bool)] = &[
     ("base_model.model.", false),
     ("plates.minimax_h3.", true),
@@ -417,10 +428,10 @@ pub fn parse_h3_adapter_key(raw_key: &str) -> Option<ParsedH3AdapterKey> {
     } else {
         remap_h3_module_path(raw_prefix)
     };
-    let format = if is_plate {
-        LoraFormat::MiniMaxPlate
-    } else if matches!(base_fmt, LoraFormat::Dora | LoraFormat::LycorisLokr) {
+    let format = if matches!(base_fmt, LoraFormat::Dora | LoraFormat::LycorisLokr) {
         base_fmt
+    } else if is_plate {
+        LoraFormat::StandardLora
     } else if is_diffusers {
         LoraFormat::DiffusersLora
     } else {
@@ -912,10 +923,7 @@ fn load_h3_adapter_from_source(
 
     let mut partials: BTreeMap<String, PartialEntry> = BTreeMap::new();
     let mut shared_curve_table: Option<(Vec<usize>, Vec<f32>)> = None;
-    let mut overall_format = match kind {
-        H3AdapterKind::Plate(_) => LoraFormat::MiniMaxPlate,
-        _ => LoraFormat::StandardLora,
-    };
+    let mut overall_format = LoraFormat::StandardLora;
     let mut jobs: Vec<DecodeJob<'_>> = Vec::new();
 
     for key in keys {
@@ -1173,7 +1181,7 @@ fn load_h3_adapter_from_source(
                              w2: LokrFactor,
                              rows: Option<Vec<usize>>|
              -> Result<()> {
-                let canon = canonicalize_module_key(&target);
+                let canon = canonicalize_module_key_with_prefixes(&target, H3_PLATE_STRIP_PREFIXES);
                 let layer = H3LokrLayer::new(canon.clone(), w1, w2, alpha, rows)?;
                 map.entry(canon).or_default().push(layer);
                 Ok(())

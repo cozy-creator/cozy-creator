@@ -3,6 +3,17 @@ import { createScratchProject, GPU_MACHINE, PageHealthGuard, readInspection, run
 
 const CHAT_TOOL = process.env.COZY_JOURNEY_CHAT_TOOL ?? "qwen3.5/write"
 
+const AGENT = `agent:
+  kind: text
+  ${CHAT_TOOL}:
+    prompt: ""
+    tools:
+      functions:
+        - name: get_weather
+          description: The weather in one city now.
+          parameters: {type: object, properties: {city: {type: string}}, required: [city]}
+`
+
 const chat = (page: Page) => page.locator("section.focus-viewport .chat")
 const turns = (page: Page) => chat(page).locator(".chat-turn")
 const composer = (page: Page) => chat(page).getByRole("textbox", { name: "Message" })
@@ -20,7 +31,7 @@ async function say(page: Page, words: string): Promise<string> {
   return (await turn.locator(".chat-answer .md").innerText()).trim()
 }
 
-test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked again, edited, and there after a reload", async ({ page }, testInfo) => {
+test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked again, edited, there after a reload, and gone on with what its calls returned", async ({ page }, testInfo) => {
   test.setTimeout(600_000)
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-6", testInfo)
@@ -84,7 +95,8 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await expect(counted.locator(".chat-answer .md")).not.toContainText("400")
     expect(await counted.locator(".chat-answer .md").innerText(), "one number on each line").toMatch(/^10\n11\n12$/m)
     await shots.snap(page, "stopped")
-    expect(await say(page, "What were you counting up to? Just the number.")).toContain("400")
+    // Not "what were you counting up to": stopped at 22, the model is as likely to say 22.
+    expect(await say(page, "What number did I ask you to count to? Just the number.")).toContain("400")
 
     // 5. Answered again, both answers are there, and an edited question is asked in the first one's place.
     const last = turns(page).last()
@@ -107,7 +119,7 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await composer(page).click()
     await page.keyboard.type("half a thought")
     await turns(page).last().getByRole("button", { name: "Edit question" }).click()
-    await expect(composer(page)).toContainText("What were you counting")
+    await expect(composer(page)).toContainText("What number did I ask")
     await page.keyboard.press("Escape")
     await expect(composer(page)).toHaveText("half a thought")
     await expect(turns(page)).toHaveCount(4)
@@ -162,6 +174,62 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await page.getByRole("button", { name: "Back to canvas" }).click()
     await waitForCanvasReady(page)
     await shots.snap(page, "on_the_canvas")
+
+    // 11. A box with functions shows each call and what it returned, and answers from it. Looking at them changes no draft.
+    runCozy(["apply", "-f", "-"], proj.projectDir, AGENT)
+    await expect.poll(() => readInspection(page, (insp) => insp.pointFor("agent", "body"))).toBeTruthy()
+    await page.keyboard.press("f")
+    await waitForCanvasReady(page)
+    const agent = await readInspection(page, (insp) => insp.pointFor("agent", "body"))
+    await page.mouse.dblclick(agent!.x, agent!.y)
+    await expect(composer(page)).toBeFocused()
+    await page.keyboard.type("What is the weather in Oslo and in Lima right now?")
+    await page.keyboard.press("Enter")
+    const calling = turns(page).first()
+    await expect(calling).not.toHaveAttribute("data-writing", /.*/, { timeout: 240_000 })
+    const calls = calling.locator(".chat-answer .chat-call")
+    await expect(calls).toHaveCount(2)
+    await expect(calls.nth(0)).toContainText(/get_weather[\s\S]*Oslo/)
+    await expect(calls.nth(1)).toContainText(/get_weather[\s\S]*Lima/)
+    const send = calling.locator(".chat-return").getByRole("button", { name: "Send" })
+    await expect(send).toBeDisabled()
+    await shots.snap(page, "called")
+    await composer(page).click()
+    await page.keyboard.type("half a thought")
+    await calls.nth(0).getByRole("textbox").click()
+    await page.keyboard.type('{"temperature_c": -7, "sky": "snow"}')
+    await calls.nth(1).getByRole("textbox").click()
+    await page.keyboard.type('{"temperature_c": 23, "sky": "clear"}')
+    await send.click()
+    await expect(turns(page)).toHaveCount(2)
+    const told = turns(page).last()
+    await expect(told).not.toHaveAttribute("data-writing", /.*/, { timeout: 240_000 })
+    await expect(told.locator(".chat-call[data-returned]")).toHaveCount(2)
+    await expect(told.locator(".chat-answer .md")).toContainText(/7/)
+    await expect(told.locator(".chat-answer .md")).toContainText(/23/)
+    await expect(calling.getByRole("textbox")).toHaveCount(0)
+    await expect(composer(page)).toHaveText("half a thought")
+    await shots.snap(page, "returned")
+    await page.reload()
+    await expect(turns(page).last().locator(".chat-call[data-returned]")).toHaveCount(2, { timeout: 30_000 })
+    await expect(turns(page).first().locator(".chat-answer .chat-call")).toHaveCount(2)
+    await expect(composer(page)).toHaveText("half a thought")
+    await shots.snap(page, "calls_after_reload")
+
+    // 12. Another app on this computer needs only the project's address, whatever it sends as a key (cl-1485).
+    await page.getByRole("button", { name: "Menu" }).click()
+    await page.getByRole("menuitem", { name: "Project settings" }).click()
+    const address = (await page.locator(".sect", { hasText: "Use in other apps" }).locator("code").innerText()).trim()
+    await page.locator(".sect", { hasText: "Use in other apps" }).scrollIntoViewIfNeeded()
+    await shots.snap(page, "address_for_apps")
+    const app = await fetch(`${address}/responses`, {
+      method: "POST",
+      headers: { authorization: "Bearer anything", "content-type": "application/json" },
+      body: JSON.stringify({ model: CHAT_TOOL, input: "What is the capital of France? One word.", reasoning: { effort: "none" } }),
+    })
+    const said = await app.text()
+    expect(app.status, said).toBe(200)
+    expect(said).toContain("Paris")
     health.assertClean("UI-6")
   } finally {
     proj.cleanup()

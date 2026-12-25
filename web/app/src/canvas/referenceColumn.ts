@@ -1,6 +1,6 @@
 import { characterOf, resolveLook } from "./character/model"
 import type { Tool } from "../api/calcifer"
-import { autoToolForKind, isAutoTool } from "./autoRoute"
+import { lookupTool } from "./autoRoute"
 import { isRenderAsked, placingOf, type CanvasStore, type NodeRecord } from "./CanvasStore"
 import { fieldsOf, mainText } from "./controls"
 import { type CropRect, framePixelAspect } from "./cropMath"
@@ -344,7 +344,7 @@ export function buildApplyEditFramePatch({
 
   if (!asset.tool || targetVersion === undefined) return nextFields
 
-  const tool = isAutoTool(asset.tool) ? autoToolForKind(asset.kind) : tools.get(asset.tool)
+  const tool = lookupTool(tools, asset.tool, asset.kind)
   const slotField = tool?.fields.find((field) => field.required && field.type === "slot" && field.accept === asset.kind)
   const primaryPrompt = mainText(declared)
 

@@ -1,6 +1,6 @@
 import type { Asset, ToolField, Tool } from "../api/calcifer"
 import type { Media } from "../types"
-import { autoToolForKind, isAutoTool } from "./autoRoute"
+import { lookupTool } from "./autoRoute"
 import { ratioWords } from "./ratios"
 import { ratioOf } from "./shown"
 import { type Row, rowsIn } from "./text"
@@ -42,9 +42,8 @@ export function fromFields(fields: Record<string, unknown>): ToolField[] {
   return held
 }
 
-// Nothing marks a negative prompt yet (the SDK's `NegativePrompt` is plain text), so its name stands in for the mark.
 const NEGATIVE = /^neg(ative)?(_|$)/i
-const negative = (field: ToolField) => NEGATIVE.test(field.field)
+const negative = (field: ToolField) => field.role === "negative_prompt" || NEGATIVE.test(field.field)
 
 /** A box's timed list: a list of rows with a member that adds up its length (`Total()`). */
 export const timedList = (field: ToolField) => field.type === "group" && Boolean(field.list) && Boolean(field.members?.some((member) => member.total))
@@ -61,7 +60,7 @@ export const OWN = ["description", "models", "lora", "node_kind", "selected_vers
 
 /** What a box asks for: its tool's fields, or what its fields hold. Nothing here knows any function. */
 export function fieldsOf(asset: Asset, tools: Map<string, Tool>): ToolField[] {
-  const tool = asset.tool ? (isAutoTool(asset.tool) ? autoToolForKind(asset.kind) : tools.get(asset.tool)) : undefined
+  const tool = lookupTool(tools, asset.tool, asset.kind)
   const visible = (fields: ToolField[]): ToolField[] => fields.filter((field) => field.type !== "seed" && field.field !== "seed" && field.field !== "face_identity").map((field) => {
     const single = field.type === "shape" && field.ratios?.length === 1 ? field.ratios[0] : field.options?.length === 1 ? field.options[0] : field.type === "number" && field.min != null && field.min === field.max ? field.min : undefined
     const value = field.default ?? single

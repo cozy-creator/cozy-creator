@@ -27,15 +27,21 @@
 use serde::{Deserialize, Serialize};
 use strassen::prelude::*;
 
+use crate::common::{
+    default_conv_kernel, default_eps, default_full_attention_interval, default_mrope_11_11_10,
+    default_rope_theta_10m, default_true, embed_3d, final_norm_with_taps, first_weight_stem,
+    hf_text_obj, opt_f32, opt_usize, parse_hf_json_root, parse_max_position_embeddings,
+    parse_mrope_sections, parse_mtp_draft_flag, parse_partial_rotary_dim, parse_rope_theta,
+    parse_tie_word_embeddings, post_attn_norm_key, req_usize, resolve_lm_head_key, rms_norm_qwen,
+    rope_is_interleaved, says_gguf_values, swiglu,
+};
+
 /// Optional NextN / MTP draft-head weight-table and reduced-vocabulary (`d2t`) overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Qwen35NextnConfig {
     /// Draft token embedding table key (defaults to target `"token_embd"` when `None`).
     #[serde(default)]
     pub embed_table: Option<String>,
-    /// Draft output RMSNorm key (defaults to target `"output_norm"` when `None`).
-    #[serde(default)]
-    pub shared_head_norm: Option<String>,
     /// Draft language-model head key (defaults to target `"output"` when `None`).
     #[serde(default)]
     pub shared_head: Option<String>,
@@ -75,9 +81,9 @@ pub struct Qwen35Config {
     /// Active partial rotary dimension for `gated_full` (e.g. `64` = 25% of `256`).
     pub partial_rotary_dim: usize,
     /// Interleaved 3-axis M-RoPE sections `[T, H, W, 0]` (default `[11, 11, 10, 0]`, sum = `32`).
-    #[serde(default = "default_qwen35_mrope_sections")]
+    #[serde(default = "default_mrope_11_11_10")]
     pub mrope_sections: [i32; 4],
-    #[serde(default = "default_qwen35_rope_theta")]
+    #[serde(default = "default_rope_theta_10m")]
     pub rope_theta: f32,
     pub intermediate_size: usize,
     #[serde(default = "default_eps")]
@@ -122,46 +128,17 @@ pub struct Qwen35Config {
 
 impl Qwen35Config {
     /// Parse a standard HuggingFace Qwen3.5 `config.json` (nested `text_config` or flat root)
-    /// into a validated [`Qwen35Config`] with `zero_centered_rmsnorm = true`.
+    /// into a validated [`Qwen35Config`]. Its `cozy_gguf_canonical` says which form the weights' values have (absent:
+    /// Hugging Face's).
     pub fn from_hf_config_json(bytes: &[u8]) -> AuthorResult<Self> {
-        let root: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|e| AuthorError::InvalidOp {
-                op: "qwen3_5::Qwen35Config::from_hf_config_json".into(),
-                detail: format!("invalid HF config.json: {e}"),
-            })?;
-        let root_obj = root.as_object().ok_or_else(|| AuthorError::InvalidOp {
-            op: "qwen3_5::Qwen35Config::from_hf_config_json".into(),
-            detail: "HF config.json root must be a JSON object".into(),
-        })?;
-        let text_obj = root_obj
-            .get("text_config")
-            .and_then(serde_json::Value::as_object)
-            .unwrap_or(root_obj);
+        const OP: &str = "qwen3_5::Qwen35Config::from_hf_config_json";
+        let root = parse_hf_json_root(bytes, OP)?;
+        let root_obj = root.as_object().expect("validated object");
+        let text_obj = hf_text_obj(root_obj, false);
 
-        let req_usize = |key: &str| -> AuthorResult<usize> {
-            let v = text_obj
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| AuthorError::InvalidOp {
-                    op: "qwen3_5::Qwen35Config::from_hf_config_json".into(),
-                    detail: format!("HF config.json missing integer '{key}'"),
-                })?;
-            usize::try_from(v).map_err(|_| AuthorError::InvalidOp {
-                op: "qwen3_5::Qwen35Config::from_hf_config_json".into(),
-                detail: format!("HF config.json '{key}'={v} overflows usize"),
-            })
-        };
-        let opt_usize = |key: &str| -> Option<usize> {
-            text_obj
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-        };
-
-        let vocab_size = req_usize("vocab_size")?;
-        let hidden_size = req_usize("hidden_size")?;
-        let trunk_layers = req_usize("num_hidden_layers")?;
-        let full_attention_interval = opt_usize("full_attention_interval").unwrap_or(4);
+        let hidden_size = req_usize(text_obj, "hidden_size", OP)?;
+        let heads = req_usize(text_obj, "num_attention_heads", OP)?;
+        let head_dim = opt_usize(text_obj, "head_dim").unwrap_or(256);
         let layer_is_recurrent: Vec<bool> = text_obj
             .get("layer_types")
             .and_then(serde_json::Value::as_array)
@@ -171,121 +148,37 @@ impl Qwen35Config {
                     .collect()
             })
             .unwrap_or_default();
-
-        let heads = req_usize("num_attention_heads")?;
-        let kv_heads = opt_usize("num_key_value_heads").unwrap_or(heads);
-        let head_dim = opt_usize("head_dim").unwrap_or(256);
-
-        let partial_rotary_factor = text_obj
-            .get("partial_rotary_factor")
-            .and_then(serde_json::Value::as_f64)
-            .or_else(|| {
-                text_obj
-                    .get("rope_parameters")
-                    .and_then(|v| v.get("partial_rotary_factor"))
-                    .and_then(serde_json::Value::as_f64)
-            })
-            .unwrap_or(0.25);
-        let partial_rotary_dim =
-            (((head_dim as f64) * partial_rotary_factor).round() as usize).clamp(2, head_dim);
-
-        let mut mrope_sections = default_qwen35_mrope_sections();
-        let mrope_arr = text_obj
-            .get("rope_parameters")
-            .and_then(|v| v.get("mrope_section"))
-            .or_else(|| {
-                text_obj
-                    .get("rope_scaling")
-                    .and_then(|v| v.get("mrope_section"))
-            })
-            .and_then(serde_json::Value::as_array);
-        if let Some(arr) = mrope_arr {
-            mrope_sections = [0, 0, 0, 0];
-            for (i, v) in arr.iter().take(4).enumerate() {
-                mrope_sections[i] = v.as_i64().unwrap_or(0) as i32;
-            }
-        }
-
-        let rope_theta = text_obj
-            .get("rope_theta")
-            .and_then(serde_json::Value::as_f64)
-            .or_else(|| {
-                text_obj
-                    .get("rope_parameters")
-                    .and_then(|v| v.get("rope_theta"))
-                    .and_then(serde_json::Value::as_f64)
-            })
-            .unwrap_or(10_000_000.0) as f32;
-
-        let intermediate_size = req_usize("intermediate_size")?;
-        let rms_norm_eps = text_obj
-            .get("rms_norm_eps")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(1e-6) as f32;
-
-        let conv_kernel = opt_usize("linear_conv_kernel_dim").unwrap_or(4);
-        let delta_net_k_heads = opt_usize("linear_num_key_heads").unwrap_or(heads);
-        let delta_net_v_heads = opt_usize("linear_num_value_heads").unwrap_or(delta_net_k_heads);
-        let delta_net_head_dim = opt_usize("linear_key_head_dim")
-            .or_else(|| opt_usize("linear_value_head_dim"))
-            .unwrap_or(128);
-
-        let tie_word_embeddings = text_obj
-            .get("tie_word_embeddings")
-            .and_then(serde_json::Value::as_bool)
-            .or_else(|| {
-                root_obj
-                    .get("tie_word_embeddings")
-                    .and_then(serde_json::Value::as_bool)
-            })
-            .unwrap_or(false);
-
-        let mtp_layers = opt_usize("mtp_num_hidden_layers")
-            .or_else(|| {
-                root_obj
-                    .get("mtp_num_hidden_layers")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-            })
-            .unwrap_or(0);
-        let has_mtp_draft = mtp_layers > 0;
-        let max_position_embeddings = opt_usize("max_position_embeddings")
-            .or_else(|| {
-                root_obj
-                    .get("max_position_embeddings")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-            })
-            .or_else(|| opt_usize("context_length"))
-            .or_else(|| opt_usize("max_seq_len"))
-            .filter(|&n| n > 0);
-        let vision = crate::qwen3_vl::Qwen3VlVisionConfig::from_hf_root_json(root_obj, hidden_size)?;
+        let delta_net_k_heads = opt_usize(text_obj, "linear_num_key_heads").unwrap_or(heads);
+        let gguf_values = says_gguf_values(root_obj);
 
         let cfg = Self {
-            vocab_size,
+            vocab_size: req_usize(text_obj, "vocab_size", OP)?,
             hidden_size,
-            trunk_layers,
-            full_attention_interval,
+            trunk_layers: req_usize(text_obj, "num_hidden_layers", OP)?,
+            full_attention_interval: opt_usize(text_obj, "full_attention_interval").unwrap_or(4),
             layer_is_recurrent,
             heads,
-            kv_heads,
+            kv_heads: opt_usize(text_obj, "num_key_value_heads").unwrap_or(heads),
             head_dim,
-            partial_rotary_dim,
-            mrope_sections,
-            rope_theta,
-            intermediate_size,
-            rms_norm_eps,
-            zero_centered_rmsnorm: true,
-            gdn_repeat_interleave: true,
-            conv_kernel,
+            partial_rotary_dim: parse_partial_rotary_dim(text_obj, head_dim),
+            mrope_sections: parse_mrope_sections(text_obj, default_mrope_11_11_10()),
+            rope_theta: parse_rope_theta(text_obj, root_obj, 10_000_000.0),
+            intermediate_size: req_usize(text_obj, "intermediate_size", OP)?,
+            rms_norm_eps: opt_f32(text_obj, "rms_norm_eps").unwrap_or(1e-6),
+            zero_centered_rmsnorm: !gguf_values,
+            gdn_repeat_interleave: !gguf_values,
+            conv_kernel: opt_usize(text_obj, "linear_conv_kernel_dim").unwrap_or(4),
             delta_net_k_heads,
-            delta_net_v_heads,
-            delta_net_head_dim,
-            tie_word_embeddings,
-            has_mtp_draft,
+            delta_net_v_heads: opt_usize(text_obj, "linear_num_value_heads")
+                .unwrap_or(delta_net_k_heads),
+            delta_net_head_dim: opt_usize(text_obj, "linear_key_head_dim")
+                .or_else(|| opt_usize(text_obj, "linear_value_head_dim"))
+                .unwrap_or(128),
+            tie_word_embeddings: parse_tie_word_embeddings(text_obj, root_obj),
+            has_mtp_draft: parse_mtp_draft_flag(text_obj, root_obj),
             nextn: None,
-            max_position_embeddings,
-            vision,
+            max_position_embeddings: parse_max_position_embeddings(text_obj, root_obj),
+            vision: crate::qwen3_vl::Qwen3VlVisionConfig::from_hf_root_json(root_obj, hidden_size)?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -431,15 +324,6 @@ impl Qwen35Config {
             .unwrap_or("token_embd")
     }
 
-    /// NextN shared output RMSNorm name (falls back to target `"output_norm"`).
-    #[inline]
-    pub fn shared_head_norm_or_target(&self) -> &str {
-        self.nextn
-            .as_ref()
-            .and_then(|n| n.shared_head_norm.as_deref())
-            .unwrap_or("output_norm")
-    }
-
     /// NextN shared language-head name (falls back to target `"output"`).
     #[inline]
     pub fn shared_head_or_target(&self) -> &str {
@@ -468,63 +352,8 @@ impl Qwen35Config {
 }
 
 // ============================================================================
-// Shared Building Blocks (RMSNorm, SwiGLU, Gated Full Attention, GDN)
+// Shared Hybrid Attention Blocks (Gated DeltaNet & Output-Gated Full Attention)
 // ============================================================================
-
-/// Weighted RMSNorm supporting both standard `w * rms(x)` (llama.cpp-canonical weights) and
-/// zero-centered `(1 + w) * rms(x)` (raw HF Qwen3.5/Qwen4 weights) natively via `OpKind::RmsNorm`.
-pub(crate) fn qwen35_rms_norm<'g>(
-    o: &Ops<'g>,
-    name: &str,
-    x: Value<'g>,
-    eps: f32,
-    zero_centered: bool,
-) -> AuthorResult<Value<'g>> {
-    if zero_centered {
-        o.rms_norm_zero_centered(name, x, eps)
-    } else {
-        o.rms_norm_weighted(name, x, eps)
-    }
-}
-
-/// SwiGLU feed-forward block: `ffn_down(silu(ffn_gate(x)) * ffn_up(x))`.
-fn swiglu<'g>(
-    b: &Ops<'g>,
-    x: Value<'g>,
-    intermediate_size: usize,
-    hidden_size: usize,
-) -> AuthorResult<Value<'g>> {
-    let gate = b.linear("ffn_gate", x, intermediate_size)?;
-    let up = b.linear("ffn_up", x, intermediate_size)?;
-    let act = b.silu_mul(gate, up)?;
-    b.linear("ffn_down", act, hidden_size)
-}
-
-/// Stable `softplus(x) = ln(1 + exp(x))` via `Ops::softplus`.
-fn record_softplus<'g>(o: &Ops<'g>, x: Value<'g>) -> AuthorResult<Value<'g>> {
-    o.softplus(x)
-}
-
-/// Exact Qwen3.5 Gated DeltaNet recurrent layer body (`qwen35.cpp:368-500`, `LLM-API-REVIEW-CODEX` [E]).
-///
-/// Records:
-/// 1. Fused `attn_qkvz` or separate `attn_qkv` + `attn_gate` projections -> `(raw, z)`.
-/// 2. Fused `ssm_ba` or separate `ssm_beta` + `ssm_alpha` projections -> `beta = sigmoid(beta_raw)`,
-///    `gate = ssm_a * softplus(alpha + ssm_dt.bias)`.
-/// 3. Pre-conv rolling history `w = kv.history(b, layer, "qkv", raw, conv_kernel - 1)`.
-/// 4. Valid depthwise Conv1d (`ssm_conv1d`) + SiLU -> split `(q, k, v)`.
-/// 5. Unit L2 normalization on `q` and `k`: `scale(unweighted_rms(., eps / d), 1 / sqrt(d))`.
-/// 6. Recurrent update `y = kv.delta_net(b, layer, &DeltaNet { q, k, v, gate, beta })`.
-/// 7. Output gated RMSNorm `rms("ssm_norm", y) * silu(z)` -> `ssm_out`.
-fn gdn_body<'g>(
-    b: &Ops<'g>,
-    layer: usize,
-    n: Value<'g>,
-    kv: &mut Kv<'g>,
-    c: &Qwen35Config,
-) -> AuthorResult<Value<'g>> {
-    gdn_body_with_gate(b, layer, n, kv, c, false)
-}
 
 /// Shared Gated DeltaNet recurrent layer body for Qwen3.5 (`use_sigmoid_gate = false`: `silu(z)`)
 /// and Qwen4Exp (`use_sigmoid_gate = true`: `sigmoid(z)`, `qwen4exp.cpp:723-733`).
@@ -554,56 +383,23 @@ pub(crate) fn gdn_body_with_gate<'g>(
 
     // 1. `qkvz` projection (fused `attn_qkvz` / `attn_qkv_gate` or separate `qkv` + `z` gate).
     let (raw, z) = if b.has_weight("attn_qkvz.weight") || b.has_weight("attn_qkv_gate.weight") {
-        let fused_key = if b.has_weight("attn_qkvz.weight") {
-            "attn_qkvz"
-        } else {
-            "attn_qkv_gate"
-        };
+        let fused_key = first_weight_stem(b, &["attn_qkvz"], "attn_qkv_gate");
         let qkvz = b.linear(fused_key, n, qkv_dim + val_dim)?;
-        let raw = b.slice(qkvz, last_ax, 0, qkv_dim)?;
-        let z = b.slice(qkvz, last_ax, qkv_dim, val_dim)?;
-        (raw, z)
+        (b.slice(qkvz, last_ax, 0, qkv_dim)?, b.slice(qkvz, last_ax, qkv_dim, val_dim)?)
     } else {
-        let qkv_key = if b.has_weight("attn_qkv.weight") {
-            "attn_qkv"
-        } else {
-            "in_proj_qkv"
-        };
-        let z_key = if b.has_weight("attn_gate.weight") {
-            "attn_gate"
-        } else {
-            "in_proj_z"
-        };
-        let raw = b.linear(qkv_key, n, qkv_dim)?;
-        let z = b.linear(z_key, n, val_dim)?;
+        let raw = b.linear(first_weight_stem(b, &["attn_qkv"], "in_proj_qkv"), n, qkv_dim)?;
+        let z = b.linear(first_weight_stem(b, &["attn_gate"], "in_proj_z"), n, val_dim)?;
         (raw, z)
     };
 
     // 2. `beta` and `alpha` projections (fused `ssm_ba` / `ssm_beta_alpha` or separate `beta` + `alpha`).
     let (beta_raw, alpha) =
         if b.has_weight("ssm_ba.weight") || b.has_weight("ssm_beta_alpha.weight") {
-            let ba_key = if b.has_weight("ssm_ba.weight") {
-                "ssm_ba"
-            } else {
-                "ssm_beta_alpha"
-            };
-            let ba = b.linear(ba_key, n, 2 * hv)?;
-            let beta_raw = b.slice(ba, last_ax, 0, hv)?;
-            let alpha = b.slice(ba, last_ax, hv, hv)?;
-            (beta_raw, alpha)
+            let ba = b.linear(first_weight_stem(b, &["ssm_ba"], "ssm_beta_alpha"), n, 2 * hv)?;
+            (b.slice(ba, last_ax, 0, hv)?, b.slice(ba, last_ax, hv, hv)?)
         } else {
-            let beta_key = if b.has_weight("ssm_beta.weight") {
-                "ssm_beta"
-            } else {
-                "in_proj_b"
-            };
-            let alpha_key = if b.has_weight("ssm_alpha.weight") {
-                "ssm_alpha"
-            } else {
-                "in_proj_a"
-            };
-            let beta_raw = b.linear(beta_key, n, hv)?;
-            let alpha = b.linear(alpha_key, n, hv)?;
+            let beta_raw = b.linear(first_weight_stem(b, &["ssm_beta"], "in_proj_b"), n, hv)?;
+            let alpha = b.linear(first_weight_stem(b, &["ssm_alpha"], "in_proj_a"), n, hv)?;
             (beta_raw, alpha)
         };
 
@@ -622,8 +418,7 @@ pub(crate) fn gdn_body_with_gate<'g>(
         let ssm_a = b.weight_tensor("ssm_a", &[hv], n_dtype)?;
         let ssm_a = b.expand(b.reshape(ssm_a, param_shape)?, &alpha_shape)?;
 
-        let alpha_biased = b.add(alpha, dt_bias)?;
-        let sp = record_softplus(b, alpha_biased)?;
+        let sp = b.softplus(b.add(alpha, dt_bias)?)?;
         b.mul(ssm_a, sp)?
     };
 
@@ -787,11 +582,10 @@ pub(crate) fn gated_full_attn_with_bias<'g>(
         [batch, seq_len, c.kv_heads, c.head_dim],
     )?;
 
-    let q = qwen35_rms_norm(b, "attn_q_norm", q, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
-    let k = qwen35_rms_norm(b, "attn_k_norm", k, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
+    let q = rms_norm_qwen(b, "attn_q_norm", q, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
+    let k = rms_norm_qwen(b, "attn_k_norm", k, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
 
-    let pos_shape = b.shape(p.ids())?;
-    let rope_interleaved = pos_shape.len() == 2 && pos_shape[0] == 4;
+    let rope_interleaved = rope_is_interleaved(b, p)?;
     let q = b.rope_pos_sections(
         q,
         p.ids(),
@@ -868,13 +662,7 @@ fn requested_projection<'g>(
         return Ok(None);
     }
     let selected = o.gather_rows(h, p.outputs(), seq_axis)?;
-    let head_key = if o.has_weight(&format!("{head_name}.weight")) {
-        head_name
-    } else if tie_word_embeddings {
-        "token_embd"
-    } else {
-        head_name
-    };
+    let head_key = resolve_lm_head_key(o, head_name, tie_word_embeddings);
     Ok(Some(o.linear(head_key, selected, out_vocab)?))
 }
 
@@ -962,42 +750,21 @@ pub fn forward<'g>(
     let c = o.config::<Qwen35Config>()?;
     c.validate()?;
 
-    let emb = t.embed(o, "token_embd", 1.0)?;
-    let emb_shape = o.shape(emb)?;
-    let x0 = match emb_shape.as_slice() {
-        &[s, d] if d == c.hidden_size => o.reshape(emb, [1, s, c.hidden_size])?,
-        &[_, _, d] if d == c.hidden_size => emb,
-        other => {
-            return Err(AuthorError::InvalidShape {
-                op: "qwen3_5::forward".into(),
-                detail: format!(
-                    "expected embedding [S, {}] or [B, S, {}], got {other:?}",
-                    c.hidden_size, c.hidden_size
-                ),
-            });
-        }
-    };
+    let (_, _, x0) = embed_3d(o, t, "token_embd", c.hidden_size, false, "qwen3_5::forward")?;
     let mut x = o.tap_layer("embedding", None, x0);
 
     for i in 0..c.trunk_layers {
         x = o.block(i, "blk", |b| {
-            let n = qwen35_rms_norm(b, "attn_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
+            let n = rms_norm_qwen(b, "attn_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
             let a = if c.is_recurrent(i) {
-                gdn_body(b, i, n, kv, &c)?
+                gdn_body_with_gate(b, i, n, kv, &c, false)?
             } else {
                 gated_full_attn(b, i, n, p, kv, &c)?
             };
             let u = b.add(x, a)?;
-            let post_norm_key = if b.has_weight("attn_post_norm.weight") {
-                "attn_post_norm"
-            } else if b.has_weight("post_attention_norm.weight") {
-                "post_attention_norm"
-            } else {
-                "ffn_norm"
-            };
-            let fn_in = qwen35_rms_norm(
+            let fn_in = rms_norm_qwen(
                 b,
-                post_norm_key,
+                post_attn_norm_key(b),
                 u,
                 c.rms_norm_eps,
                 c.zero_centered_rmsnorm,
@@ -1008,27 +775,12 @@ pub fn forward<'g>(
         x = o.tap_layer("l_out", Some(i), x);
     }
 
-    let x = o.tap_layer("result_pre_norm", None, x);
-    let h = if o.has_weight("output_norm.weight") || p.needs_logits() {
-        o.tap_layer(
-            "result_norm",
-            None,
-            qwen35_rms_norm(o, "output_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?,
-        )
-    } else {
-        x
-    };
+    let h = final_norm_with_taps(o, p, x, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
     // Share ONE `GatherRows` between `logits` and `hidden` when `!p.all_hidden() && p.needs_logits()`
     // so dead `carry_rows` never leaves a second consumer on `output_norm` (unlocking Pass F6b!).
     let (logits, hidden) = if p.needs_logits() {
         let selected = o.gather_rows(h, p.outputs(), 1)?;
-        let head_key = if o.has_weight("output.weight") {
-            "output"
-        } else if c.tie_word_embeddings {
-            "token_embd"
-        } else {
-            "output"
-        };
+        let head_key = resolve_lm_head_key(o, "output", c.tie_word_embeddings);
         let l = o.linear(head_key, selected, c.vocab_size)?;
         let carry = if p.all_hidden() { h } else { selected };
         (Some(l), Some(carry))
@@ -1062,21 +814,14 @@ pub fn draft_forward<'g>(
         });
     }
 
-    let e_raw = t.embed(o, c.nextn_table_or_target(), 1.0)?;
-    let e_shape = o.shape(e_raw)?;
-    let (batch, seq_len, e) = match e_shape.as_slice() {
-        &[s, d] if d == c.hidden_size => (1usize, s, o.reshape(e_raw, [1, s, c.hidden_size])?),
-        &[b, s, d] if d == c.hidden_size => (b, s, e_raw),
-        other => {
-            return Err(AuthorError::InvalidShape {
-                op: "qwen3_5::draft_forward".into(),
-                detail: format!(
-                    "expected draft embed [S, {}] or [B, S, {}], got {other:?}",
-                    c.hidden_size, c.hidden_size
-                ),
-            });
-        }
-    };
+    let (batch, seq_len, e) = embed_3d(
+        o,
+        t,
+        c.nextn_table_or_target(),
+        c.hidden_size,
+        false,
+        "qwen3_5::draft_forward",
+    )?;
     let h_shape = o.shape(h_prev)?;
     let h_prev_3d = match h_shape.as_slice() {
         &[s, d] if s == seq_len && d == c.hidden_size && batch == 1 => {
@@ -1095,88 +840,45 @@ pub fn draft_forward<'g>(
     };
     let (seq_axis, last_axis) = (1usize, 2usize);
 
-    let use_hf_mtp = o.has_weight("mtp.eh_proj.weight");
-    let y = if use_hf_mtp {
-        let b = o.sub("mtp");
-        let e_norm = qwen35_rms_norm(&b, "enorm", e, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
-        let h_norm = qwen35_rms_norm(
-            &b,
-            "hnorm",
-            h_prev_3d,
-            c.rms_norm_eps,
-            c.zero_centered_rmsnorm,
-        )?;
-        // Token embedding FIRST, previous hidden carry SECOND (`LLM-API-REVIEW-CODEX.md` [F]).
-        let eh = b.concat(&[e_norm, h_norm], last_axis)?;
-        let x = b.linear("eh_proj", eh, c.hidden_size)?;
-
-        // Private draft KV cache at layer index `0` (never aliases target trunk KV layers!).
-        let attn_in = qwen35_rms_norm(&b, "attn_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
-        let u = b.add(x, gated_full_attn(&b, 0, attn_in, p, kv, &c)?)?;
-        let post_norm_key = if b.has_weight("attn_post_norm.weight") {
-            "attn_post_norm"
-        } else if b.has_weight("post_attention_norm.weight") {
-            "post_attention_norm"
-        } else {
-            "ffn_norm"
-        };
-        let ffn_in = qwen35_rms_norm(
-            &b,
-            post_norm_key,
-            u,
-            c.rms_norm_eps,
-            c.zero_centered_rmsnorm,
-        )?;
-        b.add(u, swiglu(&b, ffn_in, c.intermediate_size, c.hidden_size)?)?
-    } else {
-        o.block(c.trunk_layers, "blk", |b| {
-            let e_norm =
-                qwen35_rms_norm(b, "nextn.enorm", e, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
-            let h_norm = qwen35_rms_norm(
-                b,
-                "nextn.hnorm",
-                h_prev_3d,
-                c.rms_norm_eps,
-                c.zero_centered_rmsnorm,
-            )?;
+    let run_mtp_block =
+        |b: &Ops<'g>, kv: &mut Kv<'g>, enorm: &str, hnorm: &str, eh_proj: &str| -> AuthorResult<Value<'g>> {
+            let e_norm = rms_norm_qwen(b, enorm, e, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
+            let h_norm = rms_norm_qwen(b, hnorm, h_prev_3d, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
             // Token embedding FIRST, previous hidden carry SECOND (`LLM-API-REVIEW-CODEX.md` [F]).
             let eh = b.concat(&[e_norm, h_norm], last_axis)?;
-            let x = b.linear("nextn.eh_proj", eh, c.hidden_size)?;
-
+            let x = b.linear(eh_proj, eh, c.hidden_size)?;
             // Private draft KV cache at layer index `0` (never aliases target trunk KV layers!).
-            let attn_in =
-                qwen35_rms_norm(b, "attn_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
+            let attn_in = rms_norm_qwen(b, "attn_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
             let u = b.add(x, gated_full_attn(b, 0, attn_in, p, kv, &c)?)?;
-            let post_norm_key = if b.has_weight("attn_post_norm.weight") {
-                "attn_post_norm"
-            } else if b.has_weight("post_attention_norm.weight") {
-                "post_attention_norm"
-            } else {
-                "ffn_norm"
-            };
-            let ffn_in = qwen35_rms_norm(
+            let ffn_in = rms_norm_qwen(
                 b,
-                post_norm_key,
+                post_attn_norm_key(b),
                 u,
                 c.rms_norm_eps,
                 c.zero_centered_rmsnorm,
             )?;
             b.add(u, swiglu(b, ffn_in, c.intermediate_size, c.hidden_size)?)
+        };
+
+    let norm = |b: &Ops<'g>, key: &str, y| rms_norm_qwen(b, key, y, c.rms_norm_eps, c.zero_centered_rmsnorm);
+    // The head's own final norm, where the checkpoint has one.
+    let own_norm = |b: &Ops<'g>, key: &str, y| {
+        b.has_weight(&format!("{key}.weight")).then(|| norm(b, key, y)).transpose()
+    };
+    let (y, normed) = if o.has_weight("mtp.eh_proj.weight") {
+        let b = o.sub("mtp");
+        let y = run_mtp_block(&b, kv, "enorm", "hnorm", "eh_proj")?;
+        (y, own_norm(&b, "shared_head_norm", y)?)
+    } else {
+        o.block(c.trunk_layers, "blk", |b| {
+            let y = run_mtp_block(b, kv, "nextn.enorm", "nextn.hnorm", "nextn.eh_proj")?;
+            Ok((y, own_norm(b, "nextn.shared_head_norm", y)?))
         })?
     };
-
-    let head_norm_key = if use_hf_mtp && o.has_weight("mtp.shared_head_norm.weight") {
-        "mtp.shared_head_norm"
-    } else {
-        c.shared_head_norm_or_target()
+    let h = match normed {
+        Some(h) => h,
+        None => norm(o, "output_norm", y)?,
     };
-    let h = qwen35_rms_norm(
-        o,
-        head_norm_key,
-        y,
-        c.rms_norm_eps,
-        c.zero_centered_rmsnorm,
-    )?;
 
     let logits = if p.needs_logits() {
         let z = requested_projection(
@@ -1205,36 +907,14 @@ pub const MODEL: Lm = Lm {
     media: Some(MediaModel {
         layout: crate::qwen3_vl::vl_layout,
         encode: crate::qwen3_vl::vision_tower,
+        positions: Some(crate::qwen3_vl::build_tower_positions_4d),
     }),
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
-        auto: true,
     }),
+    chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };
-
-// ============================================================================
-// Serde Defaults
-// ============================================================================
-
-const fn default_full_attention_interval() -> usize {
-    4
-}
-const fn default_qwen35_mrope_sections() -> [i32; 4] {
-    [11, 11, 10, 0]
-}
-const fn default_qwen35_rope_theta() -> f32 {
-    10_000_000.0
-}
-const fn default_eps() -> f32 {
-    1e-6
-}
-const fn default_conv_kernel() -> usize {
-    4
-}
-const fn default_true() -> bool {
-    true
-}
 
 #[cfg(test)]
 mod tests {
@@ -1265,7 +945,6 @@ mod tests {
             has_mtp_draft: true,
             nextn: Some(Qwen35NextnConfig {
                 embed_table: None,
-                shared_head_norm: Some("nextn.shared_head_norm".into()),
                 shared_head: None,
                 draft_vocab_size: None,
                 d2t_key: None,
@@ -1294,7 +973,6 @@ mod tests {
             .collect();
         assert_eq!(full_layers, vec![3, 7, 11, 15, 19, 23]);
         assert_eq!(cfg.nextn_table_or_target(), "token_embd");
-        assert_eq!(cfg.shared_head_norm_or_target(), "nextn.shared_head_norm");
         assert_eq!(cfg.shared_head_or_target(), "output");
         assert!(!cfg.uses_d2t_scatter());
 
