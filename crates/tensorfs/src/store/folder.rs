@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use platform::durable::FileId;
+use platform::durable::{FileId, create_dir_below};
 
 use super::{fail, Error, Result, Store};
 use crate::format::{is_header, Header, ObjectRef, Tree, CHUNKS_DIR};
@@ -75,6 +75,8 @@ impl Store {
             if FileId::at(dest).ok().is_some_and(|at| FileId::at(&src).is_ok_and(|blob| blob == at)) {
                 return Ok(());
             }
+            let dir = parent_dir(dest);
+            create_dir_below(self.root(), dir).map_err(fail("create", dir))?;
             let (temp, file) = temp_beside(dest)?;
             drop(file);
             let _ = fs::remove_file(&temp);
@@ -88,11 +90,10 @@ impl Store {
     }
 }
 
-/// A new, unique temp file beside `dest`, its directory made.
+/// A new, unique temp file beside `dest`.
 fn temp_beside(dest: &Path) -> Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(fail("create", parent))?;
+    let parent = parent_dir(dest);
     loop {
         let temp = parent.join(format!(".tensorfs-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
@@ -110,9 +111,11 @@ fn same_bytes(file: &mut File, object: &ObjectRef) -> bool {
         && crate::sha256::hex(&hashing.hash.finish()) == object.sha256
 }
 
-/// `from` copied to `dest` by a unique temp, flushed and renamed in, its directory synced; with
+/// `from` copied to `dest`, its directory made, by a unique temp, flushed and renamed in, its directory synced; with
 /// `expected`, the bytes are checked against it first.
 pub fn copy_checked(from: &mut dyn Read, dest: &Path, expected: Option<&ObjectRef>) -> Result<()> {
+    let dir = parent_dir(dest);
+    fs::create_dir_all(dir).map_err(fail("create", dir))?;
     let (temp, mut out) = temp_beside(dest)?;
     let mut source = Hashing { source: from, hash: crate::sha256::Sha256::new() };
     let copied = io::copy(&mut source, &mut out).map_err(fail("copy", &temp)).and_then(|length| {

@@ -148,7 +148,7 @@ pub(crate) fn write(
 ) -> io::Result<TriageRef> {
     let (triage_ref, bytes) = build(facts, executor)?;
     let directory = root.join("triage");
-    fs::create_dir_all(&directory)?;
+    platform::durable::create_dir_below(root, &directory)?;
     let path = directory.join(format!("{}.json", triage_ref.subject_id));
     let pending = directory.join(format!(".{}.pending", triage_ref.subject_id));
     let mut file = OpenOptions::new()

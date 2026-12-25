@@ -667,7 +667,10 @@ impl Calcifer {
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
             bytes = item.length, phase = "output_export", state = "begin"); }
         let name = file_name(run.number, &item.name, item.index, &item.media_type);
-        let out_dir = crate::project::vault::resolve_path(&run.out_dir).map_err(|error| Failure::Again(error.into_message()))?;
+        // Its project, whose read each write batch holds (cl-1060): a lock and a write never interleave.
+        let gate = self.row_owner(run).map_err(|_| Failure::Again("the project isn't open right now".into()))?;
+        let resolved = |path: &Path| crate::project::vault::resolve_path(path).map_err(|error| Failure::Again(error.into_message()));
+        let (root, out_dir) = (run.project_root.as_deref().map(resolved).transpose()?, resolved(&run.out_dir)?);
         let dest = out_dir.join(name);
         // Read by the id its machine knows this attempt by: a run sent again (moved, retried) is `<id>~<attempt>` there (cl-1116).
         let target = machine_client::OutputAt {
@@ -679,12 +682,18 @@ impl Calcifer {
         let moved = Arc::new(AtomicU64::new(0));
         let key = (run.id.clone(), item.name.clone(), item.index);
         lock(&self.exports.moving).insert(key.clone(), (moved.clone(), item.length));
-        // Its project, whose read each write batch holds (cl-1060): a lock and a write never interleave.
-        let gate = self.row_owner(run).ok().flatten();
         let work = async {
-            tokio::fs::create_dir_all(&out_dir).await.map_err(|e| {
-                Failure::Again(format!("couldn't create {}: {e}", out_dir.display()))
-            })?;
+            blocking({
+                let (root, out_dir) = (root, out_dir.clone());
+                // A project's folder that has gone meanwhile (moved, deleted) stays gone.
+                move || match root.filter(|root| out_dir.starts_with(root)) {
+                    Some(root) if root == out_dir => Ok(()),
+                    Some(root) => platform::durable::create_dir_below(&root, &out_dir),
+                    None => std::fs::create_dir_all(&out_dir),
+                }
+            })
+            .await
+            .map_err(|e| Failure::Again(format!("couldn't create {}: {e}", out_dir.display())))?;
             let staged = if item.media_type == tree::MEDIA {
                 match fetch_tree(link, &target, item, &dest, &moved, &gate).await {
                     Ok(staged) => staged,
@@ -1363,7 +1372,7 @@ async fn resume_tree_from_vault_objects(
         let (stage, manifest, length) = (stage.clone(), manifest.clone(), item.length);
         move || {
             remove(&stage);
-            std::fs::create_dir_all(&stage)?;
+            std::fs::create_dir(&stage)?;
             let empty = std::fs::File::create(&manifest)?;
             empty.set_len(length)
         }
@@ -1405,10 +1414,10 @@ async fn resume_tree_from_vault_objects(
         let duplicate = read.get(&digest).cloned();
         let preparing = batch(gate).await.map_err(Failure::Again)?;
         let copied = blocking({
-            let file = file.clone();
+            let (file, stage) = (file.clone(), stage.clone());
             move || {
                 if let Some(parent) = file.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    platform::durable::create_dir_below(&stage, parent)?;
                 }
                 if let Some(first) = duplicate {
                     std::fs::copy(&first, &file)?;
@@ -1667,7 +1676,7 @@ async fn fetch_tree(
         let (stage, manifest, length) = (stage.clone(), manifest.clone(), item.length);
         move || {
             remove(&stage);
-            std::fs::create_dir_all(&stage)?;
+            std::fs::create_dir(&stage)?;
             let empty = std::fs::File::create(&manifest)?;
             empty.set_len(length)
         }
@@ -1697,10 +1706,10 @@ async fn fetch_tree(
         let duplicate = read.get(&digest).cloned();
         let preparing = batch(gate).await.map_err(Failure::Again)?;
         let copied = blocking({
-            let file = file.clone();
+            let (file, stage) = (file.clone(), stage.clone());
             move || {
                 if let Some(parent) = file.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    platform::durable::create_dir_below(&stage, parent)?;
                 }
                 if let Some(first) = duplicate {
                     std::fs::copy(&first, &file)?;
