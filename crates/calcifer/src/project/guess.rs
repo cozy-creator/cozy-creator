@@ -575,7 +575,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
         None => crate::stages::stage("package", host.foreseen(hub, with, dir, std::slice::from_ref(machine))).await?,
     };
     let Some(renderer) = package.first_making(kind) else { return Ok(Err(Cow::Owned(format!("{} makes no {kind}", package.name)))) };
-    let source = v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: recorded(api, project, hub, &renderer)?, ..Default::default() });
+    let source = v1::Source::Release(v1::Release::of(&renderer.package, &renderer.release, &recorded(api, project, hub, &renderer)?));
     let request = crate::stages::stage("bind", async { asking.request(name, &package, &renderer.function) }).await;
     // What its request is, as its machine will plan it: the fields it sends, and what its rules make of them.
     // Evaluated off the tokio worker pool using the package's admitted rules (cl-1364).

@@ -1642,7 +1642,6 @@ impl Pool {
         fs::create_dir_all(root)?;
         let notes = MemoryLog::at(store.root().join("logs"));
         platform::process::raise_fd_limit();
-        crate::process::keep_cores();
         let envelope = config.envelope();
         let incarnation = crate::uuid::simple();
         crate::launch_identity::remove_stale_jit(root, &incarnation);
@@ -7203,14 +7202,15 @@ impl Pool {
         let said: Vec<serde_json::Value> = unreported
             .extract_if(.., |(device, _)| lane.contains(device))
             .map(|(_, fault)| {
-                serde_json::json!({
-                    "field": "gpu",
-                    "kind": "warn",
-                    "requested": "",
-                    "applied": "",
-                    "reason": fault,
-                    "source": "driver",
-                })
+                executor_api::Adjustment {
+                    field: "gpu".into(),
+                    kind: executor_api::AdjustmentKind::Warn,
+                    requested: String::new(),
+                    applied: String::new(),
+                    reason: fault,
+                    source: "driver".into(),
+                }
+                .into()
             })
             .collect();
         match &mut post.reply.adjustments {
@@ -7402,9 +7402,6 @@ fn with_end(
     #[cfg(not(unix))]
     let oom = false;
     let crash = signal.and_then(|signal| crashed(signal, stderr));
-    if crash.is_some() {
-        crate::process::kept_core(&ended.status);
-    }
     let why = match (oom, &crash, daemon_fault) {
         (true, _, _) => host_out_of_memory(),
         (false, Some(crash), Some(cause)) => format!("{crash} (shared daemon fault: {cause})"),

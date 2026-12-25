@@ -2640,9 +2640,11 @@ impl<'r> Request<'r> {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);
     }
 
-    /// Record a non-fatal structured warning on the output receipt.
-    pub fn warn(&mut self, warning: serde_json::Value) {
-        self.host.borrow_mut().push_warning(warning);
+    /// Tells the person, in the run's record, what went otherwise than asked with `field`. The run goes on.
+    pub fn warn(&mut self, field: &str, reason: impl Into<String>) {
+        self.host.borrow_mut().push_warning(serde_json::json!({
+            "field": field, "kind": "warn", "requested": "", "applied": "", "reason": reason.into(), "source": "handler",
+        }));
     }
 
     /// Emit a complete pre-encoded container video (bytes, video/output receipt metadata, optional

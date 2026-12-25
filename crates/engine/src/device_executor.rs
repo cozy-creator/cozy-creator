@@ -621,23 +621,16 @@ const MAX_ADJUSTMENT_TEXT: usize = 512;
 
 /// The invoke reply's adjustment rows. They are advisory: a malformed row is skipped with a
 /// warning and never fails the run.
-pub(crate) fn adjustments(id: &str, reply: &Frame) -> Vec<crate::journal::Adjustment> {
-    let rows = match &reply.adjustments {
-        Value::Null => return vec![],
-        Value::Array(rows) => rows,
-        other => {
-            let other = crate::triage::ends(&other.to_string(), 200);
-            tracing::warn!("run {id}: adjustments skipped: not a list: {other}");
-            return vec![];
-        }
-    };
-    if rows.len() > MAX_ADJUSTMENTS {
-        tracing::warn!("run {id}: {} adjustment rows; the first {MAX_ADJUSTMENTS} are kept", rows.len());
+pub(crate) fn adjustments(id: &str, reply: &Frame) -> Vec<executor_api::Adjustment> {
+    let count = reply.adjustment_rows().count();
+    if count > MAX_ADJUSTMENTS {
+        tracing::warn!("run {id}: {count} adjustment rows; the first {MAX_ADJUSTMENTS} are kept");
     }
     let clip = |text: &mut String| *text = crate::triage::ends(text, MAX_ADJUSTMENT_TEXT);
-    rows.iter()
+    reply
+        .adjustment_rows()
         .take(MAX_ADJUSTMENTS)
-        .filter_map(|row| match crate::journal::Adjustment::deserialize(row) {
+        .filter_map(|row| match row {
             Ok(mut row) => {
                 for text in [&mut row.field, &mut row.requested, &mut row.applied, &mut row.reason, &mut row.source] {
                     clip(text);
@@ -645,8 +638,7 @@ pub(crate) fn adjustments(id: &str, reply: &Frame) -> Vec<crate::journal::Adjust
                 Some(row)
             }
             Err(error) => {
-                let row = crate::triage::ends(&row.to_string(), 200);
-                tracing::warn!("run {id}: adjustment row skipped ({error}): {row}");
+                tracing::warn!("run {id}: adjustment row skipped: {}", crate::triage::ends(&error, 300));
                 None
             }
         })
@@ -1003,9 +995,6 @@ impl DeviceExecutor {
             .stdin(Stdio::null())
             .stdout(File::create(config.root.join("stdout.log"))?)
             .stderr(File::create(config.root.join("stderr.log"))?);
-        // Any executor may hold an encrypted project's call (cl-984): none writes a core.
-        #[cfg(unix)]
-        platform::private_exec::limit_cores(&mut command).map_err(io::Error::from)?;
         // Prevent spawned executors from gaining privileges via setuid/setgid or file caps
         // (`PR_SET_NO_NEW_PRIVS` on Linux; `cl-1416` / RB-12).
         platform::private_exec::no_new_privs(&mut command).map_err(io::Error::from)?;
@@ -1021,7 +1010,6 @@ impl DeviceExecutor {
             Some(launcher) => launcher.spawn(command)?,
             None => command.spawn()?,
         };
-        crate::process::record_executor_pid(child.id());
         // Move the native executor child into its containment scope immediately after spawn.
         let child = match scope.as_deref().map(|scope| scope.adopt(child.id())) {
             Some(Err(error)) => {

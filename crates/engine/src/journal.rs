@@ -230,41 +230,7 @@ pub(crate) struct ResultRecord {
     pub asset_bindings: Vec<AssetBinding>,
     /// How its executor served the request other than as sent; a memo answer repeats them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub adjustments: Vec<Adjustment>,
-}
-
-/// One request field its executor served other than as sent (the invoke reply's row).
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct Adjustment {
-    /// The request field's path: `steps`, `assets.2.asset`.
-    pub field: String,
-    pub kind: AdjustmentKind,
-    pub requested: String,
-    pub applied: String,
-    pub reason: String,
-    /// `handler`, or what the Runtime applied: `policy`, `checkpoint:…`, `adapter:…`.
-    pub source: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AdjustmentKind {
-    Adjusted,
-    Clamp,
-    Warn,
-    /// An input the function has no use for, left out (cl-944).
-    Ignored,
-}
-
-impl AdjustmentKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Adjusted => "adjusted",
-            Self::Clamp => "clamp",
-            Self::Warn => "warn",
-            Self::Ignored => "ignored",
-        }
-    }
+    pub adjustments: Vec<executor_api::Adjustment>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
