@@ -566,6 +566,20 @@ where
     with_bounded_media_pool(world_size, || stitch_decoded_tile_list(&decoded, &grid, plan.blend_mode))
 }
 
+/// The one line for a tiled decode that ran out of memory, of a picture or a video. Without a smaller plan the same one is
+/// tried again, once, with more memory free.
+fn log_step_down(
+    rank: usize,
+    distributed: bool,
+    attempt: usize,
+    prev: &TiledVaePlan,
+    next: Option<&TiledVaePlan>,
+    error: &AuthorError,
+) {
+    let next = next.unwrap_or(prev);
+    tracing::warn!(rank, attempt, distributed, prev_batch = prev.tile_batch_size, prev_px = ?prev.tile_size_px, next_batch = next.tile_batch_size, next_px = ?next.tile_size_px, error = %error, "tiled_vae OOM; stepping down and retrying");
+}
+
 /// Layer 1: Single-clip / single-rank 2D spatial tiled decode with VRAM probe, `MemoryPhase`
 /// relief, and automatic OOM batch-halving / tile-halving retry. `on_reset` gets the plan of the retry.
 #[allow(clippy::too_many_arguments)]
@@ -604,7 +618,7 @@ where
                 if stepped.is_none() && relieved {
                     return Err(err);
                 }
-                tracing::warn!(attempt, prev_batch = cur_plan.tile_batch_size, prev_px = ?cur_plan.tile_size_px, error = %err, "spatial tiled VAE OOM; stepping down");
+                log_step_down(req.distributed().rank().rank, false, attempt, &cur_plan, stepped.as_ref(), &err);
                 relieved = true;
                 let _ = req.memory_phase(MemoryPhase::PreDecode { min_free_bytes: oom.min_free_vram_bytes, aggressive: true });
                 if let Some(next) = stepped {
@@ -1366,7 +1380,7 @@ where
             };
         }
         if let Err(ref err) = attempt_res {
-            tracing::warn!(rank = rank_cfg.rank, attempt, distributed = distributed_active, prev_batch = cur_plan.tile_batch_size, prev_px = ?cur_plan.tile_size_px, error = %err, "tiled_vae OOM; stepping down and retrying");
+            log_step_down(rank_cfg.rank, distributed_active, attempt, &cur_plan, stepped.as_ref(), err);
         }
         relieved = true;
         let _ = req.memory_phase(MemoryPhase::PreDecode { min_free_bytes: oom.min_free_vram_bytes, aggressive: true });
