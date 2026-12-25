@@ -140,10 +140,33 @@ def put(side, kind):
     check(f"{tag}: a write was refused", refused); say("  logs:", logs(h, ERR)); drop(); files = list(walk(root, lambda f: f.stat().st_size == size + 44)); wrong = [str(f.relative_to(root)) for f in files if sha(f) != f.name.split(".")[0]]
     check(f"{tag}: exit {q.returncode}; {len(wrong)} of {len(files)} files have wrong bytes on the disk", not wrong, wrong); h.kill(); disk.end()
 
+def cut(side, kind):
+    """The power goes 7 s after seven outputs and a file of 400 MB are reported as saved: nothing gets to the disk any more, all processes end, and the disk is mounted again. What has its final name must be whole."""
+    h, disk, p, root = project(side, "cut", kind); pkg = big(h); tag = f"{side}, the power goes, {kind}"; src = T / "cut.wav"; size = 400 << 20
+    with open(src, "wb") as f:
+        f.write(b"RIFF" + (size + 36).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (2).to_bytes(2, "little") + (48000).to_bytes(4, "little") + (192000).to_bytes(4, "little") + (4).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data" + size.to_bytes(4, "little"))
+        for _ in range(size >> 20): f.write(os.urandom(1 << 20))
+    note = T / "cut.yaml"; note.write_text(f'snd:\n  kind: audio\n  takes:\n    - file: "{src}"\n'); p.cozy("run", f"{pkg}/module.wasm/big", "input=9", "--on", "local", "--json"); time.sleep(3); subprocess.run(["sync"]); bad = []; total = 0
+    for n in range(4):
+        with open(src, "r+b") as f: f.seek(4096); f.write(os.urandom(4096))
+        want = expected(200 + n) | {sha(src)}; subprocess.run(["sync"]); o = p.cozy("run", f"{pkg}/module.wasm/big", f"input={200 + n}", "--on", "local", "--json"); w = p.cozy("apply", "-f", note, "--json"); dirty = re.findall(r"(?:Dirty|Writeback): +(\d+)", Path("/proc/meminfo").read_text()); time.sleep(7)
+        disk.set([(0, disk.size)]); subprocess.run(["sync"]); h.kill(); sudo("fuser", "-km", disk.at); time.sleep(1)
+        for m in [l.split()[1] for l in open("/proc/mounts") if str(T) in l and "fuse" in l]: sudo("umount", "-l", m)
+        sudo("umount", disk.at); still = str(disk.at) in Path("/proc/mounts").read_text(); disk.set([]); sudo("blockdev", "--flushbufs", f"/dev/mapper/{disk.name}"); must(sudo("mount", f"/dev/mapper/{disk.name}", disk.at))
+        h.start(); u = p.unlock() if kind != "plain" else None; at = p.dir if kind == "plain" else p.view(); found = list(walk(at / "files", lambda f: re.fullmatch(r"[0-9a-f]{64}", f.name.split(".")[0]) and not f.name.endswith((".part", ".linked")))) if at else []; end = []
+        for f in found:
+            total += 1
+            try: d = sha(f)
+            except OSError as e: d = str(e)
+            if d != f.name.split(".")[0]: end.append(f"{f.name[:12]}… {f.stat().st_size} bytes: {d[:60]}")
+        say(f"{tag}, try {n}: run {o.code}, put {w.code}; {dirty} kB unwritten before the 7 s; {'STILL MOUNTED' if still else ''} opened again {u.code if u else ''}: {len([f for f in found if f.name.split('.')[0] in want])} of 8 new files have their names, {len(end)} of {len(found)} files are wrong", end[:4], str(u)[:300] if u and u.code else ""); bad += end
+        for f in found: f.unlink(missing_ok=True)
+    check(f"{tag}: {len(bad)} of {total} files have wrong bytes under their names", not bad and total, bad[:3]); h.kill(); disk.end()
+
 if __name__ == "__main__":
     for case in CASES:
         for side in SIDES:
-            try: model(side) if case == "model" else (output if case.startswith("output") else put)(side, case.split("-")[1])
+            try: model(side) if case == "model" else {"output": output, "put": put, "cut": cut}[case.split("-")[0]](side, case.split("-")[1])
             except Exception as e:
                 import traceback; check(f"{side}, {case}: the probe works", False, traceback.format_exc())
     finish()
