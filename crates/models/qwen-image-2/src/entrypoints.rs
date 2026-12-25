@@ -22,7 +22,7 @@ use strassen_components::vae::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
-    is_pure_outpaint,
+    is_blank_edit_prompt, is_pure_outpaint,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
@@ -661,25 +661,24 @@ fn resolve_ref_dims(
         return Err(ModelError::InvalidInput(format!("Qwen-Image 2.1 reference image has zero dimension: {src_w}x{src_h}")));
     }
     if idx == 0 && (upscale || has_edit_target || edit_frame.is_some()) {
+        if !upscale && !allow_outpaint_padding && ref_count > 1 {
+            // For multi-ref edits (`ref_count > 1`), cap `<image1>` to upstream
+            // `QwenImage21Pipeline`'s 1 MP condition area using the cropped/overlap aspect ratio
+            // (handling no-frame, pure-crop, and outpaint uniformly with zero letterbox slabs) so
+            // 4+ references never blow the 32-layer BF16 prefix KV budget on 24–32 GiB GPUs.
+            let (rw, rh) = edit_frame.map_or((src_w, src_h), |ef| ef.overlap_dimensions(src_w, src_h));
+            return Ok(calculate_qwen2_reference_dimensions(rw, rh)?);
+        }
         if let Some(ef) = edit_frame
             && !upscale
             && ef.has_outpaint()
             && !allow_outpaint_padding
         {
             // Clean unpadded overlap conditioning (`cr-584`): keep source overlap's unstretched
-            // aspect ratio so `<image1>` is neither white-padded nor cover-cropped. For multi-ref
-            // edits (`ref_count > 1`), cap `<image1>` to upstream `QwenImage21Pipeline`'s 1 MP
-            // condition area so 4+ references never blow the 32-layer BF16 prefix KV budget on
-            // 24–32 GiB GPUs (reproduced 33.8 GB OOM on 32 GiB RTX 5090 & 24 GiB `klee`).
+            // aspect ratio so `<image1>` is neither white-padded nor cover-cropped.
             let (ov_w, ov_h) = ef.overlap_dimensions(src_w, src_h);
-            if ref_count > 1 {
-                return Ok(calculate_qwen2_reference_dimensions(ov_w, ov_h)?);
-            }
             let canvas_mp = (f64::from(canvas_w) * f64::from(canvas_h)) / ((1u64 << 20) as f64);
             return QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", ov_w, ov_h, canvas_mp);
-        }
-        if !upscale && !allow_outpaint_padding && ref_count > 1 {
-            return Ok(calculate_qwen2_reference_dimensions(src_w, src_h)?);
         }
         if upscale || edit_frame.is_some() || !aspect_ratio_mismatches(src_w, src_h, canvas_w, canvas_h) {
             return if u64::from(canvas_w) * u64::from(canvas_h) <= QWEN2_MAX_PIXELS {
@@ -737,10 +736,10 @@ fn build_qwen2_layout(
         // filling a blank prompt below never flips `is_pure_outpaint` back to `false` at run time.
         f.edit_frame = f.edit_frame.map(|ef| ef.with_preserve_interior(true));
     }
-    // When the user leaves the prompt blank on a Workflow (1) pure outpaint, `OutpaintFill::White`
-    // needs an explicit continuation prompt so Qwen-Image 2.1 extends the scene instead of keeping
-    // the padded border margins blank.
-    let effective_prompt = if interior_preserve && effective_prompt.trim().is_empty() {
+    // When the user leaves the prompt blank (empty or bare `<image1>` tag from Canvas) on a
+    // Workflow (1) pure outpaint, `OutpaintFill::White` needs an explicit continuation prompt so
+    // Qwen-Image 2.1 extends the scene instead of keeping the padded border margins blank.
+    let effective_prompt = if interior_preserve && is_blank_edit_prompt(&effective_prompt) {
         "Extend <image1> naturally to expand the scene seamlessly to the edges of the frame, continuing the existing environment, lighting, textures, and background while keeping the original subject and composition unchanged.".to_owned()
     } else {
         effective_prompt
@@ -2015,34 +2014,77 @@ mod tests {
             .unwrap();
         assert_eq!(hints_ref.features.get("edit_preserve"), Some(&json!(true)));
 
-        // 4. Blank-prompt single-image outpaint auto-enables pure outpainting, stamps
-        //    `preserve_interior: true` onto the resolved layout, and supplies a continuation prompt
-        //    so `OutpaintFill::White` never leaves white margins blank.
-        let hints_blank = pkg
+        // 4. Blank-prompt single-image outpaint (both empty `""` and Canvas bare `"<image1>"`)
+        //    auto-enables pure outpainting, stamps `preserve_interior: true` onto the resolved
+        //    layout, and supplies a continuation prompt so `OutpaintFill::White` never leaves
+        //    white margins blank.
+        for blank_text in ["", "<image1>"] {
+            let hints_blank = pkg
+                .prepare_invocation(
+                    "image",
+                    json!({
+                        "prompt": {
+                            "text": blank_text,
+                            "references": [
+                                {"key": "hold", "type": "image", "file": "hold", "role": "edit"}
+                            ]
+                        },
+                        "aspect_ratio": "1:1",
+                        "edit_frame": &frame_json
+                    }),
+                    &meta,
+                    Some(&staged_1),
+                )
+                .unwrap();
+            assert_eq!(hints_blank.features.get("edit_preserve"), Some(&json!(true)));
+            let layout_blank = hints_blank.prepared_state::<Qwen2ResolvedLayout>().unwrap();
+            assert!(layout_blank.edit_frame.is_some_and(|ef| ef.preserve_interior));
+            assert!(!is_blank_edit_prompt(&layout_blank.effective_prompt));
+            assert!(is_pure_outpaint(
+                layout_blank.edit_frame,
+                &layout_blank.effective_prompt,
+                layout_blank.references.len()
+            ));
+        }
+
+        // 5. Multi-ref pure crop (portrait 1000x1600 cropped to landscape 5:4 box) sizes `<image1>`
+        //    from the cropped overlap aspect ratio (landscape, <=1.2 MP) so no white letterbox
+        //    bars are injected.
+        let crop_frame_json = json!({"x": 0.0, "y": 0.25, "w": 1.0, "h": 0.5});
+        let staged_crop = make_staged(&[
+            ("hold", 1000, 1600),
+            ("char_face", 1024, 1024),
+        ]);
+        let hints_crop = pkg
             .prepare_invocation(
                 "image",
                 json!({
                     "prompt": {
-                        "text": "",
+                        "text": "Replace the subject in <image1> with <image2> in a rainy alley.",
                         "references": [
-                            {"key": "hold", "type": "image", "file": "hold", "role": "edit"}
+                            {"key": "hold", "type": "image", "file": "hold", "role": "edit"},
+                            {"key": "char_face", "type": "image", "file": "char_face", "role": "reference"}
                         ]
                     },
-                    "aspect_ratio": "1:1",
-                    "edit_frame": &frame_json
+                    "edit_frame": &crop_frame_json
                 }),
                 &meta,
-                Some(&staged_1),
+                Some(&staged_crop),
             )
             .unwrap();
-        assert_eq!(hints_blank.features.get("edit_preserve"), Some(&json!(true)));
-        let layout_blank = hints_blank.prepared_state::<Qwen2ResolvedLayout>().unwrap();
-        assert!(layout_blank.edit_frame.is_some_and(|ef| ef.preserve_interior));
-        assert!(!layout_blank.effective_prompt.trim().is_empty());
-        assert!(is_pure_outpaint(
-            layout_blank.edit_frame,
-            &layout_blank.effective_prompt,
-            layout_blank.references.len()
-        ));
+        let layout_crop = hints_crop.prepared_state::<Qwen2ResolvedLayout>().unwrap();
+        let ref0_crop = &layout_crop.references[0];
+        assert!(
+            ref0_crop.prep_width > ref0_crop.prep_height,
+            "multi-ref landscape crop of portrait source must produce landscape <image1> (got {}x{})",
+            ref0_crop.prep_width,
+            ref0_crop.prep_height
+        );
+        assert!(
+            u64::from(ref0_crop.prep_width) * u64::from(ref0_crop.prep_height) <= 1_200_000,
+            "multi-ref pure crop <image1> must stay near 1 MP cap (got {}x{})",
+            ref0_crop.prep_width,
+            ref0_crop.prep_height
+        );
     }
 }
