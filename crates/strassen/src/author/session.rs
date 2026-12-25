@@ -1185,7 +1185,7 @@ impl AuthorSession {
         let ladder = compile_plan_for_with_policy(graph, &self.backend, &open, first)?;
         let mut whole = ladder.primary().map_or(ladder.min_floor_bytes, |plan| plan.peak_total_vram_bytes);
         if !layers.is_empty() {
-            let ram = varena::compute_host_cache_limit_bytes(varena::detect_total_host_ram_bytes(), None) as u64;
+            let ram = varena::most_pinned_bytes(platform::contain::host_memory::computer()) as u64;
             whole = ExpertFit::of(layers, self.weights_revision_pair()).with_fewest(whole, ram);
         }
         if let Some(head) = head {
@@ -2243,6 +2243,11 @@ mod tests {
         for slots in [32, 16, 7] {
             let now = whole.clone().with_expert_slots(SlotLayers::every(slots)).unwrap();
             assert_eq!(s.step_bytes(&now, None).unwrap(), first, "with {slots} on the card");
+        }
+        let (table, stride) = (1536, 131_040);
+        let head = whole.clone().with_expert_slots(SlotLayers::every(8)).unwrap();
+        for (head, more) in [(&whole, 0), (&head, table + 8 * stride)] {
+            assert_eq!(s.step_bytes(&whole, Some(head)).unwrap(), (first.0 + more, first.1), "what both read counts once");
         }
         s.bound_slot_adapter_digests.insert("model".into(), [1; 32]);
         let (adapted, _) = s.step_bytes(&whole, None).unwrap();

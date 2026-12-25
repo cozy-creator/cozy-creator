@@ -3421,15 +3421,17 @@ impl<'r> Request<'r> {
         )
     }
 
-    /// How many tokens the conversation in `s`, which `model` just answered, can grow to on this
+    /// How many tokens the conversation in `s`, which `model` just answered, should grow to on this
     /// machine: what the model can read, or less where the card would run out first, which isn't
-    /// looked at before it's longer than 4,096 tokens. Counted is all the card could give it, since
-    /// what other models and conversations hold makes room. A longer one is refused
+    /// looked at before it's longer than 4,096 tokens, and 131,072 at most, as longer ones get slow.
+    /// Counted is all the card could give it, since what other models and conversations hold makes
+    /// room. One longer than the model or the card can hold is refused
     /// ([`AuthorError::ContextLengthExceeded`]), unless its newest messages alone take most of that.
     pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<usize>> {
         let wrap = |rec, lineage| self.wrap_tensor(rec, lineage);
         let tokens = s.consumed();
-        crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, tokens, &wrap)
+        let room = crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, tokens, &wrap)?;
+        Ok(room.map(|room| room.min(crate::author::llm::LONGEST_CHAT)))
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this

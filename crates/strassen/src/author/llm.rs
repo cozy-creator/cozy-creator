@@ -7452,7 +7452,12 @@ fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
         && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
 }
 
-/// How long a conversation of `tokens` that `model` reads in `session` can get ([`Request::room`]).
+/// The longest a chat gets before it's summed up, whatever its card has room for. With `qwen4-35b-a3b` on an RTX 5090, one of 101,000 tokens is
+/// read again in 16 to 19 s, as after a restart or another model's run, and answered at 174 to 185 tokens/s. With 194,000 it's 86 to 88 s, and
+/// 10 to 67 tokens/s.
+pub(crate) const LONGEST_CHAT: usize = 1 << 17;
+
+/// How long a conversation of `tokens` that `model` reads in `session` can get before it's refused.
 pub(crate) fn room_of<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
@@ -7512,12 +7517,13 @@ fn room_on_card<'r>(
             recorded = record_step(host, session, model, &step, room, false, false)?;
         }
         // Experts make way for the draft head and its state as well.
-        let head = match drafts && !recorded.graph.expert_layers().is_empty() {
+        let mixture = !recorded.graph.expert_layers().is_empty();
+        let head = match drafts && mixture {
             true => drafted_round(host, session, model, false, room, recorded.in_place, wrap)?.1,
             false => None,
         };
         let (whole, least) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph))?;
-        // Rows that a saved conversation shares are copied when they grow, one value at a time.
+        // Rows that a saved conversation shares are copied when they grow, one value at a time. Experts make way for all copies at once.
         let (mut state, mut largest) = (0, 0);
         for kept in recorded.kept.iter().chain(head.iter().flat_map(|head| &head.kept)) {
             let bytes = kept.with_room(room).byte_len().unwrap_or(0);
@@ -7526,10 +7532,10 @@ fn room_on_card<'r>(
                 largest = largest.max(bytes);
             }
         }
-        let state = (state + largest) as f64;
+        let state = (state + if mixture { state } else { largest }) as f64;
         Ok((room, [whole as f64 + state, least as f64 + state]))
     };
-    let far = kv_bucket_capacity(limit.min(1 << 17));
+    let far = kv_bucket_capacity(limit.min(LONGEST_CHAT));
     let mut points = vec![takes(far)?];
     if points[0].1[0] > card as f64 || far < limit {
         if far / 2 > PROMPT_PIECE {
