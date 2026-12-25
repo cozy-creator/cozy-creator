@@ -301,6 +301,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/machines", put(machines))
         .route("/v1/projects/{id}/appearance", put(appearance))
         .route("/v1/projects/{id}/reclaim", post(reclaim))
+        .route("/v1/projects/{id}/warnings/{warning}", delete(dismiss))
         .route("/v1/projects/{id}/assets", post(assets::create))
         .route("/v1/projects/{id}/copies", post(assets::copy))
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
@@ -2150,7 +2151,7 @@ async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked)
             let queue = queue(&project, &folder.walk_now().map_err(Refusal)?);
             let busy = *project.walking.lock().expect("walking lock");
             let warning = format!("{}. The render that's going keeps the text it started with, and Cozy can't start a new one until the project reads again.", inner(&error.message));
-            return Ok(Json(ProjectState { covered: None, id, code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads: vec![], queue, missing: vec![], orphans: vec![], busy, absent: 0, run_files: 0, cuts: vec![], warnings: vec![ProjectWarning { name: None, message: warning }], notes: vec![], next: vec![], board: board_of(&project), unsent: vec![], machines: chosen(&api, &project.folder), appearance: project.folder.appearance() }));
+            return Ok(Json(ProjectState { covered: None, id, code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads: vec![], queue, missing: vec![], orphans: vec![], busy, absent: 0, run_files: 0, cuts: vec![], warnings: vec![ProjectWarning::of_project(warning)], notes: vec![], next: vec![], board: board_of(&project), unsent: vec![], machines: chosen(&api, &project.folder), appearance: project.folder.appearance() }));
         }
     };
     // What a reader now holds is what any change from here is told against.
@@ -2772,6 +2773,19 @@ fn kept_landed(api: &Api, project: &Project) -> Result<(), Refusal> {
         return Err(Refusal(Error::new(Kind::Conflict, "project_busy", said).next(format!("cozy run watch {run}"))));
     }
     Ok(())
+}
+
+/// `DELETE /v1/projects/{id}/warnings/{warning}`: its person has seen it. No file goes with it.
+async fn dismiss(State(api): State<Arc<Api>>, Path((id, warning)): Path<(String, String)>) -> Result<Json<Value>, Refusal> {
+    let project = api.projects.get(&api, &id)?;
+    if warning != folder::UNREAD {
+        return Err(Refusal(Error::new(Kind::NotFound, "warning_unknown", "This project has no such warning to dismiss.")));
+    }
+    blocking(|| {
+        kept_landed(&api, &project)?;
+        project.folder.dismiss_unread().map_err(Refusal)
+    })?;
+    Ok(Json(json!({})))
 }
 
 /// `POST /v1/projects/{id}/reclaim`: what it would free, and with `yes` frees it: orphans' versions, and any file nothing else

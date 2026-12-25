@@ -323,6 +323,10 @@ code {
   flex-direction: column;
   gap: 6px;
 }
+.project-warnings-panel .tb {
+  display: flex;
+  margin-top: 6px;
+}
 .tb {
   display: inline-flex;
   align-items: center;
