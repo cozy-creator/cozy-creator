@@ -621,10 +621,14 @@ mod tests {
             be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[fill; 64]).unwrap()
         });
         be.config.oom_limit_bytes = Some(100);
-        assert!(!be.weights_stay_once_idle_tensors_left(36), "nothing says what is kept");
+        let fits = |be: &mut LiveExecBackend, bytes| {
+            be.idle_tensors_make_way(bytes);
+            be.weights_stay_beside(bytes)
+        };
+        assert!(!fits(&mut be, 36), "nothing says what is kept");
         be.running = BTreeSet::from([kept.id()]);
-        assert!(be.weights_stay_once_idle_tensors_left(36));
-        assert!(!be.weights_stay_once_idle_tensors_left(37));
+        assert!(fits(&mut be, 36));
+        assert!(!fits(&mut be, 37));
         assert!(be.tensor_store.is_in_host_ram_tier(&saved).unwrap());
         assert!(!be.tensor_store.is_in_host_ram_tier(&kept).unwrap());
     }
