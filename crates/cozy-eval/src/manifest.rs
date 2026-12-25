@@ -1033,7 +1033,7 @@ pub fn verify_suite_references(suite: &BenchmarkSuite, datasets_dir: &Path) -> R
     verify_suite_references_inner(suite, datasets_dir, false)
 }
 
-fn verify_suite_references_inner(
+pub(crate) fn verify_suite_references_inner(
     suite: &BenchmarkSuite,
     datasets_dir: &Path,
     allow_absolute_paths: bool,
@@ -1155,7 +1155,7 @@ struct CalciferDatasetPullAnswer {
 }
 
 pub(crate) fn discover_calcifer_base_and_token() -> Result<(String, Option<String>)> {
-    let holder = crate::prompt_expander::discover_calcifer_holder().ok_or_else(|| {
+    let holder = crate::calcifer::discover_calcifer_holder().ok_or_else(|| {
         EvalError::Config(
             "Calcifer is not running (no calcifer.lock.holder found); start Calcifer with `cozy up` before pulling datasets".to_owned(),
         )
