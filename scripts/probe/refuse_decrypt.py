@@ -15,7 +15,8 @@ for side in SIDES:
         subprocess.run(["sync"]); seen = len(lost()); q = h.popen("vault", "decrypt", "--json", cwd=p.dir); done = None; t = time.time()
         while q.poll() is None and time.time() - t < 200:
             files = [f for d in p.dir.glob(".cozy-vault-stage-*") for f in walk(d, lambda f: named(f) and f.stat().st_size)]
-            if len(files) > 1: done = [f for f in files if f.stat().st_size == SIZE + 44]; break
+            full = [f for f in files if f.stat().st_size == SIZE + 44]
+            if len(files) > len(full) and any(f.suffix == ".wav" for f in full): done = full; break
             time.sleep(0.002)
         pid = h.pid()
         if done:
@@ -27,7 +28,7 @@ for side in SIDES:
         try: out, err = q.communicate(timeout=240)
         except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
         drop(); plain = (p.dir / "project.db").exists(); encrypted = (p.dir / "project.vault.data").exists(); say(f"{tag}: exit {q.returncode}; the project is {'plain' if plain else ''} {'encrypted' if encrypted else ''}", (err or out)[-400:].strip()); check(f"{tag}: a write was refused", told)
-        if plain: files = list(walk(p.dir / "files", named))
+        if plain: files = [f for f in walk(p.dir, named) if '.vault-runtime' not in f.parts and f.stat().st_size >= 1 << 20]
         else: u = p.unlock(); say("  unlock:", u.code, (u.err or u.out)[-200:].strip() if u.code else ""); v = p.view(); files = list(walk(v / "files", named)) if v else []
         right, wrong = set(), []
         for f in files:
