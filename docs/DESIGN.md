@@ -503,13 +503,13 @@ Only the Hub chooses among a release's lanes: a run and a download that name non
 
 #### One format is written: `cozytensors/2` (`tfs-325`)
 
-- **Everything that makes a checkpoint writes `cozytensors/2`:** imports, quantization, repacking, cuts and compositions. `cozytensors/1` is only read, until the last Hub models are converted.
+- **Everything that makes a checkpoint writes `cozytensors/2`:** imports, quantization, repacking, cuts and compositions. Nothing loads `cozytensors/1` any more but a LoRA in it.
 - **One place decides what a component is:** [`tensorfs-tools/src/canonical`](../crates/tensorfs-tools/src/canonical/) needs only names, shapes and the declared config, and gives the component's architecture, tensor names, config and load groups. Imports and `tfs migrate-v2` both ask it, so a model comes out the same either way.
 - **What isn't recognized is stored as it is:** its architecture is `cozy.unrecognized/1`, its names and config stay its own, and the import warns how to name it (`--arch <component>=<namespace>/<major>`, on `cozy model install`, `cozy lora install`, `cozy model upload` and `tfs import`). It is never taken for a model it resembles. `--source-format as-is` only leaves out the converter tables: names and architecture follow the same rule, and `--arch <component>=cozy.unrecognized/1` keeps every name as its source has it.
 - **At load time the architecture decides.** A language model's loader is the one whose `LlmArchSpec::arch` the component carries, whatever its config says. A model none of them loads is refused with the component's name and what to do.
 - **A composition's config follows its tensors:** a component put onto a base takes the base's config, but for the fields its architecture reads off the tensors (FLUX.3 Klein's `flow_map`), which are its own.
 - **Quantization recipes name tensors as they are stored**, so a language model's are `blk.0.attn_q.weight` whatever its source calls them. Only imports map names (`canonical/keys.rs`). A recipe that names no tensor of a component it is for is refused.
-- **Old imports:** a machine-made import is named by its source, its options, the converter tables and the format, so importing again after a format change makes a new one. A new LoRA or component doesn't go onto a `cozytensors/1` base; the refusal (`model_outdated`) says to import the base again, or that the Hub is still converting it.
+- **Old imports:** a machine-made import is named by its source, its options, the converter tables and the format, so importing again after a format change makes a new one. A model still in `cozytensors/1` neither runs nor takes a LoRA or a component. A kept answer of the Hub's that leads to such a file is asked for again before the run goes on (`resolve_by`), so a run by name, and the rewriter's, gets the converted file. What is left (a `local/` model, a file named by its hash, a model the Hub hasn't converted) is refused by its header, before its weights come: `model_outdated` names the model and says to import it again or to choose it by name.
 
 ### 5.3 Single-Writer Daemon, Crash-Safe Worker Leases & `HostMemoryBudget`
 
