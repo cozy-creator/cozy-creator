@@ -264,7 +264,8 @@ pub use crate::toolkit::diffusion::pcrg::{
     PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens,
 };
 pub use crate::toolkit::diffusion::spatial_prune::{
-    SpatialRefCompressResult, SpatialRefPruneConfig, compress_spatial_ref_tokens,
+    CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
+    compress_spatial_ref_tokens, estimate_dit_weight_bytes, validate_compressed_ref_coords,
 };
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).

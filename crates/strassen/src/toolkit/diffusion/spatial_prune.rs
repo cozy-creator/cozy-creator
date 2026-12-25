@@ -93,6 +93,159 @@ impl SpatialRefPruneConfig {
             border_anchor_stride: 8,
         }
     }
+
+    /// Resolve the default spatial reference-token compression configuration for an
+    /// [`crate::adapter::InferenceProfile`]:
+    /// - `Exact`: `None` (100% unpruned bit-exact control).
+    /// - `Quality`: `Some(Self::conservative())` (border-only uniform dropping + tight 2×2 pooling).
+    /// - `Fast`: `Some(Self::default())`.
+    /// - `Aggressive`: `Some(Self::aggressive())`.
+    pub fn for_profile(profile: crate::adapter::InferenceProfile) -> Option<Self> {
+        use crate::adapter::InferenceProfile;
+        match profile {
+            InferenceProfile::Exact => None,
+            InferenceProfile::Quality => Some(Self::conservative()),
+            InferenceProfile::Fast => Some(Self::default()),
+            InferenceProfile::Aggressive => Some(Self::aggressive()),
+        }
+    }
+}
+
+/// Optional spatially compressed `(y, x)` patch coordinates for a single reference image (`None` =
+/// uncompressed full integer grid; `Some(coords)` = compressed 1×1 / 2×2 centroid coords in
+/// `[0, grid_h) × [0, grid_w)`).
+pub type CompressedRefCoords = Option<Vec<(f32, f32)>>;
+
+/// Aggregated spatial reference-token compression statistics across all reference images in a run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpatialRefPruneStats {
+    pub refs_compressed: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub full_res_tokens: usize,
+    pub pooled_2x2_tokens: usize,
+    pub dropped_uniform_tokens: usize,
+}
+
+impl SpatialRefPruneStats {
+    /// Record an uncompressed reference image contributing `orig_tokens` full-resolution tokens.
+    #[inline]
+    pub fn record_uncompressed(&mut self, orig_tokens: usize) {
+        self.tokens_before = self.tokens_before.saturating_add(orig_tokens);
+        self.tokens_after = self.tokens_after.saturating_add(orig_tokens);
+        self.full_res_tokens = self.full_res_tokens.saturating_add(orig_tokens);
+    }
+
+    /// Record the result of [`compress_spatial_ref_tokens`] for one reference image, returning
+    /// `true` iff the reference was strictly compressed (`0 < kept_tokens < total_tokens`).
+    #[inline]
+    pub fn record_result(&mut self, res: &SpatialRefCompressResult) -> bool {
+        self.tokens_before = self.tokens_before.saturating_add(res.total_tokens);
+        self.tokens_after = self.tokens_after.saturating_add(res.kept_tokens);
+        self.full_res_tokens = self.full_res_tokens.saturating_add(res.full_res_tokens);
+        self.pooled_2x2_tokens = self.pooled_2x2_tokens.saturating_add(res.pooled_2x2_tokens);
+        self.dropped_uniform_tokens = self
+            .dropped_uniform_tokens
+            .saturating_add(res.dropped_uniform_tokens);
+        let compressed = res.kept_tokens > 0 && res.kept_tokens < res.total_tokens;
+        if compressed {
+            self.refs_compressed += 1;
+        }
+        compressed
+    }
+}
+
+/// Validate per-reference [`CompressedRefCoords`] against `ref_grids` (latent/token `(height, width)`
+/// divided by `grid_divisor` — e.g. `1` for already-patched token grids like FLUX.3 Klein and
+/// Qwen-Image-2, `2` for 2×2-patched latent grids like MiniMax-H3-Image) and return the exact
+/// total emitted reference token count.
+pub fn validate_compressed_ref_coords(
+    ref_grids: &[(u32, u32)],
+    compressed: &[CompressedRefCoords],
+    grid_divisor: u32,
+) -> Result<usize> {
+    if grid_divisor == 0 {
+        return Err(Error::Config(
+            "validate_compressed_ref_coords grid_divisor must be >= 1".into(),
+        ));
+    }
+    if compressed.len() != ref_grids.len() {
+        return Err(Error::Config(format!(
+            "ref_compressed_coords len ({}) != ref_grids len ({})",
+            compressed.len(),
+            ref_grids.len()
+        )));
+    }
+    let mut total = 0usize;
+    for (idx, (&(rh, rw), coords_opt)) in ref_grids.iter().zip(compressed.iter()).enumerate() {
+        if rh == 0
+            || rw == 0
+            || !rh.is_multiple_of(grid_divisor)
+            || !rw.is_multiple_of(grid_divisor)
+        {
+            return Err(Error::Config(format!(
+                "ref_grid {idx} ({rh}x{rw}) must be positive and divisible by {grid_divisor}"
+            )));
+        }
+        let (gh, gw) = (rh / grid_divisor, rw / grid_divisor);
+        let orig = (gh as usize)
+            .checked_mul(gw as usize)
+            .ok_or_else(|| Error::Config(format!("ref_grid {idx} ({gh}x{gw}) overflows usize")))?;
+        let count = match coords_opt.as_deref() {
+            Some(coords) => {
+                if coords.is_empty() || coords.len() > orig {
+                    return Err(Error::Config(format!(
+                        "compressed ref {idx} token count {} out of range 1..={orig}",
+                        coords.len()
+                    )));
+                }
+                let (gh_f, gw_f) = (gh as f32, gw as f32);
+                for &(y, x) in coords {
+                    if !y.is_finite()
+                        || !x.is_finite()
+                        || y < 0.0
+                        || x < 0.0
+                        || y >= gh_f
+                        || x >= gw_f
+                    {
+                        return Err(Error::Config(format!(
+                            "compressed ref {idx} coord ({y}, {x}) out of [0, {gh})×[0, {gw})"
+                        )));
+                    }
+                }
+                coords.len()
+            }
+            None => orig,
+        };
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| Error::Config("compressed reference token count overflow".into()))?;
+    }
+    Ok(total)
+}
+
+/// Estimate resident DiT weight bytes across `num_layers` from a single mounted sample linear
+/// weight's encoded device footprint (e.g. `to_q.weight`), preserving accurate `KvCache` Tier 0
+/// VRAM budgets across BF16 (~2.0 B/param), INT8/FP8 (~1.15 B/param), and 4-bit (~0.6 B/param)
+/// checkpoints while falling back conservatively to BF16 when the sample weight is absent.
+pub fn estimate_dit_weight_bytes(
+    num_layers: usize,
+    per_layer_params: u64,
+    sample_params: u64,
+    sample_weight_bytes: Option<u64>,
+) -> u64 {
+    let denom = sample_params.max(1);
+    let bpp_x100 = sample_weight_bytes
+        .filter(|&b| b > 0)
+        .map_or(205u64, |b| {
+            let measured = b.saturating_mul(100).div_ceil(denom);
+            // Add 15% overhead for quantization scales/headers, shared embeddings, and norms.
+            measured.saturating_mul(115).div_ceil(100).clamp(60, 240)
+        });
+    (num_layers as u64)
+        .saturating_mul(per_layer_params)
+        .saturating_mul(bpp_x100)
+        / 100
 }
 
 /// Flat, zero-per-token-allocation output of [`compress_spatial_ref_tokens`].
@@ -1411,5 +1564,40 @@ mod tests {
             "tight max_keep_ratio must pool 2×2 blocks cleanly before punching holes"
         );
         assert!(res.pooled_2x2_tokens >= 13);
+    }
+
+    #[test]
+    fn profile_mapping_coord_validation_and_dit_weight_estimator_invariants() {
+        use crate::adapter::InferenceProfile;
+
+        assert!(SpatialRefPruneConfig::for_profile(InferenceProfile::Exact).is_none());
+        assert_eq!(
+            SpatialRefPruneConfig::for_profile(InferenceProfile::Quality),
+            Some(SpatialRefPruneConfig::conservative())
+        );
+        assert_eq!(
+            SpatialRefPruneConfig::for_profile(InferenceProfile::Fast),
+            Some(SpatialRefPruneConfig::default())
+        );
+        assert_eq!(
+            SpatialRefPruneConfig::for_profile(InferenceProfile::Aggressive),
+            Some(SpatialRefPruneConfig::aggressive())
+        );
+
+        // `grid_divisor = 1` (FLUX.3 Klein / Qwen-Image-2) and `grid_divisor = 2` (H3 latent grid).
+        let comp = vec![Some(vec![(0.0, 0.0), (0.5, 1.5)]), None];
+        assert_eq!(validate_compressed_ref_coords(&[(4, 4), (2, 3)], &comp, 1).unwrap(), 2 + 6);
+        assert_eq!(validate_compressed_ref_coords(&[(4, 4), (4, 6)], &comp, 2).unwrap(), 2 + 6);
+        assert!(validate_compressed_ref_coords(&[(4, 4)], &[Some(vec![(2.0, 0.0)])], 2).is_err());
+        assert!(validate_compressed_ref_coords(&[(4, 4)], &[Some(vec![(f32::NAN, 0.0)])], 1).is_err());
+        assert!(validate_compressed_ref_coords(&[(4, 4)], &[Some(vec![])], 1).is_err());
+        assert!(validate_compressed_ref_coords(&[(4, 4)], &comp, 0).is_err());
+
+        // Weight byte estimator scales cleanly across BF16, INT8, 4-bit, and fallback.
+        let bf16 = estimate_dit_weight_bytes(10, 1000, 100, Some(200));
+        let int8 = estimate_dit_weight_bytes(10, 1000, 100, Some(100));
+        let fallback = estimate_dit_weight_bytes(10, 1000, 100, None);
+        assert!(bf16 > int8 && int8 > 0);
+        assert_eq!(fallback, 20_500);
     }
 }

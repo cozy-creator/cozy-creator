@@ -51,6 +51,24 @@ fn flux3_reference_positions_with_offset(
     ids
 }
 
+/// FLUX.3 Klein 4D RoPE position IDs `(0, scale * (y + row_off), scale * (x + col_off), -(1 + ref_idx))`
+/// for spatially compressed reference tokens (`cr-612`), preserving exact integer coords for kept
+/// 1×1 patches and exact `(y + 0.5, x + 0.5)` centroids for 2×2 pooled patches.
+fn flux3_reference_positions_compressed_with_offset(
+    coords_yx: &[(f32, f32)],
+    row_offset: u32,
+    col_offset: u32,
+    ref_idx: usize,
+    scale: f32,
+) -> Vec<[f32; 4]> {
+    let layer = -((1 + ref_idx) as f32);
+    let (ro, co) = (row_offset as f32, col_offset as f32);
+    coords_yx
+        .iter()
+        .map(|&(y, x)| [0.0, (y + ro) * scale, (x + co) * scale, layer])
+        .collect()
+}
+
 /// FLUX.3 Klein 4D RoPE position IDs `(0, 0, 0, k)` for text tokens.
 fn flux3_text_positions(length: usize) -> Vec<[f32; 4]> {
     (0..length).map(|k| [0.0, 0.0, 0.0, k as f32]).collect()
@@ -65,10 +83,66 @@ pub fn flux3_4d_positions_with_offsets(
     ref_specs: &[(u32, u32, u32, u32)],
     scale: f32,
 ) -> Vec<Vec<f32>> {
-    let ref_total: usize = ref_specs
-        .iter()
-        .map(|&(r, c, _, _)| (r as usize) * (c as usize))
-        .sum();
+    flux3_4d_positions_with_compressed_refs(img_rows, img_cols, txt_tokens, ref_specs, None, scale)
+        .expect("uncompressed flux3_4d_positions_with_offsets is infallible")
+}
+
+/// FLUX.3 Klein joint 4D RoPE coordinates supporting optional per-reference spatially compressed
+/// `(y, x)` coordinates from `strassen::diffusion::spatial_prune` (`cr-612`). Target image and
+/// text positions remain bit-for-bit identical; compressed references use exact continuous
+/// `(y, x) * scale` coordinates with zero quantized rounding.
+pub fn flux3_4d_positions_with_compressed_refs(
+    img_rows: u32,
+    img_cols: u32,
+    txt_tokens: usize,
+    ref_specs: &[(u32, u32, u32, u32)],
+    ref_compressed_coords: Option<&[CompressedRefCoords]>,
+    scale: f32,
+) -> Result<Vec<Vec<f32>>> {
+    if let Some(comp) = ref_compressed_coords
+        && comp.len() != ref_specs.len()
+    {
+        return Err(AuthorError::InvalidShape {
+            op: "flux3_4d_positions_with_compressed_refs".into(),
+            detail: format!(
+                "ref_compressed_coords len ({}) != ref_specs len ({})",
+                comp.len(),
+                ref_specs.len()
+            ),
+        });
+    }
+    let mut ref_total = 0usize;
+    for (idx, &(r, c, _, _)) in ref_specs.iter().enumerate() {
+        let orig = (r as usize).saturating_mul(c as usize);
+        let emitted = match ref_compressed_coords.and_then(|s| s[idx].as_deref()) {
+            Some(coords) => {
+                if coords.is_empty() || coords.len() > orig {
+                    return Err(AuthorError::InvalidShape {
+                        op: "flux3_4d_positions_with_compressed_refs".into(),
+                        detail: format!(
+                            "compressed ref {idx} token count {} out of range 1..={orig}",
+                            coords.len()
+                        ),
+                    });
+                }
+                let (rf, cf) = (r as f32, c as f32);
+                for &(y, x) in coords {
+                    if !y.is_finite() || !x.is_finite() || y < 0.0 || x < 0.0 || y >= rf || x >= cf
+                    {
+                        return Err(AuthorError::InvalidShape {
+                            op: "flux3_4d_positions_with_compressed_refs".into(),
+                            detail: format!(
+                                "compressed ref {idx} coord ({y}, {x}) out of [0, {r})×[0, {c})"
+                            ),
+                        });
+                    }
+                }
+                coords.len()
+            }
+            None => orig,
+        };
+        ref_total = ref_total.saturating_add(emitted);
+    }
     let mut positions =
         Vec::with_capacity((img_rows as usize) * (img_cols as usize) + txt_tokens + ref_total);
     for p in flux3_image_positions(img_rows, img_cols, scale) {
@@ -78,11 +152,18 @@ pub fn flux3_4d_positions_with_offsets(
         positions.push(p.to_vec());
     }
     for (idx, &(r, c, ro, co)) in ref_specs.iter().enumerate() {
-        for p in flux3_reference_positions_with_offset(r, c, ro, co, idx, scale) {
-            positions.push(p.to_vec());
+        if let Some(coords_yx) = ref_compressed_coords.and_then(|s| s[idx].as_deref()) {
+            for p in flux3_reference_positions_compressed_with_offset(coords_yx, ro, co, idx, scale)
+            {
+                positions.push(p.to_vec());
+            }
+        } else {
+            for p in flux3_reference_positions_with_offset(r, c, ro, co, idx, scale) {
+                positions.push(p.to_vec());
+            }
         }
     }
-    positions
+    Ok(positions)
 }
 
 /// Exact 4D interleaved RoPE `(cos, sin)` tables in `[image, text, ref_0, ref_1, ...]` order
@@ -94,8 +175,28 @@ pub fn flux3_rope_tables_with_offsets(
     ref_specs: &[(u32, u32, u32, u32)],
     cfg: &Flux3KleinConfig,
 ) -> Result<NdRopeTables> {
+    flux3_rope_tables_with_compressed_refs(img_rows, img_cols, txt_tokens, ref_specs, None, cfg)
+}
+
+/// Exact 4D interleaved RoPE `(cos, sin)` tables supporting optional per-reference spatially
+/// compressed `(y, x)` coordinates from `strassen::diffusion::spatial_prune` (`cr-612`).
+pub fn flux3_rope_tables_with_compressed_refs(
+    img_rows: u32,
+    img_cols: u32,
+    txt_tokens: usize,
+    ref_specs: &[(u32, u32, u32, u32)],
+    ref_compressed_coords: Option<&[CompressedRefCoords]>,
+    cfg: &Flux3KleinConfig,
+) -> Result<NdRopeTables> {
     let axes = cfg.axes_dims_rope.map(|d| RopeAxisSpec::new(d, cfg.rope_theta));
-    let coords = flux3_4d_positions_with_offsets(img_rows, img_cols, txt_tokens, ref_specs, FLUX3_IMAGE_ROPE_SCALE);
+    let coords = flux3_4d_positions_with_compressed_refs(
+        img_rows,
+        img_cols,
+        txt_tokens,
+        ref_specs,
+        ref_compressed_coords,
+        FLUX3_IMAGE_ROPE_SCALE,
+    )?;
     NdRope::tables(&axes, &coords, RopeLayout::Interleaved)
 }
 
@@ -163,15 +264,28 @@ fn embed_timestep<'g>(ops: &Ops<'g>, t_sin: Value<'g>, t_target_sin: Option<Valu
     ops.silu(temb)
 }
 
+/// Per-block KV cache execution mode for [`klein_parallel_block_kv`].
+#[derive(Clone, Copy)]
+enum KleinBlockKvMode<'g> {
+    None,
+    /// Full `[img, txt, (refs)]` sequence; captures post-RoPE `(K_prefix, V_prefix)` at
+    /// `[:, prefix_start..prefix_start + prefix_len, :, :]`.
+    Capture { prefix_start: usize, prefix_len: usize },
+    /// Live `img` tokens ONLY (`[batch * img_tokens, D]`), attending over `[k_prefix, k_live]`
+    /// via [`DenseAttention::apply_with_kv_prefix`].
+    Reuse { k_prefix: Value<'g>, v_prefix: Value<'g> },
+}
+
 /// Uniform FLUX.3 Klein parallel block (`KleinBlock`, 8 zero-bias weights):
 /// exact F32 AdaLN (`ops.modulate`), consecutive Q/K/V linears (enabling 1× INT8 Hadamard-quantize
 /// reuse across Q/K/V), FP32 Q/K RMSNorm + 4D interleaved RoPE, parallel SwiGLU (`gate_first=true`),
-/// and exact F32 gated residual (`ops.gate_residual`).
+/// and exact F32 gated residual (`ops.gate_residual`), with optional 3-tier KV cache capture/reuse.
 #[allow(clippy::too_many_arguments)]
-fn klein_parallel_block<'g>(
+fn klein_parallel_block_kv<'g>(
     blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
     batch: usize, layer: usize, attention: &DenseAttention, cfg: &Flux3KleinConfig,
-) -> Result<Value<'g>> {
+    kv_mode: KleinBlockKvMode<'g>,
+) -> Result<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
     let total_rows = blk.shape(x)?[0];
     let seq = total_rows / batch;
     let (d, h, hd, ff) = (cfg.dim, cfg.num_heads, cfg.head_dim, cfg.ff_inner_dim());
@@ -188,13 +302,34 @@ fn klein_parallel_block<'g>(
     let ff_out = ffn.linear("linear_out", ffn.silu_mul(ffn.slice(h_ff, 1, 0, ff)?, ffn.slice(h_ff, 1, ff, ff)?)?, d)?;
     let (q, k, v) = (attn.reshape(q_lin, [batch, seq, h, hd])?, attn.reshape(k_lin, [batch, seq, h, hd])?, attn.reshape(v_lin, [batch, seq, h, hd])?);
     let (q, k) = attn.qk_norm_rope(q, k, cos, sin, cfg.eps)?;
-    let attended = attention.apply(&attn, layer, q, &[(k, v)])?;
+    let (attended, captured_kv) = match kv_mode {
+        KleinBlockKvMode::None => (attention.apply(&attn, layer, q, &[(k, v)])?, None),
+        KleinBlockKvMode::Capture { prefix_start, prefix_len } => {
+            let k_pref = attn.slice(k, 1, prefix_start, prefix_len)?;
+            let v_pref = attn.slice(v, 1, prefix_start, prefix_len)?;
+            let out = attention.apply(&attn, layer, q, &[(k, v)])?;
+            (out, Some((k_pref, v_pref)))
+        }
+        KleinBlockKvMode::Reuse { k_prefix, v_prefix } => {
+            let out = attention.apply_with_kv_prefix(&attn, layer, q, Some((k_prefix, v_prefix)), (k, v))?;
+            (out, None)
+        }
+    };
     let combined = blk.add(attn.sub("to_out").linear("0", attn.reshape(attended, [total_rows, d])?, d)?, ff_out)?;
-    if matches!(mod3.rows, Rows::PerBatch) {
-        blk.reshape(blk.gate_residual(blk.reshape(x, [batch, seq, d])?, blk.reshape(combined, [batch, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [total_rows, d])
+    let out = if matches!(mod3.rows, Rows::PerBatch) {
+        blk.reshape(blk.gate_residual(blk.reshape(x, [batch, seq, d])?, blk.reshape(combined, [batch, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [total_rows, d])?
     } else {
-        blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)
-    }
+        blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)?
+    };
+    Ok((out, captured_kv))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn klein_parallel_block<'g>(
+    blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
+    batch: usize, layer: usize, attention: &DenseAttention, cfg: &Flux3KleinConfig,
+) -> Result<Value<'g>> {
+    klein_parallel_block_kv(blk, x, mod3, cos, sin, batch, layer, attention, cfg, KleinBlockKvMode::None).map(|(o, _)| o)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -305,12 +440,26 @@ pub fn flux3_klein_conditions_forward<'g>(
     ops: &Ops<'g>, cfg: &Flux3KleinConfig, t_zero_sin: Value<'g>, text_embeds: Value<'g>,
     cos_txt: Value<'g>, sin_txt: Value<'g>, ref_inputs: Option<(Value<'g>, Value<'g>, Value<'g>)>, attention: &DenseAttention,
 ) -> Result<Vec<Value<'g>>> {
+    let txt_in = flux3_klein_project_text(ops, cfg, text_embeds)?;
+    flux3_klein_conditions_forward_preprojected(ops, cfg, t_zero_sin, None, txt_in, cos_txt, sin_txt, ref_inputs, attention)
+}
+
+/// Run `txt_mode_blocks` and optional `mode_blocks.image_cond` from pre-projected `txt_in`
+/// (`[S, dim]`), supporting both Base (`t_target_sin = None`) and Distilled (`flow_map`,
+/// `t_target_sin = Some(...)`) conditioning passes (`cr-612`).
+///
+/// Returns `[txt_hidden, single_mod_txt]` (or `[txt_hidden, single_mod_txt, ref_hidden,
+/// single_mod_ref]` when `ref_inputs` is `Some`).
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_conditions_forward_preprojected<'g>(
+    ops: &Ops<'g>, cfg: &Flux3KleinConfig, t_zero_sin: Value<'g>, t_target_sin: Option<Value<'g>>,
+    txt_in: Value<'g>, cos_txt: Value<'g>, sin_txt: Value<'g>,
+    ref_inputs: Option<(Value<'g>, Value<'g>, Value<'g>)>, attention: &DenseAttention,
+) -> Result<Vec<Value<'g>>> {
     let d = cfg.dim;
-    let text_embeds = normalize_text_2d(ops, text_embeds)?;
-    let cond_act = embed_timestep(ops, t_zero_sin, None, d)?;
+    let cond_act = embed_timestep(ops, t_zero_sin, t_target_sin, d)?;
     let early_mod_txt = ops.sub("early_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
     let single_mod_txt = ops.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
-    let txt_in = ops.linear("context_embedder", text_embeds, d)?;
     let ref_out = match ref_inputs {
         Some((rl, cr, sr)) => {
             let em = ops.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
@@ -322,6 +471,178 @@ pub fn flux3_klein_conditions_forward<'g>(
     let mut outs = vec![run_mode_blocks(ops, "txt_mode_blocks", txt_in, early_mod_txt, cos_txt, sin_txt, attention, cfg)?, single_mod_txt];
     if let Some((rh, sm)) = ref_out { outs.extend([rh, sm]); }
     Ok(outs)
+}
+
+/// Per-step target image prologue (`x_embedders.image` + `mode_blocks.image` + image/final
+/// AdaLN modulations) returning `[img_h, single_mod_img, mod_final]` for per-block 3-tier
+/// [`strassen::KvCache`] denoising (`cr-612`).
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_step_image_prologue<'g>(
+    ops: &Ops<'g>,
+    cfg: &Flux3KleinConfig,
+    latent: Value<'g>,
+    t_sin: Value<'g>,
+    t_target_sin: Option<Value<'g>>,
+    cos_img: Value<'g>,
+    sin_img: Value<'g>,
+    attention: &DenseAttention,
+) -> Result<Vec<Value<'g>>> {
+    let d = cfg.dim;
+    let x_bf16 = if ops.dtype(latent)? == DType::Bf16 {
+        latent
+    } else {
+        ops.cast(latent, DType::Bf16)?
+    };
+    let img_act = embed_timestep(ops, t_sin, t_target_sin, d)?;
+    let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
+    let img_in = ops.sub("x_embedders").linear("image", x_bf16, d)?;
+    let img_h = run_mode_blocks(ops, "mode_blocks.image", img_in, early_mod_img, cos_img, sin_img, attention, cfg)?;
+    Ok(vec![img_h, single_mod_img, mod_final])
+}
+
+/// Single-block capture pass for `single_transformer_blocks.{idx}` over full `[img, txt, (refs)]`
+/// (either `batch = 1` or batched `batch = 2` CFG when `neg_mod_txt` is `Some`), capturing
+/// post-RoPE `[batch, txt_tokens + ref_tokens, H, HD]` `(k_prefix, v_prefix)` into 3-tier
+/// [`strassen::KvCache`] (`cr-612`).
+///
+/// Modulation is expanded from compact `[1, 3 * D]` rows inside the block so Strassen Pass E
+/// streams modulation rows directly without materializing full `[seq, D]` buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_single_block_capture<'g>(
+    ops: &Ops<'g>,
+    cfg: &Flux3KleinConfig,
+    idx: usize,
+    joint: Value<'g>,
+    single_mod_img: Value<'g>,
+    single_mod_txt: Value<'g>,
+    single_mod_ref: Option<Value<'g>>,
+    neg_mod_txt: Option<Value<'g>>,
+    cos_joint: Value<'g>,
+    sin_joint: Value<'g>,
+    img_tokens: usize,
+    txt_tokens: usize,
+    ref_tokens: usize,
+    capture_kv: bool,
+    attention: &DenseAttention,
+) -> Result<Vec<Value<'g>>> {
+    let d = cfg.dim;
+    let build_branch_mod = |txt_m_row: Value<'g>| -> Result<ModTriple<'g>> {
+        let img_m = expand_mod(ops, single_mod_img, d, img_tokens)?;
+        let txt_m = expand_mod(ops, txt_m_row, d, txt_tokens)?;
+        if let Some(ref_m_row) = single_mod_ref && ref_tokens > 0 {
+            let ref_m = expand_mod(ops, ref_m_row, d, ref_tokens)?;
+            concat_mods(ops, &[img_m, txt_m, ref_m])
+        } else {
+            concat_mods(ops, &[img_m, txt_m])
+        }
+    };
+    let (batch, joint_mod) = if let Some(neg_m_row) = neg_mod_txt {
+        let cond_m = build_branch_mod(single_mod_txt)?;
+        let uncond_m = build_branch_mod(neg_m_row)?;
+        (2usize, concat_mods(ops, &[cond_m, uncond_m])?)
+    } else {
+        (1usize, build_branch_mod(single_mod_txt)?)
+    };
+    let prefix_len = txt_tokens + ref_tokens;
+    let kv_mode = if capture_kv && prefix_len > 0 {
+        KleinBlockKvMode::Capture {
+            prefix_start: img_tokens,
+            prefix_len,
+        }
+    } else {
+        KleinBlockKvMode::None
+    };
+    let (next_joint, kv_opt) = ops.block(idx, "single_transformer_blocks", |blk| {
+        klein_parallel_block_kv(
+            blk, joint, joint_mod, cos_joint, sin_joint, batch, idx, attention, cfg, kv_mode,
+        )
+    })?;
+    if let Some((k_p, v_p)) = kv_opt {
+        Ok(vec![next_joint, k_p, v_p])
+    } else {
+        Ok(vec![next_joint])
+    }
+}
+
+/// Single-block cached reuse pass for `single_transformer_blocks.{idx}` running ONLY live target
+/// image tokens (`[batch * img_tokens, D]`) attending over `[k_prefix, k_live]` streamed from
+/// 3-tier [`strassen::KvCache`] via [`DenseAttention::apply_with_kv_prefix`] (`cr-612`).
+///
+/// Uses zero-copy `Rows::PerBatch` modulation and skips all `[txt, refs]` QKV + FFN projections.
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_single_block_reuse<'g>(
+    ops: &Ops<'g>,
+    cfg: &Flux3KleinConfig,
+    idx: usize,
+    img_h: Value<'g>,
+    single_mod_img: Value<'g>,
+    cos_img: Value<'g>,
+    sin_img: Value<'g>,
+    kv_prefix: (Value<'g>, Value<'g>),
+    batch: usize,
+    attention: &DenseAttention,
+) -> Result<Value<'g>> {
+    let d = cfg.dim;
+    let mut mod3 = slice_mod(ops, single_mod_img, d)?;
+    if batch > 1 {
+        mod3.shift = ops.expand(mod3.shift, &[batch, d])?;
+        mod3.scale = ops.expand(mod3.scale, &[batch, d])?;
+        mod3.gate = ops.expand(mod3.gate, &[batch, d])?;
+    }
+    ops.block(idx, "single_transformer_blocks", |blk| {
+        klein_parallel_block_kv(
+            blk,
+            img_h,
+            mod3,
+            cos_img,
+            sin_img,
+            batch,
+            idx,
+            attention,
+            cfg,
+            KleinBlockKvMode::Reuse {
+                k_prefix: kv_prefix.0,
+                v_prefix: kv_prefix.1,
+            },
+        )
+        .map(|(out, _)| out)
+    })
+}
+
+/// Final `norm_out` + `proj_out` velocity head for single (`batch = 1`) or batched (`batch = 2`)
+/// target image hidden states `[batch * img_tokens, D]` -> `[batch * img_tokens, out_channels]`.
+pub fn flux3_klein_project_head<'g>(
+    ops: &Ops<'g>,
+    cfg: &Flux3KleinConfig,
+    img_hidden: Value<'g>,
+    mod_final: Value<'g>,
+    img_tokens: usize,
+    batch: usize,
+) -> Result<Value<'g>> {
+    let d = cfg.dim;
+    let img_3d = ops.reshape(img_hidden, [batch, img_tokens, d])?;
+    let scale = if batch > 1 {
+        ops.expand(ops.slice(mod_final, 1, 0, d)?, &[batch, d])?
+    } else {
+        ops.slice(mod_final, 1, 0, d)?
+    };
+    let shift = if batch > 1 {
+        ops.expand(ops.slice(mod_final, 1, d, d)?, &[batch, d])?
+    } else {
+        ops.slice(mod_final, 1, d, d)?
+    };
+    let final_mod = Mod {
+        scale,
+        shift: Some(shift),
+        rows: Rows::PerBatch,
+    };
+    ops.linear(
+        "proj_out",
+        ops.reshape(ops.modulate(img_3d, &final_mod, Norm::LAYER, cfg.eps)?, [batch * img_tokens, d])?,
+        cfg.out_channels,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -535,5 +856,44 @@ mod tests {
             ladder.plans[0].segment_opts.iter().map(|s| s.plan.segmented_broadcast.len()).sum::<usize>()
         });
         assert_eq!(streamed, [3; 4]);
+    }
+
+    #[test]
+    fn flux3_compressed_ref_rope_preserves_exact_1x1_centroid_half_and_target_invariance() {
+        let cfg = Flux3KleinConfig::distilled();
+        let full = flux3_rope_tables(2, 4, 3, &[(4, 4)], &cfg).unwrap();
+        let comp_coords = vec![Some(vec![(0.0_f32, 0.0_f32), (0.5_f32, 2.5_f32), (3.0_f32, 2.0_f32)])];
+        let comp = flux3_rope_tables_with_compressed_refs(
+            2,
+            4,
+            3,
+            &[(4, 4, 0, 0)],
+            Some(&comp_coords),
+            &cfg,
+        )
+        .unwrap();
+        let half = cfg.head_dim / 2;
+        fn rope_row<'a>(t: &'a NdRopeTables, tok: usize, half: usize) -> (&'a [f32], &'a [f32]) {
+            (
+                &t.cos_f32[tok * half..(tok + 1) * half],
+                &t.sin_f32[tok * half..(tok + 1) * half],
+            )
+        }
+        // Target image tokens `[0..8)` and text tokens `[8..11)` MUST be bit-exact invariant!
+        for tok in 0..11 {
+            assert_eq!(rope_row(&comp, tok, half), rope_row(&full, tok, half), "token {tok} must be invariant");
+        }
+        // Kept 1×1 ref patches `(0, 0)` and `(3, 2)` MUST match unpruned rows bit-for-bit!
+        assert_eq!(rope_row(&comp, 11, half), rope_row(&full, 11, half));
+        assert_eq!(rope_row(&comp, 13, half), rope_row(&full, 11 + 3 * 4 + 2, half));
+        // Pooled 2×2 centroid `(0.5, 2.5)` -> `[0.0, 0.5 * 0.5, 2.5 * 0.5, -1.0]`.
+        let axes = cfg.axes_dims_rope.map(|d| RopeAxisSpec::new(d, cfg.rope_theta));
+        let expected_mid = NdRope::tables(
+            &axes,
+            &[[0.0_f32, 0.5 * FLUX3_IMAGE_ROPE_SCALE, 2.5 * FLUX3_IMAGE_ROPE_SCALE, -1.0]],
+            RopeLayout::Interleaved,
+        )
+        .unwrap();
+        assert_eq!(rope_row(&comp, 12, half), rope_row(&expected_mid, 0, half));
     }
 }

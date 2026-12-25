@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use cozy_plugin_spec::{ImageFormat, StagedMedia};
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{AttentionPolicy, ModelWorkload};
+use strassen::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
 use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::QuantLane;
@@ -23,7 +23,7 @@ use strassen_media::edit_preserve::{
 };
 use strassen_model::diffusion::{
     FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    prepare_flow_outpaint_from_host,
+    blend_flow_outpaint_velocity, outpaint_early_clamp_steps, prepare_flow_outpaint_from_host,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, ImageDitPrepareSummary, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -45,9 +45,10 @@ use crate::checkpoints::{
 use crate::image_h3::unpatchify_h3_image_rows;
 use crate::pdd::AdalnTableLayout;
 use crate::runner::{
-    H3AdalnSource, H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec,
+    H3AdalnSource, H3BlockKvMode, H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec,
     PrecomputedAdalnTables, detect_outlier_key_blocks, forward_h3_ref2va_dit_velocities,
-    linear_auto_cast, load_h3_block_norm_weights_from_store,
+    forward_h3_single_dit_block, linear_auto_cast, load_h3_block_norm_weights_from_store,
+    pack_h3_ref2va_step_inputs, project_h3_modality_velocity_f32,
 };
 use crate::video_vae::decoder::{H3ViTDecoderConfig, decode_h3_vit_image_rgb8};
 use crate::{
@@ -241,7 +242,7 @@ impl H3ImageCheckpointKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct H3ImageResumeMeta {
     pub(crate) first_step: usize,
     pub(crate) target_width: u32,
@@ -252,6 +253,8 @@ pub(crate) struct H3ImageResumeMeta {
     pub(crate) cond_len: usize,
     pub(crate) token_tags: Vec<u8>,
     pub(crate) ref_grids: Vec<(u32, u32)>,
+    #[serde(default)]
+    pub(crate) ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
 }
 
 pub(crate) struct H3ImageResumeState {
@@ -414,9 +417,17 @@ pub(crate) fn decode_h3_image_resume_checkpoint(
         });
     }
     let target_rows = checked_grid_area(lat_h / 2, lat_w / 2, op)?;
-    let ref_rows = validate_ref_grids_tokens(
+    let raw_ref_rows = validate_ref_grids_tokens(
         &ckpt.meta.ref_grids, expect.expected_ref_count, expect.max_pictures, 2, 1, op,
     )?;
+    let ref_rows = match ckpt.meta.ref_compressed_coords.as_deref() {
+        Some(compressed) => validate_compressed_ref_coords(&ckpt.meta.ref_grids, compressed, 2)
+            .map_err(|e| AuthorError::InvalidShape {
+                op: op.into(),
+                detail: e.to_string(),
+            })?,
+        None => raw_ref_rows,
+    };
     if ref_rows != ckpt.meta.cond_len {
         return Err(AuthorError::InvalidShape {
             op: op.into(),
@@ -509,6 +520,51 @@ pub(crate) enum H3ImageSampleOutcome {
     Paused(H3ImagePausedState),
 }
 
+/// 3-tier [`strassen::KvCache`] prefix caching policy for `minimax-h3-image` and `p-h3-image`
+/// (`cr-612`):
+/// - `InferenceProfile::Exact`: disabled (100% unpruned + uncached bit-exact control).
+/// - `Quality` / `Fast` / `Aggressive`: FP8 E4M3FN 3-tier `KvCache` (`Auto` VRAM → PinnedHost →
+///   Disk) caching static `[text + compressed refs]` K/V on Step 0 so Steps `1..N` run ONLY live
+///   target tokens via `H3BlockKvMode::Reuse` (`sdpa_with_kv_prefix`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct H3ImageKvPolicy {
+    pub(crate) enabled: bool,
+    pub(crate) storage_dtype: KvStorageDType,
+    pub(crate) policy: KvResidencyPolicy,
+    pub(crate) encrypt_disk: bool,
+}
+
+impl H3ImageKvPolicy {
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            storage_dtype: KvStorageDType::Bf16,
+            policy: KvResidencyPolicy::Auto,
+            encrypt_disk: false,
+        }
+    }
+
+    pub(crate) fn for_profile(profile: InferenceProfile) -> Self {
+        match profile {
+            InferenceProfile::Exact => Self::disabled(),
+            InferenceProfile::Quality
+            | InferenceProfile::Fast
+            | InferenceProfile::Aggressive => Self {
+                enabled: true,
+                storage_dtype: KvStorageDType::Fp8E4m3,
+                policy: KvResidencyPolicy::Auto,
+                encrypt_disk: false,
+            },
+            _ => Self {
+                enabled: true,
+                storage_dtype: KvStorageDType::Fp8E4m3,
+                policy: KvResidencyPolicy::Auto,
+                encrypt_disk: false,
+            },
+        }
+    }
+}
+
 pub(crate) struct H3ImageSampleParams<'a> {
     pub(crate) dit_cfg: &'a MinimaxH3Config,
     pub(crate) adaln_source: &'a H3AdalnSource,
@@ -526,6 +582,7 @@ pub(crate) struct H3ImageSampleParams<'a> {
     pub(crate) outlier_key_blocks: &'a [bool],
     pub(crate) block_norm_weights: Option<&'a [(Vec<f32>, Vec<f32>)]>,
     pub(crate) mode: H3ImageSampleMode,
+    pub(crate) kv_policy: H3ImageKvPolicy,
 }
 
 /// Build an increasing data-ward rectified-flow `Grid::Times` [`Sampler`] (`t = 1 - sigma`,
@@ -554,6 +611,522 @@ pub(crate) fn build_h3_times_sampler(
 #[inline]
 fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
     if ops.dtype(v)? != target { ops.cast(v, target) } else { Ok(v) }
+}
+
+fn estimate_h3_image_dit_working_bytes(
+    cfg: &MinimaxH3Config,
+    live_len: usize,
+    prefix_len: usize,
+    ff_stripes_live: usize,
+    sample_to_q_bytes: Option<u64>,
+) -> u64 {
+    let h = cfg.hidden_size as u64;
+    let inner = cfg.attn_inner_dim() as u64;
+    let ff = cfg.ffn_dim as u64;
+    let per_layer_params = 4 * h * inner + 3 * h * ff;
+    let dit_weights_bytes =
+        estimate_dit_weight_bytes(cfg.num_layers, per_layer_params, h * inner, sample_to_q_bytes);
+    let live = live_len as u64;
+    let pref = prefix_len as u64;
+    let stripes = (ff_stripes_live.max(1)) as u64;
+    let live_act_bytes = live.saturating_mul(h).saturating_mul(6)
+        + live.div_ceil(stripes).saturating_mul(ff).saturating_mul(5);
+    // ~18 B/elem active KV headroom: arena copy (4 B) + BF16 read (4 B) + SDPA concat (4 B) +
+    // 2 rotating staging slots (4–6 B).
+    let kv_active_bytes = pref.saturating_mul(inner).saturating_mul(18);
+    let base = dit_weights_bytes
+        .saturating_add(live_act_bytes)
+        .saturating_add(kv_active_bytes);
+    base.saturating_add(base / 10)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sample_h3_image_dit_with_kv_cache<'r>(
+    req: &mut Request<'r>,
+    refined_text: &Tensor<'r>,
+    cond_dev: Option<&Tensor<'r>>,
+    static_packed: &Tensor<'r>,
+    mut cur_v: Tensor<'r>,
+    mut cur_a: Option<Tensor<'r>>,
+    fresh_outpaint: Option<(Vec<f32>, Vec<f32>)>,
+    resumed_blend: Option<FlowOutpaintHost>,
+    cos_f32: &[f32],
+    sin_f32: &[f32],
+    cos_full_dev: &Tensor<'r>,
+    sin_full_dev: &Tensor<'r>,
+    full_pack_runs: &[H3PackRun],
+    target_audio_len: usize,
+    start_step: usize,
+    ff_stripes_capture: usize,
+    effective_vram_capture: u64,
+    params: &H3ImageSampleParams<'_>,
+) -> AuthorResult<H3ImageSampleOutcome> {
+    let cfg = params.dit_cfg;
+    let (h_dim, patch_dim) = (cfg.hidden_size as usize, cfg.video_patch_dim() as usize);
+    let num_steps = params.step_slot_timesteps.len();
+    let prefix_len = params.text_len + params.cond_len;
+    let live_len = target_audio_len + params.target_len;
+    let half = cfg.rotary_dim() / 2;
+    let fold_norm_weights = params.block_norm_weights.is_some();
+
+    let mut live_segments = Vec::with_capacity(2);
+    for seg in params.segments {
+        if seg.start >= prefix_len {
+            live_segments.push(H3PackedSegment {
+                start: seg.start - prefix_len,
+                len: seg.len,
+                t_slot: seg.t_slot,
+                tag: seg.tag,
+            });
+        }
+    }
+    let live_seg_sum: usize = live_segments.iter().map(|s| s.len).sum();
+    if live_segments.is_empty() || live_seg_sum != live_len {
+        return Err(invalid_op(
+            "sample_h3_image_dit_with_kv_cache",
+            format!("live segments sum {live_seg_sum} != live_len {live_len}"),
+        ));
+    }
+
+    let mut live_pack_runs = Vec::with_capacity(2);
+    if target_audio_len > 0 {
+        live_pack_runs.push(H3PackRun::TargetAudio {
+            offset: 0,
+            len: target_audio_len,
+        });
+    }
+    live_pack_runs.push(H3PackRun::TargetVideo {
+        offset: 0,
+        len: params.target_len,
+    });
+
+    let cos_live_dev = req
+        .import(HostTensor::from_f32(
+            &cos_f32[prefix_len * half..params.total_tokens * half],
+            vec![live_len, half],
+        )?)
+        .await?;
+    let sin_live_dev = req
+        .import(HostTensor::from_f32(
+            &sin_f32[prefix_len * half..params.total_tokens * half],
+            vec![live_len, half],
+        )?)
+        .await?;
+
+    let latent_blend: Option<FlowOutpaintDevice<'r>> =
+        if let Some((z0, kw)) = fresh_outpaint.as_ref()
+            && z0.len() == params.target_len.saturating_mul(patch_dim)
+            && kw.len() == params.target_len
+        {
+            let z0_dev = req
+                .import(HostTensor::from_f32(z0, vec![params.target_len, patch_dim])?)
+                .await?;
+            let kw_dev = req
+                .import(HostTensor::from_f32(kw, vec![params.target_len, 1])?)
+                .await?;
+            Some((z0_dev, cur_v.clone(), kw_dev))
+        } else if let Some((z0, eps0, kw)) = resumed_blend {
+            Some((
+                req.import(z0).await?,
+                req.import(eps0).await?,
+                req.import(kw).await?,
+            ))
+        } else {
+            None
+        };
+
+    let mem_live = req.memory_phase(MemoryPhase::PreDenoise {
+        rows: live_len,
+        ffn_dim: cfg.ffn_dim as usize,
+    });
+    let ff_stripes_live = mem_live.ffn_row_stripes;
+    let effective_vram = if mem_live.vram_budget_bytes > 0 {
+        mem_live.vram_budget_bytes
+    } else {
+        effective_vram_capture
+    };
+    let sample_to_q_bytes = req.weight_bytes(None, "transformer_blocks.0.attn.to_q.weight");
+    let working_bytes = estimate_h3_image_dit_working_bytes(
+        cfg,
+        live_len,
+        prefix_len,
+        ff_stripes_live,
+        sample_to_q_bytes,
+    );
+    let kv_cfg = KvCacheConfig::for_diffusion_prefix(
+        cfg.num_layers,
+        params.kv_policy.storage_dtype,
+        params.kv_policy.policy,
+        params.kv_policy.encrypt_disk,
+        effective_vram,
+        working_bytes,
+    );
+    let mut kv_cache = req.create_kv_cache(kv_cfg)?;
+
+    let times: Vec<f32> = params.sigmas.iter().map(|&s| 1.0_f32 - s).collect();
+    let clamp_steps = outpaint_early_clamp_steps(num_steps);
+    let t_run = std::time::Instant::now();
+    let mut kv_populated = false;
+    let mut capture_steps = 0usize;
+    let mut cached_steps = 0usize;
+
+    for s_idx in start_step..num_steps {
+        req.check_cancelled()?;
+        let is_capture = !kv_populated;
+        let write_kv = is_capture && s_idx + 1 < num_steps;
+        let active_segs: &[H3PackedSegment] = if is_capture {
+            params.segments
+        } else {
+            &live_segments
+        };
+        let (adaln_h, norm_h) = params
+            .adaln_source
+            .pack_step_tensors_with_norms(
+                cfg.num_layers,
+                h_dim,
+                active_segs,
+                &params.step_slot_timesteps[s_idx],
+                &params.step_norm_timesteps[s_idx],
+                DType::Bf16,
+                params.block_norm_weights,
+            )
+            .map_err(|e| invalid_op("pack_step_tensors_with_norms", e))?;
+        let adaln_dev = req.import(adaln_h).await?;
+        let norm_out_dev = req.import(norm_h).await?;
+
+        let active_pack_runs = if is_capture {
+            full_pack_runs
+        } else {
+            live_pack_runs.as_slice()
+        };
+        let mut cur = req
+            .compute(
+                &(
+                    &cur_v,
+                    cur_a.as_ref(),
+                    is_capture.then_some(static_packed),
+                ),
+                |ops, (v_in, a_in, st_in)| {
+                    let (packed, _, _) = pack_h3_ref2va_step_inputs(
+                        ops,
+                        cfg,
+                        active_pack_runs,
+                        params.target_len,
+                        target_audio_len,
+                        DType::Bf16,
+                        v_in,
+                        a_in,
+                        st_in,
+                        None,
+                    )?;
+                    Ok(packed)
+                },
+            )
+            .await?;
+
+        let block_spec = H3DitBlockSpec {
+            segments: active_segs.to_vec(),
+            step_idx: if params.attn_policy.backend.is_sparse() {
+                s_idx
+            } else {
+                0
+            },
+            total_steps: num_steps,
+            global_seq_len: params.total_tokens,
+            protected_prefix: if is_capture { prefix_len } else { 0 },
+            attn_policy: params.attn_policy.clone(),
+            outlier_key_blocks: params.outlier_key_blocks.to_vec(),
+            sequence_parallel: false,
+            ff_stripes: if is_capture {
+                ff_stripes_capture
+            } else {
+                ff_stripes_live
+            },
+            fold_norm_weights,
+        };
+
+        if is_capture {
+            capture_steps += 1;
+            for blk_idx in 0..cfg.num_layers {
+                req.check_cancelled()?;
+                if write_kv {
+                    let mut outs = req
+                        .compute_many(
+                            &(&cur, &adaln_dev, cos_full_dev, sin_full_dev),
+                            |ops, (x, ad, c, s)| {
+                                let (h_out, kv_opt) = forward_h3_single_dit_block(
+                                    ops,
+                                    cfg,
+                                    &block_spec,
+                                    blk_idx,
+                                    x,
+                                    ad,
+                                    c,
+                                    s,
+                                    H3BlockKvMode::Capture {
+                                        u_start: 0,
+                                        u_len: prefix_len,
+                                    },
+                                )?;
+                                let (k_p, v_p) = kv_opt.expect("Capture returns (k_p, v_p)");
+                                Ok(vec![h_out, k_p, v_p])
+                            },
+                        )
+                        .await?;
+                    let v_p = outs.pop().expect("v_p");
+                    let k_p = outs.pop().expect("k_p");
+                    let next_cur = outs.pop().expect("h_out");
+                    // Drop previous full-sequence activation BEFORE writing `(k_p, v_p)` into
+                    // `kv_cache` so VRAM headroom is reclaimed immediately for FP8 encoding.
+                    cur = next_cur;
+                    kv_cache.write_layer(blk_idx, &k_p, &v_p)?;
+                    drop((k_p, v_p));
+                } else {
+                    cur = req
+                        .compute(
+                            &(&cur, &adaln_dev, cos_full_dev, sin_full_dev),
+                            |ops, (x, ad, c, s)| {
+                                let (h_out, _) = forward_h3_single_dit_block(
+                                    ops,
+                                    cfg,
+                                    &block_spec,
+                                    blk_idx,
+                                    x,
+                                    ad,
+                                    c,
+                                    s,
+                                    H3BlockKvMode::None,
+                                )?;
+                                Ok(h_out)
+                            },
+                        )
+                        .await?;
+                }
+            }
+            if write_kv {
+                kv_populated = true;
+            }
+        } else {
+            cached_steps += 1;
+            kv_cache.prefetch_layer(0)?;
+            for blk_idx in 0..cfg.num_layers {
+                req.check_cancelled()?;
+                let (k_p, v_p) = kv_cache.read_layer(blk_idx)?;
+                if blk_idx + 1 < cfg.num_layers {
+                    kv_cache.prefetch_layer(blk_idx + 1)?;
+                }
+                let next_cur = req
+                    .compute(
+                        &(
+                            (&cur, &adaln_dev),
+                            (&cos_live_dev, &sin_live_dev),
+                            (&k_p, &v_p),
+                        ),
+                        |ops, ((x, ad), (c, s), (kp, vp))| {
+                            let (h_out, _) = forward_h3_single_dit_block(
+                                ops,
+                                cfg,
+                                &block_spec,
+                                blk_idx,
+                                x,
+                                ad,
+                                c,
+                                s,
+                                H3BlockKvMode::Reuse {
+                                    p_len: 0,
+                                    k_u: kp,
+                                    v_u: vp,
+                                },
+                            )?;
+                            Ok(h_out)
+                        },
+                    )
+                    .await?;
+                drop((k_p, v_p));
+                cur = next_cur;
+            }
+        }
+
+        let dt = times[s_idx + 1] - times[s_idx];
+        let dt_dev = req.import(HostTensor::from_f32(&[dt], vec![1])?).await?;
+
+        match params.mode {
+            H3ImageSampleMode::PddSingle { has_dynamic_heads } => {
+                let pdd_pair = if has_dynamic_heads {
+                    let (w_ht, b_ht) = params
+                        .pdd_heads
+                        .and_then(|hs| hs.get(s_idx))
+                        .ok_or_else(|| {
+                            invalid_op("sample_h3_image_dit_with_kv_cache", format!("missing pdd_head.{s_idx}"))
+                        })?;
+                    Some((req.import(w_ht.clone()).await?, req.import(b_ht.clone()).await?))
+                } else {
+                    None
+                };
+                let op_scalars = if latent_blend.is_some() {
+                    let sn = times[s_idx + 1];
+                    let inv_dt = if dt.abs() > 1e-6 { 1.0 / dt } else { 0.0 };
+                    let strength = if s_idx < clamp_steps && dt.abs() > 1e-6 { 1.0 } else { 0.0 };
+                    Some((
+                        req.import(HostTensor::from_f32(&[sn], vec![1, 1])?).await?,
+                        req.import(HostTensor::from_f32(&[1.0 - sn], vec![1, 1])?).await?,
+                        req.import(HostTensor::from_f32(&[inv_dt], vec![1, 1])?).await?,
+                        req.import(HostTensor::from_f32(&[strength], vec![1, 1])?).await?,
+                    ))
+                } else {
+                    None
+                };
+                let v_offset = if is_capture { prefix_len } else { 0 };
+                let proj_name = if has_dynamic_heads {
+                    "proj_out".to_owned()
+                } else {
+                    format!("pdd_proj_out.{s_idx}")
+                };
+                let next_v = req
+                    .compute(
+                        &(
+                            (&cur, &norm_out_dev, &cur_v, &dt_dev),
+                            pdd_pair.as_ref().map(|(w, b)| (w, b)),
+                            latent_blend.as_ref(),
+                            op_scalars.as_ref(),
+                        ),
+                        |ops, ((hid, norm_out, xv, dt_v), pdd_v, lb, opsc)| {
+                            let v_h = if v_offset == 0 && ops.shape(hid)?[0] == params.target_len {
+                                hid
+                            } else {
+                                ops.slice(hid, 0, v_offset, params.target_len)?
+                            };
+                            let v_pred = project_h3_modality_velocity_f32(
+                                ops,
+                                cfg,
+                                v_h,
+                                params.target_len,
+                                norm_out,
+                                0,
+                                &proj_name,
+                                patch_dim,
+                                pdd_v,
+                            )?;
+                            let v_eff = match (lb, opsc) {
+                                (Some((z0, eps0, kw)), Some((w_z0, w_eps0, inv_dt, str_v))) => {
+                                    blend_flow_outpaint_velocity(
+                                        ops, v_pred, xv, z0, eps0, kw, w_z0, w_eps0, inv_dt, str_v,
+                                    )?
+                                }
+                                _ => v_pred,
+                            };
+                            ops.add(xv, ops.scale_by(v_eff, dt_v)?)
+                        },
+                    )
+                    .await?;
+                cur_v = next_v;
+            }
+            H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
+                let a_offset = if is_capture { prefix_len } else { 0 };
+                let v_offset = a_offset + audio_rows;
+                let cur_a_in = cur_a.as_ref().expect("CoupledAudio initialized audio stream");
+                let mut outs = req
+                    .compute_many(
+                        &((&cur, &norm_out_dev), (&cur_v, cur_a_in, &dt_dev)),
+                        |ops, ((hid, norm_out), (xv, xa, dt_v))| {
+                            let v_h = ops.slice(hid, 0, v_offset, params.target_len)?;
+                            let v_pred = project_h3_modality_velocity_f32(
+                                ops,
+                                cfg,
+                                v_h,
+                                params.target_len,
+                                norm_out,
+                                0,
+                                "proj_out",
+                                patch_dim,
+                                None,
+                            )?;
+                            let next_v = ops.add(xv, ops.scale_by(v_pred, dt_v)?)?;
+                            let a_h = ops.slice(hid, 0, a_offset, audio_rows)?;
+                            let a_pred = project_h3_modality_velocity_f32(
+                                ops,
+                                cfg,
+                                a_h,
+                                audio_rows,
+                                norm_out,
+                                1,
+                                "audio_proj_out",
+                                audio_dim,
+                                None,
+                            )?;
+                            let next_a = ops.add(xa, ops.scale_by(a_pred, dt_v)?)?;
+                            Ok(vec![next_v, next_a])
+                        },
+                    )
+                    .await?;
+                cur_a = Some(outs.pop().expect("next_a"));
+                cur_v = outs.pop().expect("next_v");
+            }
+        }
+
+        drop((cur, adaln_dev, norm_out_dev, dt_dev));
+        req.sync_compute()?;
+        req.sampled(s_idx + 1, num_steps, "denoising", true);
+
+        if matches!(
+            req.check_yield_at_step(s_idx, num_steps)?,
+            YieldCheck::YieldNow
+        ) {
+            drop(kv_cache);
+            let state = req.readback(&cur_v).await?;
+            let audio_state = match cur_a.as_ref() {
+                Some(ca) => Some(req.readback(ca).await?),
+                None => None,
+            };
+            let refined_text_ht = req.readback(refined_text).await?;
+            let cond_rows_ht = match cond_dev {
+                Some(cd) => Some(req.readback(cd).await?),
+                None => None,
+            };
+            let latent_blend_ht = match latent_blend.as_ref() {
+                Some((z0, eps0, kw)) => Some((
+                    req.readback(z0).await?,
+                    req.readback(eps0).await?,
+                    req.readback(kw).await?,
+                )),
+                None => None,
+            };
+            return Ok(H3ImageSampleOutcome::Paused(H3ImagePausedState {
+                next_step: s_idx + 1,
+                total_steps: num_steps,
+                state,
+                audio_state,
+                refined_text: refined_text_ht,
+                cond_rows: cond_rows_ht,
+                latent_blend: latent_blend_ht,
+            }));
+        }
+        let _ = req.maybe_yield(s_idx, num_steps)?;
+    }
+
+    let kv_stats = kv_cache.stats().ok();
+    // Release all Tier 0 VRAM / Tier 1 pinned host RAM / Tier 2 ephemeral disk files immediately
+    // BEFORE latent readback and VAE decode.
+    drop(kv_cache);
+
+    tracing::info!(
+        capture_steps,
+        cached_steps,
+        prefix_tokens = prefix_len,
+        live_tokens = live_len,
+        kv_storage = ?params.kv_policy.storage_dtype,
+        vram_layers = kv_stats.as_ref().map_or(0, |s| s.vram_layers),
+        host_layers = kv_stats.as_ref().map_or(0, |s| s.host_layers),
+        disk_layers = kv_stats.as_ref().map_or(0, |s| s.disk_layers),
+        prefetch_hits = kv_stats.as_ref().map_or(0, |s| s.prefetch_hits),
+        prefetch_misses = kv_stats.as_ref().map_or(0, |s| s.prefetch_misses),
+        elapsed_ms = format_args!("{:.1}", t_run.elapsed().as_secs_f64() * 1000.0),
+        "H3-Image 3-tier KvCache denoising complete"
+    );
+
+    let denoised_rows = req.readback(&cur_v).await?.to_f32()?;
+    req.check_cancelled()?;
+    Ok(H3ImageSampleOutcome::Completed(denoised_rows))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -708,9 +1281,11 @@ pub(crate) async fn sample_h3_image_dit<'r>(
     let sin_dev = req.import(HostTensor::from_f32(&sin_f32, vec![params.total_tokens, half])?).await?;
 
     let fold_norm_weights = params.block_norm_weights.is_some();
-    let ff_stripes = req
-        .memory_phase(MemoryPhase::PreDenoise { rows: params.total_tokens, ffn_dim: params.dit_cfg.ffn_dim as usize })
-        .ffn_row_stripes;
+    let mem_capture = req.memory_phase(MemoryPhase::PreDenoise {
+        rows: params.total_tokens,
+        ffn_dim: params.dit_cfg.ffn_dim as usize,
+    });
+    let ff_stripes = mem_capture.ffn_row_stripes;
     let mut pack_runs = Vec::with_capacity(3);
     if static_len > 0 {
         pack_runs.push(H3PackRun::Static { offset: 0, len: static_len });
@@ -723,6 +1298,40 @@ pub(crate) async fn sample_h3_image_dit<'r>(
         }
     };
     pack_runs.push(H3PackRun::TargetVideo { offset: 0, len: params.target_len });
+
+    // 3-tier FP8/BF16 `strassen::KvCache` path (`cr-612`): engaged on non-`Exact` profiles when
+    // reference tokens are present and >= 2 steps remain. Step 0 captures `[text + compressed refs]`
+    // K/V per block into `KvCache`; Steps `1..N` run ONLY live target tokens via
+    // `H3BlockKvMode::Reuse { p_len: 0 }` (`sdpa_with_kv_prefix`).
+    if params.kv_policy.enabled
+        && params.cond_len > 0
+        && static_len > 0
+        && params.dit_cfg.num_layers > 0
+        && num_steps.saturating_sub(start_step) >= 2
+        && let Some(ref static_dev) = static_packed
+    {
+        return sample_h3_image_dit_with_kv_cache(
+            req,
+            refined_text,
+            cond_dev.as_ref(),
+            static_dev,
+            init_v,
+            init_a,
+            fresh_outpaint,
+            resumed_blend,
+            &cos_f32,
+            &sin_f32,
+            &cos_dev,
+            &sin_dev,
+            &pack_runs,
+            target_audio_len,
+            start_step,
+            ff_stripes,
+            mem_capture.vram_budget_bytes,
+            params,
+        )
+        .await;
+    }
 
     let base_spec = H3Ref2VaStepSpec {
         blocks: H3DitBlockSpec {
@@ -1166,6 +1775,7 @@ mod tests {
             cond_len: 2,
             token_tags: vec![1, 0],
             ref_grids: vec![(2, 4)],
+            ref_compressed_coords: None,
         };
         let base_expect = |can_inherit_canvas: bool, allow_outpaint: bool| H3ImageResumeExpect {
             op: "test::resume",
@@ -1245,6 +1855,7 @@ mod tests {
             cond_len: 0,
             token_tags: vec![1, 1],
             ref_grids: vec![],
+            ref_compressed_coords: None,
         };
         let ph3_expect = H3ImageResumeExpect {
             expected_first_step: 2,
@@ -1568,6 +2179,7 @@ mod tests {
                             outlier_key_blocks: &[false],
                             block_norm_weights: norms_c.as_deref(),
                             mode: H3ImageSampleMode::PddSingle { has_dynamic_heads: true },
+                            kv_policy: H3ImageKvPolicy::disabled(),
                         },
                     )
                     .await?
@@ -1587,6 +2199,7 @@ mod tests {
                                 cond_len: 1,
                                 token_tags: vec![1],
                                 ref_grids: vec![(2, 2)],
+                                ref_compressed_coords: None,
                             },
                             None,
                             None,
@@ -1726,6 +2339,7 @@ mod tests {
                             outlier_key_blocks: &[false],
                             block_norm_weights: norms_c.as_deref(),
                             mode: H3ImageSampleMode::CoupledAudio { audio_rows: 2, audio_dim: a_dim },
+                            kv_policy: H3ImageKvPolicy::disabled(),
                         },
                     )
                     .await?
@@ -1745,6 +2359,7 @@ mod tests {
                                 cond_len: 0,
                                 token_tags: vec![1],
                                 ref_grids: vec![],
+                                ref_compressed_coords: None,
                             },
                             None,
                             None,
@@ -1775,5 +2390,498 @@ mod tests {
             ph3_full.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             "p-h3-image CoupledAudio + upscale first_step pause+resume must be bit-exact"
         );
+    }
+
+    #[test]
+    fn h3_and_ph3_spatial_prune_rope_coords_and_kv_cache_parity_invariants() {
+        use std::collections::BTreeMap;
+
+        use crate::image_h3::{
+            H3_IMAGE_LATENT_CHANNELS, H3_IMAGE_NOISE_AUG, H3_IMAGE_STEPS,
+            build_h3_image_packed_layout, build_h3_image_packed_layout_with_compressed_refs,
+            h3_image_sigmas_f32, h3_image_timesteps,
+            pack_h3_image_condition_and_target_latents_with_prune,
+        };
+        use crate::p_h3_image::{
+            build_ph3_image_packed_layout, build_ph3_image_packed_layout_with_compressed_refs,
+            ph3_image_sigmas_f32, ph3_image_timesteps,
+        };
+        use crate::runner::canonical_f32_bits;
+
+        // 1. Continuous `(y, x)` RoPE coordinate invariants for BOTH `minimax-h3-image` and `p-h3-image`:
+        //    8×8 latent grid = 4×4 patch grid (16 patches), 2 text tokens, 4×4 target latent (2×2 patches).
+        let text_tags = [1u8, 1u8];
+        let full_h3 = build_h3_image_packed_layout(&text_tags, &[(8, 8)], 4, 4).unwrap();
+        let comp_coords = vec![Some(vec![(0.0_f32, 0.0_f32), (0.5_f32, 2.5_f32), (3.0_f32, 2.0_f32)])];
+        let comp_h3 = build_h3_image_packed_layout_with_compressed_refs(
+            &text_tags,
+            &[(8, 8, None)],
+            Some(&comp_coords),
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!(comp_h3.reference_rows, 3);
+        assert_eq!(comp_h3.target_rows, full_h3.target_rows);
+        // Kept 1×1 patches `(0, 0)` and `(3, 2)` MUST match unpruned FP64 coords bit-for-bit!
+        assert_eq!(comp_h3.position_ids[2], full_h3.position_ids[2]);
+        assert_eq!(comp_h3.position_ids[4], full_h3.position_ids[2 + 3 * 4 + 2]);
+        // 2×2 pooled centroid `(0.5, 2.5)` MUST equal exact unquantized midpoint of patches (0,2), (0,3), (1,2), (1,3)!
+        let p02 = full_h3.position_ids[2 + 2];
+        let p13 = full_h3.position_ids[2 + 4 + 3];
+        let mid = [p02[0], 0.5 * (p02[1] + p13[1]), 0.5 * (p02[2] + p13[2])];
+        for axis in 0..3 {
+            assert!(
+                (comp_h3.position_ids[3][axis] - mid[axis]).abs() < 1e-12,
+                "H3 centroid axis {axis} drift: got={} expected={}",
+                comp_h3.position_ids[3][axis],
+                mid[axis]
+            );
+        }
+        // ALL target image tokens MUST stay bit-exact invariant to reference compression!
+        assert_eq!(
+            &comp_h3.position_ids[comp_h3.output_indices.clone()],
+            &full_h3.position_ids[full_h3.output_indices.clone()]
+        );
+
+        // Same continuous RoPE + dummy-audio + target invariance for `p-h3-image`:
+        let full_ph3 = build_ph3_image_packed_layout(&text_tags, &[(8, 8)], 4, 4).unwrap();
+        let comp_ph3 = build_ph3_image_packed_layout_with_compressed_refs(
+            &text_tags,
+            &[(8, 8, None)],
+            Some(&comp_coords),
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!(comp_ph3.condition_rows, 3);
+        assert_eq!(comp_ph3.position_ids[2], full_ph3.position_ids[2]);
+        assert_eq!(comp_ph3.position_ids[4], full_ph3.position_ids[2 + 3 * 4 + 2]);
+        assert_eq!(
+            &comp_ph3.position_ids[comp_ph3.audio_indices.clone()],
+            &full_ph3.position_ids[full_ph3.audio_indices.clone()]
+        );
+        assert_eq!(
+            &comp_ph3.position_ids[comp_ph3.target_video_indices.clone()],
+            &full_ph3.position_ids[full_ph3.target_video_indices.clone()]
+        );
+
+        // 2. White-canvas character sheet compresses cleanly under `Quality` conservative config even
+        //    with 5% `noise_aug`, leaves `target_rows` bit-identical, and respects `protect_first_ref`.
+        let (rh, rw) = (24u32, 24u32); // 12×12 = 144 patches
+        let mut ref_lat = vec![0.0_f32; H3_IMAGE_LATENT_CHANNELS * (rh as usize) * (rw as usize)];
+        for py in 0..12 {
+            for px in 0..12 {
+                let is_fg = (4..8).contains(&py) && (4..8).contains(&px);
+                for c in 0..H3_IMAGE_LATENT_CHANNELS {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let val = if is_fg {
+                                if (py + px + c + dy + dx).is_multiple_of(2) { 1.5 } else { -1.5 }
+                            } else {
+                                2.0
+                            };
+                            ref_lat[(c * rh as usize + py * 2 + dy) * rw as usize + px * 2 + dx] = val;
+                        }
+                    }
+                }
+            }
+        }
+        let ref_noise: Vec<f32> = (0..ref_lat.len()).map(|i| (((i * 37) % 19) as f32 - 9.0) * 0.1).collect();
+        let target_init = vec![0.25_f32; H3_IMAGE_LATENT_CHANNELS * 4 * 4];
+        let cons = SpatialRefPruneConfig::for_profile(InferenceProfile::Quality).unwrap();
+        let pruned = pack_h3_image_condition_and_target_latents_with_prune(
+            &[(rh, rw, &ref_lat)],
+            &[(rh, rw, &ref_noise)],
+            &target_init,
+            4,
+            4,
+            H3_IMAGE_NOISE_AUG,
+            Some(&cons),
+            false,
+        )
+        .unwrap();
+        assert!(pruned.cond_row_count < 144, "expected white-canvas compression, got {}", pruned.cond_row_count);
+        assert!(pruned.ref_compressed_coords.is_some());
+        let protected = pack_h3_image_condition_and_target_latents_with_prune(
+            &[(rh, rw, &ref_lat)],
+            &[(rh, rw, &ref_noise)],
+            &target_init,
+            4,
+            4,
+            H3_IMAGE_NOISE_AUG,
+            Some(&cons),
+            true,
+        )
+        .unwrap();
+        assert_eq!(protected.cond_row_count, 144, "protect_first_ref must keep ref 0 100% uncompressed");
+        assert!(protected.ref_compressed_coords.is_none());
+        assert_eq!(pruned.target_rows, protected.target_rows);
+
+        // 3. `KvCache` BF16 single-step Capture-vs-Reuse numerical parity vs uncached full sequence
+        //    AND 3-tier (`ForceVram`, `ForceHost`, `ForceDisk`) bit-exactness across multi-step runs!
+        let mut dit_cfg = MinimaxH3Config::fl2va();
+        dit_cfg.num_layers = 2;
+        dit_cfg.num_refiner_layers = 0;
+        dit_cfg.hidden_size = 8;
+        dit_cfg.text_dim = 8;
+        dit_cfg.num_attention_heads = 1;
+        dit_cfg.attention_head_dim = 8;
+        dit_cfg.ffn_dim = 16;
+        dit_cfg.in_channels = 1;
+        dit_cfg.audio_in_channels = 4;
+        dit_cfg.rope_freq_dim = 1;
+
+        let (h, ff, p_dim, a_dim) = (8usize, 16, 4, 4);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let diag = |rows: usize, cols: usize, s: f32| -> Vec<f32> {
+            let mut w = vec![0.0_f32; rows * cols];
+            for i in 0..rows.min(cols) {
+                w[i * cols + i] = s * (1.0 + (i as f32) * 0.04);
+            }
+            w
+        };
+        store.insert_f32("model", "proj_in.weight", [h, p_dim], &diag(h, p_dim, 0.25)).unwrap();
+        store.insert_f32("model", "proj_in.bias", [h], &[0.02; 8]).unwrap();
+        store.insert_f32("model", "audio_proj_in.weight", [h, a_dim], &diag(h, a_dim, 0.2)).unwrap();
+        store.insert_f32("model", "audio_proj_in.bias", [h], &[-0.01; 8]).unwrap();
+        store.insert_f32("model", "proj_out.weight", [p_dim, h], &diag(p_dim, h, 0.2)).unwrap();
+        store.insert_f32("model", "proj_out.bias", [p_dim], &[0.01; 4]).unwrap();
+        store.insert_f32("model", "audio_proj_out.weight", [a_dim, h], &diag(a_dim, h, 0.15)).unwrap();
+        store.insert_f32("model", "audio_proj_out.bias", [a_dim], &[-0.02; 4]).unwrap();
+        store.insert_f32("model", "norm_out.norm.weight", [h], &[1.0; 8]).unwrap();
+        for l in 0..dit_cfg.num_layers {
+            let bp = format!("transformer_blocks.{l}");
+            store.insert_bf16("model", format!("{bp}.norm1.weight"), [h], &[1.0; 8]).unwrap();
+            store.insert_bf16("model", format!("{bp}.norm2.weight"), [h], &[1.0; 8]).unwrap();
+            for leaf in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"] {
+                store.insert_bf16("model", format!("{bp}.{leaf}.weight"), [h, h], &diag(h, h, 0.1 + 0.02 * l as f32)).unwrap();
+            }
+            store.insert_bf16("model", format!("{bp}.attn.norm_q.weight"), [h], &[1.0; 8]).unwrap();
+            store.insert_bf16("model", format!("{bp}.attn.norm_k.weight"), [h], &[1.0; 8]).unwrap();
+            store.insert_bf16("model", format!("{bp}.ff.net.0.proj.weight"), [2 * ff, h], &diag(2 * ff, h, 0.1)).unwrap();
+            store.insert_bf16("model", format!("{bp}.ff.net.2.weight"), [h, ff], &diag(h, ff, 0.1)).unwrap();
+        }
+        let folded_norms = load_h3_block_norm_weights_from_store(&store, "model", dit_cfg.num_layers, h).unwrap();
+
+        let make_adaln = |timesteps: &[f32]| -> H3AdalnSource {
+            let mut timestep_to_idx = BTreeMap::new();
+            let mut norm_out_f32 = Vec::new();
+            let mut pair_to_row = BTreeMap::new();
+            let mut block_rows_f32 = vec![Vec::new(); dit_cfg.num_layers];
+            for (ti, &t) in timesteps.iter().enumerate() {
+                timestep_to_idx.insert(canonical_f32_bits(t), ti);
+                norm_out_f32.extend(std::iter::repeat_n(0.01 * ti as f32, h));
+                norm_out_f32.extend(std::iter::repeat_n(0.05 * (ti + 1) as f32, h));
+                for tag in 0u8..3 {
+                    let row_idx = pair_to_row.len();
+                    pair_to_row.insert((ti, tag), row_idx);
+                    for l in 0..dit_cfg.num_layers {
+                        for col in 0..6 {
+                            let v = 0.02 * (ti + 1) as f32 + 0.01 * tag as f32 + 0.004 * (col + l) as f32;
+                            block_rows_f32[l].extend(std::iter::repeat_n(v, h));
+                        }
+                    }
+                }
+            }
+            H3AdalnSource::Precomputed(PrecomputedAdalnTables {
+                hidden_size: h,
+                timestep_to_idx,
+                norm_out_f32,
+                pair_to_row,
+                block_rows_f32,
+            })
+        };
+
+        let mut host = HostAuthorSession::open_cpu(strassen::engine::Engine::cpu(strassen::SmArch::Sm89), store)
+            .unwrap()
+            .with_default_slot("model");
+
+        let h3_ts = h3_image_timesteps();
+        let h3_sigs = h3_image_sigmas_f32();
+        let mut all_ts = h3_ts.to_vec();
+        all_ts.push(H3_IMAGE_NOISE_AUG);
+        let h3_adaln = make_adaln(&all_ts);
+        let text_ht = HostTensor::from_f32_as(&[0.2, -0.3, 0.5, 0.1, -0.4, 0.6, 0.2, -0.1], [1, h], DType::Bf16).unwrap();
+        let cond_f32 = vec![0.3_f32, -0.2, 0.4, 0.1, -0.5, 0.2, 0.1, -0.3]; // 2 cond rows
+        let target_f32 = vec![0.9_f32, -0.6, 0.4, 1.2, -0.5, 0.7, -0.8, 0.3]; // 2 target rows
+        let full_segs = vec![
+            H3PackedSegment { start: 0, len: 1, t_slot: 0, tag: 1 },
+            H3PackedSegment { start: 1, len: 2, t_slot: 1, tag: 0 },
+            H3PackedSegment { start: 3, len: 2, t_slot: 0, tag: 0 },
+        ];
+        let live_segs = vec![H3PackedSegment { start: 0, len: 2, t_slot: 0, tag: 0 }];
+        let pos_ids = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.5, 0.5],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+        ];
+        let (cos_f32, sin_f32) = build_h3_rope_tables(&pos_ids, dit_cfg.rope_freq_dim, dit_cfg.rope_theta);
+        let half = dit_cfg.rotary_dim() / 2;
+
+        // 3a. Single-step exact BF16 Capture -> Reuse parity vs uncached full-sequence forward!
+        let (uncached_out, reused_out) = {
+            let mut harness = LocalRunHarness::new();
+            let mut env = harness.env();
+            let (cfg_c, adaln_c, fsegs, lsegs, norms_c) = (
+                dit_cfg.clone(), h3_adaln.clone(), full_segs.clone(), live_segs.clone(), folded_norms.clone(),
+            );
+            let (txt_c, cond_c, tgt_c, cos_c, sin_c) = (
+                text_ht.clone(), cond_f32.clone(), target_f32.clone(), cos_f32.clone(), sin_f32.clone(),
+            );
+            host.run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let txt_dev = req.import(txt_c).await?;
+                    let cond_dev = req.import(HostTensor::from_f32(&cond_c, [2, p_dim])?).await?;
+                    let tgt_dev = req.import(HostTensor::from_f32(&tgt_c, [2, p_dim])?).await?;
+                    let static_dev = req
+                        .compute(&(&txt_dev, &cond_dev), |ops, (t, c)| {
+                            let ch = linear_auto_cast(ops, "proj_in", c, h, BiasMode::Required)?;
+                            ops.concat(&[cast_if_needed(ops, t, DType::Bf16)?, cast_if_needed(ops, ch, DType::Bf16)?], 0)
+                        })
+                        .await?;
+                    let cos_full = req.import(HostTensor::from_f32(&cos_c, [5, half])?).await?;
+                    let sin_full = req.import(HostTensor::from_f32(&sin_c, [5, half])?).await?;
+                    let cos_live = req.import(HostTensor::from_f32(&cos_c[3 * half..], [2, half])?).await?;
+                    let sin_live = req.import(HostTensor::from_f32(&sin_c[3 * half..], [2, half])?).await?;
+                    let (ad_full_h, _) = adaln_c
+                        .pack_step_tensors_with_norms(cfg_c.num_layers, h, &fsegs, &[h3_ts[0], H3_IMAGE_NOISE_AUG], &[h3_ts[0]], DType::Bf16, Some(&norms_c))
+                        .unwrap();
+                    let (ad_live_h, _) = adaln_c
+                        .pack_step_tensors_with_norms(cfg_c.num_layers, h, &lsegs, &[h3_ts[0], H3_IMAGE_NOISE_AUG], &[h3_ts[0]], DType::Bf16, Some(&norms_c))
+                        .unwrap();
+                    let ad_full = req.import(ad_full_h).await?;
+                    let ad_live = req.import(ad_live_h).await?;
+
+                    let full_runs = [H3PackRun::Static { offset: 0, len: 3 }, H3PackRun::TargetVideo { offset: 0, len: 2 }];
+                    let live_runs = [H3PackRun::TargetVideo { offset: 0, len: 2 }];
+                    let mut h_full = req
+                        .compute(&(&tgt_dev, &static_dev), |ops, (v, st)| {
+                            Ok(pack_h3_ref2va_step_inputs(ops, &cfg_c, &full_runs, 2, 0, DType::Bf16, v, None, Some(st), None)?.0)
+                        })
+                        .await?;
+                    let mut h_live = req
+                        .compute(&tgt_dev, |ops, v| {
+                            Ok(pack_h3_ref2va_step_inputs(ops, &cfg_c, &live_runs, 2, 0, DType::Bf16, v, None, None, None)?.0)
+                        })
+                        .await?;
+
+                    let full_spec = H3DitBlockSpec {
+                        segments: fsegs,
+                        step_idx: 0,
+                        total_steps: 1,
+                        global_seq_len: 5,
+                        protected_prefix: 3,
+                        attn_policy: AttentionPolicy::default(),
+                        outlier_key_blocks: vec![false; cfg_c.num_layers],
+                        sequence_parallel: false,
+                        ff_stripes: 1,
+                        fold_norm_weights: true,
+                    };
+                    let live_spec = H3DitBlockSpec {
+                        segments: lsegs,
+                        protected_prefix: 0,
+                        ..full_spec.clone()
+                    };
+
+                    let mut kv = req.create_kv_cache(KvCacheConfig::new(cfg_c.num_layers))?;
+                    for l in 0..cfg_c.num_layers {
+                        let mut outs = req
+                            .compute_many(&(&h_full, &ad_full, &cos_full, &sin_full), |ops, (x, ad, c, s)| {
+                                let (ho, kv_o) = forward_h3_single_dit_block(
+                                    ops, &cfg_c, &full_spec, l, x, ad, c, s, H3BlockKvMode::Capture { u_start: 0, u_len: 3 },
+                                )?;
+                                let (kp, vp) = kv_o.unwrap();
+                                Ok(vec![ho, kp, vp])
+                            })
+                            .await?;
+                        let vp = outs.pop().unwrap();
+                        let kp = outs.pop().unwrap();
+                        h_full = outs.pop().unwrap();
+                        kv.write_layer(l, &kp, &vp)?;
+                    }
+                    for l in 0..cfg_c.num_layers {
+                        let (kp, vp) = kv.read_layer(l)?;
+                        h_live = req
+                            .compute(&((&h_live, &ad_live), (&cos_live, &sin_live), (&kp, &vp)), |ops, ((x, ad), (c, s), (k, v))| {
+                                Ok(forward_h3_single_dit_block(
+                                    ops, &cfg_c, &live_spec, l, x, ad, c, s, H3BlockKvMode::Reuse { p_len: 0, k_u: k, v_u: v },
+                                )?.0)
+                            })
+                            .await?;
+                    }
+                    let full_tgt = req.compute(&h_full, |ops, x| ops.slice(x, 0, 3, 2)).await?;
+                    Ok((req.readback(&full_tgt).await?.to_f32()?, req.readback(&h_live).await?.to_f32()?))
+                })
+            })
+            .unwrap()
+        };
+        let step_max_diff = uncached_out
+            .iter()
+            .zip(reused_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            step_max_diff < 1e-3,
+            "H3-Image BF16 KvCache single-step reuse must match uncached full-seq (max_diff={step_max_diff})"
+        );
+
+        // 3b. Multi-step 3-tier (`ForceVram`, `ForceHost`, `ForceDisk` encrypted) bit-identical
+        //     outputs on BOTH `PddSingle` (with `LatentEarly` outpaint) and `CoupledAudio`!
+        let pdd_heads: Vec<(HostTensor, HostTensor)> = (0..H3_IMAGE_STEPS)
+            .map(|s| {
+                (
+                    HostTensor::from_f32(&diag(p_dim, h, 0.15 + 0.02 * s as f32), [p_dim, h]).unwrap(),
+                    HostTensor::from_f32(&vec![0.01 * s as f32; p_dim], [p_dim]).unwrap(),
+                )
+            })
+            .collect();
+        let slot_ts: Vec<Vec<f32>> = h3_ts.iter().map(|&t| vec![t, H3_IMAGE_NOISE_AUG]).collect();
+        let norm_ts: Vec<Vec<f32>> = h3_ts.iter().map(|&t| vec![t]).collect();
+        let work_dir = tempfile::tempdir().unwrap();
+        let run_tier = |host: &mut HostAuthorSession, tier_policy: KvResidencyPolicy, encrypt_disk: bool| -> Vec<f32> {
+            let mut harness = LocalRunHarness::new();
+            let mut env = harness.env().with_work_dir(work_dir.path());
+            let (cfg_c, adaln_c, fsegs, st_c, nt_c, heads_c, pos_c, norms_c) = (
+                dit_cfg.clone(), h3_adaln.clone(), full_segs.clone(), slot_ts.clone(),
+                norm_ts.clone(), pdd_heads.clone(), pos_ids.clone(), folded_norms.clone(),
+            );
+            let (txt_c, cond_c, tgt_c) = (text_ht.clone(), cond_f32.clone(), target_f32.clone());
+            host.run_request(&mut env, H3_IMAGE_STEPS, move |req| {
+                Box::pin(async move {
+                    let rt = req.import(txt_c).await?;
+                    let attn_policy = AttentionPolicy::default();
+                    let H3ImageSampleOutcome::Completed(rows) = sample_h3_image_dit(
+                        req,
+                        &rt,
+                        H3ImageSampleInput::Fresh {
+                            cond_rows_f32: Some(cond_c),
+                            target_rows_f32: tgt_c,
+                            dummy_audio_f32: None,
+                            latent_outpaint: Some((vec![0.1_f32; 8], vec![1.0, 0.0])),
+                        },
+                        &H3ImageSampleParams {
+                            dit_cfg: &cfg_c,
+                            adaln_source: &adaln_c,
+                            segments: &fsegs,
+                            step_slot_timesteps: &st_c,
+                            step_norm_timesteps: &nt_c,
+                            sigmas: &h3_sigs,
+                            pdd_heads: Some(&heads_c),
+                            position_ids: &pos_c,
+                            text_len: 1,
+                            cond_len: 2,
+                            target_len: 2,
+                            total_tokens: 5,
+                            attn_policy: &attn_policy,
+                            outlier_key_blocks: &[false, false],
+                            block_norm_weights: Some(&norms_c),
+                            mode: H3ImageSampleMode::PddSingle { has_dynamic_heads: true },
+                            kv_policy: H3ImageKvPolicy {
+                                enabled: true,
+                                storage_dtype: KvStorageDType::Fp8E4m3,
+                                policy: tier_policy,
+                                encrypt_disk,
+                            },
+                        },
+                    )
+                    .await?
+                    else {
+                        panic!("unexpected pause");
+                    };
+                    Ok(rows)
+                })
+            })
+            .unwrap()
+        };
+        let vram_out = run_tier(&mut host, KvResidencyPolicy::ForceVram, false);
+        let host_out = run_tier(&mut host, KvResidencyPolicy::ForceHost, false);
+        let disk_out = run_tier(&mut host, KvResidencyPolicy::ForceDisk, true);
+        assert_eq!(vram_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), host_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(vram_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), disk_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+
+        // `p-h3-image` CoupledAudio 3-tier KvCache verification!
+        let ph3_ts = ph3_image_timesteps();
+        let ph3_sigs = ph3_image_sigmas_f32();
+        let mut ph3_all_ts = ph3_ts.to_vec();
+        ph3_all_ts.push(H3_IMAGE_NOISE_AUG);
+        let ph3_adaln = make_adaln(&ph3_all_ts);
+        let ph3_segs = vec![
+            H3PackedSegment { start: 0, len: 1, t_slot: 0, tag: 1 },
+            H3PackedSegment { start: 1, len: 2, t_slot: 2, tag: 0 },
+            H3PackedSegment { start: 3, len: 2, t_slot: 1, tag: 2 },
+            H3PackedSegment { start: 5, len: 2, t_slot: 0, tag: 0 },
+        ];
+        let ph3_pos = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.5, 0.5],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+        ];
+        let ph3_slot_ts: Vec<Vec<f32>> = ph3_ts.iter().map(|&t| vec![t, t, t.max(H3_IMAGE_NOISE_AUG)]).collect();
+        let ph3_norm_ts: Vec<Vec<f32>> = ph3_ts.iter().map(|&t| vec![t, t]).collect();
+        let run_ph3_tier = |host: &mut HostAuthorSession, tier_policy: KvResidencyPolicy| -> Vec<f32> {
+            let mut harness = LocalRunHarness::new();
+            let mut env = harness.env();
+            let (cfg_c, adaln_c, segs_c, st_c, nt_c, pos_c, norms_c) = (
+                dit_cfg.clone(), ph3_adaln.clone(), ph3_segs.clone(), ph3_slot_ts.clone(),
+                ph3_norm_ts.clone(), ph3_pos.clone(), folded_norms.clone(),
+            );
+            let (txt_c, cond_c, tgt_c) = (text_ht.clone(), cond_f32.clone(), target_f32.clone());
+            host.run_request(&mut env, 6, move |req| {
+                Box::pin(async move {
+                    let rt = req.import(txt_c).await?;
+                    let attn_policy = AttentionPolicy::default();
+                    let H3ImageSampleOutcome::Completed(rows) = sample_h3_image_dit(
+                        req,
+                        &rt,
+                        H3ImageSampleInput::Fresh {
+                            cond_rows_f32: Some(cond_c),
+                            target_rows_f32: tgt_c,
+                            dummy_audio_f32: Some(vec![0.1_f32; 8]),
+                            latent_outpaint: None,
+                        },
+                        &H3ImageSampleParams {
+                            dit_cfg: &cfg_c,
+                            adaln_source: &adaln_c,
+                            segments: &segs_c,
+                            step_slot_timesteps: &st_c,
+                            step_norm_timesteps: &nt_c,
+                            sigmas: &ph3_sigs,
+                            pdd_heads: None,
+                            position_ids: &pos_c,
+                            text_len: 1,
+                            cond_len: 2,
+                            target_len: 2,
+                            total_tokens: 7,
+                            attn_policy: &attn_policy,
+                            outlier_key_blocks: &[false, false],
+                            block_norm_weights: Some(&norms_c),
+                            mode: H3ImageSampleMode::CoupledAudio { audio_rows: 2, audio_dim: a_dim },
+                            kv_policy: H3ImageKvPolicy {
+                                enabled: true,
+                                storage_dtype: KvStorageDType::Fp8E4m3,
+                                policy: tier_policy,
+                                encrypt_disk: false,
+                            },
+                        },
+                    )
+                    .await?
+                    else {
+                        panic!("unexpected pause");
+                    };
+                    Ok(rows)
+                })
+            })
+            .unwrap()
+        };
+        let ph3_vram = run_ph3_tier(&mut host, KvResidencyPolicy::ForceVram);
+        let ph3_host = run_ph3_tier(&mut host, KvResidencyPolicy::ForceHost);
+        assert_eq!(ph3_vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), ph3_host.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 }

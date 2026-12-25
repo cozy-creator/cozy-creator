@@ -14,6 +14,7 @@ use cozy_model_catalog::models::flux_3_klein::{
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use qwen_lm::qwen3_vl::{self, hf_hidden_state_to_tap};
 use serde::{Deserialize, Serialize};
+use strassen::adapter::InferenceProfile;
 use strassen::prelude::*;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl_net::{
@@ -27,10 +28,11 @@ use strassen_media::edit_frame::{
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
-    ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, apply_flow_outpaint_preds,
-    apply_flow_outpaint_velocity, attach_flow_outpaint_tables, bytes_to_vae_bf16_nchw,
-    concat_optional_tensors, decoded_host_tensor_to_rgba8, enter_text_encode_stage,
-    finish_rgba8_webp_output, import_rope_pair, prepare_flow_outpaint_from_device,
+    FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING,
+    apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
+    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, concat_optional_tensors,
+    decoded_host_tensor_to_rgba8, enter_text_encode_stage, finish_rgba8_webp_output,
+    import_rope_pair, outpaint_early_clamp_steps, prepare_flow_outpaint_from_device,
     prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
     validate_text_hidden_seq,
 };
@@ -59,8 +61,11 @@ use crate::layout::{
 pub use crate::layout::prepared_reference_dims;
 use crate::model::{
     flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
-    flux3_klein_conditions_forward, flux3_klein_forward_preprojected, flux3_klein_project_text,
-    flux3_rope_tables, timestep_sinusoidal_host_tensor,
+    flux3_klein_conditions_forward, flux3_klein_conditions_forward_preprojected,
+    flux3_klein_forward_preprojected, flux3_klein_project_head, flux3_klein_project_text,
+    flux3_klein_single_block_capture, flux3_klein_single_block_reuse,
+    flux3_klein_step_image_prologue, flux3_rope_tables_with_compressed_refs,
+    timestep_sinusoidal_host_tensor,
 };
 
 pub type KleinResolvedLayout = ImageDitResolvedLayout;
@@ -230,7 +235,875 @@ async fn encode_klein_prompt<'r>(
 
 const KLEIN_CHECKPOINT_KIND: &str = "flux.3-klein";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Modular prefix 3-tier `strassen::KvCache` and pre-DiT spatial reference token compression
+/// policy for FLUX.3 Klein (`cr-612`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KleinPrefixOptPolicy {
+    /// Enable per-block 3-tier `strassen::KvCache` across `single_transformer_blocks` when
+    /// reference images are present (`false` on `Exact`, `true` on `Quality`/`Fast`/`Aggressive`).
+    pub kv_enabled: bool,
+    /// Storage precision inside `strassen::KvCache` (`Bf16` for parity tests, `Fp8E4m3` default).
+    pub kv_storage_dtype: KvStorageDType,
+    /// Residency placement policy for `strassen::KvCache` (default `KvResidencyPolicy::Auto`).
+    pub kv_policy: KvResidencyPolicy,
+    /// Encrypt Tier 2 ephemeral disk spills with AES-256-GCM (`aws-lc-rs`).
+    pub kv_encrypt_disk: bool,
+    /// When `cfg.flow_map == true` (`t_target_sin` varies per step), refresh cached `[txt, refs]`
+    /// K/V once at the late-step detail inflection (`num_steps * 3 / 4`) on `Quality`.
+    pub flow_map_refresh: bool,
+    /// Optional pre-DiT Spatial-PCRG + 2×2 centroid pooling applied to reference image latents.
+    pub spatial_prune: Option<SpatialRefPruneConfig>,
+}
+
+impl Default for KleinPrefixOptPolicy {
+    fn default() -> Self {
+        Self::for_profile(InferenceProfile::Quality)
+    }
+}
+
+impl KleinPrefixOptPolicy {
+    /// Derive the default FLUX.3 Klein spatial-prune + 3-tier `KvCache` policy for `profile`:
+    /// - `Exact`: 100% unpruned + uncached bit-exact control.
+    /// - `Quality`: conservative `spatial_prune` + FP8 3-tier `KvCache` (+1 late refresh on `flow_map`).
+    /// - `Fast`: default `spatial_prune` + FP8 3-tier `KvCache` (0 refreshes).
+    /// - `Aggressive`: aggressive `spatial_prune` + FP8 3-tier `KvCache` (0 refreshes).
+    pub fn for_profile(profile: InferenceProfile) -> Self {
+        let spatial_prune = SpatialRefPruneConfig::for_profile(profile);
+        match profile {
+            InferenceProfile::Exact => Self {
+                kv_enabled: false,
+                kv_storage_dtype: KvStorageDType::Bf16,
+                kv_policy: KvResidencyPolicy::Auto,
+                kv_encrypt_disk: false,
+                flow_map_refresh: false,
+                spatial_prune: None,
+            },
+            InferenceProfile::Quality => Self {
+                kv_enabled: true,
+                kv_storage_dtype: KvStorageDType::Fp8E4m3,
+                kv_policy: KvResidencyPolicy::Auto,
+                kv_encrypt_disk: false,
+                flow_map_refresh: true,
+                spatial_prune,
+            },
+            InferenceProfile::Fast | InferenceProfile::Aggressive => Self {
+                kv_enabled: true,
+                kv_storage_dtype: KvStorageDType::Fp8E4m3,
+                kv_policy: KvResidencyPolicy::Auto,
+                kv_encrypt_disk: false,
+                flow_map_refresh: false,
+                spatial_prune,
+            },
+            _ => Self {
+                kv_enabled: true,
+                kv_storage_dtype: KvStorageDType::Fp8E4m3,
+                kv_policy: KvResidencyPolicy::Auto,
+                kv_encrypt_disk: false,
+                flow_map_refresh: true,
+                spatial_prune,
+            },
+        }
+    }
+}
+
+fn estimate_flux3_klein_dit_working_bytes(
+    cfg: &Flux3KleinConfig,
+    img_tokens: usize,
+    prefix_tokens: usize,
+    cfg_batch: usize,
+    sample_to_q_bytes: Option<u64>,
+) -> u64 {
+    let d = cfg.dim as u64;
+    let ff = cfg.ff_inner_dim() as u64;
+    let per_layer_params = 4 * d * d + 3 * d * ff;
+    let dit_weights_bytes =
+        estimate_dit_weight_bytes(cfg.total_blocks(), per_layer_params, d * d, sample_to_q_bytes);
+    let b = cfg_batch.max(1) as u64;
+    let live_rows = b.saturating_mul(img_tokens as u64);
+    let act_bytes = live_rows.saturating_mul(d).saturating_mul(8)
+        + live_rows.saturating_mul(ff).saturating_mul(4);
+    // ~18 B/elem active KV headroom per batch item: arena copy (4 B) + BF16 read (4 B) + SDPA
+    // concat (4 B) + 2 rotating staging slots (4–6 B).
+    let kv_active_bytes = b
+        .saturating_mul(prefix_tokens as u64)
+        .saturating_mul(d)
+        .saturating_mul(18);
+    let base = dit_weights_bytes
+        .saturating_add(act_bytes)
+        .saturating_add(kv_active_bytes);
+    base.saturating_add(base / 10)
+}
+
+async fn maybe_compress_klein_ref_latents<'r>(
+    req: &mut Request<'r>,
+    mut ref_tensors: Vec<Tensor<'r>>,
+    ref_grids: &[(u32, u32)],
+    cond_in_ch: usize,
+    protect_first_ref: bool,
+    prune_cfg: Option<&SpatialRefPruneConfig>,
+) -> Result<(
+    Vec<Tensor<'r>>,
+    Option<Vec<CompressedRefCoords>>,
+    SpatialRefPruneStats,
+)> {
+    let mut stats = SpatialRefPruneStats::default();
+    let Some(cfg) = prune_cfg else {
+        return Ok((ref_tensors, None, stats));
+    };
+    if ref_tensors.is_empty() || ref_tensors.len() != ref_grids.len() {
+        return Ok((ref_tensors, None, stats));
+    }
+    let mut coords_per_ref: Vec<CompressedRefCoords> = Vec::with_capacity(ref_tensors.len());
+    let mut any_compressed = false;
+    for (idx, (ref_t, &(rh, rw))) in ref_tensors.iter_mut().zip(ref_grids.iter()).enumerate() {
+        let orig_tokens = (rh as usize) * (rw as usize);
+        if idx == 0 && protect_first_ref {
+            stats.record_uncompressed(orig_tokens);
+            coords_per_ref.push(None);
+            continue;
+        }
+        let lat_f32 = req.readback(ref_t).await?.to_f32()?;
+        let res = compress_spatial_ref_tokens(
+            &lat_f32,
+            rh as usize,
+            rw as usize,
+            cond_in_ch,
+            None,
+            cfg,
+        )
+        .map_err(|e| AuthorError::InvalidOp {
+            op: "flux3_klein::spatial_prune".into(),
+            detail: e.to_string(),
+        })?;
+        if stats.record_result(&res) {
+            let compressed_ht = HostTensor::from_f32_as(
+                &res.latents_f32,
+                [res.kept_tokens, cond_in_ch],
+                ref_t.dtype(),
+            )?;
+            *ref_t = req.import(compressed_ht).await?;
+            coords_per_ref.push(Some(res.coords_yx));
+            any_compressed = true;
+        } else {
+            coords_per_ref.push(None);
+        }
+    }
+    Ok((ref_tensors, any_compressed.then_some(coords_per_ref), stats))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_klein_single_branch_blocks<'r>(
+    req: &mut Request<'r>,
+    cfg: &Flux3KleinConfig,
+    img_h: &Tensor<'r>,
+    txt_h: Option<&Tensor<'r>>,
+    ref_h: Option<&Tensor<'r>>,
+    single_mod_img: &Tensor<'r>,
+    single_mod_txt: Option<&Tensor<'r>>,
+    single_mod_ref: Option<&Tensor<'r>>,
+    cos_joint: &Tensor<'r>,
+    sin_joint: &Tensor<'r>,
+    cos_img: &Tensor<'r>,
+    sin_img: &Tensor<'r>,
+    img_tokens: usize,
+    txt_tokens: usize,
+    ref_tokens: usize,
+    is_capture: bool,
+    write_kv: bool,
+    kv_cache: &mut KvCache<'r>,
+    attention: &DenseAttention,
+) -> Result<Tensor<'r>> {
+    if is_capture {
+        let txt_h = txt_h.expect("capture branch requires txt_h");
+        let single_mod_txt = single_mod_txt.expect("capture branch requires single_mod_txt");
+        let mut joint = req
+            .compute(&(img_h, txt_h, ref_h), |ops, (ih, th, rh)| match rh {
+                Some(r) => ops.concat(&[ih, th, r], 0),
+                None => ops.concat(&[ih, th], 0),
+            })
+            .await?;
+        for idx in 0..cfg.num_single_blocks {
+            req.check_cancelled()?;
+            if write_kv {
+                let mut outs = req
+                    .compute_many(
+                        &(
+                            (&joint, single_mod_img, single_mod_txt),
+                            (single_mod_ref, cos_joint, sin_joint),
+                        ),
+                        |ops, ((j, smi, smt), (smr, cj, sj))| {
+                            flux3_klein_single_block_capture(
+                                ops, cfg, idx, j, smi, smt, smr, None, cj, sj, img_tokens,
+                                txt_tokens, ref_tokens, true, attention,
+                            )
+                        },
+                    )
+                    .await?;
+                let v_p = outs.pop().expect("v_prefix");
+                let k_p = outs.pop().expect("k_prefix");
+                let next_j = outs.pop().expect("next_joint");
+                // Reclaim previous full-sequence activation BEFORE writing `(k_p, v_p)` into KV cache.
+                joint = next_j;
+                kv_cache.write_layer(idx, &k_p, &v_p)?;
+                drop((k_p, v_p));
+            } else {
+                let mut outs = req
+                    .compute_many(
+                        &(
+                            (&joint, single_mod_img, single_mod_txt),
+                            (single_mod_ref, cos_joint, sin_joint),
+                        ),
+                        |ops, ((j, smi, smt), (smr, cj, sj))| {
+                            flux3_klein_single_block_capture(
+                                ops, cfg, idx, j, smi, smt, smr, None, cj, sj, img_tokens,
+                                txt_tokens, ref_tokens, false, attention,
+                            )
+                        },
+                    )
+                    .await?;
+                joint = outs.pop().expect("next_joint");
+            }
+        }
+        req.compute(&joint, |ops, j| ops.slice(j, 0, 0, img_tokens)).await
+    } else {
+        let mut h = img_h.clone();
+        kv_cache.prefetch_layer(0)?;
+        for idx in 0..cfg.num_single_blocks {
+            req.check_cancelled()?;
+            let (k_p, v_p) = kv_cache.read_layer(idx)?;
+            if idx + 1 < cfg.num_single_blocks {
+                kv_cache.prefetch_layer(idx + 1)?;
+            }
+            let next_h = req
+                .compute(
+                    &((&h, single_mod_img), (cos_img, sin_img), (&k_p, &v_p)),
+                    |ops, ((x, smi), (ci, si), (kp, vp))| {
+                        flux3_klein_single_block_reuse(
+                            ops, cfg, idx, x, smi, ci, si, (kp, vp), 1, attention,
+                        )
+                    },
+                )
+                .await?;
+            drop((k_p, v_p));
+            h = next_h;
+        }
+        Ok(h)
+    }
+}
+
+/// Execute per-block FLUX.3 Klein denoising with 3-tier FP8/BF16 [`strassen::KvCache`] caching
+/// static `[txt + compressed refs]` K/V across all `single_transformer_blocks`, supporting:
+/// - `cfg.flow_map == true` (16-step distilled/turbo, optional late refresh on `Quality`),
+/// - `cfg.flow_map == false` unguided,
+/// - `cfg.flow_map == false` CFG (batched `B = 2` `KvCache` when `pos_seq == neg_seq`, dual
+///   `KvCache`s when `pos_seq != neg_seq`),
+/// - `LatentEarly` outpaint velocity blending and `cr-497` step-boundary pause/resume!
+#[allow(clippy::too_many_arguments)]
+async fn run_klein_kv_cache_denoise<'r>(
+    req: &mut Request<'r>,
+    cfg: &Flux3KleinConfig,
+    mut cur_latent: Tensor<'r>,
+    pos_embeds: &Tensor<'r>,
+    pos_seq: usize,
+    neg_pair: Option<&(Tensor<'r>, usize)>,
+    ref_latents: &Tensor<'r>,
+    img_tokens: usize,
+    total_ref_tokens: usize,
+    cos_pos: &Tensor<'r>,
+    sin_pos: &Tensor<'r>,
+    neg_rope: Option<&(Tensor<'r>, Tensor<'r>)>,
+    t_zero: &Tensor<'r>,
+    steps_vec: &[StepInfo],
+    start_step: usize,
+    guidance_scale: f32,
+    latent_blend: Option<&FlowOutpaintDevice<'r>>,
+    policy: &KleinPrefixOptPolicy,
+    attention: &DenseAttention,
+    resumable: bool,
+) -> Result<SampleOutcome<'r, Tensor<'r>>> {
+    let total_steps = steps_vec.len();
+    if total_steps == 0 || start_step >= total_steps {
+        return Ok(SampleOutcome::Completed(cur_latent));
+    }
+
+    let cos_img = req.compute(cos_pos, |ops, c| ops.slice(c, 0, 0, img_tokens)).await?;
+    let sin_img = req.compute(sin_pos, |ops, s| ops.slice(s, 0, 0, img_tokens)).await?;
+
+    let has_cfg = !cfg.flow_map && neg_pair.is_some();
+    let neg_seq_opt = has_cfg.then(|| neg_pair.expect("neg_pair").1);
+    let batched_cfg = has_cfg && neg_seq_opt == Some(pos_seq);
+    let dual_cfg = has_cfg && neg_seq_opt != Some(pos_seq);
+
+    let pos_prefix_len = pos_seq + total_ref_tokens;
+    let max_prefix_len = neg_seq_opt.map_or(pos_prefix_len, |ns| pos_prefix_len.max(ns + total_ref_tokens));
+    let mem = req.memory_phase(MemoryPhase::PreDenoise {
+        rows: img_tokens + max_prefix_len,
+        ffn_dim: cfg.ff_inner_dim(),
+    });
+    let sample_to_q_bytes = req.weight_bytes(None, "single_transformer_blocks.0.attn.to_q.weight");
+    let working_bytes = estimate_flux3_klein_dit_working_bytes(
+        cfg,
+        img_tokens,
+        max_prefix_len,
+        if has_cfg { 2 } else { 1 },
+        sample_to_q_bytes,
+    );
+
+    let (mut kv_cache, mut neg_kv_cache) = if dual_cfg {
+        let half_vram = mem.vram_budget_bytes.saturating_sub(working_bytes) / 2;
+        let mk = |budget: u64| {
+            let mut c = KvCacheConfig::for_diffusion_prefix(
+                cfg.num_single_blocks,
+                policy.kv_storage_dtype,
+                policy.kv_policy,
+                policy.kv_encrypt_disk,
+                0,
+                0,
+            );
+            if mem.vram_budget_bytes > 0 && policy.kv_policy == KvResidencyPolicy::Auto {
+                c = c.with_vram_budget(budget);
+            }
+            c
+        };
+        (
+            req.create_kv_cache(mk(half_vram))?,
+            Some(req.create_kv_cache(mk(half_vram))?),
+        )
+    } else {
+        let kv_cfg = KvCacheConfig::for_diffusion_prefix(
+            cfg.num_single_blocks,
+            policy.kv_storage_dtype,
+            policy.kv_policy,
+            policy.kv_encrypt_disk,
+            mem.vram_budget_bytes,
+            working_bytes,
+        );
+        (req.create_kv_cache(kv_cfg)?, None)
+    };
+
+    // Pre-project static conditioning outside the step loop:
+    // - `flow_map == true`: pre-project `txt_in` once (`context_embedder` read once); run
+    //   `txt_mode_blocks` + `mode_blocks.image_cond` only on capture/refresh steps.
+    // - `flow_map == false`: pre-run `flux3_klein_conditions_forward` once for `pos` (and `neg`).
+    let flow_map_txt_in = if cfg.flow_map {
+        Some(
+            req.reusable()
+                .compute(pos_embeds, |ops, pe| flux3_klein_project_text(ops, cfg, pe))
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    let mut base_pos_cond = if !cfg.flow_map {
+        let outs = req
+            .reusable()
+            .compute_many(
+                &(t_zero, pos_embeds, cos_pos, sin_pos, ref_latents),
+                |ops, (tz, pe, cp, sp, rl)| {
+                    let ref_in = Some((
+                        rl,
+                        ops.slice(cp, 0, img_tokens + pos_seq, total_ref_tokens)?,
+                        ops.slice(sp, 0, img_tokens + pos_seq, total_ref_tokens)?,
+                    ));
+                    flux3_klein_conditions_forward(
+                        ops, cfg, tz, pe, ops.slice(cp, 0, img_tokens, pos_seq)?,
+                        ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in, attention,
+                    )
+                },
+            )
+            .await?;
+        Some((
+            outs[0].clone(),
+            outs[1].clone(),
+            outs[2].clone(),
+            outs[3].clone(),
+        ))
+    } else {
+        None
+    };
+    let mut base_neg_cond = if has_cfg
+        && let (Some((neg_emb, neg_seq)), Some((cn, sn))) = (neg_pair, neg_rope)
+    {
+        let outs = req
+            .reusable()
+            .compute_many(&(t_zero, neg_emb, cn, sn), |ops, (tz, ne, cn_v, sn_v)| {
+                flux3_klein_conditions_forward(
+                    ops, cfg, tz, ne, ops.slice(cn_v, 0, img_tokens, *neg_seq)?,
+                    ops.slice(sn_v, 0, img_tokens, *neg_seq)?, None, attention,
+                )
+            })
+            .await?;
+        Some((outs[0].clone(), outs[1].clone()))
+    } else {
+        None
+    };
+
+    let refresh_step = (cfg.flow_map && policy.flow_map_refresh && total_steps >= 4)
+        .then(|| ((total_steps * 3) / 4).clamp(start_step + 1, total_steps - 1))
+        .filter(|&rs| rs > start_step && rs < total_steps);
+    let clamp_steps = outpaint_early_clamp_steps(total_steps);
+
+    let t_run = std::time::Instant::now();
+    let mut kv_populated = false;
+    let mut capture_steps = 0usize;
+    let mut cached_steps = 0usize;
+
+    for (s_idx, st) in steps_vec.iter().enumerate().skip(start_step) {
+        req.check_cancelled()?;
+        let is_capture = !kv_populated || refresh_step == Some(s_idx);
+        let write_kv = is_capture && s_idx + 1 < total_steps;
+
+        let t_sin_dev = req
+            .import(timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels)?)
+            .await?;
+        let t_target_dev = if cfg.flow_map {
+            Some(
+                req.import(timestep_sinusoidal_host_tensor(
+                    st.sigma_next(),
+                    cfg.timestep_channels,
+                )?)
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let mut pro = req
+            .compute_many(
+                &(
+                    (&cur_latent, &t_sin_dev, t_target_dev.as_ref()),
+                    (&cos_img, &sin_img),
+                ),
+                |ops, ((x, ts, tt), (ci, si))| {
+                    flux3_klein_step_image_prologue(ops, cfg, x, ts, tt, ci, si, attention)
+                },
+            )
+            .await?;
+        let mod_final = pro.pop().expect("mod_final");
+        let single_mod_img = pro.pop().expect("single_mod_img");
+        let img_h = pro.pop().expect("img_h");
+        drop(t_sin_dev);
+
+        let dt = st.sigma_next() - st.sigma();
+        let dt_dev = req.import(HostTensor::from_f32(&[dt], [1])?).await?;
+        let op_scalars = if latent_blend.is_some() {
+            let sn = st.sigma_next();
+            let inv_dt = if dt.abs() > 1e-6 { 1.0 / dt } else { 0.0 };
+            let strength = if s_idx < clamp_steps && dt.abs() > 1e-6 { 1.0 } else { 0.0 };
+            Some((
+                req.import(HostTensor::from_f32(&[1.0 - sn], [1, 1])?).await?,
+                req.import(HostTensor::from_f32(&[sn], [1, 1])?).await?,
+                req.import(HostTensor::from_f32(&[inv_dt], [1, 1])?).await?,
+                req.import(HostTensor::from_f32(&[strength], [1, 1])?).await?,
+            ))
+        } else {
+            None
+        };
+
+        let next_latent = if cfg.flow_map {
+            let flow_cond = if is_capture {
+                capture_steps += 1;
+                let txt_in = flow_map_txt_in.as_ref().expect("flow_map_txt_in");
+                let outs = req
+                    .compute_many(
+                        &(
+                            (t_zero, t_target_dev.as_ref(), txt_in),
+                            (cos_pos, sin_pos, ref_latents),
+                        ),
+                        |ops, ((tz, tt, ti), (cp, sp, rl))| {
+                            let ref_in = Some((
+                                rl,
+                                ops.slice(cp, 0, img_tokens + pos_seq, total_ref_tokens)?,
+                                ops.slice(sp, 0, img_tokens + pos_seq, total_ref_tokens)?,
+                            ));
+                            flux3_klein_conditions_forward_preprojected(
+                                ops, cfg, tz, tt, ti, ops.slice(cp, 0, img_tokens, pos_seq)?,
+                                ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in, attention,
+                            )
+                        },
+                    )
+                    .await?;
+                Some((
+                    outs[0].clone(),
+                    outs[1].clone(),
+                    outs[2].clone(),
+                    outs[3].clone(),
+                ))
+            } else {
+                cached_steps += 1;
+                None
+            };
+            drop(t_target_dev);
+
+            let img_out = run_klein_single_branch_blocks(
+                req,
+                cfg,
+                &img_h,
+                flow_cond.as_ref().map(|c| &c.0),
+                flow_cond.as_ref().map(|c| &c.2),
+                &single_mod_img,
+                flow_cond.as_ref().map(|c| &c.1),
+                flow_cond.as_ref().map(|c| &c.3),
+                cos_pos,
+                sin_pos,
+                &cos_img,
+                &sin_img,
+                img_tokens,
+                pos_seq,
+                total_ref_tokens,
+                is_capture,
+                write_kv,
+                &mut kv_cache,
+                attention,
+            )
+            .await?;
+            drop(flow_cond);
+            if write_kv {
+                kv_populated = true;
+            }
+
+            req.compute(
+                &(
+                    (&cur_latent, &img_out, &mod_final, &dt_dev),
+                    latent_blend,
+                    &op_scalars,
+                ),
+                |ops, ((x, ih, mf, dtv), lb, opsc)| {
+                    let v = flux3_klein_project_head(ops, cfg, ih, mf, img_tokens, 1)?;
+                    let v_eff = match (lb, opsc) {
+                        (Some((z0, eps0, kw)), Some((w_z0, w_eps0, inv_dt, str_v))) => {
+                            blend_flow_outpaint_velocity(
+                                ops, v, x, z0, eps0, kw, w_z0, w_eps0, inv_dt, str_v,
+                            )?
+                        }
+                        _ => if ops.dtype(v)? == DType::F32 { v } else { ops.cast(v, DType::F32)? },
+                    };
+                    ops.add(x, ops.scale_by(v_eff, dtv)?)
+                },
+            )
+            .await?
+        } else if batched_cfg {
+            // Batched `B = 2` CFG (cond + uncond share ONE `[2, prefix_len, H, HD]` KvCache!).
+            let both_img = if is_capture {
+                capture_steps += 1;
+                let (pos_txt, pos_mod_txt, ref_h, ref_mod) =
+                    base_pos_cond.as_ref().expect("base_pos_cond");
+                let (neg_txt, neg_mod_txt) = base_neg_cond.as_ref().expect("base_neg_cond");
+                let joint_seq = img_tokens + pos_seq + total_ref_tokens;
+                let mut joint2 = req
+                    .compute(
+                        &((&img_h, pos_txt, ref_h), neg_txt),
+                        |ops, ((ih, pt, rh), nt)| {
+                            let cj = ops.concat(&[ih, pt, rh], 0)?;
+                            let uj = ops.concat(&[ih, nt, rh], 0)?;
+                            ops.concat(&[cj, uj], 0)
+                        },
+                    )
+                    .await?;
+                for idx in 0..cfg.num_single_blocks {
+                    req.check_cancelled()?;
+                    if write_kv {
+                        let mut outs = req
+                            .compute_many(
+                                &(
+                                    (&joint2, &single_mod_img, pos_mod_txt),
+                                    (Some(ref_mod), Some(neg_mod_txt), cos_pos, sin_pos),
+                                ),
+                                |ops, ((j2, smi, smt), (smr, nmt, cj, sj))| {
+                                    flux3_klein_single_block_capture(
+                                        ops, cfg, idx, j2, smi, smt, smr, nmt, cj, sj, img_tokens,
+                                        pos_seq, total_ref_tokens, true, attention,
+                                    )
+                                },
+                            )
+                            .await?;
+                        let v_p = outs.pop().expect("v_prefix");
+                        let k_p = outs.pop().expect("k_prefix");
+                        let next_j = outs.pop().expect("next_joint2");
+                        joint2 = next_j;
+                        kv_cache.write_layer(idx, &k_p, &v_p)?;
+                        drop((k_p, v_p));
+                    } else {
+                        let mut outs = req
+                            .compute_many(
+                                &(
+                                    (&joint2, &single_mod_img, pos_mod_txt),
+                                    (Some(ref_mod), Some(neg_mod_txt), cos_pos, sin_pos),
+                                ),
+                                |ops, ((j2, smi, smt), (smr, nmt, cj, sj))| {
+                                    flux3_klein_single_block_capture(
+                                        ops, cfg, idx, j2, smi, smt, smr, nmt, cj, sj, img_tokens,
+                                        pos_seq, total_ref_tokens, false, attention,
+                                    )
+                                },
+                            )
+                            .await?;
+                        joint2 = outs.pop().expect("next_joint2");
+                    }
+                }
+                if write_kv {
+                    kv_populated = true;
+                    base_pos_cond = None;
+                    base_neg_cond = None;
+                }
+                req.compute(&joint2, |ops, j2| {
+                    ops.concat(
+                        &[
+                            ops.slice(j2, 0, 0, img_tokens)?,
+                            ops.slice(j2, 0, joint_seq, img_tokens)?,
+                        ],
+                        0,
+                    )
+                })
+                .await?
+            } else {
+                cached_steps += 1;
+                let mut h2 = req.compute(&img_h, |ops, ih| ops.concat(&[ih, ih], 0)).await?;
+                kv_cache.prefetch_layer(0)?;
+                for idx in 0..cfg.num_single_blocks {
+                    req.check_cancelled()?;
+                    let (k_p, v_p) = kv_cache.read_layer(idx)?;
+                    if idx + 1 < cfg.num_single_blocks {
+                        kv_cache.prefetch_layer(idx + 1)?;
+                    }
+                    let next_h2 = req
+                        .compute(
+                            &((&h2, &single_mod_img), (&cos_img, &sin_img), (&k_p, &v_p)),
+                            |ops, ((x, smi), (ci, si), (kp, vp))| {
+                                flux3_klein_single_block_reuse(
+                                    ops, cfg, idx, x, smi, ci, si, (kp, vp), 2, attention,
+                                )
+                            },
+                        )
+                        .await?;
+                    drop((k_p, v_p));
+                    h2 = next_h2;
+                }
+                h2
+            };
+
+            req.compute(
+                &(
+                    (&cur_latent, &both_img, &mod_final, &dt_dev),
+                    latent_blend,
+                    &op_scalars,
+                ),
+                |ops, ((x, b_img, mf, dtv), lb, opsc)| {
+                    let both_v = flux3_klein_project_head(ops, cfg, b_img, mf, img_tokens, 2)?;
+                    let c_raw = ops.slice(both_v, 0, 0, img_tokens)?;
+                    let u_raw = ops.slice(both_v, 0, img_tokens, img_tokens)?;
+                    let (c32, u32) = match (lb, opsc) {
+                        (Some((z0, eps0, kw)), Some((w_z0, w_eps0, inv_dt, str_v))) => (
+                            blend_flow_outpaint_velocity(
+                                ops, c_raw, x, z0, eps0, kw, w_z0, w_eps0, inv_dt, str_v,
+                            )?,
+                            blend_flow_outpaint_velocity(
+                                ops, u_raw, x, z0, eps0, kw, w_z0, w_eps0, inv_dt, str_v,
+                            )?,
+                        ),
+                        _ => (
+                            if ops.dtype(c_raw)? == DType::F32 { c_raw } else { ops.cast(c_raw, DType::F32)? },
+                            if ops.dtype(u_raw)? == DType::F32 { u_raw } else { ops.cast(u_raw, DType::F32)? },
+                        ),
+                    };
+                    let v_cfg = ops.add(u32, ops.scale(ops.subtract(c32, u32)?, guidance_scale)?)?;
+                    ops.add(x, ops.scale_by(v_cfg, dtv)?)
+                },
+            )
+            .await?
+        } else if dual_cfg {
+            // Dual-cache CFG (`pos_seq != neg_seq`): separate cond & uncond KvCaches.
+            let neg_seq = neg_seq_opt.expect("neg_seq");
+            let (cn, sn) = neg_rope.expect("neg_rope");
+            let neg_kv = neg_kv_cache.as_mut().expect("neg_kv_cache");
+            if is_capture {
+                capture_steps += 1;
+            } else {
+                cached_steps += 1;
+            }
+            let cond_img = run_klein_single_branch_blocks(
+                req,
+                cfg,
+                &img_h,
+                base_pos_cond.as_ref().map(|c| &c.0),
+                base_pos_cond.as_ref().map(|c| &c.2),
+                &single_mod_img,
+                base_pos_cond.as_ref().map(|c| &c.1),
+                base_pos_cond.as_ref().map(|c| &c.3),
+                cos_pos,
+                sin_pos,
+                &cos_img,
+                &sin_img,
+                img_tokens,
+                pos_seq,
+                total_ref_tokens,
+                is_capture,
+                write_kv,
+                &mut kv_cache,
+                attention,
+            )
+            .await?;
+            let uncond_img = run_klein_single_branch_blocks(
+                req,
+                cfg,
+                &img_h,
+                base_neg_cond.as_ref().map(|c| &c.0),
+                base_pos_cond.as_ref().map(|c| &c.2),
+                &single_mod_img,
+                base_neg_cond.as_ref().map(|c| &c.1),
+                base_pos_cond.as_ref().map(|c| &c.3),
+                cn,
+                sn,
+                &cos_img,
+                &sin_img,
+                img_tokens,
+                neg_seq,
+                total_ref_tokens,
+                is_capture,
+                write_kv,
+                neg_kv,
+                attention,
+            )
+            .await?;
+            if write_kv {
+                kv_populated = true;
+                base_pos_cond = None;
+                base_neg_cond = None;
+            }
+            req.compute(
+                &(
+                    (&cur_latent, &cond_img, &uncond_img, &mod_final, &dt_dev),
+                    latent_blend,
+                    &op_scalars,
+                ),
+                |ops, ((x, ci, ui, mf, dtv), lb, opsc)| {
+                    let c_raw = flux3_klein_project_head(ops, cfg, ci, mf, img_tokens, 1)?;
+                    let u_raw = flux3_klein_project_head(ops, cfg, ui, mf, img_tokens, 1)?;
+                    let (c32, u32) = match (lb, opsc) {
+                        (Some((z0, eps0, kw)), Some((w_z0, w_eps0, inv_dt, str_v))) => (
+                            blend_flow_outpaint_velocity(
+                                ops, c_raw, x, z0, eps0, kw, w_z0, w_eps0, inv_dt, str_v,
+                            )?,
+                            blend_flow_outpaint_velocity(
+                                ops, u_raw, x, z0, eps0, kw, w_z0, w_eps0, inv_dt, str_v,
+                            )?,
+                        ),
+                        _ => (
+                            if ops.dtype(c_raw)? == DType::F32 { c_raw } else { ops.cast(c_raw, DType::F32)? },
+                            if ops.dtype(u_raw)? == DType::F32 { u_raw } else { ops.cast(u_raw, DType::F32)? },
+                        ),
+                    };
+                    let v_cfg = ops.add(u32, ops.scale(ops.subtract(c32, u32)?, guidance_scale)?)?;
+                    ops.add(x, ops.scale_by(v_cfg, dtv)?)
+                },
+            )
+            .await?
+        } else {
+            // Base unguided (`guidance_scale <= 1.0`).
+            if is_capture {
+                capture_steps += 1;
+            } else {
+                cached_steps += 1;
+            }
+            let img_out = run_klein_single_branch_blocks(
+                req,
+                cfg,
+                &img_h,
+                base_pos_cond.as_ref().map(|c| &c.0),
+                base_pos_cond.as_ref().map(|c| &c.2),
+                &single_mod_img,
+                base_pos_cond.as_ref().map(|c| &c.1),
+                base_pos_cond.as_ref().map(|c| &c.3),
+                cos_pos,
+                sin_pos,
+                &cos_img,
+                &sin_img,
+                img_tokens,
+                pos_seq,
+                total_ref_tokens,
+                is_capture,
+                write_kv,
+                &mut kv_cache,
+                attention,
+            )
+            .await?;
+            if write_kv {
+                kv_populated = true;
+                base_pos_cond = None;
+            }
+            req.compute(
+                &(
+                    (&cur_latent, &img_out, &mod_final, &dt_dev),
+                    latent_blend,
+                    &op_scalars,
+                ),
+                |ops, ((x, ih, mf, dtv), lb, opsc)| {
+                    let v = flux3_klein_project_head(ops, cfg, ih, mf, img_tokens, 1)?;
+                    let v_eff = match (lb, opsc) {
+                        (Some((z0, eps0, kw)), Some((w_z0, w_eps0, inv_dt, str_v))) => {
+                            blend_flow_outpaint_velocity(
+                                ops, v, x, z0, eps0, kw, w_z0, w_eps0, inv_dt, str_v,
+                            )?
+                        }
+                        _ => if ops.dtype(v)? == DType::F32 { v } else { ops.cast(v, DType::F32)? },
+                    };
+                    ops.add(x, ops.scale_by(v_eff, dtv)?)
+                },
+            )
+            .await?
+        };
+
+        drop((img_h, single_mod_img, mod_final, dt_dev, op_scalars));
+        cur_latent = next_latent;
+        req.sync_compute()?;
+        req.sampled(s_idx + 1, total_steps, STAGE_DENOISING, resumable);
+
+        if resumable
+            && matches!(
+                req.check_yield_at_step(s_idx, total_steps)?,
+                YieldCheck::YieldNow
+            )
+        {
+            drop(neg_kv_cache);
+            drop(kv_cache);
+            return Ok(SampleOutcome::Paused {
+                state_tensors: vec![cur_latent],
+                next_step: s_idx + 1,
+                total_steps,
+            });
+        }
+        let _ = req.maybe_yield(s_idx, total_steps)?;
+    }
+
+    let kv_stats = kv_cache.stats().ok();
+    // Release all Tier 0 VRAM / Tier 1 pinned host RAM / Tier 2 ephemeral disk files immediately
+    // BEFORE VAE decode.
+    drop(neg_kv_cache);
+    drop(kv_cache);
+
+    tracing::info!(
+        flow_map = cfg.flow_map,
+        batched_cfg,
+        dual_cfg,
+        capture_steps,
+        cached_steps,
+        img_tokens,
+        prefix_tokens = pos_prefix_len,
+        kv_storage = ?policy.kv_storage_dtype,
+        vram_layers = kv_stats.as_ref().map_or(0, |s| s.vram_layers),
+        host_layers = kv_stats.as_ref().map_or(0, |s| s.host_layers),
+        disk_layers = kv_stats.as_ref().map_or(0, |s| s.disk_layers),
+        prefetch_hits = kv_stats.as_ref().map_or(0, |s| s.prefetch_hits),
+        prefetch_misses = kv_stats.as_ref().map_or(0, |s| s.prefetch_misses),
+        elapsed_ms = format_args!("{:.1}", t_run.elapsed().as_secs_f64() * 1000.0),
+        "FLUX.3 Klein 3-tier KvCache denoising complete"
+    );
+
+    Ok(SampleOutcome::Completed(cur_latent))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct KleinResumeMeta {
     seed: u64,
     rows: u32,
@@ -238,6 +1111,8 @@ struct KleinResumeMeta {
     pos_seq: usize,
     neg_seq: Option<usize>,
     ref_grids: Vec<(u32, u32)>,
+    #[serde(default)]
+    ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
     has_start_latent: bool,
 }
 
@@ -282,9 +1157,17 @@ fn decode_klein_resume_checkpoint(
             ),
         });
     }
-    let total_ref_tokens = validate_ref_grids_tokens(
+    let raw_ref_tokens = validate_ref_grids_tokens(
         &ckpt.meta.ref_grids, expected_ref_count, FLUX3_MAX_REFERENCES, 1, 1, op,
     )?;
+    let total_ref_tokens = match ckpt.meta.ref_compressed_coords.as_deref() {
+        Some(compressed) => validate_compressed_ref_coords(&ckpt.meta.ref_grids, compressed, 1)
+            .map_err(|e| AuthorError::InvalidShape {
+                op: op.into(),
+                detail: e.to_string(),
+            })?,
+        None => raw_ref_tokens,
+    };
     let img_tokens = checked_grid_area(rows, cols, op)?;
     let (pos_seq_exp, neg_seq_exp) = (ckpt.meta.pos_seq, ckpt.meta.neg_seq);
     let latent = ckpt.take_host_tensor("latent", &[img_tokens, cfg.in_channels], TensorDtypeCheck::Exact(DType::F32))?;
@@ -332,6 +1215,7 @@ async fn run_klein_entrypoint<'r>(
         layout.upscale && layout.references.is_empty() && layout.init_artifact_id.is_some();
     let total_cond_refs = layout.references.len() + usize::from(is_single_upscale_canvas);
     let has_start_latent = layout.init_artifact_id.is_some() && layout.denoise < 1.0;
+    let policy = KleinPrefixOptPolicy::for_profile(req.inference_profile());
 
     // Precompute deterministic flow schedule & sinusoidal timestep tables (shared by fresh + resume).
     let mut sampler = Sampler::new(
@@ -366,6 +1250,7 @@ async fn run_klein_entrypoint<'r>(
         neg_pair,
         ref_latents,
         ref_grids,
+        ref_compressed_coords,
         latent_blend,
         outpaint_mask,
         raw_edit_source,
@@ -410,6 +1295,7 @@ async fn run_klein_entrypoint<'r>(
             neg_pair,
             ref_latents,
             ckpt.meta.ref_grids,
+            ckpt.meta.ref_compressed_coords,
             latent_blend,
             ckpt.outpaint_mask,
             ckpt.edit_source,
@@ -494,6 +1380,28 @@ async fn run_klein_entrypoint<'r>(
             }
         }
 
+        let protect_first_ref = interior_preserve || layout.upscale;
+        let (ref_tensors, ref_compressed_coords, spatial_stats) = maybe_compress_klein_ref_latents(
+            req,
+            ref_tensors,
+            &ref_grids,
+            cfg.cond_in_channels,
+            protect_first_ref,
+            policy.spatial_prune.as_ref(),
+        )
+        .await?;
+        if spatial_stats.refs_compressed > 0 {
+            tracing::info!(
+                refs_compressed = spatial_stats.refs_compressed,
+                tokens_before = spatial_stats.tokens_before,
+                tokens_after = spatial_stats.tokens_after,
+                full_res = spatial_stats.full_res_tokens,
+                pooled_2x2 = spatial_stats.pooled_2x2_tokens,
+                dropped_uniform = spatial_stats.dropped_uniform_tokens,
+                "FLUX.3 Klein spatial reference token compression complete"
+            );
+        }
+
         let ref_latents = concat_optional_tensors(req, ref_tensors, 0).await?;
 
         // 3. Initial FP32 latent noise & rectified-flow early-step outpaint clamping.
@@ -547,20 +1455,43 @@ async fn run_klein_entrypoint<'r>(
             neg_pair,
             ref_latents,
             ref_grids,
+            ref_compressed_coords,
             latent_blend,
             prep_refs.outpaint_mask,
             prep_refs.edit_source,
             sampler,
         )
     };
-    let total_ref_tokens: usize = ref_grids.iter().map(|&(r, c)| (r as usize) * (c as usize)).sum();
+    let total_ref_tokens: usize = match ref_compressed_coords.as_deref() {
+        Some(compressed) => validate_compressed_ref_coords(&ref_grids, compressed, 1)
+            .map_err(|e| AuthorError::InvalidShape {
+                op: "flux3_klein::compressed_refs".into(),
+                detail: e.to_string(),
+            })?,
+        None => ref_grids.iter().map(|&(r, c)| (r as usize) * (c as usize)).sum(),
+    };
 
     // 4. 4D interleaved RoPE tables + zero timestep embedding (deterministic CPU rebuild < 1 ms).
-    let rope_pos = flux3_rope_tables(rows, cols, pos_seq, &ref_grids, &cfg)?;
+    let ref_specs: Vec<(u32, u32, u32, u32)> = ref_grids.iter().map(|&(r, c)| (r, c, 0, 0)).collect();
+    let rope_pos = flux3_rope_tables_with_compressed_refs(
+        rows,
+        cols,
+        pos_seq,
+        &ref_specs,
+        ref_compressed_coords.as_deref(),
+        &cfg,
+    )?;
     let (cos_pos, sin_pos) = import_rope_pair(req, &rope_pos, DType::F32).await?;
     let neg_rope = match neg_pair.as_ref() {
         Some((_, n_seq)) if *n_seq != pos_seq => {
-            let rope_neg = flux3_rope_tables(rows, cols, *n_seq, &ref_grids, &cfg)?;
+            let rope_neg = flux3_rope_tables_with_compressed_refs(
+                rows,
+                cols,
+                *n_seq,
+                &ref_specs,
+                ref_compressed_coords.as_deref(),
+                &cfg,
+            )?;
             Some(import_rope_pair(req, &rope_neg, DType::F32).await?)
         }
         Some(_) => Some((cos_pos.clone(), sin_pos.clone())),
@@ -568,9 +1499,43 @@ async fn run_klein_entrypoint<'r>(
     };
     let t_zero = req.import(timestep_sinusoidal_host_tensor(0.0, cfg.timestep_channels)?).await?;
 
-    // 5. On-device FP32 denoising strictly through resumable `req.sample_resumable(...)`.
+    // 5. On-device FP32 denoising:
+    //    - When references are present on non-`Exact` profiles (`policy.kv_enabled`), stream
+    //      static `[txt + compressed refs]` K/V per single-block through 3-tier FP8
+    //      `strassen::KvCache` (`cr-612`).
+    //    - On `Exact` (100% unpruned + uncached) or T2I (`total_ref_tokens == 0`), run the
+    //      monolithic resumable `req.sample_resumable(...)` path.
     req.stage(STAGE_DENOISING);
-    let sample_outcome = if cfg.flow_map {
+    let sample_outcome = if policy.kv_enabled
+        && total_ref_tokens > 0
+        && cfg.num_single_blocks > 0
+        && steps_vec.len().saturating_sub(start_step) >= 2
+        && let Some(ref ref_lat) = ref_latents
+    {
+        run_klein_kv_cache_denoise(
+            req,
+            &cfg,
+            init_f32,
+            &pos_embeds,
+            pos_seq,
+            neg_pair.as_ref(),
+            ref_lat,
+            img_tokens,
+            total_ref_tokens,
+            &cos_pos,
+            &sin_pos,
+            neg_rope.as_ref(),
+            &t_zero,
+            &steps_vec,
+            start_step,
+            layout.guidance_scale,
+            latent_blend.as_ref(),
+            &policy,
+            &attention,
+            true,
+        )
+        .await?
+    } else if cfg.flow_map {
         let txt_in = req
             .reusable()
             .compute(&pos_embeds, |ops, pe| flux3_klein_project_text(ops, &cfg, pe))
@@ -678,6 +1643,7 @@ async fn run_klein_entrypoint<'r>(
                 pos_seq,
                 neg_seq: neg_pair.as_ref().map(|(_, s)| *s),
                 ref_grids,
+                ref_compressed_coords,
                 has_start_latent,
             };
             let mut w = StepCheckpointWriter::new(KLEIN_CHECKPOINT_KIND, next_step, total_steps, meta);
@@ -921,7 +1887,7 @@ mod tests {
 
     use crate::config::{FLUX3_BASE_DEFAULT_STEPS, FLUX3_TURBO_DEFAULT_STEPS};
     use crate::layout::resolve_flux3_klein_size;
-    use crate::model::derive_manifest_from_author_forward;
+    use crate::model::{derive_manifest_from_author_forward, flux3_rope_tables};
 
     fn prepare_klein_reference_rgba(
         rgba: &[u8],
@@ -1739,6 +2705,7 @@ mod tests {
                 pos_seq: 3,
                 neg_seq: None,
                 ref_grids: vec![],
+                ref_compressed_coords: None,
                 has_start_latent: false,
             },
         );
@@ -1782,6 +2749,7 @@ mod tests {
                 pos_seq: 3,
                 neg_seq: Some(2),
                 ref_grids: vec![(2, 1), (2, 1)],
+                ref_compressed_coords: None,
                 has_start_latent: true,
             },
         );
@@ -1879,5 +2847,327 @@ mod tests {
                 .is_err(),
             "upscale must reject outpaint/latent_blend artifacts in checkpoint"
         );
+    }
+
+    #[test]
+    fn flux3_klein_kv_cache_bf16_single_step_parity_and_3tier_cfg_and_flow_map() {
+        use strassen::author::CheckpointWeightStore;
+        use strassen_model::{HostAuthorSession, LocalRunHarness};
+
+        // Policy invariant: `Exact` MUST be 100% unpruned + uncached.
+        let exact = KleinPrefixOptPolicy::for_profile(InferenceProfile::Exact);
+        assert!(!exact.kv_enabled && exact.spatial_prune.is_none());
+        let quality = KleinPrefixOptPolicy::for_profile(InferenceProfile::Quality);
+        assert!(quality.kv_enabled && quality.spatial_prune == Some(SpatialRefPruneConfig::conservative()));
+
+        let make_store = |cfg: &Flux3KleinConfig| -> Arc<CheckpointWeightStore> {
+            let store = Arc::new(CheckpointWeightStore::new());
+            let manifest = derive_manifest_from_author_forward(cfg).unwrap();
+            for (t_idx, w) in manifest.weights.iter().enumerate() {
+                let shape: Vec<usize> = w.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+                let numel: usize = shape.iter().product();
+                let is_norm = w.key.contains(".norm_");
+                let vals: Vec<f32> = (0..numel)
+                    .map(|i| {
+                        if is_norm {
+                            1.0 + (((t_idx * 7 + i * 3) % 11) as f32 - 5.0) * 0.01
+                        } else {
+                            let h = (t_idx as u64 + 1)
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add((i as u64).wrapping_mul(2654435761));
+                            (((h >> 16) % 97) as f32 - 48.0) * 0.008
+                        }
+                    })
+                    .collect();
+                store.insert_bf16("model", w.key.clone(), shape, &vals).unwrap();
+            }
+            store
+        };
+
+        for flow_map in [false, true] {
+            let cfg = Flux3KleinConfig {
+                dim: 16,
+                num_heads: 2,
+                head_dim: 8,
+                mlp_ratio: 2.0,
+                in_channels: 8,
+                cond_in_channels: 8,
+                out_channels: 8,
+                joint_attention_dim: 16,
+                timestep_channels: 16,
+                num_mode_blocks: 1,
+                num_single_blocks: 2,
+                eps: 1e-6,
+                rope_theta: 10_000.0,
+                axes_dims_rope: [2, 2, 2, 2],
+                flow_map,
+            };
+            let store = make_store(&cfg);
+            let mut host = HostAuthorSession::open_cpu(
+                strassen::engine::Engine::cpu(strassen::SmArch::Sm89),
+                store,
+            )
+            .unwrap()
+            .with_default_slot("model");
+
+            let (rows, cols, pos_seq, neg_seq_eq, neg_seq_diff) = (2u32, 2u32, 3usize, 3usize, 2usize);
+            let img_tokens = 4usize;
+            let ref_grids = vec![(2u32, 2u32)]; // 4 ref tokens
+            let ref_specs = vec![(2u32, 2u32, 0u32, 0u32)];
+            let rope_pos = flux3_rope_tables_with_compressed_refs(rows, cols, pos_seq, &ref_specs, None, &cfg).unwrap();
+            let rope_neg_diff = flux3_rope_tables_with_compressed_refs(rows, cols, neg_seq_diff, &ref_specs, None, &cfg).unwrap();
+
+            let x_vals: Vec<f32> = (0..img_tokens * 8).map(|i| ((i % 13) as f32 - 6.0) * 0.15).collect();
+            let pos_vals: Vec<f32> = (0..pos_seq * 16).map(|i| ((i % 11) as f32 - 5.0) * 0.12).collect();
+            let neg_eq_vals: Vec<f32> = (0..neg_seq_eq * 16).map(|i| ((i % 9) as f32 - 4.0) * 0.10).collect();
+            let neg_diff_vals: Vec<f32> = (0..neg_seq_diff * 16).map(|i| ((i % 7) as f32 - 3.0) * 0.11).collect();
+            let ref_vals: Vec<f32> = (0..4 * 8).map(|i| ((i % 15) as f32 - 7.0) * 0.14).collect();
+
+            // 1. Single-step BF16 Capture -> Reuse parity vs uncached full-sequence forward!
+            let (uncached_v, reused_v) = {
+                let mut harness = LocalRunHarness::new();
+                let mut env = harness.env();
+                let (cfg_c, rp_c) = (cfg.clone(), rope_pos.clone());
+                let (xv, pv, nev, rv) = (x_vals.clone(), pos_vals.clone(), neg_eq_vals.clone(), ref_vals.clone());
+                host.run_request(&mut env, 1, move |req| {
+                    Box::pin(async move {
+                        let attn = DenseAttention::default();
+                        let x_dev = req.import(HostTensor::from_f32_as(&xv, [img_tokens, 8], DType::Bf16)?).await?;
+                        let pos_dev = req.import(HostTensor::from_f32_as(&pv, [pos_seq, 16], DType::Bf16)?).await?;
+                        let neg_dev = req.import(HostTensor::from_f32_as(&nev, [neg_seq_eq, 16], DType::Bf16)?).await?;
+                        let ref_dev = req.import(HostTensor::from_f32_as(&rv, [4, 8], DType::Bf16)?).await?;
+                        let (cp, sp) = import_rope_pair(req, &rp_c, DType::F32).await?;
+                        let ci = req.compute(&cp, |ops, c| ops.slice(c, 0, 0, img_tokens)).await?;
+                        let si = req.compute(&sp, |ops, s| ops.slice(s, 0, 0, img_tokens)).await?;
+                        let tz = req.import(timestep_sinusoidal_host_tensor(0.0, 16)?).await?;
+                        let ts = req.import(timestep_sinusoidal_host_tensor(0.8, 16)?).await?;
+                        let tt = cfg_c.flow_map.then(|| timestep_sinusoidal_host_tensor(0.5, 16)).transpose()?;
+                        let tt_dev = match tt { Some(h) => Some(req.import(h).await?), None => None };
+
+                        if cfg_c.flow_map {
+                            // Compare uncached `flux3_klein_forward_preprojected` vs per-block Capture -> Reuse!
+                            let txt_in = req.compute(&pos_dev, |ops, pe| flux3_klein_project_text(ops, &cfg_c, pe)).await?;
+                            let uncached = req
+                                .compute(
+                                    &((&x_dev, &txt_in, &ts, &tz), (&cp, &sp, tt_dev.as_ref(), Some(&ref_dev))),
+                                    |ops, ((x, ti, t_s, t_z), (c, s, t_t, rl))| {
+                                        flux3_klein_forward_preprojected(ops, &cfg_c, x, ti, t_s, t_z, c, s, t_t, rl, &attn)
+                                    },
+                                )
+                                .await?;
+                            let cond_outs = req
+                                .compute_many(
+                                    &((&tz, tt_dev.as_ref(), &txt_in), (&cp, &sp, &ref_dev)),
+                                    |ops, ((t_z, t_t, ti), (c, s, rl))| {
+                                        let ri = Some((rl, ops.slice(c, 0, img_tokens + pos_seq, 4)?, ops.slice(s, 0, img_tokens + pos_seq, 4)?));
+                                        flux3_klein_conditions_forward_preprojected(
+                                            ops, &cfg_c, t_z, t_t, ti, ops.slice(c, 0, img_tokens, pos_seq)?,
+                                            ops.slice(s, 0, img_tokens, pos_seq)?, ri, &attn,
+                                        )
+                                    },
+                                )
+                                .await?;
+                            let mut pro = req
+                                .compute_many(&((&x_dev, &ts, tt_dev.as_ref()), (&ci, &si)), |ops, ((x, t_s, t_t), (c, s))| {
+                                    flux3_klein_step_image_prologue(ops, &cfg_c, x, t_s, t_t, c, s, &attn)
+                                })
+                                .await?;
+                            let mod_final = pro.pop().unwrap();
+                            let smi = pro.pop().unwrap();
+                            let img_h = pro.pop().unwrap();
+                            let mut kv = req.create_kv_cache(KvCacheConfig::new(cfg_c.num_single_blocks))?;
+                            let _ = run_klein_single_branch_blocks(
+                                req, &cfg_c, &img_h, Some(&cond_outs[0]), Some(&cond_outs[2]), &smi,
+                                Some(&cond_outs[1]), Some(&cond_outs[3]), &cp, &sp, &ci, &si,
+                                img_tokens, pos_seq, 4, true, true, &mut kv, &attn,
+                            )
+                            .await?;
+                            let reused_h = run_klein_single_branch_blocks(
+                                req, &cfg_c, &img_h, None, None, &smi, None, None, &cp, &sp, &ci, &si,
+                                img_tokens, pos_seq, 4, false, false, &mut kv, &attn,
+                            )
+                            .await?;
+                            let reused = req
+                                .compute(&(&reused_h, &mod_final), |ops, (ih, mf)| {
+                                    flux3_klein_project_head(ops, &cfg_c, ih, mf, img_tokens, 1)
+                                })
+                                .await?;
+                            Ok((req.readback(&uncached).await?.to_f32()?, req.readback(&reused).await?.to_f32()?))
+                        } else {
+                            // Compare uncached batched `B=2` CFG `flux3_klein_cached_step_forward` vs BF16 KvCache reuse!
+                            let pos_c = req
+                                .compute_many(&(&tz, &pos_dev, &cp, &sp, &ref_dev), |ops, (t_z, pe, c, s, rl)| {
+                                    let ri = Some((rl, ops.slice(c, 0, img_tokens + pos_seq, 4)?, ops.slice(s, 0, img_tokens + pos_seq, 4)?));
+                                    flux3_klein_conditions_forward(
+                                        ops, &cfg_c, t_z, pe, ops.slice(c, 0, img_tokens, pos_seq)?,
+                                        ops.slice(s, 0, img_tokens, pos_seq)?, ri, &attn,
+                                    )
+                                })
+                                .await?;
+                            let neg_c = req
+                                .compute_many(&(&tz, &neg_dev, &cp, &sp), |ops, (t_z, ne, c, s)| {
+                                    flux3_klein_conditions_forward(
+                                        ops, &cfg_c, t_z, ne, ops.slice(c, 0, img_tokens, neg_seq_eq)?,
+                                        ops.slice(s, 0, img_tokens, neg_seq_eq)?, None, &attn,
+                                    )
+                                })
+                                .await?;
+                            let uncached = req
+                                .compute(
+                                    &(
+                                        (&x_dev, &ts, &pos_c[0], &pos_c[1]),
+                                        (&cp, &sp, (&pos_c[2], &pos_c[3])),
+                                        (&neg_c[0], &neg_c[1]),
+                                    ),
+                                    |ops, ((x, t_s, ph, pm), (c, s, rc), (nh, nm))| {
+                                        flux3_klein_cached_step_forward(
+                                            ops, &cfg_c, x, t_s, ph, pm, c, s, Some(rc),
+                                            Some((nh, nm, c, s, 4.0)), &attn,
+                                        )
+                                    },
+                                )
+                                .await?;
+
+                            let mut pro = req
+                                .compute_many(&((&x_dev, &ts), (&ci, &si)), |ops, ((x, t_s), (c, s))| {
+                                    flux3_klein_step_image_prologue(ops, &cfg_c, x, t_s, None, c, s, &attn)
+                                })
+                                .await?;
+                            let mod_final = pro.pop().unwrap();
+                            let smi = pro.pop().unwrap();
+                            let img_h = pro.pop().unwrap();
+                            let mut kv = req.create_kv_cache(KvCacheConfig::new(cfg_c.num_single_blocks))?;
+                            let mut joint2 = req
+                                .compute(&((&img_h, &pos_c[0], &pos_c[2]), &neg_c[0]), |ops, ((ih, pt, rh), nt)| {
+                                    let cj = ops.concat(&[ih, pt, rh], 0)?;
+                                    let uj = ops.concat(&[ih, nt, rh], 0)?;
+                                    ops.concat(&[cj, uj], 0)
+                                })
+                                .await?;
+                            for l in 0..cfg_c.num_single_blocks {
+                                let mut outs = req
+                                    .compute_many(
+                                        &((&joint2, &smi, &pos_c[1]), (Some(&pos_c[3]), Some(&neg_c[1]), &cp, &sp)),
+                                        |ops, ((j2, m_i, m_t), (m_r, m_n, c, s))| {
+                                            flux3_klein_single_block_capture(
+                                                ops, &cfg_c, l, j2, m_i, m_t, m_r, m_n, c, s,
+                                                img_tokens, pos_seq, 4, true, &attn,
+                                            )
+                                        },
+                                    )
+                                    .await?;
+                                let vp = outs.pop().unwrap();
+                                let kp = outs.pop().unwrap();
+                                joint2 = outs.pop().unwrap();
+                                kv.write_layer(l, &kp, &vp)?;
+                            }
+                            let mut h2 = req.compute(&img_h, |ops, ih| ops.concat(&[ih, ih], 0)).await?;
+                            for l in 0..cfg_c.num_single_blocks {
+                                let (kp, vp) = kv.read_layer(l)?;
+                                h2 = req
+                                    .compute(&((&h2, &smi), (&ci, &si), (&kp, &vp)), |ops, ((x, m_i), (c, s), (k, v))| {
+                                        flux3_klein_single_block_reuse(ops, &cfg_c, l, x, m_i, c, s, (k, v), 2, &attn)
+                                    })
+                                    .await?;
+                            }
+                            let reused = req
+                                .compute(&(&h2, &mod_final), |ops, (b_img, mf)| {
+                                    let bv = flux3_klein_project_head(ops, &cfg_c, b_img, mf, img_tokens, 2)?;
+                                    let c32 = ops.cast(ops.slice(bv, 0, 0, img_tokens)?, DType::F32)?;
+                                    let u32 = ops.cast(ops.slice(bv, 0, img_tokens, img_tokens)?, DType::F32)?;
+                                    ops.add(u32, ops.scale(ops.subtract(c32, u32)?, 4.0)?)
+                                })
+                                .await?;
+                            Ok((req.readback(&uncached).await?.to_f32()?, req.readback(&reused).await?.to_f32()?))
+                        }
+                    })
+                })
+                .unwrap()
+            };
+            let max_diff = uncached_v
+                .iter()
+                .zip(reused_v.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 2e-3,
+                "FLUX.3 Klein (flow_map={flow_map}) BF16 KvCache reuse must match uncached full-seq (max_diff={max_diff})"
+            );
+
+            // 2. Multi-step 3-tier (`ForceVram`, `ForceHost`, `ForceDisk` encrypted) bit-identical
+            //    execution covering `flow_map=true`, batched CFG (`pos_seq == neg_seq`), and dual-cache
+            //    CFG (`pos_seq != neg_seq`)!
+            let sampler = Sampler::new(
+                SamplerKind::Euler,
+                Grid::flow_match_shifted(4, FLUX3_ALPHA).unwrap(),
+                PredictionKind::Velocity,
+            )
+            .unwrap();
+            let steps_vec: Vec<StepInfo> = sampler.steps().collect();
+            let work_dir = tempfile::tempdir().unwrap();
+            let run_tier = |host: &mut HostAuthorSession, tier: KvResidencyPolicy, encrypt: bool, use_diff_neg: bool| -> Vec<f32> {
+                let mut harness = LocalRunHarness::new();
+                let mut env = harness.env().with_work_dir(work_dir.path());
+                let (cfg_c, rp_c, rn_c, sv_c) = (cfg.clone(), rope_pos.clone(), rope_neg_diff.clone(), steps_vec.clone());
+                let (xv, pv, rv) = (x_vals.clone(), pos_vals.clone(), ref_vals.clone());
+                let nv = if use_diff_neg { neg_diff_vals.clone() } else { neg_eq_vals.clone() };
+                let n_seq = if use_diff_neg { neg_seq_diff } else { neg_seq_eq };
+                host.run_request(&mut env, 4, move |req| {
+                    Box::pin(async move {
+                        let attn = DenseAttention::default();
+                        let cur = req.import(HostTensor::from_f32(&xv, [img_tokens, 8])?).await?;
+                        let pos_dev = req.import(HostTensor::from_f32_as(&pv, [pos_seq, 16], DType::Bf16)?).await?;
+                        let neg_pair = (!cfg_c.flow_map)
+                            .then_some((req.import(HostTensor::from_f32_as(&nv, [n_seq, 16], DType::Bf16)?).await?, n_seq));
+                        let ref_dev = req.import(HostTensor::from_f32_as(&rv, [4, 8], DType::Bf16)?).await?;
+                        let (cp, sp) = import_rope_pair(req, &rp_c, DType::F32).await?;
+                        let neg_rope = if !cfg_c.flow_map {
+                            if use_diff_neg {
+                                Some(import_rope_pair(req, &rn_c, DType::F32).await?)
+                            } else {
+                                Some((cp.clone(), sp.clone()))
+                            }
+                        } else {
+                            None
+                        };
+                        let tz = req.import(timestep_sinusoidal_host_tensor(0.0, 16)?).await?;
+                        let pol = KleinPrefixOptPolicy {
+                            kv_enabled: true,
+                            kv_storage_dtype: KvStorageDType::Fp8E4m3,
+                            kv_policy: tier,
+                            kv_encrypt_disk: encrypt,
+                            flow_map_refresh: true,
+                            spatial_prune: None,
+                        };
+                        let SampleOutcome::Completed(fin) = run_klein_kv_cache_denoise(
+                            req, &cfg_c, cur, &pos_dev, pos_seq, neg_pair.as_ref(), &ref_dev,
+                            img_tokens, 4, &cp, &sp, neg_rope.as_ref(), &tz, &sv_c, 0,
+                            4.0, None, &pol, &attn, false,
+                        )
+                        .await?
+                        else {
+                            panic!("unexpected pause");
+                        };
+                        req.readback(&fin).await?.to_f32()
+                    })
+                })
+                .unwrap()
+            };
+            let vram = run_tier(&mut host, KvResidencyPolicy::ForceVram, false, false);
+            let host_t = run_tier(&mut host, KvResidencyPolicy::ForceHost, false, false);
+            let disk = run_tier(&mut host, KvResidencyPolicy::ForceDisk, true, false);
+            assert_eq!(vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), host_t.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            assert_eq!(vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), disk.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            if !flow_map {
+                let dual_vram = run_tier(&mut host, KvResidencyPolicy::ForceVram, false, true);
+                let dual_host = run_tier(&mut host, KvResidencyPolicy::ForceHost, false, true);
+                assert_eq!(
+                    dual_vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    dual_host.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "dual-cache CFG (pos_seq != neg_seq) must match bit-for-bit across tiers"
+                );
+            }
+            let _ = ref_grids;
+        }
     }
 }

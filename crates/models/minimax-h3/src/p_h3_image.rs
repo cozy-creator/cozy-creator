@@ -16,7 +16,7 @@ use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
-use crate::image_h3::build_h3_packed_image_layout;
+use crate::image_h3::build_h3_packed_image_layout_with_compressed_refs;
 use crate::pdd::AdalnTableLayout;
 use crate::ref2va::GaussianRng;
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
@@ -533,11 +533,30 @@ pub fn build_ph3_image_packed_layout_with_offsets(
     target_latent_h: u32,
     target_latent_w: u32,
 ) -> Result<PH3ImagePackedLayout> {
-    let core = build_h3_packed_image_layout(
+    build_ph3_image_packed_layout_with_compressed_refs(
+        text_tags,
+        ref_specs,
+        None,
+        target_latent_h,
+        target_latent_w,
+    )
+}
+
+/// Build P-H3-Image packed layout supporting optional per-reference spatially compressed `(y, x)`
+/// coordinates from `strassen::diffusion::spatial_prune` (`cr-612`).
+pub fn build_ph3_image_packed_layout_with_compressed_refs(
+    text_tags: &[u8],
+    ref_specs: &[(u32, u32, Option<(u32, u32)>)],
+    ref_compressed_coords: Option<&[CompressedRefCoords]>,
+    target_latent_h: u32,
+    target_latent_w: u32,
+) -> Result<PH3ImagePackedLayout> {
+    let core = crate::image_h3::build_h3_packed_image_layout_with_compressed_refs(
         "p-h3-image",
         text_tags,
         H3_AUDIO_TAG,
         ref_specs,
+        ref_compressed_coords,
         PH3_IMAGE_MAX_PICTURES,
         (PH3_IMAGE_PATCH_SIZE[1], PH3_IMAGE_PATCH_SIZE[2]),
         target_latent_h,
