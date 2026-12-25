@@ -8,13 +8,14 @@ As an ordinary user of the machine, whose Calcifer it stops and starts. It rents
   2. an answer of 400 tokens, Calcifer killed at half of it: what the run kept of what was read, and what the next answer in that conversation knows of it (rc, records)
   3. another program holds the project's records, before a run begins and in the middle of an answer (rc, records)
   4. another program writes to them whenever it can: from each answer's last word to its end, and a stop just after the last word; then a new run after a kill, the file still held (rc, records)
-Without `--parts`, only 1 and 4: what decides whether #5660 goes in.
+  5. two runs at the same time, each with seven files of 32 MB, three times, with short answers of the model beside them; one alone before (rc, records)
+Without `--parts`, only 1, 4 and 5: what decides whether #5660 goes in.
 Every number goes to <results>/card.jsonl, the tables to <results>/card.md."""
-import argparse, http.client, json, os, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
+import argparse, array, hashlib, http.client, json, os, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
 from pathlib import Path
 from urllib.parse import urlparse
 
-a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc records records rc"); a.add_argument("--parts", default="speed beside", help="also: held cut"); a.add_argument("--kinds", default="plain")
+a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc records records rc"); a.add_argument("--parts", default="speed beside large", help="also: held cut"); a.add_argument("--kinds", default="plain")
 a.add_argument("--tool", default="_/qwen3.5/write"); a.add_argument("--model", default="qwen/qwen3.5-9b@0.2.2"); a.add_argument("--stand-in", action="store_true", help="no card: a tool that says words, to try this script")
 A = a.parse_args(); ROUNDS = A.rounds.replace(",", " ").split(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []; FUSE = os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount"));
 def say(*x): print(f"{time.time() - T0:7.1f}", *x, flush=True)
@@ -180,6 +181,35 @@ def beside(b):
         if p.enc: continue
         [x.join() for x in others]; late = time.time() + (60 if b == "records" else 20); ends = [p.settled(x["run"], max(0, late - time.time())) if x["run"] else ("not sent", None) for x in [cut, *more]]; v = {"build": b, "kind": kind, "how": "seven runs of the project cut by that kill", "ended": ends}; BESIDE.append(v); keep("beside", **v); say(v)
         if b == "records": check(f"{b}, {kind}: each run that the kill cut ends, none refused its project", all(x in ("completed", "failed", "canceled", "not sent") and "scope" not in str(why) and "private" not in str(why) for x, why in ends), v)
+LARGE = []
+def large(b):
+    build(b); say(f"== {b}, two runs with large outputs that end together"); p = project(b, "plain"); d = OUT / "big"; fresh = not d.exists(); d.mkdir(exist_ok=True); p.run(short(), 60)
+    if fresh:
+        shutil.copy(Path(__file__).parent / "big.wasm", d / "module.wasm")
+        (d / "cozy.toml").write_text('[package]\nname = "journeys/big"\nversion = "0.1.0"\nsummary = "Answers with seven files of 32 MB"\n\n[[functions]]\nname = "big"\naccelerator = false\n[functions.request]\nfields = [{ name = "input", type = "str", wire = "required" }]\n[functions.result]\nfields = [' + ", ".join('{ name = "f%d", type = { asset = "video" } }' % i for i in range(7)) + "]\n")
+        must(cozy("package", "build", d, "--json"), "cozy package build"); shutil.copy(d / "manifest.json", d / "interface.json")
+    def one(n, into):
+        t = time.time(); q = subprocess.Popen([COZY, "run", f"{d}/module.wasm/big", f"input={n}", "--json"], cwd=p.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); late = threading.Timer(120, q.kill); late.start(); rid, end, at = None, {}, None
+        for l in q.stdout:
+            try: r = json.loads(l).get("run")
+            except (ValueError, AttributeError): continue
+            if isinstance(r, dict):
+                rid = rid or r.get("id")
+                if r.get("status") in ("completed", "failed", "canceled") and not at: end, at = r, time.time()
+        q.wait(); late.cancel(); into.append({"n": n, "run": rid, "status": end.get("status"), "reason": end.get("reason"), "asked": t, "at": at or time.time(), "took_s": round((at or time.time()) - t, 2), "stderr": q.stderr.read()[-300:]})
+    def whole(v):
+        """Its seven files as they come out of the project are those it made."""
+        to = OUT / "files"; shutil.rmtree(to, ignore_errors=True); o = cozy("run", "show", v["run"], "-o", to, "--json", cwd=p.dir); at = v["n"] << 32; size = 1 << 22
+        want = {hashlib.sha256(array.array("Q", range(at + i * size, at + (i + 1) * size)).tobytes()).hexdigest() for i in range(7)}; got = {hashlib.sha256(f.read_bytes()).hexdigest() for f in to.rglob("*") if f.is_file()}; shutil.rmtree(to, ignore_errors=True); return want <= got or f"{len(want & got)} of 7: {o.stderr[-300:]}"
+    first = (1 + sorted({"rc", "records"}).index(b)) * 100; alone, runs = [], []; one(first, alone); keep("large", build=b, how="alone", **alone[0]); say(alone[0]); beside, gaps = [], []
+    for turn in range(3):
+        two = []; both = [threading.Thread(target=one, args=(first + 1 + turn * 2 + i, two)) for i in range(2)]; [x.start() for x in both]
+        while any(x.is_alive() for x in both): r = p.run(short(), 60, bound=60); beside.append((r["status"], r["first"] and round(r["first"], 2), r["tail"] and round(r["tail"], 2)))
+        [x.join() for x in both]; runs += two; gaps.append(round(abs(two[0]["at"] - two[1]["at"]), 2)); [keep("large", build=b, how="two at once", **x) for x in two]
+    idle = [p.run(short(), 60, bound=60) for _ in range(3)]
+    v = {"build": b, "alone_s": alone[0]["took_s"], "two_at_once_s": [x["took_s"] for x in runs], "between_their_ends_s": gaps, "statuses": [x["status"] for x in runs], "files_whole": [whole(x) for x in alone + runs], "short_answers_beside": "status, s to the first word, s from the last word to the end", "beside": beside, "with_nothing_beside": [(r["status"], r["first"] and round(r["first"], 2), r["tail"] and round(r["tail"], 2)) for r in idle]}; LARGE.append(v); keep("large", **v); say(v)
+    check(f"{b}: two runs with large outputs that end together complete, their files whole", all(x["status"] == "completed" for x in alone + runs) and all(x is True for x in v["files_whole"]), (v, [x["reason"] or x["stderr"] for x in runs]))
+    check(f"{b}: the answers beside them complete", all(x[0] == "completed" for x in beside), beside)
 def table(rows, head): return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(map(str, r)) + " |" for r in rows)])
 def told():
     md = ["The RC, #5660 (`records`) and cl-1541 on it (`apart`, where it's there), medians; each turn on its own line.\n"]; rows = []
@@ -188,7 +218,7 @@ def told():
             of = lambda path, k: [x[k] for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, path) and x.get(k)]; mid = lambda v: round(statistics.median(v), 1) if v else "none"; m = [x for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, "memory")]
             rows.append([turn, b, kind, mid(of("short", "first_ms")), mid(of("400 tokens", "tok_s")), mid(of("1,500 tokens", "tok_s")), mid([max(of(x, "longest_ms")) for x in ("400 tokens", "1,500 tokens") if of(x, "longest_ms")]), m and m[0]["gpu_mib"], m and m[0]["ram_mib"]])
     md += [table(rows, ["Turn", "Build", "Project", "First word, ms", "Tokens/s, 400", "Tokens/s, 1,500", "Longest pause, ms", "Card, MiB", "Memory, MiB"]), "", table([[v["build"], v["kind"], v["read"], v["kept"], v["status"], v["reason"], v.get("next")] for v in CUT], ["Cut at its half", "Project", "Characters read", "Kept", "Status", "Reason", "Asked for its first sentence"]), ""]
-    md += [table([[v["build"], v["kind"], v["how"], v["other_program"], v.get("told", ""), v.get("first_after_release_s", ""), v.get("longest_ms", ""), v["status"]] for v in HELD], ["Held", "Project", "How", "The other program", "What the reader was told", "First word after release, s", "Longest pause, ms", "Status"]), "", *(json.dumps(v) for v in BESIDE), "", "Failed: " + ("; ".join(BAD) or "nothing")]
+    md += [table([[v["build"], v["kind"], v["how"], v["other_program"], v.get("told", ""), v.get("first_after_release_s", ""), v.get("longest_ms", ""), v["status"]] for v in HELD], ["Held", "Project", "How", "The other program", "What the reader was told", "First word after release, s", "Longest pause, ms", "Status"]), "", *(json.dumps(v) for v in BESIDE + LARGE), "", "Failed: " + ("; ".join(BAD) or "nothing")]
     (OUT / "card.md").write_text("\n".join(md) + "\n"); print("\n".join(md), flush=True)
 def main():
     need = sorted({*ROUNDS, "rc", "records"}); lacks = [b for b in need if not (BINS / b).is_file()]
@@ -204,7 +234,7 @@ def main():
         for b in need if not A.stand_in else ():
             build(b); r = project(b, "plain").run(short(), 60, bound=1500); check(f"{b}: the model is there and answers", r["status"] == "completed", r); project(b, "plain").run(long(), 400); say(f"{b}: its first answer took {r['took']:.0f} s, with whatever had to be downloaded")
         if BAD: raise SystemExit("so nothing was measured")
-        t = time.time(); parts = A.parts.split(); [speed(b, i) for i, b in enumerate(ROUNDS, 1) if "speed" in parts]; [f(b) for f in (beside, held, cut) if f.__name__ in parts for b in ("rc", "records")]
+        t = time.time(); parts = A.parts.split(); [speed(b, i) for i, b in enumerate(ROUNDS, 1) if "speed" in parts]; [f(b) for f in (large, beside, held, cut) if f.__name__ in parts for b in ("rc", "records")]
     except BaseException as error: BAD.append(f"it ended early: {type(error).__name__} {str(error)[:300]}"); raise
     finally:
         for (kind, n), l in WORDS.items(): say(f"question {n}, {kind}: {len({x for _, x in l})} different answers in {len(l)} turns", [(b, len(x), hex(hash(x) & 0xffff)) for b, x in l])
