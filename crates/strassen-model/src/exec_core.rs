@@ -139,11 +139,11 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
         | AuthorError::Exec(ExecError::Cancelled)
         | AuthorError::Strassen(strassen::Error::Cancelled) => ModelError::Cancelled,
         AuthorError::Paused {
-            checkpoint_path,
+            state,
             next_step,
             total_steps,
         } => ModelError::Paused {
-            checkpoint_path,
+            state,
             next_step,
             total_steps,
         },

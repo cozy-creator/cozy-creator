@@ -1139,6 +1139,8 @@ impl Service {
                         "waiting for an earlier process to let go of the GPUs".to_owned()
                     } else if cpu_full {
                         self.cpu_wait(&scope, &record, &holders)
+                    } else if self.submitted_gpu_jobs.lock().unwrap().get(&key).is_some_and(|sent| pool.scheduler().waits_for_ram(sent.job)) {
+                        "waiting for free RAM".to_owned()
                     } else if invocation.degree > 0 {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
                         sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned())

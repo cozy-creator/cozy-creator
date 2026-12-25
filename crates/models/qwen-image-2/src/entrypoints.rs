@@ -1622,8 +1622,6 @@ mod tests {
         )
         .unwrap();
         let sigmas = [1.0_f64, 0.75, 0.5, 0.25, 0.0];
-        let tmp = tempfile::tempdir().unwrap();
-        let ckpt_path = tmp.path().join("qwen2_step.bin");
 
         let run_segment = |host: &mut HostAuthorSession,
                            turbo: bool,
@@ -1636,7 +1634,6 @@ mod tests {
                 harness.yield_gate = Some(Arc::clone(&gate));
             }
             let meta = InvokeMeta {
-                pause_checkpoint_path: Some(ckpt_path.clone()),
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
             };
@@ -1760,10 +1757,10 @@ mod tests {
             match res {
                 Ok(v) => Ok(v),
                 Err(ModelError::Paused {
-                    checkpoint_path: Some(p),
+                    state: Some(state),
                     next_step,
                     total_steps,
-                }) => Err((next_step, total_steps, std::fs::read(p).unwrap())),
+                }) => Err((next_step, total_steps, state.bytes().to_vec())),
                 Err(other) => panic!("unexpected error: {other:?}"),
             }
         };
