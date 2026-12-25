@@ -1,5 +1,5 @@
 """cl-1535: what does a read of an encrypted folder's file say of a block that was only partly written, and what of one that the disk under it can't read?"""
-import errno, mmap
+import errno, fcntl, mmap
 from lib import *
 B = 4096; projects = T / "projects"; projects.mkdir(exist_ok=True); image = T / "disk.ext4"
 def sh(c, **k): r = subprocess.run(c, shell=True, text=True, capture_output=True, **k); say("$", c[:160], "->", r.returncode, (r.stdout + r.stderr).strip()[-300:]); return r.stdout.strip()
@@ -14,7 +14,9 @@ def said(block, direct):
     fd = os.open(f, os.O_RDONLY)
     try:
         if direct:
-            other = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_DIRECT); os.close(fd); fd = other
+            try: os.close(os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_DIRECT)); say("  opened with O_DIRECT")
+            except OSError as e: say("  opening with O_DIRECT:", errno.errorcode[e.errno])
+            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_DIRECT)
         to = mmap.mmap(-1, B)
         try: n = os.preadv(fd, [to], block * B); return "whole" if to[:n] == what[block * B:][:B] else f"{n} other bytes"
         except OSError as e: return errno.errorcode[e.errno]
