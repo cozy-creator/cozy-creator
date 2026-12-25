@@ -9369,7 +9369,9 @@ fn write_plugin_spool_outputs(
 ) -> io::Result<(ResultRef, Vec<Output>)> {
     match out {
         AppOutputs::NamedImages { images, document, .. } => {
-            validate_spool_dir(&invoke.spool)?;
+            if !invoke.spool.as_os_str().is_empty() {
+                validate_spool_dir(&invoke.spool)?;
+            }
             let total = images.iter().fold(0u64, |sum, (_, image)| {
                 sum.saturating_add(image.bytes.len() as u64)
             });
@@ -9386,7 +9388,7 @@ fn write_plugin_spool_outputs(
                 let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
                 let media_type = image.artifact.format.media_type();
                 let size = image.bytes.len() as u64;
-                write_spool_file_checked(&invoke.spool.join(format!("image-{idx}")), &image.bytes)?;
+                let inline_bytes_b64 = emit_output_bytes(&invoke.spool, &format!("image-{idx}"), &image.bytes)?;
                 doc[name.as_str()] = json!({
                     "asset_ref": asset_ref, "kind": "image", "media_type": media_type,
                     "width": image.artifact.width, "height": image.artifact.height,
@@ -9395,14 +9397,12 @@ fn write_plugin_spool_outputs(
                 outputs.push(Output {
                     output_id: name.clone(), asset_ref, kind: "image".into(),
                     media_type: media_type.into(), size_bytes: Some(size),
+                    inline_bytes_b64, blob_id: String::new(),
                 });
             }
             let bytes = serde_json::to_vec(&doc)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &bytes)?;
-            Ok((ResultRef {
-                digest: format!("sha256:{}", hex_digest(&bytes)), length: bytes.len() as u64,
-            }, outputs))
+            Ok((emit_result_doc(&invoke.spool, &bytes)?, outputs))
         }
         AppOutputs::SingleImage {
             bytes,
