@@ -938,7 +938,56 @@ fn starts_with_base_audio_header(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use cozy_model_catalog::models::minimax_h3::GenerateInput;
+    use cozy_plugin_spec::ModelInputs as _;
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::plugin_video_req::{MinimaxH3PreparedRequest, prepare_generate_request};
+
+    fn told(request: Value) -> String {
+        let input = GenerateInput::from_wire_value(request).expect("parse GenerateInput");
+        match prepare_generate_request(&input, (None, None)).expect("prepare generate") {
+            MinimaxH3PreparedRequest::Standard(req) => req.effective_prompt,
+            _ => panic!("expected a standard request"),
+        }
+    }
+
+    /// The same words with other line breaks are another conditioning, so whole texts are compared.
+    #[test]
+    fn h3_is_told_these_texts_to_the_byte() {
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/prompt_texts.json")).unwrap();
+        let mut differ = Vec::new();
+        for case in &cases {
+            let lines: Vec<&str> = case["told"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+            let (told, expected) = (told(case["request"].clone()), lines.join("\n"));
+            if told != expected {
+                differ.push(format!("{}\n  expected {expected:?}\n  told     {told:?}", case["name"]));
+            }
+        }
+        assert!(differ.is_empty(), "{} of {} differ:\n{}", differ.len(), cases.len(), differ.join("\n"));
+    }
+
+    #[test]
+    fn a_first_line_that_only_resembles_the_alignment_line_stays() {
+        let line = "How the reference pictures align with the target video \u{2014} Picture 1 (from Shot 1) \
+                    aligns with the 0.00-second mark of the target video. She stands up at the \
+                    5.00-second mark of the target video.";
+        assert_eq!(
+            told(json!({ "prompt": { "text": line }, "first_frame": "first_img" })),
+            format!("{I2VA_ALIGNMENT_INSTRUCTION}\n\nintegrated_multimodal_description: {line}\n\nnon_diegetic_music: N/A")
+        );
+        let hint = "For the target video, at 1.5 seconds into the target video, <Picture 1> (from [Shot 1]) \
+                    is only a hint; <Picture 2> (from [Shot 2]) is fully referenced.";
+        for line in [line, hint] {
+            let text = format!("{line}\nA street.");
+            assert_eq!(normalize_prompt_headers(&text), text);
+        }
+        // The one H3's own form writes is replaced, not doubled.
+        let own = keyframe_alignment_instruction(true, true, 2, 10.0).unwrap();
+        assert_eq!(normalize_prompt_headers(&format!("{own}\n\nA street.")), "A street.");
+    }
 
     #[test]
     fn edit_image_emits_base_image_definition_and_partially_preserved_retention() {
