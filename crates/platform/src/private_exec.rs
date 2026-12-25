@@ -11,21 +11,9 @@ pub fn disable_project_parent_dumps() -> Result<()> {
     imp::parent_cores()
 }
 
-/// Prepare an ordinary managed process. No sandbox claim: unrelated inherited descriptors do not
-/// survive exec, and Cozy does not request process cores. Working directory and project
-/// HOME/cache/temp/stdio are set by the caller's owned-storage adapter.
-pub fn prepare_managed_child(command: &mut Command) -> Result<()> {
-    imp::prepare(command)
-}
-
-/// This process writes no core, and stays dumpable (cl-984): its /proc and descriptors open to the same user.
+/// This process writes no core, nor does what it starts, and it stays dumpable (cl-984): its /proc and descriptors open to the same user.
 pub fn limit_own_cores() -> Result<()> {
     imp::own_cores()
-}
-
-/// A managed child that never writes a core: an encrypted project's executor, whose memory holds its data.
-pub fn limit_cores(command: &mut Command) -> Result<()> {
-    imp::limit_cores(command)
 }
 
 /// Prevents the spawned child (and any process it execs) from gaining new privileges via
@@ -47,7 +35,7 @@ mod imp {
 
     /// Neither a core file nor, on Linux, a crash handler: 1 is the one value at which the kernel starts none. An inherited hard limit of 0
     /// stays, as only root raises one.
-    fn no_core() -> io::Result<()> {
+    pub(super) fn no_core() -> io::Result<()> {
         let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         // SAFETY: plain syscalls that fill or read `limit`; a child may make them before its exec.
         unsafe {
@@ -73,30 +61,8 @@ mod imp {
         Ok(())
     }
 
-    pub(super) fn prepare(command: &mut Command) -> Result<()> {
-        crate::process::inherit_nothing(command);
-        // SAFETY: callback uses only async-signal-safe native syscalls.
-        unsafe {
-            command.pre_exec(|| {
-                no_core()?;
-                #[cfg(target_os = "linux")]
-                if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        Ok(())
-    }
-
     pub(super) fn own_cores() -> Result<()> {
         Ok(no_core()?)
-    }
-
-    pub(super) fn limit_cores(command: &mut Command) -> Result<()> {
-        // SAFETY: `no_core` makes only plain syscalls.
-        unsafe { command.pre_exec(no_core) };
-        Ok(())
     }
 
     pub(super) fn no_new_privs(command: &mut Command) -> Result<()> {
@@ -178,14 +144,7 @@ mod imp {
     pub(super) fn parent_cores() -> Result<()> {
         Err(unsupported())
     }
-    pub(super) fn prepare(_: &mut Command) -> Result<()> {
-        // A child gets only its stdio handles from std here, and Windows writes no core of it.
-        Ok(())
-    }
     pub(super) fn own_cores() -> Result<()> {
-        Err(unsupported())
-    }
-    pub(super) fn limit_cores(_: &mut Command) -> Result<()> {
         Err(unsupported())
     }
     pub(super) fn no_new_privs(_: &mut Command) -> Result<()> {
@@ -201,25 +160,25 @@ mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
 
-    /// The limit a child starts under, soft and hard, when it's prepared where the hard one is `inherited`.
+    /// The limit left, soft and hard, where the hard one was `inherited`: tried in a child, as it can't be raised again.
     fn left(inherited: u64) -> Vec<String> {
         let mut child = Command::new("cat");
-        // SAFETY: a plain syscall that reads a constant.
+        // SAFETY: plain syscalls; the first reads a constant.
         unsafe {
             child.arg("/proc/self/limits").pre_exec(move || {
                 let limit = libc::rlimit { rlim_cur: inherited, rlim_max: inherited };
-                if libc::setrlimit(libc::RLIMIT_CORE, &limit) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+                if libc::setrlimit(libc::RLIMIT_CORE, &limit) < 0 { return Err(std::io::Error::last_os_error()); }
+                imp::no_core()
             });
         }
-        limit_cores(&mut child).unwrap();
         let said = String::from_utf8(child.output().unwrap().stdout).unwrap();
         let line = said.lines().find_map(|line| line.strip_prefix("Max core file size")).unwrap();
         line.split_whitespace().take(2).map(str::to_owned).collect()
     }
 
-    /// 1 is the one value at which Linux starts no crash handler either. Where only 0 is allowed, the child still starts.
+    /// 1 is the one value at which Linux starts no crash handler either. Where only 0 is allowed, it stays.
     #[test]
-    fn a_child_is_left_a_limit_that_starts_no_crash_handler() {
+    fn the_limit_left_starts_no_crash_handler() {
         assert_eq!(left(4096), ["1", "1"]);
         assert_eq!(left(0), ["0", "0"]);
     }

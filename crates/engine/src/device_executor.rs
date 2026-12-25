@@ -1003,9 +1003,6 @@ impl DeviceExecutor {
             .stdin(Stdio::null())
             .stdout(File::create(config.root.join("stdout.log"))?)
             .stderr(File::create(config.root.join("stderr.log"))?);
-        // Any executor may hold an encrypted project's call (cl-984): none writes a core.
-        #[cfg(unix)]
-        platform::private_exec::limit_cores(&mut command).map_err(io::Error::from)?;
         // Prevent spawned executors from gaining privileges via setuid/setgid or file caps
         // (`PR_SET_NO_NEW_PRIVS` on Linux; `cl-1416` / RB-12).
         platform::private_exec::no_new_privs(&mut command).map_err(io::Error::from)?;
