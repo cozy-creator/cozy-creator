@@ -104,6 +104,7 @@
   align-items: center;
   gap: 4px;
   color: inherit;
+  text-align: left;
 }
 .chat-thoughts > button[aria-expanded="true"] svg {
   transform: rotate(90deg);
@@ -117,6 +118,23 @@
   margin-top: 6px;
   padding-left: 12px;
   border-left: 2px solid var(--line);
+}
+.chat-unseen {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.chat-unseen img {
+  position: static;
+  display: block;
+  width: auto;
+  height: 54px;
+  max-width: 96px;
+  margin-bottom: 3px;
+  border-radius: 6px;
 }
 .chat-call {
   max-width: 82%;
