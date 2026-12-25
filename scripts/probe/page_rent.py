@@ -65,7 +65,7 @@ tool = { label = "Asks" }
 fields = [
   { name = "prompt", type = { prompt = ["image"] }, wire = "required" },
   { name = "messages", type = { list = { name = "Message", fields = [{ name = "role", type = "str" }, { name = "text", type = "str" }] } }, default = [], wire = "optional" },
-  { name = "tools", type = { map = { key = "str", value = "any" } }, default = {}, wire = "optional", hidden = true },
+  { name = "tools", type = { map = { key = "str", value = "any" } }, default = {}, wire = "optional", extra = { hidden = true } },
 ]
 [functions.result]
 fields = [{ name = "text", type = "str" }, { name = "finish_reason", type = "str" }, { name = "items", type = { list = "json" } }]
@@ -97,6 +97,7 @@ class Page:
     def shot(s, name): s.page.wait_for_timeout(350); s.shots += 1; s.page.screenshot(path=str(SHOTS / f"{s.tag}-{s.shots:02}-{name}.png"))
     def click(s, what):
         what.scroll_into_view_if_needed(); at = what.bounding_box(); s.page.mouse.click(at["x"] + at["width"] / 2, at["y"] + at["height"] / 2)
+    def back(s): s.click(s.page.locator("a.iconb[aria-label=Close]")); s.page.locator("a.iconb[aria-label=Close]").wait_for(state="detached"); s.ready()
     def focus(s, box):
         at = s.page.evaluate("(box) => document.querySelector('.canvas-root').canvasInspection.pointFor(box, 'body')", box); s.page.mouse.dblclick(at["x"], at["y"]); s.page.locator("section.focus-viewport").wait_for()
     def choose(s, select, label):
@@ -118,18 +119,23 @@ listed = lambda select: select.evaluate("(e) => [...e.options].map((o) => o.text
 HUBS = re.compile(r"hub picks|the hub's pick|cozy picks a card", re.I)
 CARD, MORE = "rtx-5090", 2
 
+def whole(g, where, button):
+    """The button that states the price is in sight, to its last letter."""
+    cut = button.evaluate("""(e) => { const at = e.getBoundingClientRect(), seen = (x) => { const top = document.elementFromPoint(x, at.top + at.height / 2); return top && (e === top || e.contains(top)) }; return !(seen(at.left + 3) && seen(at.right - 3) && e.scrollWidth <= e.clientWidth + 1) }"""); check(f"{where}: the button with the price is not cut off", not cut, button.inner_text())
+
 def rents(g, where, group, name):
     """A new rental in `group`: nothing chosen for the person, a card by the keyboard, its price, two of them, another card."""
     pick = group.get_by_label("New rental"); pick.wait_for(); g.page.wait_for_function("(n) => document.querySelector('select[aria-label=\"New rental\"]').options.length > n", arg=len(SKUS) - 1)
     options = listed(pick); check(f"{where}: the list is the cards for rent and no pick of the Hub's", len(options) == len(SKUS) + 1 and options[0] == "Choose a card to rent" and all(o.startswith("A new ") and "/h" in o for o in options[1:]), options)
     check(f"{where}: no card is chosen for the person, and there is nothing to press yet", pick.evaluate("(e) => e.value") == "" and group.locator("button.primary").count() == 0); g.shot(f"{name}-list")
-    had = len(quotes()); g.choose(pick, f"A new {CARD} "); button = group.locator("button.primary"); expect(button).to_have_text(f"Render on a new 1× {CARD.upper()} at {money(CARD, 1)}"); expect(button).to_be_enabled(); g.shot(f"{name}-one")
+    had = len(quotes()); g.choose(pick, f"A new {CARD} "); button = group.locator("button.primary"); expect(button).to_have_text(f"Render on a new 1× {CARD.upper()} at {money(CARD, 1)}"); expect(button).to_be_enabled(); g.shot(f"{name}-one"); whole(g, where, button)
     check(f"{where}: the Hub was asked the price of that card alone", set(quotes()[had:]) == {(CARD, 1)} or set(quotes()[had:]) == {(CARD, None)}, quotes()[had:])
     count = group.get_by_label(f"GPUs for {CARD}"); had = len(quotes()); g.choose(count, f"{MORE}×"); expect(button).to_have_text(f"Render on a new {MORE}× {CARD.upper()} at {money(CARD, MORE)}"); g.shot(f"{name}-two")
     check(f"{where}: and the price of {MORE} of them", quotes()[had:][-1:] == [(CARD, MORE)], quotes()[had:])
 
 def focused(g, p):
     where = "a box waiting for a machine"; g.renders_here(False); g.focus("shot_1"); f = g.page.locator("section.focus-viewport"); g.shot("the-box"); g.click(f.get_by_role("button", name="Render", exact=True).first)
+    g.page.locator("li.sku").first.wait_for(); g.shot("asks-for-a-machine"); check(f"{where}: Render shows the machines and every card for rent with its price", g.page.locator("li.sku").count() == len(SKUS), g.page.locator("li.sku").count()); g.back(); g.focus("shot_1")
     f.get_by_text("Waits for a machine").wait_for(); g.shot("waits"); opener = f.get_by_role("button", name="Render on a new rental"); g.click(opener); notice = f.get_by_role("group", name="Render on a new rental"); notice.wait_for()
     rents(g, where, notice, "waits"); said = g.page.locator("body").inner_text(); check(f"{where}: the page names no pick of the Hub's", not HUBS.search(said), said[-1500:])
     g.page.keyboard.press("Escape"); expect(notice).to_have_count(0); g.shot("backed-out"); check(f"{where}: backed out with Escape, nothing is ordered", not ordered(), ordered())
@@ -142,14 +148,14 @@ def formed(g, p):
     pick = g.page.get_by_label("Machine", exact=True); pick.wait_for(); g.page.wait_for_function("() => document.querySelector('select[aria-label=\"Machine\"]').options.length > 5"); options = listed(pick)
     news = [o for o in options if o.startswith("A new ")]; check(f"{where}: its machines are Cozy's pick of those held, this computer, and the cards for rent", options[0] == "Cozy picks" and len(news) == len(SKUS) and not any(HUBS.search(o) for o in options), options); g.shot("form")
     had = len(quotes()); g.choose(pick, f"A new {CARD} "); price = g.page.get_by_role("button", name="Get the price"); g.shot("form-card"); check(f"{where}: a card chosen asks for its price first", price.count() == 1 and len(quotes()) == had, quotes()[had:])
-    g.click(price); run = g.page.locator(".onmachine button.primary"); expect(run).to_have_text(f"Run on a new 1× {CARD.upper()} at {money(CARD, 1)}"); g.shot("form-price")
+    g.click(price); run = g.page.locator(".onmachine button.primary"); expect(run).to_have_text(f"Run on a new 1× {CARD.upper()} at {money(CARD, 1)}"); g.shot("form-price"); whole(g, where, run)
     g.choose(g.page.get_by_label(f"GPUs for {CARD}"), f"{MORE}×"); expect(price).to_be_visible(); check(f"{where}: another count takes the price away", run.count() == 0); g.click(price); expect(run).to_have_text(f"Run on a new {MORE}× {CARD.upper()} at {money(CARD, MORE)}"); g.shot("form-two")
     g.choose(pick, "Cozy picks"); expect(run).to_have_text("Run"); g.shot("form-backed-out")
     g.click(g.page.get_by_text("Models, precision and GPUs")); g.click(g.page.get_by_label("GPUs", exact=True)); g.page.keyboard.type("4"); g.choose(pick, f"A new {CARD} "); g.click(price); run.wait_for(); g.shot("form-typed-count"); check(f"{where}: the count beside the card is what is priced, whatever was typed under GPUs", run.inner_text() == f"Run on a new 1× {CARD.upper()} at {money(CARD, 1)}", run.inner_text()); g.choose(pick, "Cozy picks")
     check(f"{where}: backed out, nothing is ordered", not ordered(), ordered()); g.clean(where)
 
 def listed_machines(g, p):
-    where = "Machines, a new one"; g.page.goto(g.url); g.ready(); g.click(g.page.get_by_text("Rent", exact=True).first); g.page.locator("li.sku").first.wait_for(); n = g.page.locator("li.sku").count(); g.shot("machines-new"); check(f"{where}: every card for rent is there with its price, and none is chosen", n == len(SKUS) and g.page.locator("li.sku.chosen").count() == 0, n); g.clean(where)
+    where = "Machines, a new one"; g.page.goto(g.url); g.ready(); g.click(g.page.get_by_role("link", name="Rent machine")); g.page.locator("li.sku").first.wait_for(); n = g.page.locator("li.sku").count(); g.shot("machines-new"); check(f"{where}: every card for rent is there with its price, and none is chosen", n == len(SKUS) and g.page.locator("li.sku.chosen").count() == 0, n); g.clean(where)
 
 def chatted(g, p):
     where = "a chat that asks to render"; g.page.goto(g.url); g.ready(); g.focus("chat"); chat = g.page.locator("section.focus-viewport .chat"); box = chat.get_by_role("textbox", name="Message"); g.click(box); g.page.keyboard.type("Render shot_1", delay=5); g.page.keyboard.press("Enter")
@@ -186,7 +192,7 @@ with sync_playwright() as pw:
     g.b.close()
     out = Home("home-out", os.environ["COZY_MINE"]); (out.dir / ".cozy").mkdir(exist_ok=True); (out.dir / ".cozy/config.toml").write_text(f'hub_url = "{HUB}"\n'); out.start(); q = Project(out, "signed-out", plain=True); applied(q, SHOT, out); g = Page(pw, out, "signed-out")
     try:
-        g.open(q); g.renders_here(False); g.focus("shot_1"); f = g.page.locator("section.focus-viewport"); g.click(f.get_by_role("button", name="Render", exact=True).first); f.get_by_text("Waits for a machine").wait_for(); g.click(f.get_by_role("button", name="Render on a new rental")); notice = f.get_by_role("group", name="Render on a new rental"); pick = notice.get_by_label("New rental"); pick.wait_for(); g.page.wait_for_timeout(1500)
+        g.open(q); g.renders_here(False); g.focus("shot_1"); f = g.page.locator("section.focus-viewport"); g.click(f.get_by_role("button", name="Render", exact=True).first); g.page.get_by_text("Sign in to rent a GPU").wait_for(); g.shot("asks-for-a-machine"); g.back(); g.focus("shot_1"); f.get_by_text("Waits for a machine").wait_for(); g.click(f.get_by_role("button", name="Render on a new rental")); notice = f.get_by_role("group", name="Render on a new rental"); pick = notice.get_by_label("New rental"); pick.wait_for(); g.page.wait_for_timeout(1500)
         g.choose(pick, f"A new {CARD} "); notice.get_by_role("button", name="No price").wait_for(); g.shot("asks-to-sign-in"); say("  signed out, a card chosen says:", notice.inner_text().replace("\n", " | ")[-600:]); say("  the page's errors:", g.bad); check("signed out: a card has no price, its button can't be pressed, and it says to sign in", notice.locator("button.primary").is_disabled() and re.search("sign(ed)? in", notice.inner_text(), re.I), notice.inner_text())
     except Exception as e: g.shot("broke"); check("signed out: got to the end", False, f"{type(e).__name__}: {e}\n{g.page.inner_text('body')[:2000]}\n{g.bad}")
     try:
@@ -198,7 +204,7 @@ for args in (("render", "shot_1", "--on", "new"), ("run", "qwen-image-2/image", 
     o = p.cozy(*args); words = o.out + o.err; say(o); check(f"cozy {' '.join(args)}: refused, naming the form and where the cards are", o.code != 0 and "--on new:<card>" in words and "cozy machine rent" in words, o)
 say("the Hub was asked:", sorted({(m, path.rsplit("/", 1)[0] if path.count("/") > 3 else path) for m, path, _ in ASKED})); say("quotes:", quotes()); check("nothing was ordered, and nobody asked the Hub for a card", not ordered(), ordered())
 had = len(ASKED)
-for args in (("render", "shot_1", "--gpus", "2"), ("render", "shot_1", "--on", f"new:{CARD}", "--gpus", "2", "--json"), ("run", "qwen-image-2/image", "prompt=a cat", "--on", f"new:{CARD}", "--gpus", "2", "--json")):
+for args in (("render", "shot_1", "--gpus", "2"), ("render", "shot_1", "--on", f"new:{CARD}", "--gpus", "2", "--json"), ("render", "shot_1", "--on", f"new:{CARD}", "--gpus", "2", "--json", "--yes"), ("run", "qwen-image-2/image", "prompt=a cat", "--on", f"new:{CARD}", "--gpus", "2", "--json", "--yes", "--detach")):
     say(p.cozy(*args))
 until = time.time() + 30
 while time.time() < until and len([a for a in ASKED[had:] if (a[0], a[1]) == ("POST", "/v1/rentals")]) < 2: time.sleep(1)
