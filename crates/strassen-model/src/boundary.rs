@@ -308,10 +308,10 @@ mod tests {
         parallel_degrees: &[1],
         canvas: None,
         prompting: PromptingSpec::NONE,
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[],
+        capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
     };
 
     #[test]
@@ -366,10 +366,10 @@ mod tests {
             HostAuthorSession::open_cpu(Arc::clone(&engine), Arc::new(CheckpointWeightStore::new()))
                 .unwrap();
         let mut harness = LocalRunHarness::new().with_engine(engine);
-        let mut ctx = harness.ctx().unwrap();
-        let (out, _) = host
+        let mut env = harness.env();
+        let outcome = host
             .run_entrypoint(
-                &mut ctx,
+                &mut env,
                 &reg,
                 "_/boundary-probe",
                 "render",
@@ -379,7 +379,7 @@ mod tests {
             )
             .expect("zero-reparse dispatch_decoded succeeds");
         assert_eq!(
-            out,
+            outcome.value,
             json!(format!("sunrise|w=Some(768)|sha256:{}|true", "a".repeat(64)))
         );
         // Decoded input was moved once (not cloned or re-parsed).

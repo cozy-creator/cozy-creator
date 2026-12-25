@@ -658,6 +658,25 @@ impl Ref2VaPackedPlan {
         Ok(())
     }
 
+    /// Overwrite ONLY the denoised target `(video, audio)` suffix slices in-place while preserving
+    /// every conditioning prefix row (`cr-497` step-boundary checkpointing).
+    pub fn set_target_latents(&mut self, target_video: &[f32], target_audio: &[f32]) -> Result<()> {
+        let v_off = self.num_condition_video_rows * self.video_patch_dim;
+        let a_off = self.num_condition_audio_rows * self.audio_in_channels;
+        let want_v = self.video_latents.len().saturating_sub(v_off);
+        let want_a = self.audio_latents.len().saturating_sub(a_off);
+        if target_video.len() != want_v || target_audio.len() != want_a {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "target latent len mismatch: video {} (want {want_v}), audio {} (want {want_a})",
+                target_video.len(),
+                target_audio.len()
+            )));
+        }
+        self.video_latents[v_off..].copy_from_slice(target_video);
+        self.audio_latents[a_off..].copy_from_slice(target_audio);
+        Ok(())
+    }
+
     fn prepend_condition_rows(
         &mut self,
         new_pos: Vec<[f64; 3]>,

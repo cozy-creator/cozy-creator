@@ -34,11 +34,16 @@ use tensorfs::{
     store::retention::Hold,
 };
 
+/// Headers made from a request's own sources, each with the source it named.
+pub(crate) type Imported = BTreeMap<String, String>;
+
 pub(crate) struct Prepared {
     pub installation: Installation,
     pub plan: Option<Plan>,
     /// Why the Hub passed over a better lane for the run, held with its resolution.
     pub warnings: Vec<String>,
+    /// The checkpoints made from the sources its request names (`hf://`, `civitai://`), each header's source.
+    pub imported: Imported,
     /// Its plan's checkpoints, open from the moment each resolved: the store keeps them until whoever takes these (the run's
     /// fetch, then its executor) holds them (tfs-302: a model resolved for a run was evicted before its fetch held it).
     pub held: Vec<tensorfs::store::Checkpoint>,
@@ -290,11 +295,11 @@ impl Drop for Within<'_> {
 pub(crate) type Failure = (&'static str, String);
 
 /// What a model is made from: a source a run names, or a file written to this machine
-/// (`object://`), the only way a local file reaches it.
+/// (`object://sha256:<hex>/<name>`), the only way a local file reaches it.
 #[derive(Clone, Copy)]
 pub(crate) enum ModelSource<'a> {
     Named(&'a str),
-    Written(&'a Path),
+    Written { file: &'a Path, object: &'a str },
 }
 
 /// A source a run names: `hf://`, `civitai://`, an https URL, or a file written to this machine
@@ -601,12 +606,12 @@ impl Publisher {
         stop: Option<&Stop>, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
-        let source = match source {
+        let (source, written) = match source {
             ModelSource::Named(named) if named.starts_with("object://") || named.starts_with("input://") => {
                 return Err(("invalid_request", format!("{named} is a written file, which only a model upload makes into a model")));
             }
-            ModelSource::Named(named) => named_source(named).map(|()| named.to_owned())?,
-            ModelSource::Written(file) => file.display().to_string(),
+            ModelSource::Named(named) => named_source(named).map(|()| (named.to_owned(), None))?,
+            ModelSource::Written { file, object } => (file.display().to_string(), Some(object)),
         };
         let source = source.as_str();
         crate::private_io::check_model_source(source).map_err(|error| ("private_model_import_unsupported", error.to_string()))?;
@@ -616,7 +621,7 @@ impl Publisher {
         let gate = self.making.lock().unwrap().entry(key.clone()).or_default().clone();
         let made = {
             let _one = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            make_source(&self.store, source, profiles, trained_on, providers, stop.cloned(), progress)
+            make_source(&self.store, (source, written), profiles, trained_on, providers, stop.cloned(), progress)
         };
         let mut making = self.making.lock().unwrap();
         if Arc::strong_count(&gate) == 2 {
@@ -1299,6 +1304,7 @@ impl Publisher {
                 installation,
                 plan: None,
                 warnings: vec![],
+                imported: Imported::new(),
                 held: vec![],
                 holds: vec![],
             }));
@@ -1373,7 +1379,7 @@ impl Publisher {
             None if request.source.is_none() => Some(Said::default()),
             _ => None,
         };
-        let Some(Said { warnings, needs }) = said else {
+        let Some(Said { warnings, needs, imported }) = said else {
             return Ok(None);
         };
         // Free memory lowered a lane, or no longer holds the one it picked: `resolve_by` says which serves now.
@@ -1385,6 +1391,7 @@ impl Publisher {
             installation,
             plan: Some(plan),
             warnings,
+            imported,
             held,
             holds,
         }))
@@ -1426,6 +1433,7 @@ impl Publisher {
                 installation,
                 plan: None,
                 warnings: vec![],
+                imported: Imported::new(),
                 held: vec![],
                 holds: vec![],
             });
@@ -1434,11 +1442,12 @@ impl Publisher {
             "capability_unavailable",
             "This machine is not configured to run models.".to_string(),
         ))?;
-        let (plan, warnings) = self.model(service, &gpu, actor, &installation, request, job)?;
+        let (plan, warnings, imported) = self.model(service, &gpu, actor, &installation, request, job)?;
         Ok(Prepared {
             installation,
             plan: Some(plan),
             warnings,
+            imported,
             held: vec![],
             holds: vec![],
         })
@@ -1905,10 +1914,10 @@ impl Publisher {
         installation: &Installation,
         request: &Request,
         job: &Job,
-    ) -> Result<(Plan, Vec<String>), Failure> {
+    ) -> Result<(Plan, Vec<String>, Imported), Failure> {
         // Read before its names: one read anew meanwhile moves it, and this plan stays under the old.
         let catalog = service.engine.read_journal(|j| j.catalog()).map_err(io_failure)?;
-        let Granted { grants, warnings: said, needs, unbound, choices } = self.grants(service, gpu, installation, request, job)?;
+        let Granted { grants, warnings: said, needs, unbound, choices, imported } = self.grants(service, gpu, installation, request, job)?;
         let warnings: Vec<String> = gpu.problems().into_iter().chain(said).collect();
         job.stage(match request.package.is_empty() {
             true => "preparing the plan".to_owned(),
@@ -1949,7 +1958,7 @@ impl Publisher {
         // `resolution_key` and may be cached.
         if plan.unbound.values().all(|(code, _)| code == ON_DEMAND_UNNEEDED_CODE) {
             let key = Self::resolution_key(installation, request, &machine_row(gpu, multi_gpu_group), catalog).map_err(io_failure)?;
-            let said = json!(Said { warnings: warnings.clone(), needs }).to_string();
+            let said = json!(Said { warnings: warnings.clone(), needs, imported: imported.clone() }).to_string();
             service
                 .engine
                 .with_journal(|j| {
@@ -1958,7 +1967,7 @@ impl Publisher {
                 })
                 .map_err(io_failure)?;
         }
-        Ok((plan, warnings))
+        Ok((plan, warnings, imported))
     }
 
     /// The plan of a call of `request`'s function, from its installation's interface alone: each slot resolved and its structure
@@ -2115,8 +2124,10 @@ impl Publisher {
         };
         // One slot bound: its grant, its checkpoint's structure landed (what of it comes, and when,
         // its calls direct), its components and its adapters; and its warnings.
-        let bind = |slot: &Value| -> Result<(ModelGrant, Vec<String>, Option<u64>), Failure> {
+        let bind = |slot: &Value| -> Result<(ModelGrant, Vec<String>, Option<u64>, Imported), Failure> {
             let (mut grant, named, mut warnings, free_vram) = pick(slot)?;
+            let mut imported: Imported = slot_choice(slot, &choices).filter(|choice| !choice.source.is_empty())
+                .map(|choice| (grant.manifest.clone(), choice.source)).into_iter().collect();
             // Only a Hub names a checkpoint here (`pick` refused it without the run's access).
             if let Some((named, granted)) = named {
                 let began = std::time::Instant::now();
@@ -2146,10 +2157,12 @@ impl Publisher {
                 if !installation.generation.is_empty() {
                     // Native Strassen/LLM executors always support composed adapter views.
                 }
-                warnings.extend(apply_adapters(self, request.source.as_ref(), &resolve, choice, &mut grant, &runs, &request.providers, job)?);
+                let (said, made) = apply_adapters(self, request.source.as_ref(), &resolve, choice, &mut grant, &runs, &request.providers, job)?;
+                warnings.extend(said);
+                imported.extend(made);
             }
             let needs = free_vram.and_then(|_| gpu_bytes(&self.store, &grant.manifest));
-            Ok((grant, warnings, needs))
+            Ok((grant, warnings, needs, imported))
         };
         // Each slot on a thread of its own: a cold call's names and headers come in one round, not one after another.
         // Each thread works in the run's project, as this one does.
@@ -2165,8 +2178,9 @@ impl Publisher {
         });
         for (slot, bound) in slots.iter().zip(bound) {
             match bound {
-                Ok((grant, said, needs)) => {
+                Ok((grant, said, needs, imported)) => {
                     granted.grants.push(grant);
+                    granted.imported.extend(imported);
                     granted.warnings.extend(said);
                     granted.needs = granted.needs.max(needs);
                 }
@@ -2235,7 +2249,7 @@ pub(crate) fn bound_slots(slots: &[Value], unneeded: &BTreeSet<String>) -> Vec<V
 }
 
 /// A function's model slots resolved (`Publisher::grants`): each bound one's grant, the on-demand ones that did not bind by
-/// parameter with why, their warnings, and the most VRAM one whose lane free VRAM picked needs.
+/// parameter with why, their warnings, the most VRAM one whose lane free VRAM picked needs, and what was imported for them.
 #[derive(Default)]
 struct Granted {
     choices: Vec<stored::ModelChoice>,
@@ -2243,6 +2257,7 @@ struct Granted {
     warnings: Vec<String>,
     needs: Option<u64>,
     unbound: BTreeMap<String, (String, String)>,
+    imported: Imported,
 }
 
 /// A named release as the newest of its series (xs-183): a model republished complete as a patch
@@ -2294,6 +2309,8 @@ fn slot_components(slot: &Value) -> Vec<String> {
 struct Said {
     warnings: Vec<String>,
     needs: Option<u64>,
+    #[serde(default)]
+    imported: Imported,
 }
 
 /// What a checkpoint held here keeps on the GPU, by its header or tree.
@@ -2361,7 +2378,7 @@ pub(crate) struct Made {
     /// `local/source-<hash>`, named by the source's pinned spelling and converter.
     pub model: String,
     pub header: ObjectRef,
-    /// The pinned source the provider resolved.
+    /// The pinned source the provider resolved, or a written file's object.
     pub resolved: String,
     pub profiles: Vec<String>,
     /// How TensorFS read the source's layout, and what it verified it as: `detected h3.lora
@@ -2371,27 +2388,55 @@ pub(crate) struct Made {
     pub trigger: Vec<String>,
 }
 
+/// The providers as `providers`' tokens open them, until `stop`.
+fn provider_access(providers: &Providers, stop: Option<&Stop>) -> tensorfs_tools::import::Access {
+    let bearer = |token: &str| if token.is_empty() { String::new() } else { format!("bearer {token}") };
+    let (cancelled, cancel_notify) = stop.map(Stop::flag).unzip();
+    tensorfs_tools::import::Access {
+        huggingface_token: bearer(&providers.huggingface),
+        civitai_token: bearer(&providers.civitai),
+        cancelled,
+        cancel_notify,
+        ..Default::default()
+    }
+}
+
+/// Refuses a caller whose `providers` don't open `source`'s weights: it reads their first byte. An import held here says nothing
+/// of who may have it, and a listing little: Civitai lists what it won't serve, and a URL isn't asked at all.
+pub(crate) fn served(source: &str, providers: &Providers, stop: &Stop) -> Result<(), Failure> {
+    use tensorfs_tools::import::remote;
+    let access = provider_access(providers, Some(stop));
+    let read = || {
+        let spec = remote::parse(source)?;
+        if matches!(spec, remote::Spec::Local(_)) {
+            return Ok(()); // a file its caller wrote here (`Runs::written`)
+        }
+        let listed = remote::list(&spec, &access)?;
+        // A provider opens a model as a whole, and its largest file is its weights.
+        let weights = listed.members.iter().filter(|m| !listed.exact || listed.root.is_empty() || m.path == listed.root).max_by_key(|m| m.length);
+        let weights = weights.ok_or_else(|| Refusal { code: Code::MISSING_TENSOR, detail: format!("{} holds no file", tensorfs::fetch::shown(source)) })?;
+        remote::read_range(weights, 0, 1, &access).map(drop)
+    };
+    read().map_err(|error| match stop.is_cancelled() {
+        true => canceled(),
+        false => refused("model_source_failed", error),
+    })
+}
+
 /// `source` imported into a local model (normalized at ingest, design §6), or the one already
 /// made from its pinned spelling by the same converter tables: a moving revision is read again,
-/// a pinned one is reused.
+/// a pinned one is reused. A `written` file is pinned by its object, its digest and name: its path
+/// is this machine's alone.
 fn make_source(
     store: &Store,
-    source: &str,
+    (source, written): (&str, Option<&str>),
     profiles: &[String],
     trained_on: &str,
     providers: &Providers,
     cancellation: Option<Stop>,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> Result<Made, Failure> {
-    let bearer = |token: &str| if token.is_empty() { String::new() } else { format!("bearer {token}") };
-    let (cancelled, cancel_notify) = cancellation.as_ref().map(Stop::flag).unzip();
-    let access = tensorfs_tools::import::Access {
-        huggingface_token: bearer(&providers.huggingface),
-        civitai_token: bearer(&providers.civitai),
-        cancelled,
-        cancel_notify,
-        ..Default::default()
-    };
+    let access = provider_access(providers, cancellation.as_ref());
     let [converter] = match profiles {
         [] => [None],
         [one] => [Some(one.as_str())],
@@ -2400,9 +2445,10 @@ fn make_source(
     let listed = tensorfs_tools::import::remote::parse(source)
         .and_then(|spec| tensorfs_tools::import::remote::list(&spec, &access))
         .map_err(|e| refused("model_source_failed", e))?;
+    let pinned = written.unwrap_or(&listed.pinned);
     let tables = tensorfs_tools::import::tables_digest();
     let families = tensorfs_tools::family::families_digest();
-    let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/1", listed.pinned, converter, tables, families, trained_on]))
+    let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/1", pinned, converter, tables, families, trained_on]))
         .map_err(|e| io_failure(io::Error::other(e)))?;
     let name = format!("source-{}", &sha256::hex_digest(&identity)[..40]);
     let made = |header: ObjectRef| {
@@ -2413,7 +2459,7 @@ fn make_source(
             model: format!("local/{name}"),
             format: family.map_or(format.clone(), |f| format!("{format}; {f}")),
             header,
-            resolved: listed.pinned.clone(),
+            resolved: pinned.to_owned(),
             profiles: profiles.to_vec(),
             trigger: listed.trigger.clone(),
         }
@@ -2691,7 +2737,8 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
         // parent into a GPU job and load all of their weights twice. Legacy
         // wrappers over internal segments still require slot promotion.
         if is_cpu && existing_models.is_empty() && has_calls
-            && !crate::calls::declared_children(package, Some(&parent_name)).is_empty()
+            && api::builtins::find(package)
+                .is_some_and(|b| !crate::calls::declared_children(b, Some(&parent_name)).is_empty())
         {
             continue;
         }
@@ -3226,16 +3273,16 @@ fn apply_adapters(
     runs: &[String],
     providers: &Providers,
     job: &Job,
-) -> Result<Vec<String>, Failure> {
+) -> Result<(Vec<String>, Imported), Failure> {
     if choice.adapters.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], Imported::new()));
     }
     let store = &publisher.store;
     job.stage(format!("preparing model adapters for {}", grant.slot));
     let object = |header: &str| {
         storage::held(store, header).map_err(|e| ("model_download_failed", format!("checkpoint {header} is not held: {e}")))
     };
-    let (mut selections, mut names, mut unread) = (vec![], vec![], vec![]);
+    let (mut selections, mut names, mut unread, mut imported) = (vec![], vec![], vec![], Imported::new());
     for adapter in &choice.adapters {
         adapter.refuse_retired_scale()?;
         let mut name = if adapter.source.is_empty() { adapter.model.clone() } else { adapter.source.clone() };
@@ -3282,6 +3329,7 @@ fn apply_adapters(
             })?;
             drop(import);
             job.stage(format!("{} for an adapter of {}", made.format, grant.slot));
+            imported.insert(made.header.id(), adapter.source.clone());
             made.header.id()
         };
         // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
@@ -3334,7 +3382,7 @@ fn apply_adapters(
     let base = std::mem::replace(&mut grant.model, composed.name);
     grant.adapted = Some(crate::gpu_service::Adapted { model: base, adapters });
     grant.manifest = composed.checkpoint.id().id();
-    Ok(warnings)
+    Ok((warnings, imported))
 }
 
 /// A LoRA's recommended strength, as its Hub card says (none: unread, or none set), kept 10 minutes: its owner can change it.
@@ -4151,41 +4199,40 @@ mod tests {
     fn builtin_fallback_strictly_gates_error_codes_release_version_and_digest() {
         // Release fallback only triggers on `package_absent`, never on yanked `release_absent` or network errors.
         assert_eq!(
-            builtin_fallback_release("_/ideogram-4-6", ("package_absent", "no pkg".into())).unwrap(),
-            "0.1.0"
+            builtin_fallback_release("_/p-h3-image", ("package_absent", "no pkg".into())).unwrap(),
+            "0.6.1"
         );
-        assert!(builtin_fallback_release("_/ideogram-4-6", ("release_absent", "yanked".into())).is_err());
-        assert!(builtin_fallback_release("_/ideogram-4-6", ("catalog_read_failed", "503".into())).is_err());
+        assert!(builtin_fallback_release("_/p-h3-image", ("release_absent", "yanked".into())).is_err());
+        assert!(builtin_fallback_release("_/p-h3-image", ("catalog_read_failed", "503".into())).is_err());
         assert!(builtin_fallback_release("alice/unknown", ("package_absent", "no pkg".into())).is_err());
 
         // Card fallback requires absent package/release, empty digest, and matching release version.
-        let ok = builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("package_absent", "no pkg".into()))
+        let ok = builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("package_absent", "no pkg".into()))
             .expect("matching builtin card fallback");
         assert!(ok.wasm.is_none());
-        assert!(builtin_fallback_card("_/ideogram-4-6", "v0.1.0", "", ("release_absent", "no rel".into())).is_ok());
+        assert!(builtin_fallback_card("_/p-h3-image", "v0.6.1", "", ("release_absent", "no rel".into())).is_ok());
         // Mismatched version must fail loudly (never poison cache under 9.9.9).
-        assert!(builtin_fallback_card("_/ideogram-4-6", "9.9.9", "", ("release_absent", "no rel".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "9.9.9", "", ("release_absent", "no rel".into())).is_err());
         // Non-empty pinned digest must never be bypassed.
-        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "sha256:abc", ("package_absent", "no pkg".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "sha256:abc", ("package_absent", "no pkg".into())).is_err());
         // Transient errors & integrity refusals must never be swallowed.
-        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("release_changed", "tampered".into())).is_err());
-        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("catalog_read_failed", "timeout".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("release_changed", "tampered".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("catalog_read_failed", "timeout".into())).is_err());
     }
 
     #[test]
-    fn renamed_moss_resolves_after_engine_promotes_real_child_models() {
-        let mut doc = api::builtins::find("_/moss-image").unwrap().interface_value();
-        let package = "acme/preview";
-        doc["package"] = json!(package);
+    fn minimax_h3_keeps_its_application_after_engine_promotes_real_child_models() {
+        let package = "_/minimax-h3";
+        let doc = api::builtins::find(package).unwrap().interface_value();
         let native = NativeExecutor::Strassen("cozy-runtime".into());
-        assert_eq!(api::interface::application(&doc), Some("moss_image:app"));
+        assert_eq!(api::interface::application(&doc), Some("h3:app"));
         let promoted = execution_interface(package, &doc, Some(&native)).unwrap();
-        for function in ["generate", "image"] {
+        for function in ["generate", "edit"] {
             let entry = api::interface::entrypoint(&promoted, function).unwrap();
             let slots = api::interface::models(entry);
-            assert!(slots.iter().any(|s| s["slot"] == "model" && s["source_path"].is_string()));
+            assert!(slots.iter().any(|s| s["slot"] == "base_model" && s["source_path"].is_string()));
         }
-        assert_eq!(api::interface::application(&promoted), Some("moss_image:app"));
+        assert_eq!(api::interface::application(&promoted), Some("h3:app"));
     }
 
     #[test]
@@ -4880,14 +4927,14 @@ mod tests {
         // `Value::Null` (e.g. warm sets with no request input) skips nothing.
         assert!(unneeded_slots(&h3_iface, "generate", &Value::Null).is_empty());
 
-        // Fibo 2.0 default requests skip both `upsampler` and `edit_upsampler` on-demand slots.
-        let fibo = api::builtins::find("fibo-2").expect("fibo-2 builtin");
-        let fibo_iface = fibo.interface_value();
+        // Qwen-Image 2.1 default requests skip both `expander_t2i` and `expander_i2i` on-demand slots.
+        let qwen = api::builtins::find("qwen-image-2").expect("qwen-image-2 builtin");
+        let qwen_iface = qwen.interface_value();
         for ep in ["generate", "generate_turbo", "image"] {
-            let skipped = unneeded_slots(&fibo_iface, ep, &json!({}));
+            let skipped = unneeded_slots(&qwen_iface, ep, &json!({}));
             assert!(
-                skipped.contains("upsampler") && skipped.contains("edit_upsampler"),
-                "fibo-2/{ep} default request must skip upsampler and edit_upsampler: {skipped:?}"
+                skipped.contains("expander_t2i") && skipped.contains("expander_i2i"),
+                "qwen-image-2/{ep} default request must skip expander_t2i and expander_i2i: {skipped:?}"
             );
         }
     }

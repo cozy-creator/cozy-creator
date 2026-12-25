@@ -448,7 +448,7 @@ async fn pictured(
         if let Some(vault) = runs.service.engine.sealed_vault() {
             frame.vault_scopes = vault.scope_statuses();
         }
-        if identity.authority.keys.owns(&actor.public_key) && identity.updates.accepts_source() {
+        if actor.owns_machine && identity.updates.accepts_source() {
             apply_remote_build_fields(
                 &mut frame.node,
                 || identity.updates.engine_digest(),

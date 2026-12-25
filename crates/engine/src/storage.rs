@@ -252,6 +252,27 @@ pub(crate) fn set_local(store: &Store, name: &str, header: &ObjectRef, files: &B
     Ok(tree)
 }
 
+/// Whether `model` is one of the names this machine's owner gives (`local/<name>`), in any case, as the store reads names.
+pub(crate) fn is_local(model: &str) -> bool {
+    model.get(..6).is_some_and(|start| start.eq_ignore_ascii_case("local/"))
+}
+
+/// What this machine's local models are made of, by SHA-256: each one's commit, header and weights.
+pub(crate) fn local_objects(store: &Store) -> io::Result<BTreeSet<String>> {
+    let invalid = |e: tensorfs::format::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
+    let mut objects = BTreeSet::new();
+    for tree in store.refs().map_err(io_error)?.iter().filter(|model| is_local(&model.name)).flat_map(|model| &model.checkpoints) {
+        let parsed = store.tree(tree).map_err(io_error)?;
+        let header = parsed.header().map_err(invalid)?.1;
+        if store.holds(header) {
+            let read = tensorfs::format::Header::from_cbor(&store.read(header).map_err(io_error)?).map_err(invalid)?;
+            objects.extend(read.chunks.into_iter().map(|chunk| chunk.sha256));
+        }
+        objects.extend([tree.sha256.clone(), header.sha256.clone()]);
+    }
+    Ok(objects)
+}
+
 /// An unlabelled commit of `header` alone.
 pub(crate) fn tree_of(store: &Store, header: &ObjectRef) -> io::Result<ObjectRef> {
     let tree = Tree::of("", header.clone(), &BTreeMap::new()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;

@@ -4,8 +4,9 @@
 //! - Persistent content-addressed caching (`fal`, `cozy`, `comfyui`, `eval`, `blobs`) with
 //!   idempotent seeding from verified v0.1.0 live & perf runs ([`cache`]).
 //! - 7-GPU target matrix (`B200`, `H100`, `RTX 5090`, `RTX 4090`, `RTX 5070 Ti`, `RTX 3090`,
-//!   `RTX 3060`) plus `RTX PRO 6000`, 14 model benchmark specs, TensorHub dataset suite resolution
-//!   ([`resolve_hub_bench_suite`]), [`KernelTelemetry`], and [`BenchEvalScore`] ([`schema`]).
+//!   `RTX 3060`) plus `RTX PRO 6000`, manifest-driven active model benchmark specs + data-only
+//!   external oracle overlays, TensorHub dataset suite resolution ([`resolve_hub_bench_suite`]),
+//!   [`KernelTelemetry`], and [`BenchEvalScore`] ([`schema`]).
 //! - Real isolated `cozy run` execution (`COZY_HOME` unset, disposable scratch projects), Calcifer
 //!   SSE prompt rewriting (`"default"` Qwen-4 & `"native"` Official PE), secret-safe fal.ai runner
 //!   with HTTP 410 handling, safe RAII GPU pod rental (`PodManager` / `RentedPod`), and

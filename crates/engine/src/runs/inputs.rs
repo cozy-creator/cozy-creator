@@ -471,7 +471,7 @@ fn non_file_branch_matches(ty: &Type, value: &Value) -> bool {
         (Type::Literal(members), value) => members.iter().any(|m| m == value),
         (Type::List(_), Value::Array(_)) => true,
         (Type::Map(_) | Type::Struct(_) | Type::Pickup(_), Value::Object(_)) => true,
-        (Type::Model | Type::Unknown, _) => true,
+        (Type::Model | Type::Json | Type::Unknown, _) => true,
         _ => false,
     }
 }
@@ -692,6 +692,7 @@ fn check_value(
         | Type::Shape
         | Type::Seed
         | Type::Model
+        | Type::Json
         | Type::Unknown => Ok(()),
     }
 }
@@ -962,23 +963,10 @@ mod tests {
         validate_and_normalize_request(entry, &mut valid, &[img]).unwrap();
     }
 
+    /// A queued video upscale/regenerate request that says `strength` (now `denoise`) is refused, never run with the default.
     #[test]
-    fn queued_kandinsky_must_never_drop_old_guidance() {
-        let iface = api::builtins::find("kandinsky-6").unwrap().interface_value();
-        let entry = api::interface::entrypoint(&iface, "generate").unwrap();
-        let check = |p: &mut Value| validate_and_normalize_request_with_interface(Some(&iface), entry, None, p, &[]);
-        let mut old = json!({"guidance_scale": 4.0});
-        assert_eq!(check(&mut old).unwrap_err().code, OPTION_RETIRED_CODE);
-        assert_eq!(old["guidance_scale"], 4.0);
-        let mut new = json!({"guidance": 4.0});
-        check(&mut new).unwrap();
-        assert_eq!(new["guidance"], 4.0);
-    }
-
-    /// A queued image-to-image request that says `strength` (now `denoise`) is refused, never run with the default.
-    #[test]
-    fn queued_img2img_must_never_drop_old_strength() {
-        for (package, function) in [("sdxl", "generate"), ("anima", "image"), ("moss-image", "image_to_image")] {
+    fn queued_renoise_must_never_drop_old_strength() {
+        for (package, function) in [("minimax-h3", "regenerate_shot"), ("minimax-h3", "upscale")] {
             let iface = api::builtins::find(package).unwrap().interface_value();
             let entry = api::interface::entrypoint(&iface, function).unwrap();
             let check = |p: &mut Value| validate_and_normalize_request_with_interface(Some(&iface), entry, None, p, &[]);

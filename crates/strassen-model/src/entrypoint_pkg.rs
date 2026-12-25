@@ -129,15 +129,6 @@ pub type CustomSlotMountFn = Arc<
 pub type SlotConfigExtractFn =
     Arc<dyn Fn(&tensorfs::store::Checkpoint, &str) -> Result<Value> + Send + Sync>;
 
-/// Declarative VAE kind for [`EntrypointMountPlan::image_dit`] (`cr-455`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageDitVaeKind {
-    /// Unified `AutoencoderKLFlux2` (`SlotMountKind::Flux2Vae`).
-    Flux2,
-    /// Unified `AutoencoderKLQwenImage21` (`SlotMountKind::QwenImageVae`).
-    QwenImage,
-}
-
 /// Declarative slot mount kind executed by the host inside [`crate::HostAuthorSession`].
 #[derive(Clone)]
 pub enum SlotMountKind {
@@ -152,24 +143,11 @@ pub enum SlotMountKind {
         /// Optional pure config-JSON transform producing the JSON stored for `req.config(slot)`.
         extract_slot_config: Option<SlotConfigExtractFn>,
     },
-    /// Mount an `AutoencoderKL` / `AutoencoderKLFlux2` checkpoint via `strassen-components`
-    /// `mount_autoencoder_kl_checkpoint`, storing its `AutoencoderKlNetConfig` for `req.config`.
-    Flux2Vae {
-        preferred_components: Vec<String>,
-        fallback_from_primary: bool,
-    },
-    /// Mount a Qwen-Image VAE (`AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage`) via
-    /// `strassen-components::vae::mount_qwen_image_vae_bf16`, storing its `QwenImage21VaeConfig`
-    /// JSON for `req.config(slot_name)`.
-    QwenImageVae {
-        preferred_components: Vec<String>,
-        fallback_from_primary: bool,
-    },
     /// Mount a qualified native LLM text encoder (resolved through [`crate::LlmArchRegistry`])
     /// from either TensorFS `.cozytensors` or standalone `.gguf` (+ sibling `mmproj*.gguf`).
     /// When `max_layers` is set, clamps the mounted slot config depth (`config_json_for_depth`).
     /// When no native TE is present and `fallback_template` is set, configures the fallback
-    /// `RunCtx::text_encoder()` bridge template cleanly.
+    /// `InvocationEnv::text_encoder()` bridge template cleanly.
     NativeTextEncoder {
         max_layers: Option<usize>,
         fallback_template: Option<fn() -> TextEncodeRequest>,
@@ -213,7 +191,7 @@ pub struct EntrypointMountPlan {
     pub warm_key: Option<WarmSessionKeySpec>,
     /// Optional `(weight_slot, preferred_component)` checked for quant policy validation (`S4`).
     pub primary_quant_slot: Option<(String, Option<String>)>,
-    /// Optional `TextEncodeRequest` template applied to `RunCtx::text_encoder()` bridge calls
+    /// Optional `TextEncodeRequest` template applied to `InvocationEnv::text_encoder()` bridge calls
     /// (for models using host-managed `NativeTeAdapter` with VRAM-hygienic eviction).
     pub text_encode_template: Option<TextEncodeRequest>,
     /// When `true`, host this package on a cooperative single-worker multi-request
@@ -223,11 +201,11 @@ pub struct EntrypointMountPlan {
 }
 
 impl EntrypointMountPlan {
-    /// Declarative builder for a standard Image DiT + VAE + optional native Qwen3/Qwen3-VL text
-    /// encoder package (`flux-3-klein`, `qwen-image-2`, etc.) — zero copy-pasted slot mount or
-    /// JSON config serialization boilerplate in model crates (`cr-455`).
+    /// Declarative builder for a standard Image DiT + caller-mounted VAE + optional native
+    /// Qwen3/Qwen3-VL text encoder package (`flux-3-klein`, `qwen-image-2`, etc.) — keeping
+    /// `strassen-model` decoupled from concrete VAE implementations (`cl-1498`, `cr-455`).
     pub fn image_dit<C, E>(
-        vae_kind: ImageDitVaeKind,
+        vae_mount: CustomSlotMountFn,
         extract_dit_config: fn(&tensorfs::format::Component) -> std::result::Result<C, E>,
         te_max_layers: Option<usize>,
         te_fallback_template: Option<fn() -> TextEncodeRequest>,
@@ -243,16 +221,6 @@ impl EntrypointMountPlan {
             let cfg = extract_dit_config(comp).map_err(|e| ModelError::Weights(e.to_string()))?;
             serde_json::to_value(&cfg).map_err(|e| ModelError::Weights(e.to_string()))
         });
-        let vae_mount = match vae_kind {
-            ImageDitVaeKind::Flux2 => SlotMountKind::Flux2Vae {
-                preferred_components: vec!["vae".into()],
-                fallback_from_primary: true,
-            },
-            ImageDitVaeKind::QwenImage => SlotMountKind::QwenImageVae {
-                preferred_components: vec!["vae".into()],
-                fallback_from_primary: true,
-            },
-        };
         Self {
             default_slot: "model".into(),
             slots: vec![
@@ -273,7 +241,7 @@ impl EntrypointMountPlan {
                     weight_slot: "vae".into(),
                     fallback_weight_slots: vec!["transformer".into(), "model".into()],
                     required: true,
-                    kind: vae_mount,
+                    kind: SlotMountKind::Custom { mount: vae_mount },
                 },
                 EntrypointSlotMount {
                     slot_name: "text_encoder".into(),
@@ -301,6 +269,41 @@ impl EntrypointMountPlan {
         self.warm_key = WarmSessionKeySpec::from_image_dit_weights(weights);
         self
     }
+
+    /// Route the `"text_encoder"` role through the host-managed `NativeTeAdapter` bridge using
+    /// `template` instead of mounting an in-session [`SlotMountKind::NativeTextEncoder`]
+    /// (preserving host-side large-TE streaming, post-encode VRAM hygiene under tight VRAM caps,
+    /// and `StageMemoHandle` reuse).
+    pub fn with_host_text_encoder_template(mut self, template: TextEncodeRequest) -> Self {
+        self.slots
+            .retain(|s| !matches!(s.kind, SlotMountKind::NativeTextEncoder { .. }));
+        self.text_encode_template = Some(template);
+        if !self.declared_roles.iter().any(|r| r == "text_encoder") {
+            self.declared_roles.push("text_encoder".into());
+        }
+        self
+    }
+
+    /// Declarative single-slot `"model"` mount plan with fallback slots (`primary`, `transformer`)
+    /// and automatic warm-session primary SHA key for single-component vision/utility packages.
+    pub fn single_slot_custom(weights: &WeightSlots, mount: CustomSlotMountFn) -> Self {
+        let warm_key = weights
+            .primary_model_checkpoint()
+            .map(|ck| WarmSessionKeySpec::new().with_primary_sha(ck.id().sha256.clone()));
+        Self {
+            default_slot: "model".into(),
+            slots: vec![EntrypointSlotMount {
+                slot_name: "model".into(),
+                weight_slot: "model".into(),
+                fallback_weight_slots: vec!["primary".into(), "transformer".into()],
+                required: true,
+                kind: SlotMountKind::Custom { mount },
+            }],
+            declared_roles: vec!["model".into()],
+            warm_key,
+            ..Self::default()
+        }
+    }
 }
 
 /// Request-scoped custom adapter bundle resolved by [`EntrypointPackage::resolve_request_adapters`]
@@ -311,7 +314,7 @@ pub struct ResolvedRequestAdapters {
     pub fingerprint: Vec<String>,
     /// Combined [`LoraSet`] synced atomically onto the warm session's single weight store.
     pub loras: Arc<LoraSet>,
-    /// Companion immutable resources (e.g. `PddOutputHeads`, `AdalnPrunedHostTables`, receipts)
+    /// Companion immutable resources (e.g. model-specific adapter heads, baked tables, receipts)
     /// exposed to the `#[entrypoint]` via `req.host_resource::<T>(key)`.
     pub resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
 }
@@ -477,6 +480,27 @@ impl EntrypointPrepareHints {
     /// Set a scheduling feature without requiring model crates to import `serde_json::Value`.
     pub fn set_feature(&mut self, key: impl Into<String>, value: impl Into<Value>) {
         self.features.insert(key.into(), value.into());
+    }
+
+    /// Probe and register one staged image under `artifact_id` when `is_staged` is true,
+    /// recording its precomputed SHA-256 digest and returning `(probed_dims, digest)`.
+    pub fn stage_single_image(
+        &mut self,
+        is_staged: bool,
+        artifact_id: &str,
+        media: &cozy_plugin_spec::StagedMedia,
+    ) -> Result<(Option<(u32, u32)>, String)> {
+        if !is_staged {
+            return Ok((None, String::new()));
+        }
+        let dims = crate::media::probe_staged_image_dims(media);
+        let (reg, digest) = StagedMediaRegistration::from_staged_image(artifact_id, media)?;
+        if !digest.is_empty() {
+            self.staged_media_digests
+                .insert(artifact_id.to_owned(), digest.clone());
+        }
+        self.staged_media.push(reg);
+        Ok((dims, digest))
     }
 
     /// Move out the already-decoded, staged-resolved concrete `#[entrypoint]` input for
@@ -802,6 +826,26 @@ impl TypedEntrypointPackage {
             + 'static,
     {
         self.mount_plan = Some(Arc::new(f));
+        self
+    }
+
+    /// Transform the already-configured [`EntrypointMountPlan`] (e.g. adding extra declared roles
+    /// or companion-aware warm keys onto [`crate::image_dit_package`]).
+    pub fn map_mount_plan<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&WeightSlots, &EntrypointPrepareHints, EntrypointMountPlan) -> Result<EntrypointMountPlan>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let prev = self.mount_plan.take();
+        self.mount_plan = Some(Arc::new(move |weights, hints| {
+            let base = match prev.as_ref() {
+                Some(p) => p(weights, hints)?,
+                None => EntrypointMountPlan::default(),
+            };
+            f(weights, hints, base)
+        }));
         self
     }
 

@@ -1,7 +1,7 @@
 //! Native zero-Python Rust **Strassen CLIP-I** vision semantic similarity scorer.
 //!
 //! Runs OpenAI CLIP (`ViT-B/32`, `ViT-B/16`, `ViT-L/14`, `ViT-L/14@336`) and LAION OpenCLIP
-//! (`ViT-H/14`, `ViT-bigG/14`) vision encoders directly on `strassen::v1` (CPU & CUDA,
+//! (`ViT-H/14`, `ViT-bigG/14`) vision encoders on Strassen (CPU & CUDA,
 //! `#![forbid(unsafe_code)]`, zero Python / PyTorch / ONNX):
 //!
 //! - **CLIP-I** ([`NativeClipScorer::clip_image_similarity`]): L2-normalized cosine similarity
@@ -17,22 +17,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use strassen::adapter::f16_bits_to_f32;
-use strassen::ctx::StepCtx;
-use strassen::nn::{
-    self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, Linear, UlyssesMode,
-};
-use strassen::diffusion::f32_to_bf16_bits;
-use strassen::engine::Engine;
-use strassen::{DType, Layout};
-use strassen::shape::DimVec;
-use strassen::tensor::Tensor;
-use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
+use serde_json::Value as JsonValue;
+use strassen::author::{AuthorResult, BiasMode, CheckpointWeightStore, HostNet, Net, OperationId, Value};
+use strassen::exec::TensorDesc;
+use strassen::{DType, Engine, Layout};
 use strassen_media::RgbImage;
 
 use crate::metrics::face_id::{TensorMap, parse_safetensors_file_with_limit};
 use crate::metrics::similarity::SubjectSimilarityScorer;
+use crate::metrics::vit::{
+    author_err, cast_float_tensors, compute_dtype, pixel_tensor, self_attention, weight_store,
+};
 use crate::{EvalError, Result};
 
 /// Exact CLIP / OpenCLIP RGB channel mean (`CLIPImageProcessor` default).
@@ -48,9 +43,6 @@ pub const CLIP_LAYER_NORM_EPS: f32 = 1e-5;
 /// Hardened upper bound for CLIP `.safetensors` files (4 GiB covers full F32 CLIP-ViT-H/bigG
 /// checkpoints while rejecting runaway allocations).
 pub const MAX_CLIP_SAFETENSORS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
-/// Default Strassen scratch buffer size per forward step (128 MiB).
-const DEFAULT_CLIP_SCRATCH_BYTES: usize = 128 * 1024 * 1024;
 
 // ============================================================================
 // Pure-Rust L2 Normalization & Cosine Similarity Math
@@ -122,217 +114,6 @@ pub enum ClipActivation {
     QuickGelu,
     /// OpenCLIP activation: exact `0.5 * x * (1 + erf(x / sqrt(2)))`.
     GeluErf,
-}
-
-#[inline]
-fn quick_gelu_f32(x: f32) -> f32 {
-    let xf = f64::from(x);
-    let z = 1.702 * xf;
-    let sig = if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let e = z.exp();
-        e / (1.0 + e)
-    };
-    (xf * sig) as f32
-}
-
-fn f32_slice_to_host_tensor(
-    values: &[f32],
-    shape: DimVec,
-    dtype: DType,
-) -> strassen::Result<Tensor> {
-    match dtype {
-        DType::Bf16 => {
-            let mut bytes = Vec::with_capacity(values.len() * 2);
-            for &v in values {
-                bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-            }
-            Tensor::from_host_bf16(&bytes, shape)
-        }
-        DType::F32 => Tensor::from_host_f32(values, shape),
-        other => Err(strassen::Error::Unsupported(format!(
-            "CLIP tensor conversion expects F32 or BF16, got {other}"
-        ))),
-    }
-}
-
-fn apply_clip_activation(
-    ctx: &StepCtx,
-    x: &Tensor,
-    activation: ClipActivation,
-) -> strassen::Result<Tensor> {
-    x.validate_live()?;
-    match activation {
-        // Exact GELU(erf) via strassen::nn::gelu (UnaryOp::GeluErf on both CPU and CUDA for BF16/F32).
-        ClipActivation::GeluErf => nn::gelu(ctx, x),
-        ClipActivation::QuickGelu => {
-            if ctx.engine().is_cuda() && x.dtype() == DType::Bf16 {
-                let mut gate = ctx.alloc_like(x)?;
-                nn::copy_into(ctx, x, &mut gate)?;
-                nn::scale_in_place(ctx, &mut gate, 1.702)?;
-                return nn::sigmoid_mul(ctx, x, &gate);
-            }
-            let x_c = x.contiguous(ctx)?;
-            let dtype = x_c.dtype();
-            let shape = x_c.dim_vec();
-            ctx.scoped_out(shape, dtype, |s, out| {
-                let vals = s.to_host_f32(&x_c)?;
-                let activated: Vec<f32> = vals.into_iter().map(quick_gelu_f32).collect();
-                let host = f32_slice_to_host_tensor(&activated, shape, dtype)?;
-                nn::copy_into(s, &host, out)
-            })
-        }
-    }
-}
-
-/// Convert F32 and FP16 weight tensors in `map` to little-endian BF16 for CUDA BF16 execution.
-fn convert_float_tensors_to_bf16(map: &mut TensorMap) {
-    for (bytes, _shape, dtype) in map.values_mut() {
-        match *dtype {
-            DType::F32 => {
-                let mut bf16_bytes = Vec::with_capacity(bytes.len() / 2);
-                for &chunk in bytes.as_chunks::<4>().0 {
-                    let v = f32::from_le_bytes(chunk);
-                    bf16_bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                }
-                *bytes = bf16_bytes;
-                *dtype = DType::Bf16;
-            }
-            DType::Fp16 => {
-                let mut bf16_bytes = Vec::with_capacity(bytes.len());
-                for &chunk in bytes.as_chunks::<2>().0 {
-                    let v = f16_bits_to_f32(u16::from_le_bytes(chunk));
-                    bf16_bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                }
-                *bytes = bf16_bytes;
-                *dtype = DType::Bf16;
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Keep F32 weights intact on CPU and upcast any BF16/FP16 tensors to F32 so CPU embeddings match
-/// upstream FP32 precision without unnecessary BF16 truncation.
-fn convert_float_tensors_to_f32(map: &mut TensorMap) {
-    for (bytes, _shape, dtype) in map.values_mut() {
-        match *dtype {
-            DType::Bf16 => {
-                let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
-                for &chunk in bytes.as_chunks::<2>().0 {
-                    let v = f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16);
-                    f32_bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                *bytes = f32_bytes;
-                *dtype = DType::F32;
-            }
-            DType::Fp16 => {
-                let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
-                for &chunk in bytes.as_chunks::<2>().0 {
-                    let v = f16_bits_to_f32(u16::from_le_bytes(chunk));
-                    f32_bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                *bytes = f32_bytes;
-                *dtype = DType::F32;
-            }
-            _ => {}
-        }
-    }
-}
-
-fn load_linear_dtype(
-    w: &WeightLoader,
-    name: &str,
-    in_features: usize,
-    out_features: usize,
-    has_bias: bool,
-    dtype: DType,
-) -> strassen::Result<Linear> {
-    if dtype == DType::Bf16 {
-        return if has_bias {
-            w.linear_bias(name, in_features, out_features)
-        } else {
-            w.linear_no_quant(name, in_features, out_features)
-        };
-    }
-    let sub = w.pp(name);
-    let weight = sub.tensor_dtype("weight", [out_features, in_features], dtype)?;
-    let bias = if has_bias {
-        Some(sub.tensor_dtype("bias", [out_features], dtype)?)
-    } else {
-        None
-    };
-    Ok(Linear {
-        weight,
-        bias,
-        in_features,
-        out_features,
-        quantizable: false,
-        lora_target: name.to_owned(),
-    })
-}
-
-fn load_conv2d_dtype(
-    w: &WeightLoader,
-    name: &str,
-    cfg: Conv2dConfig,
-    dtype: DType,
-) -> strassen::Result<Conv2d> {
-    if dtype == DType::Bf16 {
-        return w.conv2d(name, cfg);
-    }
-    let sub = w.pp(name);
-    let weight = sub.tensor_dtype(
-        "weight",
-        [
-            cfg.out_channels,
-            cfg.in_channels / cfg.groups,
-            cfg.kernel.0,
-            cfg.kernel.1,
-        ],
-        dtype,
-    )?;
-    let bias = if cfg.bias {
-        Some(sub.tensor_dtype("bias", [cfg.out_channels], dtype)?)
-    } else {
-        None
-    };
-    Ok(Conv2d {
-        weight,
-        bias,
-        config: cfg,
-        lora_target: name.to_owned(),
-    })
-}
-
-fn load_layer_norm_dtype(
-    w: &WeightLoader,
-    name: &str,
-    dim: usize,
-    eps: f32,
-    affine: bool,
-    dtype: DType,
-) -> strassen::Result<LayerNorm> {
-    if dtype == DType::Bf16 {
-        return w.layer_norm(name, dim, eps, affine);
-    }
-    let sub = w.pp(name);
-    let (weight, bias) = if affine {
-        (
-            Some(sub.tensor_dtype("weight", [dim], dtype)?),
-            Some(sub.tensor_dtype("bias", [dim], dtype)?),
-        )
-    } else {
-        (None, None)
-    };
-    Ok(LayerNorm {
-        weight,
-        bias,
-        dim,
-        eps,
-        affine,
-    })
 }
 
 // ============================================================================
@@ -566,7 +347,7 @@ impl ClipVisionConfig {
     /// overwritten by `config.json`; `config.json` only supplies non-shape hyperparameters
     /// (`num_attention_heads`, `layer_norm_eps`, `hidden_act`) or fallback dimensions not present
     /// in the tensor header.
-    pub fn infer_from_tensors(map: &TensorMap, config_json: Option<&Value>) -> Result<Self> {
+    pub fn infer_from_tensors(map: &TensorMap, config_json: Option<&JsonValue>) -> Result<Self> {
         let mut cfg = Self::openai_vit_l_14();
         cfg.with_projection = false;
         let mut max_layer: Option<usize> = None;
@@ -641,15 +422,15 @@ impl ClipVisionConfig {
 
         if let Some(root) = config_json {
             let vjson = root.get("vision_config").unwrap_or(root);
-            let get_usize = |k: &str| vjson.get(k).and_then(Value::as_u64).map(|v| v as usize);
+            let get_usize = |k: &str| vjson.get(k).and_then(JsonValue::as_u64).map(|v| v as usize);
             // Non-shape hyperparameters from config.json
             if let Some(v) = get_usize("num_attention_heads") {
                 cfg.num_attention_heads = v;
             }
-            if let Some(v) = vjson.get("layer_norm_eps").and_then(Value::as_f64) {
+            if let Some(v) = vjson.get("layer_norm_eps").and_then(JsonValue::as_f64) {
                 cfg.layer_norm_eps = v as f32;
             }
-            if let Some(act) = vjson.get("hidden_act").and_then(Value::as_str) {
+            if let Some(act) = vjson.get("hidden_act").and_then(JsonValue::as_str) {
                 cfg.activation = parse_clip_activation(act)?;
             }
             // Fallback dimensions ONLY when not already inferred from actual tensor shapes
@@ -702,310 +483,63 @@ fn parse_clip_activation(act: &str) -> Result<ClipActivation> {
 // Native Strassen CLIP Vision Tower
 // ============================================================================
 
-#[derive(Debug)]
-struct ClipVisionAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
-    attn: Attention,
-}
+/// Record the vision tower over `[1, C, image_size, image_size]` pixels. Outputs
+/// `post_layernorm(CLS)`, then `visual_projection` of it when the checkpoint has one.
+fn clip_vision_forward<'p>(
+    net: &Net<'p>,
+    pixels: Value<'p>,
+    cfg: &ClipVisionConfig,
+) -> AuthorResult<Vec<Value<'p>>> {
+    let (hidden, tokens, patch, eps) =
+        (cfg.hidden_size, cfg.num_tokens(), cfg.patch_size, cfg.layer_norm_eps);
+    let dtype = net.dtype(pixels)?;
+    let vm = net.sub("vision_model");
 
-impl ClipVisionAttention {
-    fn load(
-        w: &WeightLoader,
-        hidden_size: usize,
-        num_heads: usize,
-        dtype: DType,
-    ) -> strassen::Result<Self> {
-        let head_dim = hidden_size / num_heads;
-        Ok(Self {
-            q_proj: load_linear_dtype(w, "q_proj", hidden_size, hidden_size, true, dtype)?,
-            k_proj: load_linear_dtype(w, "k_proj", hidden_size, hidden_size, true, dtype)?,
-            v_proj: load_linear_dtype(w, "v_proj", hidden_size, hidden_size, true, dtype)?,
-            out_proj: load_linear_dtype(w, "out_proj", hidden_size, hidden_size, true, dtype)?,
-            attn: Attention::new(num_heads, head_dim),
-        })
-    }
+    let emb = vm.sub("embeddings");
+    let grid = emb.conv2d_grouped(
+        "patch_embedding",
+        pixels,
+        hidden,
+        [patch, patch],
+        [patch, patch],
+        [0, 0],
+        1,
+        BiasMode::None,
+    )?;
+    let patches = emb.permute(emb.reshape(grid, [1, hidden, cfg.num_patches()])?, &[0, 2, 1])?;
+    let cls = emb.weight_tensor("class_embedding", &[hidden], dtype)?;
+    let pos = emb.weight_tensor("position_embedding.weight", &[tokens, hidden], dtype)?;
+    let x = emb.concat(&[emb.reshape(cls, [1, 1, hidden])?, patches], 1)?;
+    let x = emb.add(x, emb.reshape(pos, [1, tokens, hidden])?)?;
+    let mut x = vm.layer_norm("pre_layrnorm", x, eps, true)?;
 
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let (n, seq, hidden) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        let (h, hd) = (self.attn.heads, self.attn.head_dim);
-        ctx.scoped_out([n, seq, hidden], x.dtype(), |s, out| {
-            let flat = x.view([n * seq, hidden])?;
-            let q = self.q_proj.forward(s, &flat)?.view([n, seq, h, hd])?;
-            let k = self.k_proj.forward(s, &flat)?.view([n, seq, h, hd])?;
-            let v = self.v_proj.forward(s, &flat)?.view([n, seq, h, hd])?;
-            let spec = AttnSpec::new().with_ulysses(UlyssesMode::Disabled);
-            let ao = self
-                .attn
-                .forward(s, &q, &k, &v, spec)?
-                .view([n * seq, hidden])?;
-            let proj = self.out_proj.forward(s, &ao)?.view([n, seq, hidden])?;
-            nn::copy_into(s, &proj, out)
-        })
-    }
-}
+    let encoder = vm.sub("encoder");
+    for i in 0..cfg.num_hidden_layers {
+        x = encoder.block(i, "layers", |blk| {
+            let attn = blk.sub("self_attn");
+            let normed = blk.layer_norm("layer_norm1", x, eps, true)?;
+            let names = ["q_proj", "k_proj", "v_proj"];
+            let attended = self_attention(&attn, names, normed, cfg.num_attention_heads, true)?;
+            let h = blk.add(x, attn.linear_bias("out_proj", attended, hidden)?)?;
 
-#[derive(Debug)]
-struct ClipVisionMlp {
-    fc1: Linear,
-    fc2: Linear,
-    activation: ClipActivation,
-}
-
-impl ClipVisionMlp {
-    fn load(
-        w: &WeightLoader,
-        hidden_size: usize,
-        intermediate_size: usize,
-        activation: ClipActivation,
-        dtype: DType,
-    ) -> strassen::Result<Self> {
-        Ok(Self {
-            fc1: load_linear_dtype(w, "fc1", hidden_size, intermediate_size, true, dtype)?,
-            fc2: load_linear_dtype(w, "fc2", intermediate_size, hidden_size, true, dtype)?,
-            activation,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        ctx.scoped_out(x.dim_vec(), x.dtype(), |s, out| {
-            let h = self.fc1.forward(s, x)?;
-            let act = apply_clip_activation(s, &h, self.activation)?;
-            self.fc2.forward_into(s, &act, out)
-        })
-    }
-}
-
-#[derive(Debug)]
-struct ClipVisionEncoderLayer {
-    layer_norm1: LayerNorm,
-    self_attn: ClipVisionAttention,
-    layer_norm2: LayerNorm,
-    mlp: ClipVisionMlp,
-}
-
-impl ClipVisionEncoderLayer {
-    fn load(cfg: &ClipVisionConfig, dtype: DType, w: &WeightLoader) -> strassen::Result<Self> {
-        Ok(Self {
-            layer_norm1: load_layer_norm_dtype(
-                w,
-                "layer_norm1",
-                cfg.hidden_size,
-                cfg.layer_norm_eps,
-                true,
-                dtype,
-            )?,
-            self_attn: ClipVisionAttention::load(
-                &w.pp("self_attn"),
-                cfg.hidden_size,
-                cfg.num_attention_heads,
-                dtype,
-            )?,
-            layer_norm2: load_layer_norm_dtype(
-                w,
-                "layer_norm2",
-                cfg.hidden_size,
-                cfg.layer_norm_eps,
-                true,
-                dtype,
-            )?,
-            mlp: ClipVisionMlp::load(
-                &w.pp("mlp"),
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                cfg.activation,
-                dtype,
-            )?,
-        })
-    }
-
-    fn forward_in_place(&self, ctx: &StepCtx, x: &mut Tensor) -> strassen::Result<()> {
-        ctx.scope(|s| {
-            let n1 = self.layer_norm1.forward(s, x)?;
-            let attn_out = self.self_attn.forward(s, &n1)?;
-            nn::add_in_place(s, x, &attn_out)
+            let mlp = blk.sub("mlp");
+            let normed = blk.layer_norm("layer_norm2", h, eps, true)?;
+            let up = mlp.linear_bias("fc1", normed, cfg.intermediate_size)?;
+            let act = match cfg.activation {
+                ClipActivation::QuickGelu => mlp.quick_gelu(up)?,
+                ClipActivation::GeluErf => mlp.gelu_erf(up)?,
+            };
+            blk.add(h, mlp.linear_bias("fc2", act, hidden)?)
         })?;
-        ctx.scope(|s| {
-            let n2 = self.layer_norm2.forward(s, x)?;
-            let mlp_out = self.mlp.forward(s, &n2)?;
-            nn::add_in_place(s, x, &mlp_out)
-        })
-    }
-}
-
-#[derive(Debug)]
-struct ClipVisionInner {
-    class_embedding: WeightTensor,
-    patch_embedding: Conv2d,
-    position_embedding: WeightTensor,
-    pre_layrnorm: LayerNorm,
-    layers: Vec<ClipVisionEncoderLayer>,
-    post_layernorm: LayerNorm,
-    visual_projection: Option<Linear>,
-}
-
-impl ClipVisionInner {
-    fn load(cfg: &ClipVisionConfig, dtype: DType, w: &WeightLoader) -> strassen::Result<Self> {
-        let vm = w.pp("vision_model");
-        let emb = vm.pp("embeddings");
-        let class_embedding = emb.tensor_dtype("class_embedding", [cfg.hidden_size], dtype)?;
-        let patch_embedding = load_conv2d_dtype(
-            &emb,
-            "patch_embedding",
-            Conv2dConfig::new(
-                cfg.num_channels,
-                cfg.hidden_size,
-                (cfg.patch_size, cfg.patch_size),
-            )
-            .with_stride((cfg.patch_size, cfg.patch_size))
-            .with_bias(false),
-            dtype,
-        )?;
-        let position_embedding = emb.tensor_dtype(
-            "position_embedding.weight",
-            [cfg.num_tokens(), cfg.hidden_size],
-            dtype,
-        )?;
-        let pre_layrnorm = load_layer_norm_dtype(
-            &vm,
-            "pre_layrnorm",
-            cfg.hidden_size,
-            cfg.layer_norm_eps,
-            true,
-            dtype,
-        )?;
-        let enc = vm.pp("encoder");
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(ClipVisionEncoderLayer::load(
-                cfg,
-                dtype,
-                &enc.pp(format!("layers.{i}")),
-            )?);
-        }
-        let post_layernorm = load_layer_norm_dtype(
-            &vm,
-            "post_layernorm",
-            cfg.hidden_size,
-            cfg.layer_norm_eps,
-            true,
-            dtype,
-        )?;
-        let visual_projection = if cfg.with_projection {
-            Some(load_linear_dtype(
-                w,
-                "visual_projection",
-                cfg.hidden_size,
-                cfg.projection_dim,
-                false,
-                dtype,
-            )?)
-        } else {
-            None
-        };
-        Ok(Self {
-            class_embedding,
-            patch_embedding,
-            position_embedding,
-            pre_layrnorm,
-            layers,
-            post_layernorm,
-            visual_projection,
-        })
-    }
-}
-
-#[derive(Debug)]
-struct ClipVisionTower {
-    config: ClipVisionConfig,
-    dtype: DType,
-    inner: PinnedModule<ClipVisionInner>,
-}
-
-impl ClipVisionTower {
-    fn load(config: ClipVisionConfig, dtype: DType, w: &WeightLoader) -> Result<Self> {
-        config.validate()?;
-        let inner = w
-            .pinned_group("clip_vision_tower", |g| {
-                ClipVisionInner::load(&config, dtype, g)
-            })
-            .map_err(|e| EvalError::Metric(format!("failed to load CLIP vision weights: {e}")))?;
-        let _ = w.finish_manifest();
-        Ok(Self {
-            config,
-            dtype,
-            inner,
-        })
     }
 
-    /// Encode one preprocessed NCHW `[1, 3, image_size, image_size]` buffer and return
-    /// `(pooled_output_f64, optional_projected_f64)`.
-    fn encode_preprocessed(
-        &self,
-        ctx: &StepCtx,
-        pixel_values_f32: &[f32],
-    ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
-        let img_sz = self.config.image_size;
-        let num_tokens = self.config.num_tokens();
-        let num_patches = self.config.num_patches();
-        let hidden = self.config.hidden_size;
-        let shape = DimVec::from_slice(&[1, self.config.num_channels, img_sz, img_sz])
-            .map_err(|e| EvalError::Metric(e.to_string()))?;
-
-        let host_px = f32_slice_to_host_tensor(pixel_values_f32, shape, self.dtype)
-            .map_err(|e| EvalError::Metric(e.to_string()))?
-            .with_layout(Layout::Nchw);
-
-        let (pooled_f32, proj_f32) = self
-            .inner
-            .with_pinned(ctx, |v| {
-                let mut cur = ctx.alloc([1, num_tokens, hidden], self.dtype)?;
-                ctx.scope(|s| {
-                    let mut px = s.alloc(shape, self.dtype)?.with_layout(Layout::Nchw);
-                    nn::copy_into(s, &host_px, &mut px)?;
-                    let patches = v
-                        .patch_embedding
-                        .forward(s, &px)?
-                        .to_layout(s, Layout::Nhwc)?
-                        .view([1, num_patches, hidden])?;
-                    let cls = v.class_embedding.as_tensor().view([1, 1, hidden])?;
-                    let mut emb = Tensor::cat(s, &[&cls, &patches], 1)?;
-                    let pos = v
-                        .position_embedding
-                        .as_tensor()
-                        .view([1, num_tokens, hidden])?;
-                    nn::add_in_place(s, &mut emb, &pos)?;
-                    let pre = v.pre_layrnorm.forward(s, &emb)?;
-                    nn::copy_into(s, &pre, &mut cur)
-                })?;
-
-                for layer in &v.layers {
-                    layer.forward_in_place(ctx, &mut cur)?;
-                }
-
-                let pooled = ctx.scoped_out([1, hidden], self.dtype, |s, out| {
-                    let cls = cur.narrow(1, 0, 1)?.contiguous(s)?.view([1, hidden])?;
-                    let normed = v.post_layernorm.forward(s, &cls)?;
-                    nn::copy_into(s, &normed, out)
-                })?;
-                let pooled_host = ctx.to_host_f32(&pooled)?;
-
-                let proj_host = if let Some(ref proj) = v.visual_projection {
-                    let projected = proj.forward(ctx, &pooled)?;
-                    Some(ctx.to_host_f32(&projected)?)
-                } else {
-                    None
-                };
-                Ok((pooled_host, proj_host))
-            })
-            .map_err(|e| EvalError::Metric(format!("CLIP vision forward failed: {e}")))?;
-
-        let pooled = pooled_f32.into_iter().map(f64::from).collect();
-        let projected = proj_f32.map(|v| v.into_iter().map(f64::from).collect());
-        Ok((pooled, projected))
+    let cls = vm.reshape(vm.slice(x, 1, 0, 1)?, [1, hidden])?;
+    let pooled = vm.layer_norm("post_layernorm", cls, eps, true)?;
+    let mut outputs = vec![pooled];
+    if cfg.with_projection {
+        outputs.push(net.linear("visual_projection", pooled, cfg.projection_dim)?);
     }
+    Ok(outputs)
 }
 
 // ============================================================================
@@ -1016,36 +550,33 @@ impl ClipVisionTower {
 #[derive(Debug)]
 pub struct NativeClipScorer {
     label: String,
-    vision: ClipVisionTower,
-    engine: Arc<Engine>,
-    scratch_bytes: usize,
+    config: ClipVisionConfig,
+    dtype: DType,
+    net: HostNet,
 }
 
 impl NativeClipScorer {
-    /// Construct from an already-built Strassen [`WeightLoader`] (ideal for synthetic tests
-    /// and programmatic callers).
-    pub fn from_strassen_weights(
-        vision_wl: &WeightLoader,
-        vision_cfg: ClipVisionConfig,
-        vision_dtype: DType,
+    /// Bind `store` (HuggingFace `CLIPVisionModelWithProjection` keys, floats in `dtype`) to
+    /// `engine`, checking every weight the tower reads.
+    pub fn from_store(
+        store: Arc<CheckpointWeightStore>,
+        config: ClipVisionConfig,
+        dtype: DType,
         engine: Arc<Engine>,
     ) -> Result<Self> {
-        if engine.is_cuda() && vision_dtype != DType::Bf16 {
+        config.validate()?;
+        if engine.is_cuda() && dtype != DType::Bf16 {
             return Err(EvalError::Config(format!(
-                "CUDA CLIP execution requires BF16 weights, got {vision_dtype}"
+                "CUDA CLIP execution requires BF16 weights, got {dtype}"
             )));
         }
-        let vision = ClipVisionTower::load(vision_cfg, vision_dtype, vision_wl)?;
-        let label = format!(
-            "strassen:clip-i(vit-p{}-h{})",
-            vision.config.patch_size, vision.config.hidden_size
-        );
-        Ok(Self {
-            label,
-            vision,
-            engine,
-            scratch_bytes: DEFAULT_CLIP_SCRATCH_BYTES,
-        })
+        let net = HostNet::new(engine, store, OperationId::new("cozy_eval", "clip_vision"));
+        let side = config.image_size;
+        let pixels = TensorDesc::new(vec![1, config.num_channels, side, side], dtype, Layout::Nchw);
+        net.check(&[("pixels", pixels)], |net, x| clip_vision_forward(net, x[0], &config))
+            .map_err(author_err("load CLIP vision weights"))?;
+        let label = format!("strassen:clip-i(vit-p{}-h{})", config.patch_size, config.hidden_size);
+        Ok(Self { label, config, dtype, net })
     }
 
     /// Load CLIP vision weights directly from a `.safetensors` file on `engine`, reusing hardened
@@ -1054,42 +585,18 @@ impl NativeClipScorer {
     /// Keeps full `F32` weights on CPU so CPU embeddings match upstream FP32 references, and casts
     /// floating-point weights to `BF16` only when running on CUDA.
     pub fn from_safetensors_file(vision_path: &Path, engine: Arc<Engine>) -> Result<Self> {
-        let mut raw_vision =
-            parse_safetensors_file_with_limit(vision_path, None, MAX_CLIP_SAFETENSORS_BYTES)?;
-        let vision_config_json = load_sibling_config_json(vision_path);
-        if engine.is_cuda() {
-            convert_float_tensors_to_bf16(&mut raw_vision);
-        } else {
-            convert_float_tensors_to_f32(&mut raw_vision);
-        }
-
-        let vision_map = extract_clip_vision_keys(raw_vision);
-        let vision_cfg =
-            ClipVisionConfig::infer_from_tensors(&vision_map, vision_config_json.as_ref())?;
-        let default_dtype = if engine.is_cuda() {
-            DType::Bf16
-        } else {
-            DType::F32
-        };
-        let vision_dtype = vision_map
-            .get("vision_model.embeddings.patch_embedding.weight")
-            .map(|(_, _, dt)| *dt)
-            .unwrap_or(default_dtype);
-        let vision_wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), vision_map)
-            .map_err(|e| EvalError::Metric(format!("failed to load CLIP vision weights: {e}")))?;
-
-        Self::from_strassen_weights(&vision_wl, vision_cfg, vision_dtype, engine)
-    }
-
-    /// Override scratch workspace size (bytes) allocated per Strassen forward pass.
-    pub fn with_scratch_bytes(mut self, scratch_bytes: usize) -> Self {
-        self.scratch_bytes = scratch_bytes.max(1024 * 1024);
-        self
+        let raw = parse_safetensors_file_with_limit(vision_path, None, MAX_CLIP_SAFETENSORS_BYTES)?;
+        let config_json = load_sibling_config_json(vision_path);
+        let mut weights = extract_clip_vision_keys(raw);
+        let config = ClipVisionConfig::infer_from_tensors(&weights, config_json.as_ref())?;
+        let dtype = compute_dtype(&engine);
+        cast_float_tensors(&mut weights, dtype)?;
+        Self::from_store(weight_store(weights)?, config, dtype, engine)
     }
 
     /// Borrow the loaded CLIP vision configuration.
     pub fn vision_config(&self) -> &ClipVisionConfig {
-        &self.vision.config
+        &self.config
     }
 
     /// Backend identifier string for protocol provenance.
@@ -1099,15 +606,21 @@ impl NativeClipScorer {
 
     fn encode_image_raw(&self, rgb: &RgbImage) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
         rgb.validate()?;
-        let pre = preprocess_clip_image_rgb_u8(
-            &rgb.data,
-            rgb.width,
-            rgb.height,
-            self.vision.config.image_size,
-        )?;
-        let ctx = StepCtx::with_engine(self.engine.clone(), self.scratch_bytes)
-            .map_err(|e| EvalError::Metric(format!("CLIP StepCtx init failed: {e}")))?;
-        self.vision.encode_preprocessed(&ctx, &pre)
+        let side = self.config.image_size;
+        let chw = preprocess_clip_image_rgb_u8(&rgb.data, rgb.width, rgb.height, side)?;
+        let pixels = pixel_tensor(&chw, self.config.num_channels, side, self.dtype)?;
+        let (outputs, _) = self
+            .net
+            .run(&[("pixels", &pixels)], None, |net, x| clip_vision_forward(net, x[0], &self.config))
+            .map_err(author_err("run CLIP vision tower"))?;
+        let mut features = outputs.iter().map(|t| {
+            let values = t.to_f32().map_err(author_err("read CLIP features"))?;
+            Ok(values.into_iter().map(f64::from).collect::<Vec<f64>>())
+        });
+        let pooled = features
+            .next()
+            .unwrap_or_else(|| Err(EvalError::Metric("CLIP vision tower returned no output".into())))?;
+        Ok((pooled, features.next().transpose()?))
     }
 
     /// Extract raw unnormalized CLIP vision feature vector (`visual_projection(post_layernorm(CLS))`,
@@ -1151,7 +664,7 @@ impl SubjectSimilarityScorer for NativeClipScorer {
     }
 }
 
-fn load_sibling_config_json(weights_path: &Path) -> Option<Value> {
+fn load_sibling_config_json(weights_path: &Path) -> Option<JsonValue> {
     let dir = weights_path.parent()?;
     let cfg_path = dir.join("config.json");
     if !cfg_path.is_file() {

@@ -16,6 +16,7 @@ mod artifacts;
 mod coming;
 mod compute_machine;
 mod cozy;
+mod display_label;
 mod enhance;
 mod eta;
 mod events;
@@ -231,15 +232,38 @@ struct Live {
     slow_asked: Option<Instant>,
     /// The last wait its machine named that its log kept (`wait_said`).
     said_wait: Option<String>,
-    /// What its text outputs said so far, and thought, while it runs (xs-209): memory only, never its record's. All of it is one
-    /// attempt's answer: `attempt`, the first that said so.
+    /// What its text outputs said so far, and thought, while it runs (xs-209). All of it is one attempt's answer: `attempt`, the first
+    /// that said so. `kept`: how much of each its journal has, for the next Calcifer should this one die (cl-1500). `unwritten`: its
+    /// journal couldn't be written once, as Calcifer's log says.
     words: Words,
+    kept: BTreeMap<Speaker, usize>,
+    unwritten: bool,
     attempt: u32,
     /// Monotonic sequence counter for committed `Event::OutputTextDelta` notifications on this run.
     text_seq: u64,
 }
 
 impl Live {
+    fn kept(&self, speaker: &Speaker) -> usize {
+        self.kept.get(speaker).copied().unwrap_or(0)
+    }
+
+    /// Whether an eighth of what its journal has of `speaker`'s words waits, or 256 bytes: an answer cut short keeps nearly all of what
+    /// was read, and a long one isn't written down word by word.
+    fn due(&self, speaker: &Speaker) -> bool {
+        let kept = self.kept(speaker);
+        self.words[speaker].len() - kept >= (kept / 8).min(256)
+    }
+
+    /// What it said that its journal hasn't.
+    fn unkept(&self) -> Option<store::Unkept> {
+        let pieces: Vec<_> = (self.words.iter().map(|(speaker, words)| (speaker, self.kept(speaker), words)))
+            .filter(|(_, at, words)| words.len() > *at)
+            .map(|(speaker, at, words)| (speaker.clone(), at, words[at..].to_owned()))
+            .collect();
+        (!pieces.is_empty()).then(|| store::Unkept { attempt: self.attempt, anew: self.kept.is_empty(), pieces })
+    }
+
     /// It waits no more: what it waited for goes with its words. Returns the words it had.
     fn waits_no_more(&mut self) -> Option<String> {
         self.waits_for = WaitKind::Other;
@@ -313,7 +337,7 @@ fn texts(words: &Words) -> Vec<OutputText> {
         .collect()
 }
 
-/// What a run canceled partway had said, as its result would have held it: `{text: …}`, a list's as `{texts: […]}`. None: nothing.
+/// What a run that ended partway had said, as its result would have held it: `{text: …}`, a list's as `{texts: […]}`. None: nothing.
 fn unfinished(words: &Words) -> Option<v1::Json> {
     let mut result = serde_json::Map::new();
     for ((output, index, _), text) in words.iter().filter(|((_, _, thinking), text)| !thinking && !text.is_empty()) {
@@ -533,7 +557,7 @@ macro_rules! cancel_unanswered {
             let Some(row) = store.run(id.as_str())? else { continue };
             if row.machine.as_deref() != Some(machine) { continue; }
             let mut events = store.request_cancel(id.as_str())?;
-            events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &calcifer.unfinished())?);
+            events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &|id| calcifer.unkept(id))?);
             if lock(&calcifer.driving).contains(&id) { lock(&calcifer.let_go).insert(id.clone()); }
             calcifer.publish(&id, events); calcifer.wake(&id); canceled.push(row.number);
         }
@@ -834,9 +858,12 @@ impl Calcifer {
     /// A run of `project` that still writes into it (cl-1060, cl-1374): its driver going
     /// (settling, its log and journal rows, what stays on its machine) or its exporter active.
     pub(crate) fn writing_into(&self, project: &str) -> Option<RunId> {
-        self.routed(project)
-            .into_iter()
-            .find(|id| (lock(&self.driving).contains(id) && !lock(&self.let_go).contains(id)) || self.exporting(id))
+        self.settling_into(project).or_else(|| self.exporting_into(project))
+    }
+
+    /// A run of `project` whose driver still writes into it (`writing_into` without the exporters).
+    pub(crate) fn settling_into(&self, project: &str) -> Option<RunId> {
+        self.routed(project).into_iter().find(|id| lock(&self.driving).contains(id) && !lock(&self.let_go).contains(id))
     }
 
     /// A run of `project` whose exporter is active (`writing_into` without the drivers, cl-1082, cl-1374).
@@ -954,10 +981,14 @@ impl Calcifer {
     }
 
     pub(crate) fn run_store(&self, id: &str) -> store::Result<store::RunStore<'_>> {
+        self.run_store_by(id, project::RunOwner::store)
+    }
+
+    fn run_store_by(&self, id: &str, open: impl Fn(&project::RunOwner) -> store::Result<crate::project::ProjectStore>) -> store::Result<store::RunStore<'_>> {
         // The route read and its lock let go before the journal's read waits its turn: a transition takes `run_owners` (xs-215).
         let route = lock(&self.run_owners).get(id).cloned();
         match route {
-            Some(Some(owner)) => owner.store().map(store::RunStore::Project),
+            Some(Some(owner)) => open(&owner).map(store::RunStore::Project),
             Some(None) => Ok(store::RunStore::Maintenance(&self.store)),
             // An ended run's route went with its project's release: its journal is an open project's, else Calcifer's own.
             None => {
@@ -1559,10 +1590,19 @@ impl Calcifer {
         let _ = link.cancel(&row.sent_id()).await;
     }
 
+    /// Access the locally installed `.wasm` package store when the HTTP API layer is attached.
+    pub(crate) fn packages(&self) -> Option<Arc<packages_store::PackagesStore>> {
+        self.api
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|api| Arc::clone(&api.packages))
+    }
+
     /// The run as the API answers it, with what it is doing now.
     pub(crate) fn record(&self, row: &RunRow) -> Result<Run, Error> {
         let journal=self.row_store(row)?;
         let mut run=journal.record(row)?;
+        run.display_label = display_label::for_run(run.kind, &run.target, self.packages().as_deref());
         if let Some(machine) = &run.machine { run.machine = Some(self.machine_name_now(machine)); }
         let owned=match &journal {store::RunStore::Project(store)=>row.owner==store.project_id(),store::RunStore::Maintenance(_)=>true};
         if let Some((id, name)) = project_of(row) {
@@ -1593,7 +1633,6 @@ impl Calcifer {
             };
         }
         run.stalled=owned.then(||self.stalled(&run)).flatten();
-        if !owned && row.state!=State::Settled {run.waiting=Some("copied from another project's history, so it won't resume here".into());run.progress=None;run.queue_position=None;}
         let project = (!row.owner.is_empty()).then_some(row.owner.as_str());
         self.enrich_run_leases(project, &mut run);
         Ok(run)
@@ -1763,14 +1802,14 @@ impl Calcifer {
     /// Records the machine as gone for good: what it held returns to Calcifer's queue (`Store::requeue_machine`, cl-1132). A project's
     /// run held under a name it had before returns as its driver finds that name is this machine. Answers the runs it moved.
     pub(crate) fn machine_ended(&self, name: &str, reason: &str) -> Result<HashSet<RunId>, Error> {
-        let events = self.store.machine_ended(name, reason, &self.unfinished())?;
+        let events = self.store.machine_ended(name, reason, &|id| self.unkept(id))?;
         self.requeued(name, events, &store::ended_why(name, reason))
     }
 
     /// A rental its Hub is placing on another host (th-405): what its last host held returns to Calcifer's queue as from a machine
     /// lost, saying `why`. The rental stays, booting.
     pub(crate) fn machine_replaced(&self, name: &str, why: &str) -> Result<(), Error> {
-        let events = self.store.requeue_machine(name, why, &self.unfinished())?;
+        let events = self.store.requeue_machine(name, why, &|id| self.unkept(id))?;
         self.requeued(name, events, why)?;
         Ok(())
     }
@@ -1779,11 +1818,10 @@ impl Calcifer {
     /// and nothing dials the address it had. A project whose requeue errs is said and passed over: its runs' drivers, woken by the
     /// machine's change, settle them (`drive`'s ended machine).
     fn requeued(&self, name: &str, mut events: Vec<(RunId, Event)>, why: &str) -> Result<HashSet<RunId>, Error> {
-        let said = self.unfinished();
         for owner in self.owners() {
             // Tried, as every project is: one under a lock keeps its runs as they were.
             if let Ok(store) = owner.try_store() {
-                match store.requeue_machine(name, why, &said) {
+                match store.requeue_machine(name, why, &|id| self.unkept(id)) {
                     Ok(left) => events.extend(left),
                     Err(e) => warn!(machine = name, "a project's runs on it, back to the queue: {e}"),
                 }
@@ -1952,14 +1990,15 @@ impl Calcifer {
         let _ = self.events.send((id.clone(), Event::Progress { progress }));
     }
 
-    /// What each running run has said (`unfinished`): one canceled whose machine never says how it ended keeps it.
-    fn unfinished(&self) -> store::Unfinished {
-        lock(&self.live).iter().filter_map(|(id, live)| Some((id.as_str().to_owned(), unfinished(&live.words)?))).collect()
+    /// What run `id` has said that its journal hasn't: written there as its machine is lost, or never says how it ended. Its journal's
+    /// write asks (`store::Said`), so `live` is never held while a journal is waited for.
+    fn unkept(&self, id: &RunId) -> Option<store::Unkept> {
+        lock(&self.live).get(id).and_then(Live::unkept)
     }
 
     /// Returns the run to Calcifer's queue, its machine lost (`Store::requeue`, cl-1132); `unsent`: only one never sent.
     fn requeue(&self, id: &RunId, why: &str, unsent: bool) {
-        match self.with_run_store(id.as_str(), |store| store.requeue(id.as_str(), why, unsent, &self.unfinished())) {
+        match self.with_run_store(id.as_str(), |store| store.requeue(id.as_str(), why, unsent, &|id| self.unkept(id))) {
             Ok(events) => self.publish(id, events),
             Err(e) => warn!(run = %id, "{e}"),
         }
@@ -2025,9 +2064,9 @@ impl Calcifer {
     /// What run `id`'s outputs say now, as a stream of `attempt` from its machine heard them whole (`heard`), `speaker`'s words the
     /// newest (xs-209): what Calcifer holds of them grows, and the run's followers hear what was added. A stream that says what is
     /// held (attached again, or another attempt that answers the same) adds nothing. One that says anything else is another answer:
-    /// it takes the place of all that is held, and followers hear it from its start.
+    /// it takes the place of all that is held, and followers hear it from its start. Its journal has it after they do.
     fn words(&self, id: &RunId, attempt: u32, heard: &Words, speaker: &Speaker) {
-        let news = {
+        let (news, unkept) = {
             let mut live = lock(&self.live);
             let live = live.entry(id.clone()).or_default();
             if live.progress.is_none() {
@@ -2052,7 +2091,7 @@ impl Calcifer {
                 .words
                 .iter()
                 .all(|(other, words)| other == speaker || heard.get(other) == Some(words));
-            if let Some(added) = now.strip_prefix(held).filter(|_| same) {
+            let news = if let Some(added) = now.strip_prefix(held).filter(|_| same) {
                 let news = heard_as(
                     speaker,
                     live.attempt,
@@ -2060,17 +2099,54 @@ impl Calcifer {
                     added.to_owned(),
                     live.text_seq,
                 );
-                live.words.insert(speaker.clone(), now.to_owned());
+                live.words.entry(speaker.clone()).or_default().push_str(added);
                 live.text_seq += 1;
                 vec![news]
             } else {
                 live.words.clone_from(heard);
+                live.kept.clear();
                 live.attempt = attempt;
                 spoken(live)
-            }
+            };
+            (news, live.due(speaker).then(|| live.unkept()).flatten())
         };
         for event in news {
             let _ = self.events.send((id.clone(), event));
+        }
+        if let Some(unkept) = unkept {
+            self.keep(id, unkept);
+        }
+    }
+
+    /// Writes `words` into run `id`'s journal, now or not at all: whatever has the database, its stream is read on. Its next word
+    /// tries again with all that waits.
+    fn keep(&self, id: &RunId, words: store::Unkept) {
+        let kept = self.run_store_by(id.as_str(), project::RunOwner::try_store).and_then(|store| store.keep_words(id.as_str(), &words, true));
+        let mut live = lock(&self.live);
+        let Some(live) = live.get_mut(id) else { return };
+        match kept {
+            Ok(()) => live.kept.extend(words.pieces.into_iter().map(|(speaker, at, words)| (speaker, at + words.len()))),
+            Err(e) if !std::mem::replace(&mut live.unwritten, true) => warn!(run = %id, "its words so far can't be written down yet: {e}"),
+            Err(_) => {}
+        }
+    }
+
+    /// Writes all that run `id` said into its journal, waited for: it ends partway, or is sent again.
+    fn keep_all(&self, id: &RunId) -> store::Result<()> {
+        self.unkept(id).map_or(Ok(()), |words| self.with_run_store(id.as_str(), |store| store.keep_words(id.as_str(), &words, false)))
+    }
+
+    /// What the Calcifer before this one heard `id` say, for whoever reads it before its machine says it again, or never does.
+    fn recall(&self, id: &RunId) {
+        match self.with_run_store(id.as_str(), |store| store.words(id.as_str())) {
+            Ok((_, words)) if words.is_empty() => {}
+            Ok((attempt, words)) => {
+                let mut live = lock(&self.live);
+                let live = live.entry(id.clone()).or_default();
+                live.kept = words.iter().map(|(speaker, words)| (speaker.clone(), words.len())).collect();
+                (live.attempt, live.words) = (attempt, words);
+            }
+            Err(e) => warn!(run = %id, "{e}"),
         }
     }
 
@@ -2472,7 +2548,7 @@ impl Calcifer {
         tasks.spawn(async move {
             let _driving = me.driving(&id);
             let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ let error=error.into_inner(); let _=me.fail(&id,Reason {code:error.code,message:error.message,..Default::default()}); me.driver_done(&id); return; } };
-            private_io::context(scope,me.follow_to_end(&id,&wake)).await;
+            private_io::context(scope,async { me.recall(&id); me.follow_to_end(&id,&wake).await }).await;
             lock(&me.live).remove(&id);
             me.hand_on(&id).await;
             me.driver_done(&id);
@@ -2536,7 +2612,7 @@ impl Calcifer {
                 }
                 Ok(None) => {
                     let gone = format!("{name} is no machine here");
-                    match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &gone, &self.unfinished())) {
+                    match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &gone, &|id| self.unkept(id))) {
                         Ok(events) => {
                             for (left, event) in events {
                                 self.publish(&left, vec![event]);
@@ -2646,7 +2722,7 @@ impl Calcifer {
                 // This run's own store, again: a run whose machine ended never stays on it. A requeue that errs fails it at once in one
                 // line naming the machine (cl-1316: a project's requeue erred, and its run sat on a destroyed pod for 5 min).
                 let why = store::ended_why(&name, &reason);
-                match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &why, &self.unfinished())) {
+                match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &why, &|id| self.unkept(id))) {
                     Ok(left) if left.is_empty() => pause.wait(wake, None).await,
                     Ok(left) => {
                         for (run, event) in left {
@@ -2787,7 +2863,7 @@ impl Calcifer {
                 // still be running there, so only its outcome settles it; a cancel doesn't wait for it. Nothing runs again either way.
                 Err(Stop::Broken(code, message)) => {
                     if run.cancel_requested {
-                        match self.with_run_store(id.as_str(), |store| store.cancel_unanswered(id.as_str(), &name, &code, &message, &self.unfinished())) {
+                        match self.with_run_store(id.as_str(), |store| store.cancel_unanswered(id.as_str(), &name, &code, &message, &|id| self.unkept(id))) {
                             Ok(events) => self.publish(id, events),
                             Err(e) => warn!(run = %id, "{e}"),
                         }
@@ -3576,6 +3652,7 @@ impl Calcifer {
                     let moving = lock(&self.moving).remove(id);
                     if let Some(to) = moving.filter(|_| outcome.status == "canceled") {
                         self.record_batch(id, &mut batch)?;
+                        self.keep_all(id)?;
                         if let Some(events) = self.with_run_store(id.as_str(), |store| store.moved(id.as_str(), &to))? {
                             // Its clock is made again for where it goes, from that machine's quote (`quoted`).
                             if let Some(live) = lock(&self.live).get_mut(id) {
@@ -3618,12 +3695,12 @@ impl Calcifer {
                         machine_at_ms = frame.at_ms);
                     self.record_batch(id, &mut batch)?;
                     // An update succeeds only when its machine runs what it asked for.
-                    let mut outcome = match (self.machines(), self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?) {
+                    let outcome = match (self.machines(), self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?) {
                         (Some(machines), Some(row)) => machines.verified(&row, outcome).await,
                         _ => outcome,
                     };
-                    if outcome.status == "canceled" && outcome.result.is_none() {
-                        outcome.result = lock(&self.live).get(id).and_then(|live| unfinished(&live.words));
+                    if outcome.status != "succeeded" {
+                        self.keep_all(id)?;
                     }
                     // Far slower than its function is known to take: said before it settles, so what lands of it says so too.
                     self.slow_at_end(id, &outcome);
@@ -4166,9 +4243,7 @@ impl Calcifer {
     /// `spec` with the Hub access and model-source tokens minted for this send, else the run's
     /// Hub origin unless the spec names one.
     fn finish_spec(&self, run: &RunRow, spec: &mut v1::RunSpec, access: access::Access) {
-        if access.providers.is_some() {
-            spec.providers = access.providers;
-        }
+        spec.providers = access.providers;
         if access.hub.is_some() {
             spec.hub = access.hub;
         } else if spec.hub.is_none()

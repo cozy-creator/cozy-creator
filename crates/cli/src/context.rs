@@ -40,6 +40,11 @@ impl Context {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_calcifer(self, client: Client) -> Self {
+        Self { calcifer: tokio::sync::OnceCell::new_with(Some(client)), ..self }
+    }
+
     /// The Hub: `COZY_HUB_URL`, else config.toml's `hub_url`, else tensorhub.com.
     pub(crate) fn hub(&self) -> &Origin {
         &self.config.hub_url

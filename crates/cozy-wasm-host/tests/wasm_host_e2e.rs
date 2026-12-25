@@ -640,6 +640,7 @@ fn plugin_0_2_0_exercises_all_host_imports_raii_artifact_and_describe() {
             media_type: "text/plain".into(),
             length: 23,
             order: 0,
+            ..InputFile::default()
         },
     );
     let allowed_inputs = StagedInputs::from_invoke(&input_map);
@@ -1311,6 +1312,7 @@ fn wasm_sandbox_enforces_builtin_call_output_count_and_result_json_caps() {
             media_type: "text/plain".into(),
             length: 2,
             order: 0,
+            ..InputFile::default()
         },
     );
     let allowed = StagedInputs::from_invoke(&input_map);

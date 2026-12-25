@@ -238,12 +238,12 @@ fn write_guide_request(json: bool, guide: &str, out: &mut impl std::io::Write) -
     if asked.eq_ignore_ascii_case("video-editing") {
         return write_guide(json, "video-editing", node::EDITING_GUIDE, out);
     }
-    if let Some(found) = api::guides::find(asked) {
+    if let Some(found) = api::guides::for_writing(asked) {
         let written = if json {
-            let document = output::format_json(found);
+            let document = output::format_json(&found);
             writeln!(out, "{document}")
         } else {
-            let markdown = node::render_lineage_guide_markdown(found);
+            let markdown = node::render_lineage_guide_markdown(&found);
             write!(out, "{markdown}")
         };
         return finish_guide_write(written, out);
@@ -464,16 +464,17 @@ mod guide_tests {
         // Conflicts stay enforced.
         assert!(Cli::try_parse_from(["cozy", "explain", "--guide", "--schema"]).is_err());
         assert!(Cli::try_parse_from(["cozy", "explain", "--guide", "video-editing", "video"]).is_err());
-        assert!(Cli::try_parse_from(["cozy", "explain", "--catalog", "--guide", "sdxl:pony-v6"]).is_err());
+        assert!(Cli::try_parse_from(["cozy", "explain", "--catalog", "--guide", "qwen-image-2"]).is_err());
 
         // List output in Markdown and JSON.
         let mut list_md = Vec::new();
         assert_eq!(write_guide_request(false, "", &mut list_md), ExitCode::SUCCESS);
         let list_md_str = String::from_utf8(list_md).unwrap();
-        assert!(list_md_str.contains("sdxl:pony-v6"));
+        assert!(list_md_str.contains("flux-3-klein"));
         assert!(list_md_str.contains("qwen-image-2"));
-        assert!(list_md_str.contains("kandinsky-6"));
-        assert!(list_md_str.contains("hy-nomas"));
+        assert!(list_md_str.contains("minimax-h3"));
+        assert!(list_md_str.contains("minimax-h3-image"));
+        assert!(list_md_str.contains("p-h3-image"));
         assert!(list_md_str.contains("video-editing"));
 
         let mut list_json = Vec::new();
@@ -482,27 +483,34 @@ mod guide_tests {
         assert_eq!(parsed_list["schema"], api::guides::PACKAGE_GUIDES_SCHEMA);
         let guides = parsed_list["guides"].as_array().unwrap();
         assert_eq!(guides.len(), api::guides::all().len());
-        assert_eq!(guides.len(), 21);
+        assert_eq!(guides.len(), 5);
 
-        // Single lineage output (including JSON schema hint on ideogram-4-6) and BrokenPipe safety.
-        let mut pony_md = Vec::new();
-        assert_eq!(write_guide_request(false, "sdxl:pony-v6", &mut pony_md), ExitCode::SUCCESS);
-        let pony_md_str = String::from_utf8(pony_md).unwrap();
-        assert!(pony_md_str.contains("sdxl:pony-v6"));
-        assert!(pony_md_str.contains("score_9"));
+        // Single lineage output (Markdown and JSON) and BrokenPipe safety.
+        let mut qwen_md = Vec::new();
+        assert_eq!(write_guide_request(false, "qwen-image-2", &mut qwen_md), ExitCode::SUCCESS);
+        let qwen_md_str = String::from_utf8(qwen_md).unwrap();
+        assert!(qwen_md_str.contains("qwen-image-2"));
+        assert!(qwen_md_str.contains(include_str!("../../models/qwen-image-2/PROMPT_GUIDE.md").trim()));
 
-        let mut ideogram_md = Vec::new();
-        assert_eq!(write_guide_request(false, "ideogram-4-6", &mut ideogram_md), ExitCode::SUCCESS);
-        let ideogram_md_str = String::from_utf8(ideogram_md).unwrap();
-        assert!(ideogram_md_str.contains("JSON Schema Hint"));
-        assert!(ideogram_md_str.contains("high_level_description"));
+        let mut klein_md = Vec::new();
+        assert_eq!(write_guide_request(false, "flux.3-klein", &mut klein_md), ExitCode::SUCCESS);
+        let klein_md_str = String::from_utf8(klein_md).unwrap();
+        assert!(klein_md_str.contains("flux-3-klein"));
+        assert!(klein_md_str.contains(include_str!("../../models/flux-3-klein/PROMPT_GUIDE.md").trim()));
 
-        let mut pony_json = Vec::new();
-        assert_eq!(write_guide_request(true, "sdxl:pony-v6", &mut pony_json), ExitCode::SUCCESS);
-        let parsed_pony: serde_json::Value = serde_json::from_slice(&pony_json).unwrap();
-        assert_eq!(parsed_pony["lineage"], "sdxl:pony-v6");
-        assert_eq!(parsed_pony["family"], "sdxl");
-        assert_eq!(parsed_pony["prompting"]["dialect"], "pony");
+        let mut qwen_json = Vec::new();
+        assert_eq!(write_guide_request(true, "qwen-image-2", &mut qwen_json), ExitCode::SUCCESS);
+        let parsed_qwen: serde_json::Value = serde_json::from_slice(&qwen_json).unwrap();
+        assert_eq!(parsed_qwen["lineage"], "qwen-image-2");
+        assert_eq!(parsed_qwen["family"], "qwen-image-2");
+        assert_eq!(parsed_qwen["prompting"]["dialect"], "natural");
+
+        // A tool's guide is its model's, and says what the rewriter is told.
+        for asked in ["minimax-h3", "minimax-h3/generate"] {
+            let mut h3_md = Vec::new();
+            assert_eq!(write_guide_request(false, asked, &mut h3_md), ExitCode::SUCCESS);
+            assert!(String::from_utf8(h3_md).unwrap().contains(include_str!("../../models/minimax-h3/PROMPT_GUIDE.md").trim()));
+        }
 
         // Unknown guide returns NOT_FOUND (exit 4).
         let mut unknown_out = Vec::new();
@@ -512,7 +520,7 @@ mod guide_tests {
         );
 
         // Closed pipe stops cleanly for list and single lineage in both Markdown and JSON.
-        for asked in ["", "sdxl:pony-v6"] {
+        for asked in ["", "qwen-image-2"] {
             for json in [false, true] {
                 let (reader, mut writer) = std::io::pipe().unwrap();
                 drop(reader);
@@ -521,16 +529,16 @@ mod guide_tests {
         }
 
         // Live sync flag parses on `explain --guide --live`, and `discover` / `route` parse cleanly.
-        let live_cli = Cli::try_parse_from(["cozy", "explain", "--guide", "sdxl:pony-v6", "--live"]).unwrap();
+        let live_cli = Cli::try_parse_from(["cozy", "explain", "--guide", "qwen-image-2", "--live"]).unwrap();
         let Some(Command::Explain(live_args)) = live_cli.command else {
             panic!("expected explain command");
         };
         assert!(live_args.live);
-        assert_eq!(live_args.guide.as_deref(), Some("sdxl:pony-v6"));
+        assert_eq!(live_args.guide.as_deref(), Some("qwen-image-2"));
         assert!(Cli::try_parse_from(["cozy", "explain", "--live"]).is_err());
 
         assert!(Cli::try_parse_from([
-            "cozy", "discover", "--capability", "t2i", "--style", "anime", "--query", "wushu action", "--kind", "lora", "--lineage", "sdxl:pony-v6", "--json"
+            "cozy", "discover", "--capability", "t2i", "--style", "editorial", "--query", "wushu action", "--kind", "lora", "--lineage", "qwen-image-2", "--json"
         ]).is_ok());
         assert!(Cli::try_parse_from([
             "cozy", "route", "--kind", "image", "--style", "realistic", "cinematic neon samurai"

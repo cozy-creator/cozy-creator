@@ -27,8 +27,10 @@ tensorfs = { workspace = true, default-features = false }
 tracing.workspace = true
 
 [dev-dependencies]
+strassen = { path = "../../strassen", features = ["test-hooks"] }
 strassen-kernels = { workspace = true, default-features = false }
 tempfile.workspace = true
+tensorfs-tools = { workspace = true, features = ["import"] }
 varena = { workspace = true }
 
 [lints]

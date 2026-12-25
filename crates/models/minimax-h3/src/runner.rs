@@ -17,23 +17,22 @@ use strassen::exec::WeightEncoding;
 use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
-pub use strassen_model::canonical_f32_bits;
-use strassen_model::{UlyssesRowShardPlan, ulysses_broadcast_f32_slices};
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
 use crate::ref2va::{ClipRows, Ref2VaPackedPlan};
+pub use crate::video_io::canonical_f32_bits;
+use crate::video_io::{UlyssesRowShardPlan, ulysses_broadcast_f32_slices};
 use crate::{
     H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
     MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
 };
 
-/// Sub-step DiT block progress metadata emitted for host liveness heartbeats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct H3BlockProgress {
-    pub step_idx: usize,
-    pub total_steps: usize,
-    pub block_idx: usize,
-    pub total_blocks: usize,
+#[inline]
+fn invalid_op(op: &str, err: impl std::fmt::Display) -> AuthorError {
+    AuthorError::InvalidOp {
+        op: op.to_owned(),
+        detail: err.to_string(),
+    }
 }
 
 /// Data-ward Euler step scale `(1 - sigma_next / sigma) * (1 - t)`, safely returning `0.0`
@@ -658,121 +657,6 @@ fn project_h3_modality_velocity_f32<'g>(
     }
 }
 
-/// Rank-local modality token counts for [`forward_h3_video_dit_step`].
-#[derive(Debug, Clone)]
-pub struct H3VideoDitStepSpec {
-    pub blocks: H3DitBlockSpec,
-    pub text_len: usize,
-    pub cond_video_len: usize,
-    pub audio_len: usize,
-    pub target_video_len: usize,
-}
-
-/// One complete on-device MiniMax-H3 audio+video denoising step (`Ops<'g>`) with dynamic `dt`
-/// scalars and optional dynamic PDD-8 heads (`(v_w, v_b, a_w, a_b)`):
-/// projects inputs -> packs `[text | cond? | audio? | target_video?]` -> 50 DiT blocks ->
-/// `norm_out.norm` -> `proj_out` / `audio_proj_out` (or dynamic PDD-8 heads) in F32 -> Euler update!
-#[allow(clippy::too_many_arguments)]
-pub fn forward_h3_video_dit_step<'g>(
-    ops: &Ops<'g>,
-    cfg: &MinimaxH3Config,
-    spec: &H3VideoDitStepSpec,
-    video_state_f32: Value<'g>,
-    audio_state_f32: Value<'g>,
-    cond_video_f32: Option<Value<'g>>,
-    refined_text: Option<Value<'g>>,
-    adaln_step: Value<'g>,
-    norm_out_step: Value<'g>,
-    rope_cos: Value<'g>,
-    rope_sin: Value<'g>,
-    dt_video: Value<'g>,
-    dt_audio: Value<'g>,
-    pdd_heads: Option<(Value<'g>, Value<'g>, Value<'g>, Value<'g>)>,
-) -> AuthorResult<(Value<'g>, Value<'g>)> {
-    let act_dtype = ops.dtype(adaln_step)?;
-    let h = cfg.hidden_size as usize;
-    let v_dim = cfg.video_patch_dim() as usize;
-    let a_dim = cfg.audio_in_channels as usize;
-
-    let mut packed_parts = Vec::with_capacity(4);
-    if let Some(txt) = refined_text
-        && spec.text_len > 0
-    {
-        packed_parts.push(cast_if_needed(ops, txt, act_dtype)?);
-    }
-    if let Some(cond) = cond_video_f32
-        && spec.cond_video_len > 0
-    {
-        let c_h = linear_auto_cast(ops, "proj_in", cond, h, BiasMode::Required)?;
-        packed_parts.push(cast_if_needed(ops, c_h, act_dtype)?);
-    }
-    let audio_offset = packed_parts
-        .iter()
-        .try_fold(0usize, |acc, &v| Ok::<_, AuthorError>(acc + ops.shape(v)?[0]))?;
-    if spec.audio_len > 0 {
-        let a_h = linear_auto_cast(ops, "audio_proj_in", audio_state_f32, h, BiasMode::Required)?;
-        packed_parts.push(cast_if_needed(ops, a_h, act_dtype)?);
-    }
-    let video_offset = audio_offset + spec.audio_len;
-    if spec.target_video_len > 0 {
-        let v_h = linear_auto_cast(ops, "proj_in", video_state_f32, h, BiasMode::Required)?;
-        packed_parts.push(cast_if_needed(ops, v_h, act_dtype)?);
-    }
-
-    let packed_in = if packed_parts.len() == 1 {
-        packed_parts[0]
-    } else {
-        ops.concat(&packed_parts, 0)?
-    };
-    let hidden = forward_h3_dit_blocks(
-        ops,
-        cfg,
-        &spec.blocks,
-        packed_in,
-        adaln_step,
-        rope_cos,
-        rope_sin,
-    )?;
-
-    let next_video = if spec.target_video_len > 0 {
-        let v_rows = ops.slice(hidden, 0, video_offset, spec.target_video_len)?;
-        let v_pred_f32 = project_h3_modality_velocity_f32(
-            ops,
-            cfg,
-            v_rows,
-            spec.target_video_len,
-            norm_out_step,
-            0,
-            "proj_out",
-            v_dim,
-            pdd_heads.map(|(vw, vb, _, _)| (vw, vb)),
-        )?;
-        ops.add(video_state_f32, ops.scale_by(v_pred_f32, dt_video)?)?
-    } else {
-        video_state_f32
-    };
-
-    let next_audio = if spec.audio_len > 0 {
-        let a_rows = ops.slice(hidden, 0, audio_offset, spec.audio_len)?;
-        let a_pred_f32 = project_h3_modality_velocity_f32(
-            ops,
-            cfg,
-            a_rows,
-            spec.audio_len,
-            norm_out_step,
-            1,
-            "audio_proj_out",
-            a_dim,
-            pdd_heads.map(|(_, _, aw, ab)| (aw, ab)),
-        )?;
-        ops.add(audio_state_f32, ops.scale_by(a_pred_f32, dt_audio)?)?
-    } else {
-        audio_state_f32
-    };
-
-    Ok((next_video, next_audio))
-}
-
 /// Source slice inside a rank-local static prefix projection (`Text` / `CondVideo` / `CondAudio`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H3StaticRun {
@@ -1290,22 +1174,43 @@ pub struct H3DenoiseOutput {
     pub target_audio_cols: usize,
 }
 
-/// Read static per-block `(norm1.weight, norm2.weight)` vectors `[H]` through `req.read_weight_f32`
-/// for pre-folding into `adaln_step` (0.3 ms from in-memory 1D entries; returns `None` if any
+/// Resumable denoising result returned by [`denoise_h3_ref2va_resumable_on_request`] (`cr-497`).
+pub enum H3DenoiseOutcome {
+    /// Completed all remaining denoising steps on rank 0 (or single GPU).
+    Completed(H3DenoiseOutput),
+    /// Completed all remaining denoising steps cleanly on a Ulysses follower rank (`rank > 0`).
+    FollowerCompleted,
+    /// Cooperatively paused at a step boundary on rank 0 (or single GPU) with updated post-step
+    /// target latents ready for compact host checkpointing.
+    Paused {
+        next_step: usize,
+        total_steps: usize,
+        target_video_f32: Vec<f32>,
+        target_audio_f32: Vec<f32>,
+    },
+    /// Cooperatively paused at the exact same lockstep `next_step` on a follower rank (`rank > 0`).
+    FollowerPaused {
+        next_step: usize,
+        total_steps: usize,
+    },
+}
+
+/// Read static per-block `(norm1.weight, norm2.weight)` vectors `[H]` once at mount time from
+/// [`CheckpointWeightStore::read_f32`] for pre-folding into `adaln_step` (returns `None` if any
 /// layer is absent or has mismatched length).
-pub fn load_h3_block_norm_weights_on_request(
-    req: &Request<'_>,
+pub fn load_h3_block_norm_weights_from_store(
+    store: &CheckpointWeightStore,
     slot: &str,
     num_layers: usize,
     hidden_size: usize,
 ) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
     let mut out = Vec::with_capacity(num_layers);
     for i in 0..num_layers {
-        let w1 = req
-            .read_weight_f32(slot, &format!("transformer_blocks.{i}.norm1.weight"))
+        let w1 = store
+            .read_f32(slot, &format!("transformer_blocks.{i}.norm1.weight"))
             .ok()?;
-        let w2 = req
-            .read_weight_f32(slot, &format!("transformer_blocks.{i}.norm2.weight"))
+        let w2 = store
+            .read_f32(slot, &format!("transformer_blocks.{i}.norm2.weight"))
             .ok()?;
         if w1.len() != hidden_size || w2.len() != hidden_size {
             return None;
@@ -1313,6 +1218,77 @@ pub fn load_h3_block_norm_weights_on_request(
         out.push((w1, w2));
     }
     Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn h3_ref2va_step_predict<'g>(
+    ops: &Ops<'g>,
+    cfg: &MinimaxH3Config,
+    phase_segments: &[H3PackedSegment],
+    pack_runs: &[H3PackRun],
+    regime_rep_step: [usize; 2],
+    num_steps: usize,
+    global_seq: usize,
+    protected_prefix: usize,
+    attn_policy: &AttentionPolicy,
+    outlier_key_blocks: &[bool],
+    is_sp: bool,
+    ff_stripes: usize,
+    fold_norm_weights: bool,
+    has_pdd_heads: bool,
+    target_v_len: usize,
+    target_a_len: usize,
+    xs: &[Value<'g>],
+    st: &Step<'g>,
+    cond: (Option<Value<'g>>, Option<Value<'g>>, Value<'g>, Value<'g>),
+) -> AuthorResult<Vec<Option<Value<'g>>>> {
+    let (st_v, pz, c, s) = cond;
+    let regime = (st.regime() as usize).min(1);
+    let update_video = st.stream_active(0);
+    let update_audio = st.stream_active(1);
+    let adaln_step = st.tensor("adaln")?;
+    let norm_out_step = st.tensor("norm_out")?;
+    let pdd_v = (has_pdd_heads && target_v_len > 0 && update_video)
+        .then(|| Ok::<_, AuthorError>((st.tensor("pdd_vw")?, st.tensor("pdd_vb")?)))
+        .transpose()?;
+    let pdd_a = (has_pdd_heads && target_a_len > 0 && update_audio)
+        .then(|| Ok::<_, AuthorError>((st.tensor("pdd_aw")?, st.tensor("pdd_ab")?)))
+        .transpose()?;
+    let spec = H3Ref2VaStepSpec {
+        blocks: H3DitBlockSpec {
+            segments: phase_segments.to_vec(),
+            step_idx: regime_rep_step[regime],
+            total_steps: num_steps,
+            global_seq_len: global_seq,
+            protected_prefix,
+            attn_policy: attn_policy.clone(),
+            outlier_key_blocks: outlier_key_blocks.to_vec(),
+            sequence_parallel: is_sp,
+            ff_stripes,
+            fold_norm_weights,
+        },
+        pack_runs: pack_runs.to_vec(),
+        target_video_len: target_v_len,
+        target_audio_len: target_a_len,
+        update_video,
+        update_audio,
+    };
+    let (v_pred, a_pred) = forward_h3_ref2va_dit_velocities(
+        ops,
+        cfg,
+        &spec,
+        xs[0],
+        xs[1],
+        st_v,
+        pz,
+        adaln_step,
+        norm_out_step,
+        c,
+        s,
+        pdd_v,
+        pdd_a,
+    )?;
+    Ok(vec![v_pred, a_pred])
 }
 
 /// Execute complete MiniMax-H3 audio+video denoising (`FL2VA`, `Ref2VA`, `PDD-8 Turbo`,
@@ -1326,6 +1302,54 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
     req: &mut Request<'r>,
     cfg: &MinimaxH3Config,
     plan: &mut Ref2VaPackedPlan,
+    clips: Option<&mut ClipRows>,
+    schedule: &H3DualSchedule,
+    text_cond: H3TextCondInput<'_, 'r>,
+    pdd8_heads: Option<&PddOutputHeads>,
+    adaln_source: &H3AdalnSource,
+    attn_policy: &AttentionPolicy,
+    outlier_key_blocks: &[bool],
+    block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
+    report_steps: bool,
+) -> AuthorResult<Option<H3DenoiseOutput>> {
+    match denoise_h3_ref2va_resumable_on_request(
+        req,
+        cfg,
+        plan,
+        clips,
+        schedule,
+        text_cond,
+        pdd8_heads,
+        adaln_source,
+        attn_policy,
+        outlier_key_blocks,
+        block_norm_weights,
+        report_steps,
+        0,
+        false,
+    )
+    .await?
+    {
+        H3DenoiseOutcome::Completed(out) => Ok(Some(out)),
+        H3DenoiseOutcome::FollowerCompleted => Ok(None),
+        H3DenoiseOutcome::Paused { .. } | H3DenoiseOutcome::FollowerPaused { .. } => {
+            Err(AuthorError::InvalidOp {
+                op: "denoise_h3_ref2va_on_request".into(),
+                detail: "non-resumable denoise unexpectedly paused".into(),
+            })
+        }
+    }
+}
+
+/// Resumable MiniMax-H3 audio+video denoising starting at `start_step` (`0..num_steps`),
+/// checking [`Request::check_yield_at_step`] after each step when `resumable == true` and
+/// preserving exact `sol_dense_steps` / `ClipRows::release` / sparse-window semantics across
+/// step-boundary pause & resume (`cr-497`).
+#[allow(clippy::too_many_arguments)]
+pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
+    req: &mut Request<'r>,
+    cfg: &MinimaxH3Config,
+    plan: &mut Ref2VaPackedPlan,
     mut clips: Option<&mut ClipRows>,
     schedule: &H3DualSchedule,
     text_cond: H3TextCondInput<'_, 'r>,
@@ -1333,19 +1357,41 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
     adaln_source: &H3AdalnSource,
     attn_policy: &AttentionPolicy,
     outlier_key_blocks: &[bool],
+    block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
     report_steps: bool,
-) -> AuthorResult<Option<H3DenoiseOutput>> {
+    start_step: usize,
+    resumable: bool,
+) -> AuthorResult<H3DenoiseOutcome> {
     let num_steps = schedule.num_evaluations();
     let h = cfg.hidden_size as usize;
     let v_dim = cfg.video_patch_dim() as usize;
     let a_dim = cfg.audio_in_channels as usize;
     let t_dim = cfg.text_dim as usize;
     let half = cfg.rotary_dim() / 2;
-    let rank_cfg = req.ulysses_rank();
+    let rank_cfg = req.distributed().rank();
     let is_sp = rank_cfg.is_distributed();
 
+    if start_step > num_steps {
+        return Err(AuthorError::InvalidOp {
+            op: "denoise_h3_ref2va_resumable_on_request".into(),
+            detail: format!("start_step {start_step} exceeds total steps {num_steps}"),
+        });
+    }
+    if start_step == num_steps {
+        if is_sp && rank_cfg.rank != 0 {
+            return Ok(H3DenoiseOutcome::FollowerCompleted);
+        }
+        return Ok(H3DenoiseOutcome::Completed(H3DenoiseOutput {
+            target_video_f32: plan.target_video_slice().to_vec(),
+            target_audio_f32: plan.target_audio_slice().to_vec(),
+            target_audio_rows: plan.target_audio_rows(),
+            target_audio_cols: a_dim,
+        }));
+    }
+
     // Split step loop cleanly into 1 phase (or 2 if `ClipRows::release` shrinks the sequence at
-    // `schedule.sol_dense_steps`). Each phase runs through `Request::sample_streams(...)`!
+    // `schedule.sol_dense_steps`). Handle resuming before, at, or after `sol_dense_steps` so
+    // `ClipRows::release` fires at the exact same global step boundary as an uninterrupted run!
     let split_step = if clips.as_ref().is_some_and(|c| c.releases())
         && schedule.sol_dense_steps > 0
         && schedule.sol_dense_steps < num_steps
@@ -1354,10 +1400,12 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
     } else {
         None
     };
-    let phases: Vec<(usize, usize)> = match split_step {
-        Some(mid) => vec![(0, mid), (mid, num_steps)],
-        None => vec![(0, num_steps)],
+    let phases: Vec<(usize, usize, bool)> = match split_step {
+        Some(mid) if start_step < mid => vec![(start_step, mid, false), (mid, num_steps, true)],
+        Some(_) => vec![(start_step, num_steps, true)],
+        None => vec![(start_step, num_steps, false)],
     };
+    let total_phases = phases.len();
 
     let mut cur_target_video = plan.target_video_slice().to_vec();
     let mut cur_target_audio = plan.target_audio_slice().to_vec();
@@ -1389,18 +1437,13 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         None
     };
 
-    let block_norm_weights =
-        load_h3_block_norm_weights_on_request(req, "model", cfg.num_layers, h);
     let fold_norm_weights = block_norm_weights.is_some();
 
-    for (phase_idx, (step_lo, step_hi)) in phases.into_iter().enumerate() {
-        if phase_idx > 0
+    for (phase_idx, (step_lo, step_hi, release_clips)) in phases.into_iter().enumerate() {
+        if release_clips
             && let Some(ref mut c) = clips
         {
-            let dropped = c.release(plan).map_err(|e| AuthorError::InvalidOp {
-                op: "ClipRows::release".into(),
-                detail: e.to_string(),
-            })?;
+            let dropped = c.release(plan).map_err(|e| invalid_op("ClipRows::release", e))?;
             if dropped > 0 {
                 tracing::info!(
                     dropped,
@@ -1410,12 +1453,8 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
             }
         }
 
-        let stage = build_local_ref2va_stage(cfg, plan, rank_cfg).map_err(|e| {
-            AuthorError::InvalidOp {
-                op: "build_local_ref2va_stage".into(),
-                detail: e.to_string(),
-            }
-        })?;
+        let stage = build_local_ref2va_stage(cfg, plan, rank_cfg)
+            .map_err(|e| invalid_op("build_local_ref2va_stage", e))?;
 
         // 1. Project rank-local static rows (`token_refiner` + `proj_in(cond_v)` + `audio_proj_in(cond_a)`)
         //    100% on-device directly into `static_dev` (ZERO D2H/H2D copy!).
@@ -1470,8 +1509,12 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
 
         // 2. Pack rank-local initial `(video, audio)` state slices, RoPE, and phase-invariant
         //    AdaLN + optional PDD-8 head tensor tables onto `MultiStreamSampler`.
-        let ff_stripes = req.recommend_ffn_row_stripes(stage.s_r, cfg.ffn_dim as usize);
-        let effective_vram = req.vram_budget_bytes();
+        let mem = req.memory_phase(MemoryPhase::PreDenoise {
+            rows: stage.s_r,
+            ffn_dim: cfg.ffn_dim as usize,
+        });
+        let ff_stripes = mem.ffn_row_stripes;
+        let effective_vram = mem.vram_budget_bytes;
         let target_v_len = stage.video_shard.local_row_count;
         let target_a_len = stage.audio_shard.local_row_count;
 
@@ -1514,10 +1557,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         let (r_start, r_end) = stage.local_packed_range;
         let (phase_segments, per_step_segments) =
             build_phase_local_segments(plan, step_lo, step_hi, r_start, r_end, stage.pad_len)
-                .map_err(|e| AuthorError::InvalidOp {
-                    op: "build_phase_local_segments".into(),
-                    detail: e.to_string(),
-                })?;
+                .map_err(|e| invalid_op("build_phase_local_segments", e))?;
 
         let phase_steps = step_hi - step_lo;
         let mut adaln_rows = Vec::with_capacity(phase_steps);
@@ -1538,12 +1578,9 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
                     slot_ts,
                     &[tv, ta],
                     DType::Bf16,
-                    block_norm_weights.as_deref(),
+                    block_norm_weights,
                 )
-                .map_err(|e| AuthorError::InvalidOp {
-                    op: "pack_step_tensors_with_norms".into(),
-                    detail: e.to_string(),
-                })?;
+                .map_err(|e| invalid_op("pack_step_tensors_with_norms", e))?;
             adaln_rows.push(adaln_h);
             norm_rows.push(norm_h);
 
@@ -1585,17 +1622,11 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
                 let (vw, vb) = heads
                     .video
                     .head_params(s_idx)
-                    .map_err(|e| AuthorError::InvalidOp {
-                        op: "h3_pdd_heads".into(),
-                        detail: e.to_string(),
-                    })?;
+                    .map_err(|e| invalid_op("h3_pdd_heads", e))?;
                 let (aw, ab) = heads
                     .audio
                     .head_params(s_idx)
-                    .map_err(|e| AuthorError::InvalidOp {
-                        op: "h3_pdd_heads".into(),
-                        detail: e.to_string(),
-                    })?;
+                    .map_err(|e| invalid_op("h3_pdd_heads", e))?;
                 vws.push(HostTensor::from_f32(vw, vec![v_dim, h])?);
                 vbs.push(HostTensor::from_f32(vb, vec![v_dim])?);
                 aws.push(HostTensor::from_f32(aw, vec![a_dim, h])?);
@@ -1622,61 +1653,73 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
 
         let t_phase = Instant::now();
         let cond = (static_dev.as_ref(), pad_dev.as_ref(), &cos_dev, &sin_dev);
-        let finals = req
-            .sample_streams(
-                vec![init_v, init_a],
-                &sampler,
-                &cond,
-                |ops, xs, st, (st_v, pz, c, s)| {
-                    let regime = (st.regime() as usize).min(1);
-                    let update_video = st.stream_active(0);
-                    let update_audio = st.stream_active(1);
-                    let adaln_step = st.tensor("adaln")?;
-                    let norm_out_step = st.tensor("norm_out")?;
-                    let pdd_v = (has_pdd_heads && target_v_len > 0 && update_video)
-                        .then(|| Ok::<_, AuthorError>((st.tensor("pdd_vw")?, st.tensor("pdd_vb")?)))
-                        .transpose()?;
-                    let pdd_a = (has_pdd_heads && target_a_len > 0 && update_audio)
-                        .then(|| Ok::<_, AuthorError>((st.tensor("pdd_aw")?, st.tensor("pdd_ab")?)))
-                        .transpose()?;
-                    let spec = H3Ref2VaStepSpec {
-                        blocks: H3DitBlockSpec {
-                            segments: phase_segments.clone(),
-                            step_idx: regime_rep_step[regime],
-                            total_steps: num_steps,
-                            global_seq_len: stage.global_seq,
+        let (finals, paused_info) = if resumable {
+            match req
+                .sample_streams_resumable(
+                    vec![init_v, init_a],
+                    &sampler,
+                    &cond,
+                    |ops, xs, st, c| {
+                        h3_ref2va_step_predict(
+                            ops,
+                            cfg,
+                            &phase_segments,
+                            &stage.pack_runs,
+                            regime_rep_step,
+                            num_steps,
+                            stage.global_seq,
                             protected_prefix,
-                            attn_policy: attn_policy.clone(),
-                            outlier_key_blocks: outlier_key_blocks.to_vec(),
-                            sequence_parallel: is_sp,
+                            attn_policy,
+                            outlier_key_blocks,
+                            is_sp,
                             ff_stripes,
                             fold_norm_weights,
-                        },
-                        pack_runs: stage.pack_runs.clone(),
-                        target_video_len: target_v_len,
-                        target_audio_len: target_a_len,
-                        update_video,
-                        update_audio,
-                    };
-                    let (v_pred, a_pred) = forward_h3_ref2va_dit_velocities(
+                            has_pdd_heads,
+                            target_v_len,
+                            target_a_len,
+                            xs,
+                            st,
+                            c,
+                        )
+                    },
+                )
+                .await?
+            {
+                SampleOutcome::Completed(ts) => (ts, None),
+                SampleOutcome::Paused {
+                    state_tensors,
+                    next_step,
+                    total_steps,
+                } => (state_tensors, Some((next_step, total_steps))),
+            }
+        } else {
+            let ts = req
+                .sample_streams(vec![init_v, init_a], &sampler, &cond, |ops, xs, st, c| {
+                    h3_ref2va_step_predict(
                         ops,
                         cfg,
-                        &spec,
-                        xs[0],
-                        xs[1],
-                        st_v,
-                        pz,
-                        adaln_step,
-                        norm_out_step,
+                        &phase_segments,
+                        &stage.pack_runs,
+                        regime_rep_step,
+                        num_steps,
+                        stage.global_seq,
+                        protected_prefix,
+                        attn_policy,
+                        outlier_key_blocks,
+                        is_sp,
+                        ff_stripes,
+                        fold_norm_weights,
+                        has_pdd_heads,
+                        target_v_len,
+                        target_a_len,
+                        xs,
+                        st,
                         c,
-                        s,
-                        pdd_v,
-                        pdd_a,
-                    )?;
-                    Ok(vec![v_pred, a_pred])
-                },
-            )
-            .await?;
+                    )
+                })
+                .await?;
+            (ts, None)
+        };
 
         let local_v_out = if target_v_len > 0 {
             req.readback(&finals[0]).await?.to_f32()?
@@ -1692,6 +1735,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         tracing::info!(
             phase = phase_idx,
             steps = phase_steps,
+            paused = paused_info.is_some(),
             phase_ms = format_args!("{:.1}", t_phase.elapsed().as_secs_f64() * 1000.0),
             "MiniMax-H3 pure #[entrypoint] sample_streams phase complete"
         );
@@ -1712,8 +1756,23 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
             cur_target_audio = gathered_a;
         }
 
+        if let Some((next_step, total_steps)) = paused_info {
+            if is_sp && rank_cfg.rank != 0 {
+                return Ok(H3DenoiseOutcome::FollowerPaused {
+                    next_step,
+                    total_steps,
+                });
+            }
+            return Ok(H3DenoiseOutcome::Paused {
+                next_step,
+                total_steps,
+                target_video_f32: cur_target_video,
+                target_audio_f32: cur_target_audio,
+            });
+        }
+
         // If another phase follows (mid-loop ClipRows release), broadcast updated targets to all ranks!
-        if is_sp && phase_idx == 0 && split_step.is_some() {
+        if is_sp && phase_idx + 1 < total_phases {
             let v_len = total_v_rows * v_dim;
             let a_len = total_a_rows * a_dim;
             let rank0_pair = [cur_target_video.as_slice(), cur_target_audio.as_slice()];
@@ -1728,9 +1787,9 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
     }
 
     if is_sp && rank_cfg.rank != 0 {
-        return Ok(None);
+        return Ok(H3DenoiseOutcome::FollowerCompleted);
     }
-    Ok(Some(H3DenoiseOutput {
+    Ok(H3DenoiseOutcome::Completed(H3DenoiseOutput {
         target_video_f32: cur_target_video,
         target_audio_f32: cur_target_audio,
         target_audio_rows: total_a_rows,
@@ -2027,7 +2086,7 @@ impl H3AdalnSource {
 }
 
 /// Derive the exact single-source-of-truth [`WeightManifest`] for `MiniMaxH3Transformer3DModel`
-/// purely from `Ops::record` (638 canonical tensors, 313 quantizable linears; zero `WeightLoader`).
+/// purely from `Ops::record` (638 canonical tensors, 313 quantizable linears).
 pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManifest> {
     let probe = ProbeWeightResolver;
     let h = cfg.hidden_size as usize;
@@ -2043,7 +2102,7 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
     )
     .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;
 
-    let spec = H3VideoDitStepSpec {
+    let spec = H3Ref2VaStepSpec {
         blocks: H3DitBlockSpec {
             segments: vec![
                 H3PackedSegment {
@@ -2075,16 +2134,21 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
             ff_stripes: 1,
             fold_norm_weights: false,
         },
-        text_len: 2,
-        cond_video_len: 0,
-        audio_len: 2,
+        pack_runs: vec![
+            H3PackRun::Static { offset: 0, len: 2 },
+            H3PackRun::TargetAudio { offset: 0, len: 2 },
+            H3PackRun::TargetVideo { offset: 0, len: 2 },
+        ],
         target_video_len: 2,
+        target_audio_len: 2,
+        update_video: true,
+        update_audio: true,
     };
     let step_g = Ops::record_multi(
         &[
             ("video", TensorDesc::contiguous(vec![2, v_dim], DType::F32)),
             ("audio", TensorDesc::contiguous(vec![2, a_dim], DType::F32)),
-            ("text", TensorDesc::contiguous(vec![2, h], DType::Bf16)),
+            ("static", TensorDesc::contiguous(vec![2, h], DType::Bf16)),
             (
                 "adaln",
                 TensorDesc::contiguous(vec![cfg.num_layers, 3, 6, h], DType::Bf16),
@@ -2092,28 +2156,25 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
             ("norm_out", TensorDesc::contiguous(vec![2, 2, h], DType::Bf16)),
             ("cos", TensorDesc::contiguous(vec![6, half], DType::F32)),
             ("sin", TensorDesc::contiguous(vec![6, half], DType::F32)),
-            ("dt_v", TensorDesc::contiguous(vec![1], DType::F32)),
-            ("dt_a", TensorDesc::contiguous(vec![1], DType::F32)),
         ],
         &probe,
         |ops, xs| {
-            let (nv, na) = forward_h3_video_dit_step(
+            let (vp, ap) = forward_h3_ref2va_dit_velocities(
                 ops,
                 cfg,
                 &spec,
                 xs[0],
                 xs[1],
-                None,
                 Some(xs[2]),
+                None,
                 xs[3],
                 xs[4],
                 xs[5],
                 xs[6],
-                xs[7],
-                xs[8],
+                None,
                 None,
             )?;
-            Ok(vec![nv, na])
+            Ok(vec![vp.expect("video velocity"), ap.expect("audio velocity")])
         },
     )
     .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;
@@ -2140,16 +2201,8 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
     }
 
     let refs: Vec<&strassen::exec::OpGraph> = graphs.iter().collect();
-    derive_manifest_from_graphs(&refs, Some("model"), |key| {
-        key == "context_embedder.weight"
-            || (key.starts_with("token_refiner.refiner_blocks.")
-                && key.ends_with(".weight")
-                && (key.contains(".attn.to_") || key.contains(".ff.net.")))
-            || (key.starts_with("transformer_blocks.")
-                && key.ends_with(".weight")
-                && (key.contains(".attn.to_") || key.contains(".ff.net.")))
-    })
-    .map_err(|e| MinimaxH3Error::Config(e.to_string()))
+    derive_manifest_from_graphs(&refs, Some("model"), crate::is_h3_quantizable_linear)
+        .map_err(|e| MinimaxH3Error::Config(e.to_string()))
 }
 
 #[cfg(test)]
@@ -2159,11 +2212,10 @@ mod tests {
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
     use strassen::author::{CheckpointWeightStore, HostTensor};
     use strassen::{Engine, SmArch};
-    use strassen_model::{
-        HostAuthorSession, LocalRunHarness, gather_row_runs_f32, scatter_rank_shards_f32,
-    };
+    use strassen_model::{HostAuthorSession, LocalRunHarness};
 
     use super::*;
+    use crate::video_io::{gather_row_runs_f32, scatter_rank_shards_f32};
 
     fn tiny_refiner_cfg() -> MinimaxH3Config {
         let mut cfg = MinimaxH3Config::fl2va();
@@ -2200,13 +2252,13 @@ mod tests {
 
     fn run_static_proj_for_test(
         host: &mut HostAuthorSession,
-        ctx: &mut strassen_model::RunCtx<'_>,
+        env: &mut strassen_model::InvocationEnv<'_>,
         cfg: &MinimaxH3Config,
         runs: &[H3StaticRun],
         text_in: &Option<HostTensor>,
     ) -> strassen_model::Result<HostTensor> {
-        let env = (cfg, runs, text_in);
-        host.run_request_with(ctx, 1, &env, |r, (c, sr, th)| {
+        let arg = (cfg, runs, text_in);
+        host.run_request_with(env, 1, &arg, |r, (c, sr, th)| {
             Box::pin(async move {
                 let t_dev = match th {
                     Some(x) => Some(r.import(x.clone()).await?),
@@ -2249,15 +2301,15 @@ mod tests {
             cold_host_b.store().lora_epoch()
         );
         let cold_a = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut cold_host_a, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut cold_host_a, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let cold_b = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut cold_host_b, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut cold_host_b, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
@@ -2281,22 +2333,22 @@ mod tests {
         );
 
         let warm_a1 = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut warm_host_a, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut warm_host_a, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let warm_b = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut warm_host_b, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut warm_host_b, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let warm_a2 = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut warm_host_a, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut warm_host_a, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
@@ -2361,20 +2413,20 @@ mod tests {
             Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
         let mut harness = LocalRunHarness::new();
         let out_a1 = {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora_a));
-            run_static_proj_for_test(&mut host, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(Arc::clone(&lora_a));
+            run_static_proj_for_test(&mut host, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let bad_res = {
-            let mut ctx = harness.ctx().unwrap().with_loras(bad_lora_b);
-            run_static_proj_for_test(&mut host, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(bad_lora_b);
+            run_static_proj_for_test(&mut host, &mut env, &cfg, &runs, &text_in)
         };
         assert!(bad_res.is_err(), "malformed LoRA must fail loudly");
         let out_a2 = {
-            let mut ctx = harness.ctx().unwrap().with_loras(lora_a);
-            run_static_proj_for_test(&mut host, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(lora_a);
+            run_static_proj_for_test(&mut host, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
@@ -2664,18 +2716,18 @@ mod tests {
             Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
         let mut harness = LocalRunHarness::new();
 
-        // Warm session first calls `sync_loras`, then runs `run_request_with` with `ctx.loras() == lora`.
+        // Warm session first calls `sync_loras`, then runs `run_request_with` with `env.loras() == lora`.
         assert!(host_warm.sync_loras(&lora).unwrap());
         let out_warm = {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora));
-            run_static_proj_for_test(&mut host_warm, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(Arc::clone(&lora));
+            run_static_proj_for_test(&mut host_warm, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let out_cold = {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora));
-            run_static_proj_for_test(&mut host_cold, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(Arc::clone(&lora));
+            run_static_proj_for_test(&mut host_cold, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()

@@ -1,4 +1,4 @@
-//! Post-gen Face Swap & Identity Lock crate on `strassen::v1` (`cozy-creator#4347`, Phase 2).
+//! Post-gen Face Swap & Identity Lock crate on Strassen (`cozy-creator#4347`, Phase 2).
 //!
 //! Builds directly on [`face_detailer`] (zero code duplication, zero new external crates) with
 //! strict `#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`, and competing swap backends:

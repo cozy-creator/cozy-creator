@@ -397,9 +397,7 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         return Err(Error::new(Kind::Validation, "edit_text_unsupported", msg)
             .remedy("Use `<name>` to inline a text asset, and reserve `<edit:name>` for image or video assets."));
     }
-    if binder.edit_target.is_some()
-        && !api::calcifer::tool::supports_instruction_edit(call.package)
-    {
+    if binder.edit_target.is_some() && !call.callable.supports_instruction_edit() {
         let msg = format!(
             "{}: {} does not support instruction-based image editing (`<edit:name>`).",
             call.name, call.title
@@ -2895,6 +2893,10 @@ mod tests {
         .unwrap();
         let ideo_callable: Callable = serde_json::from_value(json!({
             "name": "generate",
+            "retired_fields": {
+                "snapback": "The `snapback` option is retired; use `<edit:name>` in your prompt instead.",
+                "diff_snapback": "The `diff_snapback` option is retired; use `<edit:name>` in your prompt instead."
+            },
             "request": {
                 "fields": [
                     {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "optional"}
@@ -4152,13 +4154,29 @@ mod tests {
             },
             Standing::default(),
         ];
-        let sdxl_builtin = api::builtins::find("sdxl").expect("sdxl builtin");
-        let sdxl_interface = sdxl_builtin.interface();
-        let sdxl_callable = sdxl_interface
-            .callables
-            .iter()
-            .find(|c| c.name == "image")
-            .expect("sdxl/image callable");
+        let sdxl_interface = api::interface::Interface::parse(&json!({
+            "format": "cozy.package/1",
+            "package": "_/sdxl",
+            "release": "0.1.0",
+            "functions": [{
+                "name": "image",
+                "supports_edit": false,
+                "request": {
+                    "fields": [
+                        {"name": "prompt", "type": {"prompt": {"kinds": ["image"], "labels": [{"as": "{description}"}]}}},
+                        {"name": "image", "type": {"union": ["null", {"asset": "image"}]}, "wire": "optional"},
+                        {"name": "control", "type": {"union": ["null", {"list": {"fields": [
+                            {"name": "image", "type": {"asset": "image"}},
+                            {"name": "kind", "type": "str"},
+                            {"name": "strength", "type": "float"}
+                        ]}}]}, "wire": "optional"}
+                    ]
+                },
+                "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
+            }]
+        }))
+        .expect("synthetic sdxl interface");
+        let sdxl_callable = &sdxl_interface.callables[0];
         let gone = BTreeSet::new();
 
         // 1. `<edit:hero>` on SDXL is refused cleanly with `edit_unsupported`.
@@ -4190,7 +4208,7 @@ mod tests {
             assert!(err.message.contains("does not support instruction-based image editing"));
             let remedy = err.remedy.as_deref().unwrap_or_default();
             assert!(remedy.contains("Qwen-Image 2.1"));
-            assert!(remedy.contains("Fibo-2"));
+            assert!(remedy.contains("FLUX.3 Klein"));
         }
 
         // 1b. Multiple `<edit:...>` mentions on SDXL still report `edit_unsupported` first (not `multiple_edit_targets`).
@@ -4350,30 +4368,7 @@ mod tests {
         assert_eq!(refs[0]["role"], json!("edit"));
         assert_eq!(refs[1]["key"], json!("hero_v1"));
 
-        // 2. FLUX.2: `image {n}` + edit promoted to slot 0 (`image 1`)!
-        let (text, refs, _) = bind_for(
-            "_/flux-2",
-            "generate",
-            "prompt",
-            json!({ "prompt": "Put <hero.v1> into <edit:canvas.bg>" }),
-            None,
-        );
-        assert_eq!(text, "Put image 2 into image 1");
-        assert_eq!(refs[0]["key"], json!("canvas_bg"));
-        assert_eq!(refs[0]["role"], json!("edit"));
-
-        // 3. Ideogram 4.6: `image {n}` + edit promoted to slot 0!
-        let (text, refs, _) = bind_for(
-            "_/ideogram-4-6",
-            "image",
-            "prompt",
-            json!({ "prompt": "Composite <hero.v1> onto <edit:canvas.bg>" }),
-            None,
-        );
-        assert_eq!(text, "Composite image 2 onto image 1");
-        assert_eq!(refs[0]["key"], json!("canvas_bg"));
-
-        // 4. FLUX.3 Klein: default `image {n}` vs layout `<ref_image_{i}>` via CEL `when` rules
+        // 2. FLUX.3 Klein: default `image {n}` vs layout `<ref_image_{i}>` via CEL `when` rules
         //    (render-time `prompt_upsampling` removed by xs-261 B7).
         let (text, _, _) = bind_for(
             "_/flux-3-klein",
@@ -4395,70 +4390,7 @@ mod tests {
         );
         assert_eq!(text, "Move <ref_image_1> into <ref_image_0>");
 
-        // 5. Krea 2 & MOSS: 1-ref `.` -> ` ` normalization vs multi-ref `image {n}`!
-        for pkg in ["_/krea-2", "_/moss-image"] {
-            let (text1, _, _) = bind_for(
-                pkg,
-                "generate",
-                "prompt",
-                json!({ "prompt": "Portrait of <hero.v1> smiling" }),
-                None,
-            );
-            assert_eq!(text1, "Portrait of hero v1 smiling", "1-ref {pkg}");
-            let (text2, refs2, _) = bind_for(
-                pkg,
-                "generate",
-                "prompt",
-                json!({ "prompt": "Add <hero.v1> to <edit:canvas.bg>" }),
-                None,
-            );
-            assert_eq!(text2, "Add image 2 to image 1", "multi-ref {pkg}");
-            assert_eq!(refs2[0]["key"], json!("canvas_bg"));
-        }
-
-        // 6. FIBO 2: 1-ref `.` -> ` ` vs multi-ref `<image_{n}>`, plus `max: 4` truncation + edit safety!
-        let (text1, _, _) = bind_for(
-            "_/fibo-2",
-            "image",
-            "prompt",
-            json!({ "prompt": "Studio shot of <hero.v1>" }),
-            None,
-        );
-        assert_eq!(text1, "Studio shot of hero v1");
-        let (text2, refs2, unused2) = bind_for(
-            "_/fibo-2",
-            "image",
-            "prompt",
-            json!({ "prompt": "Combine <hero.v1> <prop1> <prop2> <prop3> into <edit:canvas.bg>" }),
-            None,
-        );
-        assert_eq!(refs2.len(), 4, "FIBO 2 caps references at max: 4");
-        assert_eq!(refs2[0]["key"], json!("canvas_bg"), "edit target never dropped past max");
-        assert!(text2.contains("<image_1>"), "edit target rendered as <image_1>: {text2}");
-        assert!(text2.contains("<image_2>"), "hero rendered as <image_2>: {text2}");
-        assert!(
-            unused2.iter().any(|u| u.mention == "prop3" && u.why.contains("at most 4")),
-            "expected max=4 unused entry, got: {unused2:?}"
-        );
-
-        // 7. HunyuanImage 3: `图{n}` + `max: 3` truncation!
-        let (text_hy, refs_hy, unused_hy) = bind_for(
-            "_/hunyuan-image-3",
-            "image",
-            "prompt",
-            json!({ "prompt": "Put <hero.v1> <prop1> <prop2> in <edit:canvas.bg>" }),
-            None,
-        );
-        assert_eq!(refs_hy.len(), 3, "HunyuanImage 3 caps references at max: 3");
-        assert_eq!(refs_hy[0]["key"], json!("canvas_bg"));
-        assert!(text_hy.contains("图1"), "edit target rendered as 图1: {text_hy}");
-        assert!(text_hy.contains("图2"), "hero rendered as 图2: {text_hy}");
-        assert!(
-            unused_hy.iter().any(|u| u.mention == "prop2" && u.why.contains("at most 3")),
-            "expected max=3 unused entry, got: {unused_hy:?}"
-        );
-
-        // 8. MiniMax-H3-Image & P-H3-Image: `<Picture {n}>`!
+        // 3. MiniMax-H3-Image & P-H3-Image: `<Picture {n}>`!
         for (pkg, func) in [("_/minimax-h3-image", "generate"), ("_/p-h3-image", "generate")] {
             let (text_p, refs_p, _) = bind_for(
                 pkg,
@@ -4471,32 +4403,89 @@ mod tests {
             assert_eq!(refs_p[0]["key"], json!("canvas_bg"));
         }
 
-        // 9. HiDream-O1: `{name}`!
-        let (text_hd, _, _) = bind_for(
-            "_/hidream-o1",
-            "generate",
-            "prompt",
-            json!({ "prompt": "Paint <hero.v1> on <edit:canvas.bg>" }),
+        // 4. Synthetic PromptSpec tests: `max` truncation + edit safety, 1-ref `.` -> ` `, and `{description}` + enhanced collapse!
+        let bind_synthetic = |spec_json: Value, extra: Value, enhanced: Option<EnhancedPrompt>| {
+            let iface = api::interface::Interface::parse(&json!({
+                "format": "cozy.package/1",
+                "package": "acme/prompt-test",
+                "release": "0.1.0",
+                "functions": [{
+                    "name": "image",
+                    "request": {"fields": [{"name": "prompt", "type": {"prompt": spec_json}}]},
+                    "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
+                }]
+            }))
+            .unwrap();
+            let fields: Map<String, Value> = extra.as_object().unwrap().clone();
+            let bound = bind(&Call {
+                name: "shot",
+                tool: "acme/prompt-test/image",
+                package: "acme/prompt-test",
+                title: "Prompt Test",
+                callable: &iface.callables[0],
+                fields: &fields,
+                reserved: &[],
+                doc: &doc,
+                own: None,
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                enhanced: enhanced.as_ref(),
+            })
+            .unwrap();
+            (
+                bound.payload["prompt"]["text"].as_str().unwrap().to_owned(),
+                bound.payload["prompt"]["references"].as_array().unwrap().clone(),
+                bound.unused,
+            )
+        };
+
+        let capped_spec = json!({
+            "kinds": ["image"],
+            "labels": [
+                {"as": "{name}", "normalize_dots": true, "when": "size(references) == 1"},
+                {"as": "<image_{n}>"}
+            ],
+            "max": 4,
+            "promote_edit_to_front": true
+        });
+        let (text1, _, _) = bind_synthetic(
+            capped_spec.clone(),
+            json!({ "prompt": "Studio shot of <hero.v1>" }),
             None,
         );
-        assert_eq!(text_hd, "Paint hero.v1 on canvas.bg");
+        assert_eq!(text1, "Studio shot of hero v1");
+        let (text2, refs2, unused2) = bind_synthetic(
+            capped_spec,
+            json!({ "prompt": "Combine <hero.v1> <prop1> <prop2> <prop3> into <edit:canvas.bg>" }),
+            None,
+        );
+        assert_eq!(refs2.len(), 4, "PromptSpec caps references at max: 4");
+        assert_eq!(refs2[0]["key"], json!("canvas_bg"), "edit target never dropped past max");
+        assert!(text2.contains("<image_1>"), "edit target rendered as <image_1>: {text2}");
+        assert!(text2.contains("<image_2>"), "hero rendered as <image_2>: {text2}");
+        assert!(
+            unused2.iter().any(|u| u.mention == "prop3" && u.why.contains("at most 4")),
+            "expected max=4 unused entry, got: {unused2:?}"
+        );
 
-        // 10. SDXL: `{description}` + double-description avoidance when `enhanced` is present!
-        let (text_sdxl, _, _) = bind_for(
-            "_/sdxl",
-            "image",
-            "prompt",
+        let desc_spec = json!({
+            "kinds": ["image"],
+            "labels": [{"as": "{description}"}]
+        });
+        let (text_desc, _, _) = bind_synthetic(
+            desc_spec.clone(),
             json!({ "prompt": "Portrait of <hero.v1> in golden hour" }),
             None,
         );
         assert_eq!(
-            text_sdxl,
+            text_desc,
             "Portrait of a red-haired knight in steel armor in golden hour"
         );
-        let (text_sdxl_enh, _, _) = bind_for(
-            "_/sdxl",
-            "image",
-            "prompt",
+        let (text_desc_enh, _, _) = bind_synthetic(
+            desc_spec,
             json!({ "prompt": "Portrait of <hero.v1>" }),
             Some(EnhancedPrompt {
                 prompt: Some("Detailed portrait of <hero.v1> with cinematic lighting".into()),
@@ -4505,9 +4494,9 @@ mod tests {
             }),
         );
         assert_eq!(
-            text_sdxl_enh,
+            text_desc_enh,
             "Detailed portrait of with cinematic lighting",
-            "SDXL enhanced mode must collapse <hero.v1> without duplicating description"
+            "enhanced mode must collapse <hero.v1> without duplicating description"
         );
     }
 
@@ -4740,8 +4729,7 @@ mod tests {
         let image_callable = qwen.callables.iter().find(|c| c.name == "image").unwrap();
         let h3 = api::builtins::find("minimax-h3").unwrap().interface();
         let h3_callable = h3.callables.iter().find(|c| c.name == "generate").unwrap();
-        let ltx = api::builtins::find("ltx-2.5").unwrap().interface();
-        let ltx_callable = ltx.callables.iter().find(|c| c.name == "generate").unwrap();
+        let h3_upscale = h3.callables.iter().find(|c| c.name == "upscale").unwrap();
 
         // (a) Deleted `<style>` mention warns, strips cleanly without double spaces or `<...>`,
         //     and does NOT fail `bare_self_error` or `bind`.
@@ -4946,7 +4934,7 @@ mod tests {
         }
 
         // (f) Retired prompt / multi-beat fields (`instructions`, `summary`, `beats`, `soundscape`, `music`)
-        //     and LTX-2.5's fixed-schedule `num_inference_steps` (never an accepted spelling of `steps`, xs-282)
+        //     and MiniMax H3 upscale's retired `strength` (replaced by `denoise`, xs-282)
         //     must fail loudly with `option_retired` even on saved project boxes (`own: Some(...)`).
         for (callable, tool, pkg, title, retired) in [
             (image_callable, "qwen-image-2/image", "_/qwen-image-2", "Qwen Image 2.1", "instructions"),
@@ -4955,7 +4943,7 @@ mod tests {
             (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "beats"),
             (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "soundscape"),
             (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "music"),
-            (ltx_callable, "ltx-2.5/generate", "_/ltx-2.5", "LTX-2.5", "num_inference_steps"),
+            (h3_upscale, "minimax-h3/upscale", "_/minimax-h3", "MiniMax H3", "strength"),
         ] {
             let fields_retired: Map<String, Value> =
                 serde_json::from_value(json!({ retired: "legacy" })).unwrap();

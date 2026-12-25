@@ -1,8 +1,8 @@
 {
  "class": "Flux3Transformer2DModel",
  "sources": [
-  "tensorhub://fidika/flux-3-klein@0.1.0/bf16 manifest 30615fedd4da5f7fa1a406320ff24783ae6ec2fe0e697e472c4a0c3d79e6647f header eb206412f6bd896f11dca285fff593a9f587de6bc9456bc16920d0094c64bcc0",
-  "tensorhub://fidika/flux-3-klein-base@0.1.0/bf16 manifest 0116217d1469b88d7e639f1cf8d989ba258a58af4d755267bd0ae45dec008933 header f7c52c23e843dc3afa8a70ff1a2d5b88215d5c4ccd03095332b7a02b3a294647"
+  "black-forest-labs/flux-3-klein@0.1.0/bf16, an earlier copy on TensorHub: manifest 30615fedd4da5f7fa1a406320ff24783ae6ec2fe0e697e472c4a0c3d79e6647f header eb206412f6bd896f11dca285fff593a9f587de6bc9456bc16920d0094c64bcc0",
+  "black-forest-labs/flux-3-klein-base@0.1.0/bf16, an earlier copy on TensorHub: manifest 0116217d1469b88d7e639f1cf8d989ba258a58af4d755267bd0ae45dec008933 header f7c52c23e843dc3afa8a70ff1a2d5b88215d5c4ccd03095332b7a02b3a294647"
  ],
  "generator": "scripts/orders.py",
  "diffusers": "0.41.0.dev0",

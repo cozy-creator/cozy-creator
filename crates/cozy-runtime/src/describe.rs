@@ -400,10 +400,10 @@ mod tests {
 
         // Verify catalog parity for every built-in package registered in this runtime (ignoring
         // the newly stamped `schema_hash` field on registered `#[entrypoint]` functions), AND
-        // verify `publish_builtin_schema_hashes()` publishes the exact same `schema_hash`es onto
+        // verify `builtin_schema_hashes()` publishes the exact same `schema_hash`es onto
         // `api::builtins::BuiltinPackage::interface_value()` (`GEMINI-NEXT-11` §4 #6).
-        let published = crate::publish_builtin_schema_hashes();
-        assert!(published > 0, "publish_builtin_schema_hashes must register built-in ops");
+        let published = api::builtins::register_schema_hashes(crate::builtin_schema_hashes());
+        assert!(published > 0, "builtin_schema_hashes must register built-in ops");
         for got in packages {
             let pkg_id = got["interface"]["package"].as_str().expect("package id");
             let builtin = api::builtins::find(pkg_id)
@@ -442,7 +442,7 @@ mod tests {
             assert!(!builtin.tools().is_empty(), "{pkg_id} must declare tools");
         }
 
-        // Verify the single `api::registry::Registry::from_describe` parser against all 11
+        // Verify the single `api::registry::Registry::from_describe` parser against all 13
         // migrated built-in packages registered in `PluginRegistry::default_builtin()` (cr-426).
         let digest = format!("sha256:{}", "c".repeat(64));
         let reg_a = api::registry::Registry::from_describe(&described, &digest)
@@ -458,7 +458,7 @@ mod tests {
         let reg_ids: Vec<&str> = reg_a.packages.iter().map(|e| e.package.as_str()).collect();
         let expected_ids: Vec<&str> = registry.packages().into_iter().map(|s| s.id).collect();
         assert_eq!(reg_ids, expected_ids);
-        assert_eq!(reg_ids.len(), 11);
+        assert_eq!(reg_ids.len(), 13);
         for entry in &reg_a.packages {
             assert_eq!(entry.source, api::registry::Source::Builtin { digest: digest.clone() });
             for (pkg_id, op, hash) in entry.schema_hashes() {
@@ -476,6 +476,14 @@ mod tests {
         assert_eq!(
             reg_a.find("upscale-dat2").map(|e| e.package.as_str()),
             Some("_/upscale-models")
+        );
+        assert_eq!(
+            reg_a.find("relay-vsr").map(|e| e.package.as_str()),
+            Some("_/relayvsr")
+        );
+        assert_eq!(
+            reg_a.find("seedvr2-7b").map(|e| e.package.as_str()),
+            Some("_/seedvr2")
         );
         assert_eq!(
             reg_a.find_by_application("h3:app").map(|e| e.package.as_str()),
@@ -525,10 +533,10 @@ mod tests {
             parallel_degrees: &[1],
             canvas: None,
             prompting: PromptingSpec::NONE,
-            prompting_profiles: &[],
             prompt_guide: None,
             recipes: &[],
             retired_fields: &[],
+            capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
         };
         let mut ops = OperationRegistry::new();
         ops.register(&RENDER_REGISTRATION).unwrap();

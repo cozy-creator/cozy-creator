@@ -1,13 +1,16 @@
 //! Child calls. Every call an attempt makes to a callable of
-//! its environment arrives on the seam (`child_call`) and becomes a run of its own,
-//! `<parent>/<call_index>`, under the parent's signer: same records, dispatched like any run,
-//! canceled with the parent. A child's result and files reach the parent through the seam
-//! (`state`), its files copied into the parent's spool. A memoized child's success is held when
-//! it completes, whatever its parent then does: a parent canceled or failed and run again finds
-//! its finished calls answered.
+//! its environment arrives on the seam (`child_call`) and becomes an in-memory ephemeral run
+//! `<parent>/<call_index>` inside `Engine`'s `RunTable` (`cl-1495`), under the parent's signer:
+//! canceled with the parent, zero synchronous SQLite `fsync`s, zero disk spool copying.
+//! Completion and progress push directly back on the worker's existing socket under the original
+//! `seq` (single-hop multiplexed RPC). A memoized child's success is held in RAM (and flushed
+//! asynchronously to SQLite) when it completes, whatever its parent then does.
 use crate::{
     catalog::HeldGeneration,
-    device_executor::{Answer, ByteGrant, CallInterface, CallProgress, Frame, ModelNeed, ModelPrefetch, Request},
+    device_executor::{
+        Answer, AnswerPush, ByteGrant, CallInterface, CallProgress, Frame, ModelNeed, ModelPrefetch,
+        Request, SeamAttachments, SeamReply,
+    },
     execution::Engine,
     journal::{Execution, Failure, InputFile, State},
     runs::Runs,
@@ -17,8 +20,8 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    fs::{self, File},
-    io::{self, Write},
+    fs::File,
+    io,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -235,7 +238,6 @@ pub(crate) struct Calls {
     gpu_grants: Mutex<GpuGrantLedger>,
     gpu_grants_cv: Condvar,
     stopped: Arc<AtomicBool>,
-    nudge_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// A running attempt that calls: its signer, spool, callables and calls.
@@ -245,13 +247,9 @@ struct Parent {
     request: String,
     actor: String,
     spool: PathBuf,
-    /// `(module, export)` of each invocable it may call: the App it belongs to (empty: its own
-    /// package's; else a callee's in its environment), the entrypoint registered for it and its Files parameter.
+    /// `(module, export)` of each invocable it may call across own package, built-ins,
+    /// actor-installed packages (`.wasm` or native), and declared manifest calls.
     callables: Callables,
-    /// True ONLY for legacy untyped callers (e.g. sandboxed `.wasm` plugins/workflows or legacy
-    /// non-Strassen executors) that invoke callees without generated `Operation<I, O>` handles.
-    /// Native Strassen `#[entrypoint]` callers (`false`) MUST supply a nonempty matching `schema_hash`.
-    allow_untyped_calls: bool,
     /// It is itself memoized: a call it makes that is not means a replay of its result would skip
     /// that call's effects, so its result is not kept (`Engine::unmemoize`).
     pure: bool,
@@ -304,15 +302,29 @@ impl Parent {
     }
 }
 
-/// An attempt that may call: its calls' record, kept for the nudges while it lives.
+/// An attempt that may call: its calls' record, kept while it lives.
 pub(crate) struct Caller {
     calls: Arc<Calls>,
     parent: Arc<Parent>,
 }
 impl Caller {
-    /// One of its attempt's call frames: a child call, poll, cancel, prefetch, or GPU release/reacquire.
+    /// One of its attempt's call frames: a child call, cancel, prefetch, or GPU release/reacquire.
     pub(crate) fn seam(&self, frame: &Frame) -> io::Result<(Answer, Option<File>)> {
-        self.calls.seam(&self.parent, frame)
+        match self.calls.seam_async(&self.parent, frame, None)? {
+            SeamReply::Immediate(answer, attachments) => Ok((answer, attachments.fd)),
+            SeamReply::Deferred => Ok((Answer::ok(frame.seq), None)),
+        }
+    }
+
+    /// Multiplexed single-hop seam handler (`cl-1495`): when `push` is supplied, non-terminal
+    /// `ChildCall` requests register direct completion & progress callbacks on `RunTable` and
+    /// return [`SeamReply::Deferred`] immediately without blocking the worker reader loop.
+    pub(crate) fn seam_async(
+        &self,
+        frame: &Frame,
+        push: Option<&AnswerPush>,
+    ) -> io::Result<SeamReply> {
+        self.calls.seam_async(&self.parent, frame, push)
     }
 }
 impl Drop for Caller {
@@ -324,18 +336,32 @@ impl Drop for Caller {
     }
 }
 
-/// What a package's executor may call, sent on its Start.
+/// What a package's executor may call, sent on its Start (scoped to `active_entrypoint` and actor-installed packages).
+pub(crate) fn call_interfaces_for(
+    held: &HeldGeneration,
+    active_entrypoint: Option<&str>,
+    installed: &[crate::journal::Installation],
+) -> Vec<CallInterface> {
+    invocables(
+        &held.record,
+        &held.record.application,
+        &held.record.interface,
+        active_entrypoint,
+        installed,
+    )
+    .0
+}
+
+/// What a package's executor may call, sent on its Start (own + built-ins, no actor-specific installs).
 pub(crate) fn call_interfaces(held: &HeldGeneration) -> Vec<CallInterface> {
-    invocables(&held.record, &held.record.application, &held.record.interface).0
+    call_interfaces_for(held, None, &[])
 }
 
 #[derive(Default)]
 struct CallTable {
-    /// The parent's nudge socket (`child_events`): a byte when one of its calls may have moved.
-    watcher: Option<platform::ipc::LocalStream>,
     by_index: HashMap<u64, ChildCall>,
     /// Files the parent holds beyond its inputs, by digest, which its children may be handed:
-    /// what earlier children returned, and what it saved and proved (`products::saved`).
+    /// what earlier children returned (zero-copy in `BlobStore`), and what it saved and proved.
     received: HashMap<String, Received>,
 }
 
@@ -348,8 +374,8 @@ struct ChildCall {
     /// Its `call` event is in the parent's log.
     recorded: bool,
     request: String,
-    /// The answered result and grants, once the child succeeded (materialized once).
-    settled: Option<(String, Vec<ByteGrant>)>,
+    /// The answered result, byte grants, and optional `SCM_RIGHTS` slabs once the child succeeded.
+    settled: Option<(String, Vec<ByteGrant>, Vec<Arc<platform::shm::SharedSlabRo>>)>,
     progress: (u64, Option<String>),
 }
 
@@ -411,55 +437,38 @@ fn handle_gpu_release_with_ledger(
     }
 }
 
-/// Strict pre-admission wire compatibility check for `child_call` (`Codex #5423` item 2).
+/// Strict pre-admission wire compatibility check for `child_call` (`cl-1497`, `Codex #5423`).
 ///
-/// - Any generated typed call (`call_typed == true`) or call carrying a `schema_hash` MUST supply
-///   a nonempty `schema_hash` that matches a nonempty callee `schema_hash`; missing, mismatched,
-///   or unhashed callees are refused with `"schema_mismatch"` before admission.
-/// - Legacy untyped calls (`call_typed == false && call_schema_hash.is_empty()`) are permitted
-///   ONLY when the parent is an explicitly legacy untyped client (`allow_untyped_calls == true`,
-///   e.g. sandboxed `.wasm` plugins/workflows or legacy non-Strassen executors). Native Strassen
-///   `#[entrypoint]` parents (`allow_untyped_calls == false`) are always required to supply a
-///   nonempty matching `schema_hash`.
+/// Enforced uniformly for BOTH native Strassen `#[entrypoint]` callers AND `.wasm` callers:
+/// every child call MUST supply a nonempty `schema_hash` matching the callee's canonical
+/// `schema_hash`; missing, mismatched, or unhashed callees are refused with `"schema_mismatch"`
+/// before admission.
 fn verify_child_schema_hash(
     module: &str,
     export: &str,
-    call_typed: bool,
     call_schema_hash: &str,
     expected_schema_hash: Option<&str>,
-    allow_untyped_calls: bool,
 ) -> Result<(), (&'static str, String)> {
-    let expected = expected_schema_hash.filter(|s| !s.is_empty());
-    if call_typed || !call_schema_hash.is_empty() {
-        if call_schema_hash.is_empty() {
-            return Err((
-                "schema_mismatch",
-                format!("{module}.{export}: typed child call is missing required schema_hash"),
-            ));
-        }
-        let Some(expected) = expected else {
-            return Err((
-                "schema_mismatch",
-                format!(
-                    "{module}.{export}: callee declares no schema_hash for typed child call {call_schema_hash}"
-                ),
-            ));
-        };
-        if call_schema_hash != expected {
-            return Err((
-                "schema_mismatch",
-                format!(
-                    "{module}.{export}: caller schema_hash {call_schema_hash} does not match callee schema_hash {expected}"
-                ),
-            ));
-        }
-        return Ok(());
+    let call_hash = call_schema_hash.trim();
+    if call_hash.is_empty() {
+        return Err((
+            "schema_mismatch",
+            format!("{module}.{export}: child call is missing required schema_hash"),
+        ));
     }
-    if !allow_untyped_calls {
+    let Some(expected) = expected_schema_hash.filter(|s| !s.is_empty()) else {
         return Err((
             "schema_mismatch",
             format!(
-                "{module}.{export}: generated Strassen caller must supply a nonempty matching schema_hash"
+                "{module}.{export}: callee declares no schema_hash for child call {call_hash}"
+            ),
+        ));
+    };
+    if !call_hash.eq_ignore_ascii_case(expected) {
+        return Err((
+            "schema_mismatch",
+            format!(
+                "{module}.{export}: caller schema_hash {call_hash} does not match callee schema_hash {expected}"
             ),
         ));
     }
@@ -473,7 +482,6 @@ impl Calls {
         machine: Arc<crate::origin::Machine>,
         runs: Option<&Arc<Runs>>,
     ) -> io::Result<Arc<Self>> {
-        let stopped = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(Self {
             service: Arc::downgrade(service),
             runs: runs.map_or_else(Weak::new, Arc::downgrade),
@@ -482,29 +490,17 @@ impl Calls {
             fetches: Mutex::default(),
             gpu_grants: Mutex::new(GpuGrantLedger::default()),
             gpu_grants_cv: Condvar::new(),
-            stopped: Arc::clone(&stopped),
-            nudge_thread: Mutex::new(None),
+            stopped: Arc::new(AtomicBool::new(false)),
         });
-        let (watching, engine) = (Arc::downgrade(&calls), service.engine.clone());
-        let handle = std::thread::Builder::new()
-            .name("call-nudges".into())
-            .spawn(move || nudge(watching, engine, stopped))?;
-        *calls.nudge_thread.lock().unwrap() = Some(handle);
         service.configure_calls(calls.clone());
         Ok(calls)
     }
 
-    /// Stops and joins the background `call-nudges` thread so its strong `Arc<Engine>` (and
-    /// transitively `Arc<Store>` / `OwnerLock`) is dropped before shutdown returns.
+    /// Signals stop and wakes any blocked GPU reacquire waiters.
     pub(crate) fn stop(&self, engine: &Engine) {
         self.stopped.store(true, Ordering::Release);
         self.gpu_grants_cv.notify_all();
         engine.notify_observed();
-        if let Some(handle) = self.nudge_thread.lock().unwrap().take() {
-            if handle.thread().id() != std::thread::current().id() {
-                let _ = handle.join();
-            }
-        }
     }
 
     /// Snapshot live GPU grant and pinned-byte counters across parents (`cr-444` Spec #5).
@@ -581,28 +577,31 @@ impl Calls {
         spool: &Path,
     ) -> Caller {
         let key = self.run_key(&record.id);
-        let callables = invocables_for(
-            &held.record, &record.invocation.module, document, Some(&record.invocation.entrypoint),
-        ).1;
-        let allow_untyped_calls = match held.record.native_executor.as_ref() {
-            Some(
-                crate::native_executor::NativeExecutor::Strassen { .. }
-                | crate::native_executor::NativeExecutor::StrassenMultiCall(_),
-            ) => false,
-            Some(crate::native_executor::NativeExecutor::StrassenWasm { .. }) | None => true,
-        };
         let submission = record.submission.as_ref();
+        let actor = submission.map(|s| s.actor.clone()).unwrap_or_default();
+        let installed = self
+            .service
+            .upgrade()
+            .and_then(|s| s.engine.installations(&actor).ok())
+            .unwrap_or_default();
+        let callables = invocables(
+            &held.record,
+            &record.invocation.module,
+            document,
+            Some(record.invocation.entrypoint.as_str()),
+            &installed,
+        )
+        .1;
         let parent = Arc::new(Parent {
             key: key.clone(),
             id: record.id.clone(),
             request: submission.map_or_else(|| record.id.clone(), |s| s.request_id.clone()),
-            actor: submission.map(|s| s.actor.clone()).unwrap_or_default(),
+            actor,
             spool: spool.into(),
             callables,
-            allow_untyped_calls,
             pure: api::interface::entrypoint(document, &record.invocation.entrypoint)
                 .is_some_and(api::interface::memoized),
-            pure_callables: pure_callables(&held.record),
+            pure_callables: pure_callables(&held.record, &installed),
             inputs: record.invocation.inputs.clone(),
             calls: Mutex::new(CallTable::default()),
         });
@@ -657,10 +656,21 @@ impl Calls {
             return;
         }
         let key = service.engine.run_key(id);
+        let is_ephemeral = service.engine.is_ephemeral_child(id);
         self.fetches.lock().unwrap().remove(&key);
         self.stop_children(id);
         if let Some(runs) = self.runs.upgrade() {
             runs.end(&key);
+        }
+        // Reclaim ephemeral children & zero-copy `BlobStore` handles owned by this run (`cl-1495`).
+        service.engine.prune_ephemeral_children(id);
+        service
+            .engine
+            .blobs()
+            .release_owner(key.scope.as_deref(), id);
+        // If this was an unwinding ephemeral child whose parent already ended, clean up now.
+        if is_ephemeral {
+            service.engine.prune_if_parent_terminal(id);
         }
         let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
         ledger.unregister(&key);
@@ -693,22 +703,40 @@ impl Calls {
         }
     }
 
-    /// `child_call`: the call's run, accepted once per index (its intent must not change).
-    fn child_call(&self, parent: &Parent, seq: u64, call: &executor_api::ChildCall) -> Result<Answer, (&'static str, String)> {
+    /// Admits one child call (idempotent per `call_index`), returning `(child_id, child_request_id)`.
+    fn admit_child_call(
+        &self,
+        parent: &Parent,
+        call: &executor_api::ChildCall,
+    ) -> Result<(String, String), (&'static str, String)> {
         let service = self
             .service
             .upgrade()
             .ok_or(("child_call_refused", "machine is stopping".into()))?;
-        let (application, entrypoint, files, expected_schema_hash) =
-            parent.callable(&call.module, &call.export)?;
-        verify_child_schema_hash(
-            &call.module,
-            &call.export,
-            call.typed,
-            &call.schema_hash,
-            expected_schema_hash.as_deref(),
-            parent.allow_untyped_calls,
-        )?;
+        let callee = parent.callable(&call.module, &call.export)?;
+        let mut target = callee.target();
+        if callee.uninstalled_declared_release && callee.schema_hash.is_none() {
+            // Uninstalled, unpinned declared release: never rubber-stamp a fabricated empty stub
+            // hash. If the caller supplied a schema_hash, carry it into `Runs::prepare` to verify
+            // strictly against the fetched release; otherwise `Runs::prepare` validates against
+            // the fetched release's real manifest (`P1-2`).
+            let supplied = call.schema_hash.trim();
+            if !supplied.is_empty() {
+                target.expected_schema_hash = Some(supplied.to_owned());
+            }
+        } else {
+            verify_child_schema_hash(
+                &call.module,
+                &call.export,
+                &call.schema_hash,
+                callee.schema_hash.as_deref(),
+            )?;
+            if callee.uninstalled_declared_release {
+                target.expected_schema_hash = callee.schema_hash.clone();
+            }
+        }
+        let entrypoint = callee.entrypoint.as_str();
+        let files = callee.files.as_deref();
         let callable = (call.module.clone(), call.export.clone());
         if parent.pure && !parent.pure_callables.contains(&callable) {
             let why = format!("it called {}.{}, which isn't memoized", call.module, call.export);
@@ -724,20 +752,56 @@ impl Calls {
             .runs
             .upgrade()
             .ok_or(("child_call_refused", "machine is stopping".into()))?;
-        // A file the parent saved is its to give, once its bytes prove it (`products::saved`).
-        for file in &call.saved {
-            if parent.calls.lock().unwrap().received.contains_key(&file.digest) {
-                continue;
-            }
-            let (path, object) = crate::products::saved(&parent.spool, file)
-                .map_err(|e| ("child.asset_ungranted", e.to_string()))?;
-            runs.objects
-                .adopt(&parent.actor, &parent.id, &path, &object)
+        // A file the parent saved is its to give: ALWAYS prove ownership via `products::saved`
+        // BEFORE consulting or inserting into Engine's tenant-scoped `BlobStore` (`cl-1495`)
+        // so a caller can never steal another tenant's live blob by guessing its SHA-256.
+        if !call.saved.is_empty() {
+            let parent_blob_scope = service
+                .engine
+                .blob_scope_for_run(&parent.id)
                 .map_err(|e| ("child_call_refused", e.to_string()))?;
-            parent.calls.lock().unwrap().received.insert(
-                file.digest.clone(),
-                Received { length: object.length, media_type: file.media_type.clone() },
-            );
+            for file in &call.saved {
+                if parent.calls.lock().unwrap().received.contains_key(&file.digest) {
+                    continue;
+                }
+                let (path, object) = crate::products::saved(&parent.spool, file)
+                    .map_err(|e| ("child.asset_ungranted", e.to_string()))?;
+                let existing = crate::blob_store::BlobId::from_digest_str(&object.sha256).and_then(
+                    |blob_id| {
+                        let bk = parent_blob_scope.key(blob_id);
+                        service
+                            .engine
+                            .blobs()
+                            .meta(&bk)
+                            .filter(|m| m.length == object.length)
+                            .map(|_| bk)
+                    },
+                );
+                if let Some(bk) = existing {
+                    service.engine.blobs().pin_for_owner(&bk, &parent.id);
+                } else {
+                    let mut f =
+                        File::open(&path).map_err(|e| ("child_call_refused", e.to_string()))?;
+                    let meta = service
+                        .engine
+                        .blobs()
+                        .put_reader(&parent_blob_scope, Some(&parent.id), &mut f, &file.media_type)
+                        .map_err(|e| ("child_call_refused", e.to_string()))?;
+                    if meta.length != object.length || meta.id.to_hex() != object.sha256 {
+                        return Err((
+                            "child.asset_ungranted",
+                            "saved file changed while pinning".into(),
+                        ));
+                    }
+                }
+                parent.calls.lock().unwrap().received.insert(
+                    file.digest.clone(),
+                    Received {
+                        length: object.length,
+                        media_type: file.media_type.clone(),
+                    },
+                );
+            }
         }
         let mut input: Value = crate::boundary_json::parse(call.payload.as_bytes()).map_err(|e| {
             (
@@ -745,12 +809,12 @@ impl Calls {
                 format!("call request is not JSON: {e}"),
             )
         })?;
-        with_files(&mut input, files.as_deref(), &call.module, &call.export)?;
+        with_files(&mut input, files, &call.module, &call.export)?;
         // Every call is a serving call: its request, and the models it passes by value to the
         // callee's slots (null leaves a slot to the choice its parent carries for it).
         let (mut request_input, choices) = serving_call(&input, entrypoint)?;
         if call.typed {
-            normalize_typed_media(application, entrypoint, &mut request_input, &parent.inputs)
+            normalize_typed_media(&callee.package, entrypoint, &mut request_input, &parent.inputs)
                 .map_err(|why| ("child_call_refused", why))?;
         }
         let mut calls = parent.calls.lock().unwrap();
@@ -762,7 +826,7 @@ impl Calls {
             .get(&parent.id)
             .map_err(|e| ("child_call_refused", e.to_string()))?;
         let record = runs
-            .child(&caller, &request, &intent, application, entrypoint, request_input, inputs, choices)
+            .child(&caller, &request, &intent, &target, entrypoint, request_input, inputs, choices)
             .map_err(|refusal| match refusal.code {
                 "run_id_conflict" => (
                     "child_call_refused",
@@ -770,8 +834,9 @@ impl Calls {
                 ),
                 code => (code, refusal.message),
             })?;
+        let child_id = record.id.clone();
         calls.by_index.entry(call.call_index).or_insert(ChildCall {
-            child: record.id.clone(),
+            child: child_id.clone(),
             module: call.module.clone(),
             function: call.export.clone(),
             label: call.progress_label.clone(),
@@ -780,12 +845,42 @@ impl Calls {
             settled: None,
             progress: (0, None),
         });
-        drop(calls);
-        self.state(parent, seq, call.call_index)
+        Ok((child_id, request))
     }
 
-    /// `child_poll`: the call's state; a success carries its result and the parent's grants.
-    fn state(&self, parent: &Parent, seq: u64, call_index: u64) -> Result<Answer, (&'static str, String)> {
+    /// Direct in-process child call (`cl-1495`): admits an ephemeral child inside `RunTable` and
+    /// returns a `tokio::sync::oneshot::Receiver<Answer>` resolved directly on child completion
+    /// with ZERO socket hops, ZERO polling, and ZERO synchronous SQLite writes.
+    #[allow(dead_code)]
+    pub(crate) fn call_direct(
+        self: &Arc<Self>,
+        parent: &Arc<Parent>,
+        seq: u64,
+        call: &executor_api::ChildCall,
+    ) -> Result<tokio::sync::oneshot::Receiver<Answer>, (&'static str, String)> {
+        let (child_id, _) = self.admit_child_call(parent, call)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Mutex::new(Some(tx));
+        let push: AnswerPush = Arc::new(move |answer: Answer, _attachments| {
+            if answer.ok && answer.state == "progress" {
+                return;
+            }
+            if let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = sender.send(answer);
+            }
+        });
+        self.attach_child_push(parent, seq, call.call_index, &child_id, &push)?;
+        Ok(rx)
+    }
+
+    /// Settles `call_index`'s current state into a wire `Answer` + optional `SCM_RIGHTS` slabs
+    /// (zero-copy `BlobStore` delivery, zero disk spool copying, zero synchronous SQLite writes).
+    fn settle_child_answer(
+        &self,
+        parent: &Parent,
+        seq: u64,
+        call_index: u64,
+    ) -> Result<(Answer, SeamAttachments, bool), (&'static str, String)> {
         let service = self
             .service
             .upgrade()
@@ -813,8 +908,13 @@ impl Calls {
                 fields.insert("call_request".into(), call.request.clone().into());
                 fields.insert("call_attempt".into(), record.attempt.into());
             }
-            answer.progress = Some(CallProgress { sequence: call.progress.0, payload: executor_api::Json(payload) });
+            answer.progress = Some(CallProgress {
+                sequence: call.progress.0,
+                payload: executor_api::Json(payload),
+            });
         }
+        let terminal = record.state.terminal();
+        let mut attachments = SeamAttachments::none();
         match record.state {
             State::Completed => {
                 if call.settled.is_none() {
@@ -822,36 +922,24 @@ impl Calls {
                         .result
                         .as_ref()
                         .ok_or(("child_failed", "child result is absent".into()))?;
-                    let directory = parent
-                        .spool
-                        .join("child-results")
-                        .join(call_index.to_string());
-                    let (text, rows, held) =
-                        receive(&service.engine, &record.id, result, &parent.spool, &directory)
-                            .map_err(|e| ("child_result_unavailable", e.to_string()))?;
-                    let settled = (text, rows);
-                    // Each file is the signer's object too: a later child may be handed it.
-                    let runs = self
-                        .runs
-                        .upgrade()
-                        .ok_or(("child_call_refused", "machine is stopping".into()))?;
-                    for (local, object) in &held {
-                        runs.objects
-                            .adopt(&parent.actor, &parent.id, local, object)
-                            .map_err(|e| ("child_result_unavailable", e.to_string()))?;
-                    }
+                    let settled = deliver_child_result(&service.engine, &parent.id, &record.id, result)
+                        .map_err(|e| ("child_result_unavailable", e.to_string()))?;
                     for row in &settled.1 {
                         received.insert(
                             row.digest.clone(),
-                            Received { length: row.length, media_type: row.media_type.clone() },
+                            Received {
+                                length: row.length,
+                                media_type: row.media_type.clone(),
+                            },
                         );
                     }
                     call.settled = Some(settled);
                 }
-                let (result, grants) = call.settled.clone().expect("settled above");
+                let (result, grants, slabs) = call.settled.clone().expect("settled above");
                 answer.state = "succeeded".into();
                 answer.result = result;
                 answer.byte_grants = grants;
+                attachments = SeamAttachments::slabs(slabs);
             }
             State::Failed => {
                 let failure = Failure::decode(record.failure.as_deref().unwrap_or_default())
@@ -868,16 +956,254 @@ impl Calls {
             }
             _ => answer.state = "pending".into(),
         }
-        if record.state.terminal() && !call.recorded {
+        if terminal && !call.recorded {
             call.recorded = record_call(&service.engine, parent, call_index, call, &record);
         }
-        Ok(answer)
+        Ok((answer, attachments, terminal))
     }
 
-    fn seam(&self, parent: &Parent, frame: &Frame) -> io::Result<(Answer, Option<File>)> {
+    /// Registers single-hop progress & completion callbacks on `Engine::RunTable` so `child_id`
+    /// pushes intermediate `state == "progress"` updates and its final terminal `Answer` directly
+    /// through `push` on `seq` (eliminating `call-nudges`, `child_events`, and `ChildPoll`).
+    ///
+    /// Progress and terminal pushes share a single `Mutex<bool>` gate (`pushed_terminal`) so a
+    /// preempted progress callback can NEVER push `state == "progress"` after the terminal frame.
+    fn attach_child_push(
+        self: &Arc<Self>,
+        parent: &Arc<Parent>,
+        seq: u64,
+        call_index: u64,
+        child_id: &str,
+        push: &AnswerPush,
+    ) -> Result<(), (&'static str, String)> {
+        let service = self
+            .service
+            .upgrade()
+            .ok_or(("child_call_refused", "machine is stopping".into()))?;
+        let vault_scope = service.engine.current_vault_scope();
+        let private = crate::private_io::current();
+        let pushed_terminal = Arc::new(Mutex::new(false));
+
+        // 1. Intermediate progress push on the original `seq`.
+        {
+            let parent_prog = Arc::clone(parent);
+            let push_prog = Arc::clone(push);
+            let done_gate = Arc::clone(&pushed_terminal);
+            let child_id_owned = child_id.to_owned();
+            let engine_prog = Arc::clone(&service.engine);
+            let vs_prog = vault_scope.clone();
+            let pr_prog = private.clone();
+            let _ = service.engine.on_progress(
+                child_id,
+                Arc::new(move |_units, detail| {
+                    if *done_gate.lock().unwrap_or_else(|e| e.into_inner()) {
+                        return;
+                    }
+                    let (req, sequence) = {
+                        let mut calls = parent_prog.calls.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(call) = calls.by_index.get_mut(&call_index) else {
+                            return;
+                        };
+                        call.progress = (call.progress.0 + 1, Some(detail.to_owned()));
+                        (call.request.clone(), call.progress.0)
+                    };
+                    let attempt = crate::sealed_vault::within_optional_scope(vs_prog.clone(), || {
+                        crate::private_io::within(pr_prog.clone(), || {
+                            engine_prog.get(&child_id_owned).map(|r| r.attempt).unwrap_or(1)
+                        })
+                    });
+                    let mut payload =
+                        serde_json::from_str::<Value>(detail).unwrap_or_else(|_| json!({}));
+                    if let Some(fields) = payload.as_object_mut() {
+                        fields.insert("call_request".into(), req.clone().into());
+                        fields.insert("call_attempt".into(), attempt.into());
+                    }
+                    let mut answer = Answer::ok(seq);
+                    answer.state = "progress".into();
+                    answer.child_request_id = req;
+                    answer.progress = Some(CallProgress {
+                        sequence,
+                        payload: executor_api::Json(payload),
+                    });
+                    // Serialize progress push against terminal completion push under `done_gate`.
+                    let done = done_gate.lock().unwrap_or_else(|e| e.into_inner());
+                    if !*done {
+                        push_prog(answer, SeamAttachments::none());
+                    }
+                }),
+            );
+        }
+
+        // 2. Terminal completion push on the original `seq`.
+        let calls_weak = Arc::downgrade(self);
+        let parent_done = Arc::clone(parent);
+        let push_done = Arc::clone(push);
+        let done_gate = Arc::clone(&pushed_terminal);
+        let vs_done = vault_scope.clone();
+        let pr_done = private.clone();
+        let registered = service.engine.on_completion(
+            child_id,
+            Box::new(move |_record| {
+                let (answer, attachments) =
+                    crate::sealed_vault::within_optional_scope(vs_done, || {
+                        crate::private_io::within(pr_done, || match calls_weak.upgrade() {
+                            Some(calls) => calls
+                                .settle_child_answer(&parent_done, seq, call_index)
+                                .map(|(ans, att, _)| (ans, att))
+                                .unwrap_or_else(|(code, detail)| {
+                                    (
+                                        crate::device_executor::refused(seq, code, detail),
+                                        SeamAttachments::none(),
+                                    )
+                                }),
+                            None => (
+                                crate::device_executor::refused(
+                                    seq,
+                                    "child_call_refused",
+                                    "machine is stopping",
+                                ),
+                                SeamAttachments::none(),
+                            ),
+                        })
+                    });
+                let mut done = done_gate.lock().unwrap_or_else(|e| e.into_inner());
+                if !*done {
+                    *done = true;
+                    push_done(answer, attachments);
+                }
+            }),
+        );
+        if !registered {
+            // Run was not tracked in `RunTable` (e.g. cold SQLite replay after restart):
+            // if already terminal settle immediately; otherwise watch `wait_observed` on a
+            // background thread until terminal so we never push a stray `"pending"` frame.
+            match self.settle_child_answer(parent, seq, call_index) {
+                Ok((answer, attachments, true)) => {
+                    let mut done = pushed_terminal.lock().unwrap_or_else(|e| e.into_inner());
+                    if !*done {
+                        *done = true;
+                        push(answer, attachments);
+                    }
+                }
+                Ok((_, _, false)) => {
+                    let calls_w = Arc::downgrade(self);
+                    let parent_w = Arc::clone(parent);
+                    let push_w = Arc::clone(push);
+                    let done_w = Arc::clone(&pushed_terminal);
+                    let stopped_w = Arc::clone(&self.stopped);
+                    let engine_w = Arc::clone(&service.engine);
+                    let vs_w = vault_scope;
+                    let pr_w = private;
+                    let _ = std::thread::Builder::new()
+                        .name("cold-child-watch".into())
+                        .spawn(move || {
+                            let mut epoch = engine_w.observed_epoch();
+                            loop {
+                                if stopped_w.load(Ordering::Acquire) {
+                                    let mut done = done_w.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !*done {
+                                        *done = true;
+                                        push_w(
+                                            crate::device_executor::refused(
+                                                seq,
+                                                "child_call_refused",
+                                                "machine is stopping",
+                                            ),
+                                            SeamAttachments::none(),
+                                        );
+                                    }
+                                    return;
+                                }
+                                let settled = crate::sealed_vault::within_optional_scope(
+                                    vs_w.clone(),
+                                    || {
+                                        crate::private_io::within(pr_w.clone(), || {
+                                            calls_w.upgrade().map(|calls| {
+                                                calls.settle_child_answer(&parent_w, seq, call_index)
+                                            })
+                                        })
+                                    },
+                                );
+                                match settled {
+                                    Some(Ok((ans, att, true))) => {
+                                        let mut done =
+                                            done_w.lock().unwrap_or_else(|e| e.into_inner());
+                                        if !*done {
+                                            *done = true;
+                                            push_w(ans, att);
+                                        }
+                                        return;
+                                    }
+                                    Some(Ok((_, _, false))) => {
+                                        epoch = engine_w.wait_observed(
+                                            epoch,
+                                            Some(std::time::Duration::from_millis(50)),
+                                        );
+                                    }
+                                    Some(Err((code, detail))) => {
+                                        let mut done =
+                                            done_w.lock().unwrap_or_else(|e| e.into_inner());
+                                        if !*done {
+                                            *done = true;
+                                            push_w(
+                                                crate::device_executor::refused(seq, code, detail),
+                                                SeamAttachments::none(),
+                                            );
+                                        }
+                                        return;
+                                    }
+                                    None => return,
+                                }
+                            }
+                        });
+                }
+                Err((code, detail)) => {
+                    let mut done = pushed_terminal.lock().unwrap_or_else(|e| e.into_inner());
+                    if !*done {
+                        *done = true;
+                        push(
+                            crate::device_executor::refused(seq, code, detail),
+                            SeamAttachments::none(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn seam_async(
+        self: &Arc<Self>,
+        parent: &Arc<Parent>,
+        frame: &Frame,
+        push: Option<&AnswerPush>,
+    ) -> io::Result<SeamReply> {
         let answered = match &frame.request {
-            Some(Request::ChildCall(call)) => self.child_call(parent, frame.seq, call),
-            Some(Request::ChildPoll(poll)) => self.state(parent, frame.seq, poll.call_index),
+            Some(Request::ChildCall(call)) => match self.admit_child_call(parent, call) {
+                Ok((child_id, _)) => match self.settle_child_answer(parent, frame.seq, call.call_index) {
+                    Ok((answer, attachments, true)) => {
+                        return Ok(SeamReply::Immediate(answer, attachments));
+                    }
+                    Ok((answer, attachments, false)) => {
+                        if let Some(push_fn) = push {
+                            match self.attach_child_push(
+                                parent,
+                                frame.seq,
+                                call.call_index,
+                                &child_id,
+                                push_fn,
+                            ) {
+                                Ok(()) => return Ok(SeamReply::Deferred),
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            return Ok(SeamReply::Immediate(answer, attachments));
+                        }
+                    }
+                    Err(err) => Err(err),
+                },
+                Err(err) => Err(err),
+            },
             Some(Request::ChildCancel(stop)) => {
                 self.cancel_child(parent, stop.call_index);
                 let mut answer = Answer::ok(frame.seq);
@@ -894,15 +1220,6 @@ impl Calls {
                     calls.by_index.remove(&forget.call_index);
                 }
                 Ok(Answer::ok(frame.seq))
-            }
-            Some(Request::ChildEvents(_)) => {
-                let (ours, theirs) = platform::ipc::pair()?;
-                ours.set_nonblocking(true)?;
-                parent.calls.lock().unwrap().watcher = Some(ours);
-                return Ok((
-                    Answer::ok(frame.seq),
-                    Some(File::from(platform::handles::Owned::from(theirs))),
-                ));
             }
             // A hint about a future call: Engine may prepare its weights and ask Runtime
             // to build the construction. This answer does not promise completed loading.
@@ -1035,12 +1352,27 @@ impl Calls {
                     }
                 }
             }
-            _ => return Ok((Answer::unavailable(frame.seq), None)),
+            _ => {
+                return Ok(SeamReply::Immediate(
+                    Answer::unavailable(frame.seq),
+                    SeamAttachments::none(),
+                ));
+            }
         };
-        Ok((
-            answered.unwrap_or_else(|(code, detail)| crate::device_executor::refused(frame.seq, code, detail)),
-            None,
+        Ok(SeamReply::Immediate(
+            answered.unwrap_or_else(|(code, detail)| {
+                crate::device_executor::refused(frame.seq, code, detail)
+            }),
+            SeamAttachments::none(),
         ))
+    }
+
+    #[cfg(test)]
+    fn seam(self: &Arc<Self>, parent: &Arc<Parent>, frame: &Frame) -> io::Result<(Answer, Option<File>)> {
+        match self.seam_async(parent, frame, None)? {
+            SeamReply::Immediate(ans, attachments) => Ok((ans, attachments.fd)),
+            SeamReply::Deferred => Ok((Answer::ok(frame.seq), None)),
+        }
     }
 
     /// Handle an executor's `Request::ModelNeed` for run `id` (during `Load`, `PrepareRequest`,
@@ -1068,8 +1400,9 @@ impl Calls {
     }
 
     fn model_prefetch(&self, parent: &Parent, seq: u64, prefetch: &ModelPrefetch) -> Result<Answer, (&'static str, String)> {
-        let (application, entrypoint, _, _) =
-            parent.callable(&prefetch.module, &prefetch.export)?;
+        let callee = parent.callable(&prefetch.module, &prefetch.export)?;
+        let target = callee.target();
+        let entrypoint = callee.entrypoint.as_str();
         // Explicit choices use the ordinary child-call decoder and selection path; a hint
         // cannot turn a model name into byte authority.
         let raw = if prefetch.payload.is_empty() { "{}" } else { &prefetch.payload };
@@ -1084,7 +1417,7 @@ impl Calls {
         ))?;
         let caller = service.engine.get(&parent.id)
             .map_err(|error| ("child_call_refused", error.to_string()))?;
-        runs.prefetch(&caller, application, entrypoint, choices)
+        runs.prefetch(&caller, &target, entrypoint, choices)
             .map_err(|error| (error.code, error.message))?;
         Ok(Answer::ok(seq))
     }
@@ -1328,139 +1661,288 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
     let _ = engine.observe_progress(id, seen.completed, payload.to_string());
 }
 
-/// `(module, export)` (and `(package, export)` for `#[entrypoint]` typed operations) of every
+/// `(module, export)` (and `(package, export)` for canonical `cozy.package/1` operations) of every
 /// invocable of the environment declared `memoize=True`.
-fn pure_callables(generation: &crate::catalog::Generation) -> std::collections::HashSet<(String, String)> {
+fn pure_callables(
+    generation: &crate::catalog::Generation,
+    installed: &[crate::journal::Installation],
+) -> std::collections::HashSet<(String, String)> {
     let mut set = std::collections::HashSet::new();
-    let iface = &generation.interface;
-    let pkg = iface.get("package").and_then(Value::as_str);
-    for entry in api::interface::entrypoints(iface) {
-        if !api::interface::memoized(entry) {
-            continue;
-        }
-        if let Some((module, export)) = api::interface::callable(entry) {
-            set.insert((module.into(), export.into()));
-            if let Some(pkg) = pkg.filter(|p| !p.is_empty() && *p != module) {
-                set.insert((pkg.into(), export.into()));
+    let collect = |iface: &Value, fallback_pkg: Option<&str>, set: &mut std::collections::HashSet<(String, String)>| {
+        let pkg = iface
+            .get("package")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or(fallback_pkg)
+            .map(api::registry::normalize_package);
+        for entry in api::interface::entrypoints(iface) {
+            if !api::interface::memoized(entry) {
+                continue;
             }
+            let Some(name) = api::interface::name(entry) else {
+                continue;
+            };
+            if let Some((module, export)) = api::interface::callable(entry) {
+                set.insert((module.into(), export.into()));
+                if let Some(ref p) = pkg {
+                    if !p.is_empty() && p != module {
+                        set.insert((p.clone(), export.into()));
+                    }
+                }
+            } else if let Some(ref p) = pkg {
+                if !p.is_empty() {
+                    set.insert((p.clone(), name.into()));
+                }
+            }
+        }
+    };
+    collect(&generation.interface, Some(&generation.package), &mut set);
+    for inst in installed {
+        if let Ok(iface) = serde_json::from_slice::<Value>(&inst.interface) {
+            collect(&iface, Some(&inst.package), &mut set);
         }
     }
     set
 }
 
-/// Every App this environment holds: its own exports, including internal ones, and the
-/// other Apps' public exports. A callee can call its own App or another dependency too.
-/// None names an export owned by different Apps: only that call is refused.
-type Callee = (String, String, Option<String>, Option<String>);
+#[derive(Clone, Debug)]
+struct Callee {
+    package: String,
+    application: String,
+    entrypoint: String,
+    installation: Option<String>,
+    release: Option<String>,
+    digest: Option<String>,
+    files: Option<String>,
+    schema_hash: Option<String>,
+    /// True when this callee comes solely from a parent's declared `calls[]` entry for a
+    /// release not yet installed locally (so its real schema is verified after fetch in `Runs::prepare`).
+    uninstalled_declared_release: bool,
+}
+
+impl Callee {
+    fn target(&self) -> crate::runs::ChildTarget {
+        crate::runs::ChildTarget {
+            package: self.package.clone(),
+            application: self.application.clone(),
+            installation: self.installation.clone(),
+            release: self.release.clone(),
+            digest: self.digest.clone(),
+            expected_schema_hash: if self.uninstalled_declared_release {
+                self.schema_hash.clone()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// Every callable reachable by this attempt across its own package, built-ins, actor-installed
+/// packages (`.wasm` or native), and the active entrypoint's declared manifest `calls` (`cl-1497`).
+/// None names a `(module, export)` ambiguously owned by two distinct packages: only that call is refused.
 type Callables = HashMap<(String, String), Option<Callee>>;
 
-/// Cross-package authority comes only from the *compiled* caller's declarations.
-/// Neither an installation card nor a guest-provided module name can add a target.
-/// The Start interface lists the union; each run gets only its entrypoint's subset.
+fn canonical_callable_package(raw: &str) -> String {
+    let norm = api::registry::normalize_package(raw);
+    api::builtins::find(&norm)
+        .map(|b| b.package.to_owned())
+        .unwrap_or(norm)
+}
+
+/// Public cross-package targets of a compiled entrypoint. An installation
+/// cannot add authority by editing its manifest. Start sees the union, while
+/// admission and prefetch check the actual calling entrypoint.
 pub(crate) fn declared_children(
-    package: &str,
+    parent: &api::builtins::BuiltinPackage,
     caller: Option<&str>,
 ) -> std::collections::BTreeSet<(&'static str, &'static str)> {
-    let mut targets = std::collections::BTreeSet::new();
-    let Some(parent) = api::builtins::find(package).filter(|p| p.package == package && p.servable().is_ok()) else {
-        return targets;
-    };
-    for entry in parent.spec.entrypoints.iter().filter(|ep| caller.is_none_or(|name| ep.name == name)) {
-        for call in entry.calls {
-            let Some(child) = api::builtins::find(call.package) else { continue };
-            if child.application == parent.application || child.servable().is_err() {
+    public_targets(parent.package, &parent.cached_descriptor().interface, caller)
+}
+
+fn public_targets(
+    package: &str,
+    interface: &Value,
+    caller: Option<&str>,
+) -> std::collections::BTreeSet<(&'static str, &'static str)> {
+    let mut allowed = std::collections::BTreeSet::new();
+    for entry in api::interface::entrypoints(interface) {
+        if caller.is_some() && api::interface::name(entry) != caller {
+            continue;
+        }
+        for call in entry["calls"].as_array().into_iter().flatten() {
+            let Some(child) = call["package"].as_str().and_then(api::builtins::find) else { continue };
+            if child.package == package || child.servable().is_err() {
                 continue;
             }
-            if child.spec.entrypoints.iter().any(|ep| ep.name == call.function && !ep.internal) {
-                targets.insert((child.application, call.function));
+            if let Some(op) = child.spec.entrypoints.iter()
+                .find(|e| Some(e.name) == call["function"].as_str() && !e.internal)
+            {
+                allowed.insert((child.package, op.name));
             }
         }
     }
-    targets
-}
-
-pub(crate) fn native_children(
-    generation: &crate::catalog::Generation,
-    caller: Option<&str>,
-) -> std::collections::BTreeSet<(&'static str, &'static str)> {
-    if generation.native_executor.as_ref().is_some_and(|executor| !executor.is_wasm())
-        && api::builtins::find(&generation.package).is_some_and(|p| p.application == generation.application)
-    {
-        declared_children(&generation.package, caller)
-    } else {
-        Default::default()
-    }
+    allowed
 }
 
 fn invocables(
     generation: &crate::catalog::Generation,
     application: &str,
     own: &Value,
-) -> (Vec<CallInterface>, Callables) {
-    invocables_for(generation, application, own, None)
-}
-
-fn invocables_for(
-    generation: &crate::catalog::Generation,
-    application: &str,
-    own: &Value,
-    caller: Option<&str>,
+    active_entrypoint: Option<&str>,
+    installed: &[crate::journal::Installation],
 ) -> (Vec<CallInterface>, Callables) {
     let mut rows = vec![];
     let mut callables: Callables = HashMap::new();
-    let is_wasm = generation
-        .native_executor
-        .as_ref()
-        .is_some_and(crate::native_executor::NativeExecutor::is_wasm);
-    let native = native_children(generation, caller);
-    let builtins: Vec<(String, Value)> = if is_wasm || !native.is_empty() {
-        api::builtins::all()
-            .iter()
-            .filter(|b| is_wasm || native.iter().any(|(app, _)| *app == b.application))
-            .map(|b| (b.application.to_owned(), b.interface_value()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // Sandboxed `.wasm` generations may ONLY call public built-in Strassen/LLM packages —
-    // never themselves or arbitrary sibling callees — preventing self-recursion / call bombs.
-    let mut apps: Vec<(&str, &Value, bool)> = if is_wasm {
-        vec![]
-    } else {
-        vec![
-            (application, own, false),
-            (generation.application.as_str(), &generation.interface, false),
-        ]
-    };
-    apps.extend(builtins.iter().map(|(app, iface)| (app.as_str(), iface, true)));
-    let mut runtime_registry: Option<Option<Arc<api::registry::Registry>>> = None;
-    for (owner, interface, builtin) in apps {
-        let own = !is_wasm && owner == application;
-        let pkg_id = interface
-            .get("package")
+    let own_pkg = canonical_callable_package(
+        own.get("package")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let builtin_pkg = pkg_id
-            .and_then(api::builtins::find)
-            .or_else(|| api::builtins::find_by_application(owner))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&generation.package),
+    );
+
+    struct SourcePkg {
+        package: String,
+        aliases: Vec<String>,
+        application: String,
+        installation: Option<String>,
+        release: Option<String>,
+        interface: Arc<Value>,
+        is_own: bool,
+        is_builtin: bool,
+    }
+
+    let compiled = api::builtins::find(&generation.package)
+        .filter(|b| b.package == own_pkg && b.application == application)
+        .map(|b| declared_children(b, active_entrypoint));
+    let mut sources: Vec<SourcePkg> = Vec::new();
+    // 1. Own package (including internal entrypoints). Leave `release: None` so same-package
+    //    self-helper calls never fail when local dev installations omit or vary `release` (`P2-2`).
+    sources.push(SourcePkg {
+        package: own_pkg.clone(),
+        aliases: Vec::new(),
+        application: application.to_owned(),
+        installation: None,
+        release: None,
+        interface: Arc::new(own.clone()),
+        is_own: true,
+        is_builtin: api::builtins::find(&own_pkg).is_some(),
+    });
+    if generation.application != application && !generation.application.is_empty() {
+        let gen_pkg = canonical_callable_package(
+            generation
+                .interface
+                .get("package")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&generation.package),
+        );
+        let is_own = gen_pkg == own_pkg;
+        sources.push(SourcePkg {
+            package: gen_pkg.clone(),
+            aliases: Vec::new(),
+            application: generation.application.clone(),
+            installation: None,
+            release: if is_own || generation.version.is_empty() {
+                None
+            } else {
+                Some(generation.version.clone())
+            },
+            interface: Arc::new(generation.interface.clone()),
+            is_own,
+            is_builtin: api::builtins::find(&gen_pkg).is_some(),
+        });
+    }
+
+    // 2. Actor-installed packages (`.wasm` and native packages installed for the same actor).
+    for inst in installed.iter().filter(|_| compiled.is_none()) {
+        let Ok(iface) = serde_json::from_slice::<Value>(&inst.interface) else {
+            continue;
+        };
+        let pkg = canonical_callable_package(
+            iface
+                .get("package")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&inst.package),
+        );
+        if pkg.is_empty() || pkg == own_pkg {
+            continue;
+        }
+        let app = api::interface::application(&iface)
+            .unwrap_or("wasm:app")
+            .to_owned();
+        sources.push(SourcePkg {
+            package: pkg.clone(),
+            aliases: Vec::new(),
+            application: app,
+            installation: Some(inst.alias.clone()),
+            release: (!inst.release.is_empty()).then(|| inst.release.clone()),
+            interface: Arc::new(iface),
+            is_own: false,
+            is_builtin: api::builtins::find(&pkg).is_some(),
+        });
+    }
+
+    // 3. Built-in Strassen and native LLM packages (public entrypoints), reusing pre-cached
+    //    normalized descriptors keyed by `SCHEMA_HASH_EPOCH` (`cl-1495`) with zero per-call JSON projection.
+    for b in api::builtins::all() {
+        if b.package == own_pkg {
+            continue;
+        }
+        let cached = b.cached_descriptor();
+        sources.push(SourcePkg {
+            package: b.package.to_owned(),
+            aliases: b.aliases.iter().map(|a| (*a).to_owned()).collect(),
+            application: b.application.to_owned(),
+            installation: None,
+            release: None,
+            interface: Arc::clone(&cached.interface),
+            is_own: false,
+            is_builtin: true,
+        });
+    }
+
+    let mut runtime_registry: Option<Option<Arc<api::registry::Registry>>> = None;
+
+    let insert_key = |callables: &mut Callables, key: (String, String), callee: &Callee| -> bool {
+        if let Some(existing) = callables.get_mut(&key) {
+            if existing
+                .as_ref()
+                .is_some_and(|prev| prev.package != callee.package)
+            {
+                *existing = None;
+            }
+            false
+        } else {
+            callables.insert(key, Some(callee.clone()));
+            true
+        }
+    };
+
+    for src in &sources {
+        let builtin_pkg = api::builtins::find(&src.package)
+            .or_else(|| api::builtins::find_by_application(&src.application))
             .map(|b| b.package);
-        for entry in api::interface::entrypoints(interface) {
-            let (Some((module, export)), Some(name)) =
-                (api::interface::callable(entry), api::interface::name(entry))
-            else {
+        for entry in api::interface::entrypoints(&src.interface) {
+            let Some(name) = api::interface::name(entry) else {
                 continue;
             };
             // Another package's internal callable is its own business.
-            if (!own && api::interface::internal(entry))
-                || (builtin && !is_wasm && !native.contains(&(owner, name))) {
+            if !src.is_own && (api::interface::internal(entry)
+                || compiled.as_ref().is_some_and(|allowed| !allowed.contains(&(src.package.as_str(), name))))
+            {
                 continue;
             }
+            let (module, export) = match api::interface::callable(entry) {
+                Some((m, e)) => (m, e),
+                None if !src.package.is_empty() => (src.package.as_str(), name),
+                None => continue,
+            };
             let files = api::interface::files_parameter(entry).map(String::from);
             let schema_hash = entry
                 .get("schema_hash")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
+                .and_then(api::registry::normalize_schema_hash)
                 .or_else(|| {
                     let pkg = builtin_pkg?;
                     if let Some(h) = api::builtins::schema_hash(pkg, name) {
@@ -1474,40 +1956,119 @@ fn invocables_for(
                         })
                         .as_deref()?;
                     registry.schema_hash(pkg, name).map(str::to_owned)
-                });
-            let callee_entry = (owner.to_string(), name.to_string(), files, schema_hash);
-            let key = (module.to_string(), export.to_string());
-            let mut primary_inserted = false;
-            if let Some(existing) = callables.get_mut(&key) {
-                if existing.as_ref().is_some_and(|(app, _, _, _)| app != owner) {
-                    *existing = None;
-                }
-            } else {
-                callables.insert(key, Some(callee_entry.clone()));
-                primary_inserted = true;
+                })
+                .or_else(|| api::interface::function_schema_hash(&src.package, entry));
+
+            let callee = Callee {
+                package: src.package.clone(),
+                application: src.application.clone(),
+                entrypoint: name.to_owned(),
+                installation: src.installation.clone(),
+                release: src.release.clone(),
+                digest: None,
+                files,
+                schema_hash: schema_hash.clone(),
+                uninstalled_declared_release: false,
+            };
+
+            let primary_inserted =
+                insert_key(&mut callables, (module.to_owned(), export.to_owned()), &callee);
+            if !src.package.is_empty() && src.package != module {
+                insert_key(
+                    &mut callables,
+                    (src.package.clone(), export.to_owned()),
+                    &callee,
+                );
             }
-            // Also index `(package, export)` so pure `#[entrypoint(package = "...")]` callers
-            // invoking `req.spawn(OP, input)` resolve cleanly alongside legacy module spellings.
-            if let Some(pkg) = pkg_id.filter(|p| *p != module) {
-                let pkg_key = (pkg.to_string(), export.to_string());
-                if let Some(existing) = callables.get_mut(&pkg_key) {
-                    if existing.as_ref().is_some_and(|(app, _, _, _)| app != owner) {
-                        *existing = None;
-                    }
-                } else {
-                    callables.insert(pkg_key, Some(callee_entry));
+            for alias in &src.aliases {
+                let norm_alias = api::registry::normalize_package(alias);
+                if !norm_alias.is_empty() && norm_alias != src.package && norm_alias != module {
+                    insert_key(&mut callables, (norm_alias, export.to_owned()), &callee);
                 }
             }
             if primary_inserted {
                 rows.push(CallInterface {
                     module: module.into(),
                     export: export.into(),
-                    self_call: own,
-                    builtin: (builtin && !own).then(|| "operations".into()),
+                    package: src.package.clone(),
+                    schema_hash: schema_hash.unwrap_or_default(),
+                    self_call: src.is_own,
+                    builtin: (src.is_builtin && !src.is_own).then(|| "operations".into()),
                 });
             }
         }
     }
+    // 4. Declared manifest `calls` scoped strictly to `active_entrypoint` (`P1-2`): enrich pinned
+    //    release/digest on existing entries and register any not-yet-installed declared release
+    //    targets WITHOUT fabricating empty-stub schema hashes.
+    let active_entry = active_entrypoint
+        .map(str::trim)
+        .filter(|ep| !ep.is_empty())
+        .and_then(|ep| api::interface::entrypoint(own, ep));
+    if let Some(entry) = active_entry {
+        if let Some(declared_calls) = entry.get("calls").and_then(Value::as_array) {
+            for call in declared_calls {
+                let (Some(raw_pkg), Some(func)) = (
+                    call.get("package").and_then(Value::as_str),
+                    call.get("function").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let pkg = canonical_callable_package(raw_pkg);
+                if pkg.is_empty() || func.is_empty()
+                    || (pkg != own_pkg && compiled.as_ref().is_some_and(|allowed| !allowed.contains(&(pkg.as_str(), func))))
+                {
+                    continue;
+                }
+                let release = call
+                    .get("release")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let digest = call
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let key = (pkg.clone(), func.to_owned());
+                if let Some(Some(existing)) = callables.get_mut(&key) {
+                    if let Some(rel) = release {
+                        existing.release = Some(rel);
+                    }
+                    if let Some(dig) = digest {
+                        existing.digest = Some(dig);
+                    }
+                    continue;
+                }
+                let pinned_schema_hash = call
+                    .get("schema_hash")
+                    .and_then(Value::as_str)
+                    .and_then(api::registry::normalize_schema_hash);
+                let callee = Callee {
+                    package: pkg.clone(),
+                    application: String::new(),
+                    entrypoint: func.to_owned(),
+                    installation: None,
+                    release,
+                    digest,
+                    files: None,
+                    schema_hash: pinned_schema_hash.clone(),
+                    uninstalled_declared_release: true,
+                };
+                if insert_key(&mut callables, key, &callee) {
+                    rows.push(CallInterface {
+                        module: pkg.clone(),
+                        export: func.to_owned(),
+                        package: pkg,
+                        schema_hash: pinned_schema_hash.unwrap_or_default(),
+                        self_call: false,
+                        builtin: None,
+                    });
+                }
+            }
+        }
+    }
+
     (rows, callables)
 }
 
@@ -1619,7 +2180,7 @@ fn model_choices(
 /// deriving input paths. An ID is a reference, never permission to read it:
 /// child_inputs and the normal staged-input validator still require a grant.
 fn normalize_typed_media(
-    application: &str, entrypoint: &str, input: &mut Value, grants: &[InputFile],
+    package: &str, entrypoint: &str, input: &mut Value, grants: &[InputFile],
 ) -> Result<(), String> {
     use api::interface::{Struct, Type};
 
@@ -1689,7 +2250,7 @@ fn normalize_typed_media(
         Ok(())
     }
 
-    if let Some(package) = api::builtins::find_by_application(application) {
+    if let Some(package) = api::builtins::find(package) {
         let interface = package.interface();
         if let Some(op) = interface.callables.iter().find(|op| op.name == entrypoint) {
             fields(&op.request, input, grants)?;
@@ -1768,24 +2329,18 @@ fn child_inputs(
         .collect()
 }
 
-/// A completed child's result as its parent receives it: each file leaf named by its bytes
-/// (`asset_ref` = `digest` = sha256) and granted at a copy in the parent's spool.
-/// The files a parent now holds from a child's result, to adopt as its own objects.
-type Held = Vec<(PathBuf, tensorfs::format::ObjectRef)>;
-
-fn receive(
+/// Zero-copy child result delivery (`cl-1495`): pure JSON/text results serialize straight in
+/// memory with zero disk I/O or `BlobStore` traffic; media outputs pin directly inside Engine's
+/// tenant-scoped `BlobStore` (`memfd`/shm) under `parent_id` with zero `child-results/` spool
+/// `mkdir`, zero `io::copy`, and zero synchronous SQLite writes. Small `< 4 MiB` media travels
+/// inline in `ByteGrant::inline_bytes_b64`; `>= 4 MiB` media exports its read-only `SharedSlabRo`
+/// FD over `SCM_RIGHTS` (`ByteGrant::slab_fd = true`).
+fn deliver_child_result(
     engine: &crate::execution::Engine,
+    parent_id: &str,
     child_id: &str,
     result: &crate::journal::ResultRecord,
-    spool: &Path,
-    directory: &Path,
-) -> io::Result<(String, Vec<ByteGrant>, Held)> {
-    let copy_artifact = |index: usize, dest: &Path| -> io::Result<()> {
-        let mut src = engine.open_result(child_id, index)?;
-        let mut out = fs::File::create(dest)?;
-        io::copy(&mut src, &mut out)?;
-        Ok(())
-    };
+) -> io::Result<(String, Vec<ByteGrant>, Vec<Arc<platform::shm::SharedSlabRo>>)> {
     fn leaves(value: &Value, path: &mut Vec<String>, found: &mut Vec<String>) {
         match value {
             Value::Object(fields) if fields.contains_key("asset_ref") => found.push(path.join(".")),
@@ -1809,18 +2364,29 @@ fn receive(
     let mut value = result.value.clone();
     let mut paths = vec![];
     leaves(&value, &mut vec![], &mut paths);
-    let (mut grants, mut held) = (vec![], vec![]);
-    // Each file the parent now holds, also in its spool as `sha256-<hex>`: it may return it
-    // as its own output by the digest it names it by (`device_executor::tree_binding`).
-    let mut hold = |local: &Path, sha: &str, length: u64| -> io::Result<()> {
-        match fs::hard_link(local, spool.join(format!("sha256-{sha}"))) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-            _ => (),
+    if paths.is_empty() {
+        let exact = String::from_utf8(crate::boundary_json::exact(&value)).map_err(io::Error::other)?;
+        return Ok((exact, Vec::new(), Vec::new()));
+    }
+    let blobs = engine.blobs();
+    let blob_scope = engine.blob_scope_for_run(parent_id)?;
+    let ensure_pinned = |artifact_index: usize,
+                         sha: &str,
+                         media_type: &str|
+     -> io::Result<crate::blob_store::BlobKey> {
+        if let Some(bk) = crate::blob_store::BlobId::from_digest_str(sha)
+            .map(|id| blob_scope.key(id))
+            .filter(|bk| blobs.contains(bk))
+        {
+            blobs.pin_for_owner(&bk, parent_id);
+            return Ok(bk);
         }
-        let object = tensorfs::format::ObjectRef { sha256: sha.into(), length };
-        held.push((local.to_path_buf(), object));
-        Ok(())
+        let mut src = engine.open_result(child_id, artifact_index)?;
+        let meta = blobs.put_reader(&blob_scope, Some(parent_id), &mut src, media_type)?;
+        Ok(blob_scope.key(meta.id))
     };
+    let mut grants = Vec::with_capacity(paths.len());
+    let mut slabs = Vec::new();
     for output_id in paths {
         let pointer = format!("/{}", output_id.replace('.', "/"));
         let node = value
@@ -1845,44 +2411,71 @@ fn receive(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "child result file is not held")
             })?;
-        fs::create_dir_all(directory)?;
-        let local = directory.join(format!("{}-{}", grants.len(), artifact.sha256));
-        copy_artifact(artifact_index, &local)?;
-        hold(&local, &artifact.sha256, artifact.length)?;
+        let bk = ensure_pinned(artifact_index, &artifact.sha256, &binding.media_type)?;
         let digest = format!("sha256:{}", artifact.sha256);
         if binding.media_type == api::tree::MEDIA {
-            // A tree: its manifest's members materialized as the directory the parent reads.
-            let tree = directory.join(format!("{}-tree-{}", grants.len(), artifact.sha256));
-            let mut content = 0;
-            for (path, object) in crate::trees::parse(&fs::read(&local)?)? {
-                let (sha, length) = (object.sha256.as_str(), object.length);
-                let relative = Path::new(&path);
+            let manifest_bytes = blobs.read_bytes(&bk)?;
+            let mut content = 0u64;
+            for object in crate::trees::parse(&manifest_bytes)?.into_values() {
                 let (member_index, _) = result
                     .artifacts
                     .iter()
                     .enumerate()
-                    .find(|(_, a)| a.sha256 == sha && a.length == length)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "child tree member is not held"))?;
-                let target = tree.join(relative);
-                fs::create_dir_all(target.parent().unwrap_or(&tree))?;
-                copy_artifact(member_index, &target)?;
-                hold(&target, sha, length)?;
-                content += length;
+                    .find(|(_, a)| a.sha256 == object.sha256 && a.length == object.length)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "child tree member is not held",
+                        )
+                    })?;
+                ensure_pinned(member_index, &object.sha256, "application/octet-stream")?;
+                content += object.length;
             }
+            let manifest_inline_b64 =
+                if manifest_bytes.len() < executor_api::INLINE_RESULT_MAX_BYTES {
+                    use base64::Engine as _;
+                    Some(base64::engine::general_purpose::STANDARD.encode(&manifest_bytes))
+                } else {
+                    None
+                };
             node["asset_ref"] = digest.clone().into();
             node["digest"] = digest.clone().into();
             node["size_bytes"] = content.into();
             grants.push(ByteGrant {
                 output_id: output_id.clone(),
                 kind: "tree".into(),
-                digest,
-                local: tree,
+                digest: digest.clone(),
+                blob_id: digest,
+                local: PathBuf::new(),
+                inline_bytes_b64: manifest_inline_b64,
+                slab_fd: false,
                 length: artifact.length,
                 content_bytes: content,
                 media_type: binding.media_type.clone(),
             });
             continue;
         }
+        let (inline_bytes_b64, slab_fd, local) =
+            if artifact.length < executor_api::INLINE_RESULT_MAX_BYTES as u64 {
+                use base64::Engine as _;
+                let bytes = blobs.read_bytes(&bk)?;
+                (
+                    Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+                    false,
+                    PathBuf::new(),
+                )
+            } else {
+                match blobs.export_for_child_grant(&bk)? {
+                    Some(crate::blob_store::ChildBlobExport::Slab(slab)) => {
+                        slabs.push(slab);
+                        (None, true, PathBuf::new())
+                    }
+                    Some(crate::blob_store::ChildBlobExport::SpilledPath(path)) => {
+                        (None, false, path)
+                    }
+                    None => (None, false, PathBuf::new()),
+                }
+            };
         node["asset_ref"] = digest.clone().into();
         node["digest"] = digest.clone().into();
         node["size_bytes"] = artifact.length.into();
@@ -1890,15 +2483,18 @@ fn receive(
         grants.push(ByteGrant {
             output_id: output_id.clone(),
             kind: node["kind"].as_str().unwrap_or_default().into(),
-            digest,
+            digest: digest.clone(),
+            blob_id: digest,
             local,
+            inline_bytes_b64,
+            slab_fd,
             length: artifact.length,
             content_bytes: artifact.length,
             media_type: binding.media_type.clone(),
         });
     }
     let exact = String::from_utf8(crate::boundary_json::exact(&value)).map_err(io::Error::other)?;
-    Ok((exact, grants, held))
+    Ok((exact, grants, slabs))
 }
 
 /// A child call's intent: its callable and its input, numbers exact.
@@ -1907,38 +2503,10 @@ fn child_intent(module: &str, export: &str, input: &Value) -> String {
     format!("sha256:{}", tensorfs::sha256::hex_digest(&semantic))
 }
 
-
-/// One byte to every calling attempt's nudge socket each time anything moved: its calls re-poll.
-fn nudge(calls: Weak<Calls>, engine: Arc<Engine>, stopped: Arc<AtomicBool>) {
-    let mut seen = engine.observed_epoch();
-    loop {
-        if stopped.load(Ordering::Acquire) {
-            return;
-        }
-        seen = engine.wait_observed(seen, None);
-        if stopped.load(Ordering::Acquire) || seen == u64::MAX {
-            return;
-        }
-        let Some(calls) = calls.upgrade() else {
-            return;
-        };
-        let parents: Vec<Arc<Parent>> = calls.parents.lock().unwrap().values().cloned().collect();
-        for parent in parents {
-            let table = parent.calls.lock().unwrap();
-            if let (Some(mut watcher), false) =
-                (table.watcher.as_ref(), table.by_index.is_empty())
-            {
-                // A full socket already holds a nudge; one is enough.
-                let _ = watcher.write(&[0]);
-            }
-        }
-    }
-}
-
-/// Journals a settled child as a `call` event on its root run, the log `run watch` reads, however
+/// Records a settled child as a `call` event on its root run, the log `run watch` reads, however
 /// deep it sits (its `request`, `<root>/0/1`, says where): the callee, the author's label, how it
-/// ended and when, and what its executor measured. True once it is in the root's log, or the root
-/// has ended and takes no more.
+/// ended and when, and what its executor measured. True once recorded in memory (and queued for
+/// async background SQLite flush for top-level roots).
 fn record_call(
     engine: &Engine,
     parent: &Parent,
@@ -1958,7 +2526,7 @@ fn record_call(
         },
     };
     let measurements = engine
-        .read_journal(|journal| journal.measurements(&record.id))
+        .measurements(&record.id)
         .ok()
         .flatten()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -1994,23 +2562,72 @@ mod wasm_invocable_tests {
     use std::path::PathBuf;
 
     #[test]
-    fn wasm_generation_invocables_exclude_self_calls_and_expose_only_builtins() {
+    fn compiled_child_declarations_do_not_leak_between_entrypoints() {
+        let interface = json!({"functions": [
+            {"name": "render", "calls": [{"package": "qwen-image-2", "function": "image"}]},
+            {"name": "inspect", "calls": [{"package": "qwen4", "function": "ask"}]},
+            {"name": "crop"},
+        ]});
+        let image = ("_/qwen-image-2", "image");
+        let ask = ("_/qwen4", "ask");
+        let union = public_targets("_/parent", &interface, None);
+        assert!(union.contains(&image) && union.contains(&ask));
+        let render = public_targets("_/parent", &interface, Some("render"));
+        assert!(render.contains(&image));
+        assert!(!render.contains(&ask));
+        assert!(!render.contains(&("_/qwen-image-2", "upscale")));
+        assert!(public_targets("_/parent", &interface, Some("crop")).is_empty());
+    }
+
+    #[test]
+    fn invocables_unifies_wasm_and_builtin_callables_with_canonical_schema_hashes() {
         let own_iface = json!({
-            "format": "cozy.package.interface/1",
-            "application": "demo_wasm:app",
-            "entrypoints": [{
+            "format": "cozy.package/1",
+            "package": "acme/demo-wasm",
+            "release": "0.1.0",
+            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "functions": [{
                 "name": "run",
-                "invocable": { "module": "demo_wasm", "export": "run" },
-                "request": { "fields": [] },
-                "result": { "fields": [] },
-                "models": []
+                "accelerator": false,
+                "request": { "fields": [{ "name": "prompt", "type": "str", "wire": "required" }] },
+                "result": { "fields": [{ "name": "text", "type": "str" }] }
             }]
         });
+        let child_wasm_iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/child-wasm",
+            "release": "0.2.0",
+            "module": { "sha256": "b".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "functions": [
+                {
+                    "name": "apply",
+                    "accelerator": false,
+                    "request": { "fields": [{ "name": "strength", "type": "float", "wire": "optional", "default": 0.5 }] },
+                    "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] }
+                },
+                {
+                    "name": "private_step",
+                    "internal": true,
+                    "accelerator": false,
+                    "request": { "fields": [] },
+                    "result": { "fields": [] }
+                }
+            ]
+        });
+        let child_inst = crate::journal::Installation {
+            actor: "alice".into(),
+            alias: "inst-child-wasm".into(),
+            generation: "2".repeat(32),
+            package: "acme/child-wasm".into(),
+            release: "0.2.0".into(),
+            interface: serde_json::to_vec(&child_wasm_iface).unwrap(),
+            ..Default::default()
+        };
         let gen = crate::catalog::Generation {
             identity: "gen-wasm".into(),
             package: "acme/demo-wasm".into(),
             version: "0.1.0".into(),
-            application: "demo_wasm:app".into(),
+            application: "wasm:app".into(),
             native_executor: Some(crate::native_executor::NativeExecutor::StrassenWasm {
                 binary: PathBuf::from("/usr/bin/cozy-runtime"),
                 multi_call: false,
@@ -2024,27 +2641,109 @@ mod wasm_invocable_tests {
             environment: String::new(),
         };
 
-        let (rows, callables) = invocables(&gen, "demo_wasm:app", &own_iface);
-        assert!(
-            !callables.contains_key(&("demo_wasm".into(), "run".into())),
-            "wasm generation must not register self-call"
+        let (rows, callables) = invocables(&gen, "wasm:app", &own_iface, Some("run"), &[child_inst]);
+        let own_callee = callables
+            .get(&("acme/demo-wasm".into(), "run".into()))
+            .and_then(Option::as_ref)
+            .expect("own package callable must be registered");
+        assert_eq!(
+            own_callee.release, None,
+            "own package callable must leave release=None so dev self-helper calls never fail (P2-2)"
+        );
+        let child_callee = callables
+            .get(&("acme/child-wasm".into(), "apply".into()))
+            .and_then(Option::as_ref)
+            .expect("wasm generation must expose actor-installed sibling .wasm package");
+        assert_eq!(child_callee.installation.as_deref(), Some("inst-child-wasm"));
+        assert_eq!(child_callee.entrypoint, "apply");
+        let expected_child_hash =
+            api::interface::function_schema_hash("acme/child-wasm", &child_wasm_iface["functions"][0])
+                .expect("canonical schema_hash");
+        assert_eq!(
+            child_callee.schema_hash.as_deref(),
+            Some(expected_child_hash.as_str()),
+            "sibling .wasm callee must carry canonical function_schema_hash"
         );
         assert!(
-            rows.iter().all(|row| !row.self_call),
-            "wasm generation must never expose self_call rows"
-        );
-        assert!(
-            callables.contains_key(&("sdxl".into(), "generate".into())),
-            "wasm generation should expose built-in sdxl:generate"
+            !callables.contains_key(&("acme/child-wasm".into(), "private_step".into())),
+            "another package's internal entrypoint must not be exposed"
         );
         assert!(
             callables.contains_key(&("flux_3_klein".into(), "generate_turbo".into())),
-            "wasm generation should expose legacy flux_3_klein:generate_turbo"
+            "wasm generation should expose built-in flux_3_klein:generate_turbo"
         );
         assert!(
             callables.contains_key(&("_/flux.3-klein".into(), "generate_turbo".into())),
-            "wasm generation should expose package-keyed _/flux.3-klein:generate_turbo for #[entrypoint] req.spawn"
+            "wasm generation should expose package-keyed _/flux.3-klein:generate_turbo"
         );
+        let child_row = rows
+            .iter()
+            .find(|r| r.package == "acme/child-wasm" && r.export == "apply")
+            .expect("CallInterface row must be emitted for installed .wasm callee");
+        assert_eq!(child_row.schema_hash, expected_child_hash);
+
+        // Per-entrypoint scoping & honest uninstalled release hashes (`P1-2`):
+        // - `entry_a` pins `acme/remote-a` with `schema_hash`; `entry_b` declares `acme/remote-b`
+        //   without `schema_hash` -> no fabricated empty-stub hash, and `entry_a` must not leak into `entry_b`.
+        let multi_iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/multi",
+            "release": "0.1.0",
+            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "functions": [
+                {
+                    "name": "entry_a",
+                    "accelerator": false,
+                    "request": { "fields": [] },
+                    "result": { "fields": [] },
+                    "calls": [{ "package": "acme/remote-a", "function": "go", "release": "1.0.0", "schema_hash": "1122334455667788" }]
+                },
+                {
+                    "name": "entry_b",
+                    "accelerator": false,
+                    "request": { "fields": [] },
+                    "result": { "fields": [] },
+                    "calls": [{ "package": "acme/remote-b", "function": "go", "release": "2.0.0" }]
+                }
+            ]
+        });
+        let multi_gen = crate::catalog::Generation {
+            package: "acme/multi".into(),
+            interface: multi_iface.clone(),
+            ..gen
+        };
+        let (rows_a, callables_a) = invocables(&multi_gen, "wasm:app", &multi_iface, Some("entry_a"), &[]);
+        let remote_a = callables_a
+            .get(&("acme/remote-a".into(), "go".into()))
+            .and_then(Option::as_ref)
+            .expect("entry_a must see its declared acme/remote-a");
+        assert_eq!(remote_a.schema_hash.as_deref(), Some("1122334455667788"));
+        assert!(remote_a.uninstalled_declared_release);
+        assert!(
+            !callables_a.contains_key(&("acme/remote-b".into(), "go".into())),
+            "entry_a must not inherit entry_b's declared calls"
+        );
+        assert!(rows_a.iter().any(|r| r.package == "acme/remote-a" && r.schema_hash == "1122334455667788"));
+
+        let (rows_b, callables_b) = invocables(&multi_gen, "wasm:app", &multi_iface, Some("entry_b"), &[]);
+        let remote_b = callables_b
+            .get(&("acme/remote-b".into(), "go".into()))
+            .and_then(Option::as_ref)
+            .expect("entry_b must see its declared acme/remote-b");
+        assert_eq!(
+            remote_b.schema_hash, None,
+            "unpinned uninstalled release must not fabricate a fake empty-stub schema_hash"
+        );
+        assert!(remote_b.uninstalled_declared_release);
+        assert!(
+            !callables_b.contains_key(&("acme/remote-a".into(), "go".into())),
+            "entry_b must not inherit entry_a's declared calls"
+        );
+        let row_b = rows_b
+            .iter()
+            .find(|r| r.package == "acme/remote-b" && r.export == "go")
+            .expect("CallInterface row for remote-b");
+        assert!(row_b.schema_hash.is_empty());
     }
 
     #[test]
@@ -2230,7 +2929,6 @@ mod wasm_invocable_tests {
             actor: "actor".into(),
             spool: PathBuf::from("/tmp"),
             callables: HashMap::new(),
-            allow_untyped_calls: true,
             pure: false,
             pure_callables: std::collections::HashSet::new(),
             inputs: vec![InputFile {
@@ -2261,7 +2959,7 @@ mod wasm_invocable_tests {
     }
 
     #[test]
-    fn child_call_schema_hash_strict_engine_admission_and_legacy_wasm_route() {
+    fn child_call_schema_hash_enforces_identical_strict_admission_for_wasm_and_builtins() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (engine_dir, gens_dir) = (dir.path().join("engine"), dir.path().join("gens"));
         std::fs::create_dir_all(&engine_dir).unwrap();
@@ -2283,54 +2981,73 @@ mod wasm_invocable_tests {
         let calls = Calls::configure(&service, machine, Some(&runs)).unwrap();
 
         let expected_hash = "0123456789abcdef";
+        let wasm_fn = json!({
+            "name": "apply",
+            "accelerator": false,
+            "request": { "fields": [{ "name": "strength", "type": "float", "wire": "optional", "default": 0.5 }] },
+            "result": { "fields": [{ "name": "text", "type": "str" }] }
+        });
+        let wasm_child_hash =
+            api::interface::function_schema_hash("acme/child-wasm", &wasm_fn).unwrap();
+
         let mut typed_callables: Callables = HashMap::new();
         typed_callables.insert(
             ("_/flux.3-klein".into(), "generate_turbo".into()),
-            Some((
-                "flux_3_klein:app".into(),
-                "generate_turbo".into(),
-                None,
-                Some(expected_hash.into()),
-            )),
+            Some(Callee {
+                package: "_/flux.3-klein".into(),
+                application: "flux_3_klein:app".into(),
+                entrypoint: "generate_turbo".into(),
+                installation: None,
+                release: None,
+                digest: None,
+                files: None,
+                schema_hash: Some(expected_hash.into()),
+                uninstalled_declared_release: false,
+            }),
+        );
+        typed_callables.insert(
+            ("acme/child-wasm".into(), "apply".into()),
+            Some(Callee {
+                package: "acme/child-wasm".into(),
+                application: "wasm:app".into(),
+                entrypoint: "apply".into(),
+                installation: Some("inst-child".into()),
+                release: Some("0.1.0".into()),
+                digest: None,
+                files: None,
+                schema_hash: Some(wasm_child_hash.clone()),
+                uninstalled_declared_release: false,
+            }),
         );
         typed_callables.insert(
             ("_/legacy.unhashed".into(), "run".into()),
-            Some(("legacy_unhashed:app".into(), "run".into(), None, None)),
+            Some(Callee {
+                package: "_/legacy.unhashed".into(),
+                application: "legacy_unhashed:app".into(),
+                entrypoint: "run".into(),
+                installation: None,
+                release: None,
+                digest: None,
+                files: None,
+                schema_hash: None,
+                uninstalled_declared_release: false,
+            }),
         );
 
-        let strassen_parent = Arc::new(Parent {
-            key: RunKey::new(None, "run-strassen-parent"),
-            id: "run-strassen-parent".into(),
-            request: "req-strassen-parent".into(),
+        let parent = Arc::new(Parent {
+            key: RunKey::new(None, "run-parent"),
+            id: "run-parent".into(),
+            request: "req-parent".into(),
             actor: "actor".into(),
-            spool: dir.path().join("spool-strassen"),
-            callables: typed_callables.clone(),
-            allow_untyped_calls: false,
-            pure: false,
-            pure_callables: std::collections::HashSet::new(),
-            inputs: vec![],
-            calls: Mutex::new(CallTable::default()),
-        });
-        let wasm_parent = Arc::new(Parent {
-            key: RunKey::new(None, "run-wasm-parent"),
-            id: "run-wasm-parent".into(),
-            request: "req-wasm-parent".into(),
-            actor: "actor".into(),
-            spool: dir.path().join("spool-wasm"),
+            spool: dir.path().join("spool-parent"),
             callables: typed_callables,
-            allow_untyped_calls: true,
             pure: false,
             pure_callables: std::collections::HashSet::new(),
             inputs: vec![],
             calls: Mutex::new(CallTable::default()),
         });
 
-        let send_call = |parent: &Arc<Parent>,
-                         seq: u64,
-                         module: &str,
-                         export: &str,
-                         typed: bool,
-                         schema_hash: &str| {
+        let send_call = |seq: u64, module: &str, export: &str, typed: bool, schema_hash: &str| {
             let mut frame = Frame::default();
             frame.seq = seq;
             frame.request = Some(Request::ChildCall(executor_api::ChildCall {
@@ -2343,88 +3060,49 @@ mod wasm_invocable_tests {
                 progress_label: format!("{module}:{export}"),
                 saved: vec![],
             }));
-            calls.seam(parent, &frame).expect("seam returns answer").0
+            calls.seam(&parent, &frame).expect("seam returns answer").0
         };
 
-        // 1. Missing schema_hash on typed call -> refused BEFORE admission with `schema_mismatch`!
-        let missing = send_call(&strassen_parent, 1, "_/flux.3-klein", "generate_turbo", true, "");
+        // 1. Missing schema_hash -> refused BEFORE admission with `schema_mismatch` (regardless of `typed`)!
+        let missing = send_call(1, "_/flux.3-klein", "generate_turbo", true, "");
         assert!(!missing.ok);
         assert_eq!(missing.code, "schema_mismatch");
         assert!(missing.detail.contains("missing required schema_hash"));
 
-        // 2. Wrong schema_hash on typed call -> refused BEFORE admission with `schema_mismatch`!
-        let wrong = send_call(
-            &strassen_parent,
-            2,
-            "_/flux.3-klein",
-            "generate_turbo",
-            true,
-            "deadbeefcafebabe",
-        );
+        let missing_untyped = send_call(2, "acme/child-wasm", "apply", false, "");
+        assert!(!missing_untyped.ok);
+        assert_eq!(missing_untyped.code, "schema_mismatch");
+
+        // 2. Wrong schema_hash -> refused BEFORE admission with `schema_mismatch`!
+        let wrong = send_call(3, "_/flux.3-klein", "generate_turbo", true, "deadbeefcafebabe");
         assert!(!wrong.ok);
         assert_eq!(wrong.code, "schema_mismatch");
         assert!(wrong.detail.contains("deadbeefcafebabe") && wrong.detail.contains(expected_hash));
 
-        // 3. Typed call targeting callee with NO declared schema_hash -> refused with `schema_mismatch`!
-        let callee_missing = send_call(
-            &strassen_parent,
-            3,
-            "_/legacy.unhashed",
-            "run",
-            true,
-            expected_hash,
-        );
+        // 3. Call targeting callee with NO declared schema_hash -> refused with `schema_mismatch`!
+        let callee_missing = send_call(4, "_/legacy.unhashed", "run", true, expected_hash);
         assert!(!callee_missing.ok);
         assert_eq!(callee_missing.code, "schema_mismatch");
         assert!(callee_missing.detail.contains("callee declares no schema_hash"));
 
-        // 4. Native Strassen parent omitting `typed` AND `schema_hash` -> refused with `schema_mismatch`!
-        let strassen_untyped =
-            send_call(&strassen_parent, 4, "_/flux.3-klein", "generate_turbo", false, "");
-        assert!(!strassen_untyped.ok);
-        assert_eq!(strassen_untyped.code, "schema_mismatch");
+        // 4. Matching built-in schema_hash -> PASSES schema admission!
+        let matched_builtin = send_call(5, "_/flux.3-klein", "generate_turbo", true, expected_hash);
+        assert_ne!(matched_builtin.code, "schema_mismatch");
+        assert_eq!(matched_builtin.code, "child_call_refused");
 
-        // 5. Correct matching nonempty schema_hash -> PASSES schema admission and reaches parent lookup!
-        let matched = send_call(
-            &strassen_parent,
-            5,
-            "_/flux.3-klein",
-            "generate_turbo",
-            true,
-            expected_hash,
-        );
+        // 5. Matching canonical `.wasm` schema_hash -> PASSES schema admission identically!
+        let matched_wasm = send_call(6, "acme/child-wasm", "apply", true, &wasm_child_hash);
         assert_ne!(
-            matched.code, "schema_mismatch",
-            "matching schema_hash must pass schema admission, got: {} ({})",
-            matched.code, matched.detail
+            matched_wasm.code, "schema_mismatch",
+            "matching canonical wasm schema_hash must pass admission, got: {} ({})",
+            matched_wasm.code, matched_wasm.detail
         );
-        assert_eq!(
-            matched.code, "child_call_refused",
-            "expected downstream parent execution lookup after passing schema admission"
-        );
+        assert_eq!(matched_wasm.code, "child_call_refused");
 
-        // 6. Legacy untyped Wasm parent (`allow_untyped_calls == true`, `typed: false`, empty hash)
-        //    -> PASSES schema admission cleanly (does NOT break the untyped Wasm route!).
-        let wasm_untyped =
-            send_call(&wasm_parent, 6, "_/flux.3-klein", "generate_turbo", false, "");
-        assert_ne!(
-            wasm_untyped.code, "schema_mismatch",
-            "legacy untyped Wasm client must not be broken by typed schema_hash enforcement, got: {} ({})",
-            wasm_untyped.code, wasm_untyped.detail
-        );
-        assert_eq!(wasm_untyped.code, "child_call_refused");
-
-        // 7. Even a Wasm parent sending a WRONG schema_hash is still rejected with `schema_mismatch`!
-        let wasm_wrong = send_call(
-            &wasm_parent,
-            7,
-            "_/flux.3-klein",
-            "generate_turbo",
-            false,
-            "badbadbadbad0000",
-        );
-        assert!(!wasm_wrong.ok);
-        assert_eq!(wasm_wrong.code, "schema_mismatch");
+        // 6. Mismatched `.wasm` schema_hash -> refused with `schema_mismatch`!
+        let wrong_wasm = send_call(7, "acme/child-wasm", "apply", true, "badbadbadbad0000");
+        assert!(!wrong_wasm.ok);
+        assert_eq!(wrong_wasm.code, "schema_mismatch");
 
         calls.stop(&service.engine);
     }
@@ -2547,11 +3225,13 @@ mod wasm_invocable_tests {
             source_digest: String::new(),
             environment: String::new(),
         };
-        let (_, native_callables) = invocables(&native_gen, klein.application, &raw_klein_iface);
-        let (_, _, _, resolved_klein_hash) = native_callables
+        let (_, native_callables) =
+            invocables(&native_gen, klein.application, &raw_klein_iface, None, &[]);
+        let resolved_klein_hash = &native_callables
             .get(&("_/flux.3-klein".into(), "image".into()))
             .and_then(Option::as_ref)
-            .expect("built-in callee _/flux.3-klein.image must be registered");
+            .expect("built-in callee _/flux.3-klein.image must be registered")
+            .schema_hash;
         assert_eq!(
             resolved_klein_hash.as_deref(),
             Some("aabbccdd11223344"),
@@ -2560,19 +3240,15 @@ mod wasm_invocable_tests {
         verify_child_schema_hash(
             "_/flux.3-klein",
             "image",
-            true,
             "aabbccdd11223344",
             resolved_klein_hash.as_deref(),
-            false,
         )
         .expect("typed child call with matching built-in schema_hash must succeed");
         let mismatch = verify_child_schema_hash(
             "_/flux.3-klein",
             "image",
-            true,
             "deadbeefcafebabe",
             resolved_klein_hash.as_deref(),
-            false,
         )
         .expect_err("typed child call with mismatched schema_hash must fail");
         assert_eq!(mismatch.0, "schema_mismatch");
@@ -2601,20 +3277,1283 @@ mod wasm_invocable_tests {
             source_digest: String::new(),
             environment: String::new(),
         };
-        let (_, wasm_callables) = invocables(&wasm_gen, "my_wasm:app", &own_iface);
-        let (_, _, _, resolved_qwen_hash) = wasm_callables
+        let (_, wasm_callables) = invocables(&wasm_gen, "my_wasm:app", &own_iface, None, &[]);
+        let resolved_qwen_hash = &wasm_callables
             .get(&("_/qwen-image-2".into(), "generate".into()))
             .and_then(Option::as_ref)
-            .expect("wasm built-in callee _/qwen-image-2.generate must be registered");
+            .expect("wasm built-in callee _/qwen-image-2.generate must be registered")
+            .schema_hash;
         assert_eq!(resolved_qwen_hash.as_deref(), Some("5566778899aabbcc"));
         verify_child_schema_hash(
             "_/qwen-image-2",
             "generate",
-            true,
             "5566778899aabbcc",
             resolved_qwen_hash.as_deref(),
-            true,
         )
         .expect("typed wasm child call to built-in package must pass schema_hash validation");
+    }
+}
+
+#[cfg(test)]
+mod cl1495_fast_package_calls_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct FastCallFixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        service: Arc<Service>,
+        runs: Arc<Runs>,
+        calls: Arc<Calls>,
+        _caller: Option<Caller>,
+        parent: Arc<Parent>,
+        parent_id: String,
+    }
+
+    impl FastCallFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let (engine_dir, gens_dir) = (root.join("engine"), root.join("gens"));
+            std::fs::create_dir_all(&engine_dir).unwrap();
+            std::fs::create_dir_all(&gens_dir).unwrap();
+            let store = crate::storage::open(&root.join("store")).unwrap();
+            let machine = crate::origin::Machine::new(store.clone(), None).unwrap();
+            let service = Service::open(&engine_dir, &gens_dir, 2, store.clone()).unwrap();
+
+            // Publish a tiny weightless local package (`demo:app`, entrypoint `echo`, pure JSON output).
+            let bin = root.join("stub-runtime");
+            std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let iface = json!({
+                "format": "cozy.package.interface/1",
+                "package": "acme/fast-demo",
+                "release": "0.1.0",
+                "application": "fast_demo:app",
+                "entrypoints": [
+                    {
+                        "name": "parent_run",
+                        "module": "fast_demo",
+                        "export": "parent_run",
+                        "schema_hash": "2233445566778899",
+                        "request": { "fields": [] },
+                        "result": { "fields": [] },
+                        "models": []
+                    },
+                    {
+                        "name": "echo",
+                        "module": "fast_demo",
+                        "export": "echo",
+                        "schema_hash": "1122334455667788",
+                        "request": { "fields": [{ "name": "text", "type": "str" }] },
+                        "result": { "fields": [{ "name": "reply", "type": "str" }] },
+                        "models": []
+                    }
+                ]
+            });
+            let gen_id = "11111111111111111111111111111111";
+            crate::published::publish_native_generation(
+                &gens_dir,
+                gen_id,
+                "acme/fast-demo",
+                "0.1.0",
+                &iface,
+                "sha256:fast-demo",
+                &crate::native_executor::NativeExecutor::StrassenMultiCall(bin),
+            )
+            .unwrap();
+            let installation = crate::journal::Installation {
+                actor: "actor".into(),
+                alias: "acme/fast-demo".into(),
+                package: "acme/fast-demo".into(),
+                release: "0.1.0".into(),
+                generation: gen_id.into(),
+                interface: serde_json::to_vec(&iface).unwrap(),
+                ..Default::default()
+            };
+            service
+                .engine
+                .with_journal(|j| j.bind_installation(installation.clone()))
+                .unwrap();
+
+            let runs = Arc::new(Runs {
+                objects: Arc::new(crate::objects::Objects::new(service.engine.clone())),
+                publisher: crate::published::Publisher::new(machine.clone()),
+                service: service.clone(),
+                own_hub: None,
+                contexts: Default::default(),
+                projection: Default::default(),
+                workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+                need_fetches: Default::default(),
+            });
+            let calls = Calls::configure(&service, machine, Some(&runs)).unwrap();
+
+            // Admit top-level parent run and populate its cached RunContext.
+            let parent_rec = service
+                .engine
+                .accept_runs(
+                    "actor",
+                    vec![crate::journal::Accepting {
+                        id: "parent-fast-0",
+                        digest: "sha256:parent-fast-0",
+                        invocation: crate::journal::Invocation {
+                            package: "acme/fast-demo".into(),
+                            generation: gen_id.into(),
+                            module: "fast_demo:app".into(),
+                            entrypoint: "parent_run".into(),
+                            ..Default::default()
+                        },
+                        objects: &[],
+                        spec: b"{}",
+                    }],
+                    false,
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap()
+                .0;
+            let parent_id = parent_rec.id.clone();
+            let parent_key = service.engine.run_key(&parent_id);
+            runs.contexts.lock().unwrap().insert(
+                parent_key.clone(),
+                crate::runs::RunContext {
+                    installation: installation.alias.clone(),
+                    parent_installed: Some(Arc::new(installation)),
+                    parent_is_wasm: false,
+                    ..Default::default()
+                },
+            );
+
+            let held = service.catalog.resolve(gen_id).unwrap();
+            let spool = root.join("parent-spool");
+            let caller = calls.caller(&parent_rec, &held, &iface, &spool);
+            let parent = Arc::clone(&caller.parent);
+            Self {
+                _dir: dir,
+                root,
+                service,
+                runs,
+                calls,
+                _caller: Some(caller),
+                parent,
+                parent_id,
+            }
+        }
+
+        fn child_call_frame(&self, seq: u64, call_index: u64, text: &str) -> Frame {
+            let mut frame = Frame::default();
+            frame.seq = seq;
+            frame.request = Some(Request::ChildCall(executor_api::ChildCall {
+                call_index,
+                module: "fast_demo".into(),
+                export: "echo".into(),
+                typed: true,
+                schema_hash: "1122334455667788".into(),
+                payload: json!({ "payload": { "text": text }, "models": {} }).to_string(),
+                progress_label: format!("echo-{call_index}"),
+                saved: vec![],
+            }));
+            frame
+        }
+
+        fn wait_child_ready(&self, child_id: &str) -> Execution {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(rec) = self.service.engine.get(child_id) {
+                    if rec.state == State::Queued && rec.waiting.is_none() {
+                        return rec;
+                    }
+                    if rec.state.terminal() {
+                        return rec;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("child {child_id} did not reach ready state in time");
+        }
+
+        fn stop(mut self) {
+            drop(self._caller.take());
+            self.calls.stop(&self.service.engine);
+            let _ = self.service.force_stop();
+        }
+    }
+
+    #[test]
+    fn cl1495_inline_child_call_zero_sqlite_fsyncs_zero_disk_spools_and_single_hop_push() {
+        let fx = FastCallFixture::new();
+        let sync_before = fx.service.engine.sync_sqlite_writes();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Answer>();
+        let push: AnswerPush = Arc::new(move |answer, _fd| {
+            let _ = tx.send(answer);
+        });
+
+        let frame = fx.child_call_frame(42, 0, "hello");
+        let reply = fx
+            .calls
+            .seam_async(&fx.parent, &frame, Some(&push))
+            .expect("seam_async ok");
+        assert!(
+            matches!(reply, SeamReply::Deferred),
+            "pending child call must return Deferred and push completion on original seq"
+        );
+
+        let child_id = {
+            let calls = fx.parent.calls.lock().unwrap();
+            calls.by_index.get(&0).expect("child registered").child.clone()
+        };
+        assert!(fx.service.engine.is_ephemeral_child(&child_id));
+
+        let ready = fx.wait_child_ready(&child_id);
+        assert_eq!(ready.state, State::Queued);
+
+        // Run child in-memory through claim -> progress -> inline result -> finish.
+        assert!(fx.service.engine.claim_for_test(&child_id).unwrap());
+        fx.service.engine.mark_owned_for_test(&child_id, true);
+        fx.service
+            .engine
+            .observe_progress(&child_id, 1, json!({"stage": "working", "position": 1, "total": 2}).to_string())
+            .unwrap();
+        let result = fx
+            .service
+            .engine
+            .managed_result_record_inline(
+                &child_id,
+                Path::new(""),
+                json!({"reply": "fast-inline"}),
+                vec![],
+                &HashMap::new(),
+                vec![],
+            )
+            .unwrap();
+        fx.service
+            .engine
+            .finish(&child_id, crate::journal::Outcome::Completed(result))
+            .unwrap();
+        fx.service.engine.mark_owned_for_test(&child_id, false);
+
+        // Collect pushed frames on original seq=42: progress push + terminal completion push.
+        let mut saw_progress = false;
+        let mut final_ans = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ans) if ans.ok && ans.state == "progress" => {
+                    assert_eq!(ans.seq, 42);
+                    saw_progress = true;
+                }
+                Ok(ans) => {
+                    final_ans = Some(ans);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(saw_progress, "must push intermediate progress frame on same seq");
+        let ans = final_ans.expect("must push terminal Answer on same seq");
+        assert!(ans.ok);
+        assert_eq!(ans.seq, 42);
+        assert_eq!(ans.state, "succeeded");
+        let parsed: Value = serde_json::from_str(&ans.result).unwrap();
+        assert_eq!(parsed, json!({"reply": "fast-inline"}));
+        assert!(ans.byte_grants.is_empty());
+
+        // ZERO synchronous SQLite writes on the entire child hot path!
+        assert_eq!(
+            fx.service.engine.sync_sqlite_writes(),
+            sync_before,
+            "child call hot path must perform ZERO synchronous SQLite writes/fsyncs"
+        );
+        // ZERO disk spools or per-child result directories created!
+        assert!(!fx.parent.spool.join("child-results").exists());
+        assert!(!fx.root.join("engine/execution/staging").join(&child_id).exists());
+        assert!(!fx.root.join("engine/execution/results").join(&child_id).exists());
+
+        fx.stop();
+    }
+
+    #[test]
+    fn cl1495_child_media_artifact_zero_copy_blob_store_delivery_and_cleanup() {
+        let fx = FastCallFixture::new();
+        let sync_before = fx.service.engine.sync_sqlite_writes();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Answer>();
+        let push: AnswerPush = Arc::new(move |answer, _fd| {
+            if !(answer.ok && answer.state == "progress") {
+                let _ = tx.send(answer);
+            }
+        });
+        let frame = fx.child_call_frame(99, 0, "render");
+        assert!(matches!(
+            fx.calls.seam_async(&fx.parent, &frame, Some(&push)).unwrap(),
+            SeamReply::Deferred
+        ));
+        let child_id = fx.parent.calls.lock().unwrap().by_index[&0].child.clone();
+        let _ = fx.wait_child_ready(&child_id);
+        assert!(fx.service.engine.claim_for_test(&child_id).unwrap());
+
+        // Produce a 64 KiB binary artifact inline into Engine's zero-copy BlobStore (zero disk files).
+        let png_bytes = vec![0x89u8; 64 * 1024];
+        let expected_sha = tensorfs::sha256::hex_digest(&png_bytes);
+        let asset_ref = format!("attempt:{child_id}/image/0");
+        let mut inline_blobs = HashMap::new();
+        inline_blobs.insert("image-0".to_owned(), png_bytes.clone());
+        let bindings = vec![crate::journal::AssetBinding {
+            relative_path: "image-0".into(),
+            asset_ref: asset_ref.clone(),
+            media_type: "image/png".into(),
+            length: png_bytes.len() as u64,
+        }];
+        let result = fx
+            .service
+            .engine
+            .managed_result_record_inline(
+                &child_id,
+                Path::new(""),
+                json!({ "image": { "asset_ref": asset_ref, "kind": "image" } }),
+                bindings,
+                &inline_blobs,
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(result.artifacts.len(), 1);
+        assert!(
+            result.artifacts[0].path.starts_with("blob:"),
+            "ephemeral child media artifact must live in BlobStore, got {}",
+            result.artifacts[0].path
+        );
+        fx.service
+            .engine
+            .finish(&child_id, crate::journal::Outcome::Completed(result))
+            .unwrap();
+
+        let ans = rx.recv_timeout(Duration::from_secs(3)).expect("completion answer");
+        assert!(ans.ok && ans.state == "succeeded");
+        assert_eq!(ans.byte_grants.len(), 1);
+        let grant = &ans.byte_grants[0];
+        assert_eq!(grant.digest, format!("sha256:{expected_sha}"));
+        assert_eq!(grant.blob_id, format!("sha256:{expected_sha}"));
+        assert!(grant.local.as_os_str().is_empty(), "must not copy child artifact to disk spool");
+        assert!(grant.inline_bytes_b64.is_some(), "< 4 MiB child artifact must inline cleanly");
+        assert_eq!(fx.service.engine.sync_sqlite_writes(), sync_before);
+        assert!(!fx.parent.spool.join("child-results").exists());
+        assert!(!fx.root.join("engine/execution/results").join(&child_id).exists());
+
+        // Ending parent prunes ephemeral children and releases all BlobStore handles -> 0 leaks.
+        assert!(fx.service.engine.claim_for_test(&fx.parent_id).unwrap());
+        fx.service
+            .engine
+            .finish(
+                &fx.parent_id,
+                crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+                    value: json!({}),
+                    artifacts: vec![],
+                    asset_bindings: vec![],
+                    adjustments: vec![],
+                }),
+            )
+            .unwrap();
+        fx.calls.ended(&fx.parent_id);
+        assert_eq!(
+            fx.service.engine.blobs().stats().live_blobs,
+            0,
+            "ending parent must release all child/parent BlobStore pins"
+        );
+
+        fx.stop();
+    }
+
+    #[test]
+    fn cl1495_fifty_sequential_child_calls_sub_5ms_median_latency_and_zero_sync_writes() {
+        let fx = FastCallFixture::new();
+        let sync_before = fx.service.engine.sync_sqlite_writes();
+
+        // Lightweight in-process mock worker completing every ready ephemeral child immediately.
+        let stop_worker = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_worker);
+        let engine_bg = Arc::clone(&fx.service.engine);
+        let worker = std::thread::spawn(move || {
+            let mut epoch = engine_bg.activity_epoch();
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Ok(ready) = engine_bg.ready() {
+                    for rec in ready {
+                        if !engine_bg.is_ephemeral_child(&rec.id) {
+                            continue;
+                        }
+                        if engine_bg.claim_for_test(&rec.id).unwrap_or(false) {
+                            let res = engine_bg
+                                .managed_result_record_inline(
+                                    &rec.id,
+                                    Path::new(""),
+                                    json!({"reply": rec.invocation.input["text"]}),
+                                    vec![],
+                                    &HashMap::new(),
+                                    vec![],
+                                )
+                                .unwrap();
+                            let _ = engine_bg
+                                .finish(&rec.id, crate::journal::Outcome::Completed(res));
+                        }
+                    }
+                }
+                epoch = engine_bg.wait_activity(epoch, Some(Duration::from_millis(5)));
+            }
+        });
+
+        let mut timings = Vec::with_capacity(50);
+        for i in 0..50u64 {
+            let call = executor_api::ChildCall {
+                call_index: i,
+                module: "fast_demo".into(),
+                export: "echo".into(),
+                typed: true,
+                schema_hash: "1122334455667788".into(),
+                payload: json!({ "payload": { "text": format!("msg-{i}") }, "models": {} }).to_string(),
+                progress_label: format!("echo-{i}"),
+                saved: vec![],
+            };
+            let t0 = Instant::now();
+            let rx = fx
+                .calls
+                .call_direct(&fx.parent, i + 1, &call)
+                .expect("call_direct ok");
+            let ans = rx.blocking_recv().expect("oneshot completion");
+            let dt = t0.elapsed();
+            assert!(ans.ok && ans.state == "succeeded", "call {i} failed: {ans:?}");
+            let parsed: Value = serde_json::from_str(&ans.result).unwrap();
+            assert_eq!(parsed["reply"], json!(format!("msg-{i}")));
+            timings.push(dt);
+        }
+
+        stop_worker.store(true, Ordering::Release);
+        fx.service.engine.notify_activity();
+        worker.join().unwrap();
+
+        timings.sort();
+        let median = timings[timings.len() / 2];
+        let p95 = timings[(timings.len() * 95) / 100];
+        eprintln!(
+            "cl-1495 50 sequential child calls: median={:.3}ms, p95={:.3}ms",
+            median.as_secs_f64() * 1000.0,
+            p95.as_secs_f64() * 1000.0,
+        );
+        assert!(
+            median < Duration::from_millis(5),
+            "median child call dispatch latency must be < 5 ms, got {median:?} (p95={p95:?})"
+        );
+        assert_eq!(
+            fx.service.engine.sync_sqlite_writes(),
+            sync_before,
+            "50 sequential child calls must perform ZERO synchronous SQLite writes"
+        );
+        assert!(!fx.parent.spool.join("child-results").exists());
+
+        fx.stop();
+    }
+
+    #[test]
+    fn cl1495_parent_cancel_propagates_to_child_memoize_fast_lookup_and_async_sqlite_shutdown_flush() {
+        let fx = FastCallFixture::new();
+
+        // 1. Parent cancel propagates immediately to active in-memory child and wakes oneshot!
+        let call = executor_api::ChildCall {
+            call_index: 0,
+            module: "fast_demo".into(),
+            export: "echo".into(),
+            typed: true,
+            schema_hash: "1122334455667788".into(),
+            payload: json!({ "payload": { "text": "cancel-me" }, "models": {} }).to_string(),
+            progress_label: "cancel-child".into(),
+            saved: vec![],
+        };
+        let rx = fx.calls.call_direct(&fx.parent, 1, &call).expect("call_direct");
+        let child_id = fx.parent.calls.lock().unwrap().by_index[&0].child.clone();
+        let _ = fx.wait_child_ready(&child_id);
+
+        // Keep parent active (non-terminal) while canceling so it propagates cancellation to the
+        // queued child without immediately pruning the child before inspection.
+        assert!(fx.service.engine.claim_for_test(&fx.parent_id).unwrap());
+        fx.service.engine.cancel(&fx.parent_id, "actor").expect("cancel parent");
+        let ans = rx.blocking_recv().expect("oneshot woke on parent cancel");
+        assert!(!ans.ok);
+        assert_eq!(ans.code, "child_canceled");
+        assert_eq!(fx.service.engine.get(&child_id).unwrap().state, State::Canceled);
+
+        // 2. Memoize fast lookup hits RAM with ZERO synchronous SQLite writes.
+        let memo_result = crate::journal::ResultRecord {
+            value: json!({"reply": "memo-hit"}),
+            artifacts: vec![],
+            asset_bindings: vec![],
+            adjustments: vec![],
+        };
+        fx.service
+            .engine
+            .cache_memo_in_memory("actor", "sha256:memo-key-1", memo_result);
+        let sync_before_memo = fx.service.engine.sync_sqlite_writes();
+        let hit = fx
+            .runs
+            .objects
+            .recall("actor", "sha256:memo-key-1", &child_id)
+            .unwrap()
+            .expect("in-memory memo hit");
+        assert_eq!(hit.value, json!({"reply": "memo-hit"}));
+        assert_eq!(fx.service.engine.sync_sqlite_writes(), sync_before_memo);
+
+        fx.stop();
+
+        // 3. Routine top-level async SQLite persistence (measurements, logs, call records)
+        // flushes cleanly on Engine::Drop with ZERO synchronous SQLite writes on the caller thread,
+        // while durable top-level finish persists cleanly per cl-1481/cl-1474.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let store2 = crate::storage::open(&dir2.path().join("store")).unwrap();
+        let exec_root = dir2.path().join("execution");
+        let run_id = {
+            let engine = Engine::open(&exec_root, store2.clone()).unwrap();
+            let rec = engine
+                .accept_runs(
+                    "actor",
+                    vec![crate::journal::Accepting {
+                        id: "top-level-async-1",
+                        digest: "sha256:top-level-async-1",
+                        invocation: crate::journal::Invocation {
+                            package: "acme/fast-demo".into(),
+                            entrypoint: "echo".into(),
+                            ..Default::default()
+                        },
+                        objects: &[],
+                        spec: b"{}",
+                    }],
+                    false,
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap()
+                .0;
+            let sync_after_accept = engine.sync_sqlite_writes();
+            engine
+                .record_measurements(&rec.id, br#"{"elapsed_ms":42}"#.to_vec())
+                .unwrap();
+            engine
+                .append_log(&rec.id, "info", "async-drop-log")
+                .unwrap();
+            engine
+                .append_call(&rec.id, "child-1", br#"{"child":"ok"}"#)
+                .unwrap();
+            assert_eq!(
+                engine.sync_sqlite_writes(),
+                sync_after_accept,
+                "record_measurements(), append_log(), and append_call() must enqueue async SQLite flush instead of blocking synchronously"
+            );
+            assert!(engine.claim_for_test(&rec.id).unwrap());
+            let result = crate::journal::ResultRecord {
+                value: json!({"persisted": "async-drop"}),
+                artifacts: vec![],
+                asset_bindings: vec![],
+                adjustments: vec![],
+            };
+            engine
+                .finish(&rec.id, crate::journal::Outcome::Completed(result))
+                .unwrap();
+            rec.id
+            // Drop `engine` WITHOUT calling `flush_journal()` manually -> `Drop` must flush!
+        };
+        let reopened = Engine::open(&exec_root, store2).unwrap();
+        let persisted = reopened.get(&run_id).expect("top-level run persisted on Drop");
+        assert_eq!(persisted.state, State::Completed);
+        assert_eq!(
+            persisted.result.as_ref().unwrap().value,
+            json!({"persisted": "async-drop"})
+        );
+        assert_eq!(
+            reopened.measurements(&run_id).unwrap().as_deref(),
+            Some(&br#"{"elapsed_ms":42}"#[..])
+        );
+        let logs = reopened.logs(&run_id).unwrap();
+        assert!(
+            logs.iter()
+                .any(|l| String::from_utf8_lossy(&l.product).contains("async-drop-log")),
+            "async log must flush on Engine::Drop, got {logs:?}"
+        );
+        let calls = reopened.calls(&run_id).unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| String::from_utf8_lossy(&c.product).contains(r#""child":"ok""#)),
+            "async call record must flush on Engine::Drop, got {calls:?}"
+        );
+    }
+
+    #[test]
+    fn cl1495_large_media_scm_rights_delivery_survives_early_child_ended_and_blocks_saved_spoof() {
+        let fx = FastCallFixture::new();
+
+        // 1. Cross-tenant `saved` spoofing MUST be refused even when victim's blob is live in RAM.
+        let victim_bytes = vec![0x99u8; 4096];
+        let victim_scope =
+            crate::blob_store::BlobScope::new(None, None, "victim-actor", true);
+        let victim_meta = fx
+            .service
+            .engine
+            .blobs()
+            .put_bytes(&victim_scope, Some("victim-run"), &victim_bytes, "image/png")
+            .unwrap();
+        let spoof_call = executor_api::ChildCall {
+            call_index: 77,
+            module: "fast_demo".into(),
+            export: "echo".into(),
+            typed: true,
+            schema_hash: "1122334455667788".into(),
+            payload: json!({"payload": {"text": "steal"}, "models": {}}).to_string(),
+            progress_label: "spoof".into(),
+            saved: vec![executor_api::SavedFile {
+                asset_ref: "attempt:parent/image/does-not-exist".into(),
+                digest: format!("sha256:{}", victim_meta.id.to_hex()),
+                media_type: "image/png".into(),
+            }],
+        };
+        let spoof_err = fx
+            .calls
+            .admit_child_call(&fx.parent, &spoof_call)
+            .expect_err("must refuse unproved saved file even if digest exists in BlobStore");
+        assert_eq!(spoof_err.0, "child.asset_ungranted");
+        fx.service.engine.blobs().release_owner(None, "victim-run");
+
+        // 2. >= 4 MiB child media exports via `SCM_RIGHTS` `SharedSlabRo` AND survives
+        //    `calls.ended(&child_id)` firing BEFORE `settle_child_answer` (no blob-release race!).
+        let big_bytes: Vec<u8> = (0..(5 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let big_sha = tensorfs::sha256::hex_digest(&big_bytes);
+        let call = executor_api::ChildCall {
+            call_index: 0,
+            module: "fast_demo".into(),
+            export: "echo".into(),
+            typed: true,
+            schema_hash: "1122334455667788".into(),
+            payload: json!({"payload": {"text": "big"}, "models": {}}).to_string(),
+            progress_label: "big".into(),
+            saved: vec![],
+        };
+        let (child_id, _) = fx.calls.admit_child_call(&fx.parent, &call).expect("admit");
+        let _ = fx.wait_child_ready(&child_id);
+        assert!(fx.service.engine.claim_for_test(&child_id).unwrap());
+
+        let asset_ref = format!("attempt:{child_id}/video/0");
+        let mut inline_blobs = HashMap::new();
+        inline_blobs.insert("video-0".to_owned(), big_bytes.clone());
+        let bindings = vec![crate::journal::AssetBinding {
+            relative_path: "video-0".into(),
+            asset_ref: asset_ref.clone(),
+            media_type: "video/mp4".into(),
+            length: big_bytes.len() as u64,
+        }];
+        let result = fx
+            .service
+            .engine
+            .managed_result_record_inline(
+                &child_id,
+                Path::new(""),
+                json!({ "video": { "asset_ref": asset_ref, "kind": "video" } }),
+                bindings,
+                &inline_blobs,
+                vec![],
+            )
+            .unwrap();
+        fx.service
+            .engine
+            .finish(&child_id, crate::journal::Outcome::Completed(result))
+            .unwrap();
+
+        // Simulate fast child completing and calling `calls.ended(&child_id)` BEFORE parent settles!
+        fx.calls.ended(&child_id);
+
+        let (ans, attachments, terminal) = fx
+            .calls
+            .settle_child_answer(&fx.parent, 55, 0)
+            .expect("settle must succeed even after early calls.ended(&child_id)");
+        assert!(terminal && ans.ok && ans.state == "succeeded");
+        assert_eq!(ans.byte_grants.len(), 1);
+        let grant = &ans.byte_grants[0];
+        assert_eq!(grant.digest, format!("sha256:{big_sha}"));
+        assert!(grant.inline_bytes_b64.is_none(), ">= 4 MiB media must not base64 inline");
+        assert!(grant.slab_fd, ">= 4 MiB media must set slab_fd=true for SCM_RIGHTS transfer");
+        assert_eq!(attachments.slabs.len(), 1);
+        assert_eq!(attachments.slabs[0].as_slice(), big_bytes.as_slice());
+
+        // Ending parent frees the transferred parent pin cleanly -> 0 live blobs.
+        assert!(fx.service.engine.claim_for_test(&fx.parent_id).unwrap());
+        fx.service
+            .engine
+            .finish(
+                &fx.parent_id,
+                crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+                    value: json!({}),
+                    artifacts: vec![],
+                    asset_bindings: vec![],
+                    adjustments: vec![],
+                }),
+            )
+            .unwrap();
+        fx.calls.ended(&fx.parent_id);
+        assert_eq!(fx.service.engine.blobs().stats().live_blobs, 0);
+
+        fx.stop();
+    }
+
+    #[test]
+    fn cl1495_finish_flushes_async_logs_attention_and_sealed_vault_lock_checks_and_purges() {
+        // 1. `Engine::finish()` flushes trailing async logs/warnings/calls + child `apply_attention`
+        //    BEFORE `finish_observed` marks the run terminal, AND returns monotonic log sequences.
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("exec"), store).unwrap();
+        let root = engine
+            .accept_runs(
+                "actor",
+                vec![crate::journal::Accepting {
+                    id: "attn-root-1",
+                    digest: "sha256:attn-root-1",
+                    invocation: crate::journal::Invocation {
+                        package: "acme/demo".into(),
+                        entrypoint: "run".into(),
+                        attention_kernel: "flash".into(),
+                        ..Default::default()
+                    },
+                    objects: &[],
+                    spec: b"{}",
+                }],
+                false,
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(engine.claim_for_test(&root.id).unwrap());
+
+        let (child, _) = engine
+            .accept_child(
+                "actor",
+                "attn-root-1/0",
+                "sha256:child-0",
+                crate::journal::Invocation {
+                    package: "acme/demo".into(),
+                    entrypoint: "step".into(),
+                    parent: root.id.clone(),
+                    ..Default::default()
+                },
+                &root,
+                None,
+            )
+            .unwrap();
+        // Ephemeral child applies the root's attention pin -> must suppress false warning on root!
+        engine.apply_attention(&child.id).unwrap();
+
+        let s1 = engine.append_log(&root.id, "info", "trailing-log-1").unwrap();
+        let s2 = engine
+            .append_coded_warning(&root.id, "test_code", "trailing-warn-2")
+            .unwrap();
+        let s3 = engine.append_gpu(&root.id, &json!({"gpu": 0})).unwrap();
+        assert!(s1 < s2 && s2 < s3, "log sequences must be strictly monotonic: {s1}, {s2}, {s3}");
+
+        // Finish immediately WITHOUT calling `flush_journal()` manually.
+        engine
+            .finish(
+                &root.id,
+                crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+                    value: json!({"ok": true}),
+                    artifacts: vec![],
+                    asset_bindings: vec![],
+                    adjustments: vec![],
+                }),
+            )
+            .unwrap();
+
+        let logs = engine.logs(&root.id).unwrap();
+        let joined: Vec<String> = logs
+            .iter()
+            .map(|l| String::from_utf8_lossy(&l.product).into_owned())
+            .collect();
+        assert!(
+            joined.iter().any(|s| s.contains("trailing-log-1")),
+            "trailing async log must not be dropped by finish(): {joined:?}"
+        );
+        assert!(
+            joined.iter().any(|s| s.contains("trailing-warn-2")),
+            "trailing coded warning must not be dropped by finish(): {joined:?}"
+        );
+        assert!(
+            !joined.iter().any(|s| s.contains("was never applied")),
+            "child apply_attention must prevent false unapplied-attention warning: {joined:?}"
+        );
+
+        // 2. Sealed vault lock refuses while ephemeral child is active, then flushes + purges
+        //    both `RunTable` and `BlobStore` immediately upon lock.
+        let vdir = tempfile::tempdir().unwrap();
+        let vstore = crate::storage::open(&vdir.path().join("store")).unwrap();
+        let vengine = Engine::open_with_options(
+            &vdir.path().join("exec"),
+            vstore,
+            false,
+            api::config::EncryptObjects::Ephemeral,
+            false,
+        )
+        .unwrap();
+        let vault = vengine.sealed_vault().expect("sealed vault").clone();
+        let scope_id = "project:cl1495-vault-lock";
+        vault.unlock_scope(scope_id, [0x77u8; 32], "actor-v").unwrap();
+
+        let (vroot_id, vchild_id) = crate::sealed_vault::within_scope(scope_id.into(), || {
+            let vroot = vengine
+                .accept_runs(
+                    "actor-v",
+                    vec![crate::journal::Accepting {
+                        id: "v-root",
+                        digest: "sha256:v-root",
+                        invocation: crate::journal::Invocation {
+                            package: "acme/v".into(),
+                            entrypoint: "run".into(),
+                            ..Default::default()
+                        },
+                        objects: &[],
+                        spec: b"{}",
+                    }],
+                    false,
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap()
+                .0;
+            assert!(vengine.claim_for_test(&vroot.id).unwrap());
+            let (vchild, _) = vengine
+                .accept_child(
+                    "actor-v",
+                    "v-root/0",
+                    "sha256:v-child-0",
+                    crate::journal::Invocation {
+                        package: "acme/v".into(),
+                        entrypoint: "sub".into(),
+                        parent: vroot.id.clone(),
+                        ..Default::default()
+                    },
+                    &vroot,
+                    None,
+                )
+                .unwrap();
+            let vscope = vengine.blob_scope_for_record(&vchild);
+            assert!(!vscope.allow_disk_spill);
+            vengine
+                .blobs()
+                .put_bytes(&vscope, Some(&vchild.id), b"sealed-secret-bytes", "image/png")
+                .unwrap();
+            vengine
+                .blobs()
+                .put_bytes(&vscope, Some(&vroot.id), b"sealed-root-secret-bytes", "image/png")
+                .unwrap();
+            // Finish root in SQLite while ephemeral child is STILL queued/non-terminal!
+            vengine
+                .finish(
+                    &vroot.id,
+                    crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+                        value: json!({}),
+                        artifacts: vec![],
+                        asset_bindings: vec![],
+                        adjustments: vec![],
+                    }),
+                )
+                .unwrap();
+            (vroot.id, vchild.id)
+        });
+        let _ = vroot_id;
+
+        // Locking MUST refuse with `Busy` because ephemeral child in `RunTable` is still active!
+        assert!(matches!(
+            vault.lock_scope_for_actor(scope_id, "actor-v"),
+            Err(crate::sealed_vault::LockError::Busy)
+        ));
+
+        // Cancel ephemeral child -> lock succeeds AND purges BOTH `RunTable` and `BlobStore`!
+        crate::sealed_vault::within_scope(scope_id.into(), || {
+            vengine.cancel(&vchild_id, "actor-v").unwrap();
+        });
+        vault
+            .lock_scope_for_actor(scope_id, "actor-v")
+            .expect("lock succeeds once ephemeral child is terminal");
+        assert_eq!(
+            vengine.blobs().stats().live_blobs,
+            0,
+            "locking sealed vault scope must purge all scope blobs"
+        );
+        assert!(
+            vengine.vault_scope_for_run(&vchild_id).is_none(),
+            "locking sealed vault scope must purge RunTable entries"
+        );
+    }
+
+    #[test]
+    fn cl1495_memo_durable_custody_canceled_non_poisoning_and_recursive_grandchild_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("exec"), store).unwrap();
+        let objects = Arc::new(crate::objects::Objects::new(engine.clone()));
+
+        let root = engine
+            .accept_runs(
+                "actor",
+                vec![crate::journal::Accepting {
+                    id: "root-tree",
+                    digest: "sha256:root-tree",
+                    invocation: crate::journal::Invocation {
+                        package: "acme/demo".into(),
+                        entrypoint: "root".into(),
+                        ..Default::default()
+                    },
+                    objects: &[],
+                    spec: b"{}",
+                }],
+                false,
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(engine.claim_for_test(&root.id).unwrap());
+
+        // Depth 1 child -> Depth 2 grandchild.
+        let (c1, _) = engine
+            .accept_child(
+                "actor",
+                "root-tree/0",
+                "sha256:c1",
+                crate::journal::Invocation {
+                    package: "acme/demo".into(),
+                    entrypoint: "c1".into(),
+                    parent: root.id.clone(),
+                    ..Default::default()
+                },
+                &root,
+                None,
+            )
+            .unwrap();
+        let (c2, _) = engine
+            .accept_child(
+                "actor",
+                "root-tree/0/0",
+                "sha256:c2",
+                crate::journal::Invocation {
+                    package: "acme/demo".into(),
+                    entrypoint: "c2".into(),
+                    parent: c1.id.clone(),
+                    ..Default::default()
+                },
+                &c1,
+                Some(crate::journal::PREPARING),
+            )
+            .unwrap();
+        engine
+            .bind_prepared(
+                &c2.id,
+                crate::journal::Invocation {
+                    package: "acme/demo".into(),
+                    entrypoint: "c2".into(),
+                    parent: c1.id.clone(),
+                    ..Default::default()
+                },
+                "prep-c2",
+                crate::journal::CallMemo {
+                    computation: "sha256:never-poison".into(),
+                    memoized: false,
+                    unmemoized: String::new(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        // 1. Canceled child in output phase must NEVER poison `memo_cache`.
+        assert!(engine.claim_for_test(&c2.id).unwrap());
+        engine.mark_running_output_phase_for_test(&c2.id).unwrap();
+        engine.cancel(&c2.id, "actor").unwrap();
+        let fake_res = crate::journal::ResultRecord {
+            value: json!({"poison": true}),
+            artifacts: vec![],
+            asset_bindings: vec![],
+            adjustments: vec![],
+        };
+        let finished_c2 = engine
+            .finish(&c2.id, crate::journal::Outcome::Completed(fake_res))
+            .unwrap();
+        // `c2` had `cancel_actor.is_some()` and `state == Running, process == None` (output_phase) -> Canceled.
+        assert_eq!(finished_c2.state, State::Canceled);
+        assert!(
+            engine
+                .recall_memo_in_memory_for("actor", None, "sha256:never-poison")
+                .is_none()
+        );
+
+        // 2. Durable top-level run recalling an ephemeral child's blob memo MUST write durable
+        //    files into `results/<top_id>/` (not persist `"blob:<hex>"`), surviving blob clear!
+        let media_bytes = b"durable-memo-image-bytes".to_vec();
+        let scope = engine.blob_scope_for_record(&c1);
+        let blob_meta = engine
+            .blobs()
+            .put_bytes(&scope, Some(&c1.id), &media_bytes, "image/png")
+            .unwrap();
+        let blob_result = crate::journal::ResultRecord {
+            value: json!({"image": {"asset_ref": "attempt:c1/image/0"}}),
+            artifacts: vec![crate::journal::Artifact {
+                name: "image-0".into(),
+                path: blob_meta.id.artifact_path(),
+                sha256: blob_meta.id.to_hex(),
+                length: blob_meta.length,
+            }],
+            asset_bindings: vec![crate::journal::AssetBinding {
+                relative_path: "image-0".into(),
+                asset_ref: "attempt:c1/image/0".into(),
+                media_type: "image/png".into(),
+                length: blob_meta.length,
+            }],
+            adjustments: vec![],
+        };
+        engine.cache_memo_in_memory_for("actor", None, "sha256:blob-memo-1", blob_result);
+
+        let top2 = engine
+            .accept_runs(
+                "actor",
+                vec![crate::journal::Accepting {
+                    id: "top-memo-recall",
+                    digest: "sha256:top-memo-recall",
+                    invocation: crate::journal::Invocation {
+                        package: "acme/demo".into(),
+                        entrypoint: "root".into(),
+                        ..Default::default()
+                    },
+                    objects: &[],
+                    spec: b"{}",
+                }],
+                false,
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap()
+            .0;
+        let recalled = objects
+            .recall("actor", "sha256:blob-memo-1", &top2.id)
+            .unwrap()
+            .expect("memo hit");
+        assert!(
+            !recalled.artifacts[0].path.starts_with("blob:"),
+            "durable top-level recall must materialize on disk, got {}",
+            recalled.artifacts[0].path
+        );
+        assert!(engine.claim_for_test(&top2.id).unwrap());
+        engine
+            .finish(&top2.id, crate::journal::Outcome::Completed(recalled))
+            .unwrap();
+        // Wipe RAM blobs completely -> durable top-level `open_result` MUST still succeed!
+        engine.blobs().clear_all();
+        let mut read_back = Vec::new();
+        std::io::Read::read_to_end(&mut engine.open_result(&top2.id, 0).unwrap(), &mut read_back)
+            .unwrap();
+        assert_eq!(read_back, media_bytes);
+
+        // 3. Recursive depth-2 pruning: finishing c1 and pruning `root` removes BOTH `c1` and `c2`!
+        assert!(engine.claim_for_test(&c1.id).unwrap());
+        engine
+            .finish(
+                &c1.id,
+                crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+                    value: json!({}),
+                    artifacts: vec![],
+                    asset_bindings: vec![],
+                    adjustments: vec![],
+                }),
+            )
+            .unwrap();
+        engine.prune_ephemeral_children(&root.id);
+        assert!(engine.get(&c1.id).is_err(), "direct child c1 must be pruned");
+        assert!(engine.get(&c2.id).is_err(), "grandchild c2 must be recursively pruned");
+    }
+
+    #[test]
+    fn cl1495_completion_waiters_reentering_append_call_never_deadlock_on_finish_cancel_or_bind_prepared() {
+        // Regression test for P0-1 live Engine self-deadlock: completion waiters synchronously
+        // re-entering `engine.append_call(...)` and `engine.append_package_log(...)` (which lock
+        // `self.progress`) MUST NOT deadlock during `Engine::finish`, `Engine::cancel`, or
+        // `Engine::bind_prepared` (memo hit) on the same thread!
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::storage::open(&dir.path().join("store")).unwrap();
+            let engine = Engine::open(&dir.path().join("exec"), store).unwrap();
+            let root = engine
+                .accept_runs(
+                    "actor",
+                    vec![crate::journal::Accepting {
+                        id: "reenter-root",
+                        digest: "sha256:reenter-root",
+                        invocation: crate::journal::Invocation {
+                            package: "acme/demo".into(),
+                            entrypoint: "root".into(),
+                            ..Default::default()
+                        },
+                        objects: &[],
+                        spec: b"{}",
+                    }],
+                    false,
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap()
+                .0;
+            assert!(engine.claim_for_test(&root.id).unwrap());
+
+            let make_waiter = |eng: Arc<Engine>, root_id: String, tag: &'static str, fired: Arc<AtomicBool>| {
+                Box::new(move |rec: Execution| {
+                    let body = json!({"tag": tag, "child": rec.id}).to_string();
+                    eng.append_call(&root_id, &rec.id, body.as_bytes())
+                        .expect("append_call from completion waiter must not deadlock");
+                    eng.append_package_log(&root_id, "info", tag)
+                        .expect("append_package_log from completion waiter must not deadlock");
+                    fired.store(true, Ordering::Release);
+                })
+            };
+
+            // 1. `Engine::finish` path (held `self.progress` during `run_table.mutate`).
+            let (c_finish, _) = engine
+                .accept_child(
+                    "actor",
+                    "reenter-root/0",
+                    "sha256:c-finish",
+                    crate::journal::Invocation {
+                        package: "acme/demo".into(),
+                        entrypoint: "echo".into(),
+                        parent: root.id.clone(),
+                        ..Default::default()
+                    },
+                    &root,
+                    None,
+                )
+                .unwrap();
+            let f1 = Arc::new(AtomicBool::new(false));
+            assert!(engine.on_completion(
+                &c_finish.id,
+                make_waiter(engine.clone(), root.id.clone(), "finish", f1.clone()),
+            ));
+            assert!(engine.claim_for_test(&c_finish.id).unwrap());
+            engine
+                .finish(
+                    &c_finish.id,
+                    crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+                        value: json!({"ok": "finish"}),
+                        artifacts: vec![],
+                        asset_bindings: vec![],
+                        adjustments: vec![],
+                    }),
+                )
+                .unwrap();
+            assert!(f1.load(Ordering::Acquire), "finish waiter must have fired");
+
+            // 2. `Engine::cancel` path (held `preparations`, `owned`, `progress` during `mutate`).
+            let (c_cancel, _) = engine
+                .accept_child(
+                    "actor",
+                    "reenter-root/1",
+                    "sha256:c-cancel",
+                    crate::journal::Invocation {
+                        package: "acme/demo".into(),
+                        entrypoint: "echo".into(),
+                        parent: root.id.clone(),
+                        ..Default::default()
+                    },
+                    &root,
+                    None,
+                )
+                .unwrap();
+            let f2 = Arc::new(AtomicBool::new(false));
+            assert!(engine.on_completion(
+                &c_cancel.id,
+                make_waiter(engine.clone(), root.id.clone(), "cancel", f2.clone()),
+            ));
+            let canceled = engine.cancel(&c_cancel.id, "actor").unwrap();
+            assert_eq!(canceled.state, State::Canceled);
+            assert!(f2.load(Ordering::Acquire), "cancel waiter must have fired");
+
+            // 3. `Engine::bind_prepared` memo-hit path (held `owned` and `progress` during `mutate`).
+            let (c_memo, _) = engine
+                .accept_child(
+                    "actor",
+                    "reenter-root/2",
+                    "sha256:c-memo",
+                    crate::journal::Invocation {
+                        package: "acme/demo".into(),
+                        entrypoint: "echo".into(),
+                        parent: root.id.clone(),
+                        ..Default::default()
+                    },
+                    &root,
+                    Some(crate::journal::PREPARING),
+                )
+                .unwrap();
+            let f3 = Arc::new(AtomicBool::new(false));
+            assert!(engine.on_completion(
+                &c_memo.id,
+                make_waiter(engine.clone(), root.id.clone(), "bind_prepared", f3.clone()),
+            ));
+            let bound = engine
+                .bind_prepared(
+                    &c_memo.id,
+                    crate::journal::Invocation {
+                        package: "acme/demo".into(),
+                        entrypoint: "echo".into(),
+                        parent: root.id.clone(),
+                        ..Default::default()
+                    },
+                    "prep-memo",
+                    crate::journal::CallMemo {
+                        computation: "sha256:memo-reenter".into(),
+                        memoized: true,
+                        unmemoized: String::new(),
+                        ..Default::default()
+                    },
+                    Some(crate::journal::ResultRecord {
+                        value: json!({"ok": "memo"}),
+                        artifacts: vec![],
+                        asset_bindings: vec![],
+                        adjustments: vec![],
+                    }),
+                )
+                .unwrap();
+            assert_eq!(bound.state, State::Completed);
+            assert!(f3.load(Ordering::Acquire), "bind_prepared memo waiter must have fired");
+
+            // Verify all three call events flushed cleanly to the root run's journal.
+            let calls = engine.calls(&root.id).unwrap();
+            let bodies: Vec<String> = calls
+                .iter()
+                .map(|c| String::from_utf8_lossy(&c.product).into_owned())
+                .collect();
+            for tag in ["finish", "cancel", "bind_prepared"] {
+                assert!(
+                    bodies.iter().any(|b| b.contains(tag)),
+                    "expected call event for {tag} in root calls: {bodies:?}"
+                );
+            }
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Engine self-deadlocked invoking completion waiters while holding Engine locks");
+        worker.join().unwrap();
     }
 }

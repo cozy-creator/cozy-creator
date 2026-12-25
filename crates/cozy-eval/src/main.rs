@@ -36,7 +36,7 @@ enum Commands {
     /// Compare a baseline and candidate `scores.json` report for regressions & CI release gates.
     Compare(cmd::compare::CompareArgs),
     /// 3-Arm Prompt-Expander Benchmark (#4457, #4543): compare Arm 1 (Raw draft) vs Arm 2 (Official PE)
-    /// vs Arm 3 (4-bit Qwen4-35B + `rewrite.rs` profiles) across Track 1 (T2I), Track 2 (Image-Edit),
+    /// vs Arm 3 (Calcifer's universal Qwen-4) across Track 1 (T2I), Track 2 (Image-Edit),
     /// and Track 3 (Image-Reference), emitting JSON + side-by-side HTML + Markdown reports with
     /// GenEval, DPG-Bench (presence + absence), OCR, GEdit-Bench, DINOv2-I, and
     /// position-swap de-biased Bradley-Terry Elo (95% bootstrap CIs).
@@ -252,7 +252,7 @@ mod tests {
         let suite_path = datasets.join("suite.json");
         fs::write(&suite_path, serde_json::to_string_pretty(&suite).unwrap()).unwrap();
 
-        let item_dir = results.join("sdxl").join(item.track.as_str());
+        let item_dir = results.join("flux.3-klein").join(item.track.as_str());
         fs::create_dir_all(&item_dir).unwrap();
         let png_path = item_dir.join(format!("{}.png", item.id));
         let meta_path = item_dir.join(format!("{}.meta.json", item.id));
@@ -274,7 +274,7 @@ mod tests {
                 "--out-dir",
                 out.to_str().unwrap(),
                 "--models",
-                "sdxl",
+                "flux.3-klein",
                 "--no-sheets",
             ])
             .unwrap();

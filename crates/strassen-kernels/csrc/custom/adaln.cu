@@ -9,38 +9,6 @@ using namespace strassen_kernels_detail;
 
 namespace {
 
-__global__ void add_scale_shift_table_kernel(
-    const __nv_bfloat16* __restrict__ temb,
-    const __nv_bfloat16* __restrict__ table,
-    __nv_bfloat16* __restrict__ out,
-    int64_t frames,
-    int num_params,
-    int dim,
-    int broadcast_temb) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t total = frames * static_cast<int64_t>(num_params) * dim;
-    if (idx >= total) {
-        return;
-    }
-    // Output layout is param-major `[num_params, frames, dim]` so each modulation slice `p`
-    // is a contiguous `[frames, dim]` tensor compatible with `rows_per_frame` kernels.
-    const int d = static_cast<int>(idx % dim);
-    const int64_t tmp = idx / dim;
-    const int64_t f = tmp % frames;
-    const int p = static_cast<int>(tmp / frames);
-
-    const float tv = bf16_to_f32(table[static_cast<int64_t>(p) * dim + d]);
-    float ev = 0.0f;
-    if (temb != nullptr) {
-        const int64_t temb_idx =
-            broadcast_temb != 0
-                ? (f * dim + d)
-                : ((f * num_params + p) * dim + d);
-        ev = bf16_to_f32(temb[temb_idx]);
-    }
-    out[idx] = f32_to_bf16(tv + ev);
-}
-
 template <typename T>
 __global__ void __launch_bounds__(256) modulate_kernel(
     const T* __restrict__ x,
@@ -217,59 +185,6 @@ __global__ void __launch_bounds__(kFusedNormThreads) adaln_layer_norm_kernel(
 }  // namespace
 
 extern "C" {
-
-STRASSEN_EXPORT int add_scale_shift_table_bf16(
-    const void* temb,
-    const void* table,
-    void* out,
-    int64_t frames,
-    int num_params,
-    int dim,
-    int broadcast_temb,
-    cudaStream_t stream) {
-    if (frames <= 0 || num_params <= 0 || dim <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total = frames * static_cast<int64_t>(num_params) * dim;
-    constexpr int kThreads = 256;
-    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    add_scale_shift_table_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(temb),
-        static_cast<const __nv_bfloat16*>(table),
-        static_cast<__nv_bfloat16*>(out),
-        frames,
-        num_params,
-        dim,
-        broadcast_temb);
-    return static_cast<int>(cudaGetLastError());
-}
-
-STRASSEN_EXPORT int modulate_bf16(
-    const void* x,
-    const void* shift,
-    const void* scale,
-    void* out,
-    int64_t rows,
-    int dim,
-    int64_t rows_per_frame,
-    cudaStream_t stream) {
-    if (rows <= 0 || dim <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total = rows * dim;
-    constexpr int kThreads = 256;
-    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    modulate_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x),
-        static_cast<const __nv_bfloat16*>(shift),
-        static_cast<const __nv_bfloat16*>(scale),
-        static_cast<__nv_bfloat16*>(out),
-        rows,
-        dim,
-        rows_per_frame,
-        static_cast<int64_t>(dim));
-    return static_cast<int>(cudaGetLastError());
-}
 
 STRASSEN_EXPORT int modulate_f16(
     const void* x,

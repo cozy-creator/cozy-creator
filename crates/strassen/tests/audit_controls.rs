@@ -1518,8 +1518,8 @@ fn int8_convrot_dora_strength_blending_matches_formula() {
         0.0,
         vec![delta.clone()],
     ));
-    let (baked0, _) =
-        bake_int8_convrot_weight_bytes(&zero_set, "proj", &base_packed, n, k, None, None).unwrap();
+    let baked0 =
+        bake_int8_convrot_weight_bytes(&zero_set, "proj", &base_packed, n, k).unwrap();
     assert_eq!(baked0, base_packed, "DoRA with strength == 0.0 must leave base weight identical");
 
     // Strength 0.5 must differ smoothly from both base (0.0) and full (1.0).
@@ -1535,10 +1535,10 @@ fn int8_convrot_dora_strength_blending_matches_formula() {
         1.0,
         vec![delta],
     ));
-    let (baked05, _) =
-        bake_int8_convrot_weight_bytes(&half_set, "proj", &base_packed, n, k, None, None).unwrap();
-    let (baked10, _) =
-        bake_int8_convrot_weight_bytes(&full_set, "proj", &base_packed, n, k, None, None).unwrap();
+    let baked05 =
+        bake_int8_convrot_weight_bytes(&half_set, "proj", &base_packed, n, k).unwrap();
+    let baked10 =
+        bake_int8_convrot_weight_bytes(&full_set, "proj", &base_packed, n, k).unwrap();
     assert_ne!(baked05, base_packed);
     assert_ne!(baked05, baked10);
 }
@@ -1765,6 +1765,7 @@ const TINY_ENCODE_LM: Lm = Lm {
     forward: tiny_encode_lm_forward,
     media: None,
     draft: None,
+    chat_dialect: None,
 };
 
 #[test]

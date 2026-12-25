@@ -3,17 +3,29 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::prelude::DType;
+use strassen::author::{
+    AuthorError, AuthorResult, WeightMeta, WeightResolver, derive_manifest_from_graph,
+};
+use strassen::exec::WeightEncoding;
+use strassen::prelude::{DType, Layout, Ops, TensorDesc};
 use strassen::{Error, Result};
+
+macro_rules! ensure_cfg {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err(Error::Config(format!($($arg)+)));
+        }
+    };
+}
 
 /// Default single-component checkpoint namespace (`file.safetensors:model`).
 pub const COMPONENT_NAME: &str = "model";
 
 /// Default DAT2 model identifier for illustrations / drawings (`se-151`).
-pub const ART_MODEL_ID: &str = "the-database/illustrationjanai-v3detail-dat2@0.1.0";
+pub const ART_MODEL_ID: &str = "the-database/illustrationjanai-v3detail-dat2@0.1.1";
 
 /// Default DAT2 model identifier for photographs (`se-151`).
-pub const PHOTO_MODEL_ID: &str = "phhofm/4xbhi-dat2-real@0.1.0";
+pub const PHOTO_MODEL_ID: &str = "phhofm/4xbhi-dat2-real@0.1.1";
 
 /// Residual connection tail used at the end of each `ResidualGroup` and `conv_after_body`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -144,92 +156,74 @@ impl Dat2Config {
 
     /// Validate all structural invariants required by the DAT2 forward graph.
     pub fn validate(&self) -> Result<()> {
-        if self.in_chans == 0 {
-            return Err(Error::Config("DAT2 in_chans must be >= 1".into()));
-        }
-        if self.embed_dim < 32 || !self.embed_dim.is_multiple_of(2) {
-            return Err(Error::Config(format!(
-                "DAT2 embed_dim must be even and >= 32 (needed for DynamicPosBias & AIM bottlenecks), got {}",
-                self.embed_dim
-            )));
-        }
-        if self.pos_dim() == 0 || self.embed_dim / 8 == 0 || self.embed_dim / 16 == 0 {
-            return Err(Error::Config(format!(
-                "DAT2 embed_dim {} is too small for DynamicPosBias/AIM intermediate channels",
-                self.embed_dim
-            )));
-        }
-        if self.resi_connection == ResiConnection::ThreeConv && self.embed_dim / 4 == 0 {
-            return Err(Error::Config(format!(
-                "DAT2 3conv requires embed_dim >= 4, got {}",
-                self.embed_dim
-            )));
-        }
-        if self.depth.is_empty() {
-            return Err(Error::Config("DAT2 depth must be non-empty".into()));
-        }
-        if self.depth.len() != self.num_heads.len() {
-            return Err(Error::Config(format!(
-                "DAT2 depth len ({}) != num_heads len ({})",
-                self.depth.len(),
-                self.num_heads.len()
-            )));
-        }
+        ensure_cfg!(self.in_chans > 0, "DAT2 in_chans must be >= 1");
+        ensure_cfg!(
+            self.embed_dim >= 32 && self.embed_dim.is_multiple_of(2),
+            "DAT2 embed_dim must be even and >= 32 (needed for DynamicPosBias & AIM bottlenecks), got {}",
+            self.embed_dim
+        );
+        ensure_cfg!(
+            self.pos_dim() > 0 && self.embed_dim / 8 > 0 && self.embed_dim / 16 > 0,
+            "DAT2 embed_dim {} is too small for DynamicPosBias/AIM intermediate channels",
+            self.embed_dim
+        );
+        ensure_cfg!(
+            self.resi_connection != ResiConnection::ThreeConv || self.embed_dim / 4 > 0,
+            "DAT2 3conv requires embed_dim >= 4, got {}",
+            self.embed_dim
+        );
+        ensure_cfg!(!self.depth.is_empty(), "DAT2 depth must be non-empty");
+        ensure_cfg!(
+            self.depth.len() == self.num_heads.len(),
+            "DAT2 depth len ({}) != num_heads len ({})",
+            self.depth.len(),
+            self.num_heads.len()
+        );
         for (rg, (&d, &h)) in self.depth.iter().zip(self.num_heads.iter()).enumerate() {
-            if d == 0 {
-                return Err(Error::Config(format!(
-                    "DAT2 layers.{rg} depth must be >= 1"
-                )));
-            }
-            if h < 2 || !h.is_multiple_of(2) || !self.embed_dim.is_multiple_of(h) {
-                return Err(Error::Config(format!(
-                    "DAT2 layers.{rg} num_heads ({h}) must be even, >= 2, and divide embed_dim ({})",
-                    self.embed_dim
-                )));
-            }
+            ensure_cfg!(d > 0, "DAT2 layers.{rg} depth must be >= 1");
+            ensure_cfg!(
+                h >= 2 && h.is_multiple_of(2) && self.embed_dim.is_multiple_of(h),
+                "DAT2 layers.{rg} num_heads ({h}) must be even, >= 2, and divide embed_dim ({})",
+                self.embed_dim
+            );
         }
-        if self.split_size.0 < 2 || self.split_size.1 < 2 {
-            return Err(Error::Config(format!(
-                "DAT2 split_size {:?} dimensions must both be >= 2",
-                self.split_size
-            )));
-        }
-        let min_sp = self.split_size.0.min(self.split_size.1);
-        let max_sp = self.split_size.0.max(self.split_size.1);
-        if !max_sp.is_multiple_of(min_sp) {
-            return Err(Error::Config(format!(
-                "DAT2 split_size {:?} must satisfy max(split_size) % min(split_size) == 0 so orthogonal windows tile padded feature maps cleanly",
-                self.split_size
-            )));
-        }
+        ensure_cfg!(
+            self.split_size.0 >= 2 && self.split_size.1 >= 2,
+            "DAT2 split_size {:?} dimensions must both be >= 2",
+            self.split_size
+        );
+        let (min_sp, max_sp) = (
+            self.split_size.0.min(self.split_size.1),
+            self.split_size.0.max(self.split_size.1),
+        );
+        ensure_cfg!(
+            max_sp.is_multiple_of(min_sp),
+            "DAT2 split_size {:?} must satisfy max(split_size) % min(split_size) == 0 so orthogonal windows tile padded feature maps cleanly",
+            self.split_size
+        );
         let ffn_hidden = self.ffn_hidden_dim();
-        if !self.expansion_factor.is_finite()
-            || self.expansion_factor <= 0.0
-            || ffn_hidden < 2
-            || !ffn_hidden.is_multiple_of(2)
-        {
-            return Err(Error::Config(format!(
-                "DAT2 expansion_factor {} produces invalid SGFN hidden dim {ffn_hidden} (must be even and >= 2)",
-                self.expansion_factor
-            )));
-        }
-        if self.scale == 0 || (self.scale != 3 && !self.scale.is_power_of_two()) {
-            return Err(Error::Config(format!(
-                "DAT2 scale {} is unsupported (supported scales: 2^n and 3)",
-                self.scale
-            )));
-        }
-        if self.upsampler == Upsampler::PixelShuffle && self.num_feat == 0 {
-            return Err(Error::Config(
-                "DAT2 pixelshuffle requires num_feat >= 1".into(),
-            ));
-        }
-        if !self.img_range.is_finite() || self.img_range <= 0.0 {
-            return Err(Error::Config(format!(
-                "DAT2 img_range must be positive and finite, got {}",
-                self.img_range
-            )));
-        }
+        ensure_cfg!(
+            self.expansion_factor.is_finite()
+                && self.expansion_factor > 0.0
+                && ffn_hidden >= 2
+                && ffn_hidden.is_multiple_of(2),
+            "DAT2 expansion_factor {} produces invalid SGFN hidden dim {ffn_hidden} (must be even and >= 2)",
+            self.expansion_factor
+        );
+        ensure_cfg!(
+            self.scale > 0 && (self.scale == 3 || self.scale.is_power_of_two()),
+            "DAT2 scale {} is unsupported (supported scales: 2^n and 3)",
+            self.scale
+        );
+        ensure_cfg!(
+            self.upsampler != Upsampler::PixelShuffle || self.num_feat > 0,
+            "DAT2 pixelshuffle requires num_feat >= 1"
+        );
+        ensure_cfg!(
+            self.img_range.is_finite() && self.img_range > 0.0,
+            "DAT2 img_range must be positive and finite, got {}",
+            self.img_range
+        );
         Ok(())
     }
 
@@ -476,156 +470,62 @@ impl Dat2Config {
     }
 
     /// Declarative list of `(key, shape, dtype)` for every weight tensor belonging to this DAT2
-    /// architecture (single source of truth for checkpoint mounting and test fixtures).
+    /// architecture, derived directly from recording [`crate::model::dat2_forward`] (single source
+    /// of truth for checkpoint mounting and test fixtures).
     pub fn weight_specs(&self) -> Result<Vec<(String, Vec<usize>, DType)>> {
         self.validate()?;
-        let dim = self.embed_dim;
-        let ffn_hidden = self.ffn_hidden_dim();
-        let half_ffn = ffn_hidden / 2;
-        let half_c = dim / 2;
-        let pos_dim = self.pos_dim();
-        let ci_mid = dim / 8;
-        let si_mid = dim / 16;
-
-        let mut specs = Vec::new();
-        let push_conv = |specs: &mut Vec<(String, Vec<usize>, DType)>,
-                         name: &str,
-                         out_c: usize,
-                         in_c_per_g: usize,
-                         kh: usize,
-                         kw: usize| {
-            specs.push((format!("{name}.weight"), vec![out_c, in_c_per_g, kh, kw], DType::F32));
-            specs.push((format!("{name}.bias"), vec![out_c], DType::F32));
-        };
-        let push_ln = |specs: &mut Vec<(String, Vec<usize>, DType)>, name: &str, d: usize| {
-            specs.push((format!("{name}.weight"), vec![d], DType::F32));
-            specs.push((format!("{name}.bias"), vec![d], DType::F32));
-        };
-        let push_bn = |specs: &mut Vec<(String, Vec<usize>, DType)>, name: &str, c: usize| {
-            specs.push((format!("{name}.weight"), vec![c], DType::F32));
-            specs.push((format!("{name}.bias"), vec![c], DType::F32));
-            specs.push((format!("{name}.running_mean"), vec![c], DType::F32));
-            specs.push((format!("{name}.running_var"), vec![c], DType::F32));
-        };
-        let push_linear = |specs: &mut Vec<(String, Vec<usize>, DType)>,
-                           name: &str,
-                           out_f: usize,
-                           in_f: usize,
-                           bias: bool| {
-            specs.push((format!("{name}.weight"), vec![out_f, in_f], DType::F32));
-            if bias {
-                specs.push((format!("{name}.bias"), vec![out_f], DType::F32));
+        struct Dat2ProbeResolver<'a>(&'a Dat2Config);
+        impl WeightResolver for Dat2ProbeResolver<'_> {
+            fn resolve(&self, _slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+                let bytes = key
+                    .strip_prefix("layers.")
+                    .and_then(|rest| rest.split_once('.'))
+                    .and_then(|(rg, tail)| {
+                        tail.ends_with(".attn.temperature")
+                            .then(|| rg.parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .and_then(|rg| self.0.num_heads.get(rg).copied())
+                    .map_or(4, |nh| (nh as u64) * 4);
+                Ok(WeightMeta::new(bytes, WeightEncoding::F32))
             }
-        };
-
-        // Shallow conv + pre-body LayerNorm
-        push_conv(&mut specs, "conv_first", dim, self.in_chans, 3, 3);
-        push_ln(&mut specs, "before_RG.1", dim);
-
-        // Residual groups
-        for rg in 0..self.num_layers() {
-            let heads = self.num_heads[rg];
-            for b in 0..self.depth[rg] {
-                let p = format!("layers.{rg}.blocks.{b}");
-                push_ln(&mut specs, &format!("{p}.norm1"), dim);
-                push_linear(&mut specs, &format!("{p}.attn.qkv"), dim * 3, dim, self.qkv_bias);
-                push_linear(&mut specs, &format!("{p}.attn.proj"), dim, dim, true);
-
-                if b.is_multiple_of(2) {
-                    let branch_heads = heads / 2;
-                    for (branch_idx, (h_sp, w_sp)) in [
-                        (self.split_size.0, self.split_size.1),
-                        (self.split_size.1, self.split_size.0),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let bp = format!("{p}.attn.attns.{branch_idx}");
-                        let num_rpe = (2 * h_sp - 1) * (2 * w_sp - 1);
-                        let win_n = h_sp * w_sp;
-                        push_linear(&mut specs, &format!("{bp}.pos.pos_proj"), pos_dim, 2, true);
-                        push_ln(&mut specs, &format!("{bp}.pos.pos1.0"), pos_dim);
-                        push_linear(&mut specs, &format!("{bp}.pos.pos1.2"), pos_dim, pos_dim, true);
-                        push_ln(&mut specs, &format!("{bp}.pos.pos2.0"), pos_dim);
-                        push_linear(&mut specs, &format!("{bp}.pos.pos2.2"), pos_dim, pos_dim, true);
-                        push_ln(&mut specs, &format!("{bp}.pos.pos3.0"), pos_dim);
-                        push_linear(&mut specs, &format!("{bp}.pos.pos3.2"), branch_heads, pos_dim, true);
-                        specs.push((format!("{bp}.rpe_biases"), vec![num_rpe, 2], DType::F32));
-                        specs.push((
-                            format!("{bp}.relative_position_index"),
-                            vec![win_n, win_n],
-                            DType::I64,
-                        ));
-                    }
-                } else {
-                    specs.push((format!("{p}.attn.temperature"), vec![heads, 1, 1], DType::F32));
-                }
-
-                // AIM branch (shared across DSTB and DCTB)
-                push_conv(&mut specs, &format!("{p}.attn.dwconv.0"), dim, 1, 3, 3);
-                push_bn(&mut specs, &format!("{p}.attn.dwconv.1"), dim);
-                push_conv(&mut specs, &format!("{p}.attn.channel_interaction.1"), ci_mid, dim, 1, 1);
-                push_bn(&mut specs, &format!("{p}.attn.channel_interaction.2"), ci_mid);
-                push_conv(&mut specs, &format!("{p}.attn.channel_interaction.4"), dim, ci_mid, 1, 1);
-                push_conv(&mut specs, &format!("{p}.attn.spatial_interaction.0"), si_mid, dim, 1, 1);
-                push_bn(&mut specs, &format!("{p}.attn.spatial_interaction.1"), si_mid);
-                push_conv(&mut specs, &format!("{p}.attn.spatial_interaction.3"), 1, si_mid, 1, 1);
-
-                // SGFN
-                push_ln(&mut specs, &format!("{p}.norm2"), dim);
-                push_linear(&mut specs, &format!("{p}.ffn.fc1"), ffn_hidden, dim, true);
-                push_ln(&mut specs, &format!("{p}.ffn.sg.norm"), half_ffn);
-                push_conv(&mut specs, &format!("{p}.ffn.sg.conv"), half_ffn, 1, 3, 3);
-                push_linear(&mut specs, &format!("{p}.ffn.fc2"), dim, half_ffn, true);
-            }
-
-            match self.resi_connection {
-                ResiConnection::OneConv => {
-                    push_conv(&mut specs, &format!("layers.{rg}.conv"), dim, dim, 3, 3)
-                }
-                ResiConnection::ThreeConv => {
-                    let mid = dim / 4;
-                    push_conv(&mut specs, &format!("layers.{rg}.conv.0"), mid, dim, 3, 3);
-                    push_conv(&mut specs, &format!("layers.{rg}.conv.2"), mid, mid, 1, 1);
-                    push_conv(&mut specs, &format!("layers.{rg}.conv.4"), dim, mid, 3, 3);
-                }
+            fn contains(&self, _slot: &str, _key: &str) -> bool {
+                true
             }
         }
 
-        // Body tail
-        push_ln(&mut specs, "norm", dim);
-        match self.resi_connection {
-            ResiConnection::OneConv => push_conv(&mut specs, "conv_after_body", dim, dim, 3, 3),
-            ResiConnection::ThreeConv => {
-                let mid = dim / 4;
-                push_conv(&mut specs, "conv_after_body.0", mid, dim, 3, 3);
-                push_conv(&mut specs, "conv_after_body.2", mid, mid, 1, 1);
-                push_conv(&mut specs, "conv_after_body.4", dim, mid, 3, 3);
-            }
-        }
+        let map_author = |err: AuthorError| match err {
+            AuthorError::Cancelled => Error::Cancelled,
+            AuthorError::Strassen(e) => e,
+            other => Error::Config(other.to_string()),
+        };
+        let side = self.split_size.0.max(self.split_size.1);
+        let in_desc = TensorDesc::new(vec![1, self.in_chans, side, side], DType::F32, Layout::Nchw);
+        let graph = Ops::record(&[("image", in_desc)], &Dat2ProbeResolver(self), |ops, ins| {
+            crate::model::dat2_forward(ops, ins[0], self, false)
+        })
+        .map_err(map_author)?;
+        let manifest = derive_manifest_from_graph(&graph, |_| false).map_err(map_author)?;
 
-        // Upsample head
-        let _ = half_c;
-        match self.upsampler {
-            Upsampler::PixelShuffle => {
-                let nf = self.num_feat;
-                push_conv(&mut specs, "conv_before_upsample.0", nf, dim, 3, 3);
-                if self.scale.is_power_of_two() {
-                    let num_stages = self.scale.trailing_zeros() as usize;
-                    for k in 0..num_stages {
-                        push_conv(&mut specs, &format!("upsample.{}", k * 2), 4 * nf, nf, 3, 3);
-                    }
-                } else if self.scale == 3 {
-                    push_conv(&mut specs, "upsample.0", 9 * nf, nf, 3, 3);
+        let mut specs: Vec<(String, Vec<usize>, DType)> = manifest
+            .weights
+            .into_iter()
+            .map(|w| (w.key, w.shape.as_slice().to_vec(), DType::F32))
+            .collect();
+        // Append eval-unused `relative_position_index` buffers present in shipped checkpoints
+        // (read by `from_shapes` when inferring `split_size` on `cozytensors/1` fixtures).
+        let win_n = self.split_size.0 * self.split_size.1;
+        for (rg, &depth) in self.depth.iter().enumerate() {
+            for b in (0..depth).step_by(2) {
+                for branch in 0..2 {
+                    specs.push((
+                        format!("layers.{rg}.blocks.{b}.attn.attns.{branch}.relative_position_index"),
+                        vec![win_n, win_n],
+                        DType::I64,
+                    ));
                 }
-                push_conv(&mut specs, "conv_last", self.in_chans, nf, 3, 3);
-            }
-            Upsampler::PixelShuffleDirect => {
-                let out_c = self.scale * self.scale * self.in_chans;
-                push_conv(&mut specs, "upsample.0", out_c, dim, 3, 3);
             }
         }
-
         Ok(specs)
     }
 }

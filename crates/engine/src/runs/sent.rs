@@ -7,6 +7,7 @@ use crate::{
     stored,
 };
 use api::{error::Error, machine as v1};
+use crate::storage::{is_local, local_objects};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -102,7 +103,7 @@ fn member(mut item: v1::WarmItem) -> Result<Option<crate::runs::SetItem>, Error>
 
 /// What run `spec` is (its identity digest, as `spec_of` makes it): a predicted request's, to know the call that is it (cl-1123).
 pub(crate) fn identity(spec: v1::RunSpec) -> Result<String, Error> {
-    spec_of(spec).map(|(spec, _)| spec.digest)
+    spec_of(spec, false).map(|(spec, _)| spec.digest)
 }
 
 /// The value run `spec`'s identity digest is of (`identity`): to say which of its fields another request differs in.
@@ -117,7 +118,7 @@ pub(crate) fn identity_value(mut spec: v1::RunSpec) -> Option<Value> {
 }
 
 /// What run `spec` is, not how it reaches its sources (`hub`, `tensorfs`, taken out of it): a spec re-sent with other access or a
-/// reformatted payload names the same run. A JSON value's objects are sorted maps and its numbers exact: one spelling per spec.
+/// payload with other spacing names the same run. Its keys' order is part of it, as a language model answers in a schema's order.
 fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, tensorfs: Option<&v1::TensorFSOptions>,
     local_private: Option<&v1::LocalPrivateStorage>) -> Value {
     let mut identity = spec.clone();
@@ -148,8 +149,8 @@ fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, te
 }
 
 /// A Run spec as this machine's run sources (`runs`), and the Hub it reads. Its digest (the
-/// Hub's origin alone) makes the id idempotent: the same id with another spec is refused.
-fn spec_of(mut spec: v1::RunSpec) -> Result<(crate::runs::Spec, Option<v1::HubAccess>), Error> {
+/// Hub's origin alone) makes the id idempotent: the same id with another spec is refused. `by_owner`: this machine's owner sent it.
+fn spec_of(mut spec: v1::RunSpec, by_owner: bool) -> Result<(crate::runs::Spec, Option<v1::HubAccess>), Error> {
     let (warm, remove) = match spec.kind {
         v1::RunKind::Call => (false, false),
         v1::RunKind::Warm => (true, false),
@@ -158,7 +159,7 @@ fn spec_of(mut spec: v1::RunSpec) -> Result<(crate::runs::Spec, Option<v1::HubAc
     };
     let local_private = crate::private_io::current();
     // A private request never writes its raw code/payload into a global prepare record.
-    let journaled = serde_json::to_vec(&Kept::of(&spec)).unwrap_or_default();
+    let journaled = serde_json::to_vec(&Kept::of(&spec, by_owner)).unwrap_or_default();
     let input: Value = match &spec.payload {
         None => serde_json::json!({}),
         Some(payload) => crate::boundary_json::parse(payload.get().as_bytes())
@@ -255,7 +256,9 @@ fn spec_of(mut spec: v1::RunSpec) -> Result<(crate::runs::Spec, Option<v1::HubAc
         weights_destination: spec.weights_destination,
         owner: spec.owner,
         application: String::new(),
+        expected_schema_hash: None,
         digest: identity_digest,
+        by_owner,
         journaled,
     }, hub))
 }
@@ -297,9 +300,12 @@ fn reach(actor: &str, mut spec: crate::runs::Spec, hub: Option<v1::HubAccess>) -
 struct Kept {
     spec: v1::RunSpec,
     access: bool,
+    /// Its machine's owner sent it (`Spec::by_owner`).
+    #[serde(default)]
+    by_owner: bool,
 }
 impl Kept {
-    fn of(spec: &v1::RunSpec) -> Self {
+    fn of(spec: &v1::RunSpec, by_owner: bool) -> Self {
         let mut spec = spec.clone();
         let mut access = spec.providers.take().is_some_and(|p| !p.huggingface.is_empty() || !p.civitai.is_empty());
         if let Some(options) = spec.tensorfs.as_mut() {
@@ -308,7 +314,7 @@ impl Kept {
         if let Some(hub) = spec.hub.as_mut() {
             access |= !std::mem::take(&mut hub.capability).is_empty();
         }
-        Self { spec, access }
+        Self { spec, access, by_owner }
     }
 }
 
@@ -320,6 +326,8 @@ pub(crate) fn resume(runs: &Arc<crate::runs::Runs>) -> std::io::Result<()> {
 }
 
 pub(crate) fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
+    runs.service.engine.interrupt_preparations(project)?;
+    runs.service.engine.mark_reconcile_needed();
     resume_scope(runs, Some(project))
 }
 
@@ -334,7 +342,7 @@ fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> 
         }
         let private = runs.service.engine.private_storage(&run)?;
         let spec = spec
-            .and_then(|kept| crate::private_io::within(private, || spec_of(kept.spec)))
+            .and_then(|kept| crate::private_io::within(private, || spec_of(kept.spec, kept.by_owner)))
             .and_then(|(spec, hub)| reach(&actor, spec, hub));
         let failure = match spec {
             Ok(spec) => {
@@ -354,13 +362,48 @@ fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> 
 /// Whether a run sent is new, and its state; or why it was refused.
 pub(crate) type Accepted = Result<(bool, v1::RunState), Error>;
 
+/// The models under `local/` are the machine owner's: another caller's run neither names one there nor uploads one, whether it
+/// says its name or its hash. A checkpoint its own run made is held under no name, and uploads. What another hash or name comes to
+/// is known once it resolves (`Runs::uploads_no_local`).
+fn keeps_local_models(store: &crate::storage::Store, spec: &crate::runs::Spec) -> Result<(), Error> {
+    let destination = spec.weights_destination.trim_start_matches("model://");
+    if destination.is_empty() {
+        return Ok(());
+    }
+    let refused = |said| Err(Error::forbidden("local_model_owner_only", said));
+    if is_local(destination) {
+        return refused("only this machine's owner may name one of its local/ models");
+    }
+    let adapters = || spec.models.iter().flat_map(|choice| &choice.adapters);
+    let named = spec.models.iter().any(|choice| is_local(&choice.model) && choice.manifest.is_none())
+        || adapters().any(|adapter| is_local(&adapter.model) && adapter.manifest.is_empty());
+    let hashes: Vec<String> = spec
+        .models
+        .iter()
+        .filter_map(|choice| choice.manifest.as_ref())
+        .map(|manifest| tensorfs::sha256::hex(&manifest.digest))
+        .chain(adapters().map(|adapter| adapter.manifest.trim_start_matches("sha256:").to_owned()).filter(|hash| !hash.is_empty()))
+        .collect();
+    let held = || match local_objects(store) {
+        Ok(local) => Ok(hashes.iter().any(|hash| local.contains(hash))),
+        Err(error) => {
+            tracing::warn!("reading this machine's local/ models: {error}");
+            Err(Error::internal("model_store", "this machine couldn't read its models"))
+        }
+    };
+    if named || (!hashes.is_empty() && held()?) {
+        return refused("only this machine's owner may upload one of its local/ models");
+    }
+    Ok(())
+}
+
 impl Runs {
     /// A list's item whose run `run` succeeded before this machine last started, or before its list last dropped it, planned
     /// again as that run was, on a thread of its own, so the machine loads it (cl-1123): nothing of it is downloaded again that is
     /// here, and its run stays as it ended.
     pub(crate) fn replan(self: &Arc<Self>, actor: VerifiedActor, run: String, spec: v1::RunSpec) {
         let signer = super::read::actor_id(actor);
-        let spec = spec_of(spec).and_then(|(spec, hub)| reach(&signer, spec, hub));
+        let spec = spec_of(spec, actor.owns_machine).and_then(|(spec, hub)| reach(&signer, spec, hub));
         let private = self.service.engine.private_storage(&run);
         let (mut spec, private) = match (spec, private) {
             (Ok(spec), Ok(private)) => (spec, private),
@@ -399,7 +442,13 @@ impl Runs {
         for request in requests {
             let predicted = request.spec.predicted.clone();
             let asked = predicted.as_ref().map(|_| request.spec.clone());
-            match spec_of(request.spec).and_then(|(spec, hub)| reach(&signer, spec, hub)) {
+            let spec = spec_of(request.spec, actor.owns_machine).and_then(|(spec, hub)| {
+                if !spec.by_owner {
+                    keeps_local_models(self.publisher.store(), &spec)?;
+                }
+                reach(&signer, spec, hub)
+            });
+            match spec {
                 Ok(spec) => {
                     if let (Some(key), Some(asked)) = (&predicted, asked) {
                         if !crate::ahead::adopts(key, &request.id, &spec.digest) {
@@ -425,5 +474,73 @@ impl Runs {
             .into_iter()
             .map(|(id, admitted)| Ok((admitted.expect("each run answered")?, self.state(actor, &id)?)))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{journal::{Accepting, Invocation, State}, runs::read::lease_tests::test_runs_and_pool};
+    use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
+
+    /// An engine is killed as child runs prepare, in no project and in two. A project's records can't be read until it opens, which
+    /// is after the next engine starts, and a record may be unreadable for good.
+    #[test]
+    fn child_runs_a_restart_interrupted_end_when_they_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = |name: &str| {
+            let view = dir.path().join(name);
+            std::fs::create_dir(&view).unwrap();
+            let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
+            let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+            std::fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+            storage
+        };
+        let open = |project: &LocalPrivateStorage| assert!(crate::private_io::register(project, &"a".repeat(64), "actor").unwrap());
+        let accept = |runs: &Runs, id: &str, parent: &str, project: Option<&LocalPrivateStorage>| {
+            let invocation = Invocation { parent: parent.into(), local_private: project.cloned(), ..Default::default() };
+            // A child keeps no spec.
+            let spec: &[u8] = if parent.is_empty() { b"{}" } else { b"" };
+            let run = Accepting { id, digest: "sha256:a", invocation, objects: &[], spec };
+            runs.service.engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id
+        };
+        let state = |runs: &Runs, id: &str| runs.service.engine.get(id).unwrap().state;
+
+        let (one, other) = (project("one"), project("other"));
+        open(&one);
+        open(&other);
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let mut children = vec![];
+        for (name, project) in [("none", None), ("one", Some(&one)), ("other", Some(&other))] {
+            let parent = accept(&runs, name, "", project);
+            children.push([format!("{name}-lost"), format!("{name}-kept")].map(|id| accept(&runs, &id, &parent, project)));
+        }
+        let journal = runs.service.engine.root.join("executions.sqlite3");
+        drop((runs, pool));
+        for project in [&one, &other] {
+            crate::private_io::close(project, "actor").unwrap();
+        }
+        let journal = rusqlite::Connection::open(journal).unwrap();
+        for [lost, _] in &children {
+            let broken = "UPDATE executions SET record=json_set(record,'$.state','?','$._private_payload','?') WHERE id=?1";
+            assert_eq!(journal.execute(broken, [lost]).unwrap(), 1);
+        }
+        drop(journal);
+
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        assert_eq!(state(&runs, &children[0][1]), State::Failed);
+        open(&one);
+        // Sent by a request that found the project open before its interrupted runs were taken up.
+        let parent = runs.service.engine.get(&children[1][1]).unwrap().invocation.parent;
+        let next = accept(&runs, "next", &parent, Some(&one));
+        resume_private(&runs, &one.project_id).unwrap();
+        let ended = runs.service.engine.get(&children[1][1]).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        assert!(ended.failure.unwrap().contains("preparation_interrupted"));
+        assert_eq!(state(&runs, &parent), State::Failed, "its other interrupted runs are taken up too");
+        assert_eq!(state(&runs, &next), State::Queued);
+        open(&other);
+        assert_eq!(state(&runs, &children[2][1]), State::Queued, "a closed project's wait for it");
     }
 }

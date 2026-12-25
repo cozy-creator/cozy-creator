@@ -102,48 +102,47 @@ pub(crate) struct Spec {
     pub owner: String,
     /// A child run of a callee: the other package's App its parent's environment holds.
     pub application: String,
+    /// Optional expected 16-hex `schema_hash` pinned by a parent's declared `calls[]` or caller,
+    /// verified against the resolved release's real manifest in `Runs::prepare` (`P1-2`).
+    pub expected_schema_hash: Option<String>,
     /// The spec's identity (its access excluded): a resubmitted id must carry the same.
     pub digest: String,
+    /// This machine's owner sent it: its `local/` models are that sender's to upload.
+    pub by_owner: bool,
     /// The spec as sent less its access, kept in the journal while it prepares so a restart
     /// prepares it again; empty for a child run.
     pub journaled: Vec<u8>,
 }
 
-/// Server-side `RequestPriority::Interactive` allowlist (`cl-1414` SC-10, Owner decision 2026-12-18):
-/// ONLY built-in interactive LLM/VLM entrypoints (`qwen4/ask`, `qwen4/caption`, `qwen4/route`,
-/// `qwen3.5/ask`, `cozy/route`, `cozy/caption`) may run at `Interactive` priority.
-pub(crate) fn is_interactive_entrypoint_allowlisted(package: &str, entrypoint: &str) -> bool {
-    let ep = entrypoint.trim();
-    if ep.is_empty() {
-        return false;
-    }
-    let pkg = package.trim().split('@').next().unwrap_or_default();
-    if matches!(pkg, "cozy" | "_/cozy") && matches!(ep, "route" | "caption") {
-        return true;
-    }
-    api::builtins::find(pkg).is_some_and(|builtin| {
-        builtin.runtime == api::builtins::BuiltinRuntime::Llm
-            && matches!(ep, "ask" | "caption" | "route")
-    })
-}
-
-/// Enforce the server-side `Interactive` allowlist: downgrades any non-allowlisted entrypoint
-/// requesting `RequestPriority::Interactive` to `RequestPriority::Background` (`cl-1414` SC-10).
+/// Enforce declarative `PriorityClass::Interactive` capability (`cl-1414` SC-10, `cl-1499`):
+/// downgrades any entrypoint requesting `RequestPriority::Interactive` to
+/// `RequestPriority::Background` unless the trusted built-in catalog
+/// ([`api::builtins::entrypoint_capabilities`]) declares `PriorityClass::Interactive`.
+///
+/// Untrusted third-party `.wasm` / Hub manifests are intentionally ignored so external packages
+/// cannot self-grant head-of-line scheduling or preemption (`Command::Yield`), and so draft-time
+/// and bound-time priority decisions always match.
 pub(crate) fn effective_priority(
     requested: api::machine::RequestPriority,
     package: &str,
     entrypoint: &str,
+    _manifest_entry: Option<&serde_json::Value>,
 ) -> api::machine::RequestPriority {
     if !requested.is_interactive() {
         return requested;
     }
-    if is_interactive_entrypoint_allowlisted(package, entrypoint) {
+    let ep = entrypoint.trim();
+    if ep.is_empty() {
+        return api::machine::RequestPriority::Background;
+    }
+    let caps = api::builtins::entrypoint_capabilities(package, ep);
+    if caps.is_some_and(|c| c.is_interactive()) {
         api::machine::RequestPriority::Interactive
     } else {
         tracing::warn!(
             package,
             entrypoint,
-            "downgrading non-allowlisted interactive priority request to background (cl-1414 SC-10)"
+            "downgrading interactive priority request on non-interactive entrypoint to background (cl-1414 SC-10)"
         );
         api::machine::RequestPriority::Background
     }
@@ -366,6 +365,10 @@ impl NeedFetchCoordinator {
 #[derive(Clone, Default)]
 pub(crate) struct RunContext {
     pub(crate) installation: String,
+    /// Pre-cached parent installation snapshot (`cl-1495`) so child dispatch avoids SQLite reads.
+    pub(crate) parent_installed: Option<Arc<Installation>>,
+    /// Pre-cached flag indicating whether the parent runs as a sandboxed `.wasm` generation.
+    pub(crate) parent_is_wasm: bool,
     pub(crate) hub: Option<hub::Source>,
     pub(crate) providers: Providers,
     pub(crate) tensorfs: Option<api::machine::TensorFSOptions>,
@@ -693,6 +696,78 @@ pub(crate) fn upload(
     runtime.block_on(upload_checkpoint(&endpoint, destination, &tree, store, control)).map_err(|error| failed(error.to_string()))
 }
 
+/// Target package/application of a child call resolved uniformly across same-package,
+/// built-in, actor-installed (`.wasm` or native), and declared-release callees (`cl-1497`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChildTarget {
+    /// Canonical `org/name` package identifier (e.g. `acme/child`, `_/flux.3-klein`).
+    pub(crate) package: String,
+    /// Optional application label (e.g. `flux_3_klein:app`, `wasm:app`).
+    pub(crate) application: String,
+    /// Optional actor-owned installation alias when already resolved in the journal.
+    pub(crate) installation: Option<String>,
+    /// Optional pinned release SemVer from the parent's declared `calls` manifest.
+    pub(crate) release: Option<String>,
+    /// Optional pinned release digest (`sha256:...`) from the parent's declared `calls` manifest.
+    pub(crate) digest: Option<String>,
+    /// Optional expected 16-hex `schema_hash` verified against the resolved release in `Runs::prepare` (`P1-2`).
+    pub(crate) expected_schema_hash: Option<String>,
+}
+
+/// Verify that a resolved package entrypoint's real `schema_hash` matches `expected_schema_hash`
+/// (from `calls[].schema_hash` or typed caller on an uninstalled declared release, `P1-2`).
+fn verify_resolved_schema_hash(
+    package: &str,
+    entrypoint: &str,
+    entry: &Value,
+    native_executor: Option<&crate::native_executor::NativeExecutor>,
+    expected_schema_hash: Option<&str>,
+) -> Result<(), Refused> {
+    let Some(expected) = expected_schema_hash.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let builtin_pkg = api::builtins::find(package).map(|b| b.package);
+    let actual = entry
+        .get("schema_hash")
+        .and_then(Value::as_str)
+        .and_then(api::registry::normalize_schema_hash)
+        .or_else(|| {
+            let pkg = builtin_pkg?;
+            api::builtins::schema_hash(pkg, entrypoint).or_else(|| {
+                crate::registry::Builtins::shared()
+                    .for_executor(native_executor)
+                    .ok()
+                    .and_then(|reg| reg.schema_hash(pkg, entrypoint).map(str::to_owned))
+            })
+        })
+        .or_else(|| api::interface::function_schema_hash(package, entry));
+    match actual {
+        Some(ref got) if got.eq_ignore_ascii_case(expected) => Ok(()),
+        Some(got) => Err(refused(
+            "schema_mismatch",
+            format!(
+                "{package}/{entrypoint}: expected schema_hash {expected} does not match resolved release schema_hash {got}"
+            ),
+        )),
+        None => Err(refused(
+            "schema_mismatch",
+            format!(
+                "{package}/{entrypoint}: resolved release declares no schema_hash matching expected {expected}"
+            ),
+        )),
+    }
+}
+
+/// Hard child-call nesting cap preventing unbounded recursion / call bombs.
+const MAX_CHILD_DEPTH: usize = 4;
+
+fn canonical_child_package(raw: &str) -> String {
+    let norm = api::registry::normalize_package(raw);
+    api::builtins::find(&norm)
+        .map(|b| b.package.to_owned())
+        .unwrap_or(norm)
+}
+
 impl Runs {
     /// Run `id`'s place in this machine's install and download lines (cl-905; Owner decision
     /// 2026-12-13), `rank` within it: a started run's call first, then each root in SRDF order when
@@ -959,7 +1034,7 @@ impl Runs {
             Source::Installation(alias) => alias.clone(),
             Source::Models => "models".into(),
         };
-        let priority = effective_priority(spec.priority, &package, &spec.entrypoint);
+        let priority = effective_priority(spec.priority, &package, &spec.entrypoint, None);
         let draft = crate::journal::Invocation {
             local_private: spec.local_private.clone(),
             package,
@@ -1009,7 +1084,7 @@ impl Runs {
                         }
                     }
                 }
-                Ok(api::builtins::find(package).map(|builtin| builtin.interface_value()))
+                Ok(api::builtins::find(package).map(|builtin| (*builtin.cached_descriptor().interface).clone()))
             }
             Source::Models => Ok(None),
         }
@@ -1176,6 +1251,7 @@ impl Runs {
                 return Err(refused("invalid_request", "a project's run's weights output stays in its project: upload it to a Hub model"));
             }
             let upload_store = folder.as_ref().map_or(own_store.as_deref().unwrap_or(publisher.store().as_ref()), |folder| &folder.store);
+            self.uploads_no_local(spec, choice, upload_store, &header, tree.as_ref(), &stoppable.stop)?;
             if !kept.is_empty() {
                 if folder.is_some() {
                     return Err(refused("invalid_request", "a CozyTensors folder uploads as it is; cut a model to components"));
@@ -1197,6 +1273,7 @@ impl Runs {
                 }
                 // Its header and tree only: what the composition keeps stays the Hub's objects.
                 let on = self.present(actor, id, spec, base, true, observe, stoppable)?;
+                self.uploads_no_local(spec, base, publisher.store(), &on.header, on.tree.as_ref(), &stoppable.stop)?;
                 let record = tensorfs_tools::import::base::Base {
                     model: base.model.clone(),
                     release: on.row["release"].as_str().unwrap_or_default().to_owned(),
@@ -1313,12 +1390,96 @@ impl Runs {
                         false => error,
                     })?;
                 row["published"] = json!({"destination": destination, "commit": uploaded.checkpoint.id(), "lane": spec.lane,
-                    "checkpoint": header.id(), "converged": uploaded.converged,
+                    "checkpoint": uploaded.header.id(), "converged": uploaded.converged,
                     "sent": {"objects": uploaded.sent, "bytes": uploaded.bytes}});
             }
             models.push(row);
         }
         Ok(models)
+    }
+
+    /// Refuses another caller's upload of what `choice` came to, `header` and the commit `tree` (`sends_no_local`). What a source made
+    /// is that caller's own where the source serves it to them, and so is a folder they sent.
+    fn uploads_no_local(
+        &self, spec: &Spec, choice: &stored::ModelChoice, store: &tensorfs::store::Store, header: &ObjectRef, tree: Option<&ObjectRef>, stop: &Stop,
+    ) -> Result<(), Refused> {
+        match choice.source.is_empty() {
+            true => self.sends_no_local(spec, store, std::iter::once(header).chain(tree)),
+            false => self.serves(spec, [&choice.source], stop),
+        }
+    }
+
+    /// Refuses another caller's upload made from a source that doesn't serve it to them: this machine may hold it as its owner's import.
+    fn serves<'a>(&self, spec: &Spec, sources: impl IntoIterator<Item = &'a String>, stop: &Stop) -> Result<(), Refused> {
+        if spec.by_owner || spec.weights_destination.is_empty() {
+            return Ok(());
+        }
+        let sources: BTreeSet<&String> = sources.into_iter().collect();
+        sources.into_iter().try_for_each(|source| crate::published::served(source, &spec.providers, stop).map_err(|(code, message)| refused(code, message)))
+    }
+
+    /// Refuses another caller's run that uploads what it makes of the owner's weights: the output keeps each weight it didn't
+    /// change as it was. It asks what the run's models came to, however each was named: by hash, by a Hub, by a slot's default,
+    /// or in an adapter view. What was `imported` from the sources it names is its caller's own, where they serve it to them.
+    fn reads_no_local(&self, spec: &Spec, plan: &Plan, imported: &crate::published::Imported, stop: &Stop) -> Result<(), Refused> {
+        if spec.by_owner || spec.weights_destination.is_empty() {
+            return Ok(());
+        }
+        self.serves(spec, imported.values(), stop)?;
+        let store = self.publisher.store();
+        let mut ids: Vec<String> = plan.sources.iter().map(|source| source.manifest.clone()).collect();
+        for slot in &plan.slots {
+            match &slot.view {
+                Some(recipe) => ids.extend(recipe.parts()),
+                None => ids.push(slot.binding.snapshot.clone()),
+            }
+        }
+        let (mut seen, mut read) = (BTreeSet::new(), vec![]);
+        while let Some(id) = ids.pop() {
+            if imported.contains_key(&id) || !seen.insert(id.clone()) {
+                continue;
+            }
+            match crate::storage::view(&id) {
+                Some(view) => ids.extend(view.recipe.parts()),
+                None => read.push(crate::storage::held(store, &id).map_err(|error| {
+                    tracing::warn!("reading what a run's models are made of: {error}");
+                    refused("model_store", "this machine couldn't read its models")
+                })?),
+            }
+        }
+        self.sends_no_local(spec, store, &read)
+    }
+
+    /// Refuses another caller's upload when anything that `roots` hold is weights of a `local/` model of this machine's owner,
+    /// whatever name or hash the request gave and wherever the documents list them.
+    fn sends_no_local<'a>(
+        &self, spec: &Spec, store: &tensorfs::store::Store, roots: impl IntoIterator<Item = &'a ObjectRef>,
+    ) -> Result<(), Refused> {
+        if spec.by_owner || spec.weights_destination.is_empty() {
+            return Ok(());
+        }
+        let mut roots = roots.into_iter().peekable();
+        if roots.peek().is_none() {
+            return Ok(());
+        }
+        let mut sends_local = || -> io::Result<bool> {
+            let local = crate::storage::local_objects(self.publisher.store())?;
+            for root in roots.by_ref() {
+                let sent = store.closure(root).map_err(crate::storage::io_error)?;
+                if sent.iter().any(|object| local.contains(&object.sha256)) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        match sends_local() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(refused("local_model_owner_only", "this checkpoint holds weights of one of this machine's local/ models, which only its owner may upload")),
+            Err(error) => {
+                tracing::warn!("reading what an upload would send: {error}");
+                Err(refused("model_store", "this machine couldn't read its models"))
+            }
+        }
     }
 
     /// One warm choice made present: a Hub checkpoint downloaded (its header and tree alone when
@@ -1355,7 +1516,7 @@ impl Runs {
         } else if !choice.source.is_empty() {
             let written = self.written(actor, &choice.source)?;
             let source = match &written {
-                Some(file) => crate::published::ModelSource::Written(file),
+                Some(file) => crate::published::ModelSource::Written { file, object: &choice.source },
                 None => crate::published::ModelSource::Named(&choice.source),
             };
             let import = crate::activity::Import::new(&choice.source, &self.service.engine.caller_id(id));
@@ -1620,7 +1781,7 @@ impl Runs {
         // Only the installed interface says which child slots a native entrypoint runs itself: `grants` scopes them.
         let choices = if install_only { &[][..] } else { &spec.models };
         // Its plan's models are held from their resolution (`Prepared::{held,holds}`) until its call's fetch holds them (tfs-302).
-        let crate::published::Prepared { installation, plan, warnings: precision, held: resolved, holds: prepared_holds } = self.resolve(
+        let crate::published::Prepared { installation, plan, warnings: precision, imported, held: resolved, holds: prepared_holds } = self.resolve(
             actor,
             id,
             held,
@@ -1637,6 +1798,9 @@ impl Runs {
             })),
             Some(&stoppable.stop),
         )?;
+        if let Some(plan) = &plan {
+            self.reads_no_local(&spec, plan, &imported, &stoppable.stop)?;
+        }
         let interface: Value = serde_json::from_slice(&installation.interface)
             .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
         let declared = api::interface::entrypoint(&interface, &spec.entrypoint);
@@ -1646,8 +1810,16 @@ impl Runs {
                 format!("{} has no function called {:?}.", installation.package, spec.entrypoint),
             ));
         }
+        let generation = self.service.catalog.resolve(&installation.generation)?;
         if !spec.warm {
             if let Some(entry) = declared {
+                verify_resolved_schema_hash(
+                    &installation.package,
+                    &spec.entrypoint,
+                    entry,
+                    generation.record.native_executor.as_ref(),
+                    spec.expected_schema_hash.as_deref(),
+                )?;
                 inputs::validate_and_normalize_request_with_interface(
                     Some(&interface),
                     entry,
@@ -1661,7 +1833,6 @@ impl Runs {
         if !spec.warm && api::builtins::is_builtin(&installation.package) && declared.is_some_and(api::interface::makes_video) {
             self.writes_video(&stoppable.stop)?;
         }
-        let generation = self.service.catalog.resolve(&installation.generation)?;
         let admitted = needs::Admitted::of(&interface);
         for fault in admitted.faults() {
             tracing::warn!(
@@ -1920,6 +2091,8 @@ impl Runs {
         };
         let (memo, answer) = match memo {
             Memo::Key(computation, basis) => {
+                // Always route through `objects.recall` so durable top-level runs honor disk
+                // custody and stale `BlobStore` entries are verified & pinned cleanly (`cl-1495`).
                 let answer = self.objects.recall(actor, &computation, id)?;
                 let basis = basis.name().into();
                 (CallMemo { memoized: answer.is_some(), computation, basis, ..Default::default() }, answer)
@@ -1931,6 +2104,12 @@ impl Runs {
         if answer.is_none() {
             let context = RunContext {
                 installation: installation.alias.clone(),
+                parent_installed: Some(Arc::new(installation.clone())),
+                parent_is_wasm: generation
+                    .record
+                    .native_executor
+                    .as_ref()
+                    .is_some_and(crate::native_executor::NativeExecutor::is_wasm),
                 hub,
                 providers: spec.providers.clone(),
                 tensorfs: spec.tensorfs.clone(),
@@ -1942,7 +2121,12 @@ impl Runs {
                 project_scope: spec.project_scope.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
-                priority: effective_priority(spec.priority, &installation.package, &spec.entrypoint),
+                priority: effective_priority(
+                    spec.priority,
+                    &installation.package,
+                    &spec.entrypoint,
+                    Some(entry),
+                ),
                 models: spec.models.clone(),
                 guessing: ahead.as_ref().filter(|_| plan.is_none()).map(Arc::downgrade),
                 ahead,
@@ -1960,8 +2144,12 @@ impl Runs {
             let run_key = self.service.engine.run_key(id);
             self.contexts.lock().unwrap().insert(run_key, context);
         }
-        let call_priority =
-            effective_priority(spec.priority, &installation.package, &spec.entrypoint);
+        let call_priority = effective_priority(
+            spec.priority,
+            &installation.package,
+            &spec.entrypoint,
+            Some(entry),
+        );
         let bound = self.service.bind_prepared(
             id,
             &installation.generation,
@@ -2497,7 +2685,7 @@ impl Runs {
         parent: &Execution,
         request: &str,
         intent: &str,
-        application: &str,
+        target: &ChildTarget,
         entrypoint: &str,
         input: Value,
         inputs: Vec<InputFile>,
@@ -2506,7 +2694,9 @@ impl Runs {
         // A project's run calls inside its project's scope, where its installations are (cl-984).
         let scope = self.service.engine.private_storage(&parent.id)?;
         if crate::private_io::current() != scope {
-            return crate::private_io::within(scope, || self.child(parent, request, intent, application, entrypoint, input, inputs, passed));
+            return crate::private_io::within(scope, || {
+                self.child(parent, request, intent, target, entrypoint, input, inputs, passed)
+            });
         }
         let actor = parent.submission.as_ref().map(|s| s.actor.clone()).unwrap_or_default();
         // A call the same attempt made already is its run: nothing prepares.
@@ -2518,26 +2708,206 @@ impl Runs {
         if self.contexts.lock().unwrap().get(&parent_key).is_some_and(|context| context.uncalled.contains(entrypoint)) {
             self.warn(&parent.id, "needs_rule_missed", &format!("{entrypoint} is called, though its caller's needs rule says this request doesn't call it, so its weights weren't fetched ahead. The rule is wrong for this request."));
         }
-        // Hard child-call nesting cap to prevent unbounded recursion / call bombs.
-        const MAX_CHILD_DEPTH: usize = 4;
-        let mut depth = 1usize;
-        let mut ancestor_id = parent.invocation.parent.clone();
-        while !ancestor_id.is_empty() && depth <= MAX_CHILD_DEPTH {
-            depth += 1;
-            match self.service.engine.get(&ancestor_id) {
-                Ok(ancestor) => ancestor_id = ancestor.invocation.parent,
-                Err(_) => break,
-            }
+        let spec =
+            self.child_spec(&actor, &parent.id, target, entrypoint, input, inputs, intent, &passed)?;
+        self.submit_child(parent, &actor, request, spec)
+    }
+
+    /// Ephemeral in-memory child admission (`cl-1495`): validates inputs against Engine's
+    /// zero-copy `BlobStore` first (falling back to `objects.stat` only for non-blob uploads),
+    /// inserts into `Engine::RunTable` via `accept_child` with ZERO synchronous SQLite writes,
+    /// and starts preparation immediately.
+    fn submit_child(
+        self: &Arc<Self>,
+        parent: &Execution,
+        actor: &str,
+        id: &str,
+        spec: Spec,
+    ) -> Result<Execution, Refused> {
+        if let Some(run) = self.existing(actor, id, &spec.digest)? {
+            return Ok(run);
         }
-        if depth > MAX_CHILD_DEPTH {
+        if !spec.input.is_object() {
             return Err(refused(
-                "child_depth_exceeded",
-                format!("child call nesting depth exceeds maximum of {MAX_CHILD_DEPTH}"),
+                "invalid_request",
+                "the payload is a JSON object of the function's parameters",
             ));
         }
-        let spec =
-            self.child_spec(&actor, parent, application, entrypoint, input, inputs, intent, &passed)?;
-        self.submit(&actor, request, spec)
+        if let Some(ref private_scope) = parent.invocation.local_private {
+            crate::private_io::resolve(private_scope)?;
+        } else if self.service.engine.is_encrypted_fallback() {
+            let _ = self.service.engine.active_scope()?;
+        }
+        let blobs = self.service.engine.blobs();
+        let parent_blob_scope = self.service.engine.blob_scope_for_record(parent);
+        let mut blob_pins: Vec<crate::blob_store::BlobKey> = Vec::new();
+        let mut disk_refs = Vec::new();
+        let unwritten = |input: &str| {
+            refused(
+                "input_unwritten",
+                format!("input {input} was not written to this machine"),
+            )
+        };
+        for input in &spec.inputs {
+            // Only accept a `BlobStore` input if it lives in the parent's exact tenant scope AND
+            // is actively owned/pinned by `parent.id` (never bypassing `objects.stat` for arbitrary
+            // SHA-256 digests). Defer pinning until `accept_child` generates `record.id`!
+            let blob_hit = crate::blob_store::BlobId::from_digest_str(&input.digest).and_then(
+                |blob_id| {
+                    let bk = parent_blob_scope.key(blob_id);
+                    if blobs.is_owned_by(&bk, &parent.id)
+                        && blobs.meta(&bk).is_some_and(|meta| meta.length == input.length)
+                    {
+                        Some(bk)
+                    } else {
+                        None
+                    }
+                },
+            );
+            if let Some(bk) = blob_hit {
+                blob_pins.push(bk.clone());
+                if input.media_type == api::tree::MEDIA {
+                    let manifest = blobs.read_bytes(&bk)?;
+                    let files = crate::trees::parse(&manifest).map_err(|e| {
+                        refused("invalid_request", format!("input tree {}: {e}", input.input_id))
+                    })?;
+                    for (member, object) in files {
+                        let member_blob =
+                            crate::blob_store::BlobId::from_digest_str(&object.sha256).and_then(
+                                |m_id| {
+                                    let mbk = parent_blob_scope.key(m_id);
+                                    if blobs.is_owned_by(&mbk, &parent.id)
+                                        && blobs
+                                            .meta(&mbk)
+                                            .is_some_and(|m_meta| m_meta.length == object.length)
+                                    {
+                                        Some(mbk)
+                                    } else {
+                                        None
+                                    }
+                                },
+                            );
+                        if let Some(mbk) = member_blob {
+                            blob_pins.push(mbk);
+                        } else if self
+                            .objects
+                            .stat(actor, &format!("sha256:{}", object.sha256))?
+                            .is_none_or(|stat| stat.length != object.length)
+                        {
+                            return Err(unwritten(&format!("{}/{member}", input.input_id)));
+                        } else {
+                            disk_refs.push(object);
+                        }
+                    }
+                }
+                continue;
+            }
+            match self.objects.stat(actor, &input.digest)? {
+                Some(stat) if stat.length == input.length => {}
+                _ => return Err(unwritten(&input.input_id)),
+            }
+            disk_refs.push(ObjectRef {
+                sha256: input.digest.trim_start_matches("sha256:").into(),
+                length: input.length,
+            });
+            if input.media_type == api::tree::MEDIA {
+                let manifest = self
+                    .objects
+                    .read(actor, &input.digest)?
+                    .ok_or_else(|| unwritten(&input.input_id))?;
+                let files = crate::trees::parse(&manifest).map_err(|e| {
+                    refused("invalid_request", format!("input tree {}: {e}", input.input_id))
+                })?;
+                for (member, object) in files {
+                    if self
+                        .objects
+                        .stat(actor, &format!("sha256:{}", object.sha256))?
+                        .is_none_or(|stat| stat.length != object.length)
+                    {
+                        return Err(unwritten(&format!("{}/{member}", input.input_id)));
+                    }
+                    disk_refs.push(object);
+                }
+            }
+        }
+        if !disk_refs.is_empty() {
+            let _custody = self.objects.guard();
+            self.objects.retain(&disk_refs)?;
+        }
+        if !spec.warm && !spec.remove && spec.set.is_none() && !spec.entrypoint.is_empty() {
+            if let Some(interface) = self.draft_interface(actor, &spec)? {
+                if let Some(entry) = api::interface::entrypoint(&interface, &spec.entrypoint) {
+                    let package = match &spec.source {
+                        Source::Release { package, .. } => Some(package.as_str()),
+                        Source::Installation(alias) => Some(alias.as_str()),
+                        Source::Models => None,
+                    };
+                    inputs::validate_request_inputs_with_interface(
+                        Some(&interface),
+                        entry,
+                        package,
+                        &spec.input,
+                        &spec.inputs,
+                    )?;
+                }
+            }
+        }
+        let package = match &spec.source {
+            Source::Release { package, .. } => package.clone(),
+            Source::Installation(alias) => alias.clone(),
+            Source::Models => "models".into(),
+        };
+        let priority = effective_priority(spec.priority, &package, &spec.entrypoint, None);
+        let draft = crate::journal::Invocation {
+            local_private: spec.local_private.clone(),
+            package,
+            generation: String::new(),
+            module: String::new(),
+            entrypoint: spec.entrypoint.clone(),
+            input: spec.input.clone(),
+            attention_kernel: spec.attention_kernel.clone(),
+            attention_capture: spec.attention_capture.clone(),
+            verify_plan: spec.verify_plan,
+            project_scope: spec.project_scope.clone(),
+            gpus: spec.gpus,
+            lane: spec.lane.clone(),
+            inputs: spec.inputs.clone(),
+            parent: spec.parent.clone(),
+            prepares: false,
+            background: false,
+            priority,
+            ..Default::default()
+        };
+        let (record, is_new) = self
+            .service
+            .engine
+            .accept_child(
+                actor,
+                id,
+                &spec.digest,
+                draft,
+                parent,
+                Some(crate::journal::PREPARING),
+            )
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    refused("run_id_conflict", error.to_string())
+                } else {
+                    refused("invalid_run_id", error.to_string())
+                }
+            })?;
+        if is_new {
+            // Pin validated input blobs under `record.id` (matching `release_owner(&record.id)`
+            // on child termination/prune so zero `memfd` FDs ever leak).
+            for bk in &blob_pins {
+                blobs.pin_for_owner(bk, &record.id);
+            }
+            if let Err(err) = self.prepare_later(actor, &record.id, spec) {
+                blobs.release_owner(parent_blob_scope.vault_scope.as_deref(), &record.id);
+                return Err(err.into());
+            }
+        }
+        Ok(record)
     }
 
     /// Validates that `application` (if non-empty) matches `installed`'s generation application.
@@ -2555,66 +2925,272 @@ impl Runs {
         ))
     }
 
+    /// Enforce `MAX_CHILD_DEPTH` and call-chain cycle detection (`A -> A`, `A -> B -> A`, ...)
+    /// uniformly for every child call regardless of `.wasm` vs built-in runtime (`cl-1497`).
+    fn enforce_child_chain_limits(
+        &self,
+        parent_exec: &Execution,
+        target_package: &str,
+        target_entrypoint: &str,
+    ) -> Result<(), Refused> {
+        let mut chain: Vec<(String, String)> = Vec::new();
+        let mut depth = 1usize;
+        chain.push((
+            canonical_child_package(&parent_exec.invocation.package),
+            parent_exec.invocation.entrypoint.clone(),
+        ));
+        let mut ancestor_id = parent_exec.invocation.parent.clone();
+        while !ancestor_id.is_empty() && depth <= MAX_CHILD_DEPTH {
+            depth += 1;
+            match self.service.engine.get(&ancestor_id) {
+                Ok(ancestor) => {
+                    chain.push((
+                        canonical_child_package(&ancestor.invocation.package),
+                        ancestor.invocation.entrypoint.clone(),
+                    ));
+                    ancestor_id = ancestor.invocation.parent;
+                }
+                Err(_) => break,
+            }
+        }
+        if depth > MAX_CHILD_DEPTH {
+            return Err(refused(
+                "child_depth_exceeded",
+                format!("child call nesting depth exceeds maximum of {MAX_CHILD_DEPTH}"),
+            ));
+        }
+
+        let target_pkg = canonical_child_package(target_package);
+        let immediate_parent_pkg = chain
+            .first()
+            .map(|(pkg, _)| pkg.as_str())
+            .unwrap_or_default();
+        let exact_cycle = chain
+            .iter()
+            .any(|(pkg, ep)| pkg == &target_pkg && ep == target_entrypoint);
+        let cross_package_reentry = target_pkg != immediate_parent_pkg
+            && chain.iter().any(|(pkg, _)| pkg == &target_pkg);
+        if exact_cycle || cross_package_reentry {
+            let mut path: Vec<String> = chain
+                .into_iter()
+                .rev()
+                .map(|(pkg, ep)| format!("{pkg}/{ep}"))
+                .collect();
+            path.push(format!("{target_pkg}/{target_entrypoint}"));
+            return Err(refused(
+                "child_cycle_detected",
+                format!("child call cycle detected: {}", path.join(" -> ")),
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn child_spec(
         &self,
         actor: &str,
-        caller_run: &Execution,
-        application: &str,
+        parent: &str,
+        target: &ChildTarget,
         entrypoint: &str,
         input: Value,
         inputs: Vec<InputFile>,
         digest: &str,
         passed: &[stored::ModelChoice],
     ) -> Result<Spec, Refused> {
-        let parent = caller_run.id.as_str();
+        let parent_exec = self.service.engine.get(parent)?;
+        let parent_actor = parent_exec
+            .submission
+            .as_ref()
+            .map(|s| s.actor.as_str())
+            .unwrap_or_default();
+        if !parent_actor.is_empty() && parent_actor != actor {
+            return Err(refused(
+                "child_call_refused",
+                "child call actor does not match parent run actor",
+            ));
+        }
         let parent_key = self.service.engine.run_key(parent);
         let context = self.contexts.lock().unwrap().get(&parent_key).cloned().ok_or_else(|| {
             refused("child_call_refused", "The parent run's setup context is no longer available. Retry the run.")
         })?;
-        let installed_parent = self.service.engine.installation(actor, &context.installation)?
-            .ok_or_else(|| refused("child_call_refused", "The parent run's package installation is no longer available. Retry the run."))?;
+        let installed_parent = if let Some(cached) = context.parent_installed {
+            (*cached).clone()
+        } else {
+            self.service
+                .engine
+                .installation(actor, &context.installation)?
+                .ok_or_else(|| {
+                    refused(
+                        "child_call_refused",
+                        "The parent run's package installation is no longer available. Retry the run.",
+                    )
+                })?
+        };
         let caller = installed_parent.package.clone();
-        let generation = self.service.catalog.record(&installed_parent.generation)?;
-        let parent_is_wasm = generation.native_executor.as_ref().is_some_and(|e| e.is_wasm());
-        let external = !application.is_empty() && generation.application != application;
-        let (installed, child_source, child_application) = if parent_is_wasm || external {
-            if !parent_is_wasm && (generation.package != caller_run.invocation.package
-                || generation.identity != caller_run.invocation.generation
-                || generation.application != caller_run.invocation.module
-                || !crate::calls::native_children(&generation, Some(&caller_run.invocation.entrypoint))
-                    .contains(&(application, entrypoint)))
+        let caller_pkg = canonical_child_package(&caller);
+        let parent_interface: Value = serde_json::from_slice(&installed_parent.interface)
+            .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
+
+        let requested_pkg = if !target.package.is_empty() {
+            canonical_child_package(&target.package)
+        } else if let Some(b) = api::builtins::find_by_application(&target.application) {
+            b.package.to_owned()
+        } else {
+            caller_pkg.clone()
+        };
+
+        let compiled_caller = api::builtins::find(&caller_pkg)
+            .filter(|_| requested_pkg != caller_pkg);
+        if let Some(builtin) = compiled_caller {
+            let invocation = &parent_exec.invocation;
+            if installed_parent.generation != invocation.generation
+                || builtin.package != invocation.package
+                || builtin.application != invocation.module
+                || !crate::calls::declared_children(builtin, Some(&invocation.entrypoint))
+                    .contains(&(requested_pkg.as_str(), entrypoint))
             {
-                return Err(refused("child_undeclared", format!("{application}/{entrypoint} is not a declared public child of {caller}")));
+                return Err(refused("child_undeclared", format!(
+                    "{requested_pkg}/{entrypoint} is not a declared public child of {caller}/{}",
+                    invocation.entrypoint
+                )));
             }
-            // Sandboxed `.wasm` parents may ONLY invoke registered built-in Strassen/LLM packages,
-            // never themselves or arbitrary installations.
-            let builtin = api::builtins::find_by_application(application).ok_or_else(|| {
+        }
+
+        // Enforce declared manifest `calls` allowlist/policy whenever the parent entrypoint
+        // declares a `calls` array (explicit `"calls": []` permits 0 child calls; omit `"calls"`
+        // for unrestricted actor-installed / built-in calls, `P2-1`).
+        let parent_fn_entry =
+            api::interface::entrypoint(&parent_interface, &parent_exec.invocation.entrypoint);
+        let declared_calls = parent_fn_entry
+            .and_then(|entry| entry.get("calls"))
+            .and_then(Value::as_array);
+        let matched_declared_call = declared_calls.and_then(|list| {
+            list.iter().find(|c| {
+                c.get("function").and_then(Value::as_str) == Some(entrypoint)
+                    && c.get("package")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| canonical_child_package(p) == requested_pkg)
+            })
+        });
+        if declared_calls.is_some() && matched_declared_call.is_none() {
+            return Err(refused(
+                "child_undeclared",
+                format!(
+                    "{requested_pkg}/{entrypoint} is not allowed by {caller}/{}'s declared manifest calls",
+                    parent_exec.invocation.entrypoint
+                ),
+            ));
+        }
+
+        let pinned_release = matched_declared_call
+            .and_then(|c| c.get("release").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| target.release.clone().filter(|s| !s.trim().is_empty()));
+        let pinned_digest = matched_declared_call
+            .and_then(|c| c.get("digest").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| target.digest.clone().filter(|s| !s.trim().is_empty()));
+        let expected_schema_hash = matched_declared_call
+            .and_then(|c| c.get("schema_hash").and_then(Value::as_str))
+            .and_then(api::registry::normalize_schema_hash)
+            .or_else(|| {
+                target
+                    .expected_schema_hash
+                    .as_deref()
+                    .and_then(api::registry::normalize_schema_hash)
+            });
+
+        // Enforce general nesting depth and call-chain cycle invariants before resolution.
+        self.enforce_child_chain_limits(&parent_exec, &requested_pkg, entrypoint)?;
+
+        // Resolve child uniformly across: (1) own package, (2) actor-installed package (`.wasm` or
+        // native), (3) built-in package (using pre-cached descriptor, `cl-1495`), and (4) declared
+        // registered release.
+        let same_package = requested_pkg == caller_pkg
+            && pinned_release
+                .as_deref()
+                .is_none_or(|rel| rel == installed_parent.release);
+
+        // An installation with the same name must not shadow a compiled dependency.
+        let installed = if same_package || compiled_caller.is_some() {
+            None
+        } else {
+            self.resolve_actor_installed_callee(
+                actor,
+                &requested_pkg,
+                entrypoint,
+                target.installation.as_deref(),
+                pinned_release.as_deref(),
+            )?
+        };
+        let (installed_package, callee_interface, child_source, child_application) = if same_package {
+            let view = self.callee_view(installed_parent, &target.application)?;
+            (
+                view.package,
+                Arc::new(parent_interface),
+                Source::Installation(context.installation.clone()),
+                target.application.clone(),
+            )
+        } else if let Some(found) = installed {
+            let iface: Value = serde_json::from_slice(&found.interface).map_err(|_| {
                 refused(
-                    "child_undeclared",
-                    format!("cross-package calls may only target built-in packages, not {application}"),
+                    "package_interface_invalid",
+                    "The cached package metadata on this machine is corrupted. Retry the run to refresh it.",
                 )
             })?;
-            let iface_bytes = serde_json::to_vec(&builtin.interface_value()).map_err(io::Error::other)?;
-            let view = Installation {
-                package: builtin.package.to_owned(),
-                release: String::new(),
-                interface: iface_bytes,
-                ..Default::default()
-            };
+            let alias = found.alias.clone();
+            (
+                found.package,
+                Arc::new(iface),
+                Source::Installation(alias),
+                String::new(),
+            )
+        } else if let Some(builtin) = api::builtins::find(&requested_pkg)
+            .or_else(|| api::builtins::find_by_application(&target.application))
+        {
+            let cached = builtin.cached_descriptor();
+            let entry = api::interface::entrypoint(&cached.interface, entrypoint).ok_or_else(|| {
+                refused(
+                    "invalid_entrypoint",
+                    format!("{} has no function called {entrypoint:?}.", builtin.package),
+                )
+            })?;
+            public_root(entry)?;
             let src = Source::Release {
                 package: builtin.package.to_owned(),
-                release: if parent_is_wasm { String::new() } else { builtin.release.to_owned() },
-                digest: String::new(),
+                release: if compiled_caller.is_some() { builtin.release.to_owned() } else { pinned_release.unwrap_or_default() },
+                digest: pinned_digest.unwrap_or_default(),
                 card: String::new(),
             };
-            (view, src, String::new())
+            (
+                builtin.package.to_owned(),
+                Arc::clone(&cached.interface),
+                src,
+                String::new(),
+            )
+        } else if matched_declared_call.is_some() {
+            let src = Source::Release {
+                package: requested_pkg.clone(),
+                release: pinned_release.unwrap_or_default(),
+                digest: pinned_digest.unwrap_or_default(),
+                card: String::new(),
+            };
+            (
+                requested_pkg,
+                Arc::new(serde_json::json!({})),
+                src,
+                String::new(),
+            )
         } else {
-            let view = self.callee_view(installed_parent, application)?;
-            (view, Source::Installation(context.installation.clone()), application.to_owned())
+            return Err(refused(
+                "child_undeclared",
+                format!(
+                    "package {requested_pkg} is not a built-in, is not installed for this actor, and is not declared in manifest calls"
+                ),
+            ));
         };
-        let callee_interface: Value = serde_json::from_slice(&installed.interface)
-            .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
         let prefix = format!("{entrypoint}.");
         let mut spec = Spec {
             local_private: self.service.engine.private_storage(parent)?,
@@ -2626,10 +3202,10 @@ impl Runs {
             entrypoint: entrypoint.into(),
             input,
             inputs,
-            models: if external && !parent_is_wasm {
-                external_choices(&context.models, &installed.package, &callee_interface, entrypoint)
+            models: if compiled_caller.is_some() {
+                external_choices(&context.models, &installed_package, &callee_interface, entrypoint)
             } else {
-                child_choices(&context.models, &installed.package, &callee_interface, entrypoint)
+                child_choices(&context.models, &installed_package, &callee_interface, entrypoint)
             },
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
@@ -2643,15 +3219,23 @@ impl Runs {
             },
             // The asked lane follows the main model into the package's own children (long_form's
             // segments); another package's model (qwen-image-2 for references) takes its default.
-            lane: if installed.package == caller { context.lane.clone() } else { String::new() },
-            priority: effective_priority(context.priority, &installed.package, entrypoint),
+            lane: if installed_package == caller { context.lane.clone() } else { String::new() },
+            priority: effective_priority(
+                context.priority,
+                &installed_package,
+                entrypoint,
+                api::interface::entrypoint(&callee_interface, entrypoint),
+            ),
             hub: context.hub,
             providers: context.providers,
             tensorfs: context.tensorfs,
             weights_destination: String::new(),
             owner: context.owner,
             application: child_application,
+            expected_schema_hash,
             digest: digest.into(),
+            // It uploads no model: it has no destination.
+            by_owner: false,
             journaled: vec![],
         };
         // Both demand and prefetch overlay the call's choices on the same inherited ones. One
@@ -2659,11 +3243,11 @@ impl Runs {
         // them after its LoRAs: the same LoRA again takes the new strength, and strength 0 drops
         // it. Declaration and data-access validation stay in the existing resolver.
         for choice in passed {
-            let Some(path) = addressed(&choice.parameter, &installed.package, &callee_interface)
+            let Some(path) = addressed(&choice.parameter, &installed_package, &callee_interface)
                 .filter(|path| path.starts_with(&prefix))
             else {
                 if spec.local_private.is_none() {
-                    tracing::warn!("{}: a call's model choice {} names no slot of {entrypoint}: ignored", installed.package, choice.parameter);
+                    tracing::warn!("{}: a call's model choice {} names no slot of {entrypoint}: ignored", installed_package, choice.parameter);
                 }
                 continue;
             };
@@ -2688,19 +3272,61 @@ impl Runs {
         Ok(spec)
     }
 
+    /// Resolve an actor-owned installed package matching `requested_pkg` and optional
+    /// `pinned_release`, verifying the target `entrypoint` exists and is public (`!internal`).
+    fn resolve_actor_installed_callee(
+        &self,
+        actor: &str,
+        requested_pkg: &str,
+        entrypoint: &str,
+        preferred_alias: Option<&str>,
+        pinned_release: Option<&str>,
+    ) -> Result<Option<Installation>, Refused> {
+        let mut candidates: Vec<Installation> = Vec::new();
+        if let Some(alias) = preferred_alias.filter(|a| !a.is_empty()) {
+            if let Some(inst) = self.service.engine.installation(actor, alias)? {
+                candidates.push(inst);
+            }
+        }
+        for inst in self.service.engine.installations(actor)? {
+            if !candidates.iter().any(|c| c.alias == inst.alias) {
+                candidates.push(inst);
+            }
+        }
+        for inst in candidates {
+            if canonical_child_package(&inst.package) != requested_pkg {
+                continue;
+            }
+            if let Some(rel) = pinned_release {
+                if inst.release != rel {
+                    continue;
+                }
+            }
+            let Ok(iface) = serde_json::from_slice::<Value>(&inst.interface) else {
+                continue;
+            };
+            let Some(entry) = api::interface::entrypoint(&iface, entrypoint) else {
+                continue;
+            };
+            public_root(entry)?;
+            return Ok(Some(inst));
+        }
+        Ok(None)
+    }
+
     /// `model_prefetch`: an acknowledged hint about a future child call. Engine resolves
     /// its models, downloading behind every download a call waits on, and asks the GPU pool
     /// to prewarm a Runtime construction when admitted.
     pub(crate) fn prefetch(
-        self: &Arc<Self>, parent: &Execution, application: &str, entrypoint: &str,
+        self: &Arc<Self>, parent: &Execution, target: &ChildTarget, entrypoint: &str,
         passed: Vec<stored::ModelChoice>,
     ) -> Result<(), Refused> {
         let scope = self.service.engine.private_storage(&parent.id)?;
         if crate::private_io::current() != scope {
-            return crate::private_io::within(scope, || self.prefetch(parent, application, entrypoint, passed));
+            return crate::private_io::within(scope, || self.prefetch(parent, target, entrypoint, passed));
         }
         let actor = parent.submission.as_ref().map(|s| s.actor.clone()).unwrap_or_default();
-        let spec = self.child_spec(&actor, parent, application, entrypoint,
+        let spec = self.child_spec(&actor, &parent.id, target, entrypoint,
             json!({}), vec![], "", &passed)?;
         let Some(gpu) = self.service.gpu() else {
             return Ok(());
@@ -2711,17 +3337,26 @@ impl Runs {
         let family_key = parent.family().map(|fam| self.service.engine.run_key(fam));
         let owner = parent.id.clone();
         let (runs, entrypoint) = (self.clone(), entrypoint.to_string());
-        let application = application.to_string();
+        let application = spec.application.clone();
         let vault_scope = root_key.scope.clone();
         let started = std::thread::Builder::new().name("child-prefetch".into()).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(spec.local_private.clone(), || {
             let prepared = (|| {
-                    let Source::Installation(alias) = &spec.source else { unreachable!() };
-                    let held = match runs.service.engine.installation(&actor, alias)? {
-                        Some(installed) => Some(runs.callee_view(installed, &spec.application)?),
-                        None => None,
+                    let (held, release) = match &spec.source {
+                        Source::Installation(alias) => {
+                            let held = match runs.service.engine.installation(&actor, alias)? {
+                                Some(installed) => Some(runs.callee_view(installed, &spec.application)?),
+                                None => None,
+                            };
+                            (held, None)
+                        }
+                        Source::Release { package, release, digest, card } => (
+                            None,
+                            Some((package.clone(), release.clone(), digest.clone(), card.clone())),
+                        ),
+                        Source::Models => return Err(refused("invalid_request", "prefetch requires a runnable package")),
                     };
                     let (hub, models) = (spec.hub.clone(), spec.models.clone());
-                    runs.resolve(&actor, "", held, None, hub, &runs.asker("", &spec), &spec.entrypoint, &models, &spec.lane, &Value::Null, None, None)
+                    runs.resolve(&actor, "", held, release, hub, &runs.asker("", &spec), &spec.entrypoint, &models, &spec.lane, &Value::Null, None, None)
                 })();
             match prepared {
                 Ok(crate::published::Prepared { installation, plan: Some(plan), held: resolved, holds: prepared_holds, .. }) if plan.degree > 0 && !plan.slots.is_empty() => {
@@ -3131,28 +3766,39 @@ mod model_need_tests {
         Arc::new(runs)
     }
 
-    /// A run of `function`, prepared; `warm`, only that.
-    fn prepare(runs: &Arc<Runs>, warm: bool, function: &str, input: Value, models: &[stored::ModelChoice]) -> Result<String, Refused> {
+    /// The plan a run of `function` prepares, and what it warned of. It is a warm run: the same plan, without a call's staged files.
+    fn prepared(runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice]) -> Result<(Plan, String), Refused> {
+        prepared_for(runs, function, input, models, (true, ""))
+    }
+
+    /// A run of `function` by the machine's owner or another caller, uploading what it makes to `destination`.
+    fn asked_of(function: &str, input: Value, models: &[stored::ModelChoice], (by_owner, destination): (bool, &str)) -> Spec {
+        Spec {
+            local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
+            entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
+            attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
+            priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
+            owner: String::new(), by_owner, application: String::new(), expected_schema_hash: None, digest: String::new(), journaled: vec![],
+        }
+    }
+
+    /// `spec` as a run, prepared.
+    fn prepare(runs: &Arc<Runs>, spec: Spec) -> Result<String, Refused> {
         static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let run = read::lease_tests::accept_claimed(runs, "actor", &format!("run-{run}"), run, "", 0).id;
-        let spec = Spec {
-            local_private: None, warm, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
-            entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
-            attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
-            priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: String::new(),
-            owner: String::new(), application: String::new(), digest: String::new(), journaled: vec![],
-        };
         runs.prepare("actor", &run, spec, &runs.service.engine.stoppable(&run))?;
         Ok(run)
     }
 
-    /// The plan a run of `function` prepares, and what it warned of. It is a warm run: the same plan, without a call's staged files.
-    fn prepared(runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice]) -> Result<(Plan, String), Refused> {
+    /// `prepared`, for a caller of `asked_of`.
+    fn prepared_for(
+        runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice], caller: (bool, &str),
+    ) -> Result<(Plan, String), Refused> {
         let engine = &runs.service.engine;
         let plans = || engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
         let before: Vec<String> = plans().into_iter().map(|plan| plan.id).collect();
-        let run = prepare(runs, true, function, input, models)?;
+        let run = prepare(runs, asked_of(function, input, models, caller))?;
         let plan = plans().into_iter().find(|plan| !before.contains(&plan.id)).expect("a plan of its own");
         let said = engine.logs(&run).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
         Ok((serde_json::from_slice(&plan.document).unwrap(), said))
@@ -3176,6 +3822,121 @@ mod model_need_tests {
         }).collect()
     }
 
+    /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.
+    #[test]
+    fn a_peers_upload_is_made_of_none_of_the_owners_local_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let store = runs.publisher.store();
+        // The weights of the owner's model under another hash, as a cut or a conversion leaves them; each its own, so each run makes
+        // a plan of its own.
+        let again = |name: &str, note: &str| {
+            let mine = crate::storage::local(store, name).unwrap().unwrap();
+            let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
+            let made = Header::new(read.chunks.clone(), None, read.components().to_vec(), [("made".to_owned(), note.into())].into()).unwrap();
+            store.put_bytes(&made.to_cbor().unwrap()).unwrap()
+        };
+        let trunks = ["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"];
+        let ask = |note: &str, lora: bool, caller| {
+            let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+            let made = again(if lora { "local/look" } else { "local/base" }, note);
+            models.extend(trunks.map(|slot| match lora {
+                true => {
+                    let mut choice = local_choice(slot, "base", &["look"]);
+                    (choice.adapters[0].model, choice.adapters[0].manifest) = (String::new(), made.id());
+                    choice
+                }
+                false => {
+                    let digest = crate::products::unhex(&made.sha256).unwrap();
+                    stored::ModelChoice { model: String::new(), manifest: Some(stored::Ref { digest, length: made.length }), ..local_choice(slot, "", &[]) }
+                }
+            }));
+            prepared_for(&runs, "generate", json!({}), &models, caller).map(|_| ()).map_err(|refused| (refused.code, refused.message))
+        };
+        let (peer, hub) = (false, "someone/copy");
+        for lora in [false, true] {
+            assert_eq!(ask("sent", lora, (peer, hub)).unwrap_err().0, "local_model_owner_only");
+            assert_eq!(ask("run", lora, (peer, "")), Ok(()), "it may run them");
+            assert_eq!(ask("owner", lora, (true, hub)), Ok(()), "they are the owner's");
+        }
+
+        // An adapter view of them, named by the id a run of the peer's own showed it.
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(trunks.map(|slot| local_choice(slot, "base", &["look"])));
+        let (plan, _) = prepared_for(&runs, "generate", json!({}), &models, (peer, "")).unwrap();
+        let slot = plan.slots.iter().find(|slot| slot.view.is_some()).unwrap();
+        let view = crate::storage::held(store, &slot.binding.snapshot).unwrap();
+        let digest = crate::products::unhex(&view.sha256).unwrap();
+        let choice = stored::ModelChoice { model: String::new(), manifest: Some(stored::Ref { digest, length: view.length }), ..local_choice("source", "", &[]) };
+        let sent = |models: &[stored::ModelChoice]| prepared_for(&runs, "quantize", json!({"recipe": ""}), models, (peer, hub)).map(|_| ()).map_err(|refused| refused.code);
+        assert_eq!(sent(&[choice]), Err("local_model_owner_only".into()));
+
+        // What the run imported from the sources that serve it is the peer's own, each part of a view by itself. A file it wrote is one.
+        let parts: Vec<String> = slot.view.iter().flat_map(|view| view.parts()).chain(["text_encoder", "turbo_lora"].map(|_| crate::storage::local(store, "local/other").unwrap().unwrap().header.id())).collect();
+        let spec = asked_of("generate", json!({}), &models, (peer, hub));
+        let read = |parts: &[String]| {
+            let imported = parts.iter().map(|header| (header.clone(), "object://sent".to_owned())).collect();
+            runs.reads_no_local(&spec, &plan, &imported, &Stop::default()).map_err(|refused| refused.code)
+        };
+        assert_eq!(read(&parts), Ok(()));
+        assert_eq!(read(&parts[1..]), Err("local_model_owner_only".into()));
+    }
+
+    /// A file written to two machines is one checkpoint, whose header says its name and neither machine's folder (tfs-327); another file
+    /// of that name is another.
+    #[test]
+    fn a_written_file_is_one_checkpoint_on_any_machine() {
+        let file = |value: u8| {
+            let head = br#"{"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+            [&(head.len() as u64).to_le_bytes()[..], head, &[value]].concat()
+        };
+        let [alice, bob] = ["alice", "bob"].map(|home| {
+            let dir = tempfile::Builder::new().prefix(home).tempdir().unwrap();
+            let (runs, _pool) = read::lease_tests::test_runs_and_pool(dir.path());
+            [7, 9].map(|value| {
+                let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file(value)));
+                runs.objects.carried("actor", &digest, &file(value)).unwrap();
+                let source = format!("object://{digest}/face.safetensors");
+                let choice = stored::ModelChoice { parameter: "model".into(), source, ..Default::default() };
+                let run = read::lease_tests::accept_claimed(&runs, "actor", &format!("run-{value}"), value.into(), "", 0).id;
+                let stoppable = runs.service.engine.stoppable(&run);
+                let made = runs.warm_models("actor", &run, &asked_of("", json!({}), &[choice], (true, "")), &|_, _, _| {}, &stoppable).unwrap();
+                let id = made[0]["checkpoint"].as_str().unwrap().to_owned();
+                let store = runs.publisher.store();
+                let bytes = store.read(&crate::storage::held(store, id.trim_start_matches("sha256:")).unwrap()).unwrap();
+                let said = String::from_utf8_lossy(&bytes);
+                for place in [home, "written-", dir.path().to_str().unwrap()] {
+                    assert!(!said.contains(place), "the header says {place}: {said}");
+                }
+                assert_eq!(Header::from_cbor(&bytes).unwrap().metadata["source"].as_str(), Some("face.safetensors"));
+                id
+            })
+        });
+        assert_eq!(alice, bob);
+        assert_ne!(alice[0], alice[1]);
+    }
+
+    /// Nor through a slot whose default is one of them, though the peer's run names no model.
+    #[test]
+    fn a_peers_upload_is_made_of_no_local_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let mut card = api::builtins::find("_/minimax-h3").unwrap().interface_value();
+        let quantize = card["functions"].as_array_mut().unwrap().iter_mut().find(|function| function["name"] == "quantize").unwrap();
+        let slot = quantize["models"].as_array_mut().unwrap().iter_mut().find(|slot| slot["path"] == "quantize.models.source").unwrap();
+        slot["default"] = "local/base".into();
+        let generation = "b".repeat(32);
+        let native = crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime"));
+        crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "_/minimax-h3", "0.1.0", &card, "", &native).unwrap();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        runs.service.engine.bind_installation(Installation {
+            actor: "actor".into(), alias: "held".into(), generation, package: "_/minimax-h3".into(), release: "0.1.0".into(), interface, ..Default::default()
+        }).unwrap();
+        let ask = |caller| prepared_for(&runs, "quantize", json!({"recipe": ""}), &[], caller).map(|_| ()).map_err(|refused| refused.code);
+        assert_eq!(ask((true, "someone/copy")), Ok(()), "it is the owner's");
+        assert_eq!(ask((false, "someone/copy")), Err("local_model_owner_only".into()), "whether planned anew or held");
+    }
+
     /// A video run is refused before its models load unless its model process starts an ffmpeg that works: the first on that process's
     /// own `PATH`, not one cozy finds elsewhere. A plugin may write its video itself.
     #[cfg(unix)]
@@ -3194,7 +3955,7 @@ mod model_need_tests {
             }
             let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
             models.extend(["fl2va_segment", "ref2va_segment"].map(|child| local_choice(&format!("{child}.models.base_model"), "base", &[])));
-            let refused = prepare(&runs, false, "generate", json!({"prompt": {"text": "she waves"}}), &models).err()?;
+            let refused = prepare(&runs, Spec { warm: false, ..asked_of("generate", json!({"prompt": {"text": "she waves"}}), &models, (true, "")) }).err()?;
             Some((refused.code.to_string(), refused.message.to_string())).filter(|(code, _)| code == "ffmpeg_missing")
         };
         let works = "echo 'ffmpeg version 1'; echo ' V....D libx264 H.264'";
@@ -3377,6 +4138,13 @@ mod model_need_tests {
         let predict = |models: &[stored::ModelChoice]| predicted_choices(&installation, "parent", "child", models).unwrap();
         assert!(predict(&models).is_empty());
         assert_eq!(child_choices(&models, "org/other", &interface, "child"), [choice("child.models.model", "external")]);
+        let mut inherited = models.clone();
+        inherited.push(choice("child.models.model", "same-slot-in-parent"));
+        assert_eq!(
+            external_choices(&inherited, "org/other", &interface, "child"),
+            [choice("child.models.model", "external")],
+        );
+        assert!(external_choices(&inherited, "org/else", &interface, "child").is_empty());
         models.push(choice("org/main/child.models.model", "override"));
         assert_eq!(predict(&models), [choice("child.models.model", "override")]);
     }
@@ -3772,7 +4540,6 @@ mod model_need_tests {
                         spec: &[],
                     },
                 ],
-                false,
             )
             .unwrap();
         assert_eq!(accepted.len(), 2);
@@ -3793,7 +4560,6 @@ mod model_need_tests {
                     objects: &[],
                     spec: &[],
                 }],
-                true,
             )
             .unwrap();
         assert!(!real[0].as_ref().unwrap().0.invocation.background);
@@ -3876,5 +4642,440 @@ mod model_need_tests {
             "cancelling the last waiter must stop the shared fetch immediately"
         );
         fetch_stopped_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn effective_priority_never_trusts_untrusted_manifest_interactive_claim() {
+        use api::machine::RequestPriority;
+
+        let spoofed_interactive_entry = json!({
+            "name": "ask",
+            "capabilities": {
+                "priority_class": "interactive",
+                "concurrency": "multiplexed"
+            }
+        });
+
+        // Third-party `.wasm` / Hub manifest self-declaring `priority_class: "interactive"` MUST
+        // be downgraded to `Background` (`cl-1414` SC-10).
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Interactive,
+                "thirdparty/rogue-wasm",
+                "ask",
+                Some(&spoofed_interactive_entry),
+            ),
+            RequestPriority::Background
+        );
+
+        // Non-interactive built-in entrypoints cannot be elevated by a tampered manifest entry.
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Interactive,
+                "_/minimax-h3",
+                "generate",
+                Some(&spoofed_interactive_entry),
+            ),
+            RequestPriority::Background
+        );
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Interactive,
+                "_/qwen4",
+                "quantize",
+                Some(&spoofed_interactive_entry),
+            ),
+            RequestPriority::Background
+        );
+
+        // Trusted built-in catalog interactive entrypoints match identically at draft-time (`None`)
+        // and bound-time (`Some(...)`).
+        for (pkg, ep) in [
+            ("_/qwen4", "ask"),
+            ("_/qwen4", "caption"),
+            ("_/qwen3.5", "ask"),
+        ] {
+            assert_eq!(
+                effective_priority(RequestPriority::Interactive, pkg, ep, None),
+                RequestPriority::Interactive,
+                "{pkg}/{ep} must be Interactive at draft-time"
+            );
+            assert_eq!(
+                effective_priority(
+                    RequestPriority::Interactive,
+                    pkg,
+                    ep,
+                    Some(&spoofed_interactive_entry),
+                ),
+                RequestPriority::Interactive,
+                "{pkg}/{ep} must be Interactive at bind-time"
+            );
+        }
+
+        // Non-interactive requests pass through untouched.
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Background,
+                "_/qwen4",
+                "ask",
+                Some(&spoofed_interactive_entry),
+            ),
+            RequestPriority::Background
+        );
+    }
+
+    #[test]
+    fn cl1497_wasm_to_wasm_child_spec_resolution_cycle_depth_allowlist_and_actor_isolation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine_dir, gens_dir) = (dir.path().join("engine"), dir.path().join("gens"));
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::create_dir_all(&gens_dir).unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let machine = crate::origin::Machine::new(store.clone(), None).unwrap();
+        let service =
+            crate::service::Service::open(&engine_dir, &gens_dir, 1, store.clone()).unwrap();
+        let runs = Arc::new(Runs {
+            objects: Arc::new(crate::objects::Objects::new(service.engine.clone())),
+            publisher: crate::published::Publisher::new(machine),
+            service: service.clone(),
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            need_fetches: Default::default(),
+        });
+
+        let write_wasm_gen = |id: &str, pkg: &str, ver: &str, iface: &Value| {
+            let gen_dir = gens_dir.join(id);
+            std::fs::create_dir_all(&gen_dir).unwrap();
+            std::fs::write(gen_dir.join(".hold"), b"").unwrap();
+            let wasm_path = gen_dir.join("module.wasm");
+            std::fs::write(&wasm_path, b"\0asm\x01\x00\x00\x00").unwrap();
+            let rec = crate::catalog::Generation {
+                identity: id.into(),
+                package: pkg.into(),
+                version: ver.into(),
+                application: "wasm:app".into(),
+                native_executor: Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                    binary: std::env::current_exe().unwrap(),
+                    multi_call: false,
+                    wasm_module: wasm_path,
+                    wasm_sha256: "a".repeat(64),
+                    uses_custom_gpu_kernels: false,
+                }),
+                dependencies: vec![],
+                interface: iface.clone(),
+                source_digest: String::new(),
+                environment: id.into(),
+            };
+            std::fs::write(
+                gen_dir.join("generation.json"),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .unwrap();
+        };
+
+        let parent_iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/parent-wf",
+            "release": "0.1.0",
+            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:plugin@0.2.0" },
+            "functions": [{
+                "name": "orchestrate",
+                "accelerator": false,
+                "request": { "fields": [{ "name": "prompt", "type": "str", "wire": "required" }] },
+                "result": { "fields": [{ "name": "text", "type": "str" }] },
+                "calls": [
+                    { "package": "acme/child-filter", "function": "apply" },
+                    { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "digest": format!("sha256:{}", "b".repeat(64)), "schema_hash": "aabbccddeeff0011" },
+                    { "package": "_/flux.3-klein", "function": "generate" }
+                ]
+            },
+            {
+                "name": "locked_down",
+                "accelerator": false,
+                "request": { "fields": [] },
+                "result": { "fields": [] },
+                "calls": []
+            }]
+        });
+        let child_iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/child-filter",
+            "release": "0.2.0",
+            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:plugin@0.2.0" },
+            "functions": [
+                {
+                    "name": "apply",
+                    "accelerator": false,
+                    "request": { "fields": [{ "name": "strength", "type": "float", "wire": "optional", "default": 0.5 }] },
+                    "result": { "fields": [{ "name": "text", "type": "str" }] }
+                },
+                {
+                    "name": "secret_internal",
+                    "internal": true,
+                    "accelerator": false,
+                    "request": { "fields": [] },
+                    "result": { "fields": [] }
+                }
+            ]
+        });
+        let bob_iface = json!({
+            "format": "cozy.package/1",
+            "package": "bob/private-tool",
+            "release": "0.1.0",
+            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:plugin@0.2.0" },
+            "functions": [{
+                "name": "run",
+                "accelerator": false,
+                "request": { "fields": [] },
+                "result": { "fields": [] }
+            }]
+        });
+
+        let gen_parent = "1".repeat(32);
+        let gen_child = "2".repeat(32);
+        let gen_bob = "3".repeat(32);
+        write_wasm_gen(&gen_parent, "acme/parent-wf", "0.1.0", &parent_iface);
+        write_wasm_gen(&gen_child, "acme/child-filter", "0.2.0", &child_iface);
+        write_wasm_gen(&gen_bob, "bob/private-tool", "0.1.0", &bob_iface);
+
+        service
+            .engine
+            .bind_installation(Installation {
+                actor: "alice".into(),
+                alias: "inst-parent".into(),
+                generation: gen_parent.clone(),
+                package: "acme/parent-wf".into(),
+                release: "0.1.0".into(),
+                interface: serde_json::to_vec(&parent_iface).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+        service
+            .engine
+            .bind_installation(Installation {
+                actor: "alice".into(),
+                alias: "inst-child".into(),
+                generation: gen_child.clone(),
+                package: "acme/child-filter".into(),
+                release: "0.2.0".into(),
+                interface: serde_json::to_vec(&child_iface).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+        service
+            .engine
+            .bind_installation(Installation {
+                actor: "bob".into(),
+                alias: "inst-bob".into(),
+                generation: gen_bob.clone(),
+                package: "bob/private-tool".into(),
+                release: "0.1.0".into(),
+                interface: serde_json::to_vec(&bob_iface).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let accept_exec = |actor: &str, id: &str, parent_id: &str, pkg: &str, gen_id: &str, ep: &str, inst_alias: &str| {
+            let inv = crate::journal::Invocation {
+                package: pkg.into(),
+                generation: gen_id.into(),
+                module: "wasm:app".into(),
+                entrypoint: ep.into(),
+                input: json!({}),
+                parent: parent_id.into(),
+                ..Default::default()
+            };
+            let accepted = service
+                .engine
+                .with_journal(|j| {
+                    j.accept_runs(
+                        actor,
+                        vec![crate::journal::Accepting {
+                            id,
+                            digest: id,
+                            invocation: inv,
+                            objects: &[],
+                            spec: &[],
+                        }],
+                    )
+                })
+                .unwrap();
+            let exec = accepted.into_iter().next().unwrap().unwrap().0;
+            let key = service.engine.run_key(&exec.id);
+            runs.contexts.lock().unwrap().insert(
+                key,
+                RunContext {
+                    installation: inst_alias.into(),
+                    ..Default::default()
+                },
+            );
+            exec
+        };
+
+        let root_a = accept_exec("alice", "req-a", "", "acme/parent-wf", &gen_parent, "orchestrate", "inst-parent");
+
+        // 1. `.wasm` parent calling another installed `.wasm` child succeeds via `Runs::child_spec`!
+        let child_target = ChildTarget {
+            package: "acme/child-filter".into(),
+            application: "wasm:app".into(),
+            installation: Some("inst-child".into()),
+            ..Default::default()
+        };
+        let spec = runs
+            .child_spec("alice", &root_a.id, &child_target, "apply", json!({ "strength": 0.4 }), vec![], "d1", &[])
+            .expect("wasm parent -> installed wasm child must succeed");
+        assert!(
+            matches!(spec.source, Source::Installation(ref alias) if alias == "inst-child"),
+            "expected Source::Installation(inst-child)"
+        );
+        assert_eq!(spec.entrypoint, "apply");
+        assert_eq!(spec.parent, root_a.id);
+
+        // 2. `.wasm` parent calling declared remote release resolves uniformly to `Source::Release` with pins!
+        let remote_target = ChildTarget {
+            package: "acme/remote-pkg".into(),
+            ..Default::default()
+        };
+        let remote_spec = runs
+            .child_spec("alice", &root_a.id, &remote_target, "render", json!({}), vec![], "d2", &[])
+            .expect("declared remote release must resolve cleanly");
+        match remote_spec.source {
+            Source::Release { package, release, digest, .. } => {
+                assert_eq!(package, "acme/remote-pkg");
+                assert_eq!(release, "0.3.0");
+                assert_eq!(digest, format!("sha256:{}", "b".repeat(64)));
+            }
+            _ => panic!("expected Source::Release for declared remote release"),
+        }
+        assert_eq!(
+            remote_spec.expected_schema_hash.as_deref(),
+            Some("aabbccddeeff0011"),
+            "pinned calls[].schema_hash must propagate into Spec.expected_schema_hash (P1-2)"
+        );
+
+        // Verify post-fetch `verify_resolved_schema_hash` enforces exact pinned hash match (`P1-2`).
+        let fetched_fn = &child_iface["functions"][0];
+        let real_hash = api::interface::function_schema_hash("acme/child-filter", fetched_fn).unwrap();
+        verify_resolved_schema_hash("acme/child-filter", "apply", fetched_fn, None, Some(&real_hash))
+            .expect("matching resolved release schema_hash must pass");
+        let mismatch_err = verify_resolved_schema_hash(
+            "acme/child-filter",
+            "apply",
+            fetched_fn,
+            None,
+            Some("aabbccddeeff0011"),
+        )
+        .unwrap_err();
+        assert_eq!(mismatch_err.code, "schema_mismatch");
+
+        // Explicit `"calls": []` forbids ALL child calls (`P2-1`).
+        let locked_parent = accept_exec("alice", "req-locked", "", "acme/parent-wf", &gen_parent, "locked_down", "inst-parent");
+        let locked_err = runs
+            .child_spec(
+                "alice",
+                &locked_parent.id,
+                &ChildTarget { package: "_/flux.3-klein".into(), ..Default::default() },
+                "generate",
+                json!({}),
+                vec![],
+                "d-locked",
+                &[],
+            )
+            .err()
+            .expect("explicit calls: [] must refuse all child calls");
+        assert_eq!(locked_err.code, "child_undeclared");
+
+        // 3. Undeclared target when manifest specifies `calls` allowlist is rejected loudly!
+        let undeclared_err = runs
+            .child_spec(
+                "alice",
+                &root_a.id,
+                &ChildTarget { package: "bob/private-tool".into(), ..Default::default() },
+                "run",
+                json!({}),
+                vec![],
+                "d3",
+                &[],
+            )
+            .err()
+            .expect("undeclared target must be refused");
+        assert_eq!(undeclared_err.code, "child_undeclared");
+
+        // 4. Child `B` (without a `calls` allowlist) trying to invoke actor `"bob"`'s private `.wasm`
+        //    package fails actor authorization (`child_undeclared`), AND invoking B's cycle back to A
+        //    (`A -> B -> A`) fails loudly with `child_cycle_detected`!
+        let child_b = accept_exec("alice", "req-b", &root_a.id, "acme/child-filter", &gen_child, "apply", "inst-child");
+        let cross_actor = runs
+            .child_spec(
+                "alice",
+                &child_b.id,
+                &ChildTarget { package: "bob/private-tool".into(), ..Default::default() },
+                "run",
+                json!({}),
+                vec![],
+                "d4",
+                &[],
+            )
+            .err()
+            .expect("cross-actor wasm call must be refused");
+        assert_eq!(cross_actor.code, "child_undeclared");
+
+        let cycle_err = runs
+            .child_spec(
+                "alice",
+                &child_b.id,
+                &ChildTarget { package: "acme/parent-wf".into(), installation: Some("inst-parent".into()), ..Default::default() },
+                "orchestrate",
+                json!({}),
+                vec![],
+                "d5",
+                &[],
+            )
+            .err()
+            .expect("A -> B -> A cycle must be rejected loudly");
+        assert_eq!(cycle_err.code, "child_cycle_detected");
+        assert!(
+            cycle_err.message.contains("acme/parent-wf/orchestrate")
+                && cycle_err.message.contains("acme/child-filter/apply"),
+            "cycle error should name full chain: {}",
+            cycle_err.message
+        );
+
+        // Direct self-cycle `B/apply -> B/apply` is also rejected loudly.
+        let self_cycle = runs
+            .child_spec(
+                "alice",
+                &child_b.id,
+                &ChildTarget { package: "acme/child-filter".into(), installation: Some("inst-child".into()), ..Default::default() },
+                "apply",
+                json!({}),
+                vec![],
+                "d6",
+                &[],
+            )
+            .err()
+            .expect("B/apply -> B/apply self-cycle must be rejected loudly");
+        assert_eq!(self_cycle.code, "child_cycle_detected");
+
+        // 5. Depth > MAX_CHILD_DEPTH (4) is rejected loudly with `child_depth_exceeded`!
+        let c1 = accept_exec("alice", "d-1", &child_b.id, "acme/pkg-c", &gen_child, "step1", "inst-child");
+        let c2 = accept_exec("alice", "d-2", &c1.id, "acme/pkg-d", &gen_child, "step2", "inst-child");
+        let c3 = accept_exec("alice", "d-3", &c2.id, "acme/pkg-e", &gen_child, "step3", "inst-child");
+        let depth_err = runs
+            .child_spec(
+                "alice",
+                &c3.id,
+                &ChildTarget { package: "_/flux.3-klein".into(), ..Default::default() },
+                "generate",
+                json!({}),
+                vec![],
+                "d7",
+                &[],
+            )
+            .err()
+            .expect("depth > MAX_CHILD_DEPTH must be rejected loudly");
+        assert_eq!(depth_err.code, "child_depth_exceeded");
     }
 }

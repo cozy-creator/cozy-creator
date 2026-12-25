@@ -52,7 +52,7 @@ impl Call<'_> {
             kind: v1::RunKind::Call,
             source: Some(v1::Source::Release(self.release())),
             entrypoint: self.callable.name.clone(),
-            payload: Some(bound.canonical_payload()),
+            payload: Some(bound.json()),
             inputs: bound
                 .files
                 .iter()

@@ -7,7 +7,7 @@ use api::calcifer::{
 };
 use serde_json::{Value, json};
 
-use super::format::canonical;
+use super::{format::canonical, functions};
 
 /// Why a tool can't use a value as one of its fields, in its own reader's words; None: it can, or its tool doesn't say.
 pub(super) type Reads = fn(&str, &Value) -> Option<String>;
@@ -44,6 +44,9 @@ pub(super) fn checked(field: &ToolField, value: &Value, reads: Reads) -> Result<
             }
         }
         FieldType::Seed => if value.as_u64().is_some() { kept(value) } else { Err(not("a whole number, or null for a new one each render")) },
+        FieldType::Mapping if !value.is_object() => Err(not("a mapping")),
+        FieldType::Mapping if field.field == functions::FIELD => functions::chosen(value).map_err(|error| error.message.to_string()).and_then(|_| kept(value)),
+        FieldType::Mapping => kept(value),
         FieldType::Slot | FieldType::Group | FieldType::Timeline => kept(value),
     }
 }

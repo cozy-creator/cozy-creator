@@ -3,7 +3,7 @@
 //!
 //! Architecture boundary (Owner decision 2026-12-07):
 //! - `crates/strassen` is the pure-Rust `libtorch`-replacement library (tensors, ops, per-SM
-//!   sidecar CUDA kernels, `cuGraph`, NCCL Ulysses, `strassen::weights`, `strassen::alloc`).
+//!   sidecar CUDA kernels, `cuGraph`, NCCL Ulysses, `varena`).
 //! - `crates/models/*` (`flux-2`, `flux-3-klein`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`,
 //!   `krea-2`, `moss-image`, `relayvsr`, `sdxl`, `upscale-dat2`, `birefnet`) depend only on
 //!   `strassen`.
@@ -55,9 +55,8 @@ pub fn ensure_builtin_llm_architectures_registered() {
 /// Publish the runtime's verified `#[entrypoint]` `OperationDescriptor::schema_hash` values into
 /// [`api::builtins`] so built-in package manifests and `Engine::calls` validate typed child calls
 /// (`Request::spawn`) against the single generated schema hash (`GEMINI-NEXT-11` §4 #6).
-pub fn publish_builtin_schema_hashes() -> usize {
-    let registry = plugin_host::PluginRegistry::default_builtin();
-    api::builtins::register_schema_hashes(describe::schema_hashes(&registry))
+pub fn builtin_schema_hashes() -> Vec<(String, String, String)> {
+    describe::schema_hashes(&plugin_host::PluginRegistry::default_builtin())
 }
 
 /// Parse optional `"profile"` (`exact | quality | fast | aggressive`) and

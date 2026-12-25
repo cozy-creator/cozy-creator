@@ -19,7 +19,7 @@ fn default_bf16_lane() -> QuantLane {
     QuantLane::Bf16
 }
 
-/// One declared weight entry emitted by [`WeightLoader`] (Single Source of Truth).
+/// One declared weight entry of a network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedWeight {
     pub key: String,
@@ -35,8 +35,7 @@ pub struct ExpectedWeight {
     pub lane: QuantLane,
 }
 
-/// One logical weight group (pinned shared, stage-scoped, or streamed block) emitted by
-/// [`WeightLoader::pinned_group`] / [`WeightLoader::stage_group`] / [`WeightLoader::streamed_blocks`].
+/// One logical weight group (pinned shared, stage-scoped, or streamed block).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockGroupManifest {
     pub name: String,
@@ -45,13 +44,13 @@ pub struct BlockGroupManifest {
     pub sub_phases: Vec<String>,
     pub logical_bytes: u64,
     pub aligned_bytes: u64,
-    /// `true` for lazy, stage-scoped groups loaded via [`WeightLoader::stage_group`] that are NOT
+    /// `true` for lazy, stage-scoped groups that are NOT
     /// eagerly uploaded, NOT marked `high` residency, and NOT counted in permanently pinned VRAM.
     #[serde(default)]
     pub stage_only: bool,
 }
 
-/// Complete single-source-of-truth manifest collected during a [`WeightLoader`] run.
+/// Complete single-source-of-truth manifest of the weights a network reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightManifest {
     pub weights: Vec<ExpectedWeight>,
@@ -141,9 +140,7 @@ impl WeightManifest {
         verify_manifest_bijection(label, &self.to_expected_tensors(), canonical)
     }
 
-    /// Collect the exact tensor keys discovered during a dry-run [`WeightLoader::manifest`]
-    /// traversal into a declarative [`TensorNeedSet`] for selective download before `varena`
-    /// binding.
+    /// The keys as a [`TensorNeedSet`], for downloading only what the network reads.
     pub fn to_need_set(&self, component: &str) -> TensorNeedSet {
         let include_keys = self.weights.iter().map(|w| w.key.clone()).collect();
         TensorNeedSet {

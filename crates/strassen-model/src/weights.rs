@@ -1,4 +1,4 @@
-//! Named weight-slot & shared-resource container exposed on [`crate::RunCtx::weights`].
+//! Named weight-slot & shared-resource container exposed on [`crate::InvocationEnv::weights`].
 
 #![forbid(unsafe_code)]
 
@@ -8,7 +8,6 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use strassen::WeightLoader;
 use tensorfs::store::Checkpoint;
 
 use crate::error::{ModelError, Result};
@@ -37,6 +36,9 @@ pub const VRAM_BUDGET_BYTES_RESOURCE_KEY: &str = "vram_budget_bytes";
 
 /// Host-attached resource key storing the optional explicit software VRAM cap in bytes (`u64`).
 pub const VRAM_CAP_BYTES_RESOURCE_KEY: &str = "vram_cap_bytes";
+
+/// Host-attached resource key storing the optional request-scoped scratch working directory (`PathBuf`).
+pub const WORK_DIR_RESOURCE_KEY: &str = "work_dir";
 
 /// One active bound adapter/overlay checkpoint passed from the host into a [`crate::ModelPlugin`].
 #[derive(Clone)]
@@ -79,7 +81,6 @@ impl std::fmt::Debug for LoadedAdapterSlot {
 #[derive(Clone)]
 pub struct BoundWeightSlot {
     pub name: String,
-    pub loader: Option<Arc<WeightLoader>>,
     pub checkpoint: Option<Arc<Checkpoint>>,
     pub component: Option<String>,
     pub path: Option<PathBuf>,
@@ -89,7 +90,6 @@ impl std::fmt::Debug for BoundWeightSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BoundWeightSlot")
             .field("name", &self.name)
-            .field("has_loader", &self.loader.is_some())
             .field("has_checkpoint", &self.checkpoint.is_some())
             .field("component", &self.component)
             .field("path", &self.path)
@@ -119,24 +119,6 @@ impl WeightSlots {
         Self::default()
     }
 
-    /// Attach a live [`WeightLoader`] under `slot_name`.
-    pub fn insert_loader(
-        &mut self,
-        slot_name: impl Into<String>,
-        loader: Arc<WeightLoader>,
-    ) -> &mut Self {
-        let name = slot_name.into();
-        let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
-            name,
-            loader: None,
-            checkpoint: None,
-            component: None,
-            path: None,
-        });
-        entry.loader = Some(loader);
-        self
-    }
-
     /// Attach a live TensorFS [`Checkpoint`] (with optional default component name) under `slot_name`.
     pub fn insert_checkpoint(
         &mut self,
@@ -147,7 +129,6 @@ impl WeightSlots {
         let name = slot_name.into();
         let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
             name,
-            loader: None,
             checkpoint: None,
             component: None,
             path: None,
@@ -201,7 +182,6 @@ impl WeightSlots {
         let name = slot_name.into();
         let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
             name,
-            loader: None,
             checkpoint: None,
             component: None,
             path: None,
@@ -210,7 +190,7 @@ impl WeightSlots {
         self
     }
 
-    /// Attach a host-managed shared sub-model resource (e.g., shared `Flux2Vae` + `Engine`).
+    /// Attach a host-managed shared sub-model resource (e.g. a tokenizer).
     pub fn insert_resource<T: Any + Send + Sync + 'static>(
         &mut self,
         key: impl Into<String>,
@@ -232,21 +212,16 @@ impl WeightSlots {
         self.slots.contains_key(slot_name)
     }
 
-    /// Look up a slot's live [`WeightLoader`].
-    pub fn loader(&self, slot_name: &str) -> Option<&Arc<WeightLoader>> {
-        self.slots.get(slot_name).and_then(|s| s.loader.as_ref())
-    }
-
-    /// Require a slot's live [`WeightLoader`], failing loudly if absent.
-    pub fn require_loader(&self, slot_name: &str) -> Result<&Arc<WeightLoader>> {
-        self.loader(slot_name).ok_or_else(|| {
-            ModelError::Weights(format!("required weight slot `{slot_name}` is not loaded"))
-        })
-    }
-
     /// Look up a slot's TensorFS [`Checkpoint`].
     pub fn checkpoint(&self, slot_name: &str) -> Option<&Arc<Checkpoint>> {
         self.slots.get(slot_name).and_then(|s| s.checkpoint.as_ref())
+    }
+
+    /// Return the primary bound model checkpoint (`"model"`, `"primary"`, or `"transformer"`).
+    pub fn primary_model_checkpoint(&self) -> Option<&Arc<Checkpoint>> {
+        self.checkpoint("model")
+            .or_else(|| self.checkpoint("primary"))
+            .or_else(|| self.checkpoint("transformer"))
     }
 
     /// Require a slot's TensorFS [`Checkpoint`], failing loudly if absent.
@@ -330,36 +305,6 @@ impl WeightSlots {
                     && k.rsplit('.').next().unwrap_or(k.as_str()) == leaf
             })
             .and_then(|(_, v)| v.checkpoint.as_ref().map(|ck| (ck, v.component.as_deref())))
-    }
-}
-
-/// Open the live loader under the host-provided quantization policy.
-pub fn open_component_loader(
-    engine: &Arc<strassen::Engine>,
-    checkpoint: &Arc<Checkpoint>,
-    component: &str,
-    policy: strassen::adapter::QuantPolicy,
-) -> Result<WeightLoader> {
-    if checkpoint.header().component(component).is_none() {
-        return Err(ModelError::Weights(format!(
-            "missing checkpoint component `{component}`"
-        )));
-    }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    {
-        Ok(WeightLoader::from_checkpoint_live(
-            Arc::clone(engine),
-            Arc::clone(checkpoint),
-            component,
-            policy,
-        )?)
-    }
-    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    {
-        let _ = (engine, policy);
-        Err(ModelError::Weights(
-            "live checkpoint loading requires CUDA or Metal".into(),
-        ))
     }
 }
 
@@ -550,12 +495,13 @@ pub fn serialize_component_tensors_to_safetensors(
     Ok(out)
 }
 
-/// Batch-read selected plain (`Body::Data`) tensors from `comp_name` in ONE parallel
-/// `read_targets_host` call and insert them into `store` under `slot` converted to each tensor's
-/// requested target dtype (`F32`, `F16`, or `BF16`).
+/// Batch-read selected plain (`Body::Data`) tensors from `comp_name` in bounded parallel
+/// `read_targets_host` batches and insert them into `store` under `slot` converted to each
+/// tensor's requested target dtype (`F32`, `F16`, or `BF16`).
 ///
-/// Used after `store.mount_checkpoint(slot, ck, comp_name)` to align small 1D norms/biases or
-/// boundary tensors without bulk host-side weight conversion.
+/// Bounding each batch by both tensor count (`<= 64`, avoiding `EMFILE` on multi-chunk checkpoints
+/// under default `ulimit -n = 1024`) and raw byte budget (`<= 256 MiB`, avoiding multi-GiB
+/// duplicate host RAM spikes when aligning large BF16/F16 components) keeps mount fast and safe.
 pub fn align_checkpoint_tensors_on_store(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
@@ -563,15 +509,14 @@ pub fn align_checkpoint_tensors_on_store(
     comp_name: &str,
     target_dtype: impl Fn(&tensorfs::format::Tensor) -> Option<tensorfs::format::Dtype>,
 ) -> strassen::Result<usize> {
+    const MAX_BATCH_TENSORS: usize = 64;
+    const MAX_BATCH_BYTES: usize = 256 * 1024 * 1024;
+
     let comp = ck
         .component(comp_name)
         .map_err(|e| strassen::Error::Weights(e.to_string()))?;
-    let mut batch: Vec<(
-        &tensorfs::format::Tensor,
-        tensorfs::format::Dtype,
-        tensorfs::format::Location,
-        Vec<u8>,
-    )> = Vec::new();
+    let mut selected: Vec<(&tensorfs::format::Tensor, tensorfs::format::Dtype, tensorfs::format::Location, usize)> =
+        Vec::new();
     for meta in &comp.tensors {
         let tensorfs::format::Body::Data(loc) = meta.body else {
             continue;
@@ -582,29 +527,148 @@ pub fn align_checkpoint_tensors_on_store(
         let byte_len = usize::try_from(loc.length).map_err(|_| {
             strassen::Error::Weights(format!("tensor {} byte len overflow", meta.key))
         })?;
-        batch.push((meta, desired_tfs, loc, vec![0u8; byte_len]));
+        selected.push((meta, desired_tfs, loc, byte_len));
     }
-    if batch.is_empty() {
+    if selected.is_empty() {
         return Ok(0);
     }
-    let mut targets: Vec<(&tensorfs::format::Location, &mut [u8])> = batch
-        .iter_mut()
-        .map(|(_, _, loc, buf)| (&*loc, buf.as_mut_slice()))
-        .collect();
-    ck.read_targets_host(&mut targets).map_err(|e| {
-        strassen::Error::Weights(format!("batch read {comp_name} aligned tensors: {e}"))
-    })?;
-    for (meta, desired_tfs, _, raw) in &batch {
-        let (shape, vals) =
-            crate::adapters::decode_checkpoint_tensor_f32(&meta.key, &meta.dtype, &meta.shape, raw)?;
-        match desired_tfs {
-            tensorfs::format::Dtype::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
-            tensorfs::format::Dtype::F16 => store.insert_f16(slot, &meta.key, shape, &vals),
-            _ => store.insert_bf16(slot, &meta.key, shape, &vals),
+
+    let total = selected.len();
+    let mut idx = 0usize;
+    while idx < total {
+        let mut batch: Vec<(
+            &tensorfs::format::Tensor,
+            tensorfs::format::Dtype,
+            tensorfs::format::Location,
+            Vec<u8>,
+        )> = Vec::new();
+        let mut batch_bytes = 0usize;
+        while idx < total {
+            let (meta, ref desired_tfs, loc, byte_len) = selected[idx];
+            if !batch.is_empty()
+                && (batch.len() >= MAX_BATCH_TENSORS
+                    || batch_bytes.saturating_add(byte_len) > MAX_BATCH_BYTES)
+            {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(byte_len);
+            batch.push((meta, desired_tfs.clone(), loc, vec![0u8; byte_len]));
+            idx += 1;
         }
-        .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+        let mut targets: Vec<(&tensorfs::format::Location, &mut [u8])> = batch
+            .iter_mut()
+            .map(|(_, _, loc, buf)| (&*loc, buf.as_mut_slice()))
+            .collect();
+        ck.read_targets_host(&mut targets).map_err(|e| {
+            strassen::Error::Weights(format!("batch read {comp_name} aligned tensors: {e}"))
+        })?;
+        for (meta, desired_tfs, _, raw) in &batch {
+            let (shape, vals) = crate::adapters::decode_checkpoint_tensor_f32(
+                &meta.key,
+                &meta.dtype,
+                &meta.shape,
+                raw,
+            )?;
+            match desired_tfs {
+                tensorfs::format::Dtype::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
+                tensorfs::format::Dtype::F16 => store.insert_f16(slot, &meta.key, shape, &vals),
+                _ => store.insert_bf16(slot, &meta.key, shape, &vals),
+            }
+            .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+        }
     }
-    Ok(batch.len())
+    Ok(total)
+}
+
+/// Mount a TensorFS checkpoint component into `store` under `slot`, stripping an optional
+/// `key_prefix`, applying `key_filter`, and converting only dtype-mismatched float weights
+/// (`F32`/`BF16`/`F16`) to each spec's requested target dtype (`DType::Bf16` or `DType::F32`).
+pub fn mount_typed_checkpoint_component<F>(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+    key_prefix: &str,
+    key_filter: F,
+    specs: &[(String, Vec<usize>, strassen::prelude::DType)],
+) -> strassen::Result<()>
+where
+    F: Fn(&str) -> bool + Send + Sync + 'static,
+{
+    use strassen::author::{AuthorError, CheckpointMount, decode_f32_slice, encode_f32_slice};
+    use strassen::exec::WeightEncoding;
+    use strassen::prelude::DType;
+    use tensorfs::format::Dtype as CozyDtype;
+
+    let map_author = |err: AuthorError| match err {
+        AuthorError::Cancelled => strassen::Error::Cancelled,
+        AuthorError::Strassen(e) => e,
+        other => strassen::Error::Runtime(other.to_string()),
+    };
+    let comp = checkpoint.header().component(component).ok_or_else(|| {
+        strassen::Error::Weights(format!("checkpoint missing component {component:?}"))
+    })?;
+
+    let mut mount =
+        CheckpointMount::new(slot, Arc::clone(&checkpoint), component).with_key_filter(key_filter);
+    if !key_prefix.is_empty() {
+        let owned_prefix = key_prefix.to_owned();
+        mount = mount.with_key_map(move |k| k.strip_prefix(&owned_prefix).map(str::to_owned));
+    }
+    store.mount(mount).map_err(map_author)?;
+
+    let mut src_tensors: BTreeMap<&str, (&str, &CozyDtype)> = BTreeMap::new();
+    for t in &comp.tensors {
+        let bare = if key_prefix.is_empty() {
+            t.key.as_str()
+        } else {
+            t.key.strip_prefix(key_prefix).unwrap_or(t.key.as_str())
+        };
+        src_tensors.insert(bare, (t.key.as_str(), &t.dtype));
+    }
+
+    for (key, shape, dst_dt) in specs {
+        let target_enc = match dst_dt {
+            DType::Bf16 => WeightEncoding::Bf16,
+            DType::F32 => WeightEncoding::F32,
+            DType::I64 | DType::I32 | DType::I8 | DType::U8 => continue,
+            other => {
+                return Err(strassen::Error::Config(format!(
+                    "unsupported target weight dtype for {key}: {other}"
+                )));
+            }
+        };
+        let &(full_key, src_dt) = src_tensors.get(key.as_str()).ok_or_else(|| {
+            strassen::Error::Weights(format!(
+                "checkpoint component {component:?} missing required weight {key:?}"
+            ))
+        })?;
+        if matches!(
+            (src_dt, dst_dt),
+            (CozyDtype::BF16, DType::Bf16) | (CozyDtype::F32, DType::F32)
+        ) {
+            continue;
+        }
+        let raw = checkpoint.read(component, full_key).map_err(|e| {
+            strassen::Error::Weights(format!("read weight {component}:{full_key}: {e}"))
+        })?;
+        let src_strassen = match src_dt {
+            CozyDtype::F32 => DType::F32,
+            CozyDtype::BF16 => DType::Bf16,
+            CozyDtype::F16 => DType::Fp16,
+            other => {
+                return Err(strassen::Error::Config(format!(
+                    "unsupported weight dtype conversion for {full_key}: {other:?} -> {dst_dt}"
+                )));
+            }
+        };
+        let vals = decode_f32_slice(&raw, src_strassen).map_err(map_author)?;
+        let converted = encode_f32_slice(&vals, *dst_dt).map_err(map_author)?;
+        store
+            .insert_bytes(slot, key.clone(), shape.clone(), target_enc, converted)
+            .map_err(map_author)?;
+    }
+    Ok(())
 }
 
 /// Default maximum number of host-backed encoded latents retained by [`HostLatentMemo`].

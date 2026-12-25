@@ -173,28 +173,6 @@ __global__ void layer_scale_residual_kernel(
 
 extern "C" {
 
-STRASSEN_EXPORT int attention_head_gate_bf16(
-    void* attn_out,
-    const void* gate_logits,
-    int64_t tokens,
-    int heads,
-    int head_dim,
-    cudaStream_t stream) {
-    if (tokens <= 0 || heads <= 0 || head_dim <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total = tokens * static_cast<int64_t>(heads) * head_dim;
-    constexpr int kThreads = 256;
-    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    attention_head_gate_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
-        static_cast<__nv_bfloat16*>(attn_out),
-        static_cast<const __nv_bfloat16*>(gate_logits),
-        tokens,
-        heads,
-        head_dim);
-    return static_cast<int>(cudaGetLastError());
-}
-
 STRASSEN_EXPORT int attention_head_gate_f16(
     void* attn_out,
     const void* gate_logits,

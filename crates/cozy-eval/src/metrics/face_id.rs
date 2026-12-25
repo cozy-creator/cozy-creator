@@ -1,7 +1,7 @@
 //! Native Rust **Identity Preservation Scorer** directly reusing `face-detailer` and `face-swap`.
 //!
 //! Full native pipeline (zero Python / ONNX Runtime):
-//! 1. Face detection via [`face_detailer::FaceDetector`] (e.g. [`face_detailer::YuNetDetector`]).
+//! 1. Face detection via [`face_detailer::FaceDetector`] (e.g. [`face_detailer::YuNet`]).
 //! 2. Closed-form FP64 5-point Umeyama similarity alignment to canonical `112x112` ArcFace space
 //!    via [`face_swap::warp_face_align`] and [`face_swap::AlignTemplate::ArcFace112`].
 //! 3. Identity embedding extraction via [`face_detailer::FaceEmbedder`] (e.g.
@@ -17,19 +17,19 @@ use std::sync::Arc;
 
 use face_detailer::{
     DetectedFace, FaceDetailerError, FaceDetector, FaceEmbedder, MatcherConfig, YuNet, YuNetConfig,
-    YuNetDetector, cosine_similarity, match_faces_with_embeddings,
+    cosine_similarity, match_faces_with_embeddings,
 };
 use face_swap::{
     AlignTemplate, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, FaceSwapError, warp_face_align,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strassen::DType;
 use strassen::engine::Engine;
 use strassen::shape::DimVec;
-use strassen::weights::WeightLoader;
+use strassen::DType;
 use strassen_media::{CropRegion, RgbImage, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 
+use crate::metrics::vit::{cast_float_tensors, weight_store};
 use crate::{EvalError, Result};
 
 /// Canonical aligned crop resolution for ArcFace identity scoring.
@@ -648,24 +648,15 @@ impl FaceEmbedder for PreAlignedArcFaceEmbedder {
 }
 
 /// Concrete type alias for the production native Strassen YuNet + ArcFace identity scorer.
-pub type NativeFaceIdScorer = FaceIdScorer<YuNetDetector, PreAlignedArcFaceEmbedder>;
+pub type NativeFaceIdScorer = FaceIdScorer<YuNet, PreAlignedArcFaceEmbedder>;
 
 impl NativeFaceIdScorer {
-    /// Load both YuNet (`face-detailer`) and ArcFace (`face-swap`) directly from Strassen
-    /// [`WeightLoader`] instances on the shared `engine`.
-    pub fn from_strassen_weights(
-        yunet_wl: &WeightLoader,
-        yunet_cfg: YuNetConfig,
-        arcface_wl: &WeightLoader,
-        arcface_cfg: ArcFaceConfig,
-        engine: Arc<Engine>,
-    ) -> Result<Self> {
-        let align_size = arcface_cfg.input_size;
-        let yunet = YuNet::from_loader(yunet_wl, yunet_cfg)?;
-        let arcface = ArcFaceResNet::from_loader(arcface_wl, arcface_cfg)?;
-        let detector = YuNetDetector::new(yunet, engine.clone());
+    /// Score with a loaded YuNet detector and ArcFace encoder.
+    pub fn from_models(yunet: YuNet, arcface: ArcFaceResNet, engine: Arc<Engine>) -> Self {
+        let align_size = arcface.config.input_size;
+        let detector = yunet.on_engine(Arc::clone(&engine));
         let embedder = PreAlignedArcFaceEmbedder(ArcFaceEmbedder::new(arcface, engine));
-        Ok(Self::new(detector, embedder).with_align_size(align_size))
+        Self::new(detector, embedder).with_align_size(align_size)
     }
 
     /// Load YuNet and ArcFace directly from `.safetensors` files on `engine`, automatically
@@ -677,25 +668,27 @@ impl NativeFaceIdScorer {
         arcface_path: &Path,
         engine: Arc<Engine>,
     ) -> Result<Self> {
-        let yunet_map = strip_known_prefix(
+        let mut yunet_map = strip_known_prefix(
             parse_safetensors_file(yunet_path, Some("yunet."))?,
             "backbone.model0.conv1.weight",
             &["face_detector.", "model."],
         );
         let yunet_cfg = infer_yunet_config(&yunet_map);
-        let yunet_wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), yunet_map)
+        cast_float_tensors(&mut yunet_map, DType::F32)?;
+        let yunet = YuNet::from_store(Arc::clone(&engine), weight_store(yunet_map)?, yunet_cfg)
             .map_err(|e| EvalError::Metric(format!("failed to load YuNet weights: {e}")))?;
 
-        let arcface_map = strip_known_prefix(
+        let mut arcface_map = strip_known_prefix(
             parse_safetensors_file(arcface_path, Some("arcface."))?,
             "conv1.weight",
             &["face_embedder.", "model."],
         );
         let arcface_cfg = infer_arcface_config(&arcface_map);
-        let arcface_wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), arcface_map)
+        cast_float_tensors(&mut arcface_map, DType::F32)?;
+        let arcface = ArcFaceResNet::from_store(Arc::clone(&engine), weight_store(arcface_map)?, arcface_cfg)
             .map_err(|e| EvalError::Metric(format!("failed to load ArcFace weights: {e}")))?;
 
-        Self::from_strassen_weights(&yunet_wl, yunet_cfg, &arcface_wl, arcface_cfg, engine)
+        Ok(Self::from_models(yunet, arcface, engine))
     }
 }
 
@@ -753,7 +746,7 @@ pub fn discover_face_id_weights(dir: &Path) -> Result<(PathBuf, PathBuf)> {
 
 pub(crate) type TensorMap = BTreeMap<String, (Vec<u8>, DimVec, DType)>;
 
-/// Pure-Rust `.safetensors` parser producing a Strassen [`WeightLoader`] host tensor map
+/// Pure-Rust `.safetensors` parser producing a host tensor map
 /// with the default 512 MiB file size cap (for lightweight detectors/embedders like YuNet/ArcFace).
 fn parse_safetensors_file(path: &Path, optional_prefix: Option<&str>) -> Result<TensorMap> {
     const MAX_SAFETENSORS_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -1144,7 +1137,7 @@ fn infer_arcface_config(map: &TensorMap) -> ArcFaceConfig {
 mod config_inference_tests {
     use super::*;
 
-    fn map_from_manifest(manifest: &strassen::manifest::WeightManifest) -> TensorMap {
+    fn map_from_manifest(manifest: &strassen::WeightManifest) -> TensorMap {
         let mut map = TensorMap::new();
         for entry in &manifest.weights {
             map.insert(entry.key.clone(), (Vec::new(), entry.shape.clone(), entry.dtype));
