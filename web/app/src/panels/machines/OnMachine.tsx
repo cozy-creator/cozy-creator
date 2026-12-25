@@ -7,7 +7,7 @@ import { useReloadHold } from "../../app/reload"
 import { useTo } from "../../app/Shell"
 import { ApiError } from "../../api/client"
 import type { Agreed, RunQuote } from "../../api/calcifer"
-import { Failure, useAsk, useSignedIn } from "../common"
+import { Failure, useAsk, useCanRent } from "../common"
 import { usd } from "../format"
 import { isHubUnavailable, lost } from "./order"
 import { cardAt, counted, fewest, GpuCount, NewOptions, offered, QuoteNotes } from "./quote"
@@ -46,7 +46,7 @@ export function OnMachine<Body extends object, Answer>({
   const { client, status } = useConnection()
   const to = useTo()
   const { data: list } = useQuery(machinesQuery(client))
-  const signedIn = useSignedIn() && !list?.signed_out?.length
+  const signedIn = useCanRent()
   const { data: skus } = useQuery({ ...rentalSkusQuery(client), enabled: signedIn })
   const machines = list?.machines.filter((machine) => machine.state === "ready" || machine.state === "booting" || (machine.kind === "local" && machine.state === "stopped")) ?? []
 
