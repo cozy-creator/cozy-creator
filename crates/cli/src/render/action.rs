@@ -368,6 +368,7 @@ mod tests {
             n: 1,
             seeds: vec![],
             pickup: None,
+            video_span: None,
             rewriter: None,
             no_enhance: false,
             verify_plan: false,

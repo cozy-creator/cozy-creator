@@ -7714,7 +7714,7 @@ impl Walk {
         let interval = pending.take.as_ref().and_then(|t| t.video_span.as_deref());
         if let Some(span) = interval {
             if pending.stopped || run.cancel_requested {
-                return Err(Error::new(Kind::Validation, "video_span", "The interval render was canceled before assembly."));
+                return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled before assembly."));
             }
             let draft = version.fields.as_ref().and_then(|fields| fields.get(format::VIDEO_TIMELINE))
                 .ok_or_else(|| Error::new(Kind::Validation, "video_span", "Missing frozen source timeline."))?;
