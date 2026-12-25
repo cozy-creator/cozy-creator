@@ -1,6 +1,6 @@
 # Video takes, tabs, quick picture steps, a LoRA, the browser's tab: by real mouse and keyboard, PAGE is which page.
 from lib import *
-tag = os.environ["PAGE"] + os.environ.get("AGAIN", ""); h = Home(); film = W/"projects/film"; small = W/"projects/small"; roi = (60, 200, 1270, 870)
+PLAIN = os.environ.get("ALL") == "plain"; tag = os.environ["PAGE"] + os.environ.get("AGAIN", ""); h = Home(); film = W/"projects/film"; small = W/"projects/small"; roi = (60, 200, 1270, 870)
 SHA = "document.querySelector('.buffered-image')?.dataset.displayedSha"; RES = "document.querySelector('.buffered-image')?.dataset.displayedResolution"; V = "document.querySelector('.focus-viewport video')"; FAILS = []
 def check(what, ok, *more):
     print("CHECK", "ok  " if ok else "FAIL", tag, what, *more, flush=True)
@@ -67,7 +67,7 @@ with sync_playwright() as pw:
         seen = "(v) => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => v }); Object.defineProperty(document, 'hidden', { configurable: true, get: () => v === 'hidden' }); document.dispatchEvent(new Event('visibilitychange')); window.__m.inputs.push(['click', performance.timeOrigin + performance.now()]) }"
         for i in range(2):
             g.js(seen, "hidden"); g.wait(1500)
-            if not i: g.shot(f"{tag}-hidden"); check("the encrypted project is covered while the tab is away", g.js("() => !document.querySelector('.canvas-root')?.offsetParent"))
+            if not i: g.shot(f"{tag}-hidden"); check("only an encrypted project is covered while the tab is away", g.js("() => !document.querySelector('.canvas-root')?.offsetParent") != PLAIN)
             g.do(f"{tag}: back to the browser's tab {i+1}", lambda: g.js(seen, "visible"), "document.querySelector('.canvas-root').offsetParent !== null", after=1500, kind="click", quiet=True)
         g.shot(f"{tag}-seen-again")
         g.p.set_viewport_size(dict(width=1300, height=800)); g.wait(1200); g.shot(f"{tag}-smaller"); g.p.set_viewport_size(dict(width=1600, height=1000)); g.wait(1200)
@@ -84,5 +84,5 @@ with sync_playwright() as pw:
         o = h.cozy("vault", "unlock", "--passphrase-file", W/"film.pass", cwd=film); print("unlock", o.returncode); g.wait(6000); again = [r for r in g.reqs[n:] if "/thumbs/" in r["u"] and r.get("status") == 200]; print("pictures asked for after the unlock", len(again)); check("unlocked, its pictures are asked for again: none was kept through the lock", len(again) > 20 or tag.startswith("base"), len(again)); g.shot(f"{tag}-unlocked")
     g.open(small); g.wait(2500); g.p.keyboard.press("f"); g.wait(1200); g.casting(); part(videos); part(lora)
     g.open(film); g.wait(2500); g.p.keyboard.press("f"); g.wait(2500); g.casting()
-    for f in (pictures, tabs, assets, away, locked): part(f)
+    for f in (pictures, tabs, assets, away, *(() if PLAIN else (locked,))): part(f)
     bad = [(r["u"][:90], r["status"]) for r in g.reqs if r.get("status", 0) >= 500]; print("5xx", bad); print("console", g.bad[:12]); print("FAILS", tag, len(FAILS), FAILS, flush=True); g.close()
