@@ -372,6 +372,9 @@ mod tests {
     #[test]
     fn an_earlier_file_that_cannot_be_read_stays_and_stops_nothing() {
         use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root reads every file");
+        }
         let area = tempfile::tempdir().unwrap();
         let journal = area.path().join("journal");
         fs::create_dir(&journal).unwrap();
