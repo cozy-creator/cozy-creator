@@ -159,7 +159,9 @@ function faceNow(seen: Seen): Face {
   const { view, run, machine, on, installing, installingOn, waits, ahead, preparing } = seen
   const rented = machine?.kind === "rental" && machine.state === "booting"
   const card = machine?.rental?.accelerator || machine?.rental?.sku?.toUpperCase()
-  const where = run?.machine ? (rented && card ? `${run.machine} (renting ${card})` : run.machine) : "Choosing a machine"
+  // Its box names a run that this page hasn't read yet: nothing is known of its machine.
+  const unread = !run && !!view.asset?.making?.length
+  const where = run?.machine ? (rented && card ? `${run.machine} (renting ${card})` : run.machine) : unread ? "" : "Choosing a machine"
   const face = (phase: string, state: string, on = where, count?: string): Face => ({ phase, machine: on, state, ...(count ? { count } : {}) })
   // Waiting on its machine's install or download it says so, with nothing of how far that is: each is its machine's, shown once there,
   // where its words lead (cl-1205, cl-1218; Paul: "the 3 jobs that are like 'waiting for download...'"). Which package or models, its
@@ -169,9 +171,8 @@ function faceNow(seen: Seen): Face {
   if (seen.canceling || run?.cancel_requested) return face("canceling", "Canceling…")
   if (run?.status === "failed") return face("failed", `Failed: ${run.reason?.message ?? "the run failed"}`)
   if (waits && !on) return prepared(`Waiting for <${waits}>`, preparing)
+  if (unread) return face("queued", "")
   if (!run) {
-    // It has a run, which this page hasn't read yet: nothing is known of its machine.
-    if (view.asset?.making?.length) return face("queued", "", "")
     // None of its machines has room on its disk for its models (cl-1175): it waits, nothing of them downloaded.
     if (view.ui.noRoom) return face("queued", "Needs", "Waiting for disk space", `${view.ui.noRoom.short} more`)
     // Its machines lack a GPU or memory for it (cl-1279, cl-1585): it waits for a machine that can run it.

@@ -379,6 +379,8 @@ export function reconcileRenderFromSnapshot(
     prevAsset?: Asset
     prevRun?: Run
     latestRun?: Run
+    /** The first of `asset.making`, once it's read. */
+    makingRun?: Run
   },
 ): {
   render: RenderOverlay
@@ -442,6 +444,9 @@ export function reconcileRenderFromSnapshot(
       const keepCancelingRun = Boolean(canceling && asset.standing === "making" && opts.prevRun && !settled(opts.prevRun))
       nextRun = latestArriving ? opts.latestRun : keepCancelingRun ? opts.prevRun : undefined
       updateRun = nextRun !== opts.prevRun
+    } else if (opts.prevRun && !asset.making.includes(opts.prevRun.number)) {
+      nextRun = opts.makingRun
+      updateRun = true
     }
     if (latest && newest && newest !== prevLatest?.number && opts.prevAsset) {
       slid = newest
