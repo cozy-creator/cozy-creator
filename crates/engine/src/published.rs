@@ -972,10 +972,6 @@ impl Publisher {
                 },
             }
         };
-        // What stands in for a read the machine's stop cut (`forward`, `stays`) isn't kept in a plan.
-        if self.machine.ended().is_cancelled() {
-            return Err(canceled());
-        }
         let reasons = forward.into_iter().chain(answer.reasons).collect();
         Ok(Named { release: answer.release, lane: answer.lane, tree: Some(answer.checkpoint), header: Some(answer.header), reasons, ..named })
     }
@@ -2184,6 +2180,10 @@ impl Publisher {
             })).collect();
             each.into_iter().map(|slot| slot.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
+        // No plan is made of reads its stop may have cut: a slot would be left out, or an older answer stand in (`forward`, `stays`).
+        if job.ends(&self.machine).is_cancelled() {
+            return Err(canceled());
+        }
         for (slot, bound) in slots.iter().zip(bound) {
             match bound {
                 Ok((grant, said, needs, imported)) => {
@@ -3332,7 +3332,7 @@ fn apply_adapters(
         };
         // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
         let strength = if adapter.strength.is_empty() {
-            match carded.zip(source).map(|(model, source)| release_strength(source, &model, publisher.machine.ended())).transpose()? {
+            match carded.zip(source).map(|(model, source)| release_strength(source, &model, publisher.machine.ended())) {
                 Some(Ok(strength)) => strength.unwrap_or(1.0),
                 Some(Err(why)) => {
                     unread.push(format!("{name}: its release's strength wasn't read ({why}), so it ran at 1"));
@@ -3386,24 +3386,23 @@ fn apply_adapters(
 /// A LoRA's recommended strength, as its Hub card says (none: unread, or none set), kept 10 minutes: its owner can change it.
 /// A pull records no card (`held_models::Pulled`: model, release, lane, tree), so this is the one read of it. Ok(None): the card names
 /// none. A failed read is kept the same 10 minutes (Err: why), so a run in them asks the Hub once and its notes say why it ran at 1;
-/// one `stop` ended is no answer.
-fn release_strength(source: &hub::Source, model: &str, stop: &Stop) -> Result<Result<Option<f64>, String>, Failure> {
+/// one `stop` ended isn't.
+fn release_strength(source: &hub::Source, model: &str, stop: &Stop) -> Result<Option<f64>, String> {
     type Read = (Instant, Result<Option<f64>, String>);
     static READ: std::sync::LazyLock<Mutex<HashMap<String, Read>>> = std::sync::LazyLock::new(Default::default);
     let key = format!("{} {model}", source.origin);
     if let Some((_, strength)) = READ.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < Duration::from_secs(600)) {
-        return Ok(strength.clone());
+        return strength.clone();
     }
     let read = (|| {
         let (org, name) = model.split_once('/').ok_or_else(|| format!("{model} names no org"))?;
         let card = hub::Catalog::new(source, stop).map_err(|e| e.0)?.model(org, name).map_err(|e| e.to_string())?;
         Ok(card.model.strength.filter(|strength| strength.is_finite()))
     })();
-    if stop.is_cancelled() {
-        return Err(canceled());
+    if !stop.is_cancelled() {
+        READ.lock().unwrap().insert(key, (Instant::now(), read.clone()));
     }
-    READ.lock().unwrap().insert(key, (Instant::now(), read.clone()));
-    Ok(read)
+    read
 }
 
 /// A catalog read the Hub answered 404 to is the thing named absent there; any other failure
@@ -4912,28 +4911,6 @@ mod tests {
             };
             assert_eq!(slot_choice(&slots[0], &[selected]).unwrap().model, "local/chosen");
             assert!(unneeded_slots(&doc, "generate", &json!({})).contains("aux"));
-        }
-    }
-
-    /// A read its stop cut is answered by a stand-in: the release named instead of its newest fix, an answer held from before.
-    #[test]
-    fn a_stopping_machine_resolves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::storage::open(&dir.path().join("store")).unwrap();
-        let service = Service::open(&dir.path().join("engine"), &dir.path().join("gens"), 1, store.clone()).unwrap();
-        let source = hub::Source { origin: "http://127.0.0.1:9".into(), ca_der: None, capability: None };
-        let object = || ObjectRef { sha256: "a".repeat(64), length: 1 };
-        for (stopping, resolved) in [(false, Ok(())), (true, Err(CANCELED))] {
-            let machine = Machine::new(store.clone(), None).unwrap();
-            if stopping {
-                machine.end();
-            }
-            let ask = |_: &Named, hardware: &Hardware| Ok(Answer {
-                release: "0.1.0".into(), lane: "bf16".into(), checkpoint: object(), header: object(), reasons: vec![], hardware: hardware.clone(),
-            });
-            let named = Named { model: "author/model".into(), ..Default::default() };
-            let answer = Publisher::new(machine).resolve_by(&service, &source, named, &Hardware::default(), 0, false, &ask);
-            assert_eq!(answer.map(drop).map_err(|(code, _)| code), resolved);
         }
     }
 

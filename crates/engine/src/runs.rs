@@ -810,7 +810,8 @@ impl Runs {
     /// (`published::predicted`), each at once, in its package's order. Another package's function (`<distribution>/<function>`,
     /// cl-1123) resolves as its child run will: in the App of `callees`, its environment's, that holds it, with the choices addressed
     /// to its slots and its own default lane (`child_spec`). A called function that doesn't resolve is left out, said; its own is the
-    /// run's refusal. `own`: its own function's plan, when its preparation made one (cl-1281: one with slots that calls others).
+    /// run's refusal, and so is a stop. `own`: its own function's plan, when its preparation made one (cl-1281: one with slots that
+    /// calls others).
     #[allow(clippy::too_many_arguments)]
     fn needs(
         &self, id: &str, installation: &Installation, hub: Option<hub::Source>, asker: &Asker,
@@ -843,7 +844,7 @@ impl Runs {
         for (function, read) in functions.into_iter().zip(each) {
             match read {
                 Ok(plan) => plans.extend(plan.map(|plan| (function.split_once('/').map(|(distribution, _)| distribution), plan))),
-                Err(error) if function == entrypoint => return Err(error),
+                Err(error) if function == entrypoint || error.code == crate::published::CANCELED => return Err(error),
                 Err(error) => match crate::private_io::current().is_none() {
                     true => tracing::warn!("run {id}: {function}'s weights aren't fetched ahead: {}", error.message),
                     false => tracing::warn!("private run {id}: model prefetch is unavailable"),
@@ -1114,6 +1115,7 @@ impl Runs {
         let thread = std::thread::Builder::new().name(format!("prepare-{run}"));
         thread.spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(spec.local_private.clone(), || {
             let stoppable = this.service.engine.stoppable(&run);
+            let removes = spec.remove;
             // A panic (a thread the container's task cap refused) ends the run FAILED: no
             // preparation outlives the thread that would end it.
             let prepared = std::panic::AssertUnwindSafe(|| this.prepare(&actor, &run, spec, &stoppable));
@@ -1124,8 +1126,9 @@ impl Runs {
             });
             let ended = match outcome {
                 Ok(None) => Ok(()),
+                // What the machine's stop may have cut short counts for nothing. A removal reads no Hub, and removes nothing a second time.
+                _ if stoppable.interrupted() && !removes => Ok(()),
                 Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
-                Err(_) if stoppable.interrupted() => Ok(()),
                 Err(Refused { code, message, .. }) => {
                     let origin = if code.starts_with("invalid")
                         || code.ends_with("_absent")
@@ -3615,6 +3618,98 @@ mod model_need_tests {
         let _ = prepare(&next, spec(&next)); // its plan is made; this Hub has nothing more for it
         let read = strengths(&next);
         assert!(!read.is_empty() && read.iter().all(|strength| *strength == 0.5), "{read:?}");
+    }
+
+    /// Once a preparation is stopped, its reads may have been cut, so no plan is made of them.
+    #[test]
+    fn a_stopped_preparation_makes_no_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+        let run = read::lease_tests::accept_claimed(&runs, "actor", "canceled", 0, "", 0).id;
+        let stoppable = runs.service.engine.stoppable(&run);
+        stoppable.stop.cancel();
+        let answer = runs.prepare("actor", &run, asked_of("generate", json!({}), &models, (true, "")), &stoppable);
+        assert_eq!(answer.map(drop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
+        assert!(runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap().is_empty());
+        assert!(prepared(&runs, "generate", json!({}), &models).is_ok());
+    }
+
+    /// In a process of its own: a process declares its local origins once.
+    #[test]
+    fn what_a_stop_cuts_short_is_not_written_down() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::model_need_tests::cut_short", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by what_a_stop_cuts_short_is_not_written_down"]
+    #[test]
+    fn cut_short() {
+        use std::{io::Read as _, time::{Duration, Instant}};
+        let dir = tempfile::tempdir().unwrap();
+        // Its Hub never answers.
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", hub.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let (ask, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || for socket in hub.incoming() {
+            let (mut socket, ask) = (socket.unwrap(), ask.clone());
+            std::thread::spawn(move || {
+                while let Ok(1..) = socket.read(&mut [0; 4096]) {
+                    let _ = ask.send(());
+                }
+            });
+        });
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [
+            {"name": "make", "models": [{"path": "make.models.first", "class": "Model"}], "calls": [{"package": "acme/two", "function": "draw"}]},
+            {"name": "draw", "internal": true, "models": [{"path": "draw.models.second", "class": "Model", "default": "author/second@0.1.0"}]},
+        ]});
+        let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime")));
+        crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
+        let engine = runs.service.engine.clone();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        engine.bind_installation(Installation {
+            actor: "actor".into(), alias: "two".into(), generation, package: "acme/two".into(), release: "0.1.0".into(), interface, ..Default::default()
+        }).unwrap();
+        let submit = |id: &str, source, function: &str, remove| {
+            let hub = Some(hub::Source::new(&origin, None, None).unwrap());
+            let spec = Spec { source, hub, remove, ..asked_of(function, json!({}), &[local_choice("first", "base", &[])], (true, "")) };
+            runs.submit("actor", id, spec).map_err(|refused| refused.message).unwrap().id
+        };
+        let two = || Source::Installation("two".into());
+        // The run once its preparation's thread is done.
+        let prepared = |run: &str| {
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let record = engine.get(run).unwrap();
+                if record.state.terminal() || (record.progress.is_some() && !engine.is_preparing(run)) {
+                    return engine.get(run).unwrap().state;
+                }
+                assert!(Instant::now() < until, "run {run} still prepares");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // `make`'s own model is here, and the Hub is asked for that of the function it calls.
+        let cut = ["warm", "cozy:prepare:guess"].map(|id| {
+            let run = submit(id, two(), "make", false);
+            asked.recv_timeout(Duration::from_secs(30)).expect("the Hub is asked");
+            run
+        });
+        runs.stop_preparing();
+        for run in cut {
+            assert_eq!(prepared(&run), crate::journal::State::Queued);
+        }
+        assert_eq!(engine.function_reads().unwrap(), [], "what a guess read is only part of what its function reads");
+        // One whose work was done as the machine stopped is done again at the next start; a removal, which would find nothing, isn't.
+        assert_eq!(prepared(&submit("install", Source::Models, "", false)), crate::journal::State::Queued);
+        assert_eq!(prepared(&submit("remove", two(), "", true)), crate::journal::State::Completed);
     }
 
     /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.
