@@ -17,14 +17,12 @@ path = "src/main.rs"
 
 [features]
 default = []
-cuda = ["strassen/cuda", "face-detailer/cuda", "face-swap/cuda"]
+cuda = ["strassen/cuda"]
 
 [dependencies]
 api = { workspace = true, features = ["hub"] }
 base64.workspace = true
 clap.workspace = true
-face-detailer = { path = "../models/face-detailer" }
-face-swap = { path = "../models/face-swap" }
 hex.workspace = true
 jiff.workspace = true
 platform = { workspace = true, features = ["seams-core"] }
