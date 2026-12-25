@@ -189,7 +189,7 @@ waiting() {
     local built line=
     built=$(published) || built=
     if [[ -z $built ]] || ! { git merge-base --is-ancestor HEAD "$built" || git diff --quiet "$built" HEAD -- "${sources[@]}" web; }; then
-        line="follow: GitHub has no finished build of $(git rev-parse --short HEAD) yet; this stays $("$installed" --version)"
+        line="follow: GitHub has no finished build of $(git rev-parse --short HEAD) yet; this stays $("$installed" --version 2> /dev/null || echo "the cozy that is installed")"
     fi
     [[ -z $line || $line == "$waited" ]] || say "$line"
     waited=$line
@@ -201,7 +201,7 @@ if [[ ${1:-} == --follow ]]; then
         # Edits are watchexec's to compile.
         if mine=$(edits) && [[ -z $mine ]]; then
             "$root/scripts/dev-local.sh" --update || true
-            waiting
+            waiting || true
         fi
         sleep "${COZY_DEV_FOLLOW_EVERY_S:-60}"
     done
@@ -226,28 +226,38 @@ trap 'rm -f "$staged"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Whether GitHub's build of commit $1 is to replace the installed cozy ($have): it is another build, it wasn't refused before, and it
-# isn't from before the installed one's commit (the next build holds that commit too).
+# The second name of the build last taken from GitHub: while it's the installed file's too, GitHub's build is what's installed. Its version
+# doesn't say so: a build compiled here can say the same one, and may hold edits dropped since.
+github="$install_dir/.cozy-github"
+# Whether GitHub's build of commit $1 is to replace the installed cozy, which is from commit $at: it wasn't refused before, and it isn't
+# from before that commit (the next build holds it too). One of the same code replaces a build compiled here.
 refused="$CARGO_TARGET_DIR/refused-build"
 wanted() {
-    local at
     [[ ! -s $refused || $1 != "$(cat "$refused")"* ]] || return 1
-    [[ $have != *-rc.* || $1 != "${have##*+g}"* ]] || return 1
-    at=$(git rev-parse -q --verify "${have##*+g}^{commit}") || return 0
-    [[ $1 == "$at" ]] || ! git merge-base --is-ancestor "$1" "$at" 2> /dev/null
+    git merge-base --is-ancestor "$1" "$at" 2> /dev/null || return 0
+    [[ ! $installed -ef $github ]] && git diff --quiet "$1" "$at" -- "${sources[@]}" web
 }
 # Puts GitHub's newest build of the RC at $staged, its commit in $taken: the installed cozy fetches it and checks its signature,
-# checksum and version. $staged stays empty when that build isn't wanted.
+# checksum and version. $staged stays empty when that build isn't wanted. False: the installed cozy can't fetch it.
 taken=
+away="$CARGO_TARGET_DIR/build-away"
 take_published() {
-    local built have code=0
+    local built have at out code=0
+    have=$("$installed" --version 2> /dev/null) || return 1
     built=$(published) || return 0
-    have=$("$installed" --version)
+    at=${have##*+g}
+    at=$(git rev-parse -q --verify "$at^{commit}") || at=${have##*+g}
     wanted "$built" || return 0
+    [[ $("$installed" update --help 2> /dev/null) == *--to* ]] || return 1
     staged=$(mktemp -u "$install_dir/.cozy-dev.XXXXXX")
-    low_prio "$installed" update --rc "$(git symbolic-ref --short HEAD | tr / -)" --to "$staged" || code=$?
+    out=$(low_prio "$installed" update --rc "$(git symbolic-ref --short HEAD | tr / -)" --to "$staged" 2>&1) || code=$?
+    # Said once for as long as it lasts: it's asked again every minute.
+    if ((code == 7)) && [[ $(cat "$away" 2> /dev/null) == "$built" ]]; then exit 7; fi
+    rm -f "$away"
+    printf '%s\n' "$out"
     # 7: GitHub or the network is away (api::error::exit_code).
     if ((code == 7)); then
+        printf '%s\n' "$built" > "$away"
         say "GitHub's build of ${built:0:8} can't be fetched now; this stays $have"
         exit 7
     elif ((code)); then
@@ -255,8 +265,8 @@ take_published() {
         say "GitHub's build of ${built:0:8} was refused (see above); this stays $have until the next one, or until $refused is removed"
         exit "$code"
     fi
-    # The tag moves a moment before the build is there: until then the last one is, which may be the installed one.
-    [[ -e $staged ]] || { staged=; return 0; }
+    # Nothing there: the installed file is that build itself, put there by hand.
+    [[ -e $staged ]] || { staged=; ln -f "$installed" "$github"; return 0; }
     taken=$("$staged" --version)
     taken=$(git rev-parse -q --verify "${taken##*+g}^{commit}" || printf '%s\n' "${taken##*+g}")
     wanted "$taken" || { rm -f "$staged"; staged=; }
@@ -305,9 +315,32 @@ exec 8>"$CARGO_TARGET_DIR/build.lock"
 flock 8
 started=$SECONDS
 mine=$(edits)
-if [[ $1 == --update && -z $mine && -x $installed ]]; then
-    take_published
-    [[ -n $staged ]] || exit 0
+# Calcifer runs another file than the installed one: a swap was cut short (this service stopped while Calcifer was busy).
+file_dev_inode() {
+    stat -L -c '%d:%i' "$1" 2>/dev/null || stat -L -f '%d:%i' "$1" 2>/dev/null
+}
+behind() {
+    local pid running
+    [[ $(systemctl --user show cozy-calcifer.service -p ActiveState --value) == active ]] || return 1
+    pid=$(systemctl --user show cozy-calcifer.service -p MainPID --value)
+    running=$(file_dev_inode "/proc/$pid/exe") && [[ $running != "$(file_dev_inode "$installed")" ]]
+}
+if [[ $1 == --update && -z $mine ]]; then
+    if take_published; then
+        [[ -n $staged ]] || behind || exit 0
+    else
+        # From before --to, or it doesn't run: a build made here takes its place. One that fails is tried again once the checkout moved.
+        failed="$CARGO_TARGET_DIR/failed-to-replace"
+        head=$(git rev-parse HEAD)
+        [[ $(cat "$failed" 2> /dev/null) != "$head" ]] || exit 1
+        flock -u 8
+        exec 8>&-
+        say "the installed cozy can't fetch GitHub's builds: compiling one that can"
+        if "$root/scripts/dev-local.sh" --once; then exit 0; fi
+        printf '%s\n' "$head" > "$failed"
+        say "that failed (see above): it's tried again once the checkout moves"
+        exit 1
+    fi
 else
     say "building local Cozy from $root${mine:+ with its edits in $(head -3 <<< "$mine" | paste -sd ' ')}"
     compile
@@ -338,10 +371,6 @@ calcifer_holder_path() {
         fi
     done
     printf '%s\n' "${candidates[0]}"
-}
-
-file_dev_inode() {
-    stat -L -c '%d:%i' "$1" 2>/dev/null || stat -L -f '%d:%i' "$1" 2>/dev/null
 }
 
 ready() {
@@ -522,7 +551,8 @@ versions() {
     say "local Cozy $what at $commit: CLI $cli · Calcifer $holder_version · $said"
 }
 
-if cmp --silent "$staged" "$installed"; then
+if [[ -n $staged ]] && cmp --silent "$staged" "$installed"; then
+    [[ -z $taken ]] || ln -f "$installed" "$github"
     if ! ready; then
         restart
         ready
@@ -544,9 +574,17 @@ steady() {
         [[ $(systemctl --user show cozy-calcifer.service -p NRestarts --value) == "$restarts" ]] || return 1
     done
 }
-rm -f "$install_dir/.cozy-previous"
-ln "$installed" "$install_dir/.cozy-previous" 2> /dev/null || cp -p "$installed" "$install_dir/.cozy-previous"
-mv -f "$staged" "$installed"
+if [[ -n $staged ]]; then
+    rm -f "$install_dir/.cozy-previous"
+    ln "$installed" "$install_dir/.cozy-previous" 2> /dev/null || cp -p "$installed" "$install_dir/.cozy-previous"
+    if [[ -n $taken ]]; then ln -f "$staged" "$github"; else rm -f "$github"; fi
+    mv -f "$staged" "$installed"
+else
+    # Another swap may have done it while this one waited for its turn.
+    behind || exit 0
+    say "Calcifer still runs the build before the installed one: restarting it once it serves nothing"
+    [[ ! $installed -ef $github ]] || taken=$("$installed" --version | sed 's/.*+g//')
+fi
 if ! { restart && ready && steady; }; then
     say "the new build didn't stay up (journalctl --user -u cozy-calcifer): back to the one before it"
     [[ -z $taken ]] || printf '%s\n' "${taken:0:8}" > "$refused"

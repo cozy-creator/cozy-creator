@@ -227,8 +227,11 @@ async fn update_rc(ctx: &Context, wanted_tag: Option<&str>, to: Option<&Path>) -
     }
     if binary.exists() {
         let from_old_index = release.index == api::prerelease::RC_SUMS_OLD;
+        // A cozy compiled here says the version of GitHub's build of its commit: only the file tells them apart.
+        let compiled_here = version == current && api::update::file_sha256_hex(&binary).is_ok_and(|sum| sum != release.sha256);
         match rc_moves(&version, &current, explicit_tag, &release.builds, from_old_index) {
             Move::Up => {}
+            Move::Stay if compiled_here => {}
             Move::Stay => {
                 if ctx.json {
                     crate::output::json(&rc_up_to_date_document(
