@@ -485,30 +485,43 @@ fn let_go(api: &Arc<Api>, vault: &TestVault) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_of_a_locked_project_gets_an_id_of_its_own() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
-    let temp = tempfile::tempdir().unwrap();
-    let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
-    let vault = open_test_vault(&api, temp.path(), "film", "one");
-    let (backup, sealed) = (plain_backup(&vault, "backup"), vault.root.with_file_name("sealed"));
-    fs::create_dir_all(sealed.join(BACKING)).unwrap();
-    fs::copy(vault.root.join(KEYBAG_FILE), sealed.join(KEYBAG_FILE)).unwrap();
-    tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked("lock", None), &mut Progress::quiet())).unwrap();
-    let store = api.calcifer.store();
-    assert!(super::super::original(store, &vault.id, &sealed).is_none());
+    for viewed in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
+        let vault = open_test_vault(&api, temp.path(), "film", "one");
+        let (backup, sealed) = (plain_backup(&vault, "backup"), vault.root.with_file_name("sealed"));
+        fs::create_dir_all(sealed.join(BACKING)).unwrap();
+        fs::copy(vault.root.join(KEYBAG_FILE), sealed.join(KEYBAG_FILE)).unwrap();
+        // Its files copied out of the open view, or a backup from before its keys.
+        if viewed {
+            crate::private_io::descriptor_for_mounted(&vault.mount.view, &vault.id, 1).unwrap();
+            fs::copy(vault.mount.view.join(api::machine::LOCAL_PRIVATE_MARKER), backup.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+        } else {
+            crate::private_io::descriptor_for_mounted(&backup, &vault.id, 1).unwrap();
+        }
+        tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked("lock", None), &mut Progress::quiet())).unwrap();
+        if !viewed {
+            let keys = Keybag::create_generation(&vault.id, 2, SecretString::from("one".to_owned())).unwrap();
+            keys.keybag.save(&vault.root.join(KEYBAG_FILE)).unwrap();
+        }
+        let store = api.calcifer.store();
+        assert!(super::super::original(store, &vault.id, &sealed).is_none());
 
-    let (id, code) = { let copy = api.projects.open(&api, &backup).unwrap(); (copy.id.clone(), store.known_project(&copy.id).unwrap().unwrap().code) };
-    assert!(id != vault.id && code != super::super::code::derived(&vault.id), "{id} {code}");
-    assert!(super::super::copy_told(&backup).unwrap().contains(vault.root.to_str().unwrap()));
-    assert_eq!(api.projects.open(&api, &backup).unwrap().id, id);
-    assert!(store.known_project(&vault.id).unwrap().is_none());
-    // The locked one is as it was, and opens.
-    assert_eq!(status(&location(&api, &vault.id).unwrap()).state, "locked");
-    let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
-    let secret = keybag.unlock(Credential::Passphrase(SecretString::from("one".to_owned()))).unwrap();
-    hold(&vault.root, &vault.mount.view, keybag, secret);
-    assert_eq!(api.projects.open(&api, &vault.root).unwrap().id, vault.id);
+        let (id, code) = { let copy = api.projects.open(&api, &backup).unwrap(); (copy.id.clone(), store.known_project(&copy.id).unwrap().unwrap().code) };
+        assert!(id != vault.id && code != super::super::code::derived(&vault.id), "{id} {code}");
+        assert!(super::super::copy_told(&backup).unwrap().contains(vault.root.to_str().unwrap()));
+        assert_eq!(api.projects.open(&api, &backup).unwrap().id, id);
+        assert!(store.known_project(&vault.id).unwrap().is_none());
+        // The locked one is as it was, and opens.
+        assert_eq!(status(&location(&api, &vault.id).unwrap()).state, "locked");
+        let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
+        let secret = keybag.unlock(Credential::Passphrase(SecretString::from("one".to_owned()))).unwrap();
+        hold(&vault.root, &vault.mount.view, keybag, secret);
+        assert_eq!(api.projects.open(&api, &vault.root).unwrap().id, vault.id);
+    }
 }
 
-/// Of two encrypted folders with one id, the one that's decrypted keeps it: it's no copy of the other.
+/// Of two encrypted folders with one id, the one that's decrypted keeps it, also where it's moved to: it's no copy of the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_decrypted_project_keeps_its_id() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
@@ -526,7 +539,17 @@ async fn a_decrypted_project_keeps_its_id() {
 
     fs::remove_dir_all(&vault.root).unwrap();
     fs::rename(&plain, &vault.root).unwrap();
-    assert_eq!(api.projects.open(&api, &vault.root).unwrap().id, vault.id);
+    crate::private_io::descriptor_for_mounted(&vault.root, &vault.id, 1).unwrap();
+    let opened = |at: &FsPath| { let project = api.projects.open(&api, at).unwrap(); (project.id.clone(), project.code.clone()) };
+    let before = opened(&vault.root);
+    assert_eq!(before.0, vault.id);
+    let_go(&api, &vault);
+    let moved = vault.root.with_file_name("moved");
+    fs::rename(&vault.root, &moved).unwrap();
+    super::super::indexed(&api).unwrap();
+    assert!(store.known_project(&vault.id).unwrap().is_none());
+    assert_eq!(opened(&moved), before);
+    assert_eq!(super::super::copy_told(&moved), None);
 }
 
 /// What an unlock opened goes again if it fails: nothing mounted, no keys. One that was open before stays so.
@@ -559,6 +582,92 @@ async fn a_failed_unlock_leaves_the_project_locked() {
             let refused = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked("unlock", Some(passphrase)), &mut Progress::quiet())).err().unwrap();
             assert_eq!((refused.code.as_str(), refused.message.contains(backup.to_str().unwrap()), status(&vault.root).state.as_str()), ("vault_project_copy", true, "locked"), "{}", refused.message);
         }
+    }
+}
+
+/// A run that still writes into the project holds up its closing after an unlock that failed. Nothing reads it from then on, and it locks as
+/// the run ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_unlock_locks_the_project_once_its_run_has_written() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    clocks_off(&vault.root);
+    let (run, _number, driving) = insert_active_here_run(&api, &vault);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    let owner = super::super::RunOwner::of(&project, &api.calcifer);
+    drop(project);
+    mark_closing(&mut held(&vault.root).unwrap().lock().unwrap());
+    // What this unlock is to finish can't be: the project's database isn't there.
+    change_left(&vault.root, None);
+    let (db, aside) = (vault.mount.view.join(db::DB), temp.path().join("aside.db"));
+    fs::rename(&db, &aside).unwrap();
+    let failed = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked("unlock", Some("one")), &mut Progress::quiet())).err().unwrap();
+    assert!(failed.code == "vault_identity" && failed.message.contains("isn't locked again yet: a run is still writing"), "{failed:?}");
+    assert_eq!((view(&vault.root).is_err(), held(&vault.root).map(|session| session.lock().unwrap().closing)), (true, Some(true)));
+    fs::rename(&aside, &db).unwrap();
+    let clock = tokio::task::spawn_blocking({ let (api, root) = (api.clone(), vault.root.clone()); move || lapse(&api, &root) });
+    owner.store().unwrap().settle(run.as_str(), &api::machine::Outcome { status: "succeeded".into(), ..Default::default() }, 1).unwrap();
+    drop((owner, driving));
+    clock.await.unwrap();
+    assert!(held(&vault.root).is_none() && !vault.mount.mounted.load(Ordering::Acquire));
+}
+
+/// A folder that the last storage change left and that can't go doesn't keep the project shut: it's named, with what to do.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_storage_change_left_keeps_no_project_shut() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    // An earlier build kept it; a folder in it can't be written; or it was never checked and its place beside the project gets taken.
+    for left in ["kept", "sealed", "unchecked"] {
+        let temp = tempfile::tempdir().unwrap();
+        let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
+        let vault = open_test_vault(&api, temp.path(), "film", "one");
+        clocks_off(&vault.root);
+        let saved = change_left(&vault.root, None);
+        let mut record = conversion(&vault.root).unwrap().unwrap();
+        (record.remove_source, record.verified) = (left != "kept", left != "unchecked");
+        save_conversion(&record).unwrap();
+        let sealed = saved.join("sealed");
+        fs::create_dir(&sealed).unwrap();
+        fs::write(sealed.join("file"), "").unwrap();
+        if left == "sealed" {
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o500)).unwrap();
+            // Root can write there.
+            if fs::write(sealed.join("another"), "").is_ok() { continue; }
+        }
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unlock = || tokio::task::block_in_place(|| {
+            let (root, taken) = (vault.root.clone(), taken.clone());
+            let take = move || {
+                let taken = taken.fetch_add(1, Ordering::Relaxed) + 1;
+                let name = if taken == 1 { "film-unencrypted-copy".to_owned() } else { format!("film-unencrypted-copy-{taken}") };
+                fs::create_dir_all(root.with_file_name(name).join("in it")).unwrap();
+            };
+            if left == "unchecked" { decrypt_tests::EACH.set(Some(Box::new(take))); }
+            let unlocked = operate(&api, &vault.root, &mut asked("unlock", Some("one")), &mut Progress::quiet());
+            decrypt_tests::EACH.set(None);
+            unlocked.unwrap()
+        });
+        for _ in 0..2 {
+            mark_closing(&mut held(&vault.root).unwrap().lock().unwrap());
+            let unlocked = unlock();
+            let named = |line: &String| line.contains(saved.to_str().unwrap());
+            assert!(unlocked.unfinished.as_ref().is_some_and(|said| named(said) && said.contains("delete it")), "{left}: {:?}", unlocked.unfinished);
+            let kept = unlocked.vault.kept.iter().find(|line| named(line)).unwrap();
+            assert_eq!(kept.contains("you can delete it"), left != "unchecked", "{kept}");
+            assert_eq!((unlocked.vault.state.as_str(), unlocked.vault.view.is_some(), saved.exists()), ("unlocked", true, true), "{left}");
+            assert_eq!(api.projects.open(&api, &vault.root).unwrap().id, vault.id);
+        }
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700)).unwrap();
+        // Once it's gone, the next unlock has nothing to say.
+        fs::remove_dir_all(&saved).unwrap();
+        record.verified = true;
+        save_conversion(&record).unwrap();
+        let unlocked = unlock();
+        assert_eq!((unlocked.unfinished, unlocked.vault.state.as_str(), receipt_path(&vault.root).exists()), (None, "unlocked", false), "{left}");
     }
 }
 
@@ -662,7 +771,8 @@ async fn a_project_with_an_unencrypted_copy_in_its_folder_is_not_locked() {
         tokio::task::block_in_place(|| operate(&api, root, &mut ask, &mut Progress::quiet()).and_then(|changed| once_locked(root, changed))).map(|changed| changed.vault.state)
     };
     let left = change_left(root, None);
-    assert!(view(root).is_ok() && status(root).state == "storage_update_required", "{:?}", status(root));
+    let now = status(root);
+    assert!(view(root).is_ok() && now.state == "unlocked" && now.kept.iter().any(|line| line.contains(left.to_str().unwrap())), "{now:?}");
     // Closing it, and closed.
     for _ in 0..2 {
         let refused = lock().unwrap_err();

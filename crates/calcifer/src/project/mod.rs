@@ -1167,12 +1167,12 @@ fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate
         _ => {}
     }
     // A locked project is in the index by its folder alone (cl-1598): the keybag there says its id. Of two encrypted folders with one id,
-    // each opens while the other is locked, and one that's decrypted keeps it (`plain_again`).
+    // each opens while the other is locked, and one that's decrypted keeps it, there (`plain_again`) and wherever it's moved.
     if vault::encrypted(dir) { return None; }
     let mut locked = store.project_roots().ok()?;
     locked.retain(|(row, _)| row.starts_with(LOCKED));
     if locked.iter().any(|(_, path)| here(path)) { return None; }
-    let (row, _) = locked.into_iter().find(|(_, path)| holds(path))?;
+    let (row, _) = locked.into_iter().find(|(_, path)| holds(path) && !vault::decrypted_since(dir, id, path))?;
     store.known_project(&row).ok().flatten()
 }
 

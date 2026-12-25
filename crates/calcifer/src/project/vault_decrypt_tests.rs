@@ -282,7 +282,8 @@ async fn native_plain_recovery_fixture() {
     assert_eq!(fs::read(ready.root.join("readonly.txt")).unwrap(), b"retained readonly bytes");
     assert!(fs::metadata(ready.root.join("readonly.txt")).unwrap().permissions().readonly());
     assert_eq!(fs::read(ready.root.join("retained.txt")).unwrap(), b"unchanged retained bytes");
-    assert_eq!(crate::private_io::retained_scope(&ready.root, &id).unwrap().unwrap().storage.generation, 2);
+    let noted = crate::private_io::retained_scope(&ready.root, &id).unwrap().unwrap().storage;
+    assert_eq!((noted.generation, noted.ordinary), (2, true));
 
     // A future re-encryption copies retained closure but rebuilds environments
     // whose absolute physical mount paths are no longer valid.
@@ -525,7 +526,7 @@ thread_local! {
     /// What happens before a step, after how many others.
     static BEFORE: std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
     /// What happens before each.
-    static EACH: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static EACH: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn step() -> Result<(), Error> {

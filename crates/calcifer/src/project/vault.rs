@@ -971,6 +971,13 @@ pub(crate) fn kept_in_keybag(root: &FsPath) -> Option<(String, String)> {
     })
 }
 
+/// Whether the unencrypted project `id` in `dir` was decrypted from the keys in the folder `locked`, or from later ones, so it's no backup
+/// from before them. A decryption notes its keys' generation in the folder. A copy of an open view has that view's own note.
+pub(super) fn decrypted_since(dir: &FsPath, id: &str, locked: &FsPath) -> bool {
+    let from = crate::private_io::retained_copy_storage(dir).ok().flatten().filter(|from| from.ordinary && from.project_id == id);
+    from.is_some_and(|from| Keybag::load(&locked.join(KEYBAG_FILE)).is_ok_and(|keybag| keybag.info().generation <= from.generation))
+}
+
 /// An unlocked project's public code, kept in its keybag beside its id so a compact link finds it once locked (cl-984).
 pub(crate) fn keep_code(root: &FsPath, code: &str) -> Result<(), Error> {
     let Some(session) = held(root) else { return Ok(()) };
@@ -1787,7 +1794,8 @@ fn status(root: &FsPath) -> VaultStatus {
     }
     let left = state == "locked" && !left_open(root).is_empty();
     if left { state = "locking"; }
-    if receipt_path(root).exists() && (converting(root) || state != "locking" && !(state == "locked" && all_encrypted(root))) {
+    // An open project is open, whatever its last storage change left (`kept`).
+    if receipt_path(root).exists() && (converting(root) || !matches!(state, "locking" | "unlocked") && !(state == "locked" && all_encrypted(root))) {
         state = "storage_update_required";
         view = None;
         expires = None;
@@ -3755,7 +3763,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             // contents, whose legitimate writes would change the copied hash.
             if conversion(root)?.is_some_and(|record| record.internal && record.plain.is_none()) {
                 progress.phase("finishing_storage_change");
-                finish_or_set_aside(root)?;
+                opens_all_the_same(finish_or_set_aside(root), &mut unfinished)?;
             }
             let id = project_id(root).ok_or_else(|| error("vault_identity", "the unlocked project has no verified identity"))?;
             // Open it at this root first: a moved folder is gone from the index by its old path.
@@ -3764,7 +3772,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let store = api.projects.transition_store(api, &id, transition)?;
             drop(opened);
             progress.admit_receipt(&store)?;
-            if receipt_path(root).is_file() { finish_conversion(root)?; }
+            if unfinished.is_none() && receipt_path(root).is_file() { opens_all_the_same(finish_conversion(root), &mut unfinished)?; }
             let _ = fs::remove_file(root.join(JOURNAL_CLEANUP_FILE));
             if let Some(session) = held(root) { crate::events::project_vault(session.lock().expect("vault session").keybag.project_id(), "unlocked"); }
             progress.finish_receipt(&store, "completed")?;
@@ -3819,8 +3827,22 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
     Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), unfinished, stale_copies })
 }
 
-/// After an unlock that failed for `why`: what it opened closes, its view gone and its keys with it. One that can't go yet stays closing.
+/// Cleaning up after the project's last storage change, as an unlock does: a folder that can't go doesn't keep the project shut. The
+/// answer names it.
+fn opens_all_the_same(cleaned_up: Result<(), Error>, unfinished: &mut Option<String>) -> Result<(), Error> {
+    match cleaned_up {
+        Err(why) if why.code == "vault_cleanup_pending" => {
+            *unfinished = Some(format!("The project is unlocked, but Cozy couldn't clean up after its last storage change: {}", why.message));
+            Ok(())
+        }
+        cleaned_up => cleaned_up,
+    }
+}
+
+/// After an unlock that failed for `why`: what it opened closes, its view gone and its keys with it. One that can't go yet stays closing:
+/// nothing more reads it, and it locks as what holds it ends.
 fn shut_again(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, mut why: Error) -> Error {
+    if let Some(session) = held(root) { mark_closing(&mut session.lock().expect("vault session")); }
     if let Err(left) = close(api, root, transition) && held(root).is_some() {
         why.message = format!("{} The project isn't locked again yet: {}", why.message, left.message);
     }
@@ -4461,7 +4483,7 @@ fn finish_conversion(root: &FsPath) -> Result<(), Error> {
         }
     }
     if !record.remove_source && record.saved.exists() {
-        return Err(error("vault_cleanup_pending", "an older conversion kept a separate plaintext copy; resolve that copy before completing the storage update"));
+        return Err(error("vault_cleanup_pending", format!("it kept a copy of the project from before it, at {}. Once you've seen that the project has everything it holds, delete it", record.saved.display())));
     }
     if record.remove_source && record.saved.exists() {
         // The names of unencrypted files don't outlive them here.
@@ -4470,7 +4492,7 @@ fn finish_conversion(root: &FsPath) -> Result<(), Error> {
             save_conversion(&record)?;
         }
         step()?;
-        fs::remove_dir_all(&record.saved).map_err(|e| error("vault_cleanup_pending", format!("replacement verified, but old source cleanup is pending at {}: {e}", record.saved.display())))?;
+        fs::remove_dir_all(&record.saved).map_err(|e| error("vault_cleanup_pending", format!("the folder {} couldn't be deleted: {e}. The project holds everything in it, so delete it yourself", record.saved.display())))?;
     }
     if record.internal { remove_stage(&record.staged)?; }
     clear_conversion(&record)?;
@@ -4848,7 +4870,7 @@ fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, [u64; 2]) -> K
     copies.push(copy);
     keep(root, &copies)?;
     step()?;
-    fs::rename(from, &aside).map_err(|why| error("vault_cleanup_pending", format!("couldn't move the project's earlier copy out of {}: {why}", from.display())))?;
+    fs::rename(from, &aside).map_err(|why| error("vault_cleanup_pending", format!("the project's earlier copy couldn't be moved out of {}: {why}. It may hold what the project lacks, so look in it before you delete it", from.display())))?;
     step()?;
     platform::durable::sync_dir(parent).map_err(provider)?;
     platform::durable::sync_dir(root).map_err(provider)
@@ -4957,6 +4979,8 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
         let unreadable = || work_view(root).is_ok_and(|view| super::kept_identity(&view).map(|(id, _)| id) != project_id(root));
         let then = if unreadable() {
             "The project's database can't be read, so keep this copy: it may be the only good one."
+        } else if record.verified && !record.copied && work_view(root).is_ok() {
+            "The project holds everything it does, so you can delete it."
         } else if record.verified {
             "Unlock the project and Cozy removes it. If it then says the project's database can't be read, keep the copy."
         } else {

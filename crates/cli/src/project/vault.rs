@@ -519,6 +519,7 @@ pub(crate) async fn unlock_for_open_at(ctx: &Context, directory: Option<PathBuf>
         return Err(Error::new(Kind::Conflict, "project_locked", "the project did not remain unlocked; try unlocking it again")
             .next("cozy vault unlock"));
     }
+    if let Some(unfinished) = &changed.unfinished { output::warn(unfinished); }
     Ok(())
 }
 
