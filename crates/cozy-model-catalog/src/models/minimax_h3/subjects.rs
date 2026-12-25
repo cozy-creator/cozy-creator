@@ -122,28 +122,33 @@ pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
 }
 
 /// Only sanitize model-written retention lines. Leave explicit editor instructions intact.
-pub fn render_rewrite(text: &str, definitions: &[String], faces: &[usize]) -> String {
+pub fn render_rewrite(text: &str, definitions: &[String], faces: &[usize]) -> Option<String> {
     let prompt = render(text, definitions, faces);
     if faces.is_empty() {
-        return prompt;
+        return Some(prompt);
     }
     // A rewrite can reassert full clothing retention even after its subject
     // definitions have been corrected. Protect only the affected subject lines.
     let mut retention = false;
-    prompt.lines().map(|line| {
+    let mut lines = Vec::new();
+    for line in prompt.lines() {
         let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
         if trimmed.starts_with("retention_analysis:") {
             retention = true;
         } else if ["summary:", "detailed_description:", "integrated_multimodal_description:", "overall_soundscape:", "non_diegetic_music:"].iter().any(|h| trimmed.starts_with(h)) {
             retention = false;
         }
-        if retention
-            && let Some(&i) = faces.iter().find(|&&n| trimmed.starts_with(&subject(n)))
-        {
-            return face_retention(i);
+        if retention && let Some(&i) = faces.iter().find(|&&n| trimmed.contains(&subject(n))) {
+            // Never remove or transfer a second actor's instructions on a shared line.
+            if !trimmed.starts_with(&subject(i)) || trimmed.matches("<Subject ").count() != 1 {
+                return None;
+            }
+            lines.push(face_retention(i));
+        } else {
+            lines.push(line.to_owned());
         }
-        line.to_owned()
-    }).collect::<Vec<_>>().join("\n")
+    }
+    Some(lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -175,6 +180,8 @@ mod tests {
             result,
             "subject_definitions:\n<Subject 1> approved\n<Subject 2> approved\n\nsummary:\nWave."
         );
+        let mixed = "summary:\nWave.\nretention_analysis:\n<Subject 1>: keep <Subject 2> in the red coat.";
+        assert!(render_rewrite(mixed, &["<Subject 1> approved".into()], &[1]).is_none());
         assert!(check_budget(["image"; 9]).is_ok());
         assert!(check_budget(["image"; 10]).is_err());
     }
