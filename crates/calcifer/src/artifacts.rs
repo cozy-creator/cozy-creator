@@ -313,11 +313,11 @@ fn from_store_rows(
     lease_id: Option<String>,
 ) -> Option<ResolvedArtifact> {
     let digest: Digest = item.digest.parse().ok()?;
-    let local_path = item.path.filter(|path| {
-        item.exported_rev == Some(item.rev)
-            && crate::project::vault::require_path(path).is_ok()
-            && path.is_file()
-    });
+    let local_path = item
+        .path
+        .filter(|_| item.exported_rev == Some(item.rev))
+        .and_then(|path| crate::project::vault::resolve_path(&path).ok())
+        .filter(|path| path.is_file());
     let sent_id = row.sent_id();
     Some(ResolvedArtifact {
         digest,
