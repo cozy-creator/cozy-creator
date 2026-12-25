@@ -443,7 +443,8 @@ pub(super) fn settle(log: &Log, path: &Path) -> io::Result<bool> {
         Connection::open_with_flags_and_vfs(path, OpenFlags::SQLITE_OPEN_READ_WRITE, NAME)
             .and_then(|database| {
                 database.busy_timeout(Duration::from_secs(10))?;
-                database.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()))?;
+                // Only so that it has the log's index: `again` says whether what's in the log can still be read.
+                let _ = database.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()));
                 Ok(database)
             })
             .map_err(io::Error::other)?;
