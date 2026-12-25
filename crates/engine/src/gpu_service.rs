@@ -7067,6 +7067,10 @@ impl Pool {
         Ok(())
     }
 
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     pub(crate) fn stop(&self) -> io::Result<()> {
         self.stopped.store(true, Ordering::Release);
         self.wasm_packages.cancel_all();

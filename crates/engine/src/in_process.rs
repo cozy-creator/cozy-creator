@@ -3176,7 +3176,7 @@ mod tests {
             host.shutdown();
             let _ = stopped.send(());
         });
-        assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
+        assert!(stop.recv_timeout(Duration::from_secs(30)).is_ok(), "the stop still waits for the store");
         InProcessMachine::boot_local(opts()).await.unwrap().shutdown();
     }
 
