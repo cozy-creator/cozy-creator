@@ -703,7 +703,8 @@ unsafe extern "C" fn copy(
 /// copied all the same, and the next one's flush answers for them too. The one after that says nothing of what the disk refused (`log`), so
 /// all is copied again.
 unsafe extern "C" fn sync(file: *mut ffi::sqlite3_file, how: c_int) -> c_int {
-    // SAFETY: SQLite's own call, on its own method. With a log open that is a checkpoint's, whose lock lets only it write this word.
+    // SAFETY: SQLite's own call, on its own method. With a log open that is a checkpoint's, or `settle`'s, and its lock (`COPIES`) lets
+    // nobody else write this word.
     unsafe {
         let flushed = (*(*ours(file)).own).xSync.expect("a file is flushed")(file, how);
         #[cfg(all(test, unix))]

@@ -5,8 +5,10 @@
 //! reported as saved, and a save that was shares no block with it but by its own copy (`sealed::flushed_by`).
 //!
 //! If that fails too, `sealed` refuses each save before anyone sees it, and copies nothing into the database. The next save tries again.
-//! What isn't as it was written any more, or stands behind another program's saves, isn't written again: saves are refused until all have closed the
-//! database, and the next to open it writes the whole log to a new file (`torn::anew`).
+//! What isn't as it was written any more, or stands behind another program's saves, isn't written again: saves are refused until all have
+//! closed the database, and the next to open it for writing writes the whole log to a new file (`torn::anew`).
+//!
+//! What the disk refuses of the database costs nothing, as the log has it: all of it is copied again (`sealed`).
 use super::{FileAt as _, torn::sum};
 use std::{
     collections::HashMap,
