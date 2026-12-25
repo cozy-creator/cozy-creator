@@ -2352,7 +2352,7 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
     assert!(log.records[0].output_video.is_some());
     assert!(log.records[0].output_image.is_none());
 
-    // Render video + audio scorecard and null-control markdown
+    // Render video + audio scorecard
     let frames: Vec<RgbImage> = (0..4).map(|i| moving_object_frame(64, 48, i)).collect();
     let mut vmetrics = compute_video_frame_metrics(
         &frames,
