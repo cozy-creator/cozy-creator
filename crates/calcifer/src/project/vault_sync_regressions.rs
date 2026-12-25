@@ -580,6 +580,30 @@ async fn a_replaced_copy_gets_every_computers_edits() {
     }
 }
 
+/// An older copy is put back while a sync runs, and another computer syncs to it: there are as many entries again as that sync had read when
+/// its own comes behind them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_replaced_while_a_sync_runs_gets_every_computers_edits() {
+    for step in [Step::Listed, Step::Merge] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        add_box(&f.a, "two", "first");
+        f.sync(&f.a).await;
+        edit(&f.a, |_, written| written.boxes.iter_mut().find(|held| held.name == "two").unwrap().set("prompt", serde_json::json!("A")));
+        let running = pause(&f.a, step);
+        tokio::join!(f.sync(&f.a), async {
+            running.arrived.notified().await;
+            put_back(&f, 1);
+            add_box(&f.b, "three", "B");
+            f.sync(&f.b).await;
+            running.resume.notify_one();
+        });
+        assert!(f.sync(&f.a).await.replaced);
+        names::settled(&f, &[&f.b, &f.a]).await;
+        f.verify_edits().await;
+    }
+}
+
 /// Two computers send at once, so that one's entry comes after one it hasn't read. Then the copy is lost, or put back to where that one stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_sent_behind_anothers_is_missed_too() {
