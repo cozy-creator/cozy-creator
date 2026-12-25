@@ -59,8 +59,8 @@ for by in ("mine",):
     for n in range(60): # until the log has the first page, as when a checkpoint is about to write it
         c, _ = edit(p, f"g{n}", 9000); c or saved.append(f"g{n}"); b = log.read_bytes(); step = 24 + int.from_bytes(b[8:12], "big"); ones = sum(b[at:at + 4] == b"\0\0\0\1" and b[at + 8:at + 16] == b[16:24] for at in range(32, len(b) - step, step))
         if ones: break
-    subprocess.run(["sync"]); page.close(); f = stored(p, "project.db")
-    say(f"{tag}: its log has the first page {ones} times; stored in {f}"); cut(h, p); disk.mount()
+    subprocess.run(["sync"]); f = stored(p, "project.db") # the page stays: without it the project closes, and with it its log is empty
+    say(f"{tag}: its log has the first page {ones} times; stored in {f}"); cut(h, p); page.close(); disk.mount()
     with open(f, "r+b") as raw: raw.seek(16 + 2000); x = raw.read(64); raw.seek(16 + 2000); raw.write(bytes(255 - b for b in x))
     there, w = opened(h, p, tag, tag); check(f"{tag}: it opens with all that was saved", there is not None and all(n in there for n in saved), (saved, there)); [say("  LOG", f, f.read_text(errors="replace")[-60000:]) for f in (h.dir / ".cozy").rglob("*.log*") if f.is_file()]; cut(h, p); disk.end()
 # 3. A log that the new build wrote, never closed, read by the others and by SQLite alone.
