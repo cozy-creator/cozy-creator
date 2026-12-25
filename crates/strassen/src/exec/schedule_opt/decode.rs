@@ -322,6 +322,12 @@ pub struct FusedAddRmsNormPlan {
     pub requires_bf16_norm_mirror: bool,
 }
 
+/// Whether the merged convolution still reads `raw` once it has begun to write its result: up to 32
+/// rows it takes `raw` in one piece first, F32 values straight from their place.
+pub(in crate::exec) fn reads_raw_while_writing(rows: usize, dtype: DType) -> bool {
+    rows > 32 || dtype == DType::F32
+}
+
 /// Planner-verified Pass F_SSM_CONV: `Concat(hist, raw) + Permute + Conv2d(K=4) + Permute + Silu`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FusedSsmConvPlan {
@@ -2122,7 +2128,8 @@ pub(super) fn plan_analyzed_fusions(
             let mut requires_direct_inputs: Vec<ValId> = Vec::new();
             let mut depends_on_sibling_op: Option<usize> = None;
             let mut span_ok = true;
-            for mid in op_cat..op_silu {
+            let raw_until = op_silu + usize::from(reads_raw_while_writing(seq_len, rd.dtype));
+            for mid in op_cat..raw_until {
                 if internal_ops.contains(&mid) || base.skip_ops.contains(&mid) {
                     continue;
                 }
@@ -2252,7 +2259,8 @@ pub(super) fn plan_analyzed_fusions(
                 let mut req_dir: Option<ValId> = None;
                 let mut dep_sib: Option<usize> = None;
                 let mut safe = true;
-                for mid in (cand + 1)..anchor_op {
+                let until = anchor_op + usize::from(alpha_dtype == DType::F32);
+                for mid in (cand + 1)..until {
                     if base.skip_ops.contains(&mid) || ignored_ops.contains(&mid) {
                         continue;
                     }
@@ -2532,7 +2540,8 @@ pub(super) fn plan_analyzed_fusions(
                     let mut depends_on_sibling_ops: Vec<usize> = Vec::new();
                     let mut requires_direct_inputs: Vec<ValId> = Vec::new();
                     let mut alpha_ok = true;
-                    for mid in (op_add + 1)..idx {
+                    let until = idx + usize::from(ad.dtype == DType::F32);
+                    for mid in (op_add + 1)..until {
                         if decay_internal.contains(&mid) || base.skip_ops.contains(&mid) {
                             continue;
                         }
