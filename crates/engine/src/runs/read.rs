@@ -298,7 +298,11 @@ impl Runs {
             _ => problem(error),
         })?;
         if let Some(calls) = self.service.calls() {
-            calls.end_fetches(&run);
+            // One that goes gives up the rest as it ends (`Calls::ended`).
+            match state {
+                State::Queued => calls.let_go(&run),
+                _ => calls.end_fetches(&run),
+            }
         }
         let state = if state == State::Completed { "succeeded" } else { state.name() };
         Ok(Some(v1::RunState { id: id.to_owned(), number: run.parse().unwrap_or_default(), state: state.into(), ..Default::default() }))

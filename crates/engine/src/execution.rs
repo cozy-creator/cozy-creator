@@ -1139,7 +1139,7 @@ impl Engine {
             }
             preparations.insert(key.clone(), Preparation { stop: stop.clone(), canceled: false, committed: false, interrupted, halt: None });
         }
-        if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) || self.cancels.lock().unwrap().contains_key(&key) {
+        if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) || self.canceled_unread(&key) {
             stop.cancel();
         }
         Stoppable { engine: self.clone(), key, stop }
@@ -3115,8 +3115,14 @@ impl Engine {
                 self.cancels.lock().unwrap().remove(&key);
                 return Err(refused);
             }
+            self.notify_activity();
         }
         Ok((run, state))
+    }
+
+    /// Whether run `key` was canceled while its record couldn't be read, and that isn't written yet.
+    pub(crate) fn canceled_unread(&self, key: &RunKey) -> bool {
+        self.cancels.lock().unwrap().contains_key(key)
     }
 
     /// Stops run `key`, and says nothing of it in its record. Refused as a cancel is.
@@ -3134,7 +3140,7 @@ impl Engine {
     }
 
     /// Writes the cancel that run `key`'s record couldn't take as it was asked for, if it can now. Answers the run as that left it.
-    fn write_cancel(&self, key: &RunKey) -> Option<Execution> {
+    pub(crate) fn write_cancel(&self, key: &RunKey) -> Option<Execution> {
         let actor = self.cancels.lock().unwrap().get(key).cloned()?;
         let canceled = self.cancel(&key.id, &actor).ok()?;
         self.cancels.lock().unwrap().remove(key);
@@ -3156,7 +3162,7 @@ impl Engine {
             .get(id)
             .ok()
             .is_some_and(|r| r.cancel_actor.is_some() || r.state == State::Canceled)
-            || self.cancels.lock().unwrap().contains_key(&key)
+            || self.canceled_unread(&key)
             || self.faults.lock().unwrap().contains_key(&key);
         if already_cancelled {
             stop.cancel();
@@ -4327,7 +4333,7 @@ impl Engine {
             .insert(key.clone(), cancel.clone());
         self.notify_activity();
         let record = self.get(id)?;
-        if record.cancel_actor.is_some() || self.cancels.lock().unwrap().contains_key(&key) {
+        if record.cancel_actor.is_some() || self.canceled_unread(&key) {
             let _ = cancel();
         }
         Ok(())

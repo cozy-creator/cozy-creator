@@ -2501,7 +2501,8 @@ mod tests {
         }
     }
 
-    /// cl-1650: a cancel stops a run whose project's folder is away, if it comes from who opened the project, with its proof.
+    /// cl-1650: a cancel stops a run whose project's folder is away, if it comes from who opened the project, with its proof. One that
+    /// hasn't started gives up its access and its models at once.
     #[tokio::test]
     async fn a_cancel_reaches_a_run_whose_projects_folder_is_away() {
         let dir = tempfile::tempdir().unwrap();
@@ -2531,17 +2532,21 @@ mod tests {
         let actor = tensorfs::sha256::hex(&owner.verifying_key().actor_bytes());
         let run = engine.accept_runs(&actor, vec![accepting], true).unwrap().remove(0).unwrap().0.id;
         let preparation = engine.stoppable(&run);
+        crate::calls::Calls::configure(&runs.service, runs.publisher.machine().clone(), Some(&runs)).unwrap();
+        // Its access, and the models held for it.
+        runs.contexts.lock().unwrap().insert(engine.run_key(&run), Default::default());
+        let holds = || runs.contexts.lock().unwrap().contains_key(&engine.run_key(&run));
 
         std::fs::rename(&view, dir.path().join("away")).unwrap();
         for (key, token) in [(&owner, "b".repeat(64)), (&another, marker.token.clone())] {
             assert_eq!(send(&mut app, ask(key, "POST", "runs/mine/cancel", &token)).await.status(), StatusCode::FORBIDDEN);
         }
-        assert!(!preparation.stop.is_cancelled());
+        assert!(!preparation.stop.is_cancelled() && holds());
         let answer = send(&mut app, ask(&owner, "POST", "runs/mine/cancel", &marker.token)).await;
         assert_eq!(answer.status(), StatusCode::OK);
         let canceled: v1::RunState = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap()).unwrap();
-        assert_eq!((canceled.id.as_str(), canceled.number.to_string()), ("mine", run));
-        assert!(preparation.stop.is_cancelled());
+        assert_eq!((canceled.id.as_str(), canceled.number.to_string()), ("mine", run.clone()));
+        assert!(preparation.stop.is_cancelled() && !holds());
     }
 
     /// A paired peer's run may upload what its own run made; `local/` stays its machine owner's to name and to copy.

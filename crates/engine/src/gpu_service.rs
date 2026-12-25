@@ -10503,6 +10503,8 @@ mod option_b_pool_tests {
         loads: Arc<Mutex<Vec<(PhysicalGpuId, String)>>>,
         cached: Arc<Mutex<u64>>,
         released: Arc<Mutex<Vec<(PhysicalGpuId, Vec<String>)>>>,
+        /// One for each run its worker was asked to compute.
+        scopes: Arc<Mutex<Vec<Option<executor_api::ScopeId>>>>,
         worker: std::process::Child,
     }
     #[cfg(unix)]
@@ -10560,6 +10562,7 @@ mod option_b_pool_tests {
             let worker = worker.spawn().unwrap();
             let birth = Birth::of(worker.id()).unwrap();
             let spawner = Arc::new(MockObsSpawner { cached: Default::default(), inc: Default::default(), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(gpu, birth)]))), short: Default::default(), fault: Default::default(), forgot: Default::default() });
+            let scopes = spawner.scopes.clone();
             let (answers, short, fault, forgot, loads, cached, released) = (spawner.nvml_free.clone(), spawner.short.clone(), spawner.fault.clone(), spawner.forgot.clone(), spawner.loads.clone(), spawner.cached.clone(), spawner.released.clone());
             let bin = dir.path().join("stub-runtime");
             fs::write(&bin, if rental.is_some() { "#!/bin/sh\n[ \"$2\" != --connect ] || exec sleep 600\nexit 1\n" } else { "stub" }).unwrap();
@@ -10584,7 +10587,7 @@ mod option_b_pool_tests {
             }
             pool.scheduler().short_of_ram();
             service.configure_pool(pool).unwrap();
-            Self { dir, service, answers, short, fault, forgot, loads, cached, released, worker }
+            Self { dir, service, answers, short, fault, forgot, loads, cached, released, scopes, worker }
         }
         fn asks(&self, id: &str, generation: &str) -> String {
             let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: generation.into(), gpus: 1, degree: 1, ..Default::default() };
@@ -11275,7 +11278,13 @@ mod option_b_pool_tests {
             let answer = answers.lock().unwrap();
             let storage = machine.project("project");
             let run = machine.asks_with(&storage, "private", gpus).unwrap();
-            if renders { machine.comes_to(&run, State::Running); }
+            if renders {
+                let until = Instant::now() + std::time::Duration::from_secs(10);
+                while machine.scopes.lock().unwrap().is_empty() {
+                    assert!(Instant::now() < until, "its worker was never asked");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
             let elsewhere = machine.dir.path().join("elsewhere");
             fs::rename(&storage.view_root, &elsewhere).unwrap();
             drop(answer);
@@ -11301,6 +11310,37 @@ mod option_b_pool_tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+    }
+
+    /// cl-1650: a run waits for the GPU, its project's folder goes, and it's canceled. It leaves the line at once, and is canceled in its
+    /// record once the folder is back.
+    #[cfg(unix)]
+    #[test]
+    fn a_waiting_run_canceled_without_its_folder_leaves_the_line() {
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let answers = machine.answers.clone();
+        let answer = answers.lock().unwrap();
+        let first = machine.asks("first", OneGpu::GENERATION);
+        machine.comes_to(&first, State::Running);
+        let storage = machine.project("project");
+        let run = machine.asks_in(&storage, "private").unwrap();
+        let is_in_line = |is: bool| {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while machine.service.job(&engine.run_key(&run)).is_some() != is {
+                assert!(Instant::now() < until, "in line should be {is}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        is_in_line(true);
+        let elsewhere = machine.dir.path().join("elsewhere");
+        fs::rename(&storage.view_root, &elsewhere).unwrap();
+        engine.cancel_unread("u", &storage.project_id, "private").unwrap();
+        is_in_line(false);
+        fs::rename(&elsewhere, &storage.view_root).unwrap();
+        drop(answer);
+        machine.comes_to(&first, State::Completed);
+        machine.comes_to(&run, State::Canceled);
     }
 
     #[cfg(unix)]

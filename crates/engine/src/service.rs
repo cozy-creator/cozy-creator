@@ -973,6 +973,11 @@ impl Service {
                         pool.scheduler().cancel_job(sent.job, "canceled");
                         to_remove.push(key);
                     }
+                    // Canceled without its project's folder: no model is loaded for it any more.
+                    Err(_) if !left && self.engine.canceled_unread(&key) => {
+                        pool.scheduler().cancel_job(sent.job, "canceled");
+                        to_remove.push(key);
+                    }
                     Err(_) => {}
                 }
             }
@@ -1037,6 +1042,10 @@ impl Service {
                         let why = "waiting for its project's folder, which isn't there. Check the drive it's on";
                         self.waits_for(&key, &record, why, false, &mut waiting);
                         self.engine.waiting(&record.id, Some(why.into()))?;
+                        return Ok(false);
+                    }
+                    if self.engine.write_cancel(&key).is_some() {
+                        if let Some(calls) = &calls { calls.ended(&record.id); }
                         return Ok(false);
                     }
                     let ready = match calls.as_ref().and_then(|calls| calls.source_ready(&key)) {
