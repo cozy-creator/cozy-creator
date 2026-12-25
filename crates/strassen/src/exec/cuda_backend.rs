@@ -1832,6 +1832,19 @@ impl LiveExecBackend {
         !self.retain_pinned_within_budget || self.beyond_limit(bytes) == 0
     }
 
+    /// The same after tensors that the running request doesn't keep, such as a saved chat, have made way for `bytes`. Only
+    /// a model whose experts can leave says what it keeps.
+    pub(crate) fn weights_stay_once_idle_tensors_left(&mut self, bytes: u64) -> bool {
+        let beyond = self.beyond_limit(bytes);
+        if beyond > 0 && self.retain_pinned_within_budget && !self.running.is_empty() {
+            let running = self.running.clone();
+            if let Err(error) = self.move_idle_tensors(beyond, &BTreeSet::new(), &running, &mut 0) {
+                tracing::warn!("idle tensors stay on the GPU: {error}");
+            }
+        }
+        self.weights_stay_beside(bytes)
+    }
+
     /// How much `bytes` more would be past the limit, beside the weights and tensors on the device. That much of the
     /// weights a step doesn't read leaves for it.
     fn beyond_limit(&self, bytes: u64) -> u64 {
