@@ -4,9 +4,12 @@
 //!
 //! That is done only where it is shown that nothing else is wrong: the disk has every byte of the encrypted log, every save before the
 //! first torn block is whole by its checksums, no later one is behind it, and the database is as one of the saves left it, with no part
-//! of a lost one. In every other case nothing is changed, and the error says what is wrong with which file. One case is left out: a block
-//! that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the later of two
-//! lost saves (`Log::cut`). So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
+//! of a lost one. In every other case nothing is changed, and the error says what is wrong with which file. Two cases are left out, and
+//! open as a mix that no save left (`Log::cut`):
+//! - A block that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the
+//!   later of two lost saves. So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
+//! - The disk refused a write, the next flush succeeded (cl-1631), and a checkpoint copied the save from memory: a middle that was never
+//!   written then looks as a power loss leaves it, if the pages around it are torn as well.
 use super::{FileAt as _, Mode as _, replace, sealed::Alone, space, sync_file};
 use rusqlite::ffi;
 use std::{
@@ -362,7 +365,8 @@ impl Log {
             let after_copy = std::mem::replace(&mut copied, again && !(torn_here && torn_before));
             if again {
                 most += u32::from(twice.is_none() || alone && most == 0);
-                if alone && !torn_here {
+                // Behind a torn page nothing shows that this one is its copy (`whole` asks the checksums): it may be the save's next.
+                if (alone || torn_before) && !torn_here {
                     lost.push((self.word(at), header.end));
                 }
                 continue;
@@ -425,8 +429,31 @@ impl Log {
         (at..at + 8).chain(at + PAGE_HEADER..end).all(same)
     }
 
-    /// Whether the page at `at` is of this log and whole. One that lost its end is given it back, if an older one in the log, or the one in
-    /// the database, has it: the checksum says so. A block tears as the next save is written behind the last one's end, and SQLite puts
+    /// Whether the page behind the one at `at` is the same once more, which then takes its place. Its checksum follows from the one
+    /// `before` them both only if that page was added to it twice.
+    fn has_copy(&mut self, at: usize, page: usize, before: [u32; 2]) -> bool {
+        let copy = at + PAGE_HEADER + page..at + 2 * (PAGE_HEADER + page);
+        if copy.end > self.bytes.len()
+            || self.is_torn(&copy)
+            || self.bytes[copy.start + 8..copy.start + 16] != self.bytes[16..24]
+        {
+            return false;
+        }
+        let (header, content) = self.bytes[copy.clone()].split_at(PAGE_HEADER);
+        let add = |to| sum(&self.bytes, sum(&self.bytes, to, &header[..8]), content);
+        let first = add(before);
+        if add(first) != self.words(copy.start + 16) {
+            return false;
+        }
+        self.bytes.copy_within(copy, at);
+        for (word, to) in first.into_iter().zip([at + 16, at + 20]) {
+            self.bytes[to..to + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        true
+    }
+
+    /// Whether the page at `at` is of this log and whole. One that lost a part is given it back, if its copy behind it, an older one in the
+    /// log, or the one in the database, has it: the checksum says so. A block tears as the next save is written behind the last one's end, and SQLite puts
     /// what is new in a page before what was there. So that save, which was whole, is mostly not lost.
     fn whole(
         &mut self,
@@ -436,17 +463,22 @@ impl Log {
         there: &impl Fn(u32) -> rusqlite::Result<Option<Vec<u8>>>,
     ) -> rusqlite::Result<bool> {
         let content = at + PAGE_HEADER..at + PAGE_HEADER + page;
-        if content.end > self.bytes.len()
-            || self.is_torn(&(at..content.start))
-            || self.bytes[at + 8..at + 16] != self.bytes[16..24]
-            || self.word(at) == 0
-        {
+        if content.end > self.bytes.len() {
             return Ok(false);
         }
         let before = match at {
             HEADER => 24,
             at => at - page - 8,
         };
+        if self.is_torn(&(at..content.end)) && self.has_copy(at, page, self.words(before)) {
+            return Ok(true);
+        }
+        if self.is_torn(&(at..content.start))
+            || self.bytes[at + 8..at + 16] != self.bytes[16..24]
+            || self.word(at) == 0
+        {
+            return Ok(false);
+        }
         let is = |log: &Self| {
             let bytes = &log.bytes;
             let header = sum(bytes, log.words(before), &bytes[at..at + 8]);
