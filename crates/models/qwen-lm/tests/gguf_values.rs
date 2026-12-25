@@ -349,6 +349,7 @@ fn import(store: &Store, source: &Path, tmp: &Path) -> Arc<Checkpoint> {
         converter: None,
         source_variant: None,
         trained_on: None,
+        to_run: false,
         archs: &Default::default(),
         access: &Access::default(),
         tmp,

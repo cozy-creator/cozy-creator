@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use strassen_kernels::catalog::{ARCH_SPECS, ArchSpec, SmArch};
 
+use crate::ExecLayout;
 use crate::format::{Body, Dtype, Header};
 
 enum KindMatch {
@@ -87,18 +88,6 @@ const SELECTION_ORDER: &[OrderSpec] = &[
 const SELECTION_PLAIN: &[OrderSpec] = &[
     OrderSpec { bits: None, decode: false, when: Some("bf16"), lanes: &["bf16", "fp16"] },
     OrderSpec { bits: None, decode: false, when: None, lanes: &["fp16", "bf16"] },
-];
-
-/// Canonical sorted encoding schemes published in `spec/selection.json`, grouped for readability.
-const SELECTION_SCHEME_ROWS: &[&[&str]] = &[
-    &["awq.int4", "bnb.fp4", "bnb.int8", "bnb.nf4", "comfy.asym_w4a8_int8", "comfy.w6a8_int8"],
-    &["ct.int1", "ct.int2", "ct.int3", "ct.int4", "ct.int5", "ct.int6", "ct.int7", "ct.int8"],
-    &["fp8.blockwise", "fp8.columnwise", "fp8.rowwise", "fp8.tensorwise"],
-    &["ggml.mxfp4", "ggml.nvfp4", "ggml.q1_0", "ggml.q2_0", "ggml.q2_k", "ggml.q3_k", "ggml.q4_0", "ggml.q4_1"],
-    &["ggml.q4_k", "ggml.q5_0", "ggml.q5_1", "ggml.q5_k", "ggml.q6_k", "ggml.q8_0"],
-    &["gptq.int2", "gptq.int3", "gptq.int4", "gptq.int8"],
-    &["int4.convrot", "int8.columnwise", "int8.convrot", "int8.rowwise", "int8.tensorwise"],
-    &["mxfp4", "mxfp8", "nvfp4", "svdq.nvfp4", "w4a8.convrot"],
 ];
 
 /// Parses a CUDA compute capability string (`"8.0"`, `"8.9"`, `"10.3a"`, `"sm90"`, `"sm_120"`)
@@ -241,8 +230,8 @@ fn write_cuda_feature(
     writeln!(out, "  \"{name}\": {{{}}}{sep}", parts.join(", ")).unwrap();
 }
 
-/// Deterministically emit `crates/tensorfs/spec/selection.json` from [`ARCH_SPECS`] and the
-/// canonical `KINDS` / `FAMILY_SPECS` tables so [`ARCH_SPECS`] remains the single source of truth
+/// Deterministically emit `crates/tensorfs/spec/selection.json` from [`ARCH_SPECS`], the encodings that run
+/// ([`ExecLayout::schemes`]) and the canonical `KINDS` / `FAMILY_SPECS` tables so [`ARCH_SPECS`] remains the single source of truth
 /// while TensorHub's `scripts/selection.sh` continues vendoring `spec/selection.json` byte for byte.
 pub fn render_selection_json() -> String {
     let (mma_min, mma_except) = derive_cuda_feature_from_arch_specs(|s| s.sm_code >= 80);
@@ -322,11 +311,10 @@ pub fn render_selection_json() -> String {
     emit_order_rows(&mut out, "plain", SELECTION_PLAIN);
 
     writeln!(out, " \"schemes\": [").unwrap();
-    for (idx, row) in SELECTION_SCHEME_ROWS.iter().enumerate() {
-        let comma = if idx + 1 < SELECTION_SCHEME_ROWS.len() { "," } else { "" };
-        let quoted: Vec<String> = row.iter().map(|s| format!("\"{s}\"")).collect();
-        writeln!(out, "  {}{comma}", quoted.join(", ")).unwrap();
-    }
+    let mut schemes: Vec<String> = ExecLayout::schemes().map(|scheme| format!("\"{scheme}\"")).collect();
+    schemes.sort();
+    let rows: Vec<String> = schemes.chunks(6).map(|row| format!("  {}", row.join(", "))).collect();
+    writeln!(out, "{}", rows.join(",\n")).unwrap();
     writeln!(out, " ]").unwrap();
     writeln!(out, "}}").unwrap();
     out
@@ -680,5 +668,9 @@ mod tests {
         assert_eq!(parsed["features"]["int8"]["except"], serde_json::json!(["10.3"]));
         assert_eq!(parsed["features"]["fp8"]["min"], "8.9");
         assert_eq!(parsed["features"]["fp4"]["min"], "10.0");
+        // The Hub chooses among the loaders' encodings, all of them and no other, and knows each one's width.
+        let listed: std::collections::BTreeSet<&str> = parsed["schemes"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+        assert_eq!(listed, crate::ExecLayout::schemes().collect());
+        assert!(listed.iter().all(|scheme| family(scheme).1 > 0), "{listed:?}");
     }
 }

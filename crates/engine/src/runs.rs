@@ -1657,12 +1657,17 @@ impl Runs {
             let engine = &self.service.engine;
             let waits: std::sync::Mutex<std::collections::BTreeMap<String, crate::activity::Waiting>> = std::sync::Mutex::default();
             let room = |absent| self.service.room_for(id, absent);
+            let warn = |warning: &str| {
+                if let Err(error) = engine.append_warning(id, warning) {
+                    crate::private_io::warning(engine, id, format_args!("{warning} ({error})"));
+                }
+            };
             let source = hub_access()?;
             // The Hub's grant of the run's reads, waited for as it shows: each attempt it doesn't answer (cl-1189).
             if let Some(capability) = &source.capability {
                 capability.granted(&stoppable.stop, &|said| observe(&said, 0, 0));
             }
-            let downloaded = publisher.download(&self.service, source, named, &hardware, structure, self.order(id, spec, 0), stop, &room, &|done, total| {
+            let downloaded = publisher.download(&self.service, source, named, &hardware, structure, self.order(id, spec, 0), stop, &room, &warn, &|done, total| {
                 // Every byte is here (a total this small is still only the header's): what is left is the disk's,
                 // and a slow one has held a run at 100% for over a minute with no word (tfs-143).
                 let now = if total >= 1 << 20 && done >= total { &saving } else { &stage };
@@ -1684,10 +1689,7 @@ impl Runs {
             drop(waits);
             let (named, landed) = downloaded?;
             for reason in &named.reasons {
-                let warning = format!("{}: {reason}", named.model);
-                if let Err(error) = self.service.engine.append_warning(id, &warning) {
-                    crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
-                }
+                warn(&format!("{}: {reason}", named.model));
             }
             let header = named.header().map_err(|(code, message)| refused(code, message))?.clone();
             let read = publisher.store().read(&header).map_err(|e| e.to_string())
@@ -3987,6 +3989,7 @@ mod model_need_tests {
         let (trunk, other) = (("blocks.0.to_q.weight", 8, 8), ("conv.weight", 4, 4));
         hold("base", &[("transformer", &[trunk]), ("transformer_ref", &[trunk]), ("vae", &[other]), ("audio_vae", &[other])]);
         hold("other", &[("text_encoder", &[other]), ("fl2va_turbo", &[other]), ("ref2va_turbo", &[other])]);
+        hold("single", &[("model", &[other])]);
         for (name, rank) in [("look", 2), ("grain", 4)] {
             hold(name, &[("transformer", &[("blocks.0.to_q.lora_A.weight", rank, 8), ("blocks.0.to_q.lora_B.weight", 8, rank)])]);
         }
@@ -4382,6 +4385,126 @@ mod model_need_tests {
         // A warm run of no request may be for either.
         let (plan, _) = prepared(&runs, "generate", json!({}), &models).unwrap();
         assert_eq!(composed(&plan).len(), 2);
+    }
+
+    /// H3's `generate`, on local models but for its text encoder.
+    fn with_encoder(encoder: stored::ModelChoice) -> Vec<stored::ModelChoice> {
+        let trunks = ["fl2va_segment", "ref2va_segment"].map(|child| local_choice(&format!("{child}.models.base_model"), "base", &[]));
+        [encoder, local_choice("turbo_lora", "other", &[])].into_iter().chain(trunks).collect()
+    }
+
+    /// A GGUF's only part is called `model`, whatever slot it is for. Of a model with other parts, the person says which.
+    #[test]
+    fn a_text_encoder_is_read_from_a_single_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let reads = |encoder: stored::ModelChoice| {
+            let (plan, _) = prepared(&runs, "generate", json!({}), &with_encoder(encoder))?;
+            let slot = plan.slots.into_iter().find(|slot| slot.binding.model_parameter_name == "text_encoder").unwrap();
+            Ok::<_, Refused>(slot.binding.components)
+        };
+        assert_eq!(reads(local_choice("text_encoder", "single", &[])).unwrap(), ["model"]);
+        let refused = reads(local_choice("text_encoder", "look", &[])).unwrap_err().message;
+        assert!(refused.ends_with("(it holds transformer). To use another of its parts, name it, as in local/look:transformer"), "{refused}");
+        let named = stored::ModelChoice { components: vec!["transformer".into()], ..local_choice("text_encoder", "look", &[]) };
+        assert_eq!(reads(named).unwrap(), ["transformer"]);
+    }
+
+    /// A lane of a Hub's model that can't run is refused when its header is here, before its weights. A plain download only says so.
+    #[test]
+    fn a_lane_that_cant_run_is_refused_before_its_weights_come() {
+        use tensorfs::format::{Encoding, Model, Part, Tree, Value as Param};
+        let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let hub = writer.store().clone();
+        let mut model = Model::new("acme/encoder");
+        let [(header, weights), _] = [("q3_k", 256, 110), ("q8_0", 32, 34)].map(|(lane, block, size): (&str, u64, u64)| {
+            let weights = hub.put_bytes(lane.repeat(4096).as_bytes()).unwrap();
+            let blocks = Part { role: "blocks".into(), dtype: Dtype::U8, shape: vec![2, 512 / block, size], chunk: 0, offset: 0, length: 2 * 512 / block * size };
+            let encoding = Encoding { scheme: format!("ggml.{lane}"), params: [("block_size".to_owned(), Param::Int(block.into()))].into() };
+            let tensor = Tensor { key: "layers.0.mlp.up_proj.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Encoded { encoding, parts: vec![blocks] } };
+            // The part the run uses is one that runs: it's the other one that doesn't.
+            let used = Tensor { key: "embed.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Data(Location { chunk: 0, offset: 4096, length: 2048 }) };
+            let parts = [("drafter", tensor), ("text_encoder", used)].map(|(name, tensor)| Component { name: name.into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() });
+            let header = Header::new(vec![weights.clone()], None, parts.into(), Default::default()).unwrap();
+            let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = hub.put_tree(&Tree::of(lane, header.clone(), &Default::default()).unwrap()).unwrap();
+            model.set_lane("1.0", lane, tree.clone());
+            model.add_checkpoint(tree);
+            (header, weights)
+        });
+        hub.update_ref("acme/encoder", |_| Some(model)).unwrap();
+        let source = || hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+        let chosen = |lane: &str| stored::ModelChoice { release: "1.0".into(), lane: lane.into(), model: "acme/encoder".into(), ..local_choice("text_encoder", "", &[]) };
+        let ask = |lane: &str| prepare(&runs, Spec { hub: Some(source()), ..asked_of("generate", json!({}), &with_encoder(chosen(lane)), (true, "")) });
+
+        let refused = ask("q3_k").unwrap_err();
+        assert_eq!(refused.code, "model_encoding_unsupported");
+        let says = "acme/encoder@1.0 in q3_k can't run: its drafter is stored as Q3_K, which this version of Cozy can't compute with. A model opens only when all its parts can run, also those this run doesn't use. ";
+        assert!(refused.message.starts_with(says), "{}", refused.message);
+        let store = runs.publisher.store();
+        assert!(store.holds(&header) && !store.holds(&weights));
+        ask("q8_0").unwrap();
+
+        let run = read::lease_tests::accept_claimed(&runs, "actor", "download", 1 << 20, "", 0).id;
+        let download = Spec { hub: Some(source()), ..asked_of("", json!({}), &[chosen("q3_k")], (true, "")) };
+        runs.warm_models("actor", &run, &download, &|_, _, _| {}, &runs.service.engine.stoppable(&run)).unwrap();
+        assert!(store.holds(&weights));
+        let said: String = runs.service.engine.logs(&run).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
+        assert_eq!(said.matches("acme/encoder@1.0 in q3_k can't run").count(), 1, "{said}");
+    }
+
+    /// In a process of its own: a process declares its local origins once.
+    #[test]
+    fn a_file_that_cant_run_is_refused_by_the_address_its_person_wrote() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::model_need_tests::a_file_in_q3_k", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by a_file_that_cant_run_is_refused_by_the_address_its_person_wrote"]
+    #[test]
+    fn a_file_in_q3_k() {
+        use std::io::{BufRead as _, Write as _};
+        // One tensor of 2 × 256 in ggml's type 11, Q3_K: 110 bytes a row.
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        [1u64, 0, 8].iter().for_each(|n| file.extend(n.to_le_bytes()));
+        file.extend(b"w.weight");
+        file.extend(2u32.to_le_bytes());
+        [256u64, 2].iter().for_each(|n| file.extend(n.to_le_bytes()));
+        file.extend(11u32.to_le_bytes());
+        file.extend(0u64.to_le_bytes());
+        file.resize(file.len().next_multiple_of(32) + 220, 0);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        std::thread::spawn(move || for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let asked = std::io::BufReader::new(stream.try_clone().unwrap()).lines().map_while(|line| line.ok());
+            asked.take_while(|line| !line.is_empty()).for_each(drop);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len());
+            let _ = stream.write_all(&file);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let chosen = stored::ModelChoice { source: format!("{origin}/toy.gguf?token=secret"), ..local_choice("text_encoder", "", &[]) };
+        let refused = || prepare(&runs, asked_of("generate", json!({}), &with_encoder(chosen.clone()), (true, ""))).map_err(|refused| (refused.code, refused.message)).unwrap_err();
+        let says = format!("{origin}/toy.gguf can't run: its model is stored as Q3_K, which this version of Cozy can't compute with. Take the model in another precision; of GGUF files, Q8_0, Q6_K, Q5_K and Q4_K run");
+        let made = || runs.publisher.store().refs().unwrap().iter().filter(|model| model.name.starts_with("local/source-")).count();
+        assert_eq!(refused(), ("model_encoding_unsupported", says.clone()));
+        assert_eq!(made(), 0);
+
+        // A plain download stores it as it is. A run that finds it here says the same.
+        let run = read::lease_tests::accept_claimed(&runs, "actor", "download", 1 << 20, "", 0).id;
+        runs.warm_models("actor", &run, &asked_of("", json!({}), std::slice::from_ref(&chosen), (true, "")), &|_, _, _| {}, &runs.service.engine.stoppable(&run)).unwrap();
+        assert_eq!(made(), 1);
+        assert_eq!(refused(), ("model_encoding_unsupported", says));
     }
 
     #[test]

@@ -291,6 +291,8 @@ pub struct Request<'a> {
     pub source_variant: Option<&'a str>,
     /// The component a LoRA was trained on, as its uploader says (`--trained-on`).
     pub trained_on: Option<&'a str>,
+    /// It's for a run: a part in an encoding no kernel computes with refuses it before its weights are downloaded. Else it's stored as it is.
+    pub to_run: bool,
     /// What components are, by name (`*`: the only one with weights), in place of what they are detected as.
     pub archs: &'a BTreeMap<String, String>,
     pub access: &'a Access,
@@ -1156,6 +1158,9 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         );
         imported.format.formats.push(AS_IS.to_owned());
     }
+    if req.to_run {
+        held::runnable(&held)?;
+    }
     for note in held.iter().flat_map(held::Held::notes) {
         progress(&note, 0, 0);
     }
@@ -1275,7 +1280,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         convert(&Request {
             sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None,
-            trained_on: None, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
+            trained_on: None, to_run: false, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
         }, sink)
     }
 
@@ -1291,7 +1296,7 @@ mod tests {
         ] {
             let mut sink = Collected::default();
             convert(&Request {
-                sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None, trained_on: None,
+                sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None, trained_on: None, to_run: false,
                 archs: &named.map(|arch: &str| ("*".to_owned(), arch.to_owned())).into_iter().collect(),
                 access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None,
             }, &mut sink).unwrap();
@@ -1327,7 +1332,7 @@ mod tests {
         ).unwrap();
         convert(&Request {
             sources: &[dir.path().display().to_string()], converter: None, source_variant: None,
-            trained_on: None, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
+            trained_on: None, to_run: false, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
         }, sink)
     }
 
@@ -1530,7 +1535,7 @@ mod tests {
         writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
         let store = writer.store().clone();
         let sources = [path.display().to_string()];
-        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, archs: &Default::default(),
+        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
             access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
         let (id, ancillary) = super::into_store(&store, &request, Some("native-import")).unwrap();
         assert_eq!(id, crate::format::ObjectRef::of(&header.to_cbor().unwrap()));
@@ -1557,7 +1562,7 @@ mod tests {
             (name, path, bytes)
         });
         let sources = files.each_ref().map(|(_, path, _)| path.display().to_string());
-        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, archs: &Default::default(),
+        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
             access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
         let (id, _) = super::into_store(&store, &request, None).unwrap();
         let checkpoint = store.checkpoint(&id).unwrap();
@@ -1591,7 +1596,7 @@ mod tests {
         std::fs::write(&path, &file).unwrap();
         let said = std::sync::Mutex::new(Vec::new());
         let (id, _) = super::into_store(&store, &Request {
-            sources: &[path.display().to_string()], converter: None, source_variant: None, trained_on: None, archs: &Default::default(),
+            sources: &[path.display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
             access: &Access::default(), tmp: &dir.path().join("staging"),
             progress: &|stage, _, _| said.lock().unwrap().push(stage.to_owned()), stop: None,
         }, None).unwrap();
@@ -1623,12 +1628,17 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tensorfs::fetch::declare_local([&origin]).unwrap();
+        let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let served = ranges.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines().map_while(|line| line.ok());
                 let asked: Vec<String> = lines.take_while(|line| !line.is_empty()).map(|line| line.to_ascii_lowercase()).collect();
                 let whole = "range: bytes=0-1048575".to_owned();
+                if asked.first().is_some_and(|line| line.contains("/resolve/")) {
+                    served.lock().unwrap().push(asked.iter().find(|line| line.starts_with("range:")).cloned().unwrap_or_default());
+                }
                 let (status, body) = match asked.first() {
                     Some(line) if line.contains("/revision/main") => ("200 OK", json!({"sha": "a".repeat(40)}).to_string().into_bytes()),
                     Some(line) if line.contains("/tree/") => ("200 OK", json!([{"type": "file", "path": "toy.gguf",
@@ -1641,15 +1651,23 @@ mod tests {
                 let _ = stream.write_all(&body);
             }
         });
-        let (tmp, warned) = (tempfile::tempdir().unwrap(), std::sync::atomic::AtomicBool::new(false));
-        let at = std::sync::atomic::Ordering::SeqCst;
-        let stopped = convert(&Request {
-            sources: &["hf://acme/toy/toy.gguf".into()], converter: None, source_variant: None, trained_on: None,
-            archs: &Default::default(), access: &Access { huggingface: origin, ..Access::default() }, tmp: tmp.path(),
-            progress: &|stage, _, _| if stage.contains("1 of its 1 tensors are in Q3_K") { warned.store(true, at) },
-            stop: Some(&|| warned.load(at)),
-        }, &mut Collected::default());
-        assert!(warned.load(at), "{:?}", stopped.map(|_| ()));
+        let access = Access { huggingface: origin, ..Access::default() };
+        let (warned, at) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::Ordering::SeqCst);
+        let import = |to_run| {
+            let tmp = tempfile::tempdir().unwrap();
+            convert(&Request {
+                sources: &["hf://acme/toy/toy.gguf".into()], converter: None, source_variant: None, trained_on: None, to_run,
+                archs: &Default::default(), access: &access, tmp: tmp.path(),
+                progress: &|stage, _, _| if stage.contains("1 of its 1 tensors are in Q3_K") { warned.store(true, at) },
+                stop: Some(&|| warned.load(at)),
+            }, &mut Collected::default()).map(|_| ())
+        };
+        let refused = import(true).unwrap_err();
+        assert_eq!((refused.code, refused.detail.as_str()), (Code::ENCODING_CANT_RUN, "its model is stored as Q3_K, which this version of Cozy can't compute with."));
+        assert!(!warned.load(at));
+        let stopped = import(false);
+        assert!(warned.load(at), "{stopped:?}");
+        assert_eq!(*ranges.lock().unwrap(), ["range: bytes=0-1048575"; 2]);
     }
 
     #[test]
@@ -1663,7 +1681,7 @@ mod tests {
         let import = |archs: &[(&str, &str)]| {
             let mut sink = Collected::default();
             convert(&Request {
-                sources: &[dir.path().display().to_string()], converter: None, source_variant: None, trained_on: None,
+                sources: &[dir.path().display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: false,
                 archs: &archs.iter().map(|(c, a)| ((*c).to_owned(), (*a).to_owned())).collect(),
                 access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None,
             }, &mut sink).map(|_| sink.layout.unwrap().components.iter().map(|c| c.arch.clone()).collect::<Vec<_>>())
@@ -1687,7 +1705,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_writer, store) = store(&dir.path().join("store"));
         let import = |source: std::path::PathBuf, converter| {
-            let request = Request { sources: &[source.display().to_string()], converter, source_variant: None, trained_on: None, archs: &Default::default(),
+            let request = Request { sources: &[source.display().to_string()], converter, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
                 access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
             super::into_store(&store, &request, None).unwrap().0
         };
@@ -1775,7 +1793,7 @@ mod tests {
                 sources: &sources,
                 converter: Some(AS_IS),
                 source_variant: None,
-                trained_on: None, archs: &Default::default(),
+                trained_on: None, to_run: false, archs: &Default::default(),
                 access: &access,
                 tmp: tmp.path(),
                 progress: &|_, _, _| {},
