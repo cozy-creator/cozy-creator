@@ -779,6 +779,9 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                 answer(model, req, &mut plain, prompt, &opts(DraftPolicy::Off))
             });
             let want = want.unwrap().tokens;
+            // The model says the first word of each round, and no end after it.
+            let half_right = (1..want.len()).step_by(2).map(|i| vec![want[i], 1]);
+            let half_right: Vec<_> = half_right.collect();
             for stage in [
                 "step_halfway",
                 "draft_propose",
@@ -786,10 +789,18 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                 "recurrent_rollback_oom",
                 "draft_repair",
             ] {
-                for policy in [DraftPolicy::Force(2), DraftPolicy::Auto, DraftPolicy::Off] {
+                for (policy, drafts) in [
+                    (DraftPolicy::Force(2), None),
+                    (DraftPolicy::Auto, None),
+                    (DraftPolicy::Auto, Some(&half_right)),
+                    (DraftPolicy::Off, None),
+                ] {
                     for rounds in 1..4 {
                         with_request(host, |req| {
                             let mut s = req.session("m");
+                            if let Some(drafts) = drafts {
+                                s = s.with_diagnostic_draft_rounds(drafts.clone());
+                            }
                             {
                                 let opts = opts(policy);
                                 let mut answer = req.generate(&mut s, prompt, model, &opts);
@@ -802,16 +813,35 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                                 }
                                 *fault.lock().unwrap() = None;
                                 match block_on(answer) {
-                                    Ok(got) => assert_eq!(
-                                        got.tokens,
-                                        want[..got.tokens.len()],
-                                        "{stage} {policy:?}"
-                                    ),
-                                    // `Auto` goes on without the draft head.
-                                    Err(err) => assert!(
-                                        policy != DraftPolicy::Auto || stage == "step_halfway",
-                                        "{stage}: {err}"
-                                    ),
+                                    Ok(got) => {
+                                        assert_eq!(
+                                            got.tokens,
+                                            want[..got.tokens.len()],
+                                            "{stage} {policy:?}"
+                                        );
+                                        if drafts.is_some() && stage == "recurrent_rollback_oom" {
+                                            let (drafted, kept) =
+                                                (got.usage.drafted, got.usage.accepted);
+                                            assert_eq!(
+                                                drafted,
+                                                2 * kept + 2,
+                                                "a round that had kept a draft is dropped"
+                                            );
+                                        }
+                                    }
+                                    // `Auto` goes on without the draft head. Without it, an answer
+                                    // stops when memory runs out, and half an object is refused.
+                                    Err(err) => {
+                                        let said = err.to_string();
+                                        let half = stage.ends_with("_oom")
+                                            && said.contains("it ended partway");
+                                        assert!(
+                                            (said.contains("injected") || half)
+                                                && (policy != DraftPolicy::Auto
+                                                    || stage == "step_halfway"),
+                                            "{stage} {policy:?}: {said}"
+                                        );
+                                    }
                                 }
                             }
                             if s.consumed > 0 {
