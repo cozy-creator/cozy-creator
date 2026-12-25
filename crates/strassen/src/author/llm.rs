@@ -1035,8 +1035,8 @@ impl<'g> Kv<'g> {
         }
     }
 
-    /// Room for a copy of a value written in place, from before the step and after each token, for
-    /// a step whose tokens may be taken back. `stride` is the bytes between two copies.
+    /// Room for a copy of a value written in place, from before each of the step's tokens, for a
+    /// step whose tokens may be taken back. `stride` is the bytes between two copies.
     fn copies(
         &mut self,
         layer: usize,
@@ -1377,7 +1377,7 @@ impl<'g> Kv<'g> {
             let state_bytes = batch * num_v_heads * head_dim * head_dim * DType::F32.byte_size();
             let state_in = self.declare(layer, "gdn", Keep::Latest, state_desc)?;
             let copies = TensorDesc::contiguous(
-                vec![vd.shape[1] + 1, num_v_heads, head_dim, head_dim],
+                vec![vd.shape[1], num_v_heads, head_dim, head_dim],
                 DType::F32,
             );
             let copies = self.copies(layer, "gdn", copies, state_bytes);
@@ -6304,7 +6304,7 @@ struct StepOut<'r> {
 
 /// How values of [`Keep::Latest`] get back to an earlier token of a step.
 enum Undo<'r> {
-    /// Their kernels left copies, this many bytes apart, from before the step and after each token.
+    /// Their kernels left copies, this many bytes apart, from before each of the step's tokens.
     Copies(Vec<(StateKey, usize)>),
     /// As they were before the step: the tokens that stay are read again.
     Before(State<Tensor<'r>>),
