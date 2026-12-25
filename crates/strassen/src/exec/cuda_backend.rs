@@ -9222,6 +9222,7 @@ impl ExecBackend for LiveExecBackend {
             let len = bytes.len() as u64;
             uploaded_bytes = uploaded_bytes.saturating_add(len);
             self.cpu_pinned.insert(key.clone(), bytes, len);
+            self.engine.signs().give();
             self.stats.total_device_allocations =
                 self.stats.total_device_allocations.saturating_add(1);
         }
