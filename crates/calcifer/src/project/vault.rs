@@ -875,9 +875,8 @@ fn error(code: &'static str, why: impl std::fmt::Display) -> Error { Error::new(
 fn io(e: std::io::Error) -> Error { error("vault_io", e) }
 /// A lock's `code`, `why`, for a refusal it met: said in its diagnostics with that refusal's code only, since its words may name the
 /// project (cl-984), and the operation's answer keeps only the code.
-fn refused(root: &FsPath, code: &'static str, why: &'static str) -> impl FnOnce(crate::Error) -> Error {
+fn refused(code: &'static str, why: &'static str) -> impl FnOnce(crate::Error) -> Error {
     use crate::store::StoreError;
-    let root = root.to_owned();
     move |met| {
         let met = match &met {
             crate::Error::Store(StoreError::Locked(code)) => code.clone(),
@@ -915,11 +914,11 @@ fn unusable_for_creation(e: project_mount::Error) -> Error {
         false => refused,
     }
 }
-/// A provider's create or mount failure: its cause on one line for the person, all it said in the log (cl-1049). One whose
+/// A provider's create or mount failure: its cause on one line for the person (cl-1049). One whose
 /// supervisor this cozy can't start, as an update replaced it, names the restart (cl-981).
 fn mounting(e: project_mount::Error) -> Error {
-    if let Some(detail) = e.provider_detail() {
-        tracing::warn!(error = %e, provider_said = detail, "encrypted filesystem provider failed");
+    if let project_mount::Error::Provider { .. } = &e {
+        tracing::warn!("encrypted filesystem provider: {}", e.cause());
     }
     match e {
         project_mount::Error::Platform(e @ platform::Error::Updated { .. }) => crate::cozy::updated(e),
@@ -1046,7 +1045,7 @@ pub(crate) fn encrypted_within(path: &FsPath) -> bool {
 /// Whether a log outside a project may name what's in `dir`, an existing folder or a project's landing one: only what's known to be in
 /// no encrypted project. A folder that's gone or can't be read doesn't tell.
 pub(crate) fn nameable(dir: &FsPath) -> bool {
-    let there = super::of_landing(dir).map_or_else(|| dir.is_dir(), |root| root.join(super::db::DB).is_file());
+    let there = super::of_landing(dir).map_or_else(|| dir.is_dir(), super::Folder::is_project);
     let unsealed = |at: &FsPath| at.join(KEYBAG_FILE).try_exists().is_ok_and(|sealed| !sealed) && !encrypted(at);
     there && !in_a_view(dir) && logical(dir).ancestors().all(unsealed)
 }
@@ -1363,7 +1362,7 @@ fn validate_authority(root: &FsPath, project: &super::Project) -> Result<(), Err
 }
 
 /// A wait on a project's gate by what holds that gate already: it would wait on itself, so it's refused, and said as the bug it is.
-fn self_wait(root: &FsPath, what: &str) -> Error {
+fn self_wait(what: &str) -> Error {
     tracing::error!("a project: {what} of its gate was asked by what holds that gate already, so it would wait on itself; refused (a bug)");
     Error::new(Kind::Internal, "gate_self_wait", format!("{what} of the project was asked by what holds it already"))
 }
@@ -1374,7 +1373,7 @@ enum Turn { Now(Read), Queued(Arc<tokio::sync::RwLock<()>>, tokio::sync::watch::
 fn ask(root: &FsPath, who: Holder) -> Result<Turn, Error> {
     let mut gates = gates();
     let gate = gates.entry(root.to_owned()).or_default();
-    if gate.transition == Some(who) { return Err(self_wait(root, "a read")); }
+    if gate.transition == Some(who) { return Err(self_wait("a read")); }
     let read = || Read { root: root.to_owned(), holder: who };
     // Its holder holds the project already: beside its own read, never behind a transition that waits for that read.
     if let Some(held) = gate.reads.get_mut(&who) {
@@ -1388,7 +1387,7 @@ fn ask(root: &FsPath, who: Holder) -> Result<Turn, Error> {
             Ok(Turn::Now(read()))
         }
         // Holding the project's writer, it would make the transition ahead wait on it while it waits on that transition.
-        Err(_) if super::folder::writing_here(root) => Err(self_wait(root, "a read asked holding the project's database writer")),
+        Err(_) if super::folder::writing_here(root) => Err(self_wait("a read asked holding the project's database writer")),
         Err(_) => Ok(Turn::Queued(gate.lock.clone(), gate.closing.subscribe())),
     }
 }
@@ -1469,7 +1468,7 @@ fn transition(api: &Api, root: &FsPath, closing: Closing, until: Instant) -> Res
     let lock = {
         let mut gates = gates();
         let gate = gates.entry(root.to_owned()).or_default();
-        if gate.transition == Some(who) || gate.reads.contains_key(&who) { return Err(self_wait(root, "a transition")); }
+        if gate.transition == Some(who) || gate.reads.contains_key(&who) { return Err(self_wait("a transition")); }
         gate.lock.clone()
     };
     let Some(guard) = off_the_workers(|| block_on(Some(until), lock.write_owned())) else {
@@ -2156,7 +2155,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     // A removal or a move of its folder is a delete (cl-1124): seen at once, not at the clock's next deadline.
     // Windows needs none: a removal there ends the view with its backing, and a move is refused while it serves.
     let folder = (!cfg!(windows)).then(|| platform::watch::Watcher::new("vault-folder", &[(root, platform::watch::Writes::None)], stir)
-        .inspect_err(|e| tracing::warn!("a project: its folder's removal is seen at its next deadline: {e}"))
+        .inspect_err(|e| tracing::warn!("a project: its folder's removal is seen at its next deadline: {}", e.cause()))
         .ok()).flatten();
     let serving = mounted.serving();
     let session = Session {
@@ -2396,7 +2395,7 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
                 None => {
                     let error = last_error.expect("adoption error");
                     if matches!(platform::process::Exact::open(&record.supervisor_birth), Ok(Some(_))) {
-                        crate::private_io::warn_of(&record.root, "detached vault supervisor is alive but adoption failed; preserving mount record", || error.to_string());
+                        tracing::warn!("a project: detached vault supervisor is alive but adoption failed; preserving mount record: {}", error.cause());
                         live_nonces.insert(record.mount_nonce.clone());
                     } else {
                         reap_if_dead(&record, &record_path, &mut live_nonces);
@@ -2778,13 +2777,13 @@ fn settle_unanswered(api: &Arc<Api>, root: &FsPath, transition: Option<&ProjectT
     }
     if let Some(transition) = transition {
         let store = api.projects.transition_store(api, &id, transition)?;
-        let settled = api.calcifer.cancel_unanswered_sealing(&store, "local").map_err(refused(root, "run_cancel", "the project's work could not be cancelled"))?;
+        let settled = api.calcifer.cancel_unanswered_sealing(&store, "local").map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
         return Ok(!settled.is_empty());
     }
-    if !api.calcifer.unsettled_on(&id, "local").map_err(refused(root, "run_cancel", "the project's work could not be read"))? {
+    if !api.calcifer.unsettled_on(&id, "local").map_err(refused("run_cancel", "the project's work could not be read"))? {
         return Ok(false);
     }
-    api.calcifer.cancel_unanswered_for_lock(&id, "local").map_err(refused(root, "run_cancel", "the project's work could not be cancelled"))?;
+    api.calcifer.cancel_unanswered_for_lock(&id, "local").map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
     Ok(true)
 }
 
@@ -3281,7 +3280,7 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
         // run can begin. An explicit lock (closing) has ended the project's runs its own way.
         let clocked = unanswered || held(root).is_some_and(|session| { let session = session.lock().expect("vault session"); !session.closing && expired(&session) });
         if let Some(id) = project_id(root).filter(|_| clocked)
-            && let Err(failure) = api.calcifer.end_unstarted(&id).map_err(refused(root, "run_cancel", "the project's runs not begun could not be ended"))
+            && let Err(failure) = api.calcifer.end_unstarted(&id).map_err(refused("run_cancel", "the project's runs not begun could not be ended"))
         {
             lock_failed(root, &failure);
         }
@@ -3970,7 +3969,7 @@ fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
         ended.extend(cancelled.canceled);
     }
     if let Some(id) = project_id(root).or_else(|| plain_project_id(root)) {
-        ended.extend(api.calcifer.cancel_for_lock(&id).map_err(refused(root, "run_cancel", "the project's work could not be cancelled"))?);
+        ended.extend(api.calcifer.cancel_for_lock(&id).map_err(refused("run_cancel", "the project's work could not be cancelled"))?);
     }
     Ok(ended.into_iter().collect())
 }
@@ -5181,7 +5180,7 @@ fn take_in_before_lock(api: &Api, root: &FsPath, progress: &mut Progress) {
 }
 
 fn not_in_yet(root: &FsPath, why: &Error) {
-    once(root, "taking in", &why.code, || format!("{}: what is readable beside it isn't in it yet: {}", root.display(), why.message));
+    once(root, "taking in", &why.code, || format!("a project: what is readable beside it isn't in it yet: {}", why.code));
 }
 
 fn move_in(api: &Api, root: &FsPath, view: &FsPath, from: &FsPath, copies: &mut Vec<KeptCopy>, at: usize, progress: &mut Progress) -> Result<(), Error> {

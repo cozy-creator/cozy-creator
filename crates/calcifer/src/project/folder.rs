@@ -1563,7 +1563,7 @@ impl Drop for Shared {
         if writing.is_none() && reading.is_none() && held.is_none() && journal.is_empty() {
             return;
         }
-        let (dir, owner) = (self.key.1.clone(), self.key.0.clone());
+        let owner = self.key.0.clone();
         *CLOSING.lock().unwrap_or_else(PoisonError::into_inner).entry(owner.clone()).or_default() += 1;
         std::thread::spawn(move || {
             let resident = || platform::contain::host_memory::process(std::process::id()).map_or(0, |memory| memory.rss) >> 20;

@@ -124,9 +124,8 @@ pub(super) fn mend(database: &Alone, path: &Path) -> rusqlite::Result<()> {
         .and_then(|()| sync_file(&at))
         .map_err(|why| error(ffi::SQLITE_IOERR, format!("{}: {why}", at.display())))?;
     tracing::warn!(
-        "the last save in {} was torn: at most {saves} saves are missing. The database and its log are kept as they were: {}",
-        at.display(),
-        copy.display()
+        "the last save in a {} was torn: at most {saves} saves are missing. The database and its log are kept as they were, beside it",
+        super::file_name(&at)
     );
     Ok(())
 }

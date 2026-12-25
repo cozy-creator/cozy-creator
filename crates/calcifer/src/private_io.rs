@@ -54,17 +54,25 @@ pub(crate) fn warn_of(storage: &Path, what: &str, detail: impl FnOnce() -> Strin
 
 /// Tests only (`calcifer.diagnostics`): `line`, timed, at the end of its project's own log, `.vault-calcifer/diagnostics/walk.log` under
 /// `storage`, its folder's `dir` (a plain project's folder, an encrypted one's readable view). Never Calcifer's log, where a locked
-/// project leaves nothing of itself; a locked view takes nothing, nor does an encrypted project's own folder.
+/// project leaves nothing of itself.
 pub(crate) fn diagnose(storage: &Path, line: impl FnOnce() -> String) {
     use std::io::Write as _;
-    if !crate::health::diagnostics() || crate::project::vault::require_path(storage).is_err() || crate::project::vault::encrypted(storage) {
-        return;
+    if !crate::health::diagnostics() { return; }
+    if let Some(mut log) = own_log(storage) {
+        let _ = log.write_all(format!("{:.3} {}\n", jiff::Timestamp::now(), line()).as_bytes());
     }
-    let dir = storage.join(".vault-calcifer").join("diagnostics");
-    let line = format!("{:.3} {}\n", jiff::Timestamp::now(), line());
-    let _ = fs::create_dir_all(&dir)
-        .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(dir.join("walk.log")))
-        .and_then(|mut file| file.write_all(line.as_bytes()));
+}
+
+/// The own log of the project at `storage`. A locked view has none, nor has an encrypted project's own folder, or one that's gone.
+pub(crate) fn own_log(storage: &Path) -> Option<fs::File> {
+    use crate::project::{Folder, vault};
+    if vault::require_path(storage).is_err() || vault::encrypted(storage) || !Folder::is_project(storage) { return None; }
+    let mut dir = storage.to_owned();
+    for part in [".vault-calcifer", "diagnostics"] {
+        dir.push(part);
+        let _ = fs::create_dir(&dir);
+    }
+    fs::OpenOptions::new().create(true).append(true).open(dir.join("walk.log")).ok()
 }
 
 #[derive(Clone)]

@@ -121,7 +121,7 @@ use crate::{
     placement::{self, Offer},
     plan,
 };
-use folder::{Ask, Coming, Failed, Files, Folder, Lock, Pending, Take, Target, Tried, Version};
+use folder::{Ask, Coming, Failed, Files, Lock, Pending, Take, Target, Tried, Version};
 use format::{ALL, Doc, Standing, State as Stand, Tool};
 use graph::name_key;
 pub(crate) use host::Package;
@@ -1059,7 +1059,7 @@ pub(crate) struct Landed<'a> {
 }
 
 /// What's measured of a file: a picture's or video's size, a video's rate and frames, a picture's alpha, a sound's length.
-pub(crate) use folder::{File as Facts, sent_here};
+pub(crate) use folder::{File as Facts, Folder, sent_here};
 
 /// What's measured of the picture, video or sound at `path`, as a project measures its files, with ffprobe (and ffmpeg, for a picture's
 /// alpha) from `tools`, else PATH's. None of anything else, or with no ffprobe here.

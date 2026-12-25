@@ -1768,7 +1768,7 @@ impl Calcifer {
                     run.name, stalled.machine
                 ),
             };
-            warn!(run = %id, "{}", warning.message);
+            warn!(run = %id, "no progress for {minutes}m on {}{rate}", stalled.machine);
             if let Err(e) = self.warn(&id, &warning) {
                 warn!(run = %id, "{e}");
             }

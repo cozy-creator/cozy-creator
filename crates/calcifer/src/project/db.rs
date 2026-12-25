@@ -1328,7 +1328,7 @@ pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
 pub(crate) fn checkpoint(path: &Path) {
     let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).map_err(|error| sql(path, error)));
     if let Err(error) = done {
-        tracing::warn!("a project: checkpoint: {error}");
+        tracing::warn!("a project: checkpoint: {}", error.code);
     }
 }
 

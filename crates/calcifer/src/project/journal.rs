@@ -190,7 +190,6 @@ impl Projects {
                 .collect()
         };
         for project in open {
-            let id = project.id.clone();
             let Ok(view) = vault::try_admit_work(&project) else {
                 continue;
             };

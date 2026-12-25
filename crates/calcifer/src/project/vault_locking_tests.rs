@@ -560,7 +560,8 @@ async fn a_decrypted_project_keeps_its_id() {
     assert_eq!(names(), [moved.clone(), moved]);
 }
 
-/// A log names what's known to be unencrypted. A folder that's gone or empty, as a drive's is once it's out, doesn't tell.
+/// Calcifer's log names what's known to be unencrypted. A folder that's gone or empty, as a drive's is once it's out, doesn't tell, and gets
+/// no log of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_log_names_only_what_is_known_to_be_unencrypted() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
@@ -576,6 +577,8 @@ async fn a_log_names_only_what_is_known_to_be_unencrypted() {
     };
     assert!(named(&plain) && nameable(plain.parent().unwrap()));
     assert!(!named(&vault.root) && !named(&vault.mount.view) && !named(&view), "open");
+    let logs = |storage: &FsPath| crate::private_io::own_log(storage).is_some();
+    assert!(logs(&plain) && logs(&vault.mount.view) && !logs(&vault.root));
 
     let_go(&api, &vault);
     tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked("lock", None), &mut Progress::quiet())).unwrap();
@@ -583,8 +586,10 @@ async fn a_log_names_only_what_is_known_to_be_unencrypted() {
     for gone in [&vault.root, &plain] {
         fs::remove_dir_all(gone).unwrap();
         assert!(!named(gone) && !named(&view), "removed: {}", gone.display());
+        assert!(!logs(gone) && !logs(&view) && !gone.exists(), "it stays gone: {}", gone.display());
         fs::create_dir(gone).unwrap();
-        assert!(!named(gone), "empty: {}", gone.display());
+        assert!(!named(gone) && !logs(gone), "empty: {}", gone.display());
+        assert!(fs::read_dir(gone).unwrap().next().is_none());
     }
 }
 
