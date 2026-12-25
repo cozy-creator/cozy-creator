@@ -4,7 +4,9 @@
 //!
 //! That is done only where it is shown that nothing else is wrong: the disk has every byte of the encrypted log, every save before the
 //! first torn block is whole by its checksums, no later one is behind it, and the database is as one of the saves left it, with no part
-//! of a lost one. In every other case nothing is changed, and the error says what is wrong with which file.
+//! of a lost one. In every other case nothing is changed, and the error says what is wrong with which file. One case is left out: a block
+//! that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the later of two
+//! lost saves (`Log::cut`).
 use super::{FileAt as _, Mode as _, replace, sealed::Alone, space, sync_file};
 use rusqlite::ffi;
 use std::{
@@ -301,8 +303,9 @@ impl Log {
         let torn = self.torn[0];
 
         // What follows is lost. Of a page whose header is torn, a save may have ended with it, and nothing says which page of the database
-        // it is. If the database has it and none of the others, then all that is lost up to there is this page alone, so whether it comes
-        // from the log or the database, one of the saves left it so. With two such pages the later one may be there without the first.
+        // it is. If the last checkpoint finished, and the database has it and none of the others, then all that is lost up to there is this
+        // page alone, so whether it comes from the log or the database, one of the saves left it so. With two such pages the later one may
+        // be there without the first.
         let (mut most, mut lost) = (0, pages.split_off(saved));
         // Whether all pages so far are of one save, so that the first end is its own.
         let (mut one, mut hidden) = (true, false);
