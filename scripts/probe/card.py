@@ -174,11 +174,11 @@ def beside(b):
         back = lambda: ([x.start() for x in others], time.sleep(0.5), stop(signal.SIGKILL), q.append(hold(p)))
         cut = p.run(long(), 400, 60, back, bound=30) if not p.enc else (stop(signal.SIGKILL), p.up(), q.append(hold(p)))
         if not p.enc: p.up()
-        let = []; t = time.time(); threading.Timer(12, lambda: (let.append(time.time() - t), drop(q[0][0]))).start(); r = p.run(short(), 60, bound=120); let or time.sleep(12)
+        let = []; t = time.time(); threading.Timer(12, lambda: (let.append(time.time() - t), drop(q[0][0]))).start(); r = p.run(short(), 60, bound=120 if b == "records" else 45); let or time.sleep(12)
         v = {"build": b, "kind": kind, "how": "a new run after a kill, the file held for 12 s", "other_program": q[0][1], "told": r["told"], "first_after_release_s": round(r["first"] - let[0], 1) if r["first"] and let else None, "status": r["status"], "reason": r["reason"]}; BESIDE.append(v); keep("beside", **v); say(v)
         if b == "records": check(f"{b}, {kind}: a new run after a kill waits for the file, and answers", r["status"] == "completed", v)
         if p.enc: continue
-        [x.join() for x in others]; ends = [p.settled(x["run"]) if x["run"] else ("not sent", None) for x in [cut, *more]]; v = {"build": b, "kind": kind, "how": "seven runs of the project cut by that kill", "ended": ends}; BESIDE.append(v); keep("beside", **v); say(v)
+        [x.join() for x in others]; late = time.time() + (60 if b == "records" else 20); ends = [p.settled(x["run"], max(0, late - time.time())) if x["run"] else ("not sent", None) for x in [cut, *more]]; v = {"build": b, "kind": kind, "how": "seven runs of the project cut by that kill", "ended": ends}; BESIDE.append(v); keep("beside", **v); say(v)
         if b == "records": check(f"{b}, {kind}: each run that the kill cut ends, none refused its project", all(x in ("completed", "failed", "canceled", "not sent") and "scope" not in str(why) and "private" not in str(why) for x, why in ends), v)
 def table(rows, head): return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(map(str, r)) + " |" for r in rows)])
 def told():
