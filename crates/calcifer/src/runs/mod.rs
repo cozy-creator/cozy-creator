@@ -2461,7 +2461,7 @@ pub(crate) mod tests {
                     false => (Some(REWRITTEN), Some("a cat")),
                     true => (Some("a cat"), None),
                 });
-                assert!(api.calcifer.prompt(&sent.id).unwrap().unwritten.is_none());
+                assert!(api.calcifer.prompt(&sent).unwrap().unwritten.is_none());
                 let log = serde_json::to_string(&store.events_after(&run, 0).unwrap()).unwrap();
                 assert!(log.contains(if fails { "It wrote nothing." } else { "Prompt enhanced by" }), "{log}");
                 api.down().await.unwrap();
@@ -2536,7 +2536,7 @@ pub(crate) mod tests {
                 if kept.len() == 1 {
                     let left = run_that(&api, &id, "left the rental", |row| row.id == run && row.machine.is_none()).await;
                     assert_eq!((left.state, sent_prompt(&left)), (State::Queued, "a cat".into()));
-                    assert!(api.calcifer.prompt(&run).unwrap().unwritten.is_some());
+                    assert!(api.calcifer.prompt(&left).unwrap().unwritten.is_some());
                     // Long enough for it to go there again and again, as it once did.
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     second();
@@ -2589,7 +2589,7 @@ pub(crate) mod tests {
             let retried = post(format!("{runs}/{}/retry", sent.id), serde_json::json!({})).await;
             let again = run_that(&api, &id, "is sent again", |row| retried["run"]["id"] == row.id.as_str() && row.state == crate::store::State::Accepted).await;
             assert_eq!(sent_prompt(&again), REWRITTEN);
-            assert_eq!(serde_json::json!(api.calcifer.prompt(&again.id).unwrap().asked), serde_json::json!({"typed": {"prompt": "a cat"}}));
+            assert_eq!(serde_json::json!(api.calcifer.prompt(&again).unwrap().asked), serde_json::json!({"typed": {"prompt": "a cat"}}));
             api.down().await.unwrap();
         });
     }
@@ -2608,7 +2608,7 @@ pub(crate) mod tests {
             let run = super::request(&api, "cat", ask).await.unwrap().run.id;
             let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
             assert_eq!(sent_prompt(&sent), "a cat");
-            assert_eq!(serde_json::json!(api.calcifer.prompt(&run).unwrap().asked), serde_json::json!({"rewriter": "off"}));
+            assert_eq!(serde_json::json!(api.calcifer.prompt(&sent).unwrap().asked), serde_json::json!({"rewriter": "off"}));
             api.down().await.unwrap();
         });
     }
