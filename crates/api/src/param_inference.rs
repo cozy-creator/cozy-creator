@@ -169,7 +169,7 @@ impl InferableParamSpec {
 
 /// A setting that a rewriter chose for a call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(rename = "ChosenSetting"))]
 pub struct Chosen {
     pub value: Value,
     /// The person's own words it was read from. Empty: chosen without any.
@@ -181,7 +181,7 @@ pub struct Chosen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
-pub enum By {
+pub enum ChosenBy {
     /// The person, by hand.
     Person,
     /// The rewriter, from the person's words.
@@ -197,7 +197,7 @@ pub enum By {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Setting {
     pub value: Value,
-    pub by: By,
+    pub by: ChosenBy,
 }
 
 /// A picture's size where nobody said one, and the least that a rewriter may take by itself.
@@ -291,10 +291,10 @@ pub fn settings_sent(callable: &Callable, payload: &Map<String, Value>, explicit
         .filter_map(|field| {
             let sent = payload.get(&field.name).filter(|value| !value.is_null());
             let by = match chosen.get(&field.name) {
-                Some(chosen) if chosen.said.is_empty() => By::Rewriter,
-                Some(_) => By::Words,
-                None if is_param_locked(callable, &field.name, explicit) => By::Person,
-                None => By::Default,
+                Some(chosen) if chosen.said.is_empty() => ChosenBy::Rewriter,
+                Some(_) => ChosenBy::Words,
+                None if is_param_locked(callable, &field.name, explicit) => ChosenBy::Person,
+                None => ChosenBy::Default,
             };
             let value = sent.or(field.default.as_ref().filter(|value| !value.is_null()))?.clone();
             Some((field.name.clone(), Setting { value, by }))
@@ -905,10 +905,10 @@ mod tests {
         let payload = json!({"prompt": "…", "duration_s": 15, "aspect_ratio": "16:9"});
         let sent = settings_sent(&generate, payload.as_object().unwrap(), &BTreeSet::new(), &chosen);
         let sent: Vec<_> = sent.into_iter().map(|(name, setting)| (name, setting.value, setting.by)).collect();
-        assert_eq!(sent, [("aspect_ratio".into(), json!("16:9"), By::Rewriter), ("duration_s".into(), json!(15), By::Words), ("generate_audio".into(), json!(true), By::Default), ("hear_source_audio".into(), json!(false), By::Default)]);
+        assert_eq!(sent, [("aspect_ratio".into(), json!("16:9"), ChosenBy::Rewriter), ("duration_s".into(), json!(15), ChosenBy::Words), ("generate_audio".into(), json!(true), ChosenBy::Default), ("hear_source_audio".into(), json!(false), ChosenBy::Default)]);
         let set = json!({"prompt": "…", "duration_s": 8.0});
         let sent = settings_sent(&generate, set.as_object().unwrap(), &collect_explicit_fields(set.as_object().unwrap()), &BTreeMap::new());
-        assert_eq!(sent["duration_s"], Setting { value: json!(8.0), by: By::Person });
+        assert_eq!(sent["duration_s"], Setting { value: json!(8.0), by: ChosenBy::Person });
         assert!(!sent.contains_key("aspect_ratio"), "the package takes it from the call");
     }
 
