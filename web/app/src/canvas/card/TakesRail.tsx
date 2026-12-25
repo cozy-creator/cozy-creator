@@ -11,9 +11,9 @@ import type { DraftTake } from "../draftTakes"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
-import { makingShape, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
+import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
 import type { NodeRecord } from "../state"
-import { canDraftNewTake, orderTakes, projectNodeTakes } from "../takeOrder"
+import { canDraftNewTake, projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
 import { rowsIn, took } from "../text"
 
@@ -27,13 +27,13 @@ function taken(
   version: Version & { main: NonNullable<Version["main"]> },
 ): CarriedFile {
   const description = store.valueOf(name, "description")
+  const isCharacter = Boolean(asset.fields?.character)
   return {
     sha256: version.main.sha256,
     field: version.main.field,
     name: `${asset.name}_${version.number}`,
     description: typeof description === "string" ? description : undefined,
-    from: asset.name,
-    number: version.number,
+    ...(isCharacter ? {} : { from: asset.name, number: version.number }),
     ...(asset.kind === "image" ? { copy: true } : {}),
   }
 }
@@ -126,26 +126,16 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
       return from && version?.main ? { load: { take: taken(store, name, asset, { ...version, main: version.main }) }, from } : null
     },
   })
-  const { versions, look } = takeScope(view)
+  const { look } = takeScope(view)
   const onWords = view.ui.hereWords && !(asset.timeline && !asset.pinned)
   const watch = watched(view)
   // Rendered from its words, what's being made is what's looked at.
   const shown = look ? (view.ui.characterDraft ? null : shownOf(view)) : onWords || watch ? null : shownOf(view)
   const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
   const { drafts, activeDraftId } = useDraftTakes(name)
-  const projection = projectNodeTakes(view, look ? [] : drafts, drafts.length)
-  const items = look
-    ? orderTakes({
-        waiting: projection.waiting,
-        pending: projection.pending,
-        making: projection.making,
-        versions,
-        minNumber: projection.minNumber,
-        drafts: [],
-      })
-    : projection.items
+  const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts, drafts.length)
   const canDraft = newTake !== undefined || canDraftNewTake(asset)
-  if (!projection.hasTakes || (look && !items.length)) return null
+  if (!hasTakes) return null
   const isImage = asset.kind === "image"
   const isVideo = asset.kind === "video"
   const hasMediaRail = isImage || isVideo
@@ -275,7 +265,11 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                 >
                   <TakeProgress view={view} />
                 </button>
-                <button type="button" className="take-off" aria-label="Cancel what's queued" title="Cancel what's queued" onClick={() => store.cancelRender(name)}>
+                <button type="button" className="take-off" aria-label="Cancel what's queued" title="Cancel what's queued" onClick={() => {
+                  const target = activeTakeOf(view)
+                  if (target) store.cancelTake(name, target)
+                  else store.cancelRender(name)
+                }}>
                   <Icon name="close" />
                 </button>
               </span>
@@ -397,17 +391,9 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                 ) : null}
                 {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
               </button>
-              {look ? (
-                <button type="button" className="take-off" aria-label={approved ? "Selected take" : `Use take ${version.number}`}
-                  title={approved ? "Selected take" : "Use this take for the Look"} disabled={approved}
-                  onClick={() => store.toggleApproved(name, version.number)}>
-                  <Icon name="check" />
-                </button>
-              ) : (
-                <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
-                  <Icon name="trash" />
-                </button>
-              )}
+              <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
+                <Icon name="trash" />
+              </button>
             </span>
           )
         })}

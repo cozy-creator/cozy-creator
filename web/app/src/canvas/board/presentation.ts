@@ -147,7 +147,7 @@ function shapeOf(view: NodeRecord, tools: Map<string, Tool>): string {
   const field = fieldsOf(asset, tools).find((held) => held.type === "shape")
   const value = field ? valueIn(view, field.field) : undefined
   if (typeof value === "string" && ratioOf(value)) return ratioWords(value)
-  const shown = shownOf(view)
+  const shown = shownOf(view, Boolean(asset.fields?.character))
   const asked = asset.prefixes?.find((version) => version.number === shown?.number)?.aspect_ratio
   if (asked && ratioOf(asked)) return ratioWords(asked)
   const measured = displayAspect(shown)
@@ -174,7 +174,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const { view, name } = node
   const asset = view.asset
   const tools = store.tools.get()
-  const shown = shownOf(view)
+  const shown = shownOf(view, Boolean(asset?.fields?.character))
   const placing = placingOf(view)
   const kind = view.entity?.kind ?? shown?.field ?? placing?.media ?? asset?.kind ?? "file"
   const values = valuesOf(view)

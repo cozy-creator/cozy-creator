@@ -4,10 +4,11 @@ import type { Client } from "../../api/client"
 import { isFormControl, isTextInput } from "../../ui/press"
 import type { Board } from "../board/Board"
 import { type CanvasStore, placingOf } from "../CanvasStore"
+import { importRaws } from "../character/edit"
 import { copyBoxes, ownCopy } from "../copy"
 import { isFocusedRenameShortcut } from "../focusedRename"
 import type { Placer } from "../place"
-import { shownOf, takeScope, viewedFailedVersion } from "../shown"
+import { isDraftMode, shownOf, takeScope, viewedFailedVersion } from "../shown"
 
 export interface UseCanvasShortcutsOptions {
   active: boolean
@@ -209,14 +210,21 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
       if (
         !view ||
         !asset ||
-        view.ui.hereWords ||
+        isDraftMode(view) ||
         store.chatOf(name) ||
         event.target instanceof HTMLSelectElement ||
         !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)
       ) {
         return false
       }
-      // Enter on a focused control presses it (Rename, Render, a menu's item): it never steps or edits a take (cl-1053).
+      // Arrow keys on Look tabs switch Looks; Enter on a focused control presses it (cl-1053).
+      if (
+        (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+        event.target instanceof Element &&
+        event.target.closest("[role=tab]")
+      ) {
+        return false
+      }
       if (
         event.key === "Enter" &&
         event.target instanceof Element &&
@@ -292,12 +300,16 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
       if (!own && !files.length) return
       event.preventDefault()
       const here = store.inPlace?.name
-      // On a picture with no tool, a picture is its next version.
+      const hereView = here ? store.get(here) : undefined
+      const hereChar = Boolean(hereView?.asset?.fields?.character)
+      // On a picture with no tool, a picture is its next version; on a Character, a pasted image adds a raw photo.
       const joins = here && store.joins(here) && !store.get(here)?.ui.hereWords ? here : null
       // At the pointer when it's on the canvas, else beside what was copied, as in Figma.
       const point = pointer.current ? flow.screenToWorld(pointer.current) : null
       const one = own?.length === 1 ? own[0] : null
-      if (joins && one && "file" in one && one.file.from !== joins) store.takePicture(joins, one.file)
+      if (here && hereChar && one && "file" in one && one.file.from !== here) store.takePicture(here, one.file)
+      else if (hereView && hereChar && !own && files.length) importRaws(store, hereView, files)
+      else if (joins && one && "file" in one && one.file.from !== joins) store.takePicture(joins, one.file)
       else if (own) selectOnly(placer.paste(own, point))
       else if (joins) placer.join(files, joins)
       else placer.pasteFiles(files, point ?? visibleCentre())

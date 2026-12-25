@@ -58,9 +58,21 @@
   font: 600 var(--body) / 1.4 var(--sans);
   color: var(--mute);
 }
+.character-sheet[data-active] h3 {
+  color: var(--ink);
+}
 .character-sheet > .focus-viewer {
   grid-row: 2;
   border-radius: var(--round2);
+  transition: box-shadow 120ms ease;
+}
+.character-sheet[data-active] > .focus-viewer {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ember) 45%, var(--line));
+}
+.character-main > .failed-take-panel {
+  grid-row: 2;
+  min-height: 0;
+  overflow: auto;
 }
 .character-sheet .buffered-image img {
   display: block;

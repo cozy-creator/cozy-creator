@@ -11,7 +11,7 @@ import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
 import { SlowNotice } from "../RenderTime"
 import { ContinueFrom, Segments } from "../Segments"
-import { ratioOf, shownOf, valuesOf } from "../shown"
+import { activeTakeOf, ratioOf, shownOf, valuesOf } from "../shown"
 import { isRenderAsked, type NodeRecord } from "../state"
 import { TakeDetails } from "../TakeDetails"
 import { chipWords, piecesOf, rowsIn, took } from "../text"
@@ -147,7 +147,14 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
       <div className="status bad">
         Stalled {since} on {stalled.machine}
         {stalled.usd_micros_per_hour != null && ` · ${usdPerHour(stalled.usd_micros_per_hour)}`}{" "}
-        <Act label="Cancel" onClick={() => store.cancelRender(asset.name)} />
+        <Act
+          label="Cancel"
+          onClick={() => {
+            const target = activeTakeOf(view, view.run?.number)
+            if (target) store.cancelTake(asset.name, target)
+            else store.cancelRender(asset.name)
+          }}
+        />
       </div>
     )
   }

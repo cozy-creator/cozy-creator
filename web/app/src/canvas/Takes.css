@@ -558,7 +558,7 @@
   justify-self: start;
   z-index: 6;
   padding: 0;
-  width: 22px;
+  width: 20px;
   height: 44px;
   background: var(--card);
   border: 1px solid var(--line);
@@ -566,7 +566,11 @@
   color: var(--mute);
   cursor: pointer;
 }
-.focus-card > .takes-toggle[aria-expanded=true] { margin-inline-start: -20px; }
+.focus-card > .takes-toggle[aria-expanded=true] { margin-inline-start: -11px; }
+@media (max-width: 760px) {
+  .focus-viewport .focus-card > .takes-toggle { width: 18px; }
+  .focus-card > .takes-toggle[aria-expanded=true] { margin-inline-start: -6px; }
+}
 .focus-card > .takes-toggle:hover { color: var(--ink); }
 .focus-viewport .card.focus-card:has(> .takes-toggle[aria-expanded=false]) {
   --takes-rail-w: 22px;
