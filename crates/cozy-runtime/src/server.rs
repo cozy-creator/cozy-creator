@@ -15267,7 +15267,6 @@ mod tests {
                 store: String::new(),
                 snapshot: String::new(),
                 tree: None,
-                release: String::new(),
                 package: "acme/custom".into(),
                 model: String::new(),
                 view: None,

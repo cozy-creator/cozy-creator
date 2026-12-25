@@ -124,6 +124,8 @@ export interface CardViewModel {
   readonly isWatching: boolean
   readonly plays: boolean
   readonly canCrop: boolean
+  /** The take shown is a crop not saved yet: it can be cropped again once it is. */
+  readonly savingCrop: boolean
   readonly isCropping: boolean
   readonly editMode: boolean
   readonly fitted: boolean
@@ -198,7 +200,8 @@ export function resolveInspectedVersion(view: NodeRecord | undefined, cropping: 
   if (!view || !view.ui.here || placingOf(view) || view.ui.hereWords || view.asset?.timeline) return undefined
   if (cropping && canCropOwnImage(view)) return undefined
   const failedTake = viewedFailedVersion(view)
-  return failedTake?.number ?? shownOf(view)?.number
+  const shown = shownOf(view)
+  return failedTake?.number ?? shown?.cut?.of ?? shown?.number
 }
 
 /** Compact auto-from label: `<edit:image_1>` / `<plate:image_1>` -> `image_1`. */
@@ -241,8 +244,9 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
   const failedTake = here && !placing && !cut ? viewedFailedVersion(view) : null
   const editTargetImg = canResolveEditTarget(view) ? input.editTargetImg : null
   const canCropOwn = canCropOwnImage(view)
-  const canCrop = canCropOwn || Boolean(editTargetImg)
-  const isCropping = Boolean(input.cropping && canCrop)
+  const savingCrop = here && Boolean(shown?.cut)
+  const canCrop = canCropOwn || Boolean(editTargetImg) || savingCrop
+  const isCropping = Boolean(input.cropping && canCrop && !savingCrop)
   const canOutpaint = Boolean(asset?.tool)
   const savedEditFrame = parseEditFrame(valueIn(view, "edit_frame"))
   const savedFrameActive = Boolean(savedEditFrame && !isIdentityCrop(savedEditFrame))
@@ -420,6 +424,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     isWatching,
     plays,
     canCrop,
+    savingCrop,
     isCropping,
     editMode: Boolean(editTargetImg),
     fitted: !failedTake && asset?.kind !== "text",
