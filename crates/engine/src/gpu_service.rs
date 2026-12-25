@@ -7202,14 +7202,15 @@ impl Pool {
         let said: Vec<serde_json::Value> = unreported
             .extract_if(.., |(device, _)| lane.contains(device))
             .map(|(_, fault)| {
-                serde_json::json!({
-                    "field": "gpu",
-                    "kind": "warn",
-                    "requested": "",
-                    "applied": "",
-                    "reason": fault,
-                    "source": "driver",
-                })
+                executor_api::Adjustment {
+                    field: "gpu".into(),
+                    kind: executor_api::AdjustmentKind::Warn,
+                    requested: String::new(),
+                    applied: String::new(),
+                    reason: fault,
+                    source: "driver".into(),
+                }
+                .into()
             })
             .collect();
         match &mut post.reply.adjustments {

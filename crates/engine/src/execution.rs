@@ -4113,7 +4113,7 @@ impl Engine {
         source: &Path,
         value: Value,
         bindings: Vec<crate::journal::AssetBinding>,
-        adjustments: Vec<crate::journal::Adjustment>,
+        adjustments: Vec<executor_api::Adjustment>,
     ) -> io::Result<ResultRecord> {
         self.managed_result_record_inline(id, source, value, bindings, &HashMap::new(), adjustments)
     }
@@ -4128,7 +4128,7 @@ impl Engine {
         value: Value,
         bindings: Vec<crate::journal::AssetBinding>,
         inline_blobs: &HashMap<String, Vec<u8>>,
-        adjustments: Vec<crate::journal::Adjustment>,
+        adjustments: Vec<executor_api::Adjustment>,
     ) -> io::Result<ResultRecord> {
         let mut paths: Vec<_> = bindings.iter().map(|b| b.relative_path.clone()).collect();
         // A tree's member files are held beside its manifest, by digest (`tree_binding`).

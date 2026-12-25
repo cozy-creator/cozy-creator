@@ -420,11 +420,7 @@ pub mod ops {
                         // Fall back to forwarding the original digest with `max_edge: 1024` so
                         // `qwen4/ask` / `qwen3.5/ask` still caps at decode time, surfacing the
                         // CPU pre-cap failure as a structured warning instead of swallowing it.
-                        req.warn(json!({
-                            "code": "enhance_image_cap_failed",
-                            "digest": digest,
-                            "detail": why,
-                        }));
+                        req.warn("images", format!("a picture is sent to the language model in full size: {why}"));
                         capped_images.push(digest);
                     }
                 }

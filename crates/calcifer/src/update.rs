@@ -83,9 +83,11 @@ fn hub_update_components(
     }
 }
 
-/// `pod runs Cozy 0.29.0, and this computer 0.30.0`.
-pub(crate) fn both_versions(name: &str, version: &str) -> String {
-    format!("{name} runs Cozy {version}, and this computer {}", ::api::RELEASE)
+/// `pod runs Cozy 0.29.0, and this computer 0.30.0`: their builds too, where both are one release.
+fn both_versions(name: &str, version: &str) -> String {
+    let release = version.split('+').next().unwrap_or(version);
+    let (there, here) = if release == ::api::RELEASE { (version, ::api::VERSION) } else { (release, ::api::RELEASE) };
+    format!("{name} runs Cozy {there}, and this computer {here}")
 }
 
 /// What work for a machine waits for ([`Machines::current`]).
@@ -111,6 +113,37 @@ impl Before {
         let why = why.trim_end_matches('.');
         let versions = both_versions(name, version);
         Self::AsItIs(format!("{versions}: {why}. If the run fails, update it with `cozy machine update {name}`."))
+    }
+}
+
+/// Adds to the `reason` machine `name` refused a request of built-in `package` for, where its Cozy `version` isn't this one: a machine
+/// runs its own built-in, which may not have the function or take a field this computer's does (cl-1615). `peer`: someone else's computer,
+/// which only they update, so its command isn't quoted: a quoted one is for this computer ([`commands`]).
+pub(crate) fn other_version(package: &str, name: &str, version: &str, peer: bool, reason: &mut wire::Reason) {
+    let said = match reason.code.as_str() {
+        _ if version == ::api::VERSION => return,
+        "invalid_request" | "invalid_entrypoint" => reason.message.trim_end_matches('.').to_owned(),
+        // It asked the Hub, which has no built-in.
+        "package_absent" | "release_absent" => {
+            reason.next.clear();
+            format!("{name} found no {} to run", ::api::names::shown(package))
+        }
+        _ => return,
+    };
+    let is = match (::api::update::newer(version, ::api::VERSION), ::api::update::newer(::api::VERSION, version)) {
+        (true, _) => "newer",
+        (_, true) => "older",
+        _ => "of another build",
+    };
+    let (remedy, next) = match (is, peer) {
+        ("newer", _) => ("Update this computer with `cozy update`".to_owned(), Some("cozy update".to_owned())),
+        (_, true) => (format!("Run cozy update on {name}"), None),
+        (_, false) => (format!("Update it with `cozy machine update {name}`"), Some(format!("cozy machine update {name}"))),
+    };
+    reason.message = format!("{said}. {}. Its built-ins are {is}, which may be why. {remedy}.", both_versions(name, version));
+    if let Some(next) = next {
+        reason.next.truncate(1);
+        reason.next.push(next);
     }
 }
 
@@ -693,6 +726,32 @@ fn newer(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_by_another_cozy_names_both_versions() {
+        // The commands offered are the reason's, else the message's own (`Machines::verified`).
+        let said = |version: &str, peer: bool, code: &str| {
+            let mut reason = wire::Reason { code: code.into(), message: "It has no field called shine.".into(), ..Default::default() };
+            other_version("_/flux.3-klein", "pod", version, peer, &mut reason);
+            let next = if reason.next.is_empty() { commands(&reason.message) } else { reason.next };
+            (reason.message, next)
+        };
+        let (own, build) = (::api::RELEASE, format!("{}+gabc", ::api::RELEASE));
+        for (version, peer, versions, is, remedy, next) in [
+            ("0.29.0+gabc", false, format!("0.29.0, and this computer {own}"), "older", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
+            ("0.29.0+gabc", true, format!("0.29.0, and this computer {own}"), "older", "Run cozy update on pod", None),
+            ("99.0.0", true, format!("99.0.0, and this computer {own}"), "newer", "Update this computer with `cozy update`", Some("cozy update")),
+            (build.as_str(), false, format!("{build}, and this computer {}", ::api::VERSION), "of another build", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
+        ] {
+            let message = format!("It has no field called shine. pod runs Cozy {versions}. Its built-ins are {is}, which may be why. {remedy}.");
+            assert_eq!(said(version, peer, "invalid_request"), (message, next.map(str::to_owned).into_iter().collect::<Vec<_>>()));
+        }
+        let (message, next) = said("0.29.0", true, "release_absent");
+        assert!(message.starts_with("pod found no flux.3-klein to run. pod runs Cozy 0.29.0, and this computer ") && next.is_empty(), "{message} {next:?}");
+        for (version, code) in [(::api::VERSION, "invalid_request"), ("0.29.0", "cuda_out_of_memory")] {
+            assert_eq!(said(version, false, code), ("It has no field called shine.".to_owned(), vec![]));
+        }
+    }
 
     #[test]
     fn wanted_reads_engine_and_cozy_versions() {

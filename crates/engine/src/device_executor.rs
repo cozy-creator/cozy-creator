@@ -621,31 +621,24 @@ const MAX_ADJUSTMENT_TEXT: usize = 512;
 
 /// The invoke reply's adjustment rows. They are advisory: a malformed row is skipped with a
 /// warning and never fails the run.
-pub(crate) fn adjustments(id: &str, reply: &Frame) -> Vec<crate::journal::Adjustment> {
-    let rows = match &reply.adjustments {
-        Value::Null => return vec![],
-        Value::Array(rows) => rows,
-        _ => {
-            tracing::warn!("run {id}: adjustments skipped: not a list");
-            return vec![];
-        }
-    };
-    if rows.len() > MAX_ADJUSTMENTS {
-        tracing::warn!("run {id}: {} adjustment rows; the first {MAX_ADJUSTMENTS} are kept", rows.len());
+pub(crate) fn adjustments(id: &str, reply: &Frame) -> Vec<executor_api::Adjustment> {
+    let count = reply.adjustment_rows().count();
+    if count > MAX_ADJUSTMENTS {
+        tracing::warn!("run {id}: {count} adjustment rows; the first {MAX_ADJUSTMENTS} are kept");
     }
     let clip = |text: &mut String| *text = crate::triage::ends(text, MAX_ADJUSTMENT_TEXT);
-    rows.iter()
+    reply
+        .adjustment_rows()
         .take(MAX_ADJUSTMENTS)
-        .enumerate()
-        .filter_map(|(index, row)| match crate::journal::Adjustment::deserialize(row) {
+        .filter_map(|row| match row {
             Ok(mut row) => {
                 for text in [&mut row.field, &mut row.requested, &mut row.applied, &mut row.reason, &mut row.source] {
                     clip(text);
                 }
                 Some(row)
             }
-            Err(_) => {
-                tracing::warn!("run {id}: adjustment row {index} is malformed: skipped");
+            Err(error) => {
+                tracing::warn!("run {id}: adjustment row skipped: {}", crate::triage::ends(&error, 300));
                 None
             }
         })
