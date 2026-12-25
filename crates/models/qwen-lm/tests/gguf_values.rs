@@ -430,6 +430,25 @@ fn one_model_gives_the_same_logits_from_either_form() {
     let imported = |source: &Path| import(&store, source, &at("tmp"));
 
     let original = imported(&at("hf"));
+    // Verify legacy `cozytensors/1` headers are refused loudly (`tfs-324` Phase 3).
+    let mut v1_comp = original.header().components()[0].clone();
+    v1_comp.tensors.truncate(1);
+    let v1_hdr = tensorfs::format::Header::new(
+        original.header().chunks.clone(),
+        None,
+        vec![v1_comp],
+        tensorfs::format::Metadata::new(),
+    )
+    .unwrap();
+    let v1_ref = store.put_bytes(&v1_hdr.to_cbor().unwrap()).unwrap();
+    let v1_ck = Arc::new(store.checkpoint(&v1_ref).unwrap());
+    let v1_err = mounted(&v1_ck, vocab.len())
+        .expect_err("unmigrated cozytensors/1 checkpoint must be refused")
+        .to_string();
+    assert!(
+        v1_err.contains(tensorfs::format::V2_REQUIRED_ERROR),
+        "expected V2_REQUIRED_ERROR, got: {v1_err}"
+    );
     let expected = mounted(&original, vocab.len()).unwrap();
     let mut found = vec![];
     for (name, path, _) in &ggufs {

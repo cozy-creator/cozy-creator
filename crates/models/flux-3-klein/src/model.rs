@@ -12,7 +12,7 @@
 use strassen::author::{ProbeWeightResolver, WeightResolver, derive_manifest_from_graph};
 use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 use strassen::exec::OpGraph;
-use strassen::models::{BlockGroupSpec, ExpectedTensor};
+use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
 
 use crate::config::{FLUX3_IMAGE_ROPE_SCALE, Flux3KleinConfig, is_quantizable_block_linear};
@@ -466,16 +466,15 @@ fn record_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver, [img, txt
     })
 }
 
-/// Derive `(ExpectedTensor, BlockGroupSpec)` directly from ONE recording of [`flux3_klein_forward`].
+/// Derive [`WeightManifest`] directly from ONE recording of [`flux3_klein_forward`].
 pub fn derive_manifest_from_author_forward(
     cfg: &Flux3KleinConfig,
-) -> strassen::Result<(Vec<ExpectedTensor>, Vec<BlockGroupSpec>)> {
+) -> strassen::Result<WeightManifest> {
     cfg.validate()?;
     let graph = record_manifest_graph(cfg, &ProbeWeightResolver)
         .map_err(|e| strassen::Error::Config(e.to_string()))?;
-    let manifest = derive_manifest_from_graph(&graph, is_quantizable_block_linear)
-        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-    Ok((manifest.to_expected_tensors(), manifest.to_block_group_specs()))
+    derive_manifest_from_graph(&graph, is_quantizable_block_linear)
+        .map_err(|e| strassen::Error::Config(e.to_string()))
 }
 
 #[cfg(test)]
@@ -495,15 +494,15 @@ mod tests {
             num_mode_blocks: 1, num_single_blocks: 1, eps: 1e-6,
             rope_theta: 10_000.0, axes_dims_rope: [32, 32, 32, 32], flow_map: true,
         };
-        let (tensors, _) = derive_manifest_from_author_forward(&cfg).unwrap();
+        let manifest = derive_manifest_from_author_forward(&cfg).unwrap();
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
             pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
         };
         for use_int8 in [false, true] {
             let mut r = MemoryWeightResolver::new();
-            for t in &tensors {
-                let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            for t in &manifest.weights {
+                let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
                 let enc = if use_int8 && t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
                 r.insert_shaped("model", &t.key, shape, enc).unwrap();
             }
@@ -521,8 +520,8 @@ mod tests {
     fn a_step_at_its_real_width_writes_no_modulation_out() {
         let cfg = Flux3KleinConfig::distilled();
         let mut r = MemoryWeightResolver::new();
-        for t in derive_manifest_from_author_forward(&cfg).unwrap().0 {
-            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
             let enc = if t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
             r.insert_shaped("model", &t.key, shape, enc).unwrap();
         }

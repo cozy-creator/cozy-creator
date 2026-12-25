@@ -357,31 +357,35 @@ pub fn resolve_native_te_source(
         }
     }
 
-    // 6. Bound slot carrying an LLM text-encoder component.
+    // 6. Bound slot carrying a `cozytensors/2` LLM text-encoder component (or a legacy v1
+    //    `text_encoder` slot so callers refuse it loudly with `V2_REQUIRED_ERROR`).
     for (slot_name, ck) in bound_checkpoints {
         let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
+        let hdr = ck.header();
         let has_te_comp = component
             .as_deref()
-            .is_some_and(|c| ck.header().component(c).is_some())
-            || ck.header().component("text_encoder").is_some();
-        if (leaf == "text_encoder" || has_te_comp)
-            && ck.header().components().iter().any(|c| {
-                c.tensors.iter().any(|t| {
+            .is_some_and(|c| hdr.component(c).is_some())
+            || hdr.component("text_encoder").is_some();
+        if !(leaf == "text_encoder" || has_te_comp) {
+            continue;
+        }
+        let is_llm_v2_comp = hdr.is_v2()
+            && hdr.components().iter().any(|c| {
+                hdr.component_arch(&c.name).is_some_and(|arch| {
                     matches!(
-                        t.key.as_str(),
-                        "token_embd.weight"
-                            | "model.embed_tokens.weight"
-                            | "model.language_model.embed_tokens.weight"
-                            | "language_model.model.embed_tokens.weight"
-                    )
+                        arch,
+                        tensorfs::format::COZY_ARCH_QWEN3_LM
+                            | tensorfs::format::COZY_ARCH_QWEN3_VL_LM
+                            | tensorfs::format::COZY_ARCH_QWEN3_5_LM
+                            | tensorfs::format::COZY_ARCH_QWEN4_LM
+                    ) || arch.contains(".lm/")
                 })
-            })
-        {
+            });
+        if !hdr.is_v2() || is_llm_v2_comp {
             return Some(ResolvedNativeTeSource::Cozytensors {
                 checkpoint: Arc::clone(ck),
                 component: component.or_else(|| {
-                    ck.header()
-                        .component("text_encoder")
+                    hdr.component("text_encoder")
                         .map(|_| "text_encoder".to_owned())
                 }),
                 fingerprint: fingerprint_or(ck.id().sha256.clone()),
@@ -438,6 +442,14 @@ pub fn evaluate_native_te_eligibility_with_predicate(
 ) -> NativeTeEligibility {
     use NativeTeUnavailableReason as R;
     let unavailable = |reason, detail: String| NativeTeEligibility::Unavailable { reason, detail };
+    if let Some(ResolvedNativeTeSource::Cozytensors { checkpoint, .. }) = resolved_source
+        && !checkpoint.header().is_v2()
+    {
+        return unavailable(
+            R::UnsupportedCheckpointFormat,
+            tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        );
+    }
     if is_macos || !cuda_feature_compiled || !engine_is_cuda {
         return unavailable(
             R::NonCudaBackend,
@@ -472,8 +484,29 @@ pub fn evaluate_native_te_eligibility_with_predicate(
             unavailable(R::UnsupportedArchitecture, why)
         }
         Err(Error::Unsupported(detail)) => unavailable(R::UnsupportedCheckpointFormat, detail),
+        Err(Error::Weights(detail)) if detail.contains(tensorfs::format::V2_REQUIRED_ERROR) => {
+            unavailable(R::UnsupportedCheckpointFormat, detail)
+        }
         Err(err) => unavailable(R::NativeLoadUnsupported, err.to_string()),
     }
+}
+
+/// Evaluate a text-encoder binding at `Load` time from metadata alone (zero weight reads, zero GPU
+/// work), preserving [`NativeTeUnavailableReason::UnsupportedCheckpointFormat`] so callers refuse
+/// legacy `cozytensors/1` text encoders loudly instead of collapsing them into `LlmUnavailable`.
+pub fn evaluate_te_binding_load(
+    binding: &TeBinding,
+    bound_checkpoints: &[(&str, &Arc<Checkpoint>)],
+) -> NativeTeEligibility {
+    let gpu_build = cfg!(feature = "cuda");
+    let source = resolve_native_te_source(binding, bound_checkpoints);
+    evaluate_native_te_eligibility_with_env(
+        gpu_build,
+        cfg!(target_os = "macos"),
+        gpu_build,
+        true,
+        source.as_ref(),
+    )
 }
 
 /// Refuse, from metadata alone (zero weight reads, zero GPU work), a binding no native text
@@ -483,15 +516,7 @@ pub fn check_te_binding_servable(
     binding: &TeBinding,
     bound_checkpoints: &[(&str, &Arc<Checkpoint>)],
 ) -> std::result::Result<(), String> {
-    let gpu_build = cfg!(feature = "cuda");
-    let source = resolve_native_te_source(binding, bound_checkpoints);
-    match evaluate_native_te_eligibility_with_env(
-        gpu_build,
-        cfg!(target_os = "macos"),
-        gpu_build,
-        true,
-        source.as_ref(),
-    ) {
+    match evaluate_te_binding_load(binding, bound_checkpoints) {
         NativeTeEligibility::Eligible { .. } => Ok(()),
         NativeTeEligibility::Unavailable { reason, detail } => {
             tracing::warn!(
@@ -2589,12 +2614,19 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
+        let arch = match model_type {
+            "qwen3" => tensorfs::format::COZY_ARCH_QWEN3_LM,
+            "qwen3_vl" => tensorfs::format::COZY_ARCH_QWEN3_VL_LM,
+            "qwen3_5" => tensorfs::format::COZY_ARCH_QWEN3_5_LM,
+            "qwen4" | "qwen4exp" => tensorfs::format::COZY_ARCH_QWEN4_LM,
+            _ => "cozy.other_lm/1",
+        };
         let comp = Component {
             name: "text_encoder".into(),
             class: ClassRef::new("transformers", "4.57.0", architecture_class),
             config: cfg_map,
             tensors: vec![CozyTensor {
-                key: "model.embed_tokens.weight".into(),
+                key: "token_embd.weight".into(),
                 dtype: CozyDtype::F32,
                 shape: vec![2, 4],
                 body: Body::Data(Location {
@@ -2606,7 +2638,24 @@ mod tests {
             assets: BTreeMap::new(),
             config_file: None,
         };
-        let hdr = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();
+        let hdr = Header::new_v2(
+            vec![chunk_ref.clone()],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: comp,
+                arch: arch.into(),
+                groups: BTreeMap::from([(
+                    tensorfs::format::GROUP_PINNED_SHARED,
+                    tensorfs::format::GroupMeta {
+                        kind: tensorfs::format::GroupKind::PinnedShared,
+                        aligned_bytes: chunk_ref.length,
+                    },
+                )]),
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
         let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
         Arc::new(store.checkpoint(&href).unwrap())
     }
@@ -2933,6 +2982,51 @@ mod tests {
         };
         let refused = check_te_binding_servable(&binding, &[]).unwrap_err();
         assert!(cfg!(not(feature = "cuda")) || refused.contains("gemma4"), "{refused}");
+
+        // 6. Legacy `cozytensors/1` text_encoder MUST report UnsupportedCheckpointFormat with
+        //    V2_REQUIRED_ERROR on both CUDA and non-CUDA builds (never masked as NonCudaBackend).
+        let v1_store = tensorfs::store::Store::shared(dir.path().join("v1_te_store")).unwrap();
+        let v1_chunk = v1_store.put_bytes(&vec![0u8; 4096]).unwrap();
+        let v1_comp = tensorfs::format::Component {
+            name: "text_encoder".into(),
+            class: tensorfs::format::ClassRef::new("transformers", "5", "Qwen3Model"),
+            config: tensorfs::format::Config::new(),
+            tensors: vec![tensorfs::format::Tensor {
+                key: "model.embed_tokens.weight".into(),
+                dtype: tensorfs::format::Dtype::BF16,
+                shape: vec![4, 4],
+                body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 32,
+                }),
+            }],
+            ..Default::default()
+        };
+        let v1_hdr = tensorfs::format::Header::new(
+            vec![v1_chunk],
+            None,
+            vec![v1_comp],
+            tensorfs::format::Metadata::new(),
+        )
+        .unwrap();
+        let v1_ref = v1_store.put_bytes(&v1_hdr.to_cbor().unwrap()).unwrap();
+        let v1_ck = Arc::new(v1_store.checkpoint_by_digest(&v1_ref.sha256).unwrap());
+        let v1_binding = TeBinding {
+            component: Some("text_encoder".into()),
+            ..TeBinding::default()
+        };
+        let v1_eval = evaluate_te_binding_load(&v1_binding, &[("text_encoder", &v1_ck)]);
+        match v1_eval {
+            NativeTeEligibility::Unavailable { reason, detail } => {
+                assert_eq!(reason, R::UnsupportedCheckpointFormat);
+                assert!(
+                    detail.contains(tensorfs::format::V2_REQUIRED_ERROR),
+                    "expected V2_REQUIRED_ERROR, got: {detail}"
+                );
+            }
+            other => panic!("expected UnsupportedCheckpointFormat for v1 TE, got: {other:?}"),
+        }
     }
 
     #[test]

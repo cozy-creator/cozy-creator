@@ -97,42 +97,15 @@ impl LatentResizer3DConfig {
         Ok(())
     }
 
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let mut cfg = Self::canonical();
-        let json: serde_json::Value = component
-            .config_as()
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-        let get_usize = |k: &str| {
-            json.get(k)
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-        };
-        if let Some(v) = get_usize("in_channels") { cfg.in_channels = v; }
-        if let Some(v) = get_usize("channels") { cfg.channels = v; }
-        if let Some(v) = get_usize("in_blocks") { cfg.in_blocks = v; }
-        if let Some(v) = get_usize("out_blocks") { cfg.out_blocks = v; }
-        if let Some(v) = get_usize("embed_dim") { cfg.embed_dim = v; }
-        if let Some(v) = get_usize("norm_num_groups") { cfg.norm_num_groups = v; }
-        if let Some(v) = get_usize("temporal_every") { cfg.temporal_every = v; }
-        if let Some(v) = get_usize("temporal_kernel") { cfg.temporal_kernel = v; }
-        if let Some(eps) = json.get("norm_eps").and_then(serde_json::Value::as_f64) {
-            cfg.norm_eps = eps as f32;
-        }
-        for t in &component.tensors {
-            match t.key.as_str() {
-                "conv_in.weight" if t.shape.len() == 5 => {
-                    cfg.channels = t.shape[0] as usize;
-                    cfg.in_channels = t.shape[1] as usize;
-                }
-                "embed.0.weight" if t.shape.len() == 2 => {
-                    cfg.embed_dim = t.shape[0] as usize;
-                }
-                k if k.ends_with(".dwconv.weight") && t.shape.len() == 5 => {
-                    cfg.temporal_kernel = t.shape[2] as usize;
-                }
-                _ => {}
-            }
-        }
+    /// Deserialize and validate [`LatentResizer3DConfig`] directly from a `cozytensors/2`
+    /// component's canonical typed `config` JSON (zero tensor-shape heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        let cfg: Self = component.config_as().map_err(|e| {
+            MinimaxH3Error::Config(format!(
+                "invalid LatentResizer3DConfig in cozytensors/2 component {:?}: {e}",
+                component.name
+            ))
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -299,10 +272,15 @@ pub fn mount_latent_resizer_3d(
     use strassen::author::CheckpointMount;
     use strassen::exec::WeightEncoding;
 
+    if !checkpoint.header().is_v2() {
+        return Err(MinimaxH3Error::Config(
+            tensorfs::format::V2_REQUIRED_ERROR.into(),
+        ));
+    }
     let comp = checkpoint
         .component(comp_name)
         .map_err(|e| MinimaxH3Error::Config(format!("missing `{comp_name}` component: {e}")))?;
-    let cfg = LatentResizer3DConfig::from_component(comp)?;
+    let cfg = LatentResizer3DConfig::from_config(comp)?;
 
     // `CheckpointWeightStore::mount` only binds 2D `[n, k]` quantized weights; 5D encoded Conv3d
     // weights (such as `int8.convrot` on `lbh-123-ai/h3-latent-upscaler@0.1.2 int8`) must be
