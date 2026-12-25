@@ -53,10 +53,9 @@
     { "match": "copying", "says": "Copying the weights", "phase": "preparing", "counts": "item" },
     { "match": "copying edited tensors", "says": "Copying the edited weights", "phase": "preparing", "counts": "item" },
 
-    { "match": "upscaling frames", "says": "Upscaling the frames", "phase": "working", "counts": "frame" },
-    { "match": "seedvr2 vae encode", "says": "Reading the video", "phase": "working", "counts": "share" },
-    { "match": "seedvr2 denoise", "says": "Restoring the video", "phase": "working", "counts": "share" },
-    { "match": "seedvr2 vae decode", "says": "Decoding the video", "phase": "working", "counts": "share" },
+    { "match": "seedvr2 vae encode", "says": "Reading the original", "phase": "working", "counts": "share" },
+    { "match": "seedvr2 denoise", "says": "Restoring the details", "phase": "working", "counts": "share" },
+    { "match": "seedvr2 vae decode", "says": "Decoding the result", "phase": "working", "counts": "share" },
     { "match": "matching colors", "says": "Matching the colors", "phase": "working", "counts": "frame" },
     { "match": "restoring {what}", "says": "Restoring {what}", "phase": "working" },
     { "match": "writing the turn", "says": "Saving the reply", "phase": "saving" },
