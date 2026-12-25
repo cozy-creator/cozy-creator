@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use cozy_model_catalog::shared::{QWEN3_5_LM, QWEN3_LM, QWEN3_VL_LM, QWEN4_LM};
 use serde_json::Value as Json;
 use strassen::author::{CheckpointWeightStore, GgufMetadata, GgufValue, WeightResolver};
 use strassen::prelude::Lm;
@@ -681,7 +682,7 @@ impl LlmArchSpec for Qwen3ArchSpec {
     }
 
     fn arch(&self) -> &'static str {
-        "cozy.qwen3.lm/1"
+        QWEN3_LM
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
@@ -763,7 +764,7 @@ impl LlmArchSpec for Qwen3VlArchSpec {
     }
 
     fn arch(&self) -> &'static str {
-        "cozy.qwen3_vl.lm/1"
+        QWEN3_VL_LM
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
@@ -840,7 +841,7 @@ impl LlmArchSpec for Qwen35ArchSpec {
     }
 
     fn arch(&self) -> &'static str {
-        "cozy.qwen3_5.lm/1"
+        QWEN3_5_LM
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
@@ -1054,7 +1055,7 @@ impl LlmArchSpec for Qwen4ArchSpec {
     }
 
     fn arch(&self) -> &'static str {
-        "cozy.qwen4.lm/1"
+        QWEN4_LM
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
@@ -1130,6 +1131,22 @@ mod tests {
     use tensorfs::store::Store;
 
     use super::*;
+
+    /// A run is refused before its download by what its package says it loads, and at the load by what there are loaders for.
+    #[test]
+    fn a_chat_says_it_loads_what_there_are_loaders_for() {
+        let mut registry = LlmArchRegistry::new();
+        register_architectures(&mut registry);
+        let loaded: Vec<&str> = registry.iter().map(|spec| spec.arch()).collect();
+        let chats: Vec<_> = cozy_model_catalog::llm_specs().collect();
+        assert_eq!(chats.len(), 3);
+        for spec in chats {
+            let slots = spec.entrypoints.iter().filter_map(|entrypoint| entrypoint.slots).flatten().chain(spec.slots);
+            for slot in slots.filter(|slot| !slot.weights) {
+                assert_eq!(slot.archs, [("model", &loaded[..])], "{} {}", spec.id, slot.name);
+            }
+        }
+    }
 
     fn put_wordlevel_tokenizer_json(
         store: &Store,

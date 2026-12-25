@@ -1338,7 +1338,7 @@ mod tests {
             converter: None,
             source_variant: None,
             trained_on: None,
-            to_run: false,
+            to_run: None,
             archs: &Default::default(),
             access: &Default::default(),
             tmp: &store.root().join("tmp"),

@@ -23,6 +23,7 @@ pub(crate) enum Input<'a> {
 /// One component: its tensors as the import planned them, and as they are stored.
 pub(crate) struct Held<'a> {
     pub comp: Component,
+    pub arch: String,
     /// Neither its source nor the caller says what it is.
     pub unrecognized: bool,
     pub plan: plan::Plan,
@@ -68,6 +69,7 @@ pub(crate) fn hold<'a>(
             unrecognized: named.is_none() && detected.is_none(),
             inputs: inputs.remove(comp.name.as_str()).unwrap_or_default(),
             comp: comp.clone(),
+            arch: arch.to_owned(),
         });
     }
     Ok(held)
@@ -183,8 +185,24 @@ impl Held<'_> {
     }
 }
 
-/// Refuses a model some of whose parts are in encodings no kernel computes with.
-pub(crate) fn runnable(held: &[Held]) -> crate::err::Result<()> {
+/// The architectures a package's slot loads, by component. One it doesn't name can be anything.
+pub type Archs = BTreeMap<String, Vec<String>>;
+
+/// Why a model with these `parts` (each one with weights, and its architecture) isn't one that `archs` load, when that's certain: what an
+/// import didn't recognize, or an earlier format doesn't say, may be one of them.
+pub fn cant_load<'a>(archs: &Archs, mut parts: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String> {
+    let (part, _) = parts.find(|(part, arch)| {
+        *arch != COZY_ARCH_UNRECOGNIZED && archs.get(*part).is_some_and(|loaded| !loaded.iter().any(|loaded| loaded == arch))
+    })?;
+    Some(format!("its {part} is of a kind that this version of Cozy can't run here."))
+}
+
+/// Refuses a model of an architecture that `archs` rule out, or some of whose parts are in encodings no kernel computes with.
+pub(crate) fn runnable(held: &[Held], archs: &Archs) -> crate::err::Result<()> {
+    let parts = held.iter().filter(|h| !h.comp.tensors.is_empty()).map(|h| (h.comp.name.as_str(), h.arch.as_str()));
+    if let Some(why) = cant_load(archs, parts) {
+        return crate::err::refuse(crate::err::Code::ARCH_CANT_RUN, why);
+    }
     let foreign = held.iter().map(|h| (h.comp.name.clone(), h.foreign().map(ExecLayout::shown).collect::<BTreeSet<_>>()));
     let foreign: BTreeMap<_, _> = foreign.filter(|(_, encodings)| !encodings.is_empty()).collect();
     match foreign.is_empty() {

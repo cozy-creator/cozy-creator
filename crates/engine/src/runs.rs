@@ -4456,6 +4456,46 @@ mod model_need_tests {
         assert_eq!(said.matches("acme/encoder@1.0 in q3_k can't run").count(), 1, "{said}");
     }
 
+    /// A chat says which language models it runs: another is refused when its header is here, before its weights. One that nobody recognized may be one.
+    #[test]
+    fn a_language_model_of_another_kind_is_refused_before_its_weights_come() {
+        use tensorfs::format::{ComponentV2, GroupKind, GroupMeta, Model, Tree};
+        let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let runs = local_package(dir.path(), "_/qwen4");
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let hub = writer.store().clone();
+        let mut model = Model::new("acme/chat");
+        let [(header, weights), ..] = [("1.0", "cozy.qwen4_hf.mm/1"), ("2.0", "cozy.qwen4.lm/1"), ("3.0", "cozy.unrecognized/1")].map(|(release, arch)| {
+            let weights = hub.put_bytes(release.repeat(4096).get(..4096).unwrap().as_bytes()).unwrap();
+            let tensor = Tensor { key: "w.weight".into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
+            let component = Component { name: "model".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
+            let groups = [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })].into();
+            let part = ComponentV2 { component, arch: arch.into(), groups, tensor_groups: vec![0] };
+            let header = Header::new_v2(vec![weights.clone()], None, vec![part], Default::default()).unwrap();
+            let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = hub.put_tree(&Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            model.set_lane(release, "bf16", tree.clone());
+            model.add_checkpoint(tree);
+            (header, weights)
+        });
+        hub.update_ref("acme/chat", |_| Some(model)).unwrap();
+        let ask = |release: &str| {
+            let chosen = stored::ModelChoice { release: release.into(), lane: "bf16".into(), model: "acme/chat".into(), ..local_choice("model", "", &[]) };
+            let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+            let said = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            prepare(&runs, Spec { hub: Some(source), ..asked_of("write", said, &[chosen], (true, "")) })
+        };
+        let refused = ask("1.0").unwrap_err();
+        assert_eq!(refused.code, "model_arch_unsupported");
+        let says = "acme/chat@1.0 in bf16 can't run: its model is of a kind that this version of Cozy can't run here. Take openuncensored/qwen4-";
+        assert!(refused.message.starts_with(says) && refused.message.ends_with(" instead"), "{}", refused.message);
+        let store = runs.publisher.store();
+        assert!(store.holds(&header) && !store.holds(&weights));
+        ask("2.0").unwrap();
+        ask("3.0").unwrap();
+    }
+
     /// In a process of its own: a process declares its local origins once.
     #[test]
     fn a_file_that_cant_run_is_refused_by_the_address_its_person_wrote() {
@@ -4505,6 +4545,14 @@ mod model_need_tests {
         runs.warm_models("actor", &run, &asked_of("", json!({}), std::slice::from_ref(&chosen), (true, "")), &|_, _, _| {}, &runs.service.engine.stoppable(&run)).unwrap();
         assert_eq!(made(), 1);
         assert_eq!(refused(), ("model_encoding_unsupported", says));
+
+        // The same file, said to be a kind of model that a chat doesn't run.
+        let chat = local_package(&dir.path().join("chat"), "_/qwen4");
+        let other = stored::ModelChoice { source: chosen.source, archs: [("*".into(), "alice/chat/1".into())].into(), ..local_choice("model", "", &[]) };
+        let said = json!({"messages": [{"role": "user", "content": "Hello"}]});
+        let refused = prepare(&chat, asked_of("write", said, &[other], (true, ""))).unwrap_err();
+        let says = format!("{origin}/toy.gguf can't run: its model is of a kind that this version of Cozy can't run here. Take ");
+        assert!(refused.code == "model_arch_unsupported" && refused.message.starts_with(&says), "{}: {}", refused.code, refused.message);
     }
 
     #[test]
