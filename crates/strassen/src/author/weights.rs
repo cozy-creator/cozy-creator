@@ -1436,6 +1436,18 @@ impl CheckpointWeightStore {
         keys.len()
     }
 
+    /// Return every unique key registered under `slot` (mounted entries and inline overrides).
+    pub fn slot_keys(&self, slot: &str) -> Vec<String> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut keys = BTreeSet::new();
+        for (s, k) in st.entries.keys().chain(st.overrides.keys()) {
+            if s == slot {
+                keys.insert(k.clone());
+            }
+        }
+        keys.into_iter().collect()
+    }
+
     pub fn insert_bytes(
         &self,
         slot: impl Into<String>,

@@ -1009,3 +1009,99 @@ fn qwen4_moe_headless_encode_text_and_mtp_draft_match_greedy_target() {
     let broken = with_request(&mut host, |req| block_on(user_pkg::run_generate_ids(req, &prompt, &opts_mtp)));
     assert!(broken.is_err(), "{:?}", broken.map(|out| out.tokens));
 }
+
+#[test]
+fn qwen4_forward_refuses_undeclared_ple_or_indexer_weights() {
+    let full_cfg = tiny_qwen4_config(false);
+    let (store, _) = populate_qwen4_store(&full_cfg);
+    let prompt = vec![2u32, 3, 4];
+    let opts = GenerateOptions {
+        sampling: Sampling::Greedy,
+        max_tokens: 1,
+        ..GenerateOptions::default()
+    };
+
+    // 1. Weights have PLE table + blk.1.ple_* while config drops `ple` -> fails loudly.
+    let mut no_ple = full_cfg.clone();
+    no_ple.ple = None;
+    let mut session = open_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen4", &no_ple)
+        .unwrap()
+        .with_tokenizer("qwen4", make_tokenizer());
+    let err = with_request(&mut host, |req| block_on(user_pkg::run_generate_ids(req, &prompt, &opts)))
+        .expect_err("must refuse undeclared PLE weights")
+        .to_string();
+    assert!(err.contains("per-layer embedding") || err.contains("ple"), "got: {err}");
+
+    // 2. Weights have blk.1.indexer.* while config drops `qsa` -> fails loudly.
+    let mut no_qsa = full_cfg.clone();
+    no_qsa.qsa = None;
+    let mut session = open_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen4", &no_qsa)
+        .unwrap()
+        .with_tokenizer("qwen4", make_tokenizer());
+    let err = with_request(&mut host, |req| block_on(user_pkg::run_generate_ids(req, &prompt, &opts)))
+        .expect_err("must refuse undeclared QSA indexer weights")
+        .to_string();
+    assert!(err.contains("indexer") && err.contains("qsa"), "got: {err}");
+
+    // 3. Weights have PLE table while `ple.layers` is empty -> fails loudly (P1-6).
+    let mut empty_ple_layers = full_cfg.clone();
+    empty_ple_layers.ple.as_mut().unwrap().layers.clear();
+    let mut session = open_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen4", &empty_ple_layers)
+        .unwrap()
+        .with_tokenizer("qwen4", make_tokenizer());
+    let err = with_request(&mut host, |req| block_on(user_pkg::run_generate_ids(req, &prompt, &opts)))
+        .expect_err("must refuse empty ple.layers when PLE table exists")
+        .to_string();
+    assert!(err.contains("empty layers") || err.contains("ple"), "got: {err}");
+
+    // 4. Partial PLE weights (`ple_value.weight` without `ple_key.weight`) -> fails loudly (P1-6).
+    let (partial_ple_store, _) = populate_qwen4_store(&full_cfg);
+    assert!(partial_ple_store.remove_override("qwen4", "blk.1.ple_key.weight"));
+    let mut session = open_cpu_session(Arc::clone(&partial_ple_store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(partial_ple_store.as_ref())
+        .with_slot_config("qwen4", &full_cfg)
+        .unwrap()
+        .with_tokenizer("qwen4", make_tokenizer());
+    let err = with_request(&mut host, |req| block_on(user_pkg::run_generate_ids(req, &prompt, &opts)))
+        .expect_err("must refuse partial PLE weights")
+        .to_string();
+    assert!(err.contains("partial") && err.contains("ple_key.weight"), "got: {err}");
+
+    // 5. Partial QSA indexer weights (`indexer.q_proj.weight` without `indexer.k_proj.weight`) -> fails loudly (P1-6).
+    let (partial_idx_store, _) = populate_qwen4_store(&full_cfg);
+    assert!(partial_idx_store.remove_override("qwen4", "blk.1.indexer.k_proj.weight"));
+    let mut session = open_cpu_session(Arc::clone(&partial_idx_store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(partial_idx_store.as_ref())
+        .with_slot_config("qwen4", &full_cfg)
+        .unwrap()
+        .with_tokenizer("qwen4", make_tokenizer());
+    let err = with_request(&mut host, |req| block_on(user_pkg::run_generate_ids(req, &prompt, &opts)))
+        .expect_err("must refuse partial QSA indexer weights")
+        .to_string();
+    assert!(err.contains("partial") && err.contains("indexer"), "got: {err}");
+
+    // 6. Single-stream (`hc_count = 1`) with PLE declared/present must NOT silently drop PLE (P1-6).
+    let mut no_hc_ple = full_cfg;
+    no_hc_ple.hc_count = 1;
+    let mut session = open_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen4", &no_hc_ple)
+        .unwrap()
+        .with_tokenizer("qwen4", make_tokenizer());
+    let err = with_request(&mut host, |req| block_on(user_pkg::run_generate_ids(req, &prompt, &opts)))
+        .expect_err("must refuse PLE in !has_hc() branch instead of dropping it")
+        .to_string();
+    assert!(err.contains("hc_count > 1"), "got: {err}");
+}

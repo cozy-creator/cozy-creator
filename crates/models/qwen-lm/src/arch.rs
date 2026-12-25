@@ -75,6 +75,7 @@ trait KvLookup {
     fn get_f32_3(&self, key: &str) -> Option<[f32; 3]>;
     fn arch_u64(&self, suffix: &str) -> Option<u64>;
     fn arch_u64_vec(&self, suffix: &str) -> Option<Vec<u64>>;
+    fn arch_bool_vec(&self, suffix: &str) -> Option<Vec<bool>>;
     fn has_arch_key(&self, suffix: &str) -> bool;
 }
 
@@ -122,6 +123,29 @@ impl KvLookup for JsonKv<'_> {
             .and_then(Json::as_array)
             .map(|arr| arr.iter().map(|v| Self::json_u64(v).unwrap_or(0)).collect())
     }
+    fn arch_bool_vec(&self, suffix: &str) -> Option<Vec<bool>> {
+        let primary = if self.arch.is_empty() {
+            format!("qwen4exp.{suffix}")
+        } else {
+            format!("{}.{suffix}", self.arch)
+        };
+        let arr = self
+            .obj
+            .get(&primary)
+            .or_else(|| self.obj.get(&format!("qwen4exp.{suffix}")))
+            .and_then(Json::as_array)?;
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            if let Some(b) = v.as_bool() {
+                out.push(b);
+            } else if let Some(u) = Self::json_u64(v) {
+                out.push(u != 0);
+            } else {
+                return None;
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
     fn has_arch_key(&self, suffix: &str) -> bool {
         self.obj.contains_key(&format!("{}.{suffix}", self.arch))
     }
@@ -155,6 +179,16 @@ impl KvLookup for GgufMetadata {
                 .map(|s| s.iter().map(|&x| x.max(0) as u64).collect::<Vec<_>>())
                 .or_else(|| v.as_u64_slice().map(<[u64]>::to_vec))
         })
+    }
+    fn arch_bool_vec(&self, suffix: &str) -> Option<Vec<bool>> {
+        self.arch_get(suffix)
+            .and_then(|v| {
+                v.as_bool_slice()
+                    .map(<[bool]>::to_vec)
+                    .or_else(|| v.as_i32_slice().map(|s| s.iter().map(|&x| x != 0).collect()))
+                    .or_else(|| v.as_u64_slice().map(|s| s.iter().map(|&x| x != 0).collect()))
+            })
+            .filter(|v| !v.is_empty())
     }
     fn has_arch_key(&self, suffix: &str) -> bool {
         self.arch_get(suffix).is_some()
@@ -313,18 +347,32 @@ fn enrich_qwen4_hf_json(kv: &impl KvLookup, hf_val: &mut Json) {
         .get("num_hidden_layers")
         .and_then(Json::as_u64)
         .and_then(|v| usize::try_from(v).ok());
-    let compress_kpool = kv.arch_u64_vec("attention.compress_ratios").and_then(|arr| {
-        // One entry a layer, the MTP head's after the model's own.
-        let own = expected_layers.unwrap_or(arr.len());
-        let rec: Vec<Json> = arr.iter().take(own).map(|&r| Json::Bool(r == 0)).collect();
+    // Explicit `<arch>.attention.recurrent_layers` is authoritative (covers dense-attention and
+    // hybrid Qwen4 GGUFs even when `compress_ratios` is absent or all-zero); trim trailing MTP entries.
+    if let Some(rec_arr) = kv.arch_bool_vec("attention.recurrent_layers") {
+        let own = expected_layers.unwrap_or(rec_arr.len());
+        let rec: Vec<Json> = rec_arr.into_iter().take(own).map(Json::Bool).collect();
         if !rec.is_empty() && expected_layers.is_none_or(|n| rec.len() == n) {
             out.insert("layer_is_recurrent".into(), Json::Array(rec));
+        }
+    }
+    let compress_kpool = kv.arch_u64_vec("attention.compress_ratios").and_then(|arr| {
+        // One entry a layer, the MTP head's after the model's own.
+        if !out.contains_key("layer_is_recurrent") {
+            let own = expected_layers.unwrap_or(arr.len());
+            let rec: Vec<Json> = arr.iter().take(own).map(|&r| Json::Bool(r == 0)).collect();
+            if !rec.is_empty() && expected_layers.is_none_or(|n| rec.len() == n) {
+                out.insert("layer_is_recurrent".into(), Json::Array(rec));
+            }
         }
         arr.into_iter().find(|&r| r > 0)
     });
     if compress_kpool.is_some()
         || kv.has_arch_key("attention.indexer.head_count")
+        || kv.has_arch_key("attention.indexer.key_length")
         || kv.has_arch_key("attention.indexer.top_k")
+        || kv.has_arch_key("attention.indexer.rotary_dim")
+        || kv.has_arch_key("qsa.pool_size")
     {
         let mut qsa = serde_json::Map::new();
         for (dst, val) in [
@@ -344,7 +392,11 @@ fn enrich_qwen4_hf_json(kv: &impl KvLookup, hf_val: &mut Json) {
         }
         out.insert("qsa".into(), Json::Object(qsa));
     }
-    if kv.has_arch_key("ple.layers") || kv.has_arch_key("ple.layer_multipliers") {
+    if kv.has_arch_key("ple.layers")
+        || kv.has_arch_key("ple.layer_multipliers")
+        || kv.has_arch_key("ple.head_offsets")
+        || kv.has_arch_key("ple.head_vocab_sizes")
+    {
         let mut ple = serde_json::Map::new();
         for (dst, val) in [
             ("ngram_size", kv.arch_u64("ple.ngram_size")),
@@ -355,6 +407,7 @@ fn enrich_qwen4_hf_json(kv: &impl KvLookup, hf_val: &mut Json) {
                     .or_else(|| kv.arch_u64("ple.embd_dim")),
             ),
             ("conv_kernel", kv.arch_u64("ple.conv_kernel")),
+            ("dilation", kv.arch_u64("ple.dilation")),
             (
                 "eos_token_id",
                 kv.arch_u64("ple.eos_token_id")
@@ -843,6 +896,114 @@ impl LlmArchSpec for Qwen35ArchSpec {
     }
 }
 
+/// Refuse a Qwen4 checkpoint whose weights carry a per-layer embedding table/block or a QSA
+/// sparse-attention indexer that its `Qwen4Config` does not declare (`tfs-328`).
+fn check_qwen4_ple_and_indexer(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    cfg: &Qwen4Config,
+    retained: usize,
+) -> Result<()> {
+    let mut has_ple_table = false;
+    let mut ple_weight_layers = std::collections::BTreeSet::new();
+    let mut non_blk_ple_keys = Vec::new();
+    let mut indexer_weight_layers = std::collections::BTreeSet::new();
+    let mut non_blk_indexer_keys = Vec::new();
+
+    for key in store.slot_keys(slot) {
+        if key == "per_layer_token_embd"
+            || key.starts_with("per_layer_token_embd.")
+            || key == "embed_tokens_per_layer"
+            || key.starts_with("embed_tokens_per_layer.")
+            || key.contains(".embed_tokens_per_layer.")
+            || key.ends_with(".embed_tokens_per_layer")
+            || key == "engram_embd"
+            || key.starts_with("engram_embd.")
+            || key == "ple_embed"
+            || key.starts_with("ple_embed.")
+        {
+            has_ple_table = true;
+            continue;
+        }
+        if let Some(rest) = key.strip_prefix("blk.")
+            && let Some((idx_s, sub)) = rest.split_once('.')
+            && let Ok(idx) = idx_s.parse::<usize>()
+        {
+            if sub.starts_with("ple_key.")
+                || sub.starts_with("ple_value.")
+                || sub.starts_with("ple_norm_")
+                || sub.starts_with("ple_conv1d.")
+            {
+                ple_weight_layers.insert(idx);
+            }
+            if sub.starts_with("indexer.") {
+                indexer_weight_layers.insert(idx);
+            }
+            continue;
+        }
+        if key.contains(".ple_key.")
+            || key.contains(".ple_value.")
+            || key.contains(".ple_norm_")
+            || key.contains(".ple_conv1d.")
+            || key.contains(".ple.")
+        {
+            non_blk_ple_keys.push(key);
+        } else if key.contains(".indexer.")
+            || key.contains(".indexer_q_proj")
+            || key.contains(".indexer_k_proj")
+            || key.contains(".indexer_q_norm")
+            || key.contains(".indexer_k_norm")
+        {
+            non_blk_indexer_keys.push(key);
+        }
+    }
+
+    if has_ple_table || !ple_weight_layers.is_empty() || !non_blk_ple_keys.is_empty() {
+        let Some(ref ple) = cfg.ple else {
+            return Err(Error::Config(format!(
+                "Qwen4 checkpoint has per-layer embedding weights (table={has_ple_table}, \
+                 blocks={ple_weight_layers:?}, extra={non_blk_ple_keys:?}), \
+                 but config does not declare `ple`"
+            )));
+        };
+        if has_ple_table && ple.layers.is_empty() {
+            return Err(Error::Config(
+                "Qwen4 checkpoint has per-layer embedding table (per_layer_token_embd.*), \
+                 but config `ple.layers` is empty"
+                    .into(),
+            ));
+        }
+        for i in ple_weight_layers {
+            if !cfg.has_ple_at(i) {
+                return Err(Error::Config(format!(
+                    "Qwen4 checkpoint has per-layer embedding weights on blk.{i}, \
+                     but config `ple.layers` ({:?}) does not declare layer {i}",
+                    ple.layers
+                )));
+            }
+        }
+    }
+
+    if !indexer_weight_layers.is_empty() || !non_blk_indexer_keys.is_empty() {
+        if cfg.qsa.is_none() {
+            return Err(Error::Config(format!(
+                "Qwen4 checkpoint has QSA sparse-attention indexer weights \
+                 (blocks={indexer_weight_layers:?}, extra={non_blk_indexer_keys:?}), \
+                 but config does not declare `qsa`"
+            )));
+        }
+        for i in indexer_weight_layers {
+            if i < retained && cfg.is_recurrent(i) {
+                return Err(Error::Config(format!(
+                    "Qwen4 checkpoint has QSA indexer weights on blk.{i}, \
+                     but config marks layer {i} as recurrent"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Qwen4ArchSpec {
     fn parse_source(&self, src: ConfigSource<'_>) -> Result<ParsedLlmConfig> {
         let hf_bytes = src.hf_cfg_bytes(true)?;
@@ -857,6 +1018,7 @@ impl Qwen4ArchSpec {
         }
         cfg.has_mtp_draft =
             resolve_mtp_draft(src.store(), src.slot(), cfg.has_mtp_draft, declared, retained)?;
+        check_qwen4_ple_and_indexer(src.store(), src.slot(), &cfg, retained)?;
         let (has_vision, video_sample_fps) =
             src.finalize_vision(&mut cfg.vision, cfg.hidden_size, true)?;
         src.finish_parsed(
@@ -1396,5 +1558,476 @@ mod tests {
         assert_eq!(vis.patch_size, 16);
         assert_eq!(vis.spatial_merge_size, 2);
         assert!(vis.deepstack_visual_indexes.is_empty());
+    }
+
+    #[test]
+    fn qwen4_cozytensors_v2_roundtrip_loads_ple_qsa_and_mtp_without_gguf_kv() {
+        use tensorfs::store::StoreWriter;
+        use tensorfs_tools::migrate_v2::{MigrateOptions, migrate_checkpoint};
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let mut src_hold = StoreWriter::open_exclusive(src_dir.path()).unwrap();
+        src_hold
+            .complete_reconciliation(&Default::default(), &Default::default())
+            .unwrap();
+        let src_store = src_hold.store().clone();
+        let mut dst_hold = StoreWriter::open_exclusive(dst_dir.path()).unwrap();
+        dst_hold
+            .complete_reconciliation(&Default::default(), &Default::default())
+            .unwrap();
+        let dst_store = dst_hold.store().clone();
+
+        let tok_ref = put_wordlevel_tokenizer_json(&src_store, "hello");
+        let mult = [23_703_573_157_769u64, 20_109_073_645_365, 8_052_911_324_071];
+        let offsets = [0u64, 8, 16, 24];
+        let vocabs = [8u64, 8, 8, 8];
+
+        let make_v1_and_migrate = |cfg: Config,
+                                   extra_assets: Vec<(&str, Vec<u8>)>,
+                                   keys: &[(&str, Vec<u64>, f32)]| {
+            let mut blob = Vec::new();
+            let mut tensors = Vec::new();
+            for (key, shape, val) in keys {
+                let rem = blob.len() % (tensorfs::format::ALIGN as usize);
+                if rem != 0 {
+                    blob.resize(blob.len() + (tensorfs::format::ALIGN as usize - rem), 0);
+                }
+                let offset = blob.len() as u64;
+                let n: usize = shape.iter().map(|&d| d as usize).product();
+                let bytes: Vec<u8> = vec![*val; n]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                let length = bytes.len() as u64;
+                blob.extend_from_slice(&bytes);
+                tensors.push(Tensor {
+                    key: (*key).to_owned(),
+                    dtype: Dtype::F32,
+                    shape: shape.clone(),
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset,
+                        length,
+                    }),
+                });
+            }
+            let chunk_ref = src_store.put_bytes(&blob).unwrap();
+            let mut assets = BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]);
+            for (name, bytes) in extra_assets {
+                assets.insert(name.into(), src_store.put_bytes(&bytes).unwrap());
+            }
+            let hdr = Header::new(
+                vec![chunk_ref],
+                None,
+                vec![Component {
+                    name: "model".into(),
+                    class: ClassRef::default(),
+                    config: cfg,
+                    tensors,
+                    assets,
+                    config_file: None,
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
+            let v1_ref = src_store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            let v1_ck = src_store.checkpoint(&v1_ref).unwrap();
+            let report = migrate_checkpoint(
+                &v1_ck,
+                &dst_store,
+                &MigrateOptions {
+                    verify_parity: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            Arc::new(
+                dst_store
+                    .checkpoint(report.output_header.as_ref().unwrap())
+                    .unwrap(),
+            )
+        };
+
+        // 1. GGUF KV (`qwen4.gguf.json`) -> v2 -> mount via Qwen4ArchSpec without legacy GGUF KV keys.
+        let gguf_kv_bytes = serde_json::to_vec(&json!({
+            "version": 3,
+            "kv": [
+                ["general.architecture", "string", "qwen4exp"],
+                ["qwen4exp.vocab_size", "u32", 64],
+                ["qwen4exp.embedding_length", "u32", 16],
+                ["qwen4exp.block_count", "u32", 5],
+                ["qwen4exp.nextn_predict_layers", "u32", 1],
+                ["qwen4exp.full_attention_interval", "u32", 4],
+                ["qwen4exp.attention.head_count", "u32", 2],
+                ["qwen4exp.attention.head_count_kv", "u32", 1],
+                ["qwen4exp.attention.key_length", "u32", 8],
+                ["qwen4exp.rope.dimension_count", "u32", 4],
+                ["qwen4exp.rope.dimension_sections", "array", ["i32", [1, 1, 0, 0]]],
+                ["qwen4exp.rope.freq_base", "f32", 10000000.0],
+                ["qwen4exp.attention.layer_norm_rms_epsilon", "f32", 1e-6],
+                ["qwen4exp.ssm.conv_kernel", "u32", 4],
+                ["qwen4exp.ssm.state_size", "u32", 8],
+                ["qwen4exp.ssm.group_count", "u32", 2],
+                ["qwen4exp.ssm.time_step_rank", "u32", 4],
+                ["qwen4exp.hyper_connection.count", "u32", 4],
+                ["qwen4exp.hyper_connection.low_rank", "u32", 16],
+                ["qwen4exp.expert_count", "u32", 4],
+                ["qwen4exp.expert_used_count", "u32", 2],
+                ["qwen4exp.expert_feed_forward_length", "u32", 16],
+                ["qwen4exp.expert_shared_feed_forward_length", "u32", 16],
+                ["qwen4exp.attention.compress_ratios", "array", ["u32", [0, 0, 0, 4, 4]]],
+                ["qwen4exp.attention.indexer.head_count", "u32", 2],
+                ["qwen4exp.attention.indexer.key_length", "u32", 8],
+                ["qwen4exp.attention.indexer.top_k", "u32", 512],
+                ["qwen4exp.attention.indexer.rotary_dim", "u32", 4],
+                ["qwen4exp.ple.layers", "array", ["u32", [1]]],
+                ["qwen4exp.ple.ngram_size", "u32", 3],
+                ["qwen4exp.ple.heads_per_ngram", "u32", 2],
+                ["qwen4exp.embedding_length_per_layer_input", "u32", 8],
+                ["qwen4exp.ple.conv_kernel", "u32", 4],
+                ["qwen4exp.ple.layer_multipliers", "array", ["u64", mult]],
+                ["qwen4exp.ple.head_offsets", "array", ["u64", offsets]],
+                ["qwen4exp.ple.head_vocab_sizes", "array", ["u64", vocabs]],
+                ["tokenizer.ggml.eos_token_id", "u32", 248044]
+            ]
+        }))
+        .unwrap();
+        let v2_gguf = make_v1_and_migrate(
+            Config::new(),
+            vec![("qwen4.gguf.json", gguf_kv_bytes)],
+            &[
+                ("token_embd.weight", vec![64, 16], 0.1),
+                ("per_layer_token_embd.weight", vec![32, 8], 0.1),
+                ("blk.0.hc_attn_norm.weight", vec![64], 1.2),
+                ("blk.1.hc_attn_norm.weight", vec![64], 1.2),
+                ("blk.1.ple_key.weight", vec![64, 32], 0.1),
+                ("blk.2.hc_attn_norm.weight", vec![64], 1.2),
+                ("blk.3.hc_attn_norm.weight", vec![64], 1.2),
+                ("blk.3.attn_q_norm.weight", vec![8], 1.3),
+                ("blk.3.indexer.q_proj.weight", vec![16, 16], 0.1),
+                ("blk.3.indexer.k_proj.weight", vec![8, 16], 0.1),
+                ("blk.4.nextn.enorm.weight", vec![16], 1.2),
+                ("blk.4.nextn.eh_proj.weight", vec![16, 32], 0.1),
+                ("blk.4.indexer.q_proj.weight", vec![16, 16], 0.1),
+                ("output_hc_norm.weight", vec![64], 1.2),
+                ("output.weight", vec![64, 16], 0.1),
+            ],
+        );
+        assert!(v2_gguf.header().is_v2());
+        assert!(
+            !v2_gguf
+                .component("model")
+                .unwrap()
+                .config
+                .contains_key("general.architecture"),
+            "cozytensors/2 canonical config must not rely on legacy GGUF KV keys"
+        );
+
+        let mut reg = LlmArchRegistry::new();
+        register_architectures(&mut reg);
+        let ws = CheckpointWeightStore::new();
+        let mounted = mount_cozytensors_llm_into_store_with_registry(
+            &reg,
+            &ws,
+            "model",
+            &v2_gguf,
+            Some("model"),
+            false,
+        )
+        .expect("mount v2 GGUF-migrated Qwen4");
+        assert_eq!(mounted.arch_id, "qwen4");
+        assert!(mounted.facts.has_mtp_draft);
+        let cfg: Qwen4Config = serde_json::from_value(mounted.config_json.clone()).unwrap();
+        assert_eq!(cfg.trunk_layers, 4);
+        assert_eq!(cfg.hc_count, 4);
+        assert_eq!(cfg.hc_lowrank, 16);
+        assert_eq!(cfg.layer_is_recurrent, vec![true, true, true, false]);
+        assert!(!cfg.zero_centered_rmsnorm);
+        assert!(!cfg.gdn_repeat_interleave);
+        assert!(cfg.has_mtp_draft);
+        let qsa = cfg.qsa.expect("v2 Qwen4 preserves QSA");
+        assert_eq!(
+            (
+                qsa.indexer_heads,
+                qsa.indexer_dim,
+                qsa.kpool,
+                qsa.top_k_tokens,
+                qsa.rotary_dim
+            ),
+            (2, 8, 4, 512, 4)
+        );
+        let ple = cfg.ple.expect("v2 Qwen4 preserves PLE");
+        assert_eq!(ple.layers, vec![1]);
+        assert_eq!(
+            (
+                ple.ngram_size,
+                ple.heads_per_ngram,
+                ple.embd_dim,
+                ple.conv_kernel,
+                ple.eos_token_id
+            ),
+            (3, 2, 8, 4, 248_044)
+        );
+        assert_eq!(ple.layer_multipliers, mult);
+        assert_eq!(ple.head_offsets, offsets);
+        assert_eq!(ple.head_vocab_sizes, vocabs);
+
+        // 2. HF config (`ple_*`, `indexer_*`, `has_mtp_draft: true`) -> v2 -> mount via Qwen4ArchSpec.
+        let hf_cfg: Config = json!({
+            "architectures": ["Qwen4ExpForCausalLM"],
+            "model_type": "qwen4exp",
+            "text_config": {
+                "vocab_size": 64,
+                "hidden_size": 16,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "partial_rotary_dim": 4,
+                "mrope_sections": [1, 1, 0, 0],
+                "full_attention_interval": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "hc_count": 4,
+                "hc_lowrank": 16,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 16,
+                "shared_expert_intermediate_size": 16,
+                "ple_layer_ids": [1],
+                "ple_ngram_size": 3,
+                "ple_heads_per_ngram": 2,
+                "ple_embd_dim": 8,
+                "ple_conv_kernel": 4,
+                "ple_layer_multipliers": mult,
+                "ple_head_offsets": offsets,
+                "ple_head_vocab_sizes": vocabs,
+                "eos_token_id": 248044,
+                "indexer_num_heads": 2,
+                "indexer_head_dim": 8,
+                "qsa_kpool": 4,
+                "sparse_attention_top_k": 512,
+                "indexer_rotary_dim": 4,
+                "has_mtp_draft": true
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let v2_hf = make_v1_and_migrate(
+            hf_cfg,
+            vec![],
+            &[
+                ("model.language_model.embed_tokens.weight", vec![64, 16], 0.1),
+                ("model.language_model.embed_tokens_per_layer.weight", vec![32, 8], 0.1),
+                ("model.language_model.layers.0.hc_attn.norm.weight", vec![64], 0.3),
+                ("model.language_model.layers.1.hc_attn.norm.weight", vec![64], 0.3),
+                ("model.language_model.layers.1.ple.key.weight", vec![64, 32], 0.1),
+                ("model.language_model.layers.2.hc_attn.norm.weight", vec![64], 0.3),
+                ("model.language_model.layers.3.hc_attn.norm.weight", vec![64], 0.3),
+                ("model.language_model.layers.3.self_attn.q_norm.weight", vec![8], 0.4),
+                ("model.language_model.layers.3.self_attn.indexer.q_proj.weight", vec![16, 16], 0.1),
+                ("model.language_model.layers.3.self_attn.indexer.k_proj.weight", vec![8, 16], 0.1),
+                ("mtp.pre_fc_norm_embedding.weight", vec![16], 0.3),
+                ("mtp.fc.weight", vec![16, 32], 0.1),
+                ("output_hc.norm.weight", vec![64], 0.3),
+                ("lm_head.weight", vec![64, 16], 0.1),
+            ],
+        );
+        let ws_hf = CheckpointWeightStore::new();
+        let mounted_hf = mount_cozytensors_llm_into_store_with_registry(
+            &reg,
+            &ws_hf,
+            "model",
+            &v2_hf,
+            Some("model"),
+            false,
+        )
+        .expect("mount v2 HF-migrated Qwen4");
+        assert!(mounted_hf.facts.has_mtp_draft);
+        let cfg_hf: Qwen4Config = serde_json::from_value(mounted_hf.config_json.clone()).unwrap();
+        assert!(cfg_hf.zero_centered_rmsnorm);
+        assert!(cfg_hf.gdn_repeat_interleave);
+        assert!(cfg_hf.has_mtp_draft);
+        assert_eq!(cfg_hf.ple.as_ref().unwrap().layer_multipliers, mult);
+        assert_eq!(cfg_hf.qsa.as_ref().unwrap().top_k_tokens, 512);
+    }
+
+    #[test]
+    fn qwen4_runtime_mount_refuses_undeclared_ple_and_indexer_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunk_ref = store
+            .put_bytes(&vec![0u8; (16 * tensorfs::format::ALIGN) as usize])
+            .unwrap();
+        let tok_ref = put_wordlevel_tokenizer_json(&store, "hello");
+
+        let base_cfg: Config = json!({
+            "model_type": "qwen4",
+            "vocab_size": 64,
+            "hidden_size": 16,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "mrope_sections": [0, 0, 0, 0],
+            "full_attention_interval": 4,
+            "hc_count": 4,
+            "hc_lowrank": 16,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 16
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let mut reg = LlmArchRegistry::new();
+        register_architectures(&mut reg);
+
+        let mount = |cfg: &Config, keys: &[&str]| -> Result<MountedNativeLlm> {
+            let tensors: Vec<Tensor> = keys
+                .iter()
+                .enumerate()
+                .map(|(idx, key)| make_dummy_tensor(key, idx as u64))
+                .collect();
+            let hdr = Header::new(
+                vec![chunk_ref.clone()],
+                None,
+                vec![Component {
+                    name: "model".into(),
+                    class: ClassRef::default(),
+                    config: cfg.clone(),
+                    tensors,
+                    assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
+                    config_file: None,
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
+            let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            let ck = Arc::new(store.checkpoint(&href).unwrap());
+            let ws = CheckpointWeightStore::new();
+            mount_cozytensors_llm_into_store_with_registry(&reg, &ws, "model", &ck, Some("model"), false)
+        };
+
+        let trunk = [
+            "token_embd.weight",
+            "blk.0.hc_attn_norm.weight",
+            "blk.1.hc_attn_norm.weight",
+            "blk.2.hc_attn_norm.weight",
+            "blk.3.hc_attn_norm.weight",
+            "output_hc_norm.weight",
+            "output.weight",
+        ];
+
+        // 1. PLE table present without `ple` in config -> refused loudly.
+        let err = mount(
+            &base_cfg,
+            &[&trunk[..], &["per_layer_token_embd.weight"]].concat(),
+        )
+        .err()
+        .expect("must refuse undeclared PLE table")
+        .to_string();
+        assert!(err.contains("per-layer embedding") && err.contains("ple"), "{err}");
+
+        // 2. PLE block weight on blk.1 when config declares only `ple.layers = [2]` -> refused loudly.
+        let mut wrong_ple = base_cfg.clone();
+        wrong_ple.insert(
+            "ple".into(),
+            json!({
+                "layers": [2],
+                "ngram_size": 3,
+                "heads_per_ngram": 2,
+                "embd_dim": 8,
+                "conv_kernel": 4,
+                "layer_multipliers": [1, 2, 3],
+                "head_offsets": [0, 8, 16, 24],
+                "head_vocab_sizes": [8, 8, 8, 8]
+            }),
+        );
+        let err = mount(
+            &wrong_ple,
+            &[&trunk[..], &["per_layer_token_embd.weight", "blk.1.ple_key.weight"]].concat(),
+        )
+        .err()
+        .expect("must refuse PLE block missing from ple.layers")
+        .to_string();
+        assert!(err.contains("blk.1") && err.contains("ple.layers"), "{err}");
+
+        // 3. Indexer weight present without `qsa` in config -> refused loudly.
+        let err = mount(
+            &base_cfg,
+            &[&trunk[..], &["blk.3.indexer.q_proj.weight"]].concat(),
+        )
+        .err()
+        .expect("must refuse undeclared QSA indexer")
+        .to_string();
+        assert!(err.contains("indexer") && err.contains("qsa"), "{err}");
+
+        // 4. Indexer weight on recurrent layer 0 -> refused loudly.
+        let mut recurrent_qsa = base_cfg.clone();
+        recurrent_qsa.insert(
+            "qsa".into(),
+            json!({
+                "indexer_heads": 2,
+                "indexer_dim": 8,
+                "kpool": 4,
+                "top_k_tokens": 512,
+                "rotary_dim": 4
+            }),
+        );
+        recurrent_qsa.insert("layer_is_recurrent".into(), json!([true, true, true, false]));
+        let err = mount(
+            &recurrent_qsa,
+            &[&trunk[..], &["blk.0.indexer.q_proj.weight"]].concat(),
+        )
+        .err()
+        .expect("must refuse QSA indexer on recurrent layer")
+        .to_string();
+        assert!(err.contains("blk.0") && err.contains("recurrent"), "{err}");
+
+        // 5. Out-of-range block indexer (`blk.99.indexer.q_proj.weight`) and non-`blk.*`
+        //    MTP indexer (`mtp.layers.0.self_attn.indexer.q_proj.weight`) are caught too (P2-10).
+        let err = mount(
+            &base_cfg,
+            &[&trunk[..], &["blk.99.indexer.q_proj.weight"]].concat(),
+        )
+        .err()
+        .expect("must refuse out-of-range block QSA indexer")
+        .to_string();
+        assert!(err.contains("99") && err.contains("qsa"), "{err}");
+
+        let err = mount(
+            &base_cfg,
+            &[&trunk[..], &["mtp.layers.0.self_attn.indexer.q_proj.weight"]].concat(),
+        )
+        .err()
+        .expect("must refuse mtp.layers.*.indexer.* when qsa is undeclared")
+        .to_string();
+        assert!(err.contains("mtp.layers.0.self_attn.indexer.q_proj.weight") && err.contains("qsa"), "{err}");
+
+        // 6. GGUF `<arch>.attention.recurrent_layers` sets `layer_is_recurrent` without `compress_ratios` (P1-4).
+        let dense_gguf = json!({
+            "general.architecture": "qwen4exp",
+            "qwen4exp.vocab_size": 64,
+            "qwen4exp.embedding_length": 16,
+            "qwen4exp.block_count": 5,
+            "qwen4exp.nextn_predict_layers": 1,
+            "qwen4exp.attention.head_count": 2,
+            "qwen4exp.attention.head_count_kv": 1,
+            "qwen4exp.attention.key_length": 8,
+            "qwen4exp.rope.dimension_count": 4,
+            "qwen4exp.rope.dimension_sections": [1, 1, 0, 0],
+            "qwen4exp.attention.recurrent_layers": [true, false, true, false, false],
+            "qwen4exp.expert_count": 4,
+            "qwen4exp.expert_used_count": 2,
+            "qwen4exp.expert_feed_forward_length": 16
+        });
+        let hf_bytes = cozytensors_hf_cfg_bytes(&dense_gguf, true).unwrap();
+        let dense_cfg = Qwen4Config::from_hf_config_json(&hf_bytes).unwrap();
+        assert_eq!(dense_cfg.trunk_layers, 4);
+        assert_eq!(dense_cfg.layer_is_recurrent, vec![true, false, true, false]);
+        assert!(dense_cfg.qsa.is_none());
     }
 }
