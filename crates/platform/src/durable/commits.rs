@@ -15,10 +15,8 @@ use std::{
 pub struct Durable {
     /// Whether commits are flushed here; false means SQLite syncs each commit itself, or nothing need outlive the disk's machine.
     wal_enabled: AtomicBool,
-    /// Write-ahead log path (`<db>-wal`).
-    wal: PathBuf,
-    /// Main database path, synced if the WAL was already checkpointed away.
-    db: PathBuf,
+    /// Main database path, synced if the write-ahead log (`<db>-wal`) was already checkpointed away.
+    db: Mutex<PathBuf>,
     committed: AtomicU64,
     /// `(flushed_commit, wal_dir_synced)`: held while flushing, so one flush runs at a time.
     flushed: Mutex<(u64, bool)>,
@@ -27,12 +25,9 @@ pub struct Durable {
 
 impl Durable {
     pub fn for_path(db: PathBuf, wal: bool) -> Self {
-        let mut journal = db.as_os_str().to_owned();
-        journal.push("-wal");
         Self {
             wal_enabled: AtomicBool::new(wal),
-            wal: journal.into(),
-            db,
+            db: Mutex::new(db),
             committed: AtomicU64::new(0),
             flushed: Mutex::new((0, false)),
             syncs: AtomicU64::new(0),
@@ -69,6 +64,13 @@ impl Durable {
         self.lock_flushed().1 = false;
     }
 
+    /// Its files are open and were moved: the database is `db` now.
+    pub fn moved(&self, db: PathBuf) {
+        let mut flushed = self.lock_flushed();
+        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = db;
+        flushed.1 = false;
+    }
+
     /// Numbers a commit just made, under the writer lock.
     pub fn committed(&self) -> u64 {
         self.committed.fetch_add(1, Ordering::AcqRel) + 1
@@ -85,11 +87,15 @@ impl Durable {
             return Ok(());
         }
         let covers = self.committed.load(Ordering::Acquire);
-        match OpenOptions::new().write(true).open(&self.wal) {
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        let wal = PathBuf::from(wal);
+        match OpenOptions::new().write(true).open(&wal) {
             Ok(file) => {
                 file.sync_data()?;
                 if !state.1 {
-                    if let Some(parent) = self.wal.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if let Some(parent) = wal.parent().filter(|p| !p.as_os_str().is_empty()) {
                         sync_dir(parent).map_err(|e| match e {
                             crate::Error::Io { source, .. } => source,
                             other => io::Error::other(other.to_string()),
@@ -101,7 +107,7 @@ impl Durable {
             // No WAL: a checkpoint removed it; sync the database file itself and re-sync parent dir on next WAL creation.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 state.1 = false;
-                OpenOptions::new().write(true).open(&self.db)?.sync_data()?;
+                OpenOptions::new().write(true).open(&db)?.sync_data()?;
             }
             Err(e) => return Err(e),
         }

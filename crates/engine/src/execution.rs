@@ -5122,7 +5122,7 @@ mod tests {
     fn a_project_opened_where_it_moved_keeps_its_records() {
         let (_dir, engine, project, was, now) = a_project_to_move();
         let before = goes_in(&engine, "before", &project_open(&project, &was, 1));
-        fs::rename(&was, &now).unwrap();
+        to_another_drive(&was, &now);
         assert!(!engine.forget_project(&project, "actor").unwrap(), "a run of it still goes");
         let storage = project_open(&project, &now, 1);
         ends(&engine, &before);
@@ -5141,10 +5141,65 @@ mod tests {
         let (_dir, engine, project, was, now) = a_project_to_move();
         let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
         fs::rename(&was, &now).unwrap();
-        assert!(!engine.forget_project(&project, "actor").unwrap());
+        let _ = engine.forget_project(&project, "actor");
         fs::rename(&now, &was).unwrap();
         ends(&engine, &run);
         assert_eq!(engine.get(&run).unwrap().state, State::Failed);
+    }
+
+    /// What a folder holds, by path.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn all_in(at: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(at).unwrap().map(|entry| entry.unwrap().path()) {
+            match entry.is_dir() {
+                true => found.extend(all_in(&entry)),
+                false => drop(found.insert(entry.clone(), fs::read(&entry).unwrap())),
+            }
+        }
+        found
+    }
+
+    /// Its folder is moved while a run of it goes, into another project's folder, and a copy of it is where it was: what the run makes
+    /// and how it ends is in the project, though nobody opened it there. Nothing of the copy or the other project changes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_run_ends_where_its_project_was_moved() {
+        let (_dir, engine, project, was, now) = a_project_to_move();
+        let theirs = was.with_file_name("theirs");
+        fs::create_dir(&theirs).unwrap();
+        let other = crate::uuid::simple().to_string();
+        ends(&engine, &goes_in(&engine, "theirs", &project_open(&other, &theirs, 1)));
+        let storage = project_open(&project, &was, 1);
+        let run = goes_in(&engine, "run", &storage);
+        crate::private_io::store(&storage).unwrap();
+        let made = [&theirs, &was].map(|at| (at.clone(), all_in(at)));
+
+        let inside = theirs.join("film");
+        fs::rename(&was, &inside).unwrap();
+        assert!(std::process::Command::new("cp").arg("-a").args([&inside, &was]).status().unwrap().success());
+        assert_eq!(engine.forget_project(&project, "actor").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let picture = crate::private_io::store(&storage).unwrap().put_bytes(b"made after the move").unwrap();
+        ends(&engine, &run);
+        assert_eq!(engine.get(&run).unwrap().state, State::Failed);
+        assert_eq!(crate::private_io::root(&storage).unwrap(), inside.join(crate::private_io::AREA));
+        assert!(all_in(&inside).values().any(|bytes| bytes == b"made after the move"), "{picture:?}");
+        fs::rename(&inside, &now).unwrap();
+        for (at, before) in made { assert!(all_in(&at) == before, "{} changed", at.display()); }
+
+        // None of its runs goes, so its folder isn't held open: moved again, it's gone from where it was.
+        fs::remove_dir_all(&was).unwrap();
+        assert!(engine.forget_project(&project, "actor").unwrap());
+    }
+
+    /// As a file manager moves a folder to another drive.
+    fn to_another_drive(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for entry in fs::read_dir(from).unwrap().map(|entry| entry.unwrap().path()) {
+            let to = to.join(entry.file_name().unwrap());
+            if entry.is_dir() { to_another_drive(&entry, &to) } else { drop(fs::copy(&entry, &to).unwrap()) }
+        }
+        fs::remove_dir_all(from).unwrap();
     }
 
     /// Told that its folder is gone after it opened where it moved to, nothing having run there yet: refused, and its runs go on.

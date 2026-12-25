@@ -104,6 +104,11 @@ impl Records {
         }
     }
 
+    /// Its folder was moved, and `area` is where it is now. Its connection has the files open and goes on.
+    pub(crate) fn moved(&self, area: &Path) {
+        self.durable.moved(area.join("objects.sqlite3"));
+    }
+
     /// After the work in hand: everything on disk and the file let go, so its folder can be unmounted, copied or moved.
     pub(crate) fn close(&self) -> io::Result<()> {
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());

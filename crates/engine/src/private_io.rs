@@ -7,23 +7,33 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::{execution::Engine, project_objects::Records, storage::Store};
 use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
-use platform::durable::create_dir_below;
+use platform::durable::{create_dir_below, FileId};
 use sha2::{Digest, Sha256};
 
 pub(crate) const AREA: &str = ".vault-machine";
 
 struct Verified {
-    descriptor: LocalPrivateStorage,
+    /// With where its folder is now (`holds`).
+    descriptor: Mutex<LocalPrivateStorage>,
+    /// Its folder, open while it has an unfinished run (`keep`), so that it's followed where somebody moves it. None of an encrypted one:
+    /// it would keep its view from being locked.
+    folder: Mutex<Option<Arc<File>>>,
+    /// Its folder was moved to where it is now: its marker may name an earlier place.
+    moved: AtomicBool,
     /// The engines `admit` has opened it for: one that stops and the next may be in one process. Locked while it does.
     open: Mutex<Vec<Weak<Engine>>>,
     actor: String,
     token_hash: [u8; 32],
-    store: Mutex<Option<Arc<Store>>>,
+    /// And the folder it was opened in.
+    store: Mutex<Option<(PathBuf, Arc<Store>)>>,
     records: Mutex<Option<Arc<Records>>>,
     roots: Mutex<crate::storage::Roots>,
 }
@@ -34,15 +44,58 @@ impl Verified {
         if let Some(records) = held.as_ref() {
             return Ok(records.clone());
         }
-        let records = Arc::new(Records::open(&area(&self.descriptor)?)?);
+        let records = Arc::new(Records::open(&area(&self.descriptor())?)?);
         *held = Some(records.clone());
         Ok(records)
     }
-}
 
-/// Whether the folder a scope was verified in is there, and still the one verified.
-fn holds(descriptor: &LocalPrivateStorage, token_hash: &[u8; 32]) -> bool {
-    marker(descriptor).is_ok_and(|marker| digest(&marker.token) == *token_hash)
+    fn descriptor(&self) -> LocalPrivateStorage {
+        self.descriptor.lock().unwrap().clone()
+    }
+
+    /// Whether its folder is there and still the one verified, wherever somebody moved it meanwhile. It may never answer.
+    fn holds(&self) -> bool {
+        let is = |at: &LocalPrivateStorage, moved: bool| {
+            kept_marker(&at.view_root).is_ok_and(|mut marker| {
+                if moved {
+                    marker.storage.view_root.clone_from(&at.view_root);
+                }
+                marker.storage == *at && digest(&marker.token) == self.token_hash
+            })
+        };
+        let known = self.descriptor();
+        // Asked of the folder itself first: a copy may have been put where it was.
+        let folder = self.folder.lock().unwrap().clone();
+        let elsewhere = folder.filter(|folder| !matches!((FileId::of(folder), FileId::at(&known.view_root)), (Ok(is), Ok(there)) if is == there));
+        let now = elsewhere.and_then(|folder| platform::durable::path_now(&folder)).map(|view_root| LocalPrivateStorage { view_root, ..known.clone() });
+        let Some(now) = now.filter(|now| is(now, true)) else { return is(&known, self.moved.load(Ordering::Acquire)) };
+        let records = self.records.lock().unwrap();
+        if let Some(records) = records.as_ref() {
+            records.moved(&now.view_root.join(AREA));
+        }
+        self.moved.store(true, Ordering::Release);
+        *self.descriptor.lock().unwrap() = now;
+        true
+    }
+
+    /// The project has an unfinished run: `Records::keep`, and its folder is followed from here on.
+    fn keep(&self) -> io::Result<()> {
+        self.records()?.keep()?;
+        let at = self.descriptor();
+        let mut folder = self.folder.lock().unwrap();
+        if at.ordinary && folder.is_none() {
+            *folder = File::open(&at.view_root).ok().map(Arc::new);
+        }
+        Ok(())
+    }
+
+    fn let_go(&self) {
+        *self.folder.lock().unwrap() = None;
+        let records = self.records.lock().unwrap().clone();
+        if let Some(records) = records {
+            records.let_go();
+        }
+    }
 }
 
 static VERIFIED: LazyLock<Mutex<HashMap<String, Arc<Verified>>>> = LazyLock::new(Mutex::default);
@@ -96,9 +149,9 @@ pub(crate) fn record_birth(python: &std::path::Path, birth: &platform::process::
     let _writing = BIRTHS_WRITE.lock().unwrap();
     let Some(dir) = BIRTHS.lock().unwrap().clone() else { return Ok(()) };
     let scope = VERIFIED.lock().unwrap().values()
-        .filter(|scope| !scope.descriptor.ordinary && python.starts_with(&scope.descriptor.view_root))
-        .max_by_key(|scope| scope.descriptor.view_root.as_os_str().len())
-        .map(|scope| scope.descriptor.clone());
+        .map(|scope| scope.descriptor())
+        .filter(|scope| !scope.ordinary && python.starts_with(&scope.view_root))
+        .max_by_key(|scope| scope.view_root.as_os_str().len());
     let Some(scope) = scope else { return Ok(()) };
     let path = dir.join(births_key(&scope.project_id, scope.generation, &scope.view_root));
     let mut kept = read_births(&path);
@@ -145,8 +198,17 @@ fn marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
     {
         return Err(denied());
     }
-    let real = platform::durable::canonical(&descriptor.view_root).map_err(|_| denied())?;
-    if real != descriptor.view_root {
+    let marker = kept_marker(&descriptor.view_root)?;
+    if marker.storage != *descriptor {
+        return Err(denied());
+    }
+    Ok(marker)
+}
+
+/// The marker the project in `view_root` holds, whatever place it names.
+fn kept_marker(view_root: &std::path::Path) -> io::Result<LocalPrivateMarker> {
+    let real = platform::durable::canonical(view_root).map_err(|_| denied())?;
+    if real != view_root {
         return Err(denied());
     }
     let path = real.join(LOCAL_PRIVATE_MARKER);
@@ -168,7 +230,6 @@ fn marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
     }
     let marker: LocalPrivateMarker = serde_json::from_slice(&bytes).map_err(|_| denied())?;
     if marker.format_version != 1
-        || marker.storage != *descriptor
         || marker.token.len() != 64
         || !marker.token.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -190,11 +251,7 @@ fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>>
         .ok_or_else(denied)?;
     // Historical records retain their original generation/context. Full project rekey
     // copies their retained blobs into the new encrypted backing before cutover.
-    if descriptor.generation == 0 || descriptor.generation > verified.descriptor.generation {
-        return Err(denied());
-    }
-    let current = marker(&verified.descriptor)?;
-    if digest(&current.token) != verified.token_hash {
+    if descriptor.generation == 0 || descriptor.generation > verified.descriptor().generation || !verified.holds() {
         return Err(denied());
     }
     Ok(verified)
@@ -221,7 +278,7 @@ pub(crate) fn register(
             if old.actor != actor {
                 return Err(denied());
             }
-            if old.descriptor == *descriptor && old.token_hash == token_hash {
+            if old.descriptor() == *descriptor && old.token_hash == token_hash {
                 return Ok(false);
             }
         }
@@ -240,7 +297,9 @@ pub(crate) fn register(
         all.insert(
             project.clone(),
             Arc::new(Verified {
-                descriptor: descriptor.clone(),
+                descriptor: Mutex::new(descriptor.clone()),
+                folder: Mutex::default(),
+                moved: false.into(),
                 open: Mutex::default(),
                 actor: actor.to_owned(),
                 token_hash,
@@ -256,7 +315,7 @@ pub(crate) fn register(
 /// Resolve a verified current mount for a current or retained historical descriptor.
 /// Stored physical view paths are not authoritative across mount/recovery changes.
 pub(crate) fn resolve(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateStorage> {
-    Ok(verified_scope(descriptor)?.descriptor.clone())
+    Ok(verified_scope(descriptor)?.descriptor())
 }
 
 /// Why a link's workspace can't be read: not open here now, or no longer what the link was made for.
@@ -269,10 +328,11 @@ pub(crate) enum Unopened {
 /// project's run reads (cl-1066). An encrypted one, or one encrypted or rekeyed since, is never one.
 pub(crate) fn opened(project_id: &str, generation: u64, actor: &str) -> Result<LocalPrivateStorage, Unopened> {
     let held = VERIFIED.lock().unwrap().get(project_id).cloned().filter(|held| held.actor == actor).ok_or(Unopened::Closed)?;
-    if !held.descriptor.ordinary || held.descriptor.generation != generation {
+    let descriptor = held.descriptor();
+    if !descriptor.ordinary || descriptor.generation != generation {
         return Err(Unopened::Changed);
     }
-    verified_scope(&held.descriptor).map(|scope| scope.descriptor.clone()).map_err(|_| Unopened::Closed)
+    resolve(&descriptor).map_err(|_| Unopened::Closed)
 }
 
 /// Conservative metadata classification for generation/import/JIT probes. It grants
@@ -282,7 +342,7 @@ pub(crate) fn is_private_path(path: &std::path::Path) -> bool {
         .lock()
         .unwrap()
         .values()
-        .any(|scope| path.starts_with(&scope.descriptor.view_root))
+        .any(|scope| path.starts_with(&scope.descriptor.lock().unwrap().view_root))
 }
 
 pub(crate) fn root(descriptor: &LocalPrivateStorage) -> io::Result<PathBuf> {
@@ -311,16 +371,18 @@ fn follows_none(folder: &std::path::Path) -> io::Result<()> {
 /// existing machine-wide store and are never copied here merely because a run is private.
 pub(crate) fn store(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Store>> {
     let scope = verified_scope(descriptor)?;
-    let path = root(&scope.descriptor)?.join("objects");
+    let path = root(&scope.descriptor())?.join("objects");
     let mut held = scope.store.lock().unwrap();
-    if let Some(store) = held.as_ref() {
+    if let Some((_, store)) = held.as_ref().filter(|(at, _)| *at == path) {
         return Ok(store.clone());
     }
     if path.is_dir() {
         follows_none(&path)?;
     }
-    let store = Arc::new(Store::shared(path).map_err(io::Error::other)?);
-    *held = Some(store.clone());
+    // One opened where the folder was is let go first: the store has one owner.
+    *held = None;
+    let store = Arc::new(Store::shared(&path).map_err(io::Error::other)?);
+    *held = Some((path, store.clone()));
     Ok(store)
 }
 
@@ -346,11 +408,11 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
             continue;
         }
         let fresh = !open.iter().any(|by| by.as_ptr() == Arc::as_ptr(engine));
-        let keep = |records: Arc<Records>| {
+        let keep = |_| {
             if fresh {
-                if unfinished()? { records.keep()?; }
+                if unfinished()? { scope.keep()?; }
                 // Its last run may have ended, and let go, just before there was anything to let go.
-                if !unfinished()? { records.let_go(); }
+                if !unfinished()? { scope.let_go(); }
             }
             Ok(())
         };
@@ -369,11 +431,16 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
     }
 }
 
+/// The project has an unfinished run here until `let_go`.
+pub(crate) fn keep(descriptor: &LocalPrivateStorage) -> io::Result<()> {
+    verified_scope(descriptor)?.keep()
+}
+
 /// The project has no unfinished run here any more (`Journal::rested`).
 pub(crate) fn let_go(project_id: &str) {
     let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
-    if let Some(records) = scope.and_then(|scope| scope.records.lock().unwrap().clone()) {
-        records.let_go();
+    if let Some(scope) = scope {
+        scope.let_go();
     }
 }
 
@@ -382,7 +449,7 @@ pub(crate) fn retain(
     objects: &[tensorfs::format::ObjectRef],
 ) -> io::Result<()> {
     let scope = verified_scope(descriptor)?;
-    let storage = store(&scope.descriptor)?;
+    let storage = store(&scope.descriptor())?;
     let retained = scope.roots.lock().unwrap().add(&storage, objects);
     retained
 }
@@ -402,9 +469,8 @@ impl Looked {
 
 /// Whether `project_id` is open here, in a folder that still holds it. The folder may never answer: never asked with a lock held.
 pub(crate) fn look(project_id: &str) -> Looked {
-    let open = VERIFIED.lock().unwrap().get(project_id).map(|scope| (Arc::downgrade(scope), scope.descriptor.clone(), scope.token_hash));
-    let held = open.as_ref().is_some_and(|(_, descriptor, token_hash)| holds(descriptor, token_hash));
-    Looked { scope: open.map(|(scope, ..)| scope), held }
+    let open = VERIFIED.lock().unwrap().get(project_id).cloned();
+    Looked { held: open.as_ref().is_some_and(|scope| scope.holds()), scope: open.as_ref().map(Arc::downgrade) }
 }
 
 /// Root first refuses active jobs and reaps only this scope's idle executors. Then the
@@ -419,7 +485,7 @@ pub(crate) fn forget(project_id: &str, looked: &Looked) -> bool {
     let gone = all.remove(project_id);
     drop(all);
     if let Some(scope) = gone {
-        forget_births(&scope.descriptor.view_root);
+        forget_births(&scope.descriptor().view_root);
     }
     true
 }
@@ -429,11 +495,11 @@ pub(crate) fn close(descriptor: &LocalPrivateStorage, actor: &str) -> io::Result
     let Some(scope) = all.get(&descriptor.project_id).cloned() else {
         return Ok(());
     };
-    if scope.actor != actor || scope.descriptor.generation != descriptor.generation {
+    if scope.actor != actor || scope.descriptor().generation != descriptor.generation {
         return Err(denied());
     }
     let mut store = scope.store.lock().unwrap();
-    if store.as_ref().is_some_and(|store| Arc::strong_count(store) > 1) {
+    if store.as_ref().is_some_and(|(_, store)| Arc::strong_count(store) > 1) {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
             "private input/output handles are still in use",
@@ -550,7 +616,7 @@ pub(crate) fn verified_scopes() -> Vec<LocalPrivateStorage> {
         .lock()
         .unwrap()
         .values()
-        .map(|value| value.descriptor.clone())
+        .map(|value| value.descriptor())
         .collect()
 }
 

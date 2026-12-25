@@ -3400,7 +3400,7 @@ fn insert(
     }
     // Until its project has no unfinished run (`Journal::rested`).
     if let Some(scope) = &invocation.local_private {
-        crate::private_io::records(scope)?.keep()?;
+        crate::private_io::keep(scope)?;
     }
     let objects: Vec<_> = invocation
         .inputs
