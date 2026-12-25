@@ -742,23 +742,103 @@ pub(super) fn synth_h3_latent_upscaler_config(comp: &Component) -> Config {
         channels = s[0];
         in_channels = s[1];
     }
-    let embed_dim = cfg_u64(&comp.config, &["embed_dim"])
-        .or_else(|| shapes.get("embed.0.weight").filter(|s| s.len() == 2).map(|s| s[0]))
+    let embed_dim = shapes
+        .get("embed.0.weight")
+        .filter(|s| s.len() == 2)
+        .map(|s| s[0])
+        .or_else(|| cfg_u64(&comp.config, &["embed_dim"]))
         .unwrap_or(64);
-    let in_blocks = cfg_u64(&comp.config, &["in_blocks"])
-        .or_else(|| count_indexed(&shapes, "in_blocks."))
+
+    // `in_blocks` and `out_blocks` interleave `ResBlockEmb3D` (`in_layers.*`) and
+    // `TemporalConv3D` (`dwconv.*` / `pwconv.*`) under sequential indices `0..N`, so
+    // `count_indexed` overcounts whenever `temporal_every > 0` (e.g. 18 sequential modules
+    // for 12 ResBlocks + 6 TemporalConvs). Count distinct `ResBlockEmb3D` indices directly
+    // and prefer the physical tensor count over stale `comp.config` so re-migrating a buggy
+    // v2 checkpoint self-heals.
+    let count_res_blocks = |stage: &str| -> Option<u64> {
+        let prefix = format!("{stage}.");
+        let mut conv_indices = BTreeSet::new();
+        let mut norm_indices = BTreeSet::new();
+        for k in shapes.keys() {
+            let Some(rest) = k.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((idx_s, tail)) = rest.split_once('.') else {
+                continue;
+            };
+            let Ok(idx) = idx_s.parse::<u64>() else {
+                continue;
+            };
+            if tail == "in_layers.2.weight" {
+                conv_indices.insert(idx);
+            } else if tail == "in_layers.0.weight" {
+                norm_indices.insert(idx);
+            }
+        }
+        if !conv_indices.is_empty() {
+            Some(conv_indices.len() as u64)
+        } else if !norm_indices.is_empty() {
+            Some(norm_indices.len() as u64)
+        } else {
+            None
+        }
+    };
+    let in_res_blocks = count_res_blocks("in_blocks");
+    let out_res_blocks = count_res_blocks("out_blocks");
+    let in_blocks = in_res_blocks
+        .or_else(|| cfg_u64(&comp.config, &["in_blocks"]))
         .unwrap_or(12);
-    let out_blocks = cfg_u64(&comp.config, &["out_blocks"])
-        .or_else(|| count_indexed(&shapes, "out_blocks."))
+    let out_blocks = out_res_blocks
+        .or_else(|| cfg_u64(&comp.config, &["out_blocks"]))
         .unwrap_or(12);
-    let temporal_kernel = cfg_u64(&comp.config, &["temporal_kernel"])
-        .or_else(|| {
-            shapes
-                .iter()
-                .find(|(k, s)| k.ends_with(".dwconv.weight") && s.len() == 5)
-                .map(|(_, s)| s[2])
-        })
+
+    let dwconv_indices = |stage: &str| -> Vec<u64> {
+        let prefix = format!("{stage}.");
+        let mut indices = BTreeSet::new();
+        for k in shapes.keys() {
+            let Some(rest) = k.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((idx_s, tail)) = rest.split_once('.') else {
+                continue;
+            };
+            if tail == "dwconv.weight" {
+                if let Ok(idx) = idx_s.parse::<u64>() {
+                    indices.insert(idx);
+                }
+            }
+        }
+        indices.into_iter().collect()
+    };
+    let in_dw = dwconv_indices("in_blocks");
+    let out_dw = dwconv_indices("out_blocks");
+    let infer_temporal_every = |dw: &[u64]| -> Option<u64> {
+        (dw.len() >= 2)
+            .then(|| dw[1].checked_sub(dw[0] + 1))
+            .flatten()
+            .filter(|&stride| stride > 0)
+    };
+    let temporal_every = if let Some(stride) =
+        infer_temporal_every(&in_dw).or_else(|| infer_temporal_every(&out_dw))
+    {
+        stride
+    } else if in_dw.is_empty() && out_dw.is_empty() {
+        if in_res_blocks.is_some() || out_res_blocks.is_some() {
+            0
+        } else {
+            cfg_u64(&comp.config, &["temporal_every"]).unwrap_or(0)
+        }
+    } else {
+        cfg_u64(&comp.config, &["temporal_every"]).unwrap_or(2)
+    };
+
+    let temporal_kernel = shapes
+        .iter()
+        .find(|(k, s)| k.ends_with(".dwconv.weight") && matches!(s.len(), 3 | 5) && s[2] > 0)
+        .map(|(_, s)| s[2])
+        .or_else(|| cfg_u64(&comp.config, &["temporal_kernel"]))
         .unwrap_or(5);
+
     let mut out = comp.config.clone();
     out.insert("in_channels".into(), json!(in_channels));
     out.insert("channels".into(), json!(channels));
@@ -773,10 +853,7 @@ pub(super) fn synth_h3_latent_upscaler_config(comp: &Component) -> Config {
         "norm_eps".into(),
         json!(cfg_f64(&comp.config, &["norm_eps"]).unwrap_or(1e-5)),
     );
-    out.insert(
-        "temporal_every".into(),
-        json!(cfg_u64(&comp.config, &["temporal_every"]).unwrap_or(2)),
-    );
+    out.insert("temporal_every".into(), json!(temporal_every));
     out.insert("temporal_kernel".into(), json!(temporal_kernel));
     out
 }
