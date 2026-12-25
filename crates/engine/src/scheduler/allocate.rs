@@ -639,7 +639,7 @@ pub fn plan_allocation(
             }
             sim_last_model = Some(job.model_key.clone());
         } else {
-            let any_busy = !pinned.is_empty() || !gpu_owner.is_empty();
+            let any_busy = !pinned.is_empty() || !yielding_now.is_empty() || !gpu_owner.is_empty();
             if let Some(drain_gpus) = find_drain_target(job, &ordered_gpus, &gpu_by_id, ctx, total_gpus, any_busy) {
                 for g in drain_gpus {
                     if is_unclaimed_and_undrained(&g, job.id, Priority::Normal, false, &gpu_owner, &drained_for_same_or_lower)
