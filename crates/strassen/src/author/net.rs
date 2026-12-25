@@ -38,9 +38,11 @@ use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(test)]
 mod f32_tests;
 
-/// Rows in a list that several tokens share. ggml's attention for these adds its values up in F16: the more rows, the less
-/// each step adds beside the sum, until it is rounded away (0.2% at 16,384 rows, 8% at 32,768; llama.cpp#35562).
+/// Rows in a list that several tokens share. ggml's attention for these adds its values up in F16, which goes wrong when
+/// many steps each add little (llama.cpp#35562). A token's rows come as pools of [`LEAST_SHARED_POOL`] or more in a row, so
+/// that each step adds several; tested up to this length.
 pub(crate) const MAX_SHARED_LIST_ROWS: usize = 16_640;
+const LEAST_SHARED_POOL: usize = 4;
 
 /// Typed authoring, recording, validation, planning, and execution error surface for thin models.
 #[derive(Debug, thiserror::Error)]
@@ -5510,7 +5512,7 @@ impl<'p> Net<'p> {
         }
         let k_norm_weight = self.resolve_weight_checked(k_norm_key, Some(&[idx_dim]))?;
         // ggml's attention for tiles of 8 tokens is built for heads of 256. Few tokens, and other heads, have a list each.
-        let tokens_a_list = if seq_q > 8 && head_dim == 256 { 8 } else { 1 };
+        let tokens_a_list = if seq_q > 8 && head_dim == 256 && kpool >= LEAST_SHARED_POOL { 8 } else { 1 };
         let lists = seq_q.div_ceil(tokens_a_list);
         let list_descs = |rows: usize| {
             let blocks = (rows / kpool).max(1).min(tokens_a_list * top_k_blocks);
