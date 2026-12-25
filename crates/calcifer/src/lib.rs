@@ -1749,6 +1749,12 @@ impl Calcifer {
             .map(|api| Arc::clone(&api.packages))
     }
 
+    /// Run `id`, as its record says now.
+    pub(crate) fn run_now(&self, id: &RunId) -> Option<Run> {
+        let row = self.run_store(id.as_str()).and_then(|store| store.run(id.as_str())).ok().flatten()?;
+        self.record(&row).ok()
+    }
+
     /// The run as the API answers it, with what it is doing now.
     pub(crate) fn record(&self, row: &RunRow) -> Result<Run, Error> {
         let journal=self.row_store(row)?;

@@ -784,7 +784,7 @@ fn forget_jobs(tx: &Transaction<'_>, which: &str, values: impl rusqlite::Params)
         statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?
     };
     for (id, key) in &jobs {
-        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1",
+        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1", "DELETE FROM responses WHERE run = ?1",
                     "UPDATE asks SET run = NULL WHERE run = ?1", "DELETE FROM ended_jobs WHERE run = ?1"] {
             tx.execute(sql, [id])?;
         }
@@ -904,6 +904,15 @@ pub(crate) trait RunJournal {
             tx.execute("INSERT OR IGNORE INTO run_routes(run,routed) VALUES(?1,?2)", params![id.as_str(), sealed])?;
             Ok(())
         })
+    }
+    /// What's left of the conversation of response `id` (`responses::compacting`), as long as run `by` is kept. An encrypted project's lies in
+    /// its encrypted folder.
+    fn keep_response(&self, id: &str, by: &str, held: &str) -> Result<()> {
+        self.journal_write(|tx| { tx.execute("INSERT OR REPLACE INTO responses(id,run,held) VALUES(?1,?2,?3)", params![id, by, held])?; Ok(()) })
+    }
+    /// That run, and what's left.
+    fn response(&self, id: &str) -> Result<Option<(String, String)>> {
+        self.journal_read(|conn| Ok(conn.query_row("SELECT run, held FROM responses WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?))
     }
     fn plan_after(&self, key: &str, step: &str) -> Result<()> {
         self.journal_write(|tx| { tx.execute("INSERT OR REPLACE INTO after_steps(key_sha256,step) VALUES(?1,?2)", params![key_digest(key),step])?; Ok(()) })
@@ -2210,6 +2219,7 @@ impl Store {
         writer.execute_batch(crate::project::journal::WORDS)?;
         writer.execute_batch(crate::project::journal::RETRIES)?;
         writer.execute_batch(crate::project::journal::ROUTES)?;
+        writer.execute_batch(crate::project::journal::RESPONSES)?;
         writer.execute_batch(crate::maintenance_source::TABLES)?;
         writer.execute_batch(crate::state::TABLES)?;
         if version == 0 { writer.execute("INSERT INTO erasures (one, made, done) VALUES (1, 0, 0)", [])?; }
