@@ -711,6 +711,15 @@ fn a_box_renders_with_its_own_seed_after_another() {
             let lock = project.folder.lock().unwrap();
             let shot = lock.asset("shot").unwrap();
             assert_eq!((shot.versions.len(), shot.last_number()), (2, 2), "what isn't needed takes no number");
+            // Asked together with one it already has, whichever comes first, a take keeps its number, and the next one gets another.
+            let mut numbers = std::collections::BTreeSet::new();
+            for (one, other) in [(5, 102), (103, 5), (104, 5)] {
+                let (one, other) = tokio::join!(asked(&api, &project, json!({"seeds": [one]})), asked(&api, &project, json!({"seeds": [other]})));
+                for take in one.unwrap().takes.iter().chain(&other.unwrap().takes) {
+                    numbers.extend(decided(&project, take).await.map(|sent| sent.version.number));
+                }
+            }
+            assert!(numbers.len() == 3 && numbers.iter().all(|number| *number > 2), "{numbers:?}");
             api.down().await.unwrap();
         }
     });
