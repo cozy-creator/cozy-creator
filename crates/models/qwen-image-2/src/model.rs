@@ -27,7 +27,7 @@ use strassen_model::PDD_SLOT;
 
 #[cfg(test)]
 use crate::is_quantizable_block_linear;
-use crate::{PrefixScatterRun, PrefixSegment, QwenImage2Config};
+use crate::{PrefixScatterRun, PrefixSegment, QWEN2_ROPE_THETA, QwenImage2Config};
 
 #[derive(Clone, Copy)]
 struct BlockMods<'g> {
@@ -103,6 +103,43 @@ fn block_qkv_rope<'g>(
     let v = blk.reshape(v_flat, [1, seq_len, heads, hd])?;
     let (q, k) = attn.qk_norm_rope_named(q, k, cos, sin, "norm_q", "norm_k", eps, true)?;
     Ok((q, k, v))
+}
+
+fn block_kv_rope<'g>(
+    blk: &Ops<'g>,
+    h: Value<'g>,
+    mods: BlockMods<'g>,
+    cos: Value<'g>,
+    sin: Value<'g>,
+    seq_len: usize,
+    cfg: &QwenImage2Config,
+) -> AuthorResult<(Value<'g>, Value<'g>)> {
+    let (d, heads, hd, eps) = (
+        cfg.hidden_dim() as usize,
+        cfg.num_attention_heads as usize,
+        cfg.attention_head_dim as usize,
+        cfg.eps,
+    );
+    let n1 = blk.modulate(
+        h,
+        &Mod {
+            shift: None,
+            scale: mods.scale1,
+            rows: Rows::PerBatch,
+        },
+        Norm::LAYER,
+        eps,
+    )?;
+    let attn = blk.sub("attn");
+    // Emit K/V linears back-to-back on `n1` so `LiveExecBackend` quantizes `n1` once while
+    // skipping unused `to_q`, `norm_q`, and Q RoPE on the final prefix block.
+    let k_flat = attn.linear("to_k", n1, d)?;
+    let v_flat = attn.linear("to_v", n1, d)?;
+    let k = blk.reshape(k_flat, [1, seq_len, heads, hd])?;
+    let v = blk.reshape(v_flat, [1, seq_len, heads, hd])?;
+    let k_normed = attn.rms_norm_weighted("norm_k", k, eps)?;
+    let k_rope = blk.rope(k_normed, cos, sin, true, QWEN2_ROPE_THETA as f32)?;
+    Ok((k_rope, v))
 }
 
 fn block_out_and_mlp<'g>(
@@ -253,10 +290,11 @@ pub fn forward_prefix_block<'g>(
 
     ops.block(idx, "transformer_blocks", |blk| {
         let mods = slice_block_mods(blk, mods_flat, cfg)?;
-        let (q, k, v) = block_qkv_rope(blk, h, mods, cos_prefix, sin_prefix, prefix_len, cfg)?;
         if !compute_next_h {
+            let (k, v) = block_kv_rope(blk, h, mods, cos_prefix, sin_prefix, prefix_len, cfg)?;
             return Ok(vec![k, v]);
         }
+        let (q, k, v) = block_qkv_rope(blk, h, mods, cos_prefix, sin_prefix, prefix_len, cfg)?;
 
         let mut seg_outs = Vec::with_capacity(prefix_segments.len());
         for &seg in prefix_segments {

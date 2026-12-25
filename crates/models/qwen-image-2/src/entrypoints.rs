@@ -317,24 +317,40 @@ impl Qwen2PrefixOptPolicy {
 }
 
 /// Conservative estimate of resident Qwen-Image 2.1 DiT weights + active step working VRAM +
-/// 2 rotating KV staging slots so `KvCacheConfig.vram_budget_bytes` preserves resident DiT
-/// weights on 24–32 GiB GPUs and streams cleanly via Tier 1 (`PinnedHost`) / Tier 2 (`Disk`)
-/// under tight 6–12 GiB VRAM caps (`cr-612` / `FIR-549`).
+/// KV arena/staging headroom so `KvCacheConfig.vram_budget_bytes` preserves resident DiT weights
+/// on 24–32 GiB GPUs (for both BF16 and INT8/FP8 checkpoints) and streams cleanly via Tier 1
+/// (`PinnedHost`) / Tier 2 (`Disk`) under tight 6–12 GiB VRAM caps (`cr-612` / `FIR-549`).
 fn estimate_qwen2_dit_working_bytes(
     cfg: &QwenImage2Config,
     prefix_len: usize,
     target_len: usize,
+    sample_to_q_bytes: Option<u64>,
 ) -> u64 {
     let d = cfg.hidden_dim();
     let ff = cfg.mlp_hidden_dim();
     let layers = cfg.num_layers as u64;
     let per_layer_params = 4 * d * d + 3 * d * ff;
-    let dit_weights_bytes = layers.saturating_mul(per_layer_params).saturating_mul(125) / 100;
+    // Derive actual bytes-per-param (x100) from the mounted `to_q.weight` so BF16 (~2.0 B/param,
+    // ~15 GiB total) is never underestimated while INT8/FP8 (~1.15 B/param, ~8.2 GiB) and 4-bit
+    // checkpoints unlock full Tier 0 VRAM residency. Fall back conservatively to BF16 (205).
+    let sample_params = d.saturating_mul(d).max(1);
+    let bpp_x100 = sample_to_q_bytes
+        .filter(|&b| b > 0)
+        .map_or(205u64, |b| {
+            let measured = b.saturating_mul(100).div_ceil(sample_params);
+            // Add 15% overhead for quantization scales/headers, shared embeddings, and norms.
+            measured.saturating_mul(115).div_ceil(100).clamp(60, 240)
+        });
+    let dit_weights_bytes = layers
+        .saturating_mul(per_layer_params)
+        .saturating_mul(bpp_x100)
+        / 100;
     let active_rows = prefix_len.max(target_len) as u64;
     let act_bytes = active_rows.saturating_mul(d).saturating_mul(8)
         + active_rows.saturating_mul(ff).saturating_mul(4);
-    // 2× BF16 active (K_prefix, V_prefix) + 2 rotating FP8 staging slots = 8 B/elem.
-    let kv_active_bytes = (prefix_len as u64).saturating_mul(d).saturating_mul(8);
+    // ~18 B/elem active KV headroom: arena copy (4 B) + BF16 read (4 B) + SDPA concat (4 B) +
+    // 2 rotating staging slots (4–6 B).
+    let kv_active_bytes = (prefix_len as u64).saturating_mul(d).saturating_mul(18);
     let base = dit_weights_bytes
         .saturating_add(act_bytes)
         .saturating_add(kv_active_bytes);
@@ -403,7 +419,7 @@ async fn maybe_compress_qwen2_ref_latents<'r>(
             let compressed_ht = HostTensor::from_f32_as(
                 &res.latents_f32,
                 [1, res.kept_tokens, packed_in_ch],
-                DType::Bf16,
+                ref_t.dtype(),
             )?;
             *ref_t = req.import(compressed_ht).await?;
             coords_per_ref.push(Some(res.coords_yx));
@@ -485,8 +501,13 @@ async fn run_qwen2_kv_cache_denoise<'r>(
         .with_encrypt_disk(policy.kv_encrypt_disk)
         .with_staging_slots(2);
     if effective_vram > 0 && policy.kv_policy == KvResidencyPolicy::Auto {
-        let working_bytes =
-            estimate_qwen2_dit_working_bytes(cfg, joint.prefix_len, joint.target_len);
+        let sample_to_q_bytes = req.weight_bytes(None, "transformer_blocks.0.attn.to_q.weight");
+        let working_bytes = estimate_qwen2_dit_working_bytes(
+            cfg,
+            joint.prefix_len,
+            joint.target_len,
+            sample_to_q_bytes,
+        );
         kv_cfg = kv_cfg.with_vram_budget(effective_vram.saturating_sub(working_bytes));
     }
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
@@ -558,6 +579,7 @@ async fn run_qwen2_kv_cache_denoise<'r>(
             drop((k_p, v_p));
         }
         drop((h_prefix, prefix_mods, cos_prefix, sin_prefix));
+        req.sync_compute()?;
     }
     let prefix_ms = t_prefix0.elapsed().as_secs_f64() * 1000.0;
 
@@ -644,6 +666,7 @@ async fn run_qwen2_kv_cache_denoise<'r>(
             .await?;
         drop((h, step_mods, norm_out_scale, dt_dev));
         cur_latent = next_latent;
+        req.sync_compute()?;
 
         req.sampled(s_idx + 1, total_steps, STAGE_DENOISING, resumable);
         if resumable
@@ -977,7 +1000,10 @@ async fn run_qwen2_entrypoint<'r>(
             enc_refs.push(qwen_image_vae_encode_packed_on_request(req, VAE_SLOT, ht, &vae_cfg).await?);
         }
         let protect_first = policy.protect_edit_target_ref
-            && (layout.has_edit_target || layout.upscale || interior_preserve);
+            && (layout.has_edit_target
+                || layout.edit_frame.is_some()
+                || layout.upscale
+                || interior_preserve);
         let (enc_refs, ref_compressed_coords, spatial_stats) = maybe_compress_qwen2_ref_latents(
             req,
             enc_refs,
@@ -1075,6 +1101,7 @@ async fn run_qwen2_entrypoint<'r>(
         }
     };
     req.tap("latent.final", &final_latent)?;
+    drop((prompt_embeds, ref_latents));
 
     // 6. Unified Qwen-Image VAE decode + optional masked edit preservation + WebP encode.
     req.stage(STAGE_DECODING);
@@ -2579,6 +2606,33 @@ mod tests {
             .unwrap();
         assert_eq!(stats.refs_compressed, 1);
         assert!(out_f32.iter().all(|v| v.is_finite()));
+
+        // Verify working-bytes estimator accurately distinguishes BF16 vs INT8 checkpoints and
+        // `memory_phase` honors `hw_budget.vram_cap_bytes`.
+        let base = QwenImage2Config::base_21();
+        let d_sq = base.hidden_dim() * base.hidden_dim();
+        let w_int8 = estimate_qwen2_dit_working_bytes(&base, 16_384, 4_096, Some(d_sq));
+        let w_bf16 = estimate_qwen2_dit_working_bytes(&base, 16_384, 4_096, Some(d_sq * 2));
+        let w_fallback = estimate_qwen2_dit_working_bytes(&base, 16_384, 4_096, None);
+        assert!(w_bf16 > w_int8 + 5 * (1u64 << 30), "BF16 estimate ({w_bf16}) must exceed INT8 ({w_int8}) by >5 GiB");
+        assert!(w_fallback >= w_int8 + 4 * (1u64 << 30), "missing weight probe must fall back conservatively");
+
+        let cap = 6 * (1u64 << 30);
+        let (mut capped_host, _) = make_cpu_host_with_proj(Some(cap));
+        let mut h2 = LocalRunHarness::new();
+        let mut env2 = h2.env().with_invoke_meta(InvokeMeta {
+            vram_cap_bytes: Some(cap),
+            ..Default::default()
+        });
+        let snap = capped_host
+            .run_request(&mut env2, 1, |req| {
+                Box::pin(async move {
+                    req.sync_compute()?;
+                    Ok(req.memory_phase(MemoryPhase::Inspect))
+                })
+            })
+            .unwrap();
+        assert_eq!(snap.vram_budget_bytes, cap);
     }
 
     #[test]

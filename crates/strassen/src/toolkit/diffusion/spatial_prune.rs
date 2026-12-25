@@ -19,6 +19,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -205,6 +207,10 @@ fn ratio_to_count(total_tokens: usize, ratio: f32) -> usize {
 /// Detect the dominant smooth border background prototype (e.g. solid white/grey studio canvas on
 /// a character sheet) deterministically without letting a foreground object touching part of the
 /// border pull the background mean.
+///
+/// Requires `>= 35%` of the perimeter to be smooth and match the winning cluster across `>= 2`
+/// distinct edges (requiring `>= 2` matching cells per edge so a 1-row sky/shadow strip whose
+/// corners touch adjacent edges never falsely counts as 3 edges).
 #[allow(clippy::too_many_arguments)]
 fn detect_border_background_prototype(
     latents_f32: &[f32],
@@ -216,7 +222,7 @@ fn detect_border_background_prototype(
     roi_mask: Option<&[bool]>,
     uniform_thresh: f64,
 ) -> Option<Vec<f32>> {
-    if uniform_thresh <= 0.0 {
+    if uniform_thresh <= 0.0 || height < 2 || width < 2 {
         return None;
     }
     let mut border_total = 0usize;
@@ -234,11 +240,7 @@ fn detect_border_background_prototype(
             }
         }
     }
-    let min_cluster = if border_total >= 8 {
-        (border_total.saturating_mul(15)).div_ceil(100).max(4)
-    } else {
-        border_total.clamp(1, 4)
-    };
+    let min_cluster = (border_total.saturating_mul(35)).div_ceil(100).max(4);
     if smooth_border.len() < min_cluster {
         return None;
     }
@@ -254,12 +256,31 @@ fn detect_border_background_prototype(
         let c_vec = patch_slice(latents_f32, c_idx, patch_dim);
         let mut count = 0usize;
         let mut dist_sum = 0.0_f64;
+        let mut edge_counts = [0usize; 4]; // [top, bottom, left, right]
         for &b_idx in &smooth_border {
             let d = symmetric_rel_l2(c_vec, patch_slice(latents_f32, b_idx, patch_dim));
             if d <= uniform_thresh {
                 count += 1;
                 dist_sum += d;
+                let by = b_idx / width;
+                let bx = b_idx % width;
+                if by == 0 {
+                    edge_counts[0] += 1;
+                }
+                if by + 1 == height {
+                    edge_counts[1] += 1;
+                }
+                if bx == 0 {
+                    edge_counts[2] += 1;
+                }
+                if bx + 1 == width {
+                    edge_counts[3] += 1;
+                }
             }
+        }
+        let distinct_edges = edge_counts.iter().filter(|&&n| n >= 2).count();
+        if count < min_cluster || distinct_edges < 2 {
+            continue;
         }
         let better = match best {
             None => true,
@@ -275,10 +296,7 @@ fn detect_border_background_prototype(
         }
     }
 
-    let (best_count, _, best_c_idx) = best?;
-    if best_count < min_cluster {
-        return None;
-    }
+    let (_, _, best_c_idx) = best?;
     let c_vec = patch_slice(latents_f32, best_c_idx, patch_dim);
     let mut accum = vec![0.0_f64; patch_dim];
     let mut members = 0usize;
@@ -291,7 +309,7 @@ fn detect_border_background_prototype(
             members += 1;
         }
     }
-    if members == 0 {
+    if members < min_cluster {
         return None;
     }
     let inv = 1.0_f64 / (members as f64);
@@ -514,8 +532,11 @@ pub fn compress_spatial_ref_tokens(
     );
 
     // 3. Classify every patch into ProtectedFull / DetailFull / UniformDropped / SmoothCandidate.
+    //    `UniformDropped` is determined strictly via 4-connected BFS flood-fill starting from
+    //    border cells matching `bg_proto`, so disconnected interior regions of the same color
+    //    (e.g. a white shirt on a white character sheet) are NEVER dropped!
     let mut classes = vec![CellClass::SmoothCandidate; total_tokens];
-    let mut dropped_uniform_candidates: Vec<(usize, f64)> = Vec::new();
+    let mut matches_bg = vec![false; total_tokens];
     for y in 0..height {
         for x in 0..width {
             let idx = y * width + x;
@@ -535,15 +556,56 @@ pub fn compress_spatial_ref_tokens(
                 && e <= uniform_thresh
                 && symmetric_rel_l2(patch_slice(latents_f32, idx, patch_dim), bg) <= uniform_thresh
             {
-                if is_border_anchor(y, x, height, width, cfg.border_anchor_stride) {
-                    classes[idx] = CellClass::ProtectedFull;
-                } else {
-                    classes[idx] = CellClass::UniformDropped;
-                    dropped_uniform_candidates.push((idx, e));
+                matches_bg[idx] = true;
+            }
+        }
+    }
+
+    let mut border_connected_bg = vec![false; total_tokens];
+    if bg_proto.is_some() {
+        let mut queue = VecDeque::new();
+        for y in 0..height {
+            for x in 0..width {
+                if !is_border_cell(y, x, height, width) {
+                    continue;
                 }
+                let idx = y * width + x;
+                if matches_bg[idx] && !border_connected_bg[idx] {
+                    border_connected_bg[idx] = true;
+                    queue.push_back((y, x));
+                }
+            }
+        }
+        while let Some((cy, cx)) = queue.pop_front() {
+            let neighbors = [
+                (cy > 0).then(|| (cy - 1, cx)),
+                (cy + 1 < height).then(|| (cy + 1, cx)),
+                (cx > 0).then(|| (cy, cx - 1)),
+                (cx + 1 < width).then(|| (cy, cx + 1)),
+            ];
+            for (ny, nx) in neighbors.into_iter().flatten() {
+                let n_idx = ny * width + nx;
+                if matches_bg[n_idx] && !border_connected_bg[n_idx] {
+                    border_connected_bg[n_idx] = true;
+                    queue.push_back((ny, nx));
+                }
+            }
+        }
+    }
+
+    let mut dropped_uniform_candidates: Vec<(usize, f64)> = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            if !border_connected_bg[idx] {
                 continue;
             }
-            classes[idx] = CellClass::SmoothCandidate;
+            if is_border_anchor(y, x, height, width, cfg.border_anchor_stride) {
+                classes[idx] = CellClass::ProtectedFull;
+            } else {
+                classes[idx] = CellClass::UniformDropped;
+                dropped_uniform_candidates.push((idx, energy[idx]));
+            }
         }
     }
 
@@ -620,6 +682,108 @@ pub fn compress_spatial_ref_tokens(
     let mut dropped_uniform_tokens = dropped_uniform_candidates.len();
 
     if emitted.len() > max_keep {
+        // Phase 5a (zero-hole compaction): greedily 2×2-pool remaining lowest-delta aligned 2×2
+        // blocks of non-protected 1×1 tokens first (saving 3 tokens per merge with zero holes!)
+        // before ever dropping tokens under `max_keep_ratio`.
+        let mut full_pos: Vec<Option<usize>> = vec![None; total_tokens];
+        for (pos, tok) in emitted.iter().enumerate() {
+            if let EmittedToken::Full {
+                idx,
+                protected: false,
+                ..
+            } = *tok
+            {
+                full_pos[idx] = Some(pos);
+            }
+        }
+        struct MergeBlockCandidate {
+            max_pair: f64,
+            blk_energy: f64,
+            key: usize,
+            y0: usize,
+            x0: usize,
+            cells: [usize; 4],
+        }
+        let mut merge_candidates: Vec<MergeBlockCandidate> = Vec::new();
+        for by in 0..(height / 2) {
+            let y0 = by * 2;
+            for bx in 0..(width / 2) {
+                let x0 = bx * 2;
+                let c00 = y0 * width + x0;
+                let cells = [c00, c00 + 1, c00 + width, c00 + width + 1];
+                if !cells.iter().all(|&c| full_pos[c].is_some()) {
+                    continue;
+                }
+                let p = [
+                    patch_slice(latents_f32, cells[0], patch_dim),
+                    patch_slice(latents_f32, cells[1], patch_dim),
+                    patch_slice(latents_f32, cells[2], patch_dim),
+                    patch_slice(latents_f32, cells[3], patch_dim),
+                ];
+                let mut max_pair = 0.0_f64;
+                for i in 0..4 {
+                    for j in (i + 1)..4 {
+                        max_pair = max_pair.max(symmetric_rel_l2(p[i], p[j]));
+                    }
+                }
+                if !max_pair.is_finite() {
+                    continue;
+                }
+                let blk_energy = cells
+                    .iter()
+                    .map(|&c| energy[c])
+                    .fold(0.0_f64, f64::max);
+                merge_candidates.push(MergeBlockCandidate {
+                    max_pair,
+                    blk_energy,
+                    key: c00,
+                    y0,
+                    x0,
+                    cells,
+                });
+            }
+        }
+        merge_candidates.sort_by(|a, b| {
+            a.max_pair
+                .total_cmp(&b.max_pair)
+                .then_with(|| a.blk_energy.total_cmp(&b.blk_energy))
+                .then_with(|| b.key.cmp(&a.key))
+        });
+
+        let mut merged_flags = vec![false; emitted.len()];
+        let mut newly_pooled: Vec<EmittedToken> = Vec::new();
+        let mut cur_kept = emitted.len();
+        for cand in &merge_candidates {
+            if cur_kept <= max_keep || cur_kept.saturating_sub(3) < min_keep {
+                break;
+            }
+            for c in cand.cells {
+                if let Some(pos) = full_pos[c] {
+                    merged_flags[pos] = true;
+                }
+            }
+            newly_pooled.push(EmittedToken::Pooled2x2 {
+                y: cand.y0,
+                x: cand.x0,
+                cells: cand.cells,
+                energy: cand.blk_energy,
+            });
+            cur_kept -= 3;
+        }
+        if !newly_pooled.is_empty() {
+            let mut m_idx = 0usize;
+            emitted.retain(|_| {
+                let keep = !merged_flags[m_idx];
+                m_idx += 1;
+                keep
+            });
+            emitted.extend(newly_pooled);
+        }
+    }
+
+    if emitted.len() > max_keep {
+        // Phase 5b (fallback): only after zero-hole 2×2 pooling is exhausted, drop lowest-energy
+        // non-protected tokens (descending row-major key tie-break preserves earlier tokens).
         let mut droppable: Vec<(usize, f64, usize)> = emitted
             .iter()
             .enumerate()
@@ -627,7 +791,6 @@ pub fn compress_spatial_ref_tokens(
                 (!tok.is_protected()).then_some((pos, tok.energy(), tok.row_major_key(width)))
             })
             .collect();
-        // Lowest energy drops first; descending row-major key tie-break preserves earlier tokens.
         droppable.sort_by(|&(_, ea, ka), &(_, eb, kb)| {
             ea.total_cmp(&eb).then_with(|| kb.cmp(&ka))
         });
@@ -1129,5 +1292,124 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn interior_white_shirt_inside_white_character_sheet_is_never_dropped() {
+        // 24×24 white studio character sheet with a sharp character outline ring (`6..18 × 6..18`)
+        // enclosing an interior solid white shirt (`9..15 × 9..15`) whose latent vector is
+        // IDENTICAL to the outer white studio canvas (`[2.0; dim]`)!
+        let (h, w, dim) = (24usize, 24usize, 8usize);
+        let in_char = |y: usize, x: usize| (6..18).contains(&y) && (6..18).contains(&x);
+        let in_shirt = |y: usize, x: usize| (9..15).contains(&y) && (9..15).contains(&x);
+        let latents = make_grid(h, w, dim, |y, x, d| {
+            if in_char(y, x) && !in_shirt(y, x) {
+                let sign = if (y + x + d).is_multiple_of(2) { 1.0 } else { -1.0 };
+                sign * 1.8
+            } else {
+                2.0_f32
+            }
+        });
+
+        let cfg = SpatialRefPruneConfig {
+            uniform_drop_threshold: 0.08,
+            pool_2x2_threshold: 0.16,
+            min_keep_ratio: 0.10,
+            max_keep_ratio: 1.0,
+            border_anchor_stride: 8,
+        };
+        let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
+        assert_conservation(&res);
+
+        // Exterior white studio margins MUST still drop cleanly!
+        assert!(
+            res.dropped_uniform_tokens >= 300,
+            "expected outer studio canvas to drop, got dropped={}",
+            res.dropped_uniform_tokens
+        );
+
+        // Build exact spatial coverage map: every patch of the interior white shirt MUST be
+        // covered either by a 1×1 token OR a 2×2 pooled centroid token (ZERO holes!).
+        let mut covered = vec![false; h * w];
+        for (&(cy, cx), &wt) in res.coords_yx.iter().zip(&res.weights) {
+            if wt == 1 {
+                covered[(cy as usize) * w + (cx as usize)] = true;
+            } else if wt == 4 {
+                let y0 = (cy - 0.5) as usize;
+                let x0 = (cx - 0.5) as usize;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        covered[(y0 + dy) * w + (x0 + dx)] = true;
+                    }
+                }
+            }
+        }
+        for y in 9..15 {
+            for x in 9..15 {
+                assert!(
+                    covered[y * w + x],
+                    "disconnected interior white shirt patch ({y}, {x}) was wrongly dropped!"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_edge_sky_or_shadow_border_does_not_trigger_blank_margin_dropping() {
+        // 12×12 photo with a uniform solid top sky strip (`y == 0` touching top-left & top-right
+        // corners, plus `y == 1` still < 35% of perimeter) above a textured landscape scene.
+        let (h, w, dim) = (12usize, 12usize, 4usize);
+        for sky_rows in [1usize, 2usize] {
+            let latents = make_grid(h, w, dim, |y, x, d| {
+                if y < sky_rows {
+                    1.5_f32
+                } else {
+                    0.5 + 0.25 * (y as f32) + 0.18 * (x as f32) + 0.1 * (d as f32)
+                }
+            });
+            let cfg = SpatialRefPruneConfig {
+                uniform_drop_threshold: 0.08,
+                pool_2x2_threshold: 0.25,
+                min_keep_ratio: 0.0,
+                max_keep_ratio: 1.0,
+                border_anchor_stride: 4,
+            };
+            let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
+            assert_conservation(&res);
+            assert_eq!(
+                res.dropped_uniform_tokens, 0,
+                "single-edge sky strip (rows={sky_rows}) must NOT trigger blank-margin dropping"
+            );
+        }
+    }
+
+    #[test]
+    fn tight_max_keep_ratio_pools_2x2_before_dropping_tokens() {
+        // 8×8 smooth non-blank gradient with adjacent relative delta ~0.08–0.12.
+        // Set `pool_2x2_threshold = 0.04` so the initial pass keeps all 64 patches at 1×1, then
+        // cap via `max_keep_ratio = 0.40` (26 tokens): Phase 5a must compact via zero-hole 2×2
+        // pooling instead of punching holes by dropping tokens!
+        let (h, w, dim) = (8usize, 8usize, 4usize);
+        let latents = make_grid(h, w, dim, |y, x, d| match d {
+            0 => 1.0 + 0.12 * (y as f32),
+            1 => 1.0 + 0.12 * (x as f32),
+            2 => 0.5 + 0.05 * ((y + x) as f32),
+            _ => 0.3,
+        });
+        let cfg = SpatialRefPruneConfig {
+            uniform_drop_threshold: 0.0,
+            pool_2x2_threshold: 0.04,
+            min_keep_ratio: 0.0,
+            max_keep_ratio: 0.40,
+            border_anchor_stride: 0,
+        };
+        let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
+        assert_conservation(&res);
+        assert!(res.kept_tokens <= 26, "kept_tokens={} exceeded max_keep=26", res.kept_tokens);
+        assert_eq!(
+            res.dropped_uniform_tokens, 0,
+            "tight max_keep_ratio must pool 2×2 blocks cleanly before punching holes"
+        );
+        assert!(res.pooled_2x2_tokens >= 13);
     }
 }
