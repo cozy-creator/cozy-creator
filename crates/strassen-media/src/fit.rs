@@ -267,16 +267,26 @@ pub fn cap_reference_video_size(
         nom_w *= scale;
         nom_h *= scale;
     }
-    let cap_w = snap(nom_w);
-    let cap_h = snap(nom_h);
+    let mut cap_w = snap(nom_w);
+    let mut cap_h = snap(nom_h);
+    let max_long_at_min_short =
+        (((max_area / mf) / mf).floor().max(1.0) as u32).saturating_mul(m);
+    if nom_h < mf {
+        cap_w = cap_w.min(max_long_at_min_short);
+    }
+    if nom_w < mf {
+        cap_h = cap_h.min(max_long_at_min_short);
+    }
 
     let src_area = u64::from(src_w) * u64::from(src_h);
     let cap_area = u64::from(cap_w) * u64::from(cap_h);
     if src_area < cap_area {
-        (snap(f64::from(src_w)), snap(f64::from(src_h)))
-    } else {
-        (cap_w, cap_h)
+        let (sw, sh) = (snap(f64::from(src_w)), snap(f64::from(src_h)));
+        if u64::from(sw) * u64::from(sh) <= cap_area {
+            return (sw, sh);
+        }
     }
+    (cap_w, cap_h)
 }
 
 /// Cap `(src_w, src_h)` via [`cap_reference_video_size`] (applying `fit`'s aspect clamp first when
@@ -305,7 +315,11 @@ pub fn fit_capped_reference_rgb8_frames(
         FrameFit::CoverWithin(max_ratio) => clamp_aspect_dims(src_w, src_h, max_ratio.max(1)),
         FrameFit::Cover | FrameFit::Stretch => (src_w, src_h),
     };
-    let dst_size = cap_reference_video_size(eff_w, eff_h, max_canvas.0, max_canvas.1, multiple);
+    let mut dst_size = cap_reference_video_size(eff_w, eff_h, max_canvas.0, max_canvas.1, multiple);
+    if let FrameFit::CoverWithin(max_ratio) = fit {
+        // Re-clamp post-snap so grid rounding never pushes aspect ratio outside `[1/k, k]`.
+        dst_size = clamp_aspect_dims(dst_size.0, dst_size.1, max_ratio.max(1));
+    }
     let fitted = fit_resampled_rgb8_frames(
         raw_frames,
         num_frames,
@@ -482,20 +496,6 @@ pub const fn clamp_aspect_dims(width: u32, height: u32, max_ratio: u32) -> (u32,
     )
 }
 
-/// Shrink `(height, width)` by `divisor` and round each edge to the nearest positive multiple of
-/// `grid` (ties-to-even, matching Python `round()`).
-#[inline]
-pub fn scaled_grid_size(height: u32, width: u32, divisor: u32, grid: u32) -> (u32, u32) {
-    let d = f64::from(divisor.max(1));
-    let g = grid.max(1);
-    let gf = f64::from(g);
-    let shrink = |edge: u32| -> u32 {
-        let cells = (f64::from(edge) / d / gf).round_ties_even() as u32;
-        cells.saturating_mul(g).max(g)
-    };
-    (shrink(height), shrink(width))
-}
-
 /// Sample video frame indices uniformly from `num_frames` at `fps` onto `sample_fps`
 /// (banker-rounded, deduplicated) and compute midpoint timestamps for each `temporal_patch` block
 /// (padding a trailing partial block by repeating the last timestamp).
@@ -620,7 +620,6 @@ mod tests {
         assert_eq!(resample_frame_count_at_fps(0, 24.0, 24), None);
 
         assert_eq!(clamp_aspect_dims(4000, 100, 4), (400, 100));
-        assert_eq!(scaled_grid_size(768, 1344, 2, 32), (384, 672));
 
         let (idx, ts) = sample_uniform_video_frames(36, 24.0, 2.0, 2).unwrap();
         assert_eq!(idx, vec![0, 12, 24]);
@@ -748,11 +747,21 @@ mod tests {
         assert_eq!(cap_reference_video_size(1, 1, 1344, 768, 32), (32, 32));
         assert_eq!(cap_reference_video_size(0, 720, 1344, 768, 32), (32, 32));
 
+        // Extreme unclamped aspect ratios stay strictly within max_w * max_h even when the short
+        // edge clamps up to `multiple`.
+        let (ext_w, ext_h) = cap_reference_video_size(100_000, 10, 1344, 768, 32);
+        assert_eq!((ext_w, ext_h), (32_256, 32));
+        assert!(u64::from(ext_w) * u64::from(ext_h) <= 1344 * 768);
+        let (ext_tw, ext_th) = cap_reference_video_size(10, 100_000, 1344, 768, 32);
+        assert_eq!((ext_tw, ext_th), (32, 32_256));
+        assert!(u64::from(ext_tw) * u64::from(ext_th) <= 1344 * 768);
+
         // Reusable across non-H3 canvases (e.g. LTX-2.5 1280x704 grid 64).
         assert_eq!(cap_reference_video_size(3840, 2160, 1280, 704, 64), (1280, 704));
         assert_eq!(cap_reference_video_size(640, 448, 1280, 704, 64), (640, 448));
 
-        // Combined frame-prep helper downscales oversized input and preserves smaller input.
+        // Combined frame-prep helper downscales oversized input, preserves smaller input, and
+        // enforces strict post-snap aspect ratio bounds under `FrameFit::CoverWithin`.
         let big = vec![96u8; 128 * 64 * 3];
         let (big_dst, big_out) = fit_capped_reference_rgb8_frames(
             &big,
@@ -780,5 +789,20 @@ mod tests {
         .unwrap();
         assert_eq!(small_dst, (48, 32));
         assert_eq!(small_out.len(), 48 * 32 * 3);
+
+        let skinny = vec![77u8; 256 * 47 * 3];
+        let (skinny_dst, skinny_out) = fit_capped_reference_rgb8_frames(
+            &skinny,
+            1,
+            &[0],
+            (256, 47),
+            (1344, 768),
+            32,
+            FrameFit::CoverWithin(4),
+        )
+        .unwrap();
+        assert_eq!(skinny_dst, (128, 32));
+        assert!(skinny_dst.0 <= skinny_dst.1 * 4);
+        assert_eq!(skinny_out.len(), 128 * 32 * 3);
     }
 }

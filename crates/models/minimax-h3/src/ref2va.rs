@@ -99,9 +99,12 @@ pub fn clip_canvas_size(width: u32, height: u32) -> Result<CanvasSize> {
         H3_DEFAULT_HEIGHT,
         H3_CANVAS_MULTIPLE,
     );
+    // Re-clamp after grid snapping: both axes are already multiples of `H3_CANVAS_MULTIPLE`, so
+    // `within_ratio` preserves 32-px alignment, never upscales, and strictly guarantees `[1/4, 4]`.
+    let (final_w, final_h) = within_ratio(cap_w, cap_h);
     Ok(CanvasSize {
-        width: cap_w,
-        height: cap_h,
+        width: final_w,
+        height: final_h,
     })
 }
 
@@ -901,6 +904,11 @@ impl Ref2VaPackedPlan {
             .iter()
             .filter(|&&k| k)
             .count();
+        // Every unprotected condition video row sits at packed index `>= old_prefix` and contributes
+        // 1 to the sum `carried_video_rows + guide_video_rows + ref_video_rows`, which is used
+        // solely as a combined subtraction inside `protected_prefix()`. Decrementing the dropped
+        // unprotected count across these counters preserves `protected_prefix()` exactly across
+        // mixed unprotected categories (e.g. PCRG pruning of guide/ref/carried rows).
         if dropped_unprotected_cond_v > 0 {
             let mut rem = dropped_unprotected_cond_v;
             for counter in [
@@ -1042,7 +1050,9 @@ impl Ref2VaPackedPlan {
     ) -> Result<usize> {
         let [_, patch_h, patch_w] = self.patch_size;
         let mut offset = start;
-        let mut total_moved = 0usize;
+        let mut runs = Vec::new();
+        // Pre-validate every reference shape and total row count before mutating `self` so an
+        // error never leaves the packed sequence partially permuted.
         for r in references {
             if !matches!(r.kind, RefKind::Image | RefKind::Video) {
                 continue;
@@ -1058,9 +1068,7 @@ impl Ref2VaPackedPlan {
                 ));
             }
             if r.is_public_video() {
-                let moved = self.unprotect_video_run(offset, total_rows)?;
-                self.ref_video_rows += moved;
-                total_moved += moved;
+                runs.push((offset, total_rows));
             }
             offset += total_rows;
         }
@@ -1069,6 +1077,13 @@ impl Ref2VaPackedPlan {
                 "video reference rows ({offset}) disagree with num_condition_video_rows ({})",
                 self.num_condition_video_rows
             )));
+        }
+
+        let mut total_moved = 0usize;
+        for (run_offset, run_rows) in runs {
+            let moved = self.unprotect_video_run(run_offset, run_rows)?;
+            self.ref_video_rows += moved;
+            total_moved += moved;
         }
         Ok(total_moved)
     }
@@ -1394,9 +1409,18 @@ mod tests {
         assert_eq!(clip_canvas_size(64, 64).unwrap(), CanvasSize { width: 64, height: 64 });
         assert!(clip_canvas_size(0, 720).is_err());
 
-        // Extreme 8:1 aspect ratio clamps via `within_ratio` before capping.
+        // Extreme aspect ratios clamp strictly into `[1/4, 4]` even after 32-px grid snapping.
         let extreme = clip_canvas_size(3200, 400).unwrap();
-        assert!(extreme.width <= extreme.height * H3_MAX_CANVAS_RATIO + H3_CANVAS_MULTIPLE);
+        assert_eq!(extreme, CanvasSize { width: 1536, height: 384 });
+        assert!(extreme.width <= extreme.height * H3_MAX_CANVAS_RATIO);
+        assert_eq!(extreme.width % H3_CANVAS_MULTIPLE, 0);
+        assert_eq!(extreme.height % H3_CANVAS_MULTIPLE, 0);
+
+        let tiny_skinny = clip_canvas_size(256, 47).unwrap();
+        assert_eq!(tiny_skinny, CanvasSize { width: 128, height: 32 });
+        assert!(tiny_skinny.width <= tiny_skinny.height * H3_MAX_CANVAS_RATIO);
+        assert_eq!(tiny_skinny.width % H3_CANVAS_MULTIPLE, 0);
+        assert_eq!(tiny_skinny.height % H3_CANVAS_MULTIPLE, 0);
     }
 
     #[test]
@@ -1452,6 +1476,14 @@ mod tests {
             .iter()
             .map(|&i| plan.row_timestep_plan[0].timestep_indices[i])
             .collect();
+
+        // Invalid reference list must fail atomically BEFORE mutating `plan`.
+        let snapshot = plan.clone();
+        assert!(
+            plan.unprotect_reference_videos(&refs[..refs.len() - 1], anchor_rows + guide_rows)
+                .is_err()
+        );
+        assert_eq!(plan, snapshot);
 
         let moved_guide = plan.unprotect_guide(anchor_rows, guide_rows).unwrap();
         assert_eq!(moved_guide, 4);
