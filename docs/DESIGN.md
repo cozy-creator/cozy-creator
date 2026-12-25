@@ -451,6 +451,8 @@ A warm session retires only enough unused storage to cover the remaining request
 
 Every reclaim pass returns a structured `ReclaimReport` (`requested_bytes`, `reclaimed_bytes`, `rung1_bytes..rung4_bytes`, `evicted_regions`, `rung_reached`) surfaced into worker telemetry and `J6a` cap audits.
 
+**Large tensors that a request keeps are on the card once (`cr-587`):** such as the keys and values of an edit's references, 0.5 MiB a token in Qwen-Image 2.1. A pass that makes 512 MiB or more of values that it reads itself and hands on (`OpGraph::leaving`) copies each to its own buffer right after the step that made it, and the plan gives its room to the next block. The buffers are there before the pass starts and become tensors only when all of it is done. A sampler's step reads what it doesn't change where it lies (`OpGraph::in_place`), from the same size on. Below it, plans stay as they were. A model that knows what a request takes at the least says so with its geometry (`DenoiseGeometry::least_bytes`), and a run that can't fit is refused before anything loads.
+
 ### 4.3 Hard 6 GiB VRAM Cap & Algorithmic Activation Striping
 
 Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory-limit 6GiB` with zero OOMs (`J6a`, `M06`):
@@ -709,7 +711,7 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 | **`J3`** | GPU | Multi-take image render (`--seed` distinct pixels + unknown-input refusal `M05`) -> edit (`<base.1>` aspect/delta/ref binding `M04`) -> upscale (`<edit_base.1>` strictly larger) -> `inspect`/`compare`. |
 | **`J4`** | GPU | `qwen4/ask` strict JSON schema validation, `cozy route`, `cozy/auto` canvas render that passes the user's prompt through unchanged, `qwen4/caption` VLM verification. |
 | **`J5`** | GPU | Video+audio render (`ltx-2.5/generate`), `strassen-media::Mp4Reader` multi-frame variance + motion + non-silent audio (`M11`), `cozy/edit` timeline cut + `.otio` companion (`M12`), `--verify-graph` (`M01`–`M03`). |
-| **`J6a`** | GPU | RAII `--gpu-memory-limit 6GiB` cap: heavy DiT -> `qwen4/ask` -> second DiT through VAE decode; asserts peak & transient VRAM `<= cap`, zero OOMs, varena async dedup integrity (`M06`, `M10`). |
+| **`J6a`** | GPU | RAII `--gpu-memory-limit 6GiB` cap: heavy DiT -> `qwen4/ask` -> second DiT through VAE decode; then an edit and a person swap at 4 MP under 12, 16 and 24 GiB, where one that can't fit has to say so before it starts; asserts peak & transient VRAM `<= cap`, zero OOMs, varena async dedup integrity (`M06`, `M10`). |
 | **`J6b`** | Multi-GPU | Background multi-GPU video render enters denoising (`step >= 1`), 3 concurrent `RequestPriority::Interactive` `cozy route` calls execute on contended machine while video yields and resumes (`M07`–`M09`, `M14`). |
 | **`J7a`** | CPU | Machine lifecycle (`ls`/`show`/`logs`) + two-Calcifer zero-knowledge `VaultPeer` pairing (`share --tier vault` / `join` / `vault sync`), scanning peer disk for zero plaintext canary or media bytes. |
 | **`J7b`** | GPU | Live `cozy machine update --engine / --strassen` hot-swap + atomic kernel co-install rollback (`M13`, `M16`) verifying `engine_version`, git SHA, binary digest, and `SIDECAR_SCHEMA_HASH`. |

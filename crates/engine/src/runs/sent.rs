@@ -625,7 +625,7 @@ mod tests {
             ("stopped as a worker has no memory for it", &|| {
                 let run = running("too large");
                 engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
-                engine.wait_for_vram(&run, 1).unwrap();
+                engine.wait_for_vram(&run, 1, "").unwrap();
                 run
             }),
             ("answered from a memo", &|| {

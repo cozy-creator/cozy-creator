@@ -523,6 +523,11 @@ pub trait ExecBackend {
         self.copy_device_input(slice, expected_desc, handle)
     }
 
+    /// Copies an output that has just been made to where it stays.
+    fn output_leaves(&mut self, _val_id: ValId, _slice: &ArenaSlice) -> Result<(), ExecError> {
+        unsupported_device_tensors("output_leaves")
+    }
+
     fn retain_device_output(
         &mut self,
         _val_id: ValId,
@@ -635,6 +640,35 @@ pub(super) fn refuse_away_from_its_place(
     Ok(())
 }
 
+pub(crate) fn outputs_leave<B: ExecBackend>(
+    backend: &mut B,
+    leaving: &BTreeSet<ValId>,
+    after: &ScheduleOp,
+) -> Result<(), ExecError> {
+    if let ScheduleOp::ComputeNode { output_slices, .. } = after
+        && !leaving.is_empty()
+    {
+        for (val, slice) in output_slices.iter().filter(|(val, _)| leaving.contains(val)) {
+            backend.output_leaves(*val, slice)?;
+        }
+    }
+    Ok(())
+}
+
+/// An output leaves for the device only: at the end it isn't in the arena any more.
+pub(crate) fn refuse_leaving_for_host(
+    graph: &OpGraph,
+    output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+) -> Result<(), ExecError> {
+    match graph.leaving.iter().find(|val| output_bindings.get(val) != Some(&ExecOutputBinding::Device)) {
+        None => Ok(()),
+        Some(val) => Err(ExecError::Unsupported {
+            context: format!("output {val}"),
+            detail: "an output that leaves the arena early must stay on the device".to_owned(),
+        }),
+    }
+}
+
 pub(crate) fn execute_plan_inner<B: ExecBackend>(
     graph: &OpGraph,
     plan: &CompiledPlan,
@@ -645,6 +679,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
 ) -> Result<BoundExecOutput, ExecError> {
     // 1. Always verify schedule safety before touching backend resources.
     let check_receipt = plan.verify(graph)?;
+    refuse_leaving_for_host(graph, output_bindings)?;
 
     // 2. Validate required graph inputs upfront (host lengths + device generation/descriptor)
     //    before prepare() mutates warm backend state. Refuse device bindings on tiled tiers
@@ -941,6 +976,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
                 backend.terminal_join(drain_events)?;
             }
         }
+        outputs_leave(backend, &graph.leaving, op)?;
     }
 
     // 6. Export declared graph outputs into host buffers and/or pre-allocated device buffers.

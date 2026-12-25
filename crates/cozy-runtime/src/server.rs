@@ -6028,7 +6028,11 @@ impl ExecutorSession {
                             } => (
                                 "device_out_of_memory",
                                 format!(
-                                    "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
+                                    "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B){}",
+                                    match prepared_app.geometry {
+                                        Some(g) if g.reference_tokens > 0 => ". Fewer or smaller references, or a smaller size, need less.",
+                                        _ => "",
+                                    }
                                 ),
                                 needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes),
                                 json!({

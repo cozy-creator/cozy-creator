@@ -957,7 +957,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
             }
         }
         let final_compute_pos = compute_ops.len();
-        for &out_val in &graph.outputs {
+        for &out_val in graph.outputs.iter().filter(|out| !graph.leaving.contains(out)) {
             last_use_compute_pos.insert(out_val, final_compute_pos);
         }
         tile_last_use_per_op.push(last_use_compute_pos);
@@ -2033,6 +2033,19 @@ fn verify_segment_opts(
             }
             Ok(())
         };
+
+        for (i, op) in plan.schedule[seg.start_op..seg.end_op].iter().enumerate() {
+            let at = seg.start_op + i;
+            if let ScheduleOp::ComputeNode { output_slices, .. } = op
+                && output_slices.iter().any(|(v, _)| graph.leaving.contains(v))
+                && (opt.skip_ops.contains(&at) || opt.decode_fusions.skip_ops.contains(&at))
+            {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.skip_ops[{at}]"),
+                    detail: "an output that leaves the arena is made by a merged step".to_owned(),
+                });
+            }
+        }
 
         // Check every alias slice is backed and never aliases a graph output or graph input.
         for (&val, slice) in &opt.alias_slice {

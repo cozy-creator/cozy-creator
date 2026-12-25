@@ -46,7 +46,7 @@ use strassen_model::{
     validate_ref_grids_tokens,
 };
 
-use crate::model::{forward_prefix, forward_step};
+use crate::model::{forward_prefix, forward_step, least_bytes};
 use crate::{
     QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_IMG_TOKENS_PER_SLOT, QWEN2_SIZE_MULTIPLE,
     QwenImage2Config, QwenImage2SchedulerConfig, build_joint_layout, build_qwen2_schedule,
@@ -554,6 +554,8 @@ async fn run_qwen2_entrypoint<'r>(
         }
     };
     let denoise_ms = t_denoise0.elapsed().as_secs_f64() * 1000.0;
+    // The decoder needs their room.
+    drop(prefix_kv);
     req.tap("latent.final", &final_latent)?;
 
     // 6. Unified Qwen-Image VAE decode + optional masked edit preservation + WebP encode.
@@ -718,7 +720,12 @@ fn finalize_qwen2_hints(
 ) -> strassen_model::Result<EntrypointPrepareHints> {
     let (layout, summary) = build_qwen2_layout(ctx.entrypoint, spec, *ctx.overrides, ctx.is_staged)?;
     let (turbo, upscale) = (layout.turbo, layout.upscale);
+    let (references, target) = (layout.total_ref_tokens as usize, (layout.rows * layout.cols) as usize);
     let mut hints = EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout);
+    if references > 0 {
+        let least = least_bytes(references, target, &QwenImage2Config::base_21());
+        hints.geometry = hints.geometry.map(|geometry| geometry.with_least_bytes(least));
+    }
     if turbo { hints.lora_activations.insert("turbo_lora".into(), 1.0); }
     if upscale { hints.lora_activations.insert("restore_lora".into(), 1.0); }
     Ok(hints)
@@ -1052,6 +1059,7 @@ mod tests {
         assert_eq!((layout.references[0].prep_width, layout.references[0].prep_height), (896, 1184));
         assert_eq!(layout.total_ref_tokens, 4144);
         assert_eq!(geom.reference_tokens, layout.total_ref_tokens);
+        assert!(geom.least_bytes > 4144 * (512 << 10), "a reference's keys and values take half a MiB for each token");
         assert!(layout.references[0].digest.starts_with("sha256:"));
         assert_eq!(hints.output_meta.references[0].digest, layout.references[0].digest);
     }

@@ -395,3 +395,143 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
         is_quantizable_block_linear,
     )
 }
+
+/// The least that [`forward_prefix`] over `prefix` tokens and [`forward_step`] over `target` take beside weights: all keys
+/// and values, and what one block's MLP holds as it multiplies its gate. INT8 weights take 1.5 rows more, but nobody has
+/// chosen the weights yet.
+pub fn least_bytes(prefix: usize, target: usize, cfg: &QwenImage2Config) -> u64 {
+    let row = 2 * cfg.hidden_dim() as usize;
+    (2 * cfg.num_layers * row * prefix + 10 * row * prefix.max(target)) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use strassen::exec::graph::{OpGraph, OpKind};
+    use strassen::models::DitArchitecture as _;
+    use strassen::exec::{ExecTarget, allocate_arena, plan_residency_ladder, resolve_workspaces, select_kernels_for_graph, verify_schedule};
+    use strassen::HardwareBudget;
+
+    use super::*;
+    use crate::{QwenImage2Model, build_joint_layout};
+
+    /// The model's weights, with the blocks' linear layers in one encoding.
+    struct Blocks(BTreeMap<String, Vec<usize>>, WeightEncoding);
+
+    impl WeightResolver for Blocks {
+        fn resolve(&self, _slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+            let encoding = if is_quantizable_block_linear(key) { self.1 } else { WeightEncoding::Bf16 };
+            WeightMeta::from_shape(self.0[key].clone(), encoding)
+        }
+
+        fn contains(&self, _slot: &str, key: &str) -> bool {
+            self.0.contains_key(key)
+        }
+    }
+
+    /// The least of the card's memory that a run of `graph` takes beside `kept` bytes, and how much of it are weights.
+    fn need(graph: &OpGraph, kept: u64) -> (u64, u64) {
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 42,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let mut choices = select_kernels_for_graph(graph, ExecTarget::Sm120).unwrap();
+        // The rows of a linear layer quantized to INT8.
+        let quantized = |node: &strassen::exec::graph::OpNode| match &node.op {
+            OpKind::Linear { .. } => graph.value_desc(node.inputs[0]).unwrap().numel().unwrap() as u64,
+            _ => 0,
+        };
+        resolve_workspaces(graph, &mut choices, |node, choice| {
+            Ok(if choice.kernel_id == "gemm_int8_mma" { quantized(node) } else { 0 })
+        })
+        .unwrap();
+        let ladder = plan_residency_ladder(graph, &allocate_arena(graph, &choices).unwrap(), &budget).unwrap();
+        for plan in &ladder.plans {
+            verify_schedule(graph, plan).unwrap();
+        }
+        let bytes = |weights: &[strassen::exec::graph::WeightRef]| weights.iter().map(|w| w.bytes).sum::<u64>();
+        let block = graph.blocks.iter().map(|block| bytes(&block.weights)).max().unwrap();
+        (ladder.plans.iter().map(|plan| plan.peak_total_vram_bytes).min().unwrap() + kept, bytes(&graph.pinned_weights) + block)
+    }
+
+    /// The pass over a prompt with references, one step, and the bytes of the references' keys and values.
+    fn graphs(blocks: WeightEncoding, megapixels: u32, references: usize) -> (OpGraph, OpGraph, u64, u64) {
+        let cfg = QwenImage2Config::base_21();
+        let shapes = QwenImage2Model::base_21().expected_tensors().into_iter();
+        let shapes = shapes.map(|t| (t.key, t.shape.iter().map(|&n| n as usize).collect()));
+        let weights = Blocks(shapes.collect(), blocks);
+        let side = (f64::from(megapixels << 20).sqrt() / 32.0).round() as u32 * 2;
+        let grids: Vec<(u32, u32)> = (0..references).map(|i| if i == 0 { (side, side) } else { (64, 64) }).collect();
+        // Four tokens of a picture take one place in the text.
+        let refs = grids.iter().map(|&(h, w)| (h * w) as usize).sum::<usize>();
+        let mut pads = vec![false; 100];
+        for &(h, w) in &grids {
+            pads.extend(vec![true; (h * w / 4) as usize]);
+            pads.push(false);
+        }
+        let text = pads.len();
+        let joint =
+            build_joint_layout(text, (side, side), &grids, Some(&pads), false, cfg.axes_dims_rope).unwrap();
+        let (prefix, target) = (joint.prefix_len, joint.target_len);
+        assert_eq!(prefix, 100 + references + refs);
+        let bf16 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::Bf16);
+        let f32 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
+        let (hd, t_c) = (cfg.attention_head_dim as usize, cfg.timestep_embed_dim as usize);
+        let (heads, in_c) = (cfg.num_attention_heads as usize, cfg.packed_in_channels() as usize);
+        let inputs = [
+            ("p", bf16(&[1, text, cfg.context_in_dim as usize])),
+            ("r", bf16(&[1, refs, in_c])),
+            ("t0", bf16(&[1, t_c])),
+            ("cp", f32(&[prefix, hd / 2])),
+            ("sp", f32(&[prefix, hd / 2])),
+        ];
+        let pass = Ops::record_multi(&inputs, &weights, |ops, i| {
+            let (runs, segments) = (&joint.prefix_runs, &joint.token_metadata.prefix_segments);
+            forward_prefix(ops, i[0], Some(i[1]), i[2], i[3], i[4], runs, segments, &cfg)
+        })
+        .unwrap();
+        let mut inputs = vec![
+            ("x".to_owned(), f32(&[1, target, in_c])),
+            ("t".to_owned(), bf16(&[1, t_c])),
+            ("ct".to_owned(), f32(&[target, hd / 2])),
+            ("st".to_owned(), f32(&[target, hd / 2])),
+        ];
+        inputs.extend((0..2 * cfg.num_layers).map(|i| (format!("kv{i}"), bf16(&[1, prefix, heads, hd]))));
+        let inputs: Vec<(&str, TensorDesc)> = inputs.iter().map(|(name, desc)| (name.as_str(), desc.clone())).collect();
+        let step = Ops::record(&inputs, &weights, |ops, i| {
+            forward_step(ops, i[0], i[1], i[2], i[3], &i[4..], &cfg, None, &DenseAttention::default())
+        })
+        .unwrap();
+        let kv = 2 * cfg.num_layers * prefix * heads * hd * 2;
+        (pass, step, kv as u64, least_bytes(prefix, target, &cfg))
+    }
+
+    #[test]
+    fn a_references_keys_and_values_are_held_once() {
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        println!("GiB a card must have free: the pass over the references, and a step");
+        for blocks in [WeightEncoding::Int8, WeightEncoding::Bf16] {
+            for (references, megapixels) in (1..=4).flat_map(|n| [1, 2, 4, 16].map(|mp| (n, mp))) {
+                let (pass, step, kv, least) = graphs(blocks, megapixels, references);
+                let ((pass_twice, _), (step_twice, _)) = (need(&pass, kv), need(&step, kv));
+                let made: BTreeSet<_> = pass.outputs.iter().copied().collect();
+                let read: BTreeSet<_> = step.inputs[4..].iter().copied().collect();
+                let ((pass, weights), (step, _)) = (need(&pass.with_leaving(made), kv), need(&step.with_in_place(read), kv));
+                let least = least + weights;
+                println!(
+                    "{blocks:?}, {references} references at {megapixels} MP: held twice {:.2} and {:.2}, once {:.2} and {:.2}; keys and values {:.2}, the check asks for {:.2}",
+                    gib(pass_twice), gib(step_twice), gib(pass), gib(step), gib(kv), gib(least),
+                );
+                // But for a block's own.
+                assert!(pass_twice - pass > kv / 10 * 9 && step_twice - step > kv / 10 * 9);
+                // What is refused can't run, and little is let in that can't.
+                let need = pass.max(step);
+                assert!(least <= need && least > need / 100 * 95);
+            }
+        }
+    }
+}

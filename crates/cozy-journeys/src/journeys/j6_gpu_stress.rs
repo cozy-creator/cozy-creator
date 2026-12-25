@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::{
     harness::{
         CozyRunner, DurableRenderObservation, GpuLimitGuard, HarnessConfig, JourneyError,
-        ScratchProject, random_hex, validate_durable_render_idempotency, validate_run_varena_fills,
+        ScratchProject, parse_last_json, random_hex, validate_durable_render_idempotency, validate_run_varena_fills,
     },
     journeys::{fetch_run_full, require_gpu_machine, resolve_take_details, run_record},
     media::{VideoVerifyOptions, verify_image, verify_mp4},
@@ -964,22 +964,7 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         &scratch.path,
     )?;
     let llm_ms = llm_start.elapsed().as_millis() as u64;
-    let llm_run = run_record(&llm_out);
-    let llm_run_ref = llm_run
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            llm_run
-                .get("number")
-                .and_then(Value::as_u64)
-                .map(|n| n.to_string())
-        })
-        .ok_or_else(|| {
-            JourneyError::Assertion(format!(
-                "qwen4/ask output missing run id/number for VRAM telemetry check: {llm_out}"
-            ))
-        })?;
+    let llm_run_ref = run_ref_of(&llm_out, "qwen4/ask")?;
 
     // 3. Re-render a second DiT take to verify clean swap-back without OOM or wedge.
     runner.run_ok(
@@ -1068,9 +1053,11 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
 
     // Explicitly restore the EXACT prior GPU memory limit and surface any restoration failure!
     limit_guard.restore(runner)?;
+    let edits = edits_at_card_sizes(config, runner, &scratch, &machine)?;
     scratch.mark_succeeded();
     Ok(json!({
         "machine": machine,
+        "edits": edits,
         "gpu_limit": config.gpu_limit,
         "gpu_limit_bytes": cap_bytes,
         "prior_limit_bytes": prior_limit_bytes,
@@ -1088,6 +1075,81 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         "take2": m2,
         "machine_state": shown.get("state"),
     }))
+}
+
+fn run_ref_of(out: &Value, label: &str) -> Result<String, JourneyError> {
+    let run = run_record(out);
+    let id = run.get("id").and_then(Value::as_str).map(str::to_owned);
+    id.or_else(|| run.get("number").and_then(Value::as_u64).map(|n| n.to_string())).ok_or_else(|| {
+        JourneyError::Assertion(format!("{label} output missing run id/number for VRAM telemetry check: {out}"))
+    })
+}
+
+/// Edits at 4 megapixels with the memory of common cards: of one picture, and with a person from a second one. The
+/// references' keys and values are most of what an edit takes. One that can't fit has to say so before it starts.
+fn edits_at_card_sizes(
+    config: &HarnessConfig,
+    runner: &CozyRunner,
+    scratch: &ScratchProject,
+    machine: &str,
+) -> Result<Value, JourneyError> {
+    let picture = |name: &str, prompt: &str| {
+        let yaml = format!(
+            "{name}:\n  kind: image\n  {}:\n    prompt: \"{prompt}\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n    turbo: true\n    seed: 611\n",
+            config.image_tool
+        );
+        runner.run_ok_stdin("apply J6a picture to edit", &["apply", "-f", "-"], &scratch.path, &yaml)?;
+        runner.run_ok("render J6a picture to edit", &["render", name, "--on", machine, "--json"], &scratch.path)?;
+        resolve_take_details(runner, &scratch.path, name, 1)
+    };
+    let scene = picture("scene", "A woman in a yellow raincoat stands on a harbour wall, fishing boats behind her")?;
+    let person = picture("person", "Studio portrait of an old man with a white beard and a blue wool cap, grey background")?;
+
+    let shown = runner.run_json("card of J6a", &["machine", "show", machine, "--json"], &scratch.path)?;
+    let card_bytes = shown.pointer("/status/gpus/0/memory_bytes").and_then(Value::as_u64).unwrap_or(u64::MAX);
+    let mut done = Vec::new();
+    for (limit, swap_fits) in [("12GiB", false), ("16GiB", true), ("24GiB", true)] {
+        let cap_bytes = api::config::parse_size(limit)
+            .map_err(|e| JourneyError::Assertion(format!("invalid limit {limit:?}: {e}")))?;
+        // A card of 24 GB has a little less than 24 GiB.
+        if cap_bytes > card_bytes.saturating_add(1 << 30) {
+            done.push(json!({"limit": limit, "skipped": "the card has less"}));
+            continue;
+        }
+        let guard = GpuLimitGuard::set(runner, machine, limit, &scratch.path)?;
+        for (label, words, second, fits) in [
+            ("edit", "The same picture at night, in the rain, a lamp lit behind her.", None, true),
+            ("person_swap", "Replace the woman in <a> with the man from <b>. Keep the place, the light and the pose.", Some(&person), swap_fits),
+        ] {
+            let mut references = vec![json!({"key": "a", "type": "image", "role": "edit"})];
+            let mut files = vec!["--file".to_owned(), format!("prompt.references.0.file={}", scene.path.display())];
+            if let Some(second) = second {
+                references.push(json!({"key": "b", "type": "image"}));
+                files.extend(["--file".to_owned(), format!("prompt.references.1.file={}", second.path.display())]);
+            }
+            let prompt = format!("prompt:={}", json!({"text": words, "references": references}));
+            let mut args = vec!["run", config.edit_tool.as_str(), "--on", machine, "--no-enhance", &prompt];
+            args.extend(files.iter().map(String::as_str));
+            args.extend(["megapixels=4", "turbo:=true", "seed=612", "--json", "-y"]);
+            let label = format!("{label} at {limit}");
+            if !fits {
+                let refused = runner.run_expect_fail(&label, &args, &scratch.path)?;
+                let ended = parse_last_json(&refused.stdout)?;
+                let why = run_record(&ended).pointer("/reason/message").and_then(Value::as_str).unwrap_or_default();
+                if !why.contains("smaller references") {
+                    return Err(JourneyError::Assertion(format!("{label} doesn't fit and has to say what would: {ended}")));
+                }
+                done.push(json!({"run": label, "refused": true}));
+                continue;
+            }
+            let out = runner.run_json(&label, &args, &scratch.path)?;
+            let telemetry =
+                inspect_run_vram_telemetry(runner, &scratch.path, &run_ref_of(&out, &label)?, &label, cap_bytes)?;
+            done.push(json!({"run": label, "telemetry": telemetry.as_json()}));
+        }
+        guard.restore(runner)?;
+    }
+    Ok(Value::Array(done))
 }
 
 fn inspect_run_vram_telemetry(
