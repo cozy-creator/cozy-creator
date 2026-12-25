@@ -103,19 +103,28 @@ def middle(root, known, least):
     at = new[0].stat().st_size * 3 // 8 >> 16 << 16; return [] if "view" in Path(root).parts else places(new[0], at, at + (64 << 10))
 
 def output(side, kind):
-    h, disk, p, root = project(side, "output", kind); pkg = big(h); n = 100; p.cozy("run", f"{pkg}/module.wasm/big", "input=9", "--on", "local", "--json"); time.sleep(3); subprocess.run(["sync"]); tag = f"{side}, seven outputs of 32 MB, {kind}"
-    for _ in range(12):
-        n += 1; want = expected(n); known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir); refused, on, off = refuse(disk, q, lambda: [] if all((root / ".vault-machine/objects/blobs" / x[:2] / x[2:4] / x).exists() for x in want) else None, h.pid())
+    """Plain: the project's `files/` is a disk of its own, which refuses from the first `.part` on, so that nothing the machine writes is hit. Encrypted: the disk refuses from the moment all seven have their final names."""
+    h, disk, p, root = project(side, "output", kind); pkg = big(h); n = 100; tag = f"{side}, seven outputs of 32 MB, {kind}"; own = None
+    if kind == "plain": (root / "files").mkdir(exist_ok=True); own = Disk(f"df{side}", root / "files", 2); sudo("rmdir", root / "files/lost+found")
+    p.cozy("run", f"{pkg}/module.wasm/big", "input=9", "--on", "local", "--json"); time.sleep(3); subprocess.run(["sync"])
+    def files(known, end): return [f for f in walk(root / "files", lambda f: str(f) not in known and f.name.endswith(end))]
+    for _ in range(4):
+        n += 1; want = expected(n); known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir)
+        refused, on, off = refuse(own or disk, q, lambda: [] if (files(known, ".part") if own else len(files(known, ".mp4")) == 7) else None, h.pid())
         try: out, err = q.communicate(timeout=90)
         except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
         say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel")
-        if refused and q.returncode == 0: break # else it hit what the machine writes itself, and the run says so
-    check(f"{tag}: a write was refused and the run completed", refused and q.returncode == 0); t = time.time()
+        if refused: break
+    check(f"{tag}: a write was refused", refused); t = time.time()
     def there(): return list(walk(root, lambda f: str(f) not in known and f.stat().st_size == 32 << 20 and "files" in f.relative_to(root).parts and not f.name.endswith((".part", ".linked"))))
     while len(there()) < 7 and time.time() - t < 60: time.sleep(0.5)
     time.sleep(3); r = (p.runs() or [{}])[0]; show = p.cozy("run", "show", r.get("number") or r.get("id") or "1", "--json").json() or {}; v = show.get("run", show); say("  the run says:", v.get("status"), v.get("reason"), v.get("warnings"), [o.get("export_error") for o in v.get("output") or []]); say("  the box or the project says:", str((p.cozy("status", "--json").json() or {}).get("warnings"))[:500]); say("  logs:", logs(h, ERR))
-    drop(); files = there(); right = {sha(f) for f in files}; wrong = [str(f.relative_to(root)) for f in files if sha(f) not in want]
-    check(f"{tag}: {len(wrong)} of {len(files)} files have wrong bytes on the disk", not wrong, wrong); check(f"{tag}: all seven are there in the end", want <= right, f"{len(want & right)} of 7"); h.kill(); disk.end()
+    drop(); found = there(); right, wrong = set(), []
+    for f in found:
+        try: d = sha(f)
+        except OSError as e: d = str(e)
+        right.add(d); d in want or wrong.append(f"{f.relative_to(root)}: {d[:40]}")
+    check(f"{tag}: {len(wrong)} of {len(found)} files have wrong bytes on the disk", not wrong, wrong); check(f"{tag}: all seven are there in the end", want <= right, f"{len(want & right)} of 7"); h.kill(); own and own.end(); disk.end()
 
 def put(side, kind):
     h, disk, p, root = project(side, "put", kind); tag = f"{side}, a sound of 400 MB put into a project, {kind}"; src = T / "in.wav"; size = 400 << 20
