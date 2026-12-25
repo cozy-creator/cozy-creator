@@ -6,13 +6,11 @@ pin() { awk -v s="[cuda_runtime.$1]" '/^\[/{i=($0==s)} i&&/_url/{gsub(/.*= "|"$/
 echo "== what NVIDIA packs"; u=$(pin $p | grep cudnn-); curl -fsSL "$u" | tar -xJ -C "$w/src" --wildcards '*/lib*/*.so*' '*/include/*'
 find "$w/src" -name '*.so*' ! -path '*/stubs/*' -printf '%11s %P %l\n' | sort -k2
 bash $K/scripts/bundle_cuda_runtime.sh $p "$w/new.tar.gz"; tar -xzf "$w/new.tar.gz" -C "$w/new"; ls -l "$w/new"; du -sm "$w/new"; wc -c "$w/new.tar.gz"; rm "$w/new.tar.gz"
-cp -l "$w"/new/* "$w/old/"; find "$w/old" -type l -delete; echo "without the links: $(ls "$w/old" | tr '\n' ' ')"
-echo "== names of libraries inside each file"; for f in "$w"/new/*.so.*; do [ -L "$f" ] || echo "${f##*/}: $(strings -n 5 "$f" | grep -oE '(lib)?[A-Za-z0-9_-]+\.so(\.[0-9%d.]+)?$' | grep -vE '^(libc|libm|libdl|librt|libpthread|libgcc_s|libstdc\+\+|ld-linux.*)\.so' | sort -u | tr '\n' ' ')"; done
-echo "== the same on Windows"; for u in $(pin windows-x86_64); do curl -fsSL -o "$w/z.zip" "$u"; unzip -q -o "$w/z.zip" '*/bin/x64/*.dll' -d "$w/win"; rm "$w/z.zip"; done
-find "$w/win" -name '*.dll' -printf '%11s %f\n' | sort -k2
-for f in $(find "$w/win" -name '*.dll'); do echo "${f##*/}: $( (strings -n 5 "$f"; strings -n 5 -el "$f") | grep -oiE '[A-Za-z0-9_%.-]*(cudnn|nvrtc|cublas|cudart|nvcuda)[A-Za-z0-9_%.-]*\.dll|[A-Za-z0-9_]*%[A-Za-z0-9_%]*\.dll' | sort -u | tr '\n' ' ')"; done; rm -rf "$w/win"
+cp -al "$w"/new/* "$w/old/"; find "$w/old" -type l -delete; echo "without the links: $(ls "$w/old" | tr '\n' ' ')"
 h=$(find "$w/src" -name cudnn.h -print -quit); cp "$(dirname "$h")"/cudnn*.h "$w/inc/"; rm -rf "$w/src"
-docker run --rm -e U="$(pin $p | grep cudart-)" -v "$PWD:/r:ro" -v "$w:/w" ubuntu:22.04 bash -c 'set -e; apt-get -qq update >/dev/null; apt-get -qq install -y g++ curl ca-certificates xz-utils >/dev/null 2>&1; mkdir /tmp/c; curl -fsSL "$U" | tar -xJ -C /tmp/c --strip-components=1; I="-I/r/crates/strassen-kernels/csrc/include -I/r/crates/strassen-kernels/csrc/shims -I/w/inc -I/tmp/c/include"; g++ -std=c++20 -O2 -fPIC -shared -static-libstdc++ $I -o /w/libshim.so /r/probe/tramp.cpp -ldl; gcc -O1 -w -o /w/who /r/probe/who.c -ldl'
+img=$(awk -F'"' '/^cuda_container_image/{print $2; exit}' $K/TOOLCHAIN-PINS.toml)
+docker run --rm -v "$PWD:/r:ro" -v "$w:/w" --entrypoint bash "$img" -c 'set -e; dnf -q -y install gcc-toolset-13-gcc-c++ >/dev/null 2>&1; . /opt/rh/gcc-toolset-13/enable; g++ -std=c++20 -O2 -fPIC -shared -static-libstdc++ -I/r/crates/strassen-kernels/csrc/include -I/r/crates/strassen-kernels/csrc/shims -I/usr/local/cuda/include -I/w/inc -o /w/libshim.so /r/probe/tramp.cpp -ldl; gcc -O1 -w -o /w/who /r/probe/who.c -ldl'
+docker rmi -f "$img" >/dev/null
 cp "$w/libshim.so" "$w/new/"; cp "$w/libshim.so" "$w/old/"
 cat > "$w/in.sh" <<'I'
 S=/w/new; O=/w/old; L=/usr/lib/x86_64-linux-gnu; export DEBIAN_FRONTEND=noninteractive
