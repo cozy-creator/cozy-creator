@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use sha2::{Digest, Sha256};
 
 use crate::format::layout::{self, ALIGN};
-use crate::format::{Body, Component, Header, Location, ObjectRef, Part, Tensor};
+use crate::format::{Body, Component, ComponentV2, GroupMeta, Header, Location, ObjectRef, Part, Tensor};
 use crate::store::retention::Hold;
 use crate::store::{fail, Checkpoint, Error, Result, Store};
 
@@ -53,6 +53,7 @@ struct SourcePart<'a> {
     key: &'a str,
     loc: Location,
     group_id: Option<u32>,
+    zeroed_tail_bytes: u64,
 }
 
 struct DestSlice {
@@ -86,6 +87,7 @@ pub fn repack_checkpoint_with_progress(
     let hold = Hold::new(dst_store, std::iter::empty::<String>())?;
 
     // 1. Enumerate every stored part in exact header construction order.
+    let is_v2 = src_header.is_v2();
     let mut parts: Vec<SourcePart<'_>> = Vec::new();
     let mut total_tensors = 0usize;
     for comp in src_header.components() {
@@ -98,14 +100,26 @@ pub fn repack_checkpoint_with_progress(
                     key: tensor.key.as_str(),
                     loc: *loc,
                     group_id,
+                    zeroed_tail_bytes: 0,
                 }),
                 Body::Encoded { parts: enc_parts, .. } => {
+                    let ggml_tail = if is_v2
+                        && matches!(
+                            crate::ExecLayout::validate_canonical_v2(tensor)?,
+                            crate::ExecLayout::Ggml(_)
+                        )
+                    {
+                        crate::ExecLayout::ggml_placement(tensor)?.zeroed_tail_bytes
+                    } else {
+                        0
+                    };
                     for p in enc_parts {
                         parts.push(SourcePart {
                             component: comp.name.as_str(),
                             key: tensor.key.as_str(),
                             loc: p.at(),
                             group_id,
+                            zeroed_tail_bytes: if p.role == "blocks" { ggml_tail } else { 0 },
                         });
                     }
                 }
@@ -113,23 +127,46 @@ pub fn repack_checkpoint_with_progress(
         }
     }
 
-    let items: Vec<layout::Item<'_>> = parts
-        .iter()
-        .map(|p| layout::Item {
-            component: p.component,
-            key: p.key,
-            length: p.loc.length,
-            standalone: false,
-            group_id: p.group_id,
-        })
-        .collect();
-    let plan = layout::plan(&items);
+    let (plan_chunks, plan_places, v2_group_aligned_bytes) = if is_v2 {
+        let items_v2: Vec<layout::ItemV2<'_>> = parts
+            .iter()
+            .map(|p| {
+                let gid = p.group_id.ok_or_else(|| {
+                    crate::format::Error::Invalid(format!(
+                        "{}/{}: cozytensors/2 tensor missing required group_id",
+                        p.component, p.key
+                    ))
+                })?;
+                Ok(layout::ItemV2 {
+                    component: p.component,
+                    group_id: gid,
+                    length: p.loc.length,
+                    zeroed_tail_bytes: p.zeroed_tail_bytes,
+                })
+            })
+            .collect::<crate::format::Result<Vec<_>>>()?;
+        let plan_v2 = layout::plan_v2(&items_v2);
+        (plan_v2.chunks, plan_v2.places, Some(plan_v2.group_aligned_bytes))
+    } else {
+        let items: Vec<layout::Item<'_>> = parts
+            .iter()
+            .map(|p| layout::Item {
+                component: p.component,
+                key: p.key,
+                length: p.loc.length,
+                standalone: false,
+                group_id: p.group_id,
+            })
+            .collect();
+        let plan = layout::plan(&items);
+        (plan.chunks, plan.places, None)
+    };
 
     // 2. Slice each part across its destination chunks in `plan`.
-    let mut chunk_slices: Vec<Vec<DestSlice>> = (0..plan.chunks.len()).map(|_| Vec::new()).collect();
+    let mut chunk_slices: Vec<Vec<DestSlice>> = (0..plan_chunks.len()).map(|_| Vec::new()).collect();
     let mut part_chunk_counts: Vec<usize> = vec![0usize; parts.len()];
     let mut total_tensor_bytes = 0u64;
-    for (part_idx, (part, place)) in parts.iter().zip(&plan.places).enumerate() {
+    for (part_idx, (part, place)) in parts.iter().zip(&plan_places).enumerate() {
         if part.loc.length == 0 {
             continue;
         }
@@ -139,7 +176,7 @@ pub fn repack_checkpoint_with_progress(
         let mut part_offset = 0u64;
         let mut left = place.length;
         while left > 0 {
-            let room = plan.chunks[chunk_idx] - dst_offset;
+            let room = plan_chunks[chunk_idx] - dst_offset;
             let take = left.min(room);
             chunk_slices[chunk_idx].push(DestSlice {
                 dst_offset,
@@ -164,7 +201,7 @@ pub fn repack_checkpoint_with_progress(
     let worker_cap = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_REPACK_WORKERS);
-    let pack_workers = plan.chunks.len().min(worker_cap).max(1);
+    let pack_workers = plan_chunks.len().min(worker_cap).max(1);
 
     let mut expected_part_digests: Vec<Option<[u8; 32]>> = parts
         .iter()
@@ -176,16 +213,16 @@ pub fn repack_checkpoint_with_progress(
             }
         })
         .collect();
-    let mut new_chunks_opt: Vec<Option<ObjectRef>> = vec![None; plan.chunks.len()];
+    let mut new_chunks_opt: Vec<Option<ObjectRef>> = vec![None; plan_chunks.len()];
     let mut streamed = 0u64;
     progress(0, total_tensor_bytes);
 
-    if !plan.chunks.is_empty() {
+    if !plan_chunks.is_empty() {
         type ChunkDone = (usize, ObjectRef, u64, Vec<(usize, [u8; 32])>);
         let next_chunk = AtomicUsize::new(0);
         let aborted = AtomicBool::new(false);
         let chunk_slices_ref: &[Vec<DestSlice>] = &chunk_slices;
-        let plan_chunks_ref: &[u64] = &plan.chunks;
+        let plan_chunks_ref: &[u64] = &plan_chunks;
         let parts_ref: &[SourcePart<'_>] = &parts;
         let part_chunk_counts_ref: &[usize] = &part_chunk_counts;
         let hold_ref = &hold;
@@ -352,7 +389,7 @@ pub fn repack_checkpoint_with_progress(
 
     // 5. Assemble the repacked `Header` preserving every component, class, config, asset,
     //    metadata, and tensor order/encoding verbatim, but for the paths of the computer that made it.
-    let mut place_iter = plan.places.iter();
+    let mut place_iter = plan_places.iter();
     let new_components: Vec<Component> = src_header
         .components()
         .iter()
@@ -406,20 +443,86 @@ pub fn repack_checkpoint_with_progress(
         })
         .collect();
 
-    let mut new_header = Header::new(
-        new_chunks,
-        src_header.pipeline().cloned(),
-        new_components,
-        src_header.metadata.clone(),
-    )?;
-    new_header.forget_paths();
-    for comp in src_header.components() {
-        for tensor in &comp.tensors {
-            if let Some(gid) = src_header.tensor_group_id(&comp.name, &tensor.key) {
-                new_header.set_tensor_group_id(&comp.name, &tensor.key, Some(gid))?;
+    let mut new_header = if let Some(ref group_aligned_bytes) = v2_group_aligned_bytes {
+        let components_v2 = new_components
+            .into_iter()
+            .map(|comp| {
+                let arch = src_header
+                    .component_arch(&comp.name)
+                    .ok_or_else(|| {
+                        crate::format::Error::Invalid(format!(
+                            "component {:?}: missing cozytensors/2 arch",
+                            comp.name
+                        ))
+                    })?
+                    .to_owned();
+                let src_groups = src_header.component_groups(&comp.name).ok_or_else(|| {
+                    crate::format::Error::Invalid(format!(
+                        "component {:?}: missing cozytensors/2 groups",
+                        comp.name
+                    ))
+                })?;
+                let groups: BTreeMap<u32, GroupMeta> = src_groups
+                    .iter()
+                    .map(|(&gid, meta)| {
+                        let aligned_bytes = group_aligned_bytes
+                            .get(&(comp.name.clone(), gid))
+                            .copied()
+                            .unwrap_or(0);
+                        (
+                            gid,
+                            GroupMeta {
+                                kind: meta.kind,
+                                aligned_bytes,
+                            },
+                        )
+                    })
+                    .collect();
+                let tensor_groups = comp
+                    .tensors
+                    .iter()
+                    .map(|t| {
+                        src_header
+                            .tensor_group_id(&comp.name, &t.key)
+                            .ok_or_else(|| {
+                                crate::format::Error::Invalid(format!(
+                                    "{}/{}: cozytensors/2 tensor missing required group_id",
+                                    comp.name, t.key
+                                ))
+                            })
+                    })
+                    .collect::<crate::format::Result<Vec<_>>>()?;
+                Ok(ComponentV2 {
+                    component: comp,
+                    arch,
+                    groups,
+                    tensor_groups,
+                })
+            })
+            .collect::<crate::format::Result<Vec<_>>>()?;
+        Header::new_v2(
+            new_chunks,
+            src_header.pipeline().cloned(),
+            components_v2,
+            src_header.metadata.clone(),
+        )?
+    } else {
+        let mut hdr = Header::new(
+            new_chunks,
+            src_header.pipeline().cloned(),
+            new_components,
+            src_header.metadata.clone(),
+        )?;
+        for comp in src_header.components() {
+            for tensor in &comp.tensors {
+                if let Some(gid) = src_header.tensor_group_id(&comp.name, &tensor.key) {
+                    hdr.set_tensor_group_id(&comp.name, &tensor.key, Some(gid))?;
+                }
             }
         }
-    }
+        hdr
+    };
+    new_header.forget_paths();
 
     // 6. Pre-commit independent bit-exact SHA-256 verification: read back every tensor part
     //    from the newly admitted blobs in `dst_store` and assert bit-exact parity against
@@ -474,13 +577,18 @@ fn pack_single_chunk(
     let mut end = 0u64;
     let mut chunk_streamed = 0u64;
     let mut local_digests = Vec::new();
-    for slice in slices {
-        let pad = (slice.dst_offset - end) as usize;
-        if pad > 0 {
+    let write_zeros = |admit: &mut dyn Write, mut remaining: u64| -> Result<()> {
+        while remaining > 0 {
+            let step = remaining.min(ZEROS.len() as u64) as usize;
             admit
-                .write_all(&ZEROS[..pad])
+                .write_all(&ZEROS[..step])
                 .map_err(fail("write", dst_store.root()))?;
+            remaining -= step as u64;
         }
+        Ok(())
+    };
+    for slice in slices {
+        write_zeros(&mut admit, slice.dst_offset - end)?;
         let single_chunk = part_chunk_counts[slice.part_idx] == 1;
         let mut part_hasher = single_chunk.then(Sha256::new);
         stream_location_slice(
@@ -498,6 +606,9 @@ fn pack_single_chunk(
         }
         end = slice.dst_offset + slice.length;
         chunk_streamed += slice.length;
+    }
+    if end < expected_len {
+        write_zeros(&mut admit, expected_len - end)?;
     }
     // Sync temp file data OUTSIDE the retention acquisition fence so parallel workers overlap
     // `fdatasync` and keep the fence critical section down to rename + hold extension.
@@ -1408,5 +1519,164 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn repack_preserves_cozytensors_v2_arch_groups_and_bit_exact_bytes() {
+        use crate::format::{GroupKind, Metadata, GROUP_PINNED_SHARED, SLAB_ALIGN};
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let (_ws, src_store) = open_test_store(src_dir.path());
+        let (_wd, dst_store) = open_test_store(dst_dir.path());
+
+        let w0: Vec<u8> = (0u16..16).flat_map(|i| (0x3f80u16 + i).to_le_bytes()).collect();
+        let w1: Vec<u8> = (0u16..16).flat_map(|i| (0x4000u16 + i).to_le_bytes()).collect();
+        let mut c0 = vec![0u8; 512];
+        c0[..w0.len()].copy_from_slice(&w0);
+        c0[SLAB_ALIGN as usize..SLAB_ALIGN as usize + w1.len()].copy_from_slice(&w1);
+        let c0_ref = src_store.put_bytes(&c0).unwrap();
+
+        let b0: Vec<u8> = (0u16..16).flat_map(|i| (0x4100u16 + i).to_le_bytes()).collect();
+        let mut c1 = vec![0u8; 256];
+        c1[..b0.len()].copy_from_slice(&b0);
+        let c1_ref = src_store.put_bytes(&c1).unwrap();
+
+        let comp_v2 = ComponentV2 {
+            component: Component {
+                name: "transformer".into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors: vec![
+                    Tensor {
+                        key: "img_in.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: w0.len() as u64 }),
+                    },
+                    Tensor {
+                        key: "norm.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location { chunk: 0, offset: SLAB_ALIGN, length: w1.len() as u64 }),
+                    },
+                    Tensor {
+                        key: "blocks.0.to_q.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location { chunk: 1, offset: 0, length: b0.len() as u64 }),
+                    },
+                ],
+                ..Component::default()
+            },
+            arch: "cozy.minimax_h3.dit/1".into(),
+            groups: BTreeMap::from([
+                (
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: c0_ref.length,
+                    },
+                ),
+                (
+                    1,
+                    GroupMeta {
+                        kind: GroupKind::StreamedBlock { index: 0 },
+                        aligned_bytes: c1_ref.length,
+                    },
+                ),
+            ]),
+            tensor_groups: vec![GROUP_PINNED_SHARED, GROUP_PINNED_SHARED, 1],
+        };
+        let hdr = Header::new_v2(vec![c0_ref, c1_ref], None, vec![comp_v2], Metadata::new()).unwrap();
+        let hdr_ref = src_store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let src_ck = src_store.checkpoint(&hdr_ref).unwrap();
+
+        let report = repack_checkpoint(&dst_store, &src_ck).expect("v2 repack must succeed");
+        let repacked = dst_store.checkpoint(&report.header).unwrap();
+        let rh = repacked.header();
+        assert!(rh.is_v2());
+        assert_eq!(rh.component_arch("transformer"), Some("cozy.minimax_h3.dit/1"));
+        assert_eq!(rh.tensor_group_id("transformer", "img_in.weight"), Some(GROUP_PINNED_SHARED));
+        assert_eq!(rh.tensor_group_id("transformer", "norm.weight"), Some(GROUP_PINNED_SHARED));
+        assert_eq!(rh.tensor_group_id("transformer", "blocks.0.to_q.weight"), Some(1));
+        assert_eq!(repacked.read("transformer", "img_in.weight").unwrap(), w0);
+        assert_eq!(repacked.read("transformer", "norm.weight").unwrap(), w1);
+        assert_eq!(repacked.read("transformer", "blocks.0.to_q.weight").unwrap(), b0);
+    }
+
+    #[test]
+    fn repack_v2_preserves_ggml_512_elem_zeroed_row_tail() {
+        use crate::format::{GroupKind, Metadata, SLAB_ALIGN};
+        use crate::GgmlQuant;
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let (_ws, src_store) = open_test_store(src_dir.path());
+        let (_wd, dst_store) = open_test_store(dst_dir.path());
+
+        // GGML Q8_0 shape [2, 256]: row_bytes = 8 * 34 = 272, data_bytes = 544,
+        // zeroed_tail_bytes = 8 * 34 = 272 -> total reserved = 816, rounded to 1024 B.
+        let blocks_bytes = pattern_bytes(77, 544);
+        let mut src_chunk = vec![0u8; 1024];
+        src_chunk[..544].copy_from_slice(&blocks_bytes);
+        let src_chunk_ref = src_store.put_bytes(&src_chunk).unwrap();
+
+        let ggml_tensor = Tensor {
+            key: "blk.0.attn_q.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![2, 256],
+            body: Body::Encoded {
+                encoding: Encoding::ggml(GgmlQuant::Q8_0),
+                parts: vec![Part {
+                    role: "blocks".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![2, 8, 34],
+                    chunk: 0,
+                    offset: 0,
+                    length: 544,
+                }],
+            },
+        };
+        let comp_v2 = ComponentV2 {
+            component: Component {
+                name: "lm".into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors: vec![ggml_tensor],
+                ..Component::default()
+            },
+            arch: "cozy.qwen4.lm/1".into(),
+            groups: BTreeMap::from([(
+                1,
+                GroupMeta {
+                    kind: GroupKind::StreamedBlock { index: 0 },
+                    aligned_bytes: src_chunk_ref.length,
+                },
+            )]),
+            tensor_groups: vec![1],
+        };
+        let hdr = Header::new_v2(vec![src_chunk_ref], None, vec![comp_v2], Metadata::new()).unwrap();
+        let hdr_ref = src_store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let src_ck = src_store.checkpoint(&hdr_ref).unwrap();
+
+        let report = repack_checkpoint(&dst_store, &src_ck).expect("v2 GGML repack must succeed");
+        let repacked = dst_store.checkpoint(&report.header).unwrap();
+        let rh = repacked.header();
+        assert!(rh.is_v2());
+        assert_eq!(rh.component_arch("lm"), Some("cozy.qwen4.lm/1"));
+        assert_eq!(rh.tensor_group_id("lm", "blk.0.attn_q.weight"), Some(1));
+
+        let repacked_tensor = rh.tensor("lm", "blk.0.attn_q.weight").unwrap();
+        let placement = crate::ExecLayout::ggml_placement(repacked_tensor).unwrap();
+        assert_eq!(placement.data_bytes, 544);
+        assert_eq!(placement.zeroed_tail_bytes, 272);
+        let blocks_part = repacked_tensor.part("blocks").unwrap();
+        let chunk_bytes = dst_store.read(&rh.chunks[blocks_part.chunk as usize]).unwrap();
+        assert_eq!(chunk_bytes.len() as u64 % SLAB_ALIGN, 0);
+        let start = blocks_part.offset as usize;
+        assert_eq!(&chunk_bytes[start..start + 544], blocks_bytes.as_slice());
+        cozytensors::validate_ggml_row_tail_zeroed(&placement, &chunk_bytes[start..])
+            .expect("repacked GGML chunk must reserve zeroed 512-element row tail");
     }
 }

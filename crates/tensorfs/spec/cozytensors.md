@@ -965,8 +965,11 @@ A `cozytensors/2` checkpoint MUST require zero load-time math, casting, or layou
   component's `groups` table:
   - `0` (`PinnedShared`): always-resident shared weights (embeddings, input/output projections, global norms).
   - `1..0x7fff_ffff` (`StreamedBlock { index }`, where `group_id == index + 1`): numbered execution blocks `0..N`.
-  - `0x8000_0000..=0xffff_ffff` (`StageOnly`): selectively-skippable or stage-only groups (AdaLN projections,
-    `lm_head`, vision tower, MTP draft head, VAE encoder/decoder isolation, audio sub-heads, token refiner).
+  - `0x8000_0000..=0x8000_0fff` (`StageOnly`, base static slots): selectively-skippable or stage-only base groups
+    (AdaLN projections, `lm_head`, vision tower, MTP draft head, VAE encoder/decoder isolation, audio sub-heads, token
+    refiner).
+  - `0x8000_1000..=0xffff_ffff` (`StageOnly`, `GROUP_ADAPTER_STAGE_BASE`): reserved for runtime-grafted adapter overlay
+    groups inside in-memory by-reference composed adapter views (components carrying `model_adapters.json`).
 - Every declared entry in `groups` MUST be referenced by at least one tensor in its component (components with zero
   tensors have an empty `groups` list).
 - **4 KiB group/chunk boundaries:** Two distinct `(component, group_id)` groups MUST NOT share a chunk. Every group's
@@ -978,6 +981,20 @@ A `cozytensors/2` checkpoint MUST require zero load-time math, casting, or layou
   lengths of all chunks owned by that group (including 256B intra-slab zero padding, any pre-zeroed 512-element GGML
   row tails, and trailing zero padding to a 256B boundary). Groups exceeding `64 MiB` spill contiguously onto offset
   `0` of consecutive `<= 64 MiB` chunks.
+- **Composed adapter view overlay exception (`model_adapters.json`, `group_id >= 0x8000_1000`):** Exclusively for
+  `StageOnly` groups with `group_id >= GROUP_ADAPTER_STAGE_BASE` (`0x8000_1000`) inside a component carrying the
+  `model_adapters.json` asset:
+  1. The group's first non-zero-length part need only satisfy `256`-byte `SLAB_ALIGN` (rather than `4 KiB`), because
+     by-reference grafting legitimately omits non-grafted leading tensors (such as `.alpha` scalars or skipped keys) at
+     offset `0` of an immutable `cozytensors/2` LoRA chunk.
+  2. `aligned_bytes` MUST equal `round_up_256(sum(chunk.length))` (`owned_bytes.next_multiple_of(256)`), which equals
+     `owned_bytes` verbatim for `cozytensors/2` LoRAs and permits referencing legacy unpadded `cozytensors/1` LoRA
+     chunks without copying bytes. Any direct slab reader materializing such a group MUST read each owned chunk's exact
+     `chunk.length` bytes and zero-fill any trailing `aligned_bytes - owned_bytes` bytes rather than assuming
+     `sum(chunk.length) == aligned_bytes`.
+  Non-adapter checkpoints (no `model_adapters.json`) and ALL `PinnedShared`, `StreamedBlock`, and base `StageOnly`
+  (`group_id < 0x8000_1000`) groups remain strictly subject to 4 KiB group start alignment and exact
+  `aligned_bytes == sum(chunk.length)`.
 - Consequently, streaming one logical block performs **one coalesced contiguous read → one pinned slab → one async H2D
   DMA**, with zero runtime zero-padding allocations.
 
