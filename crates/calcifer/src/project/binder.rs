@@ -584,64 +584,6 @@ impl<'a> Binder<'a> {
         api::param_inference::sanitize_param_value(raw_val, &spec)
     }
 
-    /// Applies validated nested inferable sub-fields (e.g. `edit_frame.preserve_interior`) onto
-    /// already-present parent objects in `self.bound.payload`, strictly preserving user-explicit
-    /// sub-field values (`xs-291`).
-    fn apply_nested_inferred_params(&mut self) {
-        let Some(enhanced) = self.call.enhanced else {
-            return;
-        };
-        if enhanced.inferred_params.is_empty() {
-            return;
-        }
-        for field in &self.call.callable.request.fields {
-            let Type::Struct(members) = field.ty.plain() else {
-                continue;
-            };
-            let Some(Value::Object(bound_obj)) = self.bound.payload.get_mut(&field.name) else {
-                continue;
-            };
-            let raw_parent = self
-                .call
-                .fields
-                .get(&field.name)
-                .and_then(Value::as_object);
-            if field.name == EDIT_FRAME_FIELD {
-                let has_outpaint = strassen_media::edit_frame::EditFrame::from_value(
-                    &Value::Object(bound_obj.clone()),
-                )
-                .ok()
-                .flatten()
-                .is_some_and(|ef| ef.has_outpaint());
-                if !has_outpaint {
-                    continue;
-                }
-            }
-            for sub in &members.fields {
-                if !sub.is_inferable() {
-                    continue;
-                }
-                if raw_parent.is_some_and(|obj| obj.get(&sub.name).is_some_and(|v| !v.is_null())) {
-                    continue;
-                }
-                let dotted = format!("{}.{}", field.name, sub.name);
-                let Some(raw_val) = enhanced.inferred_params.get(&dotted) else {
-                    continue;
-                };
-                let Some(spec) =
-                    api::param_inference::InferableParamSpec::from_interface_field(&dotted, sub)
-                else {
-                    continue;
-                };
-                let Some(clean) = api::param_inference::sanitize_param_value(raw_val, &spec) else {
-                    continue;
-                };
-                bound_obj.insert(sub.name.clone(), clean.clone());
-                self.bound.inferred_params.insert(dotted, clean);
-            }
-        }
-    }
-
     /// Returns the original prompt string (with any `<text_box>` wrappers expanded cycle-safely)
     /// when `field` is the primary prompt field currently overridden by a non-empty `enhanced.prompt`,
     /// so Original's media references, `<edit:...>` targets, and `<slot:...>` attachments are always
@@ -911,7 +853,6 @@ impl<'a> Binder<'a> {
             }
         }
         self.bind_inline()?;
-        self.apply_nested_inferred_params();
         if let Some(value) = self.bound.payload.get_mut(EDIT_FRAME_FIELD) {
             if !value.is_null() {
                 *value = validate_edit_frame_value(call.name, value)?;
@@ -5837,7 +5778,7 @@ mod tests {
     }
 
     #[test]
-    fn inferred_params_apply_only_to_unset_inferable_fields_and_never_override_user_locked_values() {
+    fn a_box_sends_the_settings_it_shows_whatever_the_rewriter_chose() {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::at(dir.path());
         let src_hash = format!("sha256:{}", "a".repeat(64));
@@ -5886,140 +5827,72 @@ mod tests {
         .unwrap();
         let stand = doc.stand(&lock);
         let gone = BTreeSet::new();
-        let qwen2 = api::builtins::find("qwen-image-2").expect("qwen-image-2");
-        let qwen2_iface = qwen2.interface();
-        let qwen2_image = qwen2_iface
-            .callables
-            .iter()
-            .find(|c| c.name == "image")
-            .unwrap();
-
-        let enhanced = EnhancedPrompt {
-            prompt: Some("A sweeping wide panoramic golden sunset.".into()),
-            inferred_params: BTreeMap::from([
-                ("aspect_ratio".into(), json!("16:9")),
-                ("edit_frame.preserve_interior".into(), json!(true)),
-                ("turbo".into(), json!(false)),
-            ]),
-            ..Default::default()
+        let bound = |callable: &Callable, fields: Value, inferred: Value| {
+            let enhanced = EnhancedPrompt {
+                prompt: Some("A sweeping wide panoramic golden sunset.".into()),
+                inferred_params: serde_json::from_value(inferred).unwrap(),
+                ..Default::default()
+            };
+            let fields = fields.as_object().unwrap();
+            bind(&Call {
+                name: "shot",
+                tool: "",
+                package: "",
+                title: "",
+                callable,
+                fields,
+                reserved: &[],
+                doc: &doc,
+                own: Some(1),
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                enhanced: Some(&enhanced),
+            })
+            .unwrap()
         };
 
-        // 1. Unset `aspect_ratio` receives inferred `"16:9"`; non-inferable `turbo` is ignored;
-        //    `edit_frame.preserve_interior` is ignored when no `edit_frame` is present.
-        let unset_fields: Map<String, Value> = serde_json::from_value(json!({
-            "prompt": "wide panoramic sunset"
-        }))
-        .unwrap();
-        let bound_unset = bind(&Call {
-            name: "shot",
-            tool: "qwen-image-2/image",
-            package: "_/qwen-image-2",
-            title: "Qwen Image 2.1",
-            callable: qwen2_image,
-            fields: &unset_fields,
-            reserved: &[],
-            doc: &doc,
-            own: Some(1),
-            lock: &lock,
-            stand: &stand,
-            gone: &gone,
-            pickup: None,
-            inline: &[],
-            enhanced: Some(&enhanced),
-        })
-        .unwrap();
-        assert_eq!(bound_unset.payload["aspect_ratio"], json!("16:9"));
-        assert!(!bound_unset.payload.contains_key("turbo"));
-        assert_eq!(
-            bound_unset.inferred_params,
-            BTreeMap::from([("aspect_ratio".into(), json!("16:9"))])
-        );
+        let mut qwen2 = api::builtins::find("qwen-image-2").unwrap().interface();
+        for field in qwen2.callables.iter_mut().flat_map(|c| &mut c.request.fields).filter(|f| f.name == "aspect_ratio") {
+            field.extra.insert("inferable".into(), json!(true));
+        }
+        let image = qwen2.callables.iter().find(|c| c.name == "image").unwrap();
+        let inferred = json!({"aspect_ratio": "16:9", "turbo": false});
+        // A marked field is set while it's unset, and nothing else is.
+        let unset = bound(image, json!({"prompt": "wide sunset"}), inferred.clone());
+        assert_eq!(unset.payload["aspect_ratio"], json!("16:9"));
+        assert!(!unset.payload.contains_key("turbo"));
+        assert_eq!(unset.inferred_params, BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]));
+        // What a person set stays, and so does the shape of an `edit_frame`.
+        let set = bound(image, json!({"prompt": "wide sunset", "aspect_ratio": "1:1"}), inferred.clone());
+        assert_eq!(set.payload["aspect_ratio"], json!("1:1"));
+        assert!(set.inferred_params.is_empty());
+        let framed = bound(image, json!({"prompt": "Extend <edit:src>", "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}}), inferred);
+        assert!(!framed.payload.contains_key("aspect_ratio") && framed.inferred_params.is_empty());
 
-        // 2. Explicit user-locked `aspect_ratio: "1:1"` is NEVER overridden.
-        let locked_fields: Map<String, Value> = serde_json::from_value(json!({
-            "prompt": "wide panoramic sunset",
-            "aspect_ratio": "1:1"
-        }))
-        .unwrap();
-        let bound_locked = bind(&Call {
-            name: "shot",
-            tool: "qwen-image-2/image",
-            package: "_/qwen-image-2",
-            title: "Qwen Image 2.1",
-            callable: qwen2_image,
-            fields: &locked_fields,
-            reserved: &[],
-            doc: &doc,
-            own: Some(1),
-            lock: &lock,
-            stand: &stand,
-            gone: &gone,
-            pickup: None,
-            inline: &[],
-            enhanced: Some(&enhanced),
-        })
-        .unwrap();
-        assert_eq!(bound_locked.payload["aspect_ratio"], json!("1:1"));
-        assert!(bound_locked.inferred_params.is_empty());
-
-        // 3. Outpainting `edit_frame` without explicit `aspect_ratio` or `preserve_interior`:
-        //    must apply inferred `preserve_interior: true` and must NEVER apply inferred `aspect_ratio`
-        //    over an explicit `edit_frame`.
-        let outpaint_unset: Map<String, Value> = serde_json::from_value(json!({
-            "prompt": "Extend <edit:src> into a wide valley",
-            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
-        }))
-        .unwrap();
-        let bound_outpaint = bind(&Call {
-            name: "shot",
-            tool: "qwen-image-2/image",
-            package: "_/qwen-image-2",
-            title: "Qwen Image 2.1",
-            callable: qwen2_image,
-            fields: &outpaint_unset,
-            reserved: &[],
-            doc: &doc,
-            own: Some(1),
-            lock: &lock,
-            stand: &stand,
-            gone: &gone,
-            pickup: None,
-            inline: &[],
-            enhanced: Some(&enhanced),
-        })
-        .unwrap();
-        assert!(!bound_outpaint.payload.contains_key("aspect_ratio"));
-        assert_eq!(bound_outpaint.payload["edit_frame"]["preserve_interior"], json!(true));
-        assert_eq!(
-            bound_outpaint.inferred_params,
-            BTreeMap::from([("edit_frame.preserve_interior".into(), json!(true))])
-        );
-
-        let outpaint_locked: Map<String, Value> = serde_json::from_value(json!({
-            "prompt": "Extend <edit:src> into a wide valley",
-            "aspect_ratio": "2:1",
-            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": false}
-        }))
-        .unwrap();
-        let bound_outpaint_locked = bind(&Call {
-            name: "shot",
-            tool: "qwen-image-2/image",
-            package: "_/qwen-image-2",
-            title: "Qwen Image 2.1",
-            callable: qwen2_image,
-            fields: &outpaint_locked,
-            reserved: &[],
-            doc: &doc,
-            own: Some(1),
-            lock: &lock,
-            stand: &stand,
-            gone: &gone,
-            pickup: None,
-            inline: &[],
-            enhanced: Some(&enhanced),
-        })
-        .unwrap();
-        assert!(bound_outpaint_locked.payload["edit_frame"].get("preserve_interior").is_none());
-        assert!(bound_outpaint_locked.inferred_params.is_empty());
+        // As the models are: a box with nothing set sends nothing that the page doesn't show, whatever its saved rewrite chose.
+        let every = json!({"duration_s": 15.0, "audio": "mute", "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
+        for (package, function, fields) in [
+            ("minimax-h3", "generate", json!({"prompt": "a silent 15 second sunset"})),
+            ("minimax-h3", "edit", json!({"prompt": "swap the head, no sound"})),
+            ("qwen-image-2", "image", json!({"prompt": "wide sunset"})),
+        ] {
+            let model = api::builtins::find(package).unwrap().interface();
+            let callable = model.callables.iter().find(|c| c.name == function).unwrap();
+            let sent = bound(callable, fields, every.clone());
+            assert!(sent.inferred_params.is_empty(), "{package}/{function}: {:?}", sent.inferred_params);
+            for name in ["duration_s", "audio", "edit", "aspect_ratio"] {
+                assert!(!sent.payload.contains_key(name), "{package}/{function} sends {name}, which its box doesn't show");
+            }
+        }
+        // A saved box with an unticked "Lock interior" has no `preserve_interior`: it stays unlocked.
+        for package in ["qwen-image-2", "flux.3-klein", "minimax-h3-image", "p-h3-image"] {
+            let model = api::builtins::find(package).unwrap().interface();
+            let callable = model.callables.iter().find(|c| c.field("edit_frame").is_some()).unwrap();
+            let sent = bound(callable, json!({"prompt": "Extend <edit:src>", "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}}), every.clone());
+            assert_ne!(sent.payload["edit_frame"].get("preserve_interior"), Some(&json!(true)), "{package}");
+        }
     }
 }

@@ -420,8 +420,7 @@ fn looks_like_broken_json_envelope(cleaned: &str, unfenced: &str) -> bool {
 }
 
 /// Parse a Qwen-4 structured `{"prompt": "...", "params": {...}}` envelope leniently, sanitizing
-/// `params` against `specs` (including 1-level nested objects such as
-/// `{"edit_frame": {"preserve_interior": true}}` -> `"edit_frame.preserve_interior"`).
+/// `params` against `specs`.
 ///
 /// - Falls back cleanly to plain text with empty `params` when Qwen-4 responds in plain prose
 ///   (even if the prose contains incidental braces such as `{x}`).
@@ -454,20 +453,6 @@ fn parse_qwen4_structured_reply(
         .to_owned();
     let mut sanitized = BTreeMap::new();
     if let Some(Value::Object(raw_params)) = map.get("params") {
-        // First handle 1-level nested objects (e.g. `{"edit_frame": {"preserve_interior": true}}`),
-        // then apply flat keys so explicit dotted keys take precedence if both appear.
-        for (key, val) in raw_params {
-            if let Value::Object(nested) = val {
-                for (sub_key, sub_val) in nested {
-                    let dotted = format!("{key}.{sub_key}");
-                    if let Some(spec) = specs.iter().find(|s| s.name == dotted)
-                        && let Some(clean) = sanitize_param_value(sub_val, spec)
-                    {
-                        sanitized.entry(dotted).or_insert(clean);
-                    }
-                }
-            }
-        }
         for (key, val) in raw_params {
             if let Some(spec) = specs.iter().find(|s| s.name == *key)
                 && let Some(clean) = sanitize_param_value(val, spec)
@@ -1179,32 +1164,6 @@ mod tests {
                 "malformed JSON envelope must fail validation instead of leaking as prose: {bad_json}"
             );
         }
-
-        // 5. Flattens 1-level nested objects in `params` onto dotted inferable specs.
-        let nested_req = json!({
-            "prompt": "Extend the sky around the cabin",
-            "target_model": "qwen-image-2/image",
-            "inferable_params": [{
-                "name": "edit_frame.preserve_interior",
-                "type": "bool",
-                "default": false
-            }]
-        });
-        let (nested_ok, _) = run_enhance_with_mock(
-            nested_req,
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({
-                "texts": ["{\"prompt\":\"Extend the twilight sky around the cabin naturally.\",\"params\":{\"edit_frame\":{\"preserve_interior\":true}}}"],
-                "finish_reason": "stop"
-            }),
-        );
-        let nested_out: EnhanceOutput =
-            serde_json::from_value(nested_ok.expect("nested param flattening succeeds")).unwrap();
-        assert_eq!(
-            nested_out.params.get("edit_frame.preserve_interior"),
-            Some(&json!(true))
-        );
     }
 
     #[test]
