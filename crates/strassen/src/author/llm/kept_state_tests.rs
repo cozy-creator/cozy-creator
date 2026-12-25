@@ -254,6 +254,36 @@ macro_rules! model {
 static AVERAGE: Lm = model!(average);
 static COPIED: Lm = model!(copied);
 
+/// Much more than all other weights and activations here, in values and in bytes.
+const HEAVY: usize = 8 << 20;
+const HEAVY_BYTES: u64 = 4 * HEAVY as u64;
+
+/// `x`, for which all of a large weight of zeros must be there.
+fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str) -> AuthorResult<Value<'g>> {
+    let shape = o.shape(x)?;
+    let zeros = o.weight_tensor(weight, &[HEAVY], DType::F32)?;
+    let zeros = o.slice(zeros, 0, 0, shape.iter().product())?;
+    o.add(o.cast(x, DType::F32)?, o.reshape(zeros, shape)?)
+}
+
+/// A model and a draft head that each read a large weight of their own.
+static BOTH_HEAVY: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let x = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy")?;
+        out(o, block(o, x, p, kv, average)?, p, "lm_head")
+    },
+    media: None,
+    draft: Some(Draft {
+        run: |o, t, target, p, kv| {
+            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_head")?;
+            let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
+            out(o, block(o, x, p, kv, average)?, p, "draft_head")
+        },
+        mode: DraftMode::ShiftedOwnKv,
+    }),
+    chat_dialect: None,
+};
+
 /// Three tokens for a picture of 48 by 16: some of its pixels.
 fn picture_layout(_: &SlotFacts, _: &MediaInfo) -> AuthorResult<MediaLayout> {
     let transform = MediaTransform {
@@ -315,8 +345,8 @@ const BUDGET: HardwareBudget = HardwareBudget {
     block_compute_ms_hint: 1.0,
 };
 
-/// Runs `check` with both models on the CPU, and on the GPU too in a build for one.
-fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
+/// The weights of all models here, and the tokenizer's words.
+fn weights() -> (Arc<CheckpointWeightStore>, [&'static str; VOCAB]) {
     let store = Arc::new(CheckpointWeightStore::new());
     let table = |seed: usize| -> Vec<f32> {
         (0..VOCAB * D)
@@ -349,26 +379,48 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     for (i, word) in SCRIPT.into_iter().enumerate() {
         names[scripted(i)] = word;
     }
+    (store, names)
+}
 
+/// The CPU, and the GPU too in a build for one.
+fn engines() -> Vec<Arc<Engine>> {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut engines = vec![Engine::cpu(SmArch::Sm120)];
     #[cfg(feature = "cuda")]
     engines.push(Engine::cuda(crate::EngineConfig::default()).expect("a GPU to test on"));
+    engines
+}
+
+fn session_with(engine: Arc<Engine>, store: &Arc<CheckpointWeightStore>) -> AuthorSession {
+    let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), BUDGET);
+    let mut session = AuthorSession::new(engine, spec);
+    session.rebind_weights(Arc::clone(store));
+    session.backend_mut().set_retain_pinned_within_budget(true); // as the app does
+    session
+}
+
+fn host_of<'s>(
+    session: &'s mut AuthorSession,
+    store: &'s CheckpointWeightStore,
+    names: &[&str],
+) -> SessionRequestHost<'s> {
+    SessionRequestHost::new(session)
+        .with_resolver(store)
+        .with_slot_config("m", &serde_json::json!({"has_mtp_draft": true}))
+        .unwrap()
+        .with_tokenizer("m", Tokenizer::from_whitespace_vocab(names))
+        .with_artifact_store(Arc::default())
+        .with_speculative_vram_headroom_bytes(Some(4 << 30))
+}
+
+/// Runs `check` with both models on every engine.
+fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
+    let (store, names) = weights();
     let each = |engine: Arc<Engine>, model| {
-        let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), BUDGET);
-        let mut session = AuthorSession::new(engine, spec);
-        session.rebind_weights(Arc::clone(&store));
-        session.backend_mut().set_retain_pinned_within_budget(true); // as the app does
-        let mut host = SessionRequestHost::new(&mut session)
-            .with_resolver(store.as_ref())
-            .with_slot_config("m", &serde_json::json!({"has_mtp_draft": true}))
-            .unwrap()
-            .with_tokenizer("m", Tokenizer::from_whitespace_vocab(&names))
-            .with_artifact_store(Arc::default())
-            .with_speculative_vram_headroom_bytes(Some(4 << 30));
-        check(&mut host, model);
+        let mut session = session_with(engine, &store);
+        check(&mut host_of(&mut session, &store, &names), model);
     };
-    for engine in engines {
+    for engine in engines() {
         each(Arc::clone(&engine), &AVERAGE);
         each(engine, &COPIED);
     }
@@ -769,6 +821,46 @@ fn a_saved_prompt_goes_on_drafted_or_not() {
     });
 }
 
+/// On a card with room for the model but not for the draft head beside it, `auto` never loads the
+/// head, and no weight leaves or is loaded twice. Once there is room, it drafts.
+#[test]
+fn a_draft_head_without_room_pushes_no_weights_out() {
+    let (store, names) = weights();
+    for weight in ["heavy", "heavy_head"] {
+        store.insert_f32("m", weight, [HEAVY], &vec![0.0; HEAVY]).unwrap();
+    }
+    let ask = |session: &mut AuthorSession, limit: Option<u64>, prompt: &[u32], policy| {
+        session.backend_mut().config_mut().oom_limit_bytes = limit;
+        let mut host = host_of(session, &store, &names);
+        with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&BOTH_HEAVY, req, &mut s, prompt, 12, policy).unwrap()
+        })
+    };
+    let (short, long) = ([2, 9, 4], [2, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12]);
+    for engine in engines() {
+        let mut session = session_with(Arc::clone(&engine), &store);
+        let drafted = ask(&mut session, None, &long, DraftPolicy::Auto);
+        assert!(drafted.usage.drafted > 0);
+        // What one of them needs, and what `prepare` wants free beside that on a GPU.
+        let spare = if session.target().is_cuda { 2 << 30 } else { 0 };
+        let one = session.peak_plan_vram_bytes() + HEAVY_BYTES / 4 + spare;
+
+        let mut session = session_with(engine, &store);
+        for prompt in [&short[..], &long, &short, &long] {
+            let plain = ask(&mut session, Some(one), prompt, DraftPolicy::Off);
+            let auto = ask(&mut session, Some(one), prompt, DraftPolicy::Auto);
+            assert_eq!((auto.tokens, auto.usage.drafted), (plain.tokens, 0));
+            let stats = session.stats();
+            assert_eq!(stats.pinned_weights_evicted_total, 0);
+            assert!(stats.pinned_bytes_uploaded_total < 2 * HEAVY_BYTES);
+        }
+        let auto = ask(&mut session, None, &long, DraftPolicy::Auto);
+        assert_eq!(auto.tokens, drafted.tokens);
+        assert!(auto.usage.drafted > 0, "there is room now");
+    }
+}
+
 #[test]
 fn a_step_that_fails_halfway_leaves_no_half() {
     let (schema, calls) = forms();
@@ -843,13 +935,12 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                                         }
                                     }
                                     // `Auto` goes on without the draft head. Without it, an answer
-                                    // stops when memory runs out, and half an object is refused.
+                                    // stops when memory runs out, and half an object is refused
+                                    // with what stopped it.
                                     Err(err) => {
                                         let said = err.to_string();
-                                        let half = stage.ends_with("_oom")
-                                            && said.contains("it ended partway");
                                         assert!(
-                                            (said.contains("injected") || half)
+                                            said.contains("injected")
                                                 && (policy != DraftPolicy::Auto
                                                     || stage == "step_halfway"),
                                             "{stage} {policy:?}: {said}"
@@ -956,6 +1047,27 @@ fn an_answer_about_a_picture_is_drafted() {
             other[3 * D..6 * D],
             "the head sees the picture too"
         );
+    });
+}
+
+/// A saved picture that the draft head hasn't seen is no reason to read it again.
+#[test]
+fn a_saved_picture_is_not_read_again_to_draft() {
+    use DraftPolicy::{Auto, Off};
+    everywhere(|host, model| {
+        for (shade, first) in [(3, Off), (5, Auto)] {
+            let mut about = about_a_picture(host, shade);
+            about.turn_boundaries = vec![7];
+            with_request(host, |req| {
+                let [one, two] = [first, Auto].map(|policy| {
+                    let mut s = req.session("m").reusable();
+                    say(model, req, &mut s, Prompt(about.clone()), 6, policy).unwrap()
+                });
+                assert_eq!(one.tokens, two.tokens);
+                assert!(two.usage.cached >= 7, "after {first:?}");
+                assert_eq!(two.usage.drafted > 0, first == Auto);
+            });
+        }
     });
 }
 

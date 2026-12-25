@@ -8,7 +8,7 @@ import { nameKey } from "./names"
 import { angleOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, rangeOf, stripRolePrefix, timecode } from "./ranges"
 import { shapeNear } from "./controls"
 import { SELF } from "./versions"
-import { mentionsIn, slotDisplayLabel, textsIn } from "./text"
+import { isEditPlate, mentionsIn, slotDisplayLabel, textsIn } from "./text"
 
 export type ReferenceMediaKind = "image" | "video" | "audio" | "text" | "file"
 export type ReferenceRole = "edit" | "reference" | "slot"
@@ -187,15 +187,18 @@ export function collectFocusReferences(
   const toolFields = isTakeScoped ? fields : store.toolFieldsOf(name)
   const missingSet = isTakeScoped ? new Set<string>() : new Set(asset.missing ?? [])
   const includeEditTargets = Boolean(takeOverride?.includeEditTargets)
+  const plate = toolFields.find(isEditPlate)
   const seen = new Set<string>()
   const editItems: FocusReferenceItem[] = []
   const otherItems: FocusReferenceItem[] = []
 
   for (const { mention, slotField } of rawMentions) {
     const parsedRole = mentionRoleOf(mention)
-    const isEdit = parsedRole.kind === "edit"
-    // In draft mode, reserve the center backdrop exclusively for `<edit:...>` targets.
-    if (isEdit && !includeEditTargets) continue
+    const isPlate = plate && (slotField?.field === plate.field || (parsedRole.kind === "slot" && parsedRole.key === "plate")
+      || (parsedRole.kind === "edit" && store.kindOf(mention, name) === "video"))
+    const isEdit = parsedRole.kind === "edit" || isPlate
+    // Image edits own the center backdrop. A video source stays visible in the references rail.
+    if (isEdit && !isPlate && !includeEditTargets) continue
 
     const said = store.mentionOf(mention, name)
     const explicitMissing = missingSet.has(mention)
@@ -205,7 +208,7 @@ export function collectFocusReferences(
     const targetName = said?.name ?? stripRolePrefix(mention)
     const angled = angleOf(mention)
     const ranged = rangeOf(mention)
-    const dedupKey = mentionDedupKey(mention, said, slotField?.field)
+    const dedupKey = mentionDedupKey(isPlate ? `Edit:${stripRolePrefix(mention)}` : mention, said, slotField?.field)
     if (seen.has(dedupKey)) continue
     seen.add(dedupKey)
 

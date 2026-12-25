@@ -1201,7 +1201,7 @@ fn a_canceled_render_lets_its_chat_go_on() {
             // Its prompt is being rewritten, on a rental that has yet to start.
             if rewriting {
                 let (target, _) = first_run(&chat.api, &chat.project).await;
-                assert!(target.contains("qwen4/ask"), "{target}");
+                assert!(target.contains("prompt-enhancer/enhance"), "{target}");
             }
             let (status, canceled) = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await;
             assert_eq!((status, &canceled["dropped"]), (200, &json!(["shot_2"])), "{canceled}");

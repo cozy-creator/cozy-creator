@@ -426,6 +426,28 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
     assert_eq!(status(&vault.root).state, "locked");
 }
 
+/// A project whose database can't be read opens nowhere. It locks all the same (cl-1535).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_that_stays_shut_locks_as_it_is() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "stays-shut", "secret-passphrase-shut");
+    // As after a restart of Calcifer: nothing has it open.
+    api.projects.open.lock().unwrap().remove(&vault.id);
+    api.calcifer.retire_project(&vault.id);
+    let closed = || !super::super::folder::closing(&vault.root);
+    assert!(tokio::task::block_in_place(|| stirred_until(Instant::now() + Duration::from_secs(10), closed)));
+    let database = vault.mount.view.join(db::DB);
+    fs::write(&database, [0xee; 8192]).unwrap();
+    api.projects.open(&api, &vault.root).err().expect("it stays shut");
+
+    let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    let changed = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).expect("it locks");
+    assert_eq!(changed.vault.state, "locked");
+    assert_eq!(fs::read(&database).unwrap(), [0xee; 8192]);
+}
+
 /// A run that settled just before a lock is none the lock ends, and its driver still writes a moment: the lock waits for it (cl-1481).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_lock_waits_for_the_driver_of_a_run_already_settled() {

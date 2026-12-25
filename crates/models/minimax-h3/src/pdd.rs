@@ -14,13 +14,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strassen::adapter::{LoraAdapter, LoraSet, SafetensorsArchive};
+use strassen::adapter::{LoraAdapter, SafetensorsArchive};
 use strassen::author::CheckpointWeightStore;
 use strassen_model::decode_checkpoint_tensor_f32;
 use tensorfs::store::Checkpoint;
 
 use crate::plates::{
-    H3AdapterKind, H3AdapterStack, ParsedSafetensors, load_h3_adapter_safetensors_prefixed,
+    H3AdapterKind, ParsedSafetensors, load_h3_adapter_safetensors_prefixed,
 };
 use crate::{
     H3_AUDIO_FLOW_SHIFT, H3_KEYFRAME_NOISE_AUG, H3_PDD_BLOCK_SIZE, H3_PDD_NUM_STEPS,
@@ -662,28 +662,6 @@ impl AdalnPrunedHostTables {
         })
     }
 
-    pub fn from_weight_store(
-        store: &CheckpointWeightStore,
-        slot: &str,
-        layout: AdalnTableLayout,
-        num_layers: usize,
-        hidden_size: usize,
-    ) -> Result<Self> {
-        let norm_out_table = store
-            .read_f32(slot, "norm_out.table")
-            .map_err(|e| MinimaxH3Error::Runtime(format!("missing {slot}:norm_out.table: {e}")))?;
-        let mut block_tables = Vec::with_capacity(num_layers);
-        for i in 0..num_layers {
-            let key = format!("transformer_blocks.{i}.adaln_proj.table");
-            block_tables.push(
-                store
-                    .read_f32(slot, &key)
-                    .map_err(|e| MinimaxH3Error::Runtime(format!("missing {slot}:{key}: {e}")))?,
-            );
-        }
-        Self::new(layout, hidden_size, norm_out_table, block_tables)
-    }
-
     pub fn lookup_block_row(&self, block_idx: usize, timestep: f32, token_tag: u8) -> Result<&[f32]> {
         let tbl = self.block_tables.get(block_idx).ok_or_else(|| {
             MinimaxH3Error::Config(format!(
@@ -1068,19 +1046,6 @@ impl Pdd8TurboOverlay {
             heads,
             adaln_layout,
         )
-    }
-
-    pub fn compose_with_stack(&self, stack: &H3AdapterStack) -> H3AdapterStack {
-        let mut out = H3AdapterStack::new();
-        out.push_lora_adapter(H3AdapterKind::Pdd8Turbo, self.lora.clone());
-        for ad in stack.entries() {
-            out.push(ad.clone());
-        }
-        out
-    }
-
-    pub fn to_lora_set(&self) -> LoraSet {
-        LoraSet::empty().with_adapter(self.lora.clone())
     }
 }
 

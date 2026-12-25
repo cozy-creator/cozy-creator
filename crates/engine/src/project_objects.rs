@@ -37,11 +37,9 @@ pub(crate) struct Records {
 impl Records {
     pub(crate) fn open(area: &Path) -> io::Result<Self> {
         let path = area.join("objects.sqlite3");
-        let mut connection = sealed::open(&path, OpenFlags::default()).map_err(failed)?;
+        let wait = std::time::Duration::from_secs(30);
+        let mut connection = sealed::open(&path, OpenFlags::default(), wait).map_err(failed)?;
         let durable = Durable::on_disk(path);
-        connection
-            .busy_timeout(std::time::Duration::from_secs(30))
-            .map_err(failed)?;
         connection
             .execute_batch(
                 "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;

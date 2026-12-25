@@ -18,7 +18,7 @@ use strassen::exec::{
     AccumulationMask, ExecError, PlanError, PrecisionReq, WeightEncoding,
 };
 use strassen::prelude::{
-    Accum, Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
+    Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
 };
 use strassen_media::tiling::tile_spans_1d;
 use tensorfs::format::{Component, Dtype as CozyDtype, Tensor as CozyTensor};
@@ -1048,7 +1048,7 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
                 ));
             }
         }
-        let plan = TilePlan::approximate("flux2_vae_encode", tiles, Accum::F32);
+        let plan = TilePlan::approximate("flux2_vae_encode", tiles);
         match req
             .tile_map(&rgb_dev, &plan, |ops, x_tile| {
                 autoencoder_kl_encode_ops(&ops.slot(vae_slot)?, x_tile, cfg)
@@ -1127,7 +1127,7 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
                 ));
             }
         }
-        let plan = TilePlan::approximate("flux2_vae_decode", tiles, Accum::F32);
+        let plan = TilePlan::approximate("flux2_vae_decode", tiles);
         match req
             .tile_map(&unpatched_dev, &plan, |ops, z_tile| {
                 autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z_tile, cfg)

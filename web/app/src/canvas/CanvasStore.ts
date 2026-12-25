@@ -66,7 +66,6 @@ import {
   pickupAt,
   rolePrefixOf,
   slotFieldKey,
-  slotPrefixOf,
   splitRolePrefix,
   stripRolePrefix,
 } from "./ranges"
@@ -119,7 +118,7 @@ import {
   updateDraftTake,
 } from "./draftTakes"
 import { canDraftNewTake, orderTakes } from "./takeOrder"
-import { mentionsIn, rowsIn, slotFieldFor, textsIn, toolSlotsOf } from "./text"
+import { isEditPlate, mentionsIn, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
 import { clipOf, wire } from "./timeline/model"
 import { PageHistory, type Target } from "./history"
 import {
@@ -1643,7 +1642,8 @@ export class CanvasStore {
     const rec = this.get(name)
     const bound = new Map<string, string>()
     if (!rec?.asset?.tool) return bound
-    for (const slot of toolSlotsOf(this.toolFieldsOf(name))) {
+    const slots = toolSlotsOf(this.toolFieldsOf(name))
+    for (const slot of slots) {
       if (slot.multiple) continue
       const key = slotFieldKey(slot.field)
       const val = valueIn(rec, slot.field)
@@ -1651,9 +1651,13 @@ export class CanvasStore {
         bound.set(key, mentionsIn(val)[0] ?? val.trim())
       }
     }
+    const plate = slots.find(isEditPlate)
     for (const mention of this.mentionsOf(rec)) {
       const role = mentionRoleOf(mention)
       if (role.kind === "slot" && !bound.has(role.key)) bound.set(role.key, mention)
+      if (plate && role.kind === "edit" && !bound.has(plate.field) && this.kindOf(mention, name) === "video") {
+        bound.set(plate.field, mention)
+      }
     }
     return bound
   }
@@ -4772,7 +4776,8 @@ export class CanvasStore {
     const slots = toolSlotsOf(this.toolFieldsOf(besides))
     const { role, rest } = splitRolePrefix(typed)
     const editMode = role.kind === "edit"
-    const slotMode = role.kind === "slot" ? slotFieldFor(slots, role.key) : undefined
+    const plate = slots.find(isEditPlate)
+    const slotMode = role.kind === "slot" ? slotFieldFor(slots, role.key) : editMode ? plate : undefined
     const plainOrbit =
       role.kind === "slot" &&
       !slotMode &&
@@ -4783,7 +4788,7 @@ export class CanvasStore {
       })()
     if (role.kind === "slot" && !slotMode && !plainOrbit) return []
     const query = role.kind === "reference" || plainOrbit ? typed : rest
-    const prefix = editMode ? "edit:" : slotMode ? `${slotPrefixOf(slotMode.field)}:` : ""
+    const prefix = slotMode ? `${slotMentionPrefix(slotMode)}:` : editMode ? "Edit:" : ""
     const isTextAsset = (name: string) => this.kindOf(name, besides) === "text"
     const matchesSlot = (slot: BoxField, candidate: string) => {
       const kind = this.kindOf(candidate, besides)
@@ -4849,9 +4854,9 @@ export class CanvasStore {
       const boxes = this.boxesLike(key, besides).filter((name) => !isTextAsset(name))
       const own =
         canEditSelf && (!key || SELF.startsWith(key))
-          ? selfVersions.slice(-1).map((number) => `edit:${SELF}.${number}`)
+          ? selfVersions.slice(-1).map((number) => `${prefix}${SELF}.${number}`)
           : []
-      return [...boxes.map((name) => `edit:${name}`), ...own]
+      return [...boxes.map((name) => `${prefix}${name}`), ...own]
     }
     const boxes = this.boxesLike(key, besides)
     const own = key && SELF.startsWith(key) ? selfVersions.slice(-1).map((number) => `${SELF}.${number}`) : []
@@ -4861,22 +4866,22 @@ export class CanvasStore {
     const prefixMatched: string[] = []
     const secondary: string[] = []
     const editPrefixMatch = Boolean(lowered && "edit:".startsWith(lowered))
-    const editCandidates = editPrefixMatch
+    const editCandidates = plate ? [] : editPrefixMatch
       ? [
-          ...allBoxes.filter((name) => !isTextAsset(name)).map((name) => `edit:${name}`),
-          ...(canEditSelf ? selfVersions.slice(-1).map((number) => `edit:${SELF}.${number}`) : []),
+          ...allBoxes.filter((name) => !isTextAsset(name)).map((name) => `Edit:${name}`),
+          ...(canEditSelf ? selfVersions.slice(-1).map((number) => `Edit:${SELF}.${number}`) : []),
         ]
       : [
-          ...boxes.filter((name) => !isTextAsset(name)).map((name) => `edit:${name}`),
-          ...(canEditSelf && own.length ? own.map((name) => `edit:${name}`) : []),
+          ...boxes.filter((name) => !isTextAsset(name)).map((name) => `Edit:${name}`),
+          ...(canEditSelf && own.length ? own.map((name) => `Edit:${name}`) : []),
         ]
     if (editPrefixMatch) prefixMatched.push(...editCandidates)
     else secondary.push(...editCandidates)
 
     for (const slot of slots) {
-      const slotPref = `${slotPrefixOf(slot.field)}:`
-      const snakePref = `${slot.field.toLowerCase()}:`
-      const slotPrefixMatch = Boolean(lowered && (slotPref.startsWith(lowered) || snakePref.startsWith(lowered)))
+      const slotPref = `${slotMentionPrefix(slot)}:`
+      const slotPrefixMatch = Boolean(lowered && (slotPref.toLowerCase().startsWith(lowered)
+        || slotFieldKey(slot.field).startsWith(slotFieldKey(lowered))))
       const sourceBoxes = slotPrefixMatch ? allBoxes : boxes
       const matched = sourceBoxes.filter((name) => matchesSlot(slot, name)).map((name) => `${slotPref}${name}`)
       const ownMatched =

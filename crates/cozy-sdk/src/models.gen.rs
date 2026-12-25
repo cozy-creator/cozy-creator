@@ -61,7 +61,6 @@ pub const ALL_TARGETS: &[&str] = &[
     "relayvsr/upscale",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
-    "upscale-models/upscale_image",
 ];
 
 /// Canonical `package/function` target string constants grouped by model.
@@ -165,11 +164,6 @@ pub mod targets {
         pub const PACKAGE: &str = "seedvr2";
         pub const UPSCALE: &str = "seedvr2/upscale";
         pub const UPSCALE_IMAGE: &str = "seedvr2/upscale_image";
-    }
-    /// Canonical endpoint targets for `_/upscale-models`.
-    pub mod upscale_models {
-        pub const PACKAGE: &str = "upscale-models";
-        pub const UPSCALE_IMAGE: &str = "upscale-models/upscale_image";
     }
 }
 
@@ -1706,18 +1700,6 @@ impl ModelRequest for Seedvr2UpscaleImageRequest {
     const TARGET: &'static str = "seedvr2/upscale_image";
 }
 
-/// Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct UpscaleModelsUpscaleImageRequest {
-    pub image: MediaInput,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolution: Option<String>,
-}
-
-impl ModelRequest for UpscaleModelsUpscaleImageRequest {
-    const TARGET: &'static str = "upscale-models/upscale_image";
-}
-
 /// Typed model endpoint accessors bound to a [`CozyCtx`].
 #[derive(Clone, Copy)]
 pub struct CozyModels<'a> {
@@ -1797,11 +1779,6 @@ impl<'a> CozyModels<'a> {
     /// Typed entrypoints for `_/seedvr2`.
     pub fn seedvr2(&self) -> Seedvr2Models<'a> {
         Seedvr2Models { ctx: self.ctx }
-    }
-
-    /// Typed entrypoints for `_/upscale-models`.
-    pub fn upscale_models(&self) -> UpscaleModelsModels<'a> {
-        UpscaleModelsModels { ctx: self.ctx }
     }
 }
 
@@ -2323,24 +2300,6 @@ impl<'a> Seedvr2Models<'a> {
 
     /// Build a [`CallSpec`] for `seedvr2/upscale_image` (for `CozyCtx::join_all` or memoized calls).
     pub fn upscale_image_spec(&self, req: &Seedvr2UpscaleImageRequest) -> Result<CallSpec, CozyError> {
-        req.to_call_spec()
-    }
-}
-
-/// Typed endpoint helpers for `_/upscale-models`.
-#[derive(Clone, Copy)]
-pub struct UpscaleModelsModels<'a> {
-    ctx: &'a CozyCtx,
-}
-
-impl<'a> UpscaleModelsModels<'a> {
-    /// Invoke `upscale-models/upscale_image`.
-    pub async fn upscale_image(&self, req: UpscaleModelsUpscaleImageRequest) -> Result<CallOutput, CozyError> {
-        self.ctx.call_model(&req).await
-    }
-
-    /// Build a [`CallSpec`] for `upscale-models/upscale_image` (for `CozyCtx::join_all` or memoized calls).
-    pub fn upscale_image_spec(&self, req: &UpscaleModelsUpscaleImageRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }
