@@ -81,10 +81,10 @@ use crate::plugin_video_req::{
     h3_turbo_sparse_schedule, prepare_orbit_plan,
 };
 use crate::ref2va::{
-    AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
-    H3_MAX_CANVAS_RATIO, H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS,
-    H3_REFERENCE_IMAGE_SHORT_EDGE, Ref2VaPackedPlan, RefKind, RefLayoutEntry,
-    VisualConditionLatent, clip_size, pack_ref2va_noised_latents, within_ratio,
+    AnchorLatentInput, DeterministicNormalRng, GaussianRng, GuideLatentInput, H3_MAX_CANVAS_RATIO,
+    H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, H3_REFERENCE_IMAGE_SHORT_EDGE,
+    Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent, clip_canvas_size,
+    pack_ref2va_noised_latents, within_ratio,
 };
 use crate::regenerate::{
     H3_LATENT_UPSCALER_MAX_SCALE, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3DConfig,
@@ -1087,7 +1087,6 @@ struct H3PostDenoiseMeta {
 #[derive(Serialize, Deserialize)]
 struct H3DenoiseHeader {
     plan_hdr: Ref2VaPackedPlan,
-    clip_rows: ClipRows,
     schedule: H3DualSchedule,
     #[serde(default)]
     start_step: usize,
@@ -1097,7 +1096,6 @@ struct H3DenoiseHeader {
 
 fn pack_h3_denoise_plan(
     mut plan: Ref2VaPackedPlan,
-    clip_rows: ClipRows,
     schedule: H3DualSchedule,
     start_step: usize,
     resumed_hs_bf16: Option<HostTensor>,
@@ -1111,7 +1109,6 @@ fn pack_h3_denoise_plan(
         .collect();
     let mut dplan = DistributedPlan::new(H3DenoiseHeader {
         plan_hdr: plan,
-        clip_rows,
         schedule,
         start_step,
         post_meta: None,
@@ -1127,7 +1124,7 @@ fn pack_h3_denoise_plan(
 
 fn unpack_h3_denoise_plan(
     dplan: DistributedPlan<H3DenoiseHeader>,
-) -> AuthorResult<(Ref2VaPackedPlan, ClipRows, H3DualSchedule, usize, Option<HostTensor>)> {
+) -> AuthorResult<(Ref2VaPackedPlan, H3DualSchedule, usize, Option<HostTensor>)> {
     let mut ts = dplan.tensors.into_iter();
     let v_ht = ts.next().ok_or_else(|| invalid_op("unpack_h3_denoise_plan", "missing video_latents"))?;
     let a_ht = ts.next().ok_or_else(|| invalid_op("unpack_h3_denoise_plan", "missing audio_latents"))?;
@@ -1156,12 +1153,11 @@ fn unpack_h3_denoise_plan(
             f64::from_le_bytes(c[16..24].try_into().unwrap()),
         ])
         .collect();
-    Ok((plan, dplan.meta.clip_rows, dplan.meta.schedule, dplan.meta.start_step, resumed_hs))
+    Ok((plan, dplan.meta.schedule, dplan.meta.start_step, resumed_hs))
 }
 
 fn pack_h3_step_checkpoint(
     plan: &Ref2VaPackedPlan,
-    clip_rows: &ClipRows,
     schedule: &H3DualSchedule,
     hidden_states_bf16: &[u8],
     start_step: usize,
@@ -1173,7 +1169,6 @@ fn pack_h3_step_checkpoint(
     let pos_flat: Vec<f64> = std::mem::take(&mut plan_hdr.position_ids).into_iter().flatten().collect();
     let mut w = BinaryPacketWriter::new(&H3DenoiseHeader {
         plan_hdr,
-        clip_rows: clip_rows.clone(),
         schedule: schedule.clone(),
         start_step,
         post_meta,
@@ -1187,7 +1182,7 @@ fn pack_h3_step_checkpoint(
 
 fn unpack_h3_step_checkpoint(
     raw: &[u8],
-) -> ModelResult<(Ref2VaPackedPlan, ClipRows, H3DualSchedule, Vec<u8>, usize, Option<H3PostDenoiseMeta>)> {
+) -> ModelResult<(Ref2VaPackedPlan, H3DualSchedule, Vec<u8>, usize, Option<H3PostDenoiseMeta>)> {
     let (mut meta, mut r) = BinaryPacketReader::open::<H3DenoiseHeader>(raw)?;
     meta.plan_hdr.video_latents = r.next_f32_vec()?;
     meta.plan_hdr.audio_latents = r.next_f32_vec()?;
@@ -1198,7 +1193,7 @@ fn unpack_h3_step_checkpoint(
     meta.plan_hdr.position_ids = pos_flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
     let hs = r.next_bytes()?.to_vec();
     r.finish()?;
-    Ok((meta.plan_hdr, meta.clip_rows, meta.schedule, hs, meta.start_step, meta.post_meta))
+    Ok((meta.plan_hdr, meta.schedule, hs, meta.start_step, meta.post_meta))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1400,14 +1395,10 @@ fn resolve_video_source_grid(src_w: u32, src_h: u32, video_for: VideoFor) -> Res
             }
             Ok((width, height))
         }
-        VideoFor::Reference if src_w <= 64 && src_h <= 64 => {
-            let (cw, ch) = within_ratio(src_w, src_h);
-            Ok((snap_to_32(cw), snap_to_32(ch)))
-        }
         VideoFor::Reference => {
-            let (mh, mw) = clip_size(src_w, src_h, false)
+            let canvas = clip_canvas_size(src_w, src_h)
                 .map_err(|e| Error::Config(format!("invalid reference video geometry: {e}")))?;
-            Ok((mw, mh))
+            Ok((canvas.width, canvas.height))
         }
     }
 }
@@ -2108,7 +2099,6 @@ struct H3EncodedConditions {
 /// to the unified `leader_prepare_then_run` denoise & decode stage.
 struct H3PreparedDenoiseState<'r> {
     plan: Ref2VaPackedPlan,
-    clip_rows: ClipRows,
     schedule: H3DualSchedule,
     start_step: usize,
     encoded_hidden: Option<Tensor<'r>>,
@@ -2148,7 +2138,7 @@ fn prepare_or_resume_h3_inputs<'r>(
     text_dim: usize,
 ) -> AuthorResult<H3InputPreparation<'r>> {
     if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
-        let (plan, clip_rows, schedule, hidden_states_bf16, start_step, post_meta_opt) =
+        let (plan, schedule, hidden_states_bf16, start_step, post_meta_opt) =
             unpack_h3_step_checkpoint(&resume_bytes).map_err(|e| {
                 AuthorError::InvalidOp {
                     op: "unpack_h3_step_checkpoint".into(),
@@ -2172,7 +2162,6 @@ fn prepare_or_resume_h3_inputs<'r>(
         };
         return Ok(H3InputPreparation::Resumed(H3PreparedDenoiseState {
             plan,
-            clip_rows,
             schedule,
             start_step,
             encoded_hidden: None,
@@ -2894,8 +2883,8 @@ async fn prepare_and_encode_h3_conditions(
     ))
 }
 
-/// Stage 4: Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order, guide/carried row
-/// alignment, `ClipRows` thinning, `H3DualSchedule`, and delivery metadata.
+/// Stage 4: Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order, guide/carried/reference
+/// video Sol unprotection, `H3DualSchedule`, and delivery metadata.
 fn assemble_h3_denoise_plan<'r>(
     cfg: &MinimaxH3Config,
     eff_req: &MinimaxH3Request,
@@ -2980,12 +2969,16 @@ fn assemble_h3_denoise_plan<'r>(
             .map_err(|e| invalid_op("unprotect_carried", e))?;
     }
 
-    let mut clip_rows = ClipRows::new(&plan, &conds.ref_entries, guide_rows + anchor_rows)
-        .map_err(|e| invalid_op("ClipRows::new", e))?;
-    if clip_rows.releases() {
-        clip_rows
-            .thin(&mut plan)
-            .map_err(|e| invalid_op("ClipRows::thin", e))?;
+    let ref_video_moved = plan
+        .unprotect_reference_videos(&conds.ref_entries, guide_rows + anchor_rows)
+        .map_err(|e| invalid_op("unprotect_reference_videos", e))?;
+    if ref_video_moved > 0 {
+        tracing::info!(
+            ref_video_moved,
+            protected_prefix = plan.protected_prefix(),
+            total_tokens = plan.total_tokens(),
+            "MiniMax-H3 unprotected public reference video rows for uniform Sol sparsity"
+        );
     }
 
     let schedule = H3DualSchedule::build(eff_req.steps, eff_req.turbo)
@@ -3037,7 +3030,6 @@ fn assemble_h3_denoise_plan<'r>(
 
     Ok(H3PreparedDenoiseState {
         plan,
-        clip_rows,
         schedule,
         start_step: 0,
         encoded_hidden: Some(prompt.hidden),
@@ -3372,7 +3364,6 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                 };
                 let plan = pack_h3_denoise_plan(
                     prepared.plan,
-                    prepared.clip_rows,
                     prepared.schedule,
                     prepared.start_step,
                     prepared.resumed_hs_bf16,
@@ -3388,7 +3379,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                 })
             },
             async |req, dplan, mut leader_local| {
-                let (mut plan, mut clip_rows, schedule, start_step, resumed_hs) =
+                let (mut plan, schedule, start_step, resumed_hs) =
                     unpack_h3_denoise_plan(dplan)?;
                 let is_leader = req.distributed().is_leader();
                 let text_rows = plan.text_indices.len();
@@ -3430,12 +3421,10 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         ));
                     }
                 };
-                let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
                 let denoise_out = match denoise_h3_ref2va_resumable_on_request(
                     req,
                     cfg,
-                    &mut plan,
-                    clips_opt,
+                    &plan,
                     &schedule,
                     text_cond,
                     adapters.pdd8_heads.as_deref(),
@@ -3480,7 +3469,6 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         };
                         let pkt_bytes = pack_h3_step_checkpoint(
                             &plan,
-                            &clip_rows,
                             &schedule,
                             &hs_bf16,
                             next_step,
@@ -4050,7 +4038,7 @@ async fn run_upscale_denoise_pass<'r>(
     packed_plan.build_timestep_plan(schedule).map_err(|e| invalid_op("build_timestep_plan", e))?;
     let adaln_src = resolve_adaln_source_on_request(req, meta, adapters.adaln_tables.clone(), &packed_plan, schedule).await?;
     let out = denoise_h3_ref2va_on_request(
-        req, cfg, &mut packed_plan, None, schedule, H3TextCondInput::Device(hs_dev), None,
+        req, cfg, &packed_plan, schedule, H3TextCondInput::Device(hs_dev), None,
         &adaln_src, attn_policy, &meta.outlier_key_blocks, meta.block_norm_weights.as_deref(), report_steps,
     ).await?;
     Ok(out.map(|o| o.target_video_f32))
@@ -4601,7 +4589,7 @@ mod tests {
         let cfg = MinimaxH3Config::fl2va();
         let sched = H3DualSchedule::build(8, true).unwrap();
         let text_tags = vec![H3_TEXT_TAG; 4];
-        let refs = vec![RefLayoutEntry::image(4, 4)];
+        let refs = vec![RefLayoutEntry::image(4, 4), RefLayoutEntry::video(2, 4, 4, 0)];
         let mut plan = Ref2VaPackedPlan::build(
             &text_tags,
             &refs,
@@ -4626,9 +4614,9 @@ mod tests {
         }
         let init_a = vec![-0.25_f32; total_a_len];
         plan.set_latents(init_v.clone(), init_a).unwrap();
+        plan.unprotect_reference_videos(&refs, 0).unwrap();
         plan.build_timestep_plan(&sched).unwrap();
 
-        let clip_rows = ClipRows::new(&plan, &refs, 0).unwrap();
         let target_v: Vec<f32> = (0..(total_v_len - cond_v_len))
             .map(|i| -1.0 + (i as f32) * 0.005)
             .collect();
@@ -4655,21 +4643,21 @@ mod tests {
         let hs_bf16 = vec![0x3c_u8, 0x00, 0xbe, 0x80, 0x40, 0x00, 0xbf, 0x80];
         let raw = pack_h3_step_checkpoint(
             &plan,
-            &clip_rows,
             &sched,
             &hs_bf16,
             3,
             Some(post_meta.clone()),
         )
         .unwrap();
-        let (dec_plan, dec_clips, dec_sched, dec_hs, dec_start, dec_post) =
+        let (dec_plan, dec_sched, dec_hs, dec_start, dec_post) =
             unpack_h3_step_checkpoint(&raw).unwrap();
         assert_eq!(dec_start, 3);
         assert_eq!(dec_post, Some(post_meta));
         assert_eq!(dec_plan.video_latents, plan.video_latents);
         assert_eq!(dec_plan.audio_latents, plan.audio_latents);
         assert_eq!(dec_plan.position_ids, plan.position_ids);
-        assert_eq!(dec_clips, clip_rows);
+        assert_eq!(dec_plan.ref_video_rows, plan.ref_video_rows);
+        assert_eq!(dec_plan.protected_prefix(), plan.protected_prefix());
         assert_eq!(dec_sched.num_evaluations(), sched.num_evaluations());
         assert_eq!(dec_hs, hs_bf16);
 
@@ -4682,20 +4670,43 @@ mod tests {
         .unwrap();
         let dplan = pack_h3_denoise_plan(
             plan.clone(),
-            clip_rows.clone(),
             sched.clone(),
             3,
             Some(hs_ht.clone()),
         )
         .unwrap();
-        let (u_plan, u_clips, u_sched, u_start, u_hs) = unpack_h3_denoise_plan(dplan).unwrap();
+        let (u_plan, u_sched, u_start, u_hs) = unpack_h3_denoise_plan(dplan).unwrap();
         assert_eq!(u_start, 3);
         assert_eq!(u_plan.video_latents, plan.video_latents);
         assert_eq!(u_plan.audio_latents, plan.audio_latents);
         assert_eq!(u_plan.position_ids, plan.position_ids);
-        assert_eq!(u_clips, clip_rows);
+        assert_eq!(u_plan.ref_video_rows, plan.ref_video_rows);
+        assert_eq!(u_plan.protected_prefix(), plan.protected_prefix());
         assert_eq!(u_sched.num_evaluations(), sched.num_evaluations());
         assert_eq!(u_hs, Some(hs_ht));
+    }
+
+    #[test]
+    fn video_for_reference_and_guide_resolve_identical_downscale_only_768p_grids() {
+        for (src_w, src_h, expected) in [
+            (3840, 2160, (1344, 768)),
+            (1920, 1080, (1344, 768)),
+            (1280, 720, (1280, 704)),
+            (640, 480, (640, 480)),
+            (1080, 1920, (768, 1344)),
+            (64, 64, (64, 64)),
+        ] {
+            let ref_grid = resolve_video_source_grid(src_w, src_h, VideoFor::Reference).unwrap();
+            let guide_canvas = clip_canvas_size(src_w, src_h).unwrap();
+            let guide_grid = resolve_video_source_grid(
+                src_w,
+                src_h,
+                VideoFor::Guide(guide_canvas.width, guide_canvas.height),
+            )
+            .unwrap();
+            assert_eq!(ref_grid, expected, "Reference grid mismatch for {src_w}x{src_h}");
+            assert_eq!(guide_grid, ref_grid, "Guide vs Reference mismatch for {src_w}x{src_h}");
+        }
     }
 
     #[test]

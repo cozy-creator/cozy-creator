@@ -19,7 +19,7 @@ use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
-use crate::ref2va::{ClipRows, Ref2VaPackedPlan};
+use crate::ref2va::Ref2VaPackedPlan;
 pub use crate::video_io::canonical_f32_bits;
 use crate::video_io::UlyssesRowShardPlan;
 use crate::{
@@ -1298,17 +1298,15 @@ fn h3_ref2va_step_predict<'g>(
 }
 
 /// Execute complete MiniMax-H3 audio+video denoising (`FL2VA`, `Ref2VA`, `PDD-8 Turbo`,
-/// `Regenerate-2K`, `Orbit`, multi-GPU Ulysses SP, and mid-loop `ClipRows::release`) strictly
-/// through canonical [`Request::sample_streams`] + [`MultiStreamSampler`] — keeping
-/// `token_refiner`, static condition projections, and coupled `(video, audio)` steps 100%
-/// on-device with ZERO D2H/H2D round-trips, 2-regime CUDA Graphlet caching, and bit-exact dual
-/// schedules!
+/// `Regenerate-2K`, `Orbit`, and multi-GPU Ulysses SP) strictly through canonical
+/// [`Request::sample_streams`] + [`MultiStreamSampler`] — keeping `token_refiner`, static
+/// condition projections, and coupled `(video, audio)` steps 100% on-device with ZERO D2H/H2D
+/// round-trips, 2-regime CUDA Graphlet caching, and bit-exact dual schedules!
 #[allow(clippy::too_many_arguments)]
 pub async fn denoise_h3_ref2va_on_request<'r>(
     req: &mut Request<'r>,
     cfg: &MinimaxH3Config,
-    plan: &mut Ref2VaPackedPlan,
-    clips: Option<&mut ClipRows>,
+    plan: &Ref2VaPackedPlan,
     schedule: &H3DualSchedule,
     text_cond: H3TextCondInput<'_, 'r>,
     pdd8_heads: Option<&PddOutputHeads>,
@@ -1322,7 +1320,6 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         req,
         cfg,
         plan,
-        clips,
         schedule,
         text_cond,
         pdd8_heads,
@@ -1349,14 +1346,13 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
 
 /// Resumable MiniMax-H3 audio+video denoising starting at `start_step` (`0..num_steps`),
 /// checking [`Request::check_yield_at_step`] after each step when `resumable == true` and
-/// preserving exact `sol_dense_steps` / `ClipRows::release` / sparse-window semantics across
-/// step-boundary pause & resume (`cr-497`).
+/// preserving exact `sol_dense_steps` / sparse-window semantics across step-boundary pause &
+/// resume (`cr-497`).
 #[allow(clippy::too_many_arguments)]
 pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     req: &mut Request<'r>,
     cfg: &MinimaxH3Config,
-    plan: &mut Ref2VaPackedPlan,
-    mut clips: Option<&mut ClipRows>,
+    plan: &Ref2VaPackedPlan,
     schedule: &H3DualSchedule,
     text_cond: H3TextCondInput<'_, 'r>,
     pdd8_heads: Option<&PddOutputHeads>,
@@ -1395,24 +1391,8 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         }));
     }
 
-    // Split step loop cleanly into 1 phase (or 2 if `ClipRows::release` shrinks the sequence at
-    // `schedule.sol_dense_steps`). Handle resuming before, at, or after `sol_dense_steps` so
-    // `ClipRows::release` fires at the exact same global step boundary as an uninterrupted run!
-    let split_step = if clips.as_ref().is_some_and(|c| c.releases())
-        && schedule.sol_dense_steps > 0
-        && schedule.sol_dense_steps < num_steps
-    {
-        Some(schedule.sol_dense_steps)
-    } else {
-        None
-    };
-    let phases: Vec<(usize, usize, bool)> = match split_step {
-        Some(mid) if start_step < mid => vec![(start_step, mid, false), (mid, num_steps, true)],
-        Some(_) => vec![(start_step, num_steps, true)],
-        None => vec![(start_step, num_steps, false)],
-    };
-    let total_phases = phases.len();
-
+    let step_lo = start_step;
+    let step_hi = num_steps;
     let mut cur_target_video = plan.target_video_slice().to_vec();
     let mut cur_target_audio = plan.target_audio_slice().to_vec();
     let total_v_rows = plan.target_video_rows();
@@ -1445,262 +1425,215 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
 
     let fold_norm_weights = block_norm_weights.is_some();
 
-    for (phase_idx, (step_lo, step_hi, release_clips)) in phases.into_iter().enumerate() {
-        if release_clips
-            && let Some(ref mut c) = clips
-        {
-            let dropped = c.release(plan).map_err(|e| invalid_op("ClipRows::release", e))?;
-            if dropped > 0 {
-                tracing::info!(
-                    dropped,
-                    new_total_tokens = plan.total_tokens(),
-                    "MiniMax-H3 ClipRows released public video ref rows before sparse phase"
-                );
-            }
-        }
+    let stage = build_local_ref2va_stage(cfg, plan, rank_cfg)
+        .map_err(|e| invalid_op("build_local_ref2va_stage", e))?;
 
-        let stage = build_local_ref2va_stage(cfg, plan, rank_cfg)
-            .map_err(|e| invalid_op("build_local_ref2va_stage", e))?;
-
-        // 1. Project rank-local static rows (`token_refiner` + `proj_in(cond_v)` + `audio_proj_in(cond_a)`)
-        //    100% on-device directly into `static_dev` (ZERO D2H/H2D copy!).
-        let static_dev: Option<Tensor<'r>> = if !stage.static_runs.is_empty() {
-            let cond_v_dev = if plan.num_condition_video_rows > 0 {
-                Some(
-                    req.import(HostTensor::from_f32(
-                        plan.condition_video_slice(),
-                        vec![plan.num_condition_video_rows, v_dim],
-                    )?)
-                    .await?,
-                )
-            } else {
-                None
-            };
-            let cond_a_dev = if plan.num_condition_audio_rows > 0 {
-                Some(
-                    req.import(HostTensor::from_f32(
-                        plan.condition_audio_slice(),
-                        vec![plan.num_condition_audio_rows, a_dim],
-                    )?)
-                    .await?,
-                )
-            } else {
-                None
-            };
-            let static_runs = stage.static_runs.clone();
+    // 1. Project rank-local static rows (`token_refiner` + `proj_in(cond_v)` + `audio_proj_in(cond_a)`)
+    //    100% on-device directly into `static_dev` (ZERO D2H/H2D copy!).
+    let static_dev: Option<Tensor<'r>> = if !stage.static_runs.is_empty() {
+        let cond_v_dev = if plan.num_condition_video_rows > 0 {
             Some(
-                req.compute(
-                    &(
-                        text_dev_opt.as_ref(),
-                        cond_v_dev.as_ref(),
-                        cond_a_dev.as_ref(),
-                    ),
-                    |ops, (td, cvd, cad)| {
-                        forward_h3_project_static_rows(
-                            ops,
-                            cfg,
-                            &static_runs,
-                            DType::Bf16,
-                            td,
-                            cvd,
-                            cad,
-                        )
-                    },
-                )
+                req.import(HostTensor::from_f32(
+                    plan.condition_video_slice(),
+                    vec![plan.num_condition_video_rows, v_dim],
+                )?)
                 .await?,
             )
         } else {
             None
         };
-
-        // 2. Pack rank-local initial `(video, audio)` state slices, RoPE, and phase-invariant
-        //    AdaLN + optional PDD-8 head tensor tables onto `MultiStreamSampler`.
-        let mem = req.memory_phase(MemoryPhase::PreDenoise {
-            rows: stage.s_r,
-            ffn_dim: cfg.ffn_dim as usize,
-        });
-        let ff_stripes = mem.ffn_row_stripes;
-        let effective_vram = mem.vram_budget_bytes;
-        let target_v_len = stage.video_shard.local_row_count;
-        let target_a_len = stage.audio_shard.local_row_count;
-
-        let local_v_init = stage
-            .video_shard
-            .gather_local_rows_f32(&cur_target_video, v_dim);
-        let local_a_init = stage
-            .audio_shard
-            .gather_local_rows_f32(&cur_target_audio, a_dim);
-        let init_v = req
-            .import(HostTensor::from_f32(
-                &local_v_init,
-                vec![target_v_len.max(1), v_dim],
-            )?)
-            .await?;
-        let init_a = req
-            .import(HostTensor::from_f32(
-                &local_a_init,
-                vec![target_a_len.max(1), a_dim],
-            )?)
-            .await?;
-        let pad_dev = if stage.pad_len > 0 {
+        let cond_a_dev = if plan.num_condition_audio_rows > 0 {
             Some(
-                req.import(HostTensor::zeros(TensorDesc::contiguous(
-                    vec![stage.pad_len, h],
-                    DType::Bf16,
-                ))?)
+                req.import(HostTensor::from_f32(
+                    plan.condition_audio_slice(),
+                    vec![plan.num_condition_audio_rows, a_dim],
+                )?)
                 .await?,
             )
         } else {
             None
         };
-        let cos_dev = req
-            .import(HostTensor::from_f32(&stage.rope_cos, vec![stage.s_r, half])?)
-            .await?;
-        let sin_dev = req
-            .import(HostTensor::from_f32(&stage.rope_sin, vec![stage.s_r, half])?)
-            .await?;
+        let static_runs = stage.static_runs.clone();
+        Some(
+            req.compute(
+                &(
+                    text_dev_opt.as_ref(),
+                    cond_v_dev.as_ref(),
+                    cond_a_dev.as_ref(),
+                ),
+                |ops, (td, cvd, cad)| {
+                    forward_h3_project_static_rows(
+                        ops,
+                        cfg,
+                        &static_runs,
+                        DType::Bf16,
+                        td,
+                        cvd,
+                        cad,
+                    )
+                },
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
-        let (r_start, r_end) = stage.local_packed_range;
-        let (phase_segments, per_step_segments) =
-            build_phase_local_segments(plan, step_lo, step_hi, r_start, r_end, stage.pad_len)
-                .map_err(|e| invalid_op("build_phase_local_segments", e))?;
+    // 2. Pack rank-local initial `(video, audio)` state slices, RoPE, and step-invariant
+    //    AdaLN + optional PDD-8 head tensor tables onto `MultiStreamSampler`.
+    let mem = req.memory_phase(MemoryPhase::PreDenoise {
+        rows: stage.s_r,
+        ffn_dim: cfg.ffn_dim as usize,
+    });
+    let ff_stripes = mem.ffn_row_stripes;
+    let effective_vram = mem.vram_budget_bytes;
+    let target_v_len = stage.video_shard.local_row_count;
+    let target_a_len = stage.audio_shard.local_row_count;
 
-        let phase_steps = step_hi - step_lo;
-        let mut adaln_rows = Vec::with_capacity(phase_steps);
-        let mut norm_rows = Vec::with_capacity(phase_steps);
-        let mut regimes = Vec::with_capacity(phase_steps);
-        let mut regime_rep_step = [step_lo, step_lo];
-        let mut seen_regime = [false, false];
+    let local_v_init = stage
+        .video_shard
+        .gather_local_rows_f32(&cur_target_video, v_dim);
+    let local_a_init = stage
+        .audio_shard
+        .gather_local_rows_f32(&cur_target_audio, a_dim);
+    let init_v = req
+        .import(HostTensor::from_f32(
+            &local_v_init,
+            vec![target_v_len.max(1), v_dim],
+        )?)
+        .await?;
+    let init_a = req
+        .import(HostTensor::from_f32(
+            &local_a_init,
+            vec![target_a_len.max(1), a_dim],
+        )?)
+        .await?;
+    let pad_dev = if stage.pad_len > 0 {
+        Some(
+            req.import(HostTensor::zeros(TensorDesc::contiguous(
+                vec![stage.pad_len, h],
+                DType::Bf16,
+            ))?)
+            .await?,
+        )
+    } else {
+        None
+    };
+    let cos_dev = req
+        .import(HostTensor::from_f32(&stage.rope_cos, vec![stage.s_r, half])?)
+        .await?;
+    let sin_dev = req
+        .import(HostTensor::from_f32(&stage.rope_sin, vec![stage.s_r, half])?)
+        .await?;
 
-        for (rel, s_idx) in (step_lo..step_hi).enumerate() {
-            let slot_ts = &plan.row_timestep_plan[s_idx].unique_timesteps;
-            let tv = schedule.video.timesteps[s_idx];
-            let ta = schedule.audio.timesteps[s_idx];
-            let (adaln_h, norm_h) = adaln_source
-                .pack_step_tensors_with_norms(
-                    cfg.num_layers,
-                    h,
-                    &per_step_segments[rel],
-                    slot_ts,
-                    &[tv, ta],
-                    DType::Bf16,
-                    block_norm_weights,
-                )
-                .map_err(|e| invalid_op("pack_step_tensors_with_norms", e))?;
-            adaln_rows.push(adaln_h);
-            norm_rows.push(norm_h);
+    let (r_start, r_end) = stage.local_packed_range;
+    let (phase_segments, per_step_segments) =
+        build_phase_local_segments(plan, step_lo, step_hi, r_start, r_end, stage.pad_len)
+            .map_err(|e| invalid_op("build_phase_local_segments", e))?;
 
-            let in_sparse = attn_policy.backend.is_sparse()
-                && s_idx >= attn_policy.dense_first_steps
-                && s_idx + attn_policy.dense_last_steps < num_steps;
-            let regime = usize::from(in_sparse);
-            if !seen_regime[regime] {
-                seen_regime[regime] = true;
-                regime_rep_step[regime] = s_idx;
-            }
-            regimes.push(regime as u32);
+    let run_steps = step_hi - step_lo;
+    let mut adaln_rows = Vec::with_capacity(run_steps);
+    let mut norm_rows = Vec::with_capacity(run_steps);
+    let mut regimes = Vec::with_capacity(run_steps);
+    let mut regime_rep_step = [step_lo, step_lo];
+    let mut seen_regime = [false, false];
+
+    for (rel, s_idx) in (step_lo..step_hi).enumerate() {
+        let slot_ts = &plan.row_timestep_plan[s_idx].unique_timesteps;
+        let tv = schedule.video.timesteps[s_idx];
+        let ta = schedule.audio.timesteps[s_idx];
+        let (adaln_h, norm_h) = adaln_source
+            .pack_step_tensors_with_norms(
+                cfg.num_layers,
+                h,
+                &per_step_segments[rel],
+                slot_ts,
+                &[tv, ta],
+                DType::Bf16,
+                block_norm_weights,
+            )
+            .map_err(|e| invalid_op("pack_step_tensors_with_norms", e))?;
+        adaln_rows.push(adaln_h);
+        norm_rows.push(norm_h);
+
+        let in_sparse = attn_policy.backend.is_sparse()
+            && s_idx >= attn_policy.dense_first_steps
+            && s_idx + attn_policy.dense_last_steps < num_steps;
+        let regime = usize::from(in_sparse);
+        if !seen_regime[regime] {
+            seen_regime[regime] = true;
+            regime_rep_step[regime] = s_idx;
         }
+        regimes.push(regime as u32);
+    }
 
-        let video_sched = StreamUpdateSchedule::from_dataward_euler(
-            &schedule.video.sigmas[step_lo..=step_hi],
-            &schedule.video.timesteps[step_lo..step_hi],
-        )?;
-        let audio_sched = StreamUpdateSchedule::from_dataward_euler(
-            &schedule.audio.sigmas[step_lo..=step_hi],
-            &schedule.audio.timesteps[step_lo..step_hi],
-        )?;
-        let mut sampler = MultiStreamSampler::new(vec![video_sched, audio_sched])?
-            .with_step_regimes(regimes)?
-            .with_step_window(step_lo, num_steps)?
-            .with_progress_stage(report_steps.then_some("denoising"))
-            .with_tensor_table("adaln", adaln_rows)?
-            .with_tensor_table("norm_out", norm_rows)?;
+    let video_sched = StreamUpdateSchedule::from_dataward_euler(
+        &schedule.video.sigmas[step_lo..=step_hi],
+        &schedule.video.timesteps[step_lo..step_hi],
+    )?;
+    let audio_sched = StreamUpdateSchedule::from_dataward_euler(
+        &schedule.audio.sigmas[step_lo..=step_hi],
+        &schedule.audio.timesteps[step_lo..step_hi],
+    )?;
+    let mut sampler = MultiStreamSampler::new(vec![video_sched, audio_sched])?
+        .with_step_regimes(regimes)?
+        .with_step_window(step_lo, num_steps)?
+        .with_progress_stage(report_steps.then_some("denoising"))
+        .with_tensor_table("adaln", adaln_rows)?
+        .with_tensor_table("norm_out", norm_rows)?;
 
-        let has_pdd_heads = pdd8_heads.is_some();
-        if let Some(heads) = pdd8_heads {
-            let (mut vws, mut vbs, mut aws, mut abs) = (
-                Vec::with_capacity(phase_steps),
-                Vec::with_capacity(phase_steps),
-                Vec::with_capacity(phase_steps),
-                Vec::with_capacity(phase_steps),
-            );
-            for s_idx in step_lo..step_hi {
-                let (vw, vb) = heads
-                    .video
-                    .head_params(s_idx)
-                    .map_err(|e| invalid_op("h3_pdd_heads", e))?;
-                let (aw, ab) = heads
-                    .audio
-                    .head_params(s_idx)
-                    .map_err(|e| invalid_op("h3_pdd_heads", e))?;
-                vws.push(HostTensor::from_f32(vw, vec![v_dim, h])?);
-                vbs.push(HostTensor::from_f32(vb, vec![v_dim])?);
-                aws.push(HostTensor::from_f32(aw, vec![a_dim, h])?);
-                abs.push(HostTensor::from_f32(ab, vec![a_dim])?);
-            }
-            sampler = sampler
-                .with_tensor_table("pdd_vw", vws)?
-                .with_tensor_table("pdd_vb", vbs)?
-                .with_tensor_table("pdd_aw", aws)?
-                .with_tensor_table("pdd_ab", abs)?;
-        }
-
-        // 3. Execute on-device denoising phase strictly via `Request::sample_streams`
-        //    (at most 2 recorded graphs per phase -> 51/51 distributed CUDA Graphlets!).
-        let protected_prefix = plan.protected_prefix();
-        tracing::info!(
-            phase = phase_idx,
-            seq_len = stage.s_r,
-            effective_vram_mib = effective_vram >> 20,
-            ff_stripes,
-            fold_norm_weights,
-            "MiniMax-H3 DiT phase execution geometry"
+    let has_pdd_heads = pdd8_heads.is_some();
+    if let Some(heads) = pdd8_heads {
+        let (mut vws, mut vbs, mut aws, mut abs) = (
+            Vec::with_capacity(run_steps),
+            Vec::with_capacity(run_steps),
+            Vec::with_capacity(run_steps),
+            Vec::with_capacity(run_steps),
         );
+        for s_idx in step_lo..step_hi {
+            let (vw, vb) = heads
+                .video
+                .head_params(s_idx)
+                .map_err(|e| invalid_op("h3_pdd_heads", e))?;
+            let (aw, ab) = heads
+                .audio
+                .head_params(s_idx)
+                .map_err(|e| invalid_op("h3_pdd_heads", e))?;
+            vws.push(HostTensor::from_f32(vw, vec![v_dim, h])?);
+            vbs.push(HostTensor::from_f32(vb, vec![v_dim])?);
+            aws.push(HostTensor::from_f32(aw, vec![a_dim, h])?);
+            abs.push(HostTensor::from_f32(ab, vec![a_dim])?);
+        }
+        sampler = sampler
+            .with_tensor_table("pdd_vw", vws)?
+            .with_tensor_table("pdd_vb", vbs)?
+            .with_tensor_table("pdd_aw", aws)?
+            .with_tensor_table("pdd_ab", abs)?;
+    }
 
-        let t_phase = Instant::now();
-        let cond = (static_dev.as_ref(), pad_dev.as_ref(), &cos_dev, &sin_dev);
-        let (finals, paused_info) = if resumable {
-            match req
-                .sample_streams_resumable(
-                    vec![init_v, init_a],
-                    &sampler,
-                    &cond,
-                    |ops, xs, st, c| {
-                        h3_ref2va_step_predict(
-                            ops,
-                            cfg,
-                            &phase_segments,
-                            &stage.pack_runs,
-                            regime_rep_step,
-                            num_steps,
-                            stage.global_seq,
-                            protected_prefix,
-                            attn_policy,
-                            outlier_key_blocks,
-                            is_sp,
-                            ff_stripes,
-                            fold_norm_weights,
-                            has_pdd_heads,
-                            target_v_len,
-                            target_a_len,
-                            xs,
-                            st,
-                            c,
-                        )
-                    },
-                )
-                .await?
-            {
-                SampleOutcome::Completed(ts) => (ts, None),
-                SampleOutcome::Paused {
-                    state_tensors,
-                    next_step,
-                    total_steps,
-                } => (state_tensors, Some((next_step, total_steps))),
-            }
-        } else {
-            let ts = req
-                .sample_streams(vec![init_v, init_a], &sampler, &cond, |ops, xs, st, c| {
+    // 3. Execute on-device denoising strictly via `Request::sample_streams`
+    //    (at most 2 recorded graphs -> 51/51 distributed CUDA Graphlets!).
+    let protected_prefix = plan.protected_prefix();
+    tracing::info!(
+        start_step = step_lo,
+        total_steps = num_steps,
+        seq_len = stage.s_r,
+        protected_prefix,
+        effective_vram_mib = effective_vram >> 20,
+        ff_stripes,
+        fold_norm_weights,
+        "MiniMax-H3 DiT execution geometry"
+    );
+
+    let t_run = Instant::now();
+    let cond = (static_dev.as_ref(), pad_dev.as_ref(), &cos_dev, &sin_dev);
+    let (finals, paused_info) = if resumable {
+        match req
+            .sample_streams_resumable(
+                vec![init_v, init_a],
+                &sampler,
+                &cond,
+                |ops, xs, st, c| {
                     h3_ref2va_step_predict(
                         ops,
                         cfg,
@@ -1722,90 +1655,93 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
                         st,
                         c,
                     )
-                })
-                .await?;
-            (ts, None)
-        };
-
-        let local_v_out = if target_v_len > 0 {
-            req.readback(&finals[0]).await?.to_f32()?
-        } else {
-            Vec::new()
-        };
-        let local_a_out = if target_a_len > 0 {
-            req.readback(&finals[1]).await?.to_f32()?
-        } else {
-            Vec::new()
-        };
-
-        tracing::info!(
-            phase = phase_idx,
-            steps = phase_steps,
-            paused = paused_info.is_some(),
-            phase_ms = format_args!("{:.1}", t_phase.elapsed().as_secs_f64() * 1000.0),
-            "MiniMax-H3 pure #[entrypoint] sample_streams phase complete"
-        );
-
-        // Gather target outputs across Ulysses ranks (or take directly on 1 GPU).
-        if let Some(gathered_v) =
-            stage
-                .video_shard
-                .gather_all_f32(req, &local_v_out, total_v_rows, v_dim)?
+                },
+            )
+            .await?
         {
-            cur_target_video = gathered_v;
-        }
-        if let Some(gathered_a) =
-            stage
-                .audio_shard
-                .gather_all_f32(req, &local_a_out, total_a_rows, a_dim)?
-        {
-            cur_target_audio = gathered_a;
-        }
-
-        if let Some((next_step, total_steps)) = paused_info {
-            if is_sp && rank_cfg.rank != 0 {
-                return Ok(H3DenoiseOutcome::FollowerPaused {
-                    next_step,
-                    total_steps,
-                });
-            }
-            return Ok(H3DenoiseOutcome::Paused {
+            SampleOutcome::Completed(ts) => (ts, None),
+            SampleOutcome::Paused {
+                state_tensors,
                 next_step,
                 total_steps,
-                target_video_f32: cur_target_video,
-                target_audio_f32: cur_target_audio,
+            } => (state_tensors, Some((next_step, total_steps))),
+        }
+    } else {
+        let ts = req
+            .sample_streams(vec![init_v, init_a], &sampler, &cond, |ops, xs, st, c| {
+                h3_ref2va_step_predict(
+                    ops,
+                    cfg,
+                    &phase_segments,
+                    &stage.pack_runs,
+                    regime_rep_step,
+                    num_steps,
+                    stage.global_seq,
+                    protected_prefix,
+                    attn_policy,
+                    outlier_key_blocks,
+                    is_sp,
+                    ff_stripes,
+                    fold_norm_weights,
+                    has_pdd_heads,
+                    target_v_len,
+                    target_a_len,
+                    xs,
+                    st,
+                    c,
+                )
+            })
+            .await?;
+        (ts, None)
+    };
+
+    let local_v_out = if target_v_len > 0 {
+        req.readback(&finals[0]).await?.to_f32()?
+    } else {
+        Vec::new()
+    };
+    let local_a_out = if target_a_len > 0 {
+        req.readback(&finals[1]).await?.to_f32()?
+    } else {
+        Vec::new()
+    };
+
+    tracing::info!(
+        steps = run_steps,
+        paused = paused_info.is_some(),
+        elapsed_ms = format_args!("{:.1}", t_run.elapsed().as_secs_f64() * 1000.0),
+        "MiniMax-H3 pure #[entrypoint] sample_streams complete"
+    );
+
+    // Gather target outputs across Ulysses ranks (or take directly on 1 GPU).
+    if let Some(gathered_v) =
+        stage
+            .video_shard
+            .gather_all_f32(req, &local_v_out, total_v_rows, v_dim)?
+    {
+        cur_target_video = gathered_v;
+    }
+    if let Some(gathered_a) =
+        stage
+            .audio_shard
+            .gather_all_f32(req, &local_a_out, total_a_rows, a_dim)?
+    {
+        cur_target_audio = gathered_a;
+    }
+
+    if let Some((next_step, total_steps)) = paused_info {
+        if is_sp && rank_cfg.rank != 0 {
+            return Ok(H3DenoiseOutcome::FollowerPaused {
+                next_step,
+                total_steps,
             });
         }
-
-        // If another phase follows (mid-loop ClipRows release), broadcast updated targets to all ranks!
-        if is_sp && phase_idx + 1 < total_phases {
-            let v_len = total_v_rows * v_dim;
-            let a_len = total_a_rows * a_dim;
-            let rank0_tensors = req
-                .distributed()
-                .is_leader()
-                .then(|| -> AuthorResult<Vec<HostTensor>> {
-                    Ok(vec![
-                        HostTensor::from_f32(&cur_target_video, vec![v_len])?,
-                        HostTensor::from_f32(&cur_target_audio, vec![a_len])?,
-                    ])
-                })
-                .transpose()?;
-            let synced = req.distributed().broadcast_tensors(rank0_tensors)?;
-            if req.distributed().is_follower() {
-                if synced.len() != 2 || synced[0].shape() != [v_len] || synced[1].shape() != [a_len] {
-                    return Err(AuthorError::InvalidShape {
-                        op: "denoise_h3_ref2va_phase_sync".into(),
-                        detail: format!(
-                            "unexpected synced target shapes {:?} (expected [{v_len}], [{a_len}])",
-                            synced.iter().map(|t| t.shape()).collect::<Vec<_>>()
-                        ),
-                    });
-                }
-                cur_target_video = synced[0].to_f32()?;
-                cur_target_audio = synced[1].to_f32()?;
-            }
-        }
+        return Ok(H3DenoiseOutcome::Paused {
+            next_step,
+            total_steps,
+            target_video_f32: cur_target_video,
+            target_audio_f32: cur_target_audio,
+        });
     }
 
     if is_sp && rank_cfg.rank != 0 {
