@@ -29314,7 +29314,7 @@ mod compound_ops_tests {
 #[cfg(test)]
 mod cr444_runtime_safety_tests {
     use super::*;
-    use crate::exec::SegmentOptEntry;
+    use crate::exec::{ScheduleOptPlan, SegmentOptEntry};
     use crate::exec::check::{CheckError, verify_schedule};
     use crate::SmArch;
     use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
