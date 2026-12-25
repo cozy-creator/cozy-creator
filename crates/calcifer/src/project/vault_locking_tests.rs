@@ -1583,7 +1583,8 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     api.machines.close();
 }
 
-/// A list that didn't reach its machine, or may not have, goes there with the machine's next Status, an empty one too.
+/// A list that didn't reach its machine, or may not have, goes there with the machine's next Status, as it is then, an empty one too. One
+/// that ended gets none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_that_failed_is_sent_again() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
@@ -1645,6 +1646,7 @@ async fn a_list_that_failed_is_sent_again() {
     way.cut(false);
     while api.machines.live_frame(&row.name).is_some() { tokio::time::sleep(Duration::from_millis(20)).await; }
     guesses(vec![]);
+    assert_eq!(lists.sent_to(&row.name), Some((0, true)));
     way.mended();
     listed(0).await;
 
@@ -1659,6 +1661,15 @@ async fn a_list_that_failed_is_sent_again() {
     lists.clear_machine(&row.name);
     lists.seen(&api.machines, &row.name);
     listed(0).await;
+
+    // One that ended gets none.
+    lists.unpause_prewarm(&row.name);
+    guesses(vec![guess()]);
+    listed(1).await;
+    api.machines.ended(&row.name, "it was removed");
+    guesses(vec![]);
+    guesses(vec![guess()]);
+    assert_eq!(lists.sent_to(&row.name), None);
     api.machines.close();
 }
 

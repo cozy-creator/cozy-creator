@@ -137,7 +137,7 @@ impl From<Vec<v1::Predicted>> for List {
     }
 }
 
-/// What a machine was last sent. One that isn't in `Lists::sent` was sent nothing, or both its lists were emptied.
+/// What a machine was last sent. One that isn't in `Lists::sent` was sent nothing, was emptied, or has ended.
 #[derive(Clone, Default, PartialEq)]
 struct Sent {
     /// The machine's run it went to (`started`).
@@ -312,6 +312,12 @@ impl Lists {
         if upcoming.is_ok() && prepare.is_ok() {
             lock(&self.sent).remove(machine);
         }
+    }
+
+    /// How many items `machine`'s prepare list has here, and whether it's owed. None: it was sent none, or has ended.
+    #[cfg(test)]
+    pub(crate) fn sent_to(&self, machine: &str) -> Option<(usize, bool)> {
+        lock(&self.sent).get(machine).map(|sent| (sent.prepare.items.len(), sent.prepare.owed))
     }
 
     /// Held while lists go to `machine`.
@@ -675,7 +681,7 @@ impl Lists {
             lock(&self.keys).retain(|(machine, made), _| *machine != name || listed.contains(made.as_str()));
             lock(&self.tries).retain(|(machine, made), _| *machine != name || listed.contains(made.as_str()));
             let prepare: Vec<(String, v1::Predicted)> = prepare.into_iter().map(|(_, hub, item)| (hub, v1::Predicted { key: self.key(&name, &item), ..item })).collect();
-            let now = Sent {
+            let mut now = Sent {
                 boot: started(frame),
                 upcoming: upcoming.iter().map(|listed| listed.item.clone()).collect::<Vec<_>>().into(),
                 prepare: prepare.iter().map(|(_, item)| item.clone()).collect::<Vec<_>>().into(),
@@ -684,13 +690,20 @@ impl Lists {
             if was.as_ref() == Some(&now) {
                 continue;
             }
+            if machines.ended_here(&name) {
+                lock(&self.sent).remove(&name);
+                lock(&self.going).remove(&name);
+                continue;
+            }
             // Only a list that changed goes, each a round trip on an edit's way to its machine (cl-1123); both to one started since.
             let started_since = |was: &Sent| was.boot != now.boot;
             let upcoming_goes = was.as_ref().is_none_or(|was| started_since(was) || was.upcoming != now.upcoming);
             let prepare_goes = was.as_ref().is_none_or(|was| started_since(was) || was.prepare != now.prepare);
-            // A machine that isn't up is sent nothing, started or kept for nothing: its lists go once it says its Status (`seen`).
+            // A machine that isn't up is sent nothing, started or kept for nothing: once it says its Status, it gets its lists as they are
+            // then (`seen`).
             if machines.live_frame(&name).is_none() {
-                self.owe(&name, upcoming_goes, prepare_goes);
+                (now.upcoming.owed, now.prepare.owed) = (upcoming_goes, prepare_goes);
+                if let Some(sent) = lock(&self.sent).get_mut(&name) { *sent = now; }
                 continue;
             }
             lock(&self.sent).insert(name.clone(), now);
