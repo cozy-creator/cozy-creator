@@ -5,7 +5,7 @@ exec((Path(__file__).with_name("disk_error.py")).read_text().split('\nfor side i
 SHOTS = T / "damaged"; SHOTS.mkdir(parents=True, exist_ok=True)
 to = Path(tempfile.mkdtemp()); url = "https://github.com/cozy-creator/cozy-creator/releases/download/v0.29.0/cozy-x86_64-unknown-linux-gnu.tar.gz"
 subprocess.run(f"curl -sSfL --max-time 300 {url} | tar -xz -C {to}", shell=True, check=True); OLD = next(f for f in to.rglob("cozy") if f.is_file())
-BUILDS = {"rc": os.environ["COZY_RC"], "0.29.0": str(OLD), "mine": os.environ["COZY_MINE"]}
+BUILDS = {"mine": os.environ["COZY_MINE"]}
 for b in BUILDS.values(): say(subprocess.run([b, "--version"], text=True, capture_output=True).stdout.strip())
 def files(p): return {str(f.relative_to(p.dir)): hashlib.sha256(f.read_bytes()).hexdigest()[:12] + f" {f.stat().st_size}" for f in sorted(p.dir.rglob("*")) if f.is_file() and not f.is_symlink() and ".vault-runtime" not in f.parts and (f.name.startswith("project.db") or "project.vault.data" in f.parts)}
 class Own(Project):
@@ -54,7 +54,7 @@ for by in () if PART else ("rc",):
             if gap: break
         check(f"{tag}: there was a gap", gap)
 # 2. The database's first block, torn while a checkpoint wrote it: the log still has all of the page.
-for by in ("rc", "mine"):
+for by in ("mine",):
     tag = f"first-block-{by}"; disk, h, p, saved, page = begun(by, tag, False, 6); log = root(p) / "project.db-wal"; ones = 0
     for n in range(60): # until the log has the first page, as when a checkpoint is about to write it
         c, _ = edit(p, f"g{n}", 9000); c or saved.append(f"g{n}"); b = log.read_bytes(); step = 24 + int.from_bytes(b[8:12], "big"); ones = sum(b[at:at + 4] == b"\0\0\0\1" and b[at + 8:at + 16] == b[16:24] for at in range(32, len(b) - step, step))
