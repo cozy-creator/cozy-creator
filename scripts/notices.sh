@@ -39,7 +39,7 @@ awk -v accepted="$(sed -n '/^accepted/,/^]/s/^ *"\(.*\)",$/(\1)/p' scripts/notic
        print ""
        if (!found) { print "scripts/notices.sh: no license text for " name > "/dev/stderr"; bad = 1 }
      }
-     /^## [^ ]+ - [^ ]+ \(.+\)$/ {
+     /^## [^ ]+ - [^ ]+( \(.+\))?$/ {
        close_entry(); name = $2; text = 0
        if (!index(accepted, substr($0, index($0, "(")))) { print "scripts/notices.sh: a license not in about.toml: " $0 > "/dev/stderr"; bad = 1 }
        print; next
@@ -62,6 +62,7 @@ kernels=crates/strassen-kernels helper=crates/project-mount/helper
   echo "Cozy itself is licensed under MIT or Apache-2.0, at your option: https://github.com/cozy-creator/cozy-creator"
   part "The page: fonts, paper and sky" web/app/NOTICES.txt
   part "The page: JavaScript packages" "$dir/packages.md"
+  part "The models' prompts" crates/models/NOTICE
   part "GPU kernels and NVIDIA's libraries" "$kernels/NOTICE"
   part "GPU kernels: CUTLASS" "$kernels/LICENSE-cutlass"
   part "GPU kernels: Apache License 2.0" "$kernels/LICENSE"

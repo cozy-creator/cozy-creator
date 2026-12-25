@@ -1,0 +1,9 @@
+Texts that Cozy gives to models, taken word for word from their authors.
+
+flux-3-klein/assets/pup_system_t2i.txt and pup_system_i2i.txt
+By Black Forest Labs, from system_prompts.json of https://huggingface.co/black-forest-labs/flux-3-image-klein-pup (8b069751eb5dcab23829d9c5eccb470eb8b8a4ed)
+Licensed under the Apache License, Version 2.0, whose text is below: http://www.apache.org/licenses/LICENSE-2.0
+
+minimax-h3/assets/pe_xhigh_preamble.txt
+Copyright 2026 Alibaba Cloud, from chat_template.jinja of https://huggingface.co/Qwen/Qwen3.8-27B (37561816e66b5b9153b1b64c10968c18c1e6f4a0)
+Licensed under the Apache License, Version 2.0, whose text is below: http://www.apache.org/licenses/LICENSE-2.0
