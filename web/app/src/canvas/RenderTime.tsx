@@ -4,6 +4,7 @@ import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
+import { chosenIn, settingWords } from "./chosen"
 import { useCanvasStore } from "./context"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 
@@ -38,6 +39,8 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
     const later = setTimeout(() => void store.estimate(name), SETTLE_MS)
     return () => clearTimeout(later)
   }, [store, name, asked, machines])
+  const tools = useSignal(store.tools)
+  const length = chosenIn(view, tools).find(({ field }) => field.unit === "s")
   const estimate = estimates.get(name)
   const runMs = estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS ? estimate.run_ms : undefined
   const faster = Boolean(estimate?.faster)
@@ -48,7 +51,7 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
     <span className="render-notes">
       {runMs !== undefined && (
         <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts`}>
-          {about(runMs)}
+          {length ? `${settingWords(length.field, length.value)} video · ${about(runMs)}` : about(runMs)}
         </span>
       )}
       {faster && (

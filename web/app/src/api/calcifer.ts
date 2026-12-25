@@ -3934,7 +3934,11 @@ field: string, type: FieldType, label: string, required?: boolean, default?: Jso
 /**
  * `| None`: unset is Auto, the tool's choice.
  */
-auto?: boolean, placeholder?: string | null,
+auto?: boolean,
+/**
+ * The rewriter may choose it while nobody has set it: unset is Auto, and its default is only what a render falls back to.
+ */
+inferable?: boolean, placeholder?: string | null,
 /**
  * `Advanced()`: drawn in a collapsed Advanced section under More.
  */

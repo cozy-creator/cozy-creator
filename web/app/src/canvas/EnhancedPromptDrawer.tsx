@@ -2,7 +2,9 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
+import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
+import { chosenIn, settingWords } from "./chosen"
 import { useCanvasStore } from "./context"
 
 const IDLE_ENHANCE_MS = 1800
@@ -59,6 +61,7 @@ export function EnhancedPromptDrawer({
   blurTick: number
 }) {
   const store = useCanvasStore()
+  const tools = useSignal(store.tools)
   const { client } = useConnection()
   const panelId = useId()
 
@@ -166,6 +169,7 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, triggerEnhance])
 
+  const chosen = off ? [] : chosenIn(view, tools)
   const badge = off ? "Off" : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
 
   return (
@@ -183,6 +187,16 @@ export function EnhancedPromptDrawer({
         <span className="enhanced-drawer-title">Enhanced prompt</span>
         {badge && <span className="enhanced-drawer-badge">{badge}</span>}
       </button>
+      {chosen.length > 0 && (
+        <div className="enhanced-drawer-chosen" role="group" aria-label="Settings read from your prompt">
+          <span className="muted">From your words</span>
+          {chosen.map(({ field, value }) => (
+            <button key={field.field} type="button" className="tb canvas-control" title={`Set ${field.label.toLowerCase()} by hand`} onClick={() => void store.setField(name, field.field, value)}>
+              {settingWords(field, value)}
+            </button>
+          ))}
+        </div>
+      )}
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
           {rewrite ? (
