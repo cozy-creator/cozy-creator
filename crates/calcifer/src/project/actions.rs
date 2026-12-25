@@ -88,12 +88,13 @@ pub(super) async fn read(
 /// Adopt one matching group in full. Never replace a requested pickup
 /// with an unrelated running job or drop a requested copy.
 pub(super) fn bind(ask: &mut Ask, doc: &Doc, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Result<Vec<String>, Error> {
-    let named = |job: &&Job| ask.takes.iter().any(|take| name_key(&take.asset) == name_key(&job.asset));
-    let current: Vec<&Job> = board.jobs.iter().filter(|job| open(job)).filter(named).collect();
+    let named = |asset: &str| ask.takes.iter().any(|take| name_key(&take.asset) == name_key(asset));
+    let shown = board.jobs.iter().filter(|job| open(job)).map(|job| (job.asset.as_str(), job.id.as_str()));
+    let owed = going(board, walk).map(|(take, _)| (take.asset.as_str(), take.key.as_str()));
+    let current: BTreeSet<&str> = shown.chain(owed).filter(|(asset, _)| named(asset)).map(|(_, id)| id).collect();
     if current.is_empty() {
         return Ok(ask.takes.iter().map(|t| t.key.clone()).collect());
     }
-    let current: BTreeSet<&str> = current.iter().map(|job| job.id.as_str()).collect();
     let placed = ask.order.is_none();
     let group = walk.walk.asks.iter().filter(|held| held.order.is_none() && placed).find_map(|held| {
         let going: Vec<&Take> = live(held, walk).collect();
@@ -122,6 +123,18 @@ fn open(job: &Job) -> bool {
 fn live<'a>(held: &'a Ask, walk: &'a folder::WalkFile) -> impl Iterator<Item = &'a Take> {
     let sent = walk.pending.values().filter(|pending| pending.ask == held.id).filter_map(|pending| pending.take.as_deref());
     held.takes.iter().chain(sent)
+}
+
+/// The takes of `walk` that are going, each with its row. The walk says what is: the board is drawn from it a moment later, so a take can
+/// be without a row. One whose row says it ended isn't going.
+fn going<'a>(board: &'a Board, walk: &'a folder::WalkFile) -> impl Iterator<Item = (&'a Take, Option<&'a Job>)> {
+    walk.walk.asks.iter().flat_map(|held| live(held, walk)).filter_map(|take| {
+        let mut rows = board.jobs.iter().filter(|job| job.id == take.key).peekable();
+        match rows.peek() {
+            None => Some((take, None)),
+            Some(_) => rows.find(|job| open(job)).map(|job| (take, Some(job))),
+        }
+    })
 }
 
 /// Whether two takes are of the same box, as it was then, asked the same way, and read the same takes.
@@ -171,8 +184,7 @@ fn joined(take: &Take) -> Said {
 /// Takes out of `ask` each take that one of `walk` already answers (`Runs::join`): of the same box, asked the same way, and rendering where
 /// `ask` may go. The ids of those.
 pub(super) fn join(ask: &mut Ask, doc: &Doc, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Vec<String> {
-    let fits = |held: &&Take| board.jobs.iter().any(|job| job.id == held.key && open(job) && goes(job, &held.target, &ask.target));
-    let going: Vec<&Take> = walk.walk.asks.iter().flat_map(|held| live(held, walk)).filter(fits).collect();
+    let going: Vec<&Take> = going(board, walk).filter(|(held, job)| goes(*job, &held.target, &ask.target)).map(|(held, _)| held).collect();
     let (found, mut ids) = (answers(ask, doc, going), vec![]);
     ask.takes.retain(|take| {
         let Some(held) = found.get(&take.key) else { return true };
@@ -184,11 +196,11 @@ pub(super) fn join(ask: &mut Ask, doc: &Doc, board: &Board, walk: &folder::WalkF
 }
 
 /// Whether `job`, asked to go to `held`, is where `asked` may go too: on a machine it names, or bound for only those.
-fn goes(job: &Job, held: &Target, asked: &Target) -> bool {
+fn goes(job: Option<&Job>, held: &Target, asked: &Target) -> bool {
     let named = |machine: &str| asked.on.iter().any(|on| matches!(on, On::Machine(name) if name.eq_ignore_ascii_case(machine)));
     held.hub == asked.hub
         && (asked.any || asked.on.contains(&On::Any)
-            || match job.machine.as_deref() {
+            || match job.and_then(|job| job.machine.as_deref()) {
                 Some(machine) => named(machine),
                 None => !held.any && held.on.iter().all(|on| matches!(on, On::Machine(name) if named(name))),
             })

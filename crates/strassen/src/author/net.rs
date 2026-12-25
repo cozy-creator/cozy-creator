@@ -227,17 +227,18 @@ pub trait WeightResolver {
         true
     }
 
-    /// Read selected rows `[row_indices.len(), cols]` from a weight table into F32 on host without
-    /// staging the full table into VRAM or RAM (used by host-resident PLE tables).
-    fn load_weight_rows_f32(
+    /// Rows of `cols` values from a table that stays in the file: `[rows.len(), cols]` as `dtype`, times `scale`.
+    fn load_weight_rows(
         &self,
         slot: &str,
         key: &str,
-        _row_indices: &[usize],
+        _rows: &[usize],
         _cols: usize,
-    ) -> AuthorResult<Vec<f32>> {
+        _scale: f32,
+        _dtype: DType,
+    ) -> AuthorResult<Vec<u8>> {
         Err(AuthorError::Unsupported {
-            op: "WeightResolver::load_weight_rows_f32".into(),
+            op: "WeightResolver::load_weight_rows".into(),
             detail: format!("host row gather not implemented for '{slot}:{key}'"),
         })
     }

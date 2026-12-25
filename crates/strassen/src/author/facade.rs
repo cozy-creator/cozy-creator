@@ -1363,6 +1363,10 @@ pub trait RequestHost {
     fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
         None
     }
+    /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now.
+    fn may_have_room_now(&self) -> bool {
+        true
+    }
     /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
     /// `!self.is_handle_cuda_resident(handle_id)`; on CPU hosts, `false` unless simulated).
     fn is_handle_host_spilled(&self, _handle_id: u64) -> bool {
@@ -1370,6 +1374,7 @@ pub trait RequestHost {
     }
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
     /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
+    /// With `keep_weights` it's refused as out of memory if weights would have to leave the device for it.
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -1378,6 +1383,7 @@ pub trait RequestHost {
         _first_to_host: bool,
         _allow_graph_capture: bool,
         _next: Option<usize>,
+        _keep_weights: bool,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::run_lm_graph".into(),
@@ -1479,6 +1485,20 @@ pub trait RequestHost {
             })?;
         let host = HostTensor::from_raw(desc, vec![0u8; byte_len])?;
         self.import_host_tensor(host)
+    }
+    /// Zeros that [`Self::grow_handle`] can make `reserve` bytes long.
+    fn create_zeros_to_grow(&mut self, desc: TensorDesc, _reserve: u64) -> AuthorResult<HandleRecord> {
+        self.create_zeros(desc)
+    }
+    /// `handle_id`'s tensor with more rows along `axis`, zeros, and nothing copied. That handle is
+    /// gone then. `None` if it has to be a new tensor.
+    fn grow_handle(
+        &mut self,
+        _handle_id: u64,
+        _desc: &TensorDesc,
+        _axis: usize,
+    ) -> AuthorResult<Option<HandleRecord>> {
+        Ok(None)
     }
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord>;
     fn create_scalar_i64(&mut self, value: i64) -> AuthorResult<HandleRecord> {
@@ -6601,6 +6621,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             true,
             None,
+            false,
             self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();
@@ -6721,6 +6742,10 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.insert_recorded_lm_graph(key, graph);
     }
 
+    fn may_have_room_now(&self) -> bool {
+        self.session.may_have_room_now()
+    }
+
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -6729,6 +6754,7 @@ impl RequestHost for SessionRequestHost<'_> {
         first_to_host: bool,
         allow_graph_capture: bool,
         next: Option<usize>,
+        keep_weights: bool,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
@@ -6766,8 +6792,10 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             allow_graph_capture,
             next,
+            keep_weights,
             self.encoder_parent.as_deref_mut(),
         )?;
+        self.session.note_lm_step();
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;
         let d2h = st.device_to_host_output_bytes_last_run;
@@ -6943,6 +6971,28 @@ impl RequestHost for SessionRequestHost<'_> {
         self.reclaim_dropped_handles();
         let dev_id = self.session.alloc_zeroed_tensor(desc)?;
         Ok(self.register_device_handle(dev_id))
+    }
+
+    fn create_zeros_to_grow(&mut self, desc: TensorDesc, reserve: u64) -> AuthorResult<HandleRecord> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let dev_id = self.session.alloc_zeroed_tensor_to_grow(desc, reserve)?;
+        Ok(self.register_device_handle(dev_id))
+    }
+
+    fn grow_handle(
+        &mut self,
+        handle_id: u64,
+        desc: &TensorDesc,
+        axis: usize,
+    ) -> AuthorResult<Option<HandleRecord>> {
+        self.ensure_device_ready()?;
+        let dev_id = self.lookup_device("grow_handle", handle_id)?.clone();
+        let Some(grown) = self.session.grow_tensor(&dev_id, desc, axis)? else {
+            return Ok(None);
+        };
+        self.handles.remove(&handle_id);
+        Ok(Some(self.register_device_handle(grown)))
     }
 
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> {

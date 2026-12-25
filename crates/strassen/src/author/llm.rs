@@ -362,7 +362,7 @@ pub type HostTableGatherFn = fn(&HostTableCtx<'_>) -> AuthorResult<Vec<u8>>;
 /// Generic host-resident per-token table lookup specification for [`Toks::host_table`].
 ///
 /// A step's rows are read from host storage together (e.g. via
-/// `WeightResolver::load_weight_rows_f32`, keeping multi-GB tables completely out of GPU VRAM)
+/// `WeightResolver::load_weight_rows`, keeping multi-GB tables completely out of GPU VRAM)
 /// while streaming only `[seq_len, cols]` bytes per step as a `FastGraphInput::Host` input
 /// (preserving warm CUDA-graph decode replay).
 #[derive(Clone)]
@@ -797,10 +797,10 @@ impl<'g> Pos<'g> {
 /// How a kept value follows the tokens: what giving it room, saving it and taking tokens back mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keep {
-    /// A row for each token, or for each group of a few, at its place. Taking tokens back only moves
+    /// A row for each group of `tokens`, mostly one, at its place. Taking tokens back only moves
     /// the end: rows past it are written again before they are read. So it's never a ring, which
     /// would write over rows still needed; a sliding window is a mask over all of them.
-    Rows,
+    Rows { axis: usize, tokens: usize },
     /// One value, left by the last token. Taking tokens back puts an earlier one back.
     Latest,
 }
@@ -910,6 +910,17 @@ pub(crate) struct Kept {
     left: Left,
     /// Room for a copy from before the step and after each of its tokens, and the bytes between two.
     copies: Option<(TensorDesc, usize)>,
+}
+
+impl Kept {
+    /// Its shape with room for `cap` tokens.
+    fn with_room(&self, cap: usize) -> TensorDesc {
+        let mut desc = self.desc.clone();
+        if let Keep::Rows { axis, tokens } = self.keep {
+            desc.shape[axis] = (cap / tokens).max(1);
+        }
+        desc
+    }
 }
 
 struct Declared<'g> {
@@ -1240,11 +1251,12 @@ impl<'g> Kv<'g> {
                         dtype,
                         Layout::Bshd,
                     );
+                    let keep = Keep::Rows { axis: 1, tokens: 1 };
                     let (k_pre, v_pre) = match (self.last(layer, KEYS), self.last(layer, VALUES)) {
                         (Some(kp), Some(vp)) => (kp, vp),
                         _ => (
-                            self.declare(layer, KEYS, Keep::Rows, rows.clone())?,
-                            self.declare(layer, VALUES, Keep::Rows, rows)?,
+                            self.declare(layer, KEYS, keep, rows.clone())?,
+                            self.declare(layer, VALUES, keep, rows)?,
                         ),
                     };
                     if self.scatter_into_prefix {
@@ -1416,7 +1428,8 @@ impl<'g> Kv<'g> {
 
     /// Declare a row-indexed stateful buffer (`Keep::Rows`, eligible for `DeviceDirect` in-place
     /// CUDA-graph replay when `step_cursor().scatter_into_prefix` is true and automatic rollback
-    /// on speculative draft rejection).
+    /// on speculative draft rejection). Each `tokens` tokens share a row of its first dimension, so
+    /// `desc` has `step_cursor().kv_cap / tokens` of them.
     ///
     /// Callers using out-of-place kernels (`!step_cursor().scatter_into_prefix`) MUST pass the
     /// returned updated buffer to [`Self::commit_in_place_rows`].
@@ -1424,6 +1437,7 @@ impl<'g> Kv<'g> {
         &mut self,
         layer: usize,
         name: &'static str,
+        tokens: usize,
         desc: TensorDesc,
     ) -> AuthorResult<Value<'g>> {
         if self.stateless {
@@ -1434,13 +1448,17 @@ impl<'g> Kv<'g> {
                 ),
             });
         }
-        if desc.shape.is_empty() || desc.shape.iter().any(|&d| d == 0) {
+        let rows = self.kv_cap.checked_div(tokens).map(|n| n.max(1));
+        if rows.is_none() || desc.shape.first() != rows.as_ref() || desc.shape.contains(&0) {
             return Err(AuthorError::InvalidShape {
                 op: "Kv::declare_in_place_rows".into(),
-                detail: format!("layer {layer} '{name}': invalid shape {:?}", desc.shape),
+                detail: format!(
+                    "layer {layer} '{name}': {:?} hasn't a row for each {tokens} of {} tokens",
+                    desc.shape, self.kv_cap
+                ),
             });
         }
-        self.declare_own(layer, name, Keep::Rows, desc)
+        self.declare_own(layer, name, Keep::Rows { axis: 0, tokens }, desc)
     }
 
     /// Record the out-of-place updated tensor for a buffer declared via
@@ -1458,7 +1476,7 @@ impl<'g> Kv<'g> {
                 detail: format!("layer {layer} has no declared rows buffer named {name:?}"),
             });
         };
-        if d.kept.keep != Keep::Rows {
+        if !matches!(d.kept.keep, Keep::Rows { .. }) {
             return Err(AuthorError::InvalidOp {
                 op: "Kv::commit_in_place_rows".into(),
                 detail: format!("layer {layer} {name:?} was not declared with Keep::Rows"),
@@ -1507,7 +1525,7 @@ impl<'g> Kv<'g> {
             });
         };
         *room = self.kv_cap;
-        let last = self.declare_own(layer, name, Keep::Rows, desc)?;
+        let last = self.declare_own(layer, name, Keep::Rows { axis: 0, tokens: 1 }, desc)?;
         let start = Index::Bound(self.earlier_tokens("Kv::rows")?);
         let all = ops.write_slice(last, &[(0, start)], x)?;
         self.leave(layer, name, Left::Rows(0), x);
@@ -2228,6 +2246,9 @@ pub enum Stream {
     Parts,
 }
 
+/// The longest answer a language model's functions let anyone ask for.
+pub const MAX_ANSWER_TOKENS: u32 = 32_768;
+
 /// Options passed to `req.generate(&mut session, &prompt, model, &opts)` (`f0fb08ccc` §4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerateOptions {
@@ -2394,6 +2415,8 @@ pub(crate) struct RecordedLmGraph {
     /// One for each input after the fixed ones.
     bound: Vec<Bound>,
     host_table_specs: Vec<RecordedHostTableSpec>,
+    /// Whether a run may have less room than it was recorded with.
+    any_room: bool,
     /// Whether the kernels that write kept values in place can.
     in_place: bool,
     has_hidden: bool,
@@ -3775,19 +3798,22 @@ impl<'s> Rules<'s> {
     }
 
     /// Whether the finished answer `text` is whole. Calls aren't part of it, but one that was cut short is.
-    fn check(&self, text: &str) -> AuthorResult<()> {
+    /// `partway` says why an answer that is right as far as it goes ended there.
+    fn check(&self, text: &str, partway: impl FnOnce() -> AuthorError) -> AuthorResult<()> {
         let said = text.trim();
         let schema = match self {
             Self::Schema(schema) => schema,
             Self::Calls(_, Some(schema)) if !said.is_empty() && !said.starts_with(CALL) => schema,
             _ => return Ok(()),
         };
-        let detail = match schema.begin().with(said.as_bytes()) {
-            Some(read) if read.complete() => return Ok(()),
-            Some(_) => "generated output is not valid complete JSON: it ended partway; more `max_tokens` may finish it",
-            None => "the answer doesn't fit its schema",
-        };
-        Err(AuthorError::InvalidOp { op: "Grammar::JsonSchema".into(), detail: detail.into() })
+        match schema.begin().with(said.as_bytes()) {
+            Some(read) if read.complete() => Ok(()),
+            Some(_) => Err(partway()),
+            None => Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: "the answer doesn't fit its schema".into(),
+            }),
+        }
     }
 }
 
@@ -3942,6 +3968,32 @@ impl<'s> Held<'s> {
         self.at = Some(read);
         self.read = written.len();
         Ok(())
+    }
+}
+
+/// Why an answer of `written` tokens, `said` with its prompt, ended before its schema let it. Its model reads `limit`.
+fn ended_partway(
+    stop: &StopReason,
+    no_memory: Option<AuthorError>,
+    written: usize,
+    said: usize,
+    limit: Option<usize>,
+) -> AuthorError {
+    if let Some(err) = no_memory {
+        return err;
+    }
+    let why = match stop {
+        StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said },
+        StopReason::MaxTokens if written < MAX_ANSWER_TOKENS as usize && limit.is_none_or(|limit| said < limit) => {
+            "it ended partway; more `max_tokens` may finish it".to_owned()
+        }
+        StopReason::MaxTokens => format!("it reached its `max_tokens` ({written})"),
+        StopReason::StopString(words) => format!("it stopped at {words:?}"),
+        StopReason::Eos | StopReason::StopToken(_) | StopReason::Cancelled => "it ended partway".to_owned(),
+    };
+    AuthorError::InvalidOp {
+        op: "Grammar::JsonSchema".into(),
+        detail: format!("generated output is not valid complete JSON: {why}"),
     }
 }
 
@@ -4583,6 +4635,14 @@ pub(crate) fn kv_bucket_capacity(needed: usize) -> usize {
     // Every room is a plan of its own, and growing copies all rows: a long text grows in larger steps.
     let step = if needed <= PROMPT_PIECE { 256 } else { 2048 };
     needed.max(1).next_multiple_of(step)
+}
+
+/// The room a short step is planned for while a state has `cap`: one plan and one captured graph
+/// serve a chat that grows.
+fn planned_room(cap: usize) -> usize {
+    // More makes the arena larger for every chat. `QsaIndexMask` can't sort more groups of 4 yet.
+    const SHORT_CHAT: usize = 32_768;
+    cap.next_power_of_two().max(SHORT_CHAT)
 }
 
 fn import_i32_vec(
@@ -6264,6 +6324,8 @@ struct Step<'a, 'r> {
     media: Option<&'a EncodedMediaDevice>,
     /// The target's hidden row of the token before each of these: the draft head reads them.
     carry: Option<&'a Tensor<'r>>,
+    /// Only a speed-up: refused if weights would have to leave the device for it.
+    keep_weights: bool,
 }
 
 impl Step<'_, '_> {
@@ -6290,13 +6352,15 @@ enum Undo<'r> {
     Before(State<Tensor<'r>>),
 }
 
+/// `src` and zeros after it in a buffer of its own, with addresses to grow to `reserve` bytes.
 fn private_copy<'r>(
     host: &mut (dyn RequestHost + '_),
     desc: &TensorDesc,
+    reserve: u64,
     src: Option<&Tensor<'r>>,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<Tensor<'r>> {
-    let fresh = wrap(host.create_zeros(desc.clone())?, None);
+    let fresh = wrap(host.create_zeros_to_grow(desc.clone(), reserve)?, None);
     if let Some(src) = src {
         let start = vec![0; desc.shape.len()];
         host.write_slice_unpublished(fresh.handle_id(), src.handle_id(), &start, 1)?;
@@ -6305,7 +6369,7 @@ fn private_copy<'r>(
 }
 
 /// Gives every kept value room for `cap` tokens, and those the step writes to a buffer no fork or
-/// saved prefix shares. Says whether that took new buffers.
+/// saved prefix shares. Says whether that took memory.
 fn ready_state<'r>(
     host: &mut (dyn RequestHost + '_),
     state: &mut State<Tensor<'r>>,
@@ -6317,14 +6381,22 @@ fn ready_state<'r>(
     // First, so that a value left larger by a failure here is never copied into a smaller one.
     state.cap = cap;
     for k in kept {
+        let desc = k.with_room(cap);
         let now = state.kept.get(&k.key).map(|(_, now)| now);
         if let Some(now) = now {
             let own = now.interest_count() == 1 && host.is_handle_unaliased(now.handle_id(), 1);
-            if *now.desc() != k.desc {
+            if *now.desc() != desc {
                 if !grew {
                     host.maybe_inject_speculative_repair_fault("kv_growth_oom")?;
                 }
-                grew = true;
+                (grew, fresh) = (true, true);
+                if let Keep::Rows { axis, .. } = k.keep
+                    && own
+                    && let Some(longer) = host.grow_handle(now.handle_id(), &desc, axis)?
+                {
+                    state.kept.insert(k.key, (k.keep, wrap(longer, None)));
+                    continue;
+                }
             } else if own || k.left == Left::Whole {
                 continue;
             } else {
@@ -6332,7 +6404,8 @@ fn ready_state<'r>(
             }
         }
         fresh = true;
-        let own = private_copy(host, &k.desc, now, wrap)?;
+        let reserve = k.with_room(planned_room(cap)).byte_len()?;
+        let own = private_copy(host, &desc, reserve, now, wrap)?;
         state.kept.insert(k.key, (k.keep, own));
     }
     if grew {
@@ -6362,9 +6435,28 @@ pub fn recorded_step(
     Ok(record_step(host, &mut Session::new(role, 0, 0), model, &step, room, true, false)?.graph.clone())
 }
 
-/// The graph of a step of this shape with room for `cap` tokens, recorded once. `direct` is for
-/// kernels that write kept values in place, `copies` for those to leave copies of them.
+/// The graph of a step of this shape for a state with room for `cap` tokens, recorded once. `direct`
+/// is for kernels that write kept values in place, `copies` for those to leave copies of them.
 fn record_step<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    step: &Step<'_, 'r>,
+    cap: usize,
+    direct: bool,
+    copies: bool,
+) -> AuthorResult<Arc<RecordedLmGraph>> {
+    if direct && step.ids.len() <= SHORT_STEP {
+        let room = planned_room(cap);
+        let recorded = record_step_with(host, session, model, step, room, direct, copies)?;
+        if recorded.any_room || room == cap {
+            return Ok(recorded);
+        }
+    }
+    record_step_with(host, session, model, step, cap, direct, copies)
+}
+
+fn record_step_with<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
     model: &'static Lm,
@@ -6537,9 +6629,22 @@ fn record_step<'r>(
         Bound::Copies(_) => true,
         Bound::HostTable(_) | Bound::Window(_) => false,
     };
-    let stay = graph.inputs[descs.len()..].iter().zip(&bound).filter(|(_, bound)| stays(bound));
-    let stay = stay.map(|(&input, _)| input).collect();
-    let graph = graph.with_in_place(stay);
+    let named = graph.inputs[descs.len()..].iter().zip(&bound);
+    let stay = named.clone().filter(|(_, bound)| stays(bound)).map(|(&input, _)| input).collect();
+    let rows = named.filter_map(|(&input, bound)| match *bound {
+        Bound::Kept(i) => match kept[i].keep {
+            Keep::Rows { axis, .. } => Some((input, axis)),
+            Keep::Latest => None,
+        },
+        _ => None,
+    });
+    let rows: BTreeMap<_, _> = rows.collect();
+    let mut any_room = direct && n <= SHORT_STEP;
+    let mut graph = graph.with_in_place(stay);
+    if any_room && !rows.is_empty() {
+        graph = graph.with_growing(rows);
+        any_room = !graph.growing.is_empty();
+    }
     let graph = match expert_slots {
         Some(count) => graph.with_expert_slots(count)?,
         None => graph,
@@ -6549,6 +6654,7 @@ fn record_step<'r>(
         kept,
         bound,
         host_table_specs,
+        any_room,
         in_place,
         has_hidden,
         logits_dtype,
@@ -6608,7 +6714,7 @@ fn run_step<'r>(
         let mut fresh = false;
         for (key, desc) in recorded.kept.iter().filter_map(|k| Some((k.key, &k.copies.as_ref()?.0))) {
             if session.copies.get(&key).is_none_or(|t| t.desc() != desc) {
-                session.copies.insert(key, private_copy(host, desc, None, wrap)?);
+                session.copies.insert(key, private_copy(host, desc, 0, None, wrap)?);
                 fresh = true;
             }
         }
@@ -6746,7 +6852,10 @@ fn keep_step<'r>(
     }
     let (bytes, outs) = match replayed {
         Some(bytes) => (bytes, Vec::new()),
-        None => host.run_lm_graph(graph, &inputs, step.logits, n <= SHORT_STEP, step.next)?,
+        None => {
+            let capture = n <= SHORT_STEP;
+            host.run_lm_graph(graph, &inputs, step.logits, capture, step.next, step.keep_weights)?
+        }
     };
     let mut outs = outs.into_iter().map(|rec| wrap(rec, None)).collect::<VecDeque<_>>();
     let hidden = if recorded.has_hidden { outs.pop_front() } else { None };
@@ -6882,6 +6991,7 @@ fn head_reads<'r>(
     stay: usize,
     skip: usize,
     hidden: &Tensor<'r>,
+    keep_weights: bool,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<()> {
     if session.state.head.is_none() && step.cursor == 0 {
@@ -6911,6 +7021,7 @@ fn head_reads<'r>(
             next: step.next,
             media: step.media,
             carry: Some(&carry),
+            keep_weights,
             ..Step::default()
         };
         run_step(host, session, model, &read, wrap)?;
@@ -7111,6 +7222,7 @@ fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
         return false;
     };
     headroom >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES
+        && host.may_have_room_now()
         && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
 }
 
@@ -7208,6 +7320,8 @@ struct ActiveDecodeState<'s> {
     thinking_limit: Option<usize>,
     /// Tokens said next whatever the model picks.
     forced: VecDeque<u32>,
+    /// The error that left no room for more of the answer.
+    no_memory: Option<AuthorError>,
     mode: DecodeModeState,
 }
 
@@ -7416,7 +7530,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
         // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
         if let Some(rules) = rules.filter(|_| stop_reason != StopReason::Cancelled) {
-            rules.check(&text)?;
+            rules.check(&text, || {
+                let (written, said) = (st.generated_tokens.len(), session.history.len());
+                ended_partway(&stop_reason, st.no_memory, written, said, st.max_ctx)
+            })?;
         }
         // The template writes a finished answer differently from how it was generated, so recurrent
         // state taken after one can never be resumed: the point before the answer is the one to keep.
@@ -7620,9 +7737,12 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                     }
                     // The head reads on only from where the target is. Without that, `Auto` keeps a
-                    // long prefix and doesn't draft; else the prompt is read again from its start.
+                    // prefix that is long or has media, whose encoder may push out the weights, and
+                    // doesn't draft; else the prompt is read again from its start.
                     if drafting && read > 0 && state.head.is_none() {
-                        if auto_controller.is_some() && read > AUTO_DRAFT_MAX_REPREFILL_TOKENS {
+                        let costly = read > AUTO_DRAFT_MAX_REPREFILL_TOKENS
+                            || self.prompt.media_spans().iter().any(|span| span.start < read);
+                        if auto_controller.is_some() && costly {
                             active_draft_k = 0;
                             auto_controller = None;
                             drafting = false;
@@ -7731,7 +7851,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 let read = hidden.and_then(|hidden| {
                                     host.maybe_inject_speculative_repair_fault("draft_prefill")?;
                                     let n = step.ids.len();
-                                    head_reads(host, session, model, step, n, 0, hidden, &wrap_tensor)
+                                    head_reads(host, session, model, step, n, 0, hidden, is_auto_draft, &wrap_tensor)
                                 });
                                 match read {
                                     // Drafting is only a speed-up: `Auto` answers without it.
@@ -7823,6 +7943,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         held: Held::new(self.rules),
                         thinking_limit,
                         forced: VecDeque::new(),
+                        no_memory: None,
                         mode,
                     };
                     if self.opts.max_tokens == 0 {
@@ -7928,6 +8049,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     if is_kv_capacity_err(&e)
                                         && !st.generated_tokens.is_empty() =>
                                 {
+                                    st.no_memory = Some(e);
                                     return Ok(Some(StopReason::Capacity {
                                         resource: "kv_cache".into(),
                                         retryable: true,
@@ -8174,6 +8296,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     argmax: draft_use_argmax,
                                     hidden: true,
                                     carry: Some(&cur_carry),
+                                    keep_weights: auto_controller.is_some(),
                                     ..Step::default()
                                 };
                                 let d_out = run_step(host, self.session, model, &step, &wrap_tensor)?;
@@ -8510,6 +8633,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             consumed_in_round,
                                             usize::from(read),
                                             &hidden,
+                                            auto_controller.is_some(),
                                             &wrap_tensor,
                                         )
                                     });
@@ -8555,6 +8679,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     return Ok(None);
                                 }
                                 if is_kv_capacity_err(&err) && !st.generated_tokens.is_empty() {
+                                    st.no_memory = Some(err);
                                     return Ok(Some(StopReason::Capacity {
                                         resource: "kv_cache".into(),
                                         retryable: true,
@@ -9471,6 +9596,79 @@ mod mtp_auto_tests {
         assert_eq!((auto.usage.drafted, auto.usage.accepted), (AUTO_DRAFT_K as u32, 0));
         let forced = run(DraftPolicy::Force(2), Some(stage)).unwrap();
         assert!(matches!(forced.stop, StopReason::Capacity { .. }), "{:?}", forced.stop);
+    }
+
+    #[test]
+    fn an_answer_cut_short_under_a_schema_says_what_ended_it() {
+        struct CancelAt(usize, crate::author::CancelToken);
+        impl crate::author::facade::LlmLogitFilter for CancelAt {
+            fn mask_logits(&mut self, _: &mut [f32]) -> AuthorResult<()> {
+                Ok(())
+            }
+            fn commit_token(&mut self, _: u32) -> AuthorResult<()> {
+                self.0 -= 1;
+                if self.0 == 0 {
+                    self.1.cancel();
+                }
+                Ok(())
+            }
+        }
+        // It says `[ 1 , 1 , 1` and so on: it never closes the list.
+        let mut names = vec!["<unk>", "<|endoftext|>", "[", "1", ",", "]"];
+        names.resize(VOCAB, "x");
+        let mut says = vec![0.0; VOCAB * HIDDEN];
+        for (id, strength) in [(2, 1.0), (3, 2.0), (4, 3.0)] {
+            says[id * HIDDEN..][..HIDDEN].fill(strength);
+        }
+        let store = make_weights(says.clone(), says);
+        // Three more tokens fill the room the first step makes, for 256.
+        let prompt = Tokens::from_ids(&[2; 253]);
+        let run = |fault: Option<&'static str>, limit: usize, cancel_at: usize, opts: GenerateOptions| {
+            let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+            let host = SessionRequestHost::new(&mut sess)
+                .with_resolver(store.as_ref())
+                .with_slot_config("m", &serde_json::json!({"max_position_embeddings": limit}))
+                .unwrap()
+                .with_tokenizer("m", Tokenizer::from_whitespace_vocab(&names));
+            let cancel = CancelAt(cancel_at, host.cancel_token());
+            let mut host = host.with_logit_filter(cancel);
+            if let Some(stage) = fault {
+                host = host.with_speculative_repair_fault(stage);
+            }
+            let opts = GenerateOptions {
+                grammar: Some(Grammar::json_schema(r#"{"type":"array","items":{"type":"integer"}}"#)),
+                ..opts
+            };
+            with_request(&mut host, |req| {
+                let mut s = req.session("m");
+                block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, &opts))
+            })
+        };
+        let most = |max_tokens| GenerateOptions { max_tokens, ..GenerateOptions::default() };
+        let never = usize::MAX;
+
+        let no_memory = run(Some("kv_growth_oom"), 4096, never, most(16)).unwrap_err();
+        assert!(
+            matches!(&no_memory, AuthorError::ResourceExhausted(why) if why.contains("kv_growth_oom")),
+            "{no_memory}"
+        );
+        let longest = run(None, 4096, never, most(16)).unwrap_err().to_string();
+        assert!(longest.contains("more `max_tokens` may finish it"), "{longest}");
+        // Where the model reads no more, or nobody may ask for more, the number is all there is to say.
+        let both = run(None, 260, never, most(7)).unwrap_err().to_string();
+        assert!(both.ends_with("it reached its `max_tokens` (7)"), "{both}");
+        let of_all = ended_partway(&StopReason::MaxTokens, None, MAX_ANSWER_TOKENS as usize, 40_000, Some(1 << 18));
+        assert!(of_all.to_string().ends_with("it reached its `max_tokens` (32768)"), "{of_all}");
+        let no_room = run(None, 260, never, most(16)).unwrap_err();
+        assert!(
+            matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260 }),
+            "{no_room}"
+        );
+        let stop = Bounded::new(vec![",".to_owned()]).unwrap();
+        let at_word = run(None, 4096, never, GenerateOptions { stop, ..most(16) }).unwrap_err().to_string();
+        assert!(at_word.contains("it stopped at \",\"") && !at_word.contains("max_tokens"), "{at_word}");
+        let canceled = run(None, 4096, 3, most(16)).unwrap();
+        assert_eq!((canceled.stop, canceled.tokens.len()), (StopReason::Cancelled, 3));
     }
 
     #[test]

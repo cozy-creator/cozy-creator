@@ -21,7 +21,7 @@ use tensorfs::{ExecLayout, GgmlQuant};
 use crate::author::gguf::{GgufMetadata, GgufMountOptions, parse_gguf_file};
 use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, WeightSlot};
-use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
+use crate::author::pipeline::{decode_f32_slice, encode_f32_into, encode_f32_slice};
 use crate::exec::adapter_cache::{
     BakedWeightCache, BakedWeightKey, NVFP4_BLOCK, WeightAdapters, bake_fp8_rowwise_weight_bytes,
     bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, compute_adapter_stack_digest,
@@ -912,40 +912,11 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
             length,
         } => {
             let mut buf = vec![0u8; *length];
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                file.read_exact_at(&mut buf, *offset).map_err(|e| ExecError::Backend {
-                    context: ctx.into(),
-                    detail: format!(
-                        "read {length} B at offset {offset} from '{}': {e}",
-                        path.display()
-                    ),
-                })?;
-            }
-            #[cfg(not(unix))]
-            {
-                use std::io::{Read, Seek, SeekFrom};
-                let mut f = file.try_clone().map_err(|e| ExecError::Backend {
-                    context: ctx.into(),
-                    detail: format!("clone weight shard '{}': {e}", path.display()),
-                })?;
-                f.seek(SeekFrom::Start(*offset))
-                    .map_err(|e| ExecError::Backend {
-                        context: ctx.into(),
-                        detail: format!(
-                            "seek weight shard '{}' to offset {offset}: {e}",
-                            path.display()
-                        ),
-                    })?;
-                f.read_exact(&mut buf).map_err(|e| ExecError::Backend {
-                    context: ctx.into(),
-                    detail: format!(
-                        "read {length} B at offset {offset} from '{}': {e}",
-                        path.display()
-                    ),
-                })?;
-            }
+            // Not by the file's position: other readers use the same handle.
+            cozytensors::direct::read_file_exact_at(file, &mut buf, *offset).map_err(|e| ExecError::Backend {
+                context: ctx.into(),
+                detail: format!("read {length} B at offset {offset} from '{}': {e}", path.display()),
+            })?;
             Ok(buf)
         }
     }
@@ -1002,32 +973,7 @@ impl CheckpointWeightStore {
         let mut out = Vec::with_capacity(spans.len());
         for span in spans {
             let len_usize = usize::try_from(span.length).ok()?;
-            let cache_key = (checkpoint.id().sha256.clone(), span.chunk);
-            let cached = self
-                .chunk_file_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&cache_key)
-                .cloned();
-            let file = if let Some(f) = cached {
-                f
-            } else {
-                let path = checkpoint.chunk_path(span.chunk);
-                let expected_chunk_len =
-                    checkpoint.header().chunks.get(span.chunk).map(|c| c.length);
-                let f = File::open(&path).ok()?;
-                let meta = f.metadata().ok()?;
-                if expected_chunk_len.is_some_and(|exp| meta.len() != exp) {
-                    return None;
-                }
-                let arc_f = Arc::new(f);
-                let mut cache = self
-                    .chunk_file_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                cache.entry(cache_key).or_insert_with(|| Arc::clone(&arc_f));
-                arc_f
-            };
+            let file = self.chunk_file(checkpoint, span.chunk).ok()?;
             out.push(WeightSpan::FileSlice {
                 file,
                 offset: span.start,
@@ -1035,6 +981,22 @@ impl CheckpointWeightStore {
             });
         }
         Some(out)
+    }
+
+    fn chunk_file(&self, checkpoint: &Checkpoint, chunk: usize) -> std::io::Result<Arc<File>> {
+        let cache = || self.chunk_file_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache_key = (checkpoint.id().sha256.clone(), chunk);
+        if let Some(file) = cache().get(&cache_key) {
+            return Ok(Arc::clone(file));
+        }
+        let path = checkpoint.chunk_path(chunk);
+        let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("'{}': {e}", path.display()));
+        let file = File::open(&path).map_err(named)?;
+        let length = file.metadata().map_err(named)?.len();
+        if checkpoint.header().chunks.get(chunk).is_some_and(|c| c.length != length) {
+            return Err(named(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("has {length} bytes"))));
+        }
+        Ok(Arc::clone(cache().entry(cache_key).or_insert_with(|| Arc::new(file))))
     }
 
     #[inline]
@@ -1472,6 +1434,18 @@ impl CheckpointWeightStore {
             }
         }
         keys.len()
+    }
+
+    /// Return every unique key registered under `slot` (mounted entries and inline overrides).
+    pub fn slot_keys(&self, slot: &str) -> Vec<String> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut keys = BTreeSet::new();
+        for (s, k) in st.entries.keys().chain(st.overrides.keys()) {
+            if s == slot {
+                keys.insert(k.clone());
+            }
+        }
+        keys.into_iter().collect()
     }
 
     pub fn insert_bytes(
@@ -2007,13 +1981,18 @@ impl WeightResolver for CheckpointWeightStore {
                 .contains(slot)
     }
 
-    fn load_weight_rows_f32(
+    fn load_weight_rows(
         &self,
         slot: &str,
         key: &str,
-        row_indices: &[usize],
+        rows: &[usize],
         cols: usize,
-    ) -> AuthorResult<Vec<f32>> {
+        scale: f32,
+        dtype: DType,
+    ) -> AuthorResult<Vec<u8>> {
+        /// Fewer rows than this aren't worth a thread.
+        const ROWS_A_THREAD: usize = 512;
+        const MAX_THREADS: usize = 8;
         let entry = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             st.get(slot, key).cloned().ok_or_else(|| AuthorError::MissingWeight {
@@ -2021,136 +2000,28 @@ impl WeightResolver for CheckpointWeightStore {
                 key: key.to_owned(),
             })?
         };
-        if cols == 0 {
-            return Err(AuthorError::InvalidShape {
-                op: "load_weight_rows_f32".into(),
-                detail: format!("'{slot}:{key}' requested cols=0"),
-            });
+        let table = &RowTable::new(self, &entry, format!("{slot}:{key}"), cols)?;
+        if let Some(row) = rows.iter().find(|row| **row >= table.rows) {
+            return Err(table.refused(format!("has {} rows, not row {row}", table.rows)));
         }
-        let enc = entry.meta.encoding;
-        let row_bytes = usize::try_from(enc.device_bytes(&[1, cols]).ok_or_else(|| {
-            AuthorError::Unsupported {
-                op: "load_weight_rows_f32".into(),
-                detail: format!("'{slot}:{key}' unsupported encoding {enc} for row width {cols}"),
-            }
-        })?)
-        .map_err(|_| AuthorError::InvalidShape {
-            op: "load_weight_rows_f32".into(),
-            detail: format!("'{slot}:{key}' row_bytes overflow"),
-        })?;
-        let total_rows = (entry.meta.bytes / (row_bytes as u64).max(1)) as usize;
-        let mut out = vec![0.0_f32; row_indices.len() * cols];
-        if row_indices.is_empty() {
+        let mut out = vec![0u8; rows.len() * cols * dtype.byte_size()];
+        let threads = match rows.len() / ROWS_A_THREAD {
+            0 | 1 => 1,
+            shares => shares.min(MAX_THREADS).min(std::thread::available_parallelism().map_or(1, |n| n.get())),
+        };
+        if threads == 1 {
+            table.read(rows, scale, dtype, &mut out)?;
             return Ok(out);
         }
-        let mut raw = vec![0u8; row_indices.len() * row_bytes];
-        let mut parts = Vec::with_capacity(row_indices.len());
-        for (&row_idx, dst) in row_indices.iter().zip(raw.chunks_exact_mut(row_bytes)) {
-            if row_idx >= total_rows {
-                return Err(AuthorError::InvalidShape {
-                    op: "load_weight_rows_f32".into(),
-                    detail: format!(
-                        "'{slot}:{key}' row index {row_idx} >= table rows {total_rows}"
-                    ),
-                });
-            }
-            let off = (row_idx as u64) * (row_bytes as u64);
-            match &entry.source {
-                EntrySource::Inline(buf) => {
-                    let s = usize::try_from(off).map_err(|_| AuthorError::InvalidShape {
-                        op: "load_weight_rows_f32".into(),
-                        detail: "inline row offset overflow".into(),
-                    })?;
-                    let e = s + dst.len();
-                    let slice = buf.get(s..e).ok_or_else(|| AuthorError::InvalidShape {
-                        op: "load_weight_rows_f32".into(),
-                        detail: format!("'{slot}:{key}' row range {s}..{e} out of {} B", buf.len()),
-                    })?;
-                    dst.copy_from_slice(slice);
-                }
-                EntrySource::FileSlice {
-                    path,
-                    file,
-                    offset,
-                    length,
-                } => {
-                    if off + (dst.len() as u64) > *length as u64 {
-                        return Err(AuthorError::InvalidShape {
-                            op: "load_weight_rows_f32".into(),
-                            detail: format!("'{slot}:{key}' row offset {off} out of {length} B"),
-                        });
-                    }
-                    parts.push(FilePart {
-                        file: Arc::clone(file),
-                        path: path.to_path_buf(),
-                        offset: *offset + off,
-                        length: dst.len(),
-                    });
-                }
-                EntrySource::RawLocation {
-                    checkpoint,
-                    location,
-                } => self.push_file_parts(checkpoint, location, slot, key, off, row_bytes, &mut parts)?,
-                EntrySource::PackedEncoded {
-                    checkpoint, parts: packed, ..
-                } if packed.len() == 1 && packed[0].offset == 0 && !packed[0].widen_to_f32 => {
-                    self.push_file_parts(checkpoint, &packed[0].location, slot, key, off, row_bytes, &mut parts)?;
-                }
-                EntrySource::PackedEncoded { .. } => {
-                    return Err(AuthorError::Unsupported {
-                        op: "load_weight_rows_f32".into(),
-                        detail: format!(
-                            "'{slot}:{key}' multi-part PackedEncoded not supported for host row gather"
-                        ),
-                    });
-                }
-            }
-        }
-        // Each row that isn't in RAM is a read of the disk. Announced first, they come together instead of one by one.
-        for part in &parts {
-            platform::durable::will_need(&part.file, part.offset, part.length as u64);
-        }
-        let mut rest = raw.as_mut_slice();
-        for part in &parts {
-            let (dst, after) = rest.split_at_mut(part.length);
-            read_file_exact_at(&part.file, &part.path, part.offset, dst)?;
-            rest = after;
-        }
-
-        for (raw_row, dst_row) in raw.chunks_exact(row_bytes).zip(out.chunks_exact_mut(cols)) {
-            match enc {
-                WeightEncoding::F32 => {
-                    for (d, c) in dst_row.iter_mut().zip(raw_row.chunks_exact(4)) {
-                        *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    }
-                }
-                WeightEncoding::Bf16 => {
-                    for (d, c) in dst_row.iter_mut().zip(raw_row.chunks_exact(2)) {
-                        *d = bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
-                    }
-                }
-                WeightEncoding::F16 => {
-                    for (d, c) in dst_row.iter_mut().zip(raw_row.chunks_exact(2)) {
-                        *d = f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
-                    }
-                }
-                e if e.is_ggml() => {
-                    crate::exec::cuda_backend::dequantize_ggml_row_f32_pub(
-                        e, raw_row, cols, dst_row,
-                    )
-                    .map_err(|err| AuthorError::InvalidOp {
-                        op: "load_weight_rows_f32".into(),
-                        detail: err.to_string(),
-                    })?;
-                }
-                other => {
-                    return Err(AuthorError::Unsupported {
-                        op: "load_weight_rows_f32".into(),
-                        detail: format!("'{slot}:{key}' unsupported row gather encoding {other}"),
-                    });
-                }
-            }
-        }
+        let share = rows.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let running: Vec<_> = rows
+                .chunks(share)
+                .zip(out.chunks_mut(share * cols * dtype.byte_size()))
+                .map(|(rows, out)| scope.spawn(move || table.read(rows, scale, dtype, out)))
+                .collect();
+            running.into_iter().try_for_each(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        })?;
         Ok(out)
     }
 
@@ -2158,110 +2029,136 @@ impl WeightResolver for CheckpointWeightStore {
         if !self.contains(slot, key) {
             return Ok(None);
         }
-        let rows = self.load_weight_rows_f32(slot, key, &[0], 1)?;
-        Ok(rows.first().copied())
+        let bytes = self.load_weight_rows(slot, key, &[0], 1, 1.0, DType::F32)?;
+        Ok(bytes.first_chunk().map(|b| f32::from_le_bytes(*b)))
     }
 }
 
-/// Bytes of a weight as they lie in a file.
-struct FilePart {
-    file: Arc<File>,
-    path: PathBuf,
-    offset: u64,
-    length: usize,
+/// A stored table that is read by rows.
+struct RowTable<'a> {
+    store: &'a CheckpointWeightStore,
+    name: String,
+    encoding: WeightEncoding,
+    rows: usize,
+    row_bytes: usize,
+    cols: usize,
+    parts: Vec<TablePart<'a>>,
 }
 
-impl CheckpointWeightStore {
-    /// Where `length` bytes at `off` of a stored weight lie, in order.
-    #[allow(clippy::too_many_arguments)]
-    fn push_file_parts(
-        &self,
-        checkpoint: &Checkpoint,
-        location: &Location,
-        slot: &str,
-        key: &str,
-        off: u64,
-        length: usize,
-        parts: &mut Vec<FilePart>,
-    ) -> AuthorResult<()> {
-        let end = off + length as u64;
-        if end > location.length {
-            return Err(AuthorError::InvalidShape {
-                op: "load_weight_rows_f32".into(),
-                detail: format!("'{slot}:{key}' row offset {off} out of {} B", location.length),
-            });
+/// The table's bytes from `at` on, `length` of them, which lie in one place from `start` on.
+struct TablePart<'a> {
+    at: u64,
+    length: u64,
+    start: u64,
+    place: Place<'a>,
+}
+
+enum Place<'a> {
+    Ram(&'a [u8]),
+    File(&'a Arc<File>),
+    Chunk(&'a Checkpoint, usize),
+}
+
+impl<'a> RowTable<'a> {
+    fn new(store: &'a CheckpointWeightStore, entry: &'a WeightEntry, name: String, cols: usize) -> AuthorResult<Self> {
+        let encoding = entry.meta.encoding;
+        let row_bytes = encoding.device_bytes(&[1, cols]).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let mut table = Self { store, name, encoding, rows: 0, row_bytes, cols, parts: Vec::new() };
+        if row_bytes == 0 {
+            return Err(table.refused(format!("has no rows of {cols} in {encoding}")));
         }
-        let (mut span_base, mut found) = (0u64, 0usize);
-        for span in checkpoint.header().spans(location) {
-            let span_end = span_base + span.length;
-            if span_end > off && span_base < end {
-                let local_start = off.saturating_sub(span_base);
-                let take = (span_end.min(end) - (span_base + local_start)) as usize;
-                let path = checkpoint.chunk_path(span.chunk);
-                parts.push(FilePart {
-                    file: self.chunk_file(checkpoint, span.chunk, &path)?,
-                    path,
-                    offset: span.start + local_start,
-                    length: take,
-                });
-                found += take;
-                if found == length {
-                    return Ok(());
-                }
+        table.rows = usize::try_from(entry.meta.bytes / row_bytes as u64).unwrap_or(usize::MAX);
+        let (checkpoint, location) = match &entry.source {
+            EntrySource::Inline(bytes) => {
+                table.parts.push(TablePart { at: 0, length: bytes.len() as u64, start: 0, place: Place::Ram(bytes) });
+                return Ok(table);
             }
-            span_base = span_end;
+            EntrySource::FileSlice { file, offset, length, .. } => {
+                table.parts.push(TablePart { at: 0, length: *length as u64, start: *offset, place: Place::File(file) });
+                return Ok(table);
+            }
+            EntrySource::RawLocation { checkpoint, location } => (checkpoint, location),
+            EntrySource::PackedEncoded { checkpoint, parts, .. }
+                if parts.len() == 1 && parts[0].offset == 0 && !parts[0].widen_to_f32 =>
+            {
+                (checkpoint, &parts[0].location)
+            }
+            EntrySource::PackedEncoded { .. } => return Err(table.refused("is packed from several tensors".into())),
+        };
+        let mut at = 0;
+        for span in checkpoint.header().spans(location) {
+            table.parts.push(TablePart { at, length: span.length, start: span.start, place: Place::Chunk(checkpoint, span.chunk) });
+            at += span.length;
         }
-        Err(AuthorError::InvalidOp {
-            op: "load_weight_rows_f32".into(),
-            detail: format!("'{slot}:{key}' short multi-chunk read ({found}/{length} B)"),
-        })
+        Ok(table)
     }
 
-    fn chunk_file(&self, checkpoint: &Checkpoint, chunk: usize, path: &Path) -> AuthorResult<Arc<File>> {
-        let cache_key = (checkpoint.id().sha256.clone(), chunk);
-        let mut open = self.chunk_file_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(file) = open.get(&cache_key) {
-            return Ok(Arc::clone(file));
-        }
-        let file = Arc::new(File::open(path).map_err(|e| AuthorError::InvalidOp {
-            op: "load_weight_rows_f32".into(),
-            detail: format!("open chunk '{}': {e}", path.display()),
-        })?);
-        open.insert(cache_key, Arc::clone(&file));
-        Ok(file)
+    fn refused(&self, detail: String) -> AuthorError {
+        AuthorError::InvalidOp { op: "load_weight_rows".into(), detail: format!("'{}' {detail}", self.name) }
     }
-}
 
-fn read_file_exact_at(
-    file: &File,
-    path: &Path,
-    offset: u64,
-    dst: &mut [u8],
-) -> AuthorResult<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_exact_at(dst, offset).map_err(|e| AuthorError::InvalidOp {
-            op: "load_weight_rows_f32".into(),
-            detail: format!("read {} B at offset {offset} from '{}': {e}", dst.len(), path.display()),
-        })
+    /// Reads `rows` and writes them to `out`, times `scale`, as `dtype`.
+    fn read(&self, rows: &[usize], scale: f32, dtype: DType, out: &mut [u8]) -> AuthorResult<()> {
+        let mut files: Vec<Option<Arc<File>>> = vec![None; self.parts.len()];
+        let mut pieces = Vec::with_capacity(rows.len());
+        // Each row that isn't in RAM is a read of the disk. Announced first, they come together instead of one by one.
+        for &row in rows {
+            let mut at = row as u64 * self.row_bytes as u64;
+            let end = at + self.row_bytes as u64;
+            let mut i = self.parts.partition_point(|part| part.at + part.length <= at);
+            while at < end {
+                let part = self.parts.get(i).ok_or_else(|| self.refused(format!("ends before row {row} does")))?;
+                let (start, length) = (part.start + at - part.at, (part.at + part.length).min(end) - at);
+                if files[i].is_none() {
+                    files[i] = match part.place {
+                        Place::Ram(_) => None,
+                        Place::File(file) => Some(Arc::clone(file)),
+                        Place::Chunk(checkpoint, chunk) => Some(self.store.chunk_file(checkpoint, chunk).map_err(|e| self.refused(e.to_string()))?),
+                    };
+                }
+                if let Some(file) = &files[i] {
+                    platform::durable::will_need(file, start, length);
+                }
+                pieces.push((i, start, length as usize));
+                (at, i) = (at + length, i + 1);
+            }
+        }
+        let (mut raw, mut values) = (vec![0u8; self.row_bytes], vec![0f32; self.cols]);
+        let mut pieces = pieces.into_iter();
+        for out in out.chunks_exact_mut(self.cols * dtype.byte_size()) {
+            let mut left = raw.as_mut_slice();
+            while !left.is_empty() {
+                let Some((i, start, length)) = pieces.next() else { return Err(self.refused("ends early".into())) };
+                let (now, rest) = left.split_at_mut(length);
+                if let Place::Ram(bytes) = self.parts[i].place {
+                    now.copy_from_slice(&bytes[start as usize..][..length]);
+                } else if let Some(file) = &files[i] {
+                    cozytensors::direct::read_file_exact_at(file, now, start).map_err(|e| self.refused(e.to_string()))?;
+                }
+                left = rest;
+            }
+            self.decode(&raw, &mut values)?;
+            if scale != 1.0 {
+                values.iter_mut().for_each(|v| *v *= scale);
+            }
+            encode_f32_into(&values, dtype, out)?;
+        }
+        Ok(())
     }
-    #[cfg(not(unix))]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = file.try_clone().map_err(|e| AuthorError::InvalidOp {
-            op: "load_weight_rows_f32".into(),
-            detail: format!("clone '{}': {e}", path.display()),
-        })?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(|e| AuthorError::InvalidOp {
-                op: "load_weight_rows_f32".into(),
-                detail: format!("seek '{}' to {offset}: {e}", path.display()),
-            })?;
-        f.read_exact(dst).map_err(|e| AuthorError::InvalidOp {
-            op: "load_weight_rows_f32".into(),
-            detail: format!("read {} B from '{}': {e}", dst.len(), path.display()),
-        })
+
+    fn decode(&self, raw: &[u8], values: &mut [f32]) -> AuthorResult<()> {
+        let halves = || raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+        match self.encoding {
+            WeightEncoding::F32 => {
+                values.iter_mut().zip(raw.chunks_exact(4)).for_each(|(v, c)| *v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            WeightEncoding::Bf16 => values.iter_mut().zip(halves()).for_each(|(v, b)| *v = bf16_bits_to_f32(b)),
+            WeightEncoding::F16 => values.iter_mut().zip(halves()).for_each(|(v, b)| *v = f16_bits_to_f32(b)),
+            e if e.is_ggml() => crate::exec::cuda_backend::dequantize_ggml_row_f32_pub(e, raw, self.cols, values)
+                .map_err(|e| self.refused(e.to_string()))?,
+            other => return Err(self.refused(format!("is {other}, which isn't read by rows"))),
+        }
+        Ok(())
     }
 }
 
@@ -2275,14 +2172,16 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
     fn has_slot(&self, slot: &str) -> bool {
         (**self).has_slot(slot)
     }
-    fn load_weight_rows_f32(
+    fn load_weight_rows(
         &self,
         slot: &str,
         key: &str,
-        row_indices: &[usize],
+        rows: &[usize],
         cols: usize,
-    ) -> AuthorResult<Vec<f32>> {
-        (**self).load_weight_rows_f32(slot, key, row_indices, cols)
+        scale: f32,
+        dtype: DType,
+    ) -> AuthorResult<Vec<u8>> {
+        (**self).load_weight_rows(slot, key, rows, cols, scale, dtype)
     }
     fn load_weight_scalar_f32(&self, slot: &str, key: &str) -> AuthorResult<Option<f32>> {
         (**self).load_weight_scalar_f32(slot, key)
@@ -4203,10 +4102,38 @@ mod tests {
         let store = CheckpointWeightStore::new();
         store.mount(CheckpointMount::new("llm", Arc::new(files.checkpoint(&header).unwrap()), "model")).unwrap();
 
-        let rows = store.load_weight_rows_f32("llm", "table", &[39, 10, 0, 10], 100).unwrap();
-        let expected: Vec<f32> = [39, 10, 0, 10].iter().flat_map(|r| table[r * 100..(r + 1) * 100].to_vec()).collect();
-        assert_eq!(rows, expected);
-        assert!(store.load_weight_rows_f32("llm", "table", &[0, 40], 100).is_err());
+        // The second is enough for several threads.
+        for asked in [vec![39, 10, 0, 10], (0..5000).map(|i| i * 7 % 40).collect::<Vec<usize>>()] {
+            for (scale, dtype) in [(1.0, DType::F32), (0.3, DType::Bf16)] {
+                let expected: Vec<f32> = asked.iter().flat_map(|r| &table[r * 100..][..100]).map(|v| v * scale).collect();
+                let rows = store.load_weight_rows("llm", "table", &asked, 100, scale, dtype).unwrap();
+                assert!(rows == encode_f32_slice(&expected, dtype).unwrap(), "{} rows as {dtype}", asked.len());
+            }
+        }
+        assert!(store.load_weight_rows("llm", "table", &[0, 40], 100, 1.0, DType::F32).is_err());
+    }
+
+    /// The threads share one handle, and on Windows its position with it.
+    #[test]
+    fn threads_that_read_one_file_at_once_each_get_the_weight_they_asked_for() {
+        let weights: Vec<(String, Vec<u8>)> = (0..8).map(|n| (format!("w{n}"), vec![n; 4096])).collect();
+        let tensors: Vec<_> = weights.iter().map(|(key, bytes)| (key.as_str(), "F32", &[1024][..], &bytes[..])).collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.safetensors"), build_test_safetensors(&tensors)).unwrap();
+        let store = CheckpointWeightStore::new();
+        store.mount_safetensors_dir("model", dir.path(), SafetensorsMountOptions::new()).unwrap();
+
+        std::thread::scope(|threads| {
+            for first in 0..4 {
+                let (store, weights) = (&store, &weights);
+                threads.spawn(move || {
+                    for (key, bytes) in weights.iter().cycle().skip(first).take(2000) {
+                        let got = store.load_weight_bytes("model", key).unwrap();
+                        assert!(got == *bytes, "{key} came with the bytes {}..{}", got[0], got[4095]);
+                    }
+                });
+            }
+        });
     }
 
     #[test]

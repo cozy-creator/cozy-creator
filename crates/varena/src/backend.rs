@@ -1069,8 +1069,11 @@ pub(crate) mod mock {
             Ok(va)
         }
 
-        fn free_va(&self, va: u64, _bytes: usize) -> Result<()> {
+        fn free_va(&self, va: u64, bytes: usize) -> Result<()> {
             let mut st = self.state.lock().unwrap();
+            if st.reserved_vas.get(&va).is_some_and(|&reserved| reserved != bytes) {
+                return Err(Error::Invalid("mock free of a part of the reserved addresses"));
+            }
             st.reserved_vas.remove(&va);
             st.total_free_va_calls += 1;
             Ok(())

@@ -7,11 +7,10 @@ import { Status } from "../card/FocusFooter"
 import { useCanvasStore } from "../context"
 import { FocusReferences } from "../FocusReferences"
 import { Thumb } from "../Media"
-import { projectMediaCandidates } from "../mediaPicker"
 import { nameKey } from "../names"
 import type { FocusReferenceItem } from "../referenceColumn"
 import { newTakeId, takingOf, valueIn } from "../shown"
-import { addRaw, editLook, importRaws, removeRaw, update } from "./edit"
+import { editLook, importRaws, removeRaw, update } from "./edit"
 import { rawPin } from "./references"
 import { canName, characterOf, type Character, type Look } from "./model"
 import "./CharacterFocus.css"
@@ -39,17 +38,6 @@ function References({ name, view, character }: Props & { character: Character })
       missing: false, making: false, clickable: Boolean(rawPin(store, name, raw, pin)),
     }
   })
-  const sources = projectMediaCandidates({
-    names: store.namesLike("", name),
-    accept: "image",
-    kindOf: (source) => store.kindOf(source, name),
-    fileOf: (source) => store.fileOf(source, name),
-  }).flatMap(({ mention }) => {
-    const source = store.fileOf(mention, name)
-    if (!source?.number || source.absent || source.field !== "image") return []
-    const raw = `<${mention}.${source.number}>`
-    return character.raws.includes(raw) ? [] : [raw]
-  })
   return (
     <FocusReferences refs={refs} remove={(mention) => removeRaw(store, view.id, `<${mention}>`)}>
       <button type="button" className="tb" onClick={() => pick.current?.click()}>
@@ -61,12 +49,6 @@ function References({ name, view, character }: Props & { character: Character })
           if (files.length) importRaws(store, view, files)
           event.currentTarget.value = ""
         }} />
-      {!!sources.length && (
-        <select aria-label="Add existing reference" value="" onChange={(e) => addRaw(store, view.id, e.target.value)}>
-          <option value="" disabled>From project…</option>
-          {sources.map((ref) => <option key={ref} value={ref}>{ref.slice(1, -1)}</option>)}
-        </select>
-      )}
     </FocusReferences>
   )
 }

@@ -1,8 +1,8 @@
-//! Two models and their draft heads. Both keep K/V, sparse-attention keys and pools, and rows only
-//! this file knows of. Of what the last token left, one keeps an average of its own, put back and read
-//! again when tokens are taken back; the other a `history` and a `delta_net`, whose kernels leave a
-//! copy after each token on a GPU. Whatever an answer goes through, what a model keeps must be what
-//! reading the same tokens once would leave.
+//! Three models and their draft heads. All keep K/V, sparse-attention keys and pools, and two of them
+//! rows only this file knows of. Of what the last token left, one keeps an average of its own, put back
+//! and read again when tokens are taken back; the others a `history` and a `delta_net`, whose kernels
+//! leave a copy after each token on a GPU. Whatever an answer goes through, what a model keeps must be
+//! what reading the same tokens once would leave.
 
 use std::cell::RefCell;
 
@@ -111,16 +111,20 @@ fn block<'g>(
     p: &Pos<'g>,
     kv: &mut Kv<'g>,
     last: Last,
+    own_rows: bool,
 ) -> AuthorResult<Value<'g>> {
     AT_NEW_SHAPE.with_borrow_mut(|run| run());
     let x = o.cast(x, DType::F32)?;
     let n = o.shape(x)?.iter().product::<usize>() / D;
     let x = o.reshape(x, [n, D])?;
 
-    let seen = kv.rows(o, 0, "seen", x)?;
-    let lagged = o.slice_at(o.pad(seen.all, &[(3, 0), (0, 0)])?, 0, seen.start, n)?;
-    let last = last(o, x, kv)?;
-    let x = o.add(x, o.add(o.scale(lagged, 0.4)?, o.scale(last, 0.3)?)?)?;
+    let mut before = o.scale(last(o, x, kv)?, 0.3)?;
+    if own_rows {
+        let seen = kv.rows(o, 0, "seen", x)?;
+        let lagged = o.slice_at(o.pad(seen.all, &[(3, 0), (0, 0)])?, 0, seen.start, n)?;
+        before = o.add(o.scale(lagged, 0.4)?, before)?;
+    }
+    let x = o.add(x, before)?;
 
     let cursor = kv.step_cursor();
     let mask = if cursor.stateless {
@@ -152,8 +156,8 @@ fn block<'g>(
     } else {
         let max_pools = (cursor.kv_cap / POOL).max(1);
         let rows_desc = |r| TensorDesc::contiguous(vec![r, D], DType::F32);
-        let kc_in = kv.declare_in_place_rows(0, "qsa_keys", rows_desc(cursor.kv_cap))?;
-        let pk_in = kv.declare_in_place_rows(0, "qsa_pools", rows_desc(max_pools))?;
+        let kc_in = kv.declare_in_place_rows(0, "qsa_keys", 1, rows_desc(cursor.kv_cap))?;
+        let pk_in = kv.declare_in_place_rows(0, "qsa_pools", POOL, rows_desc(max_pools))?;
         let (mask, updated) = o.qsa_index_mask(
             "qsa_mask",
             o.reshape(x, [1, n, 1, D])?,
@@ -225,13 +229,13 @@ fn out<'g>(o: &Ops<'g>, h: Value<'g>, p: &Pos<'g>, head: &str) -> AuthorResult<L
     })
 }
 
-/// A model whose last tokens leave what `$last` keeps.
+/// A model whose last tokens leave what `$last` keeps, and with `$own_rows` each one a row more.
 macro_rules! model {
-    ($last:expr) => {
+    ($last:expr, $own_rows:expr) => {
         Lm {
             forward: |o, t, p, kv| {
                 let x = t.embed(o, "token_embd", 1.0)?;
-                out(o, block(o, x, p, kv, $last)?, p, "lm_head")
+                out(o, block(o, x, p, kv, $last, $own_rows)?, p, "lm_head")
             },
             media: Some(MediaModel {
                 layout: picture_layout,
@@ -242,7 +246,7 @@ macro_rules! model {
                 run: |o, t, target, p, kv| {
                     let e = t.embed(o, "token_embd", 1.0)?;
                     let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
-                    out(o, block(o, x, p, kv, $last)?, p, "draft_head")
+                    out(o, block(o, x, p, kv, $last, $own_rows)?, p, "draft_head")
                 },
                 mode: DraftMode::ShiftedOwnKv,
             }),
@@ -251,8 +255,40 @@ macro_rules! model {
     };
 }
 
-static AVERAGE: Lm = model!(average);
-static COPIED: Lm = model!(copied);
+static AVERAGE: Lm = model!(average, true);
+static COPIED: Lm = model!(copied, true);
+/// Reads no rows itself, so on a GPU its steps are captured.
+static NO_ROWS: Lm = model!(copied, false);
+
+/// Much more than all other weights and activations here, in values and in bytes.
+const HEAVY: usize = 8 << 20;
+const HEAVY_BYTES: u64 = 4 * HEAVY as u64;
+
+/// `x`, for which all of a large weight of zeros must be there.
+fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str) -> AuthorResult<Value<'g>> {
+    let shape = o.shape(x)?;
+    let zeros = o.weight_tensor(weight, &[HEAVY], DType::F32)?;
+    let zeros = o.slice(zeros, 0, 0, shape.iter().product())?;
+    o.add(o.cast(x, DType::F32)?, o.reshape(zeros, shape)?)
+}
+
+/// A model and a draft head that each read a large weight of their own.
+static BOTH_HEAVY: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let x = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy")?;
+        out(o, block(o, x, p, kv, average, true)?, p, "lm_head")
+    },
+    media: None,
+    draft: Some(Draft {
+        run: |o, t, target, p, kv| {
+            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_head")?;
+            let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
+            out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
+        },
+        mode: DraftMode::ShiftedOwnKv,
+    }),
+    chat_dialect: None,
+};
 
 /// Three tokens for a picture of 48 by 16: some of its pixels.
 fn picture_layout(_: &SlotFacts, _: &MediaInfo) -> AuthorResult<MediaLayout> {
@@ -315,8 +351,8 @@ const BUDGET: HardwareBudget = HardwareBudget {
     block_compute_ms_hint: 1.0,
 };
 
-/// Runs `check` with both models on the CPU, and on the GPU too in a build for one.
-fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
+/// The weights of all models here, and the tokenizer's words.
+fn weights() -> (Arc<CheckpointWeightStore>, [&'static str; VOCAB]) {
     let store = Arc::new(CheckpointWeightStore::new());
     let table = |seed: usize| -> Vec<f32> {
         (0..VOCAB * D)
@@ -349,28 +385,54 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     for (i, word) in SCRIPT.into_iter().enumerate() {
         names[scripted(i)] = word;
     }
+    (store, names)
+}
 
+/// The CPU, and the GPU too in a build for one.
+fn engines() -> Vec<Arc<Engine>> {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut engines = vec![Engine::cpu(SmArch::Sm120)];
     #[cfg(feature = "cuda")]
     engines.push(Engine::cuda(crate::EngineConfig::default()).expect("a GPU to test on"));
+    engines
+}
+
+fn session_with(engine: Arc<Engine>, store: &Arc<CheckpointWeightStore>) -> AuthorSession {
+    let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), BUDGET);
+    let mut session = AuthorSession::new(engine, spec);
+    session.rebind_weights(Arc::clone(store));
+    // Both as the app does.
+    session.backend_mut().set_retain_pinned_within_budget(true);
+    session.backend_mut().config_mut().enable_cuda_graphs = session.backend().engine().is_cuda();
+    session.backend_mut().check_followed_graphs = true;
+    session
+}
+
+fn host_of<'s>(
+    session: &'s mut AuthorSession,
+    store: &'s CheckpointWeightStore,
+    names: &[&str],
+) -> SessionRequestHost<'s> {
+    SessionRequestHost::new(session)
+        .with_resolver(store)
+        .with_slot_config("m", &serde_json::json!({"has_mtp_draft": true}))
+        .unwrap()
+        .with_tokenizer("m", Tokenizer::from_whitespace_vocab(names))
+        .with_artifact_store(Arc::default())
+        .with_speculative_vram_headroom_bytes(Some(4 << 30))
+}
+
+/// Runs `check` with each model on every engine.
+fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
+    let (store, names) = weights();
     let each = |engine: Arc<Engine>, model| {
-        let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), BUDGET);
-        let mut session = AuthorSession::new(engine, spec);
-        session.rebind_weights(Arc::clone(&store));
-        session.backend_mut().set_retain_pinned_within_budget(true); // as the app does
-        let mut host = SessionRequestHost::new(&mut session)
-            .with_resolver(store.as_ref())
-            .with_slot_config("m", &serde_json::json!({"has_mtp_draft": true}))
-            .unwrap()
-            .with_tokenizer("m", Tokenizer::from_whitespace_vocab(&names))
-            .with_artifact_store(Arc::default())
-            .with_speculative_vram_headroom_bytes(Some(4 << 30));
-        check(&mut host, model);
+        let mut session = session_with(engine, &store);
+        check(&mut host_of(&mut session, &store, &names), model);
     };
-    for engine in engines {
-        each(Arc::clone(&engine), &AVERAGE);
-        each(engine, &COPIED);
+    for engine in engines() {
+        for model in [&AVERAGE, &COPIED, &NO_ROWS] {
+            each(Arc::clone(&engine), model);
+        }
     }
 }
 
@@ -476,7 +538,7 @@ fn kept<'r>(req: &mut Request<'r>, s: &Session<'r>) -> Vec<(StateKey, Vec<f32>)>
     for state in states.into_iter().flatten() {
         for (&key, (keep, t)) in &state.kept {
             let mut vals = block_on(req.readback(t)).unwrap().to_f32().unwrap();
-            if *keep == Keep::Rows {
+            if matches!(keep, Keep::Rows { .. }) {
                 let rows = t.shape()[usize::from(t.shape().len() == 4)];
                 vals.truncate(vals.len() / rows * (s.consumed * rows / state.cap));
             }
@@ -769,6 +831,46 @@ fn a_saved_prompt_goes_on_drafted_or_not() {
     });
 }
 
+/// On a card with room for the model but not for the draft head beside it, `auto` never loads the
+/// head, and no weight leaves or is loaded twice. Once there is room, it drafts.
+#[test]
+fn a_draft_head_without_room_pushes_no_weights_out() {
+    let (store, names) = weights();
+    for weight in ["heavy", "heavy_head"] {
+        store.insert_f32("m", weight, [HEAVY], &vec![0.0; HEAVY]).unwrap();
+    }
+    let ask = |session: &mut AuthorSession, limit: Option<u64>, prompt: &[u32], policy| {
+        session.backend_mut().config_mut().oom_limit_bytes = limit;
+        let mut host = host_of(session, &store, &names);
+        with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&BOTH_HEAVY, req, &mut s, prompt, 12, policy).unwrap()
+        })
+    };
+    let (short, long) = ([2, 9, 4], [2, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12]);
+    for engine in engines() {
+        let mut session = session_with(Arc::clone(&engine), &store);
+        let drafted = ask(&mut session, None, &long, DraftPolicy::Auto);
+        assert!(drafted.usage.drafted > 0);
+        // What one of them needs, and what `prepare` wants free beside that on a GPU.
+        let spare = if session.target().is_cuda { 2 << 30 } else { 0 };
+        let one = session.peak_plan_vram_bytes() + HEAVY_BYTES / 4 + spare;
+
+        let mut session = session_with(engine, &store);
+        for prompt in [&short[..], &long, &short, &long] {
+            let plain = ask(&mut session, Some(one), prompt, DraftPolicy::Off);
+            let auto = ask(&mut session, Some(one), prompt, DraftPolicy::Auto);
+            assert_eq!((auto.tokens, auto.usage.drafted), (plain.tokens, 0));
+            let stats = session.stats();
+            assert_eq!(stats.pinned_weights_evicted_total, 0);
+            assert!(stats.pinned_bytes_uploaded_total < 2 * HEAVY_BYTES);
+        }
+        let auto = ask(&mut session, None, &long, DraftPolicy::Auto);
+        assert_eq!(auto.tokens, drafted.tokens);
+        assert!(auto.usage.drafted > 0, "there is room now");
+    }
+}
+
 #[test]
 fn a_step_that_fails_halfway_leaves_no_half() {
     let (schema, calls) = forms();
@@ -843,13 +945,12 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                                         }
                                     }
                                     // `Auto` goes on without the draft head. Without it, an answer
-                                    // stops when memory runs out, and half an object is refused.
+                                    // stops when memory runs out, and half an object is refused
+                                    // with what stopped it.
                                     Err(err) => {
                                         let said = err.to_string();
-                                        let half = stage.ends_with("_oom")
-                                            && said.contains("it ended partway");
                                         assert!(
-                                            (said.contains("injected") || half)
+                                            said.contains("injected")
                                                 && (policy != DraftPolicy::Auto
                                                     || stage == "step_halfway"),
                                             "{stage} {policy:?}: {said}"
@@ -946,7 +1047,7 @@ fn an_answer_about_a_picture_is_drafted() {
                 assert!(got.usage.drafted > 0);
                 assert_as_if_read_once(model, req, &s, "about a picture");
                 let head = &s.state.head.as_ref().unwrap().state.kept;
-                let rows = block_on(req.readback(&head[&(0, "seen")].1)).unwrap();
+                let rows = block_on(req.readback(&head[&(0, "qsa_keys")].1)).unwrap();
                 rows.to_f32().unwrap()
             })
         });
@@ -956,6 +1057,27 @@ fn an_answer_about_a_picture_is_drafted() {
             other[3 * D..6 * D],
             "the head sees the picture too"
         );
+    });
+}
+
+/// A saved picture that the draft head hasn't seen is no reason to read it again.
+#[test]
+fn a_saved_picture_is_not_read_again_to_draft() {
+    use DraftPolicy::{Auto, Off};
+    everywhere(|host, model| {
+        for (shade, first) in [(3, Off), (5, Auto)] {
+            let mut about = about_a_picture(host, shade);
+            about.turn_boundaries = vec![7];
+            with_request(host, |req| {
+                let [one, two] = [first, Auto].map(|policy| {
+                    let mut s = req.session("m").reusable();
+                    say(model, req, &mut s, Prompt(about.clone()), 6, policy).unwrap()
+                });
+                assert_eq!(one.tokens, two.tokens);
+                assert!(two.usage.cached >= 7, "after {first:?}");
+                assert_eq!(two.usage.drafted > 0, first == Auto);
+            });
+        }
     });
 }
 
@@ -1011,6 +1133,10 @@ fn a_prompt_read_in_pieces_is_the_prompt_read_at_once() {
                     }
                 }
             });
+        }
+        #[cfg(feature = "cuda")]
+        if host.is_cuda_host() && std::ptr::eq(model, &NO_ROWS) {
+            assert!(host.session().backend().stats().cuda_graph_replays > 0);
         }
     });
 }
@@ -1192,7 +1318,7 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
                 ..Step::default()
             };
             let step = record_step(host, &mut s, model, &step, cap, true, true).unwrap();
-            let kept = step.kept.iter().map(|k| k.desc.byte_len().unwrap());
+            let kept = step.kept.iter().map(|k| k.with_room(cap).byte_len().unwrap());
             let ladder =
                 compile_plan_ladder_prepared(&step.graph, ExecTarget::Sm120, &BUDGET, |_, _| Ok(0))
                     .unwrap();
@@ -1201,9 +1327,177 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
             (kept.sum::<u64>(), plan.arena.total_arena_bytes)
         };
         let ((few, small), (many, large)) = (sizes(256), sizes(8192));
-        // The model writes its own rows out (`Kv::rows`) and pads them. Nothing else grows.
+        // A model writes its own rows out (`Kv::rows`) and pads them. Nothing else grows.
         let own = 2 * (8192 - 256) * (D * 4) as u64;
         assert!(own < many - few);
         assert!(large - small <= own, "{small} {large}, of {few} {many}");
+    });
+}
+
+#[test]
+fn a_chat_that_grows_keeps_its_plan() {
+    everywhere(|host, model| {
+        let mut record = |cap| {
+            let step = Step {
+                ids: &[2],
+                positions: &[0],
+                out_rows: &[0],
+                logits: true,
+                ..Step::default()
+            };
+            let mut s = Session::new("m", 0, 0);
+            record_step(host, &mut s, model, &step, cap, true, true).unwrap()
+        };
+        let (short, long, longer) = (record(512), record(32_768), record(33_024));
+        // With `Kv::rows` a model gets all the rows there are, and may do anything with them.
+        assert_eq!(short.any_room, std::ptr::eq(model, &NO_ROWS));
+        assert_eq!(short.graph.fingerprint == long.graph.fingerprint, short.any_room);
+        assert_ne!(long.graph.fingerprint, longer.graph.fingerprint);
+        if !short.any_room {
+            return;
+        }
+        let graph = &short.graph;
+        let bound = |(&input, &axis): (&_, &usize)| {
+            let mut desc = graph.value_desc(input).unwrap().clone();
+            desc.shape[axis] /= 32_768 / 512;
+            (input, desc)
+        };
+        let bound: BTreeMap<_, _> = graph.growing.iter().map(bound).collect();
+        assert_eq!(bound.len(), 4, "keys, values, and the sparse attention's keys and pools");
+        let mut live = graph.live_descs(|input| bound.get(&input));
+        for (input, desc) in &bound {
+            assert_eq!(live.remove(input).as_ref(), Some(desc));
+        }
+        let mask: Vec<_> = live.into_values().map(|desc| desc.shape).collect();
+        assert_eq!(mask.len(), 1);
+        assert_eq!(mask[0][..], [1, 512]);
+    });
+}
+
+/// So long that a short answer needs more room, which `model` doesn't end before.
+fn nearly_full<'r>(model: &'static Lm, req: &mut Request<'r>) -> Vec<u32> {
+    let mut prompts = (3..29).map(|k| (0..250).map(|i| 2 + (i * k) % 29).collect::<Vec<u32>>());
+    let goes_on = |ids: &Vec<u32>| {
+        let mut s = req.session("m");
+        say(model, req, &mut s, ids, 13, DraftPolicy::Off).unwrap().stop == StopReason::MaxTokens
+    };
+    prompts.find(goes_on).expect("a prompt with a long answer")
+}
+
+#[test]
+fn an_answer_goes_on_while_its_state_grows() {
+    everywhere(|host, model| {
+        with_request(host, |req| {
+            let prompt = nearly_full(model, req);
+            let mut answers = [DraftPolicy::Off, DraftPolicy::Force(3)].map(|policy| {
+                let mut s = req.session("m");
+                let got = say(model, req, &mut s, &prompt, 13, policy).unwrap();
+                assert_eq!(s.state.target.cap, 512);
+                assert_as_if_read_once(model, req, &s, "grown");
+                (s, [&prompt[..], &got.tokens].concat())
+            });
+            assert_eq!(answers[0].1, answers[1].1);
+            for said in 254..260 {
+                let mut s = req.session("m");
+                let read = &answers[0].1[..said];
+                let next = say(model, req, &mut s, read, 1, DraftPolicy::Off).unwrap();
+                assert_eq!(next.tokens, answers[0].1[said..=said]);
+            }
+            // Both go on in turns.
+            for turn in 0..3 {
+                let [a, b] = answers.each_mut().map(|(s, ids)| {
+                    ids.push(20 + turn);
+                    let got = say(model, req, s, &*ids, 3, DraftPolicy::Off).unwrap();
+                    ids.extend(&got.tokens);
+                    got.tokens
+                });
+                assert_eq!(a, b);
+            }
+        });
+        if host.is_cuda_host() && std::ptr::eq(model, &NO_ROWS) {
+            assert!(host.session().backend().stats().cuda_graph_follows > 0);
+        }
+    });
+}
+
+#[test]
+fn chats_that_take_turns_share_a_graph() {
+    const TOKENS: usize = 24;
+    everywhere(|host, model| {
+        // Without the check, which captures.
+        host.session_mut().backend_mut().check_followed_graphs = false;
+        // The second one has room for 512 tokens.
+        let prompts = [5, 300].map(|len| (0..len).map(|i| i * 7 % 29 + 2).collect::<Vec<u32>>());
+        let answer = |host: &mut SessionRequestHost<'_>, draft: DraftPolicy, tokens: usize| {
+            let before = host.session().backend().stats().clone();
+            let said = with_request(host, |req| {
+                let mut chats = prompts.clone().map(|ids| (req.session("m"), ids));
+                for _ in 0..TOKENS / tokens {
+                    for (s, ids) in &mut chats {
+                        let got = say(model, req, s, &*ids, tokens as u32, draft);
+                        ids.extend(got.unwrap().tokens);
+                    }
+                }
+                chats.map(|(_, ids)| ids)
+            });
+            let now = host.session().backend().stats();
+            let captured = now.cuda_graph_captures - before.cuda_graph_captures;
+            (said, captured, now.cuda_graph_follows - before.cuda_graph_follows)
+        };
+        let (alone, ..) = answer(host, DraftPolicy::Off, TOKENS);
+        for (draft, tokens) in [(DraftPolicy::Off, 1), (DraftPolicy::Auto, 4)] {
+            let (in_turns, captured, followed) = answer(host, draft, tokens);
+            assert_eq!(in_turns, alone);
+            // Steps that read rows of their own aren't captured.
+            if host.is_cuda_host() && std::ptr::eq(model, &NO_ROWS) {
+                assert!(followed > captured, "{captured} captures, {followed} changes");
+            }
+        }
+    });
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn a_node_that_stays_as_it_was_is_noticed() {
+    everywhere(|host, model| {
+        if !host.is_cuda_host() || !std::ptr::eq(model, &NO_ROWS) {
+            return;
+        }
+        let prompt = with_request(host, |req| nearly_full(model, req));
+        host.session_mut().backend_mut().inject_node_left_as_it_was = true;
+        with_request(host, |req| {
+            let mut s = req.session("m");
+            let noticed = say(model, req, &mut s, &prompt, 13, DraftPolicy::Off);
+            let noticed = noticed.unwrap_err().to_string();
+            assert!(noticed.contains("isn't what a new capture gives"), "{noticed}");
+        });
+    });
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn kept_graphs_leave_before_weights_do() {
+    everywhere(|host, model| {
+        if !host.is_cuda_host() || !std::ptr::eq(model, &NO_ROWS) {
+            return;
+        }
+        let prompt: Vec<u32> = (0..20).map(|i| i * 7 % 29 + 2).collect();
+        let answer = |host: &mut SessionRequestHost<'_>| {
+            let said = with_request(host, |req| {
+                let mut s = req.session("m");
+                say(model, req, &mut s, &prompt, 6, DraftPolicy::Off).unwrap().tokens
+            });
+            (said, host.session().backend().stats().clone())
+        };
+        let (want, before) = answer(host);
+        assert!(before.captured_graph_count > 0);
+        // The prompt, which has no graph of its own, lacks memory.
+        let first = crate::exec::graph::NodeId(0);
+        host.session_mut().backend_mut().inject_oom_once_at_node = Some(first);
+        let (said, after) = answer(host);
+        assert_eq!(said, want);
+        assert!(after.cuda_graph_captures > before.cuda_graph_captures);
+        // Weights that had left would have been loaded again.
+        assert_eq!(after.pinned_bytes_uploaded_total, before.pinned_bytes_uploaded_total);
     });
 }
