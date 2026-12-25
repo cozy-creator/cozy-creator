@@ -1350,13 +1350,9 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             canonical: &canonical,
             mode: direct_enhancer_mode,
         };
-        match prompt.rewriting() {
-            Ok(None) => {}
-            Ok(Some(rewriting)) => {
-                notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-                unwritten = Some(Unwritten { rewriting, field: field.to_owned() });
-            }
-            Err(error) => notes.push(Note { level: NoteLevel::Warning, message: error.into_message() }),
+        if let Some(rewriting) = prompt.rewriting() {
+            notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
+            unwritten = Some(Unwritten { rewriting, field: field.to_owned() });
         }
     }
     // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named

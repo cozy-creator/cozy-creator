@@ -6,13 +6,19 @@ use cozy_plugin_spec::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Normalized `[0, 1]` crop rectangle for localized in-place editing (`<edit:name>`).
+/// Normalized `[0, 1]` crop/outpaint rectangle for localized in-place editing (`<edit:name>`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditFrame {
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// Workflow (1) Pure Outpainting flag (Owner decision 2026-12-25 / `cr-584`):
+    /// when `true` on a single-image outpaint, strictly preserve the source overlap interior and
+    /// only extend outpaint margins. Defaults to `false` (Workflow (2): edit freely across the
+    /// expanded canvas with zero interior locking).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_interior: bool,
 }
 
 impl EditFrame {
@@ -23,7 +29,7 @@ impl EditFrame {
 }
 
 /// Canonical `type_json` override for `Option<EditFrame>` fields across image model catalogs.
-pub const EDIT_FRAME_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}";
+pub const EDIT_FRAME_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"},{\"default\":false,\"name\":\"preserve_interior\",\"type\":\"bool\",\"wire\":\"optional\"}],\"name\":\"EditFrame\"}]}";
 
 /// Canonical `type_json` override for `Option<f64>` fields.
 pub const OPT_FLOAT_TYPE_JSON: &str = "{\"union\":[\"float\",\"null\"]}";

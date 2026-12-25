@@ -42,8 +42,9 @@ use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae, VaeT
 use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
+    EditFrame, aspect_ratio_mismatches, crop_edit_frame_overlap_rgb8, is_pure_outpaint,
+    outpaint_paste_allowed, prepare_edit_frame, resolve_effective_edit_frame,
+    resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{KeepUnchangedConfig, preserve_unchanged_rgba8_masked};
 use strassen_media::fit::SizeRule;
@@ -527,7 +528,7 @@ fn normalize_fibo2(
         ));
     }
     let edit_frame = strassen_model::geometry::validated_edit_frame(
-        edit_frame_raw.map(|f| [f.x, f.y, f.w, f.h]),
+        edit_frame_raw.map(|f| EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)),
     )?;
 
     let eff_turbo = entrypoint.contains("turbo") || turbo;
@@ -2397,6 +2398,9 @@ impl Fibo2Plugin {
 
         let mut outpaint_mask: Option<Vec<u8>> = None;
         let mut paste_allowed = false;
+        let mut unpadded_outpaint_edit = false;
+        let interior_preserve =
+            is_pure_outpaint(req.edit_frame, &req.prompt_text, edit_images.len());
         if (req.has_edit_target || req.edit_frame.is_some())
             && let Some(edit0) = edit_images.first_mut()
         {
@@ -2404,7 +2408,16 @@ impl Fibo2Plugin {
             let rh = edit0.height as u32;
             let effective_frame =
                 resolve_effective_edit_frame(req.edit_frame, rw, rh, effective_w, effective_h);
-            if !effective_frame.is_identity()
+            if effective_frame.has_outpaint() && !interior_preserve {
+                unpadded_outpaint_edit = true;
+                if let Some(explicit) = req.edit_frame {
+                    let (ov_rgb, ov_w, ov_h) =
+                        crop_edit_frame_overlap_rgb8(&edit0.data, rw, rh, &explicit)
+                            .map_err(ModelError::InvalidInput)?;
+                    *edit0 = RgbImage::new(ov_w as usize, ov_h as usize, ov_rgb)
+                        .map_err(|e| ModelError::InvalidInput(format!("edit image: {e}")))?;
+                }
+            } else if !effective_frame.is_identity()
                 || aspect_ratio_mismatches(rw, rh, effective_w, effective_h)
             {
                 let prepared = prepare_edit_frame(
@@ -2417,7 +2430,8 @@ impl Fibo2Plugin {
                 )
                 .map_err(ModelError::InvalidInput)?;
                 outpaint_mask = prepared.mask_gray;
-                paste_allowed = req.edit_frame.is_some()
+                paste_allowed = interior_preserve
+                    && req.edit_frame.is_some()
                     && outpaint_paste_allowed(
                         outpaint_mask.as_deref(),
                         &effective_frame,
@@ -2464,11 +2478,16 @@ impl Fibo2Plugin {
         } else {
             (effective_w, effective_h)
         };
+        let (preprocess_w, preprocess_h) = if unpadded_outpaint_edit && edit_images.len() == 1 {
+            (None, None)
+        } else {
+            (Some(pass1_w), Some(pass1_h))
+        };
         let processor = BriaFibo2ImageProcessor::default();
         let (vae_crops, te_edit_images) = processor.preprocess(
             &edit_images,
-            Some(pass1_w),
-            Some(pass1_h),
+            preprocess_w,
+            preprocess_h,
             mask_image.as_ref(),
         )?;
 

@@ -159,6 +159,7 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
           srcH={mode.target.height}
           canOutpaint={mode.canOutpaint}
           defaultOutpaint
+          defaultPreserveInterior={false}
           canInstantCrop={mode.canInstantCrop}
           initialRect={mode.initialRect}
           onApplyFrame={(frame) =>
@@ -185,6 +186,7 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
           srcW={mode.shown.width}
           srcH={mode.shown.height}
           canOutpaint={mode.canOutpaint}
+          defaultPreserveInterior={true}
           canInstantCrop
           initialRect={mode.initialRect}
           onApplyFrame={(frame) => ctx.applyEditFrame(frame, mode.shown.width, mode.shown.height, mode.shown.number)}
@@ -349,9 +351,12 @@ const CardBody = memo(function CardBody({
     if (!view.ui.hereWords && view.asset?.tool) {
       store.openDraft(name)
     }
+    const savedFrame = nextFields.edit_frame as CropRect | undefined
     say(
       isOutpaintRect(frame)
-        ? "Outpaint frame saved — click Render to generate"
+        ? savedFrame?.preserve_interior
+          ? "Outpaint frame saved (interior locked) — click Render to generate"
+          : "Edit frame saved — click Render to generate"
         : "Crop frame saved — click Render to generate",
     )
   }

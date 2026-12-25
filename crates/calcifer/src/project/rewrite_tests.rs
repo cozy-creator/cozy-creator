@@ -897,3 +897,117 @@ fn takes_an_older_build_left_have_numbers_of_their_own() {
         api.down().await.unwrap();
     });
 }
+
+/// Owner decision (2026-12-25 / `cl-1629`): `cozy/auto` routes on the verbatim original prompt
+/// and then enhances for the concrete routed tool by default (`qwen4`), respects `rewriter: off`,
+/// and `official` mode falls back cleanly to `qwen4` when a model has no declared native rewriter.
+#[test]
+fn auto_node_enhances_after_routing_and_official_falls_back_to_qwen4() {
+    deep(async {
+        let wait_for_run = |api: Arc<Api>, project: Arc<Project>, seen_count: usize| async move {
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            loop {
+                let (mut runs, ..) = store.runs(&RunFilter { limit: 16, ..Default::default() }).unwrap();
+                runs.sort_by_key(|r| r.number);
+                if runs.len() > seen_count {
+                    return runs.into_iter().nth(seen_count).unwrap();
+                }
+                if let Some(error) = project.jobs.board().ended.and_then(|ended| ended.error) {
+                    panic!("render ended early: {}", error.message);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let settle = |api: &Arc<Api>, store: &super::ProjectStore, run: &crate::store::RunRow, result: Value| {
+            store.place(run.id.as_str(), "rental").unwrap();
+            store.mark_sent(run.id.as_str(), "rental").unwrap();
+            let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+            store.accept(run.id.as_str(), "rental", &running).unwrap();
+            api.calcifer.ended_here(&run.id, Ok(result));
+        };
+
+        // 1. `cozy/auto` default (`qwen4`): routes verbatim prompt -> enhances for concrete routed
+        //    `qwen-image-2/image` -> submits `qwen-image-2/image` with the enhanced prompt.
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let auto_prompt = "Portrait of <Performer> standing in moody neon rain.";
+        applied(&api, &project, json!({"cozy/auto": {"prompt": auto_prompt}})).await;
+        let _ = asked(&api, &project, json!({})).await.unwrap();
+
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let router_run = tokio::time::timeout(Duration::from_secs(60), wait_for_run(api.clone(), project.clone(), 0))
+            .await
+            .expect("cozy/auto must submit router run");
+        assert!(router_run.target.contains("qwen4/ask"), "expected router qwen4/ask, got {}", router_run.target);
+        let router_payload: Value = serde_json::from_str(router_run.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert!(
+            router_payload["prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ORIGINAL PROMPT:\nPortrait of Image 1 standing in moody neon rain."),
+            "router must see verbatim original prompt (with canonicalized media label): {router_payload}"
+        );
+        settle(
+            &api,
+            &store,
+            &router_run,
+            json!({
+                "texts": [r#"{"tool":"qwen-image-2/image","params":{"aspect_ratio":"1:1"},"rationale":"Best image edit model."}"#],
+                "finish_reason": "stop"
+            }),
+        );
+
+        let enhance_run = tokio::time::timeout(Duration::from_secs(60), wait_for_run(api.clone(), project.clone(), 1))
+            .await
+            .expect("cozy/auto must enhance prompt for routed concrete tool by default");
+        assert!(
+            enhance_run.target.contains("prompt-enhancer/enhance"),
+            "expected prompt-enhancer/enhance after auto routing, got {}",
+            enhance_run.target
+        );
+        let enhance_payload: Value = serde_json::from_str(enhance_run.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!(enhance_payload["mode"], json!("qwen4"));
+        assert_eq!(enhance_payload["target_model"], json!("qwen-image-2/image"));
+        let enhanced_text = "Medium portrait of the person from <image1> standing in moody neon-lit rain with wet street reflections.";
+        settle(
+            &api,
+            &store,
+            &enhance_run,
+            json!({
+                "prompt": enhanced_text,
+                "rewriter": "qwen4",
+                "rewriter_label": "Qwen-4",
+                "checkpoint": "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1"
+            }),
+        );
+
+        let model_run = tokio::time::timeout(Duration::from_secs(60), wait_for_run(api.clone(), project.clone(), 2))
+            .await
+            .expect("routed concrete model run must be submitted after enhancement");
+        assert!(
+            model_run.target.contains("qwen-image-2/image"),
+            "expected qwen-image-2/image, got {}",
+            model_run.target
+        );
+        let model_payload: Value = serde_json::from_str(model_run.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!(model_payload["prompt"]["text"], json!(enhanced_text));
+        api.down().await.unwrap();
+
+        // 2. `official` mode on a pipeline without a declared native rewriter (`minimax-h3/generate`)
+        //    must fall back cleanly to `qwen4` rather than skipping to raw prompt.
+        let root2 = tempfile::tempdir().unwrap();
+        let (api2, project2, _) = stage(root2.path()).await;
+        applied(&api2, &project2, json!({TOOL: {"prompt": WORDS}, "rewriter": "official"})).await;
+        let _ = asked(&api2, &project2, json!({})).await.unwrap();
+        let (target2, payload2) = tokio::time::timeout(Duration::from_secs(60), first_run(&api2, &project2))
+            .await
+            .expect("official fallback must invoke prompt-enhancer/enhance");
+        assert!(
+            target2.contains("prompt-enhancer/enhance"),
+            "official mode without native rewriter must fall back to prompt-enhancer/enhance, got {target2}"
+        );
+        assert_eq!(payload2["mode"], json!("qwen4"));
+        assert_eq!(payload2["target_model"], json!(TOOL));
+        api2.down().await.unwrap();
+    });
+}
