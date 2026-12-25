@@ -96,7 +96,7 @@ use axum::{
 };
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use api::{
-    calcifer::{Kind as RunKind, NoteLevel, On, Run, RunQuote, StagedInput, Status as RunStatus, SubmitRun, Warning},
+    calcifer::{AskedPrompt, Kind as RunKind, NoteLevel, On, Run, RunQuote, StagedInput, Status as RunStatus, SubmitRun, Warning},
     choices::{self, Choices},
     config::Origin,
     error::{Error, Kind},
@@ -775,10 +775,15 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
 /// one's: the row stays as it is, and opening the project says why, or gives it an id.
 pub(crate) fn plain_again(store: &crate::store::Store, entry: &crate::state::KnownProject) -> Option<crate::state::KnownProject> {
     if !entry.id.starts_with(LOCKED) || vault::encrypted(&entry.path) || vault::changing(&entry.path) { return None; }
-    let id = vault::plain_project_id(&entry.path)?;
+    let (id, kept) = vault::plain_address(&entry.path)?;
     if original(store, &id, &entry.path).is_some() { return None; }
     let plain = crate::state::KnownProject { id, ..entry.clone() };
-    match backfill_code(store, &plain) {
+    let code = match kept.map(|code| reserve_code(store, &plain.id, &plain.name, &plain.path, Some(&code))) {
+        Some(reserved) if !reserved.as_ref().is_err_and(|error| error.code == "project_code_conflict") => reserved,
+        // It holds none, or another project's.
+        _ => backfill_code(store, &plain),
+    };
+    match code {
         Ok(code) => Some(crate::state::KnownProject { code, ..plain }),
         Err(error) => { warn!("{}: the index couldn't keep its id: {}", entry.path.display(), error.message); None }
     }
@@ -3960,12 +3965,12 @@ async fn retry(
         return Err(Refusal(Error::new(Kind::Usage, "retry_local_code", said).next(format!("cozy run {} …", row.target))));
     };
     // One that ended before its prompt was rewritten has that done now.
-    let unwritten = api.calcifer.unwritten(&row.id).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
-    let rewriter = unwritten.map(|unwritten| unwritten.rewriting.mode.to_string());
+    let prompt = api.calcifer.prompt(&row.id).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
+    let rewriter = prompt.unwritten.map(|unwritten| unwritten.rewriting.mode.to_string());
     // Its input as it was bound: what its words named is in it already.
     let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
     vault::project_reply(&api, Some(&id), async {
-        let submitted = crate::runs::request(&api, &key, ask).await.map_err(Refusal)?;
+        let submitted = crate::runs::request_again(&api, &key, ask, prompt.asked).await.map_err(Refusal)?;
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
         Ok((status, Json(submitted)))
     }).await
@@ -6930,6 +6935,7 @@ impl Walk {
             } else {
                 api.machines.prompt_enhancer()
             };
+            let chosen_rewriter = (take_no_enhance || take_rewriter.is_some() || asset.rewriter.is_some()).then(|| enhancer_mode.to_string());
             let auto_models = auto_plan.as_ref().and_then(|p| p.models_override.as_ref());
             let model_key = if is_auto {
                 format::model_key(&effective_with, auto_models.or_else(|| asset.made.get("models")))
@@ -7051,6 +7057,13 @@ impl Walk {
             let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
+            let prompt = AskedPrompt {
+                typed: (active_enhanced.as_ref())
+                    .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
+                    .map(|typed| crate::enhance::typed_words(&typed.payload, &bound.payload))
+                    .unwrap_or_default(),
+                rewriter: chosen_rewriter,
+            };
             // Keep the selected plate alive through upload. The project source itself never
             // enters the list of staged media for this request.
             let plate = if let Some(span) = interval {
@@ -7251,7 +7264,7 @@ impl Walk {
                 })?;
             }
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
-            self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
+            self.submit(&key, input, prompt, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
         };
         let sent = tokio::select! {
             sent = sent => sent,
@@ -7361,7 +7374,7 @@ impl Walk {
     /// (with `settle`: what it settles of the walk) in one write before it is sent. The seed and the asset's `models` and `lora`, as
     /// `cozy run --input` takes them, go on top.
     #[allow(clippy::too_many_arguments)]
-    async fn submit(&self, key: &str, mut payload: Map<String, Value>, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
+    async fn submit(&self, key: &str, mut payload: Map<String, Value>, prompt: AskedPrompt, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
         let (on, hub) = (pending.target.on.clone(), pending.target.hub.clone());
         let name = asset.name.clone();
@@ -7491,6 +7504,7 @@ impl Walk {
             agreed: None,
             stays: package.callable(&renderer.function).map(|callable| api::calcifer::tool::stays(&callable)).unwrap_or_default(),
             placed: pending.target.any,
+            prompt,
         };
         let _on_the_way = OnTheWay::new(&self.on_the_way, key);
         // Canceled while it was made ready: nothing is sent.
