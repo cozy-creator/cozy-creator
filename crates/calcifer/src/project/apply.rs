@@ -469,7 +469,7 @@ fn validate_approved(planning: &mut Planning<'_>, merge: &NodeMerge<'_>, path: &
         .flat_map(folder::Asset::succeeded_versions)
         .map(|version| version.number)
         .collect();
-    let numbered = planning.lock.asset(merge.name).map_or(0, |held| held.numbered);
+    let numbered = planning.lock.asset(merge.name).map_or(0, folder::Asset::last_number);
     let coming = number > numbered && (number - numbered) as usize <= merge.wrote.files.len();
     if !numbers.contains(&number) && !coming {
         let has = if numbers.is_empty() {
@@ -962,7 +962,7 @@ impl Planning<'_> {
                 changed.push(at);
             }
         }
-        let numbered = self.lock.asset(&name).map_or(0, |held| held.numbered);
+        let numbered = self.lock.asset(&name).map_or(0, folder::Asset::last_number);
         for (at, _) in wrote.files.iter().enumerate() {
             changed.push(format!("take {}", numbered as usize + at + 1));
         }
@@ -1544,9 +1544,8 @@ impl Planning<'_> {
         if same(theirs, base) || same(mine, theirs) {
             return mine.clone();
         }
-        let ty = field.map(|field| field.ty);
         match (mine, base, theirs) {
-            (Value::String(mine), Value::String(base), Value::String(theirs)) if matches!(ty, Some(FieldType::Words | FieldType::Prompt)) => {
+            (Value::String(mine), Value::String(base), Value::String(theirs)) if field.is_some_and(super::crdt::is_prose) => {
                 json!(self.words(path, text.id, &text.at, text.heads, rev, name, base, mine, theirs).unwrap_or_else(|| theirs.clone()))
             }
             (Value::Object(mine), Value::Object(base), Value::Object(theirs)) => {
@@ -1626,8 +1625,12 @@ impl Planning<'_> {
         // From the last to the first, so each one's place is as the rev had it.
         let splices: Vec<Splice> = ours.iter().rev().filter(|one| !others.contains(one))
             .map(|one| Splice { at: one.start as u32, delete: (one.end - one.start) as u32, insert: one.insert.clone() }).collect();
-        match self.document.typed(id, at, heads, &splices) {
-            Ok(words) => Some(words),
+        match self.document.typed(id, at, heads, &splices, None) {
+            Ok(Some((place, words))) if place == super::crdt::split_field_path(at) => Some(words),
+            Ok(_) => {
+                self.conflict(path, json!(mine), json!(theirs), name, Some(at.split('.').next().unwrap_or(at)), rev);
+                self.force.then(|| mine.to_owned())
+            }
             Err(why) => {
                 self.told.error(path, why.into_message());
                 None

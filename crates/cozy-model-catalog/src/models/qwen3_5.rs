@@ -16,7 +16,7 @@ use crate::shared::{
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "ask", summary = "Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct AskInput {
-    #[cozy(default = "", max_length = 1048576)]
+    #[cozy(default = "", max_length = 1048576, prose)]
     pub prompt: String,
     #[cozy(staged_media(image), default, max_items = 16)]
     pub images: Vec<StagedMedia>,
@@ -30,7 +30,7 @@ pub struct AskInput {
     /// Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned.
     #[cozy(default, max_length = 4096, type_json = LLM_MESSAGES_TYPE_JSON)]
     pub messages: Vec<Value>,
-    #[cozy(default = "", max_length = 1048576)]
+    #[cozy(default = "", max_length = 1048576, prose)]
     pub system: String,
     #[cozy(default = false)]
     pub thinking: bool,
@@ -73,7 +73,7 @@ pub struct AskInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "caption", summary = "What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct CaptionInput {
-    #[cozy(default = "", max_length = 1048576)]
+    #[cozy(default = "", max_length = 1048576, prose)]
     pub prompt: String,
     #[cozy(staged_media(image), default, max_items = 16)]
     pub images: Vec<StagedMedia>,
@@ -81,7 +81,7 @@ pub struct CaptionInput {
     pub videos: Vec<StagedMedia>,
     #[cozy(default, max_length = 64, type_json = LLM_PROMPTS_TYPE_JSON)]
     pub prompts: Vec<Value>,
-    #[cozy(default = "", max_length = 1048576)]
+    #[cozy(default = "", max_length = 1048576, prose)]
     pub system: String,
     #[cozy(default = false)]
     pub thinking: bool,
@@ -128,7 +128,7 @@ pub struct WriteInput {
     /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
     pub reasoning_effort: Option<String>,
-    #[cozy(default = "", max_length = 1048576, advanced)]
+    #[cozy(default = "", max_length = 1048576, prose, advanced)]
     pub system: String,
     #[cozy(range(1..=32768), advanced, type_json = OPT_INT_TYPE_JSON)]
     pub max_tokens: Option<i64>,

@@ -178,7 +178,7 @@ pub(crate) async fn create(ctx: &Context, args: New) -> Result<ExitCode, Error> 
         if let Some(output) = &args.recovery_out {
             if output.exists() { return Err(Error::new(Kind::Conflict, "vault_recovery_exists", "the recovery output file already exists; choose a new path")); }
             let status = api::calcifer::project::VaultStatus { encrypted: true, state: "new".into(), path: directory.clone(), view: None,
-                expires_at_ms: None, idle_timeout_s: api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS, next: vec![], holding: String::new(), kept: vec![] };
+                expires_at_ms: None, idle_timeout_s: api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS, next: vec![], holding: String::new(), held_by: String::new(), kept: vec![] };
             vault::recovery_location(output, &status)?;
         }
         Some(vault::credential(args.passphrase_file.as_ref(), "New project passphrase: ", true)?)
@@ -231,8 +231,9 @@ pub(crate) async fn create(ctx: &Context, args: New) -> Result<ExitCode, Error> 
     if let Some(url) = &url { document["url"] = serde_json::json!(url); }
     if let Some(view) = view { document["view"] = serde_json::json!(view); }
     if ctx.json {
+        let has_recovery = recovery_secret.is_some();
         if let Some(secret) = recovery_secret { document["recovery_secret"] = secret.into(); }
-        output::document(ctx, &document)?;
+        vault::print_json(&document, has_recovery)?;
     } else {
         let mut browser = None;
         if should_auto_open(ctx, args.no_open)
@@ -246,7 +247,7 @@ pub(crate) async fn create(ctx: &Context, args: New) -> Result<ExitCode, Error> 
         anstream::println!("{message}");
         let record = new_record(ctx, url.as_deref(), browser.as_deref(), document["view"].as_str());
         record.print(ctx);
-        if let Some(secret) = recovery_secret { vault::show_recovery(ctx, &secret); }
+        if recovery_secret.is_some_and(|secret| !vault::show_recovery(ctx, &secret)) { return Err(vault::recovery_unshown()); }
         output::next(ctx, &[&next_open_hint(&args.directory)]);
     }
     Ok(ExitCode::SUCCESS)

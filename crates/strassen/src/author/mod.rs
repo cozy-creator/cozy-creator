@@ -73,7 +73,7 @@ pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
     CallId, Canvas, EncodedVideoOutput, Enhance, ErrorInfo, HostImage, HostMedia, HostPixelFormat,
     Image, ImageChannels, ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec,
-    Prompt, RationalFps, SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo,
+    Prompt, RationalFps, SidecarArtifactSpec, StagedVideo, TensorArtifact, TensorSpace, Text, UnpackedVideo, Video, VideoInfo,
     VideoReader, VideoSpec, VideoWriter,
 };
 pub use multi_stream::{MAX_MULTI_STREAM_COUNT, MultiStreamSampler, StreamUpdateSchedule};

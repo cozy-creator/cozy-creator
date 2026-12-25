@@ -678,10 +678,12 @@ pub(super) async fn enhance_asset(
             .active_model_key()
             .unwrap_or_else(|| format::model_key(tool_id, asset.made.get("models")));
         let current_basis = stand[i].basis.clone();
+        let effective_mode =
+            crate::enhance::effective_enhancer_mode(&mode, &package, Some(&iface), &entrypoint);
 
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
-            && existing.rewriter.as_deref() == Some(mode.as_str())
+            && existing.rewriter.as_deref() == Some(effective_mode.as_str())
         {
             return Ok(Json(json!({
                 "status": "cached",

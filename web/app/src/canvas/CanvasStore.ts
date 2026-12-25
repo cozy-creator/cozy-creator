@@ -14,6 +14,8 @@ import type {
   AssetPatched,
   BoxEstimate,
   Card,
+  Draft,
+  Drafts,
   ErrorBody,
   HistoryStepped,
   Imported,
@@ -108,17 +110,20 @@ import {
   BOX_LEVEL_FIELDS,
   buildDraftFieldPatch,
   createDraftTake,
+  deepEqualDraftValue,
   type DraftSeed,
   type DraftTake,
   EMPTY_NODE_DRAFTS,
   ensureActiveDraft,
+  followBox,
+  forgetProjectDraftTakes,
   loadProjectDraftTakes,
   type NodeDraftState,
   removeDraftTake,
   resolveInheritedVersionState,
-  saveProjectDraftTakes,
   selectDraftTake as selectDraftInState,
   snapshotDraftFields,
+  saysSame,
   updateDraftTake,
 } from "./draftTakes"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
@@ -138,7 +143,7 @@ import {
   wontGoOn,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
-import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
+import { endTrimmed, mergeValue, proseIn, same, spliceOf, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { plainProject } from "../app/view"
 import { settled } from "../panels/runs/words"
@@ -327,14 +332,6 @@ export interface PlaceSpec {
   viewed?: number
 }
 
-const highestVersionIn = (asset: Asset | undefined): number => {
-  let max = Math.max(asset?.version ?? 0, asset?.approved ?? 0)
-  for (const version of asset?.prefixes ?? []) {
-    if (version.number > max) max = version.number
-  }
-  return max
-}
-
 const ROWED = ["tool", "fields", "timeline", "pinned", "approved", "version", "versions", "prefixes", "sha256"] as const
 const rowOf = (asset: Asset): Partial<Asset> => Object.fromEntries(ROWED.map((field) => [field, asset[field]]))
 
@@ -356,7 +353,7 @@ const GAP_BESIDE = 48
 const NOT_THERE = Symbol("the box went before its turn came")
 const TYPING_PAUSE_MS = 300
 const KEPT_THOUGHTS = 32
-const lasts = (body: AssetPatch) => JSON.stringify(body).length < 48_000
+const lasts = (body: AssetPatch | Draft | null) => JSON.stringify(body).length < 48_000
 const LANDED_MS = 1200
 const CLEAR_OF_FRAME = 24
 
@@ -399,6 +396,19 @@ function assetFailureKey(failure: ErrorBody): string {
   if (meta.run !== undefined) return `run:${meta.run}`
   return `asset:${failure.code}:${failure.message}`
 }
+
+/** A box's drafts between this page and Calcifer: what it `heard` last, at `rev`; the writes `owed`, a draft or null for one that's gone; and
+ *  what Calcifer has once those are answered. */
+interface HeldDrafts {
+  rev: number
+  heard: Draft[]
+  kept: Draft[]
+  owed: { id: string; draft: Draft | null }[]
+  /** When the box refused a draft's words: which draft it says is known once it's read after that. */
+  refusedAt?: MutationSeq
+}
+
+const asKept = ({ id, number, createdAt, tool, fields }: DraftTake, active: boolean): Draft => ({ id, number, at_ms: createdAt, active, tool, fields: fields as Draft["fields"] })
 
 /**
  * Single `NodeId`-keyed project card store backed by pure `NodeOverlay`, `PoseOverlay`, and `RenderOverlay` FSMs.
@@ -455,10 +465,14 @@ export class CanvasStore {
   private estimating = new Map<NodeId, number>()
   private typedFrom = new Map<NodeId, Map<string, { value: unknown; heads: string[]; sent?: unknown }>>()
   private lastWords = new Map<NodeId, LastWord>()
+  /** What was typed in a box and is on its way: the ask as it went, and what the fields said then. */
+  private going = new Map<NodeId, { name: string; body: AssetPatch; action: string; said: Record<string, unknown> }>()
+  /** Each field's newest write, by what it was asked: a refused one gives back only the fields no later one carries. */
+  private newest = new Map<NodeId, Record<string, object>>()
   private aims = new Map<NodeId, string>()
   private draftTakes = new Map<NodeId, NodeDraftState>()
-  private persistedDraftTakes: Record<string, NodeDraftState> = {}
-  private draftPersistTimer: ReturnType<typeof setTimeout> | null = null
+  /** Each box's drafts at Calcifer. */
+  private draftsHeld = new Map<NodeId, HeldDrafts>()
   private applyingDraftSnapshot = new Set<NodeId>()
   private versionInputsCache = new Map<
     NodeId,
@@ -521,7 +535,6 @@ export class CanvasStore {
     this.projectId = projectId
     this.ports = { ...DEFAULT_PORTS, ...ports }
     this.history = new PageHistory(client, () => this.projectId)
-    this.persistedDraftTakes = loadProjectDraftTakes(projectId)
     this.initialSelection = new Set(selected)
     const { signal: abortSignal } = this.lifecycle
     if (typeof document !== "undefined") {
@@ -570,6 +583,7 @@ export class CanvasStore {
   get evictable(): boolean {
     if (this.retired) return true
     if (this.viewport !== null) return false
+    for (const held of this.draftsHeld.values()) if (held.owed.length) return false
     for (const rec of this.activeRecords()) {
       if (rec.overlay.kind !== "idle") return false
     }
@@ -798,11 +812,6 @@ export class CanvasStore {
     this.lifecycle.abort(projectRetired())
     for (const pause of this.pauses.values()) clearTimeout(pause)
     this.pauses.clear()
-    if (this.draftPersistTimer !== null) {
-      clearTimeout(this.draftPersistTimer)
-      this.draftPersistTimer = null
-      this.persistDraftTakesNow()
-    }
     for (const rec of this.records.values()) {
       placingOf(rec)?.abort.abort(projectRetired())
       if (rec.ui.preview) URL.revokeObjectURL(rec.ui.preview.url)
@@ -849,10 +858,12 @@ export class CanvasStore {
     this.estimates.set(new Map())
     this.typedFrom.clear()
     this.lastWords.clear()
+    this.going.clear()
+    this.newest.clear()
     this.thoughts.clear()
     this.aims.clear()
     this.draftTakes.clear()
-    this.persistedDraftTakes = {}
+    this.draftsHeld.clear()
     this.applyingDraftSnapshot.clear()
     this.versionInputsCache.clear()
     this.versionFetchInFlight.clear()
@@ -1093,43 +1104,138 @@ export class CanvasStore {
 
   // ─── Multi-Draft Takes (cl-1406) ──────────────────────────────────────────
 
-  private persistDraftTakesNow() {
-    if (this.draftPersistTimer !== null) {
-      clearTimeout(this.draftPersistTimer)
-      this.draftPersistTimer = null
-    }
-    if (!this.projectId) return
-    const next: Record<string, NodeDraftState> = { ...this.persistedDraftTakes }
-    for (const rec of this.activeRecords()) {
-      const held = this.draftTakes.get(rec.id)
-      if (held && held.drafts.length > 0) {
-        next[rec.localName] = held
-      } else {
-        delete next[rec.localName]
-      }
-      if (rec.serverName && rec.serverName !== rec.localName) {
-        delete next[rec.serverName]
-      }
-    }
-    this.persistedDraftTakes = next
-    saveProjectDraftTakes(this.projectId, next)
+  /** Whether it has takes, or some on their way: without any, its one draft is what the box itself says, made again whenever it's opened. */
+  private hasTakes(rec: NodeRecord): boolean {
+    const asset = rec.asset
+    return Boolean(asset?.prefixes?.length || takingOf(rec).length || asset?.making?.length || asset?.sha256 || rec.ui.queued || isRenderAsked(rec))
   }
 
-  private schedulePersistDraftTakes() {
-    if (!this.projectId) return
-    if (this.draftPersistTimer !== null) clearTimeout(this.draftPersistTimer)
-    this.draftPersistTimer = setTimeout(() => {
-      this.draftPersistTimer = null
-      if (!this.retired) this.persistDraftTakesNow()
-    }, TYPING_PAUSE_MS)
+  private heldDrafts(id: NodeId): HeldDrafts {
+    const held = this.draftsHeld.get(id) ?? { rev: 0, heard: [], kept: [], owed: [] }
+    this.draftsHeld.set(id, held)
+    return held
   }
 
-  private hydrateDraftTakesForNode(id: NodeId, name: string, asset: Asset | undefined) {
-    if (!asset || !canDraftNewTake(asset) || this.draftTakes.has(id)) return
-    const stored = this.persistedDraftTakes[name]
-    if (stored && stored.drafts.length > 0) {
-      this.draftTakes.set(id, stored)
-    }
+  /** A box's drafts as Calcifer says them: the later of two answers stands. */
+  private hearDrafts(id: NodeId, drafts: Drafts | undefined) {
+    const held = this.heldDrafts(id)
+    if (!drafts || drafts.rev <= held.rev) return
+    held.rev = drafts.rev
+    held.heard = drafts.takes
+    if (!held.owed.length) this.takeDrafts(id)
+  }
+
+  /** The box's drafts are what Calcifer said last. Not while a change made here is on its way to it. */
+  private takeDrafts(id: NodeId) {
+    const rec = this.getById(id)
+    const held = this.heldDrafts(id)
+    held.kept = held.heard
+    if (!rec?.asset || (!held.heard.length && !this.hasTakes(rec))) return
+    const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+    const drafts = held.heard.map((take): DraftTake => ({ id: take.id, number: take.number, createdAt: take.at_ms, tool: take.tool ?? null, fields: snapshotDraftFields(take.fields) }))
+    const active = held.heard.find((take) => take.active)?.id ?? null
+    const next = followBox({ drafts, activeDraftId: active, nextNumber: Math.max(cur.nextNumber, ...drafts.map((draft) => draft.number + 1)) }, this.liveSeedFor(rec))
+    if (deepEqualDraftValue(cur, next)) return
+    if (drafts.length) this.draftTakes.set(id, next)
+    else this.draftTakes.delete(id)
+    if (next.activeDraftId !== active) void this.keepDrafts(id)
+    this.notify(rec.localName)
+  }
+
+  /** Sends Calcifer what it doesn't have of a box's drafts. The words of the active one are the box's own, and go as its edits. */
+  private keepDrafts(id: NodeId, active = this.draftTakes.get(id)?.activeDraftId ?? null): Promise<boolean[]> {
+    const rec = this.getById(id)
+    if (!this.projectId || !rec?.asset) return Promise.resolve([])
+    const { drafts, activeDraftId } = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+    const held = this.heldDrafts(id)
+    if (!held.kept.length && drafts.length === 1 && drafts[0].id === activeDraftId && !this.hasTakes(rec)) return Promise.resolve([])
+    const now = drafts.map((draft) => asKept(draft, draft.id === active))
+    // Calcifer makes a box's others inactive with the one it's told is active.
+    const others = now.some((draft) => draft.active)
+    const has = (draft: Draft) => held.kept.some((was) => was.id === draft.id && was.number === draft.number &&
+      (was.active && (draft.active || !others)) === draft.active &&
+      (draft.id === activeDraftId || (was.tool === draft.tool && deepEqualDraftValue(was.fields, draft.fields))))
+    const sends = [
+      ...now.filter((draft) => !has(draft)).map((draft) => ({ id: draft.id, draft: draft as Draft | null })),
+      ...held.kept.filter((was) => !now.some((draft) => draft.id === was.id)).map((was) => ({ id: was.id, draft: null })),
+    ]
+    held.kept = now
+    held.owed.push(...sends)
+    return Promise.all(sends.map((sent) => new Promise<boolean>((ended) => {
+      const settle = (answer?: Drafts) => {
+        held.owed.splice(held.owed.indexOf(sent), 1)
+        this.hearDrafts(id, answer)
+        if (answer && !held.owed.length) this.takeDrafts(id)
+        if (held.refusedAt !== undefined && !held.owed.length) this.readAfter([id])
+        ended(Boolean(answer))
+      }
+      this.act(id, {
+        send: (served, { once }) => this.client.putDraft(this.projectId!, served, sent.id, sent.draft, { once }),
+        done: settle,
+        refused: (error) => {
+          held.kept = held.kept.filter((was) => was.id !== sent.id)
+          settle()
+          if (this.getById(id)) this.note(`Couldn't save a draft of ${this.getById(id)!.localName}`, error)
+        },
+        gone: () => settle(),
+      })
+    })))
+  }
+
+  /**
+   * Makes the box say what its draft `to` does. What's left goes first, none active, then the box's words, then which draft those are of:
+   * stopped anywhere, each draft keeps its words. If the box doesn't take them, none is kept as the one it says until it's read again.
+   */
+  private switchTo(id: NodeId, to: DraftTake) {
+    void this.keepDrafts(id, null)
+    this.applyDraftSnapshot(id, to, () => {
+      const held = this.heldDrafts(id)
+      held.refusedAt = nextProjectOrder()
+      for (const sent of held.owed) if (sent.draft) sent.draft = { ...sent.draft, active: false }
+      const cur = this.draftTakes.get(id)
+      if (cur) this.draftTakes.set(id, { ...cur, activeDraftId: null })
+    })
+    void this.keepDrafts(id)
+  }
+
+  /** What an earlier build kept of this project's drafts in the browser goes into the project, and out of the browser once it's there. */
+  private async takeOverDrafts() {
+    const project = this.projectId
+    const stored = Object.entries(loadProjectDraftTakes(project))
+    const left: { name: string; words: string }[] = []
+    const kept = stored.map(async ([name, state]) => {
+      const rec = this.get(name)
+      // Its card isn't laid out yet: the next time, then.
+      if (!rec && this.state?.assets.some((asset) => asset.name === name)) return [false]
+      if (!rec?.asset || !canDraftNewTake(rec.asset)) {
+        left.push(...state.drafts.map(({ number, fields }) => ({
+          name,
+          words: [`${name} v${number}`, ...Object.entries(fields).map(([field, value]) => `${field}: ${typeof value === "string" ? value : JSON.stringify(value)}`)].join("\n"),
+        })))
+        return []
+      }
+      const cur = this.draftTakes.get(rec.id) ?? EMPTY_NODE_DRAFTS
+      const live = this.liveSeedFor(rec)
+      const active = cur.activeDraftId ?? state.drafts.find((draft) => draft.id === state.activeDraftId && saysSame(draft, live))?.id ?? null
+      const more = state.drafts.filter((draft) => !cur.drafts.some((has) => has.id === draft.id))
+      this.draftTakes.set(rec.id, {
+        drafts: [...cur.drafts, ...more].sort((a, b) => b.number - a.number),
+        activeDraftId: active,
+        nextNumber: Math.max(cur.nextNumber, state.nextNumber),
+      })
+      // The box was changed elsewhere since: what it says now is a draft of its own.
+      if (state.activeDraftId && !active) this.ensureDraftForId(rec.id, false)
+      this.notify(rec.localName)
+      return this.keepDrafts(rec.id)
+    })
+    if (!(await Promise.all(kept)).flat().every(Boolean)) return
+    forgetProjectDraftTakes(project)
+    if (!left.length) return
+    const [drafts, it, are] = left.length === 1 ? ["1 draft", "it", "is"] : [`${left.length} drafts`, "them", "are"]
+    const boxes = [...new Set(left.map(({ name }) => name))].join(", ")
+    this.note(`${drafts} kept in this browser couldn't move into the project, as no box there can hold ${it}, and ${are} gone: ${boxes}. Details has the words to copy, until this page is reloaded.`, undefined, {
+      technical: left.map(({ words }) => words).join("\n\n"),
+    })
   }
 
   draftStateOf(name: string): NodeDraftState {
@@ -1178,15 +1284,16 @@ export class CanvasStore {
     return projectNodeTakes(rec, this.draftTakes.get(rec.id)?.drafts ?? []).highestNumber
   }
 
-  private ensureDraftForId(id: NodeId, persistNow = true): DraftTake | null {
+  /** Unless a switch is next (`keep` false), a box that refused a draft's words is read again first. */
+  private ensureDraftForId(id: NodeId, keep = true): DraftTake | null {
     const rec = this.getById(id)
     if (!rec?.asset || !canDraftNewTake(rec.asset)) return null
     const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+    if (keep && !cur.activeDraftId && this.heldDrafts(id).refusedAt !== undefined) return null
     const ensured = ensureActiveDraft(cur, this.liveSeedFor(rec), undefined, undefined, this.highestTakeNumberOf(rec))
     if (ensured.state !== cur) {
       this.draftTakes.set(id, ensured.state)
-      if (persistNow) this.persistDraftTakesNow()
-      else this.schedulePersistDraftTakes()
+      if (keep) void this.keepDrafts(id)
       this.notify(rec.localName)
     }
     return ensured.draft
@@ -1197,7 +1304,7 @@ export class CanvasStore {
     return id ? this.ensureDraftForId(id, true) : null
   }
 
-  private syncActiveDraftFromLive(id: NodeId, persistNow: boolean, notify = false): DraftTake | null {
+  private syncActiveDraftFromLive(id: NodeId): DraftTake | null {
     if (this.applyingDraftSnapshot.has(id)) return null
     const rec = this.getById(id)
     if (!rec?.asset || !canDraftNewTake(rec.asset)) return null
@@ -1207,15 +1314,12 @@ export class CanvasStore {
     const updated = updateDraftTake(cur, cur.activeDraftId, this.liveSeedFor(rec))
     if (updated === cur) return cur.drafts.find((draft) => draft.id === cur.activeDraftId) ?? null
     this.draftTakes.set(id, updated)
-    if (persistNow) this.persistDraftTakesNow()
-    else this.schedulePersistDraftTakes()
-    if (notify) this.notify(rec.localName)
     return updated.drafts.find((draft) => draft.id === updated.activeDraftId) ?? null
   }
 
   snapshotActiveDraft(name: string) {
     const id = this.byLocalName.get(name)
-    if (id) this.syncActiveDraftFromLive(id, true, false)
+    if (id) this.syncActiveDraftFromLive(id)
   }
 
   private fetchVersionInputs(
@@ -1263,7 +1367,7 @@ export class CanvasStore {
    * Syncs the live Calcifer box's tool and fields to match `target` without leaving stale
    * overrides from the previous draft or touching box-level metadata (`BOX_LEVEL_FIELDS`).
    */
-  private applyDraftSnapshot(id: NodeId, target: DraftSeed) {
+  private applyDraftSnapshot(id: NodeId, target: DraftSeed, refused: () => void) {
     const rec = this.getById(id)
     const asset = rec?.asset
     if (!rec || !asset) return
@@ -1329,6 +1433,7 @@ export class CanvasStore {
               pruneTyped()
               answer.warnings?.forEach((line) => this.note(line))
             },
+            refused,
           },
         )
         this.reshape(key)
@@ -1336,7 +1441,7 @@ export class CanvasStore {
       }
 
       if (Object.keys(diff).length > 0) {
-        void this.write(key, diff, `switch draft on ${key}`)
+        void this.write(key, diff, `switch draft on ${key}`, { refused })
         this.reshape(key)
       }
     } finally {
@@ -1362,7 +1467,7 @@ export class CanvasStore {
     // Always snapshot any active draft edits first so nothing is lost when switching to the new take.
     if (onDraft) {
       this.ensureDraftForId(id, false)
-      this.syncActiveDraftFromLive(id, false, false)
+      this.syncActiveDraftFromLive(id)
     }
 
     const refreshed = this.getById(id)
@@ -1383,11 +1488,12 @@ export class CanvasStore {
         this.highestTakeNumberOf(refreshed),
       )
       this.draftTakes.set(id, created.state)
-      this.persistDraftTakesNow()
       if (alreadyLive) {
+        void this.keepDrafts(id, null)
         void this.save(key)
+        void this.keepDrafts(id)
       } else {
-        this.applyDraftSnapshot(id, created.draft)
+        this.switchTo(id, created.draft)
       }
       if (this.inPlace?.name === key) this.ports.focusFit?.()
       this.focusing = key
@@ -1424,8 +1530,7 @@ export class CanvasStore {
       this.highestTakeNumberOf(latest),
     )
     this.draftTakes.set(id, created.state)
-    this.persistDraftTakesNow()
-    this.applyDraftSnapshot(id, created.draft)
+    this.switchTo(id, created.draft)
     if (this.inPlace?.name === latestKey) this.ports.focusFit?.()
     this.focusing = latestKey
     this.updateRecord(id, (cur) => ({
@@ -1453,15 +1558,15 @@ export class CanvasStore {
       this.focusing = key
       return
     }
-    if (onDraft && curState.activeDraftId) {
-      this.syncActiveDraftFromLive(id, false, false)
+    if (onDraft) {
+      this.ensureDraftForId(id, false)
+      this.syncActiveDraftFromLive(id)
     }
     const afterSnap = this.draftTakes.get(id) ?? curState
     const nextState = selectDraftInState(afterSnap, draftId)
     const freshTarget = nextState.drafts.find((draft) => draft.id === draftId) ?? target
     this.draftTakes.set(id, nextState)
-    this.persistDraftTakesNow()
-    this.applyDraftSnapshot(id, freshTarget)
+    this.switchTo(id, freshTarget)
     if (this.inPlace?.name === key) this.ports.focusFit?.()
     this.focusing = key
     this.updateRecord(id, (cur) => ({
@@ -1481,25 +1586,17 @@ export class CanvasStore {
     const curState = this.draftTakes.get(id)
     if (!curState || !curState.drafts.some((draft) => draft.id === draftId)) return
 
-    const hasOtherTakes = Boolean(
-      (asset.prefixes?.length ?? 0) > 0 ||
-        takingOf(rec).length > 0 ||
-        (asset.making?.length ?? 0) > 0 ||
-        Boolean(asset.sha256) ||
-        Boolean(rec.ui.queued) ||
-        isRenderAsked(rec),
-    )
-    if (curState.drafts.length <= 1 && !hasOtherTakes) return
+    if (curState.drafts.length <= 1 && !this.hasTakes(rec)) return
 
     const onDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     const result = removeDraftTake(curState, draftId)
     if (result.state.drafts.length > 0) this.draftTakes.set(id, result.state)
     else this.draftTakes.delete(id)
-    this.persistDraftTakesNow()
+    if (result.nextDraft) this.switchTo(id, result.nextDraft)
+    else void this.keepDrafts(id)
 
     if (result.wasActive) {
       if (result.nextDraft) {
-        this.applyDraftSnapshot(id, result.nextDraft)
         if (onDraft) {
           this.focusing = key
           this.updateRecord(id, (cur) => ({
@@ -1585,7 +1682,7 @@ export class CanvasStore {
     }
     if (next !== words) this.setDraft(rec.localName, field, next)
     this.openDraft(rec.localName)
-    this.syncActiveDraftFromLive(rec.id, true, false)
+    this.syncActiveDraftFromLive(rec.id)
   }
 
   mentionsOf(rec: NodeRecord): string[] {
@@ -2136,6 +2233,7 @@ export class CanvasStore {
       this.ports.onFirstRead?.(snapshot.presentNames.size > 0)
       this.separate()
       this.sendLastWords()
+      void this.takeOverDrafts()
     } else {
       for (const item of freshItems) {
         const id = this.byLocalName.get(item.name)
@@ -2295,13 +2393,11 @@ export class CanvasStore {
       nextHereWords = undefined
     }
 
-    const nextMaxVersionSeen = Math.max(cur.ui.maxVersionSeen ?? 0, highestVersionIn(asset))
     const nextQueued = snapshot.queued.has(asset.name)
     const nextNoRoom = snapshot.noRoom.get(asset.name)
     const nextNoGpu = snapshot.noGpu.get(asset.name)
     // A take this page showed before Calcifer had it (a crop) is there already.
     const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
-    const nextMaxVersion = nextMaxVersionSeen > 0 ? nextMaxVersionSeen : cur.ui.maxVersionSeen
     let nextTakeSlots = cur.ui.takeSlots
     if (cur.ui.takeSlots) {
       const landedIds = new Set<string>(
@@ -2331,7 +2427,6 @@ export class CanvasStore {
       cur.ui.continuing !== nextContinuing ||
       cur.ui.continuingFps !== nextContinuingFps ||
       cur.ui.slid !== nextSlid ||
-      cur.ui.maxVersionSeen !== nextMaxVersion ||
       cur.ui.takeSlots !== nextTakeSlots
     const nextAsset =
       asset === cur.serverAsset && nextOverlay === cur.overlay
@@ -2358,7 +2453,6 @@ export class CanvasStore {
             continuing: nextContinuing,
             continuingFps: nextContinuingFps,
             slid: nextSlid,
-            ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
             takeSlots: nextTakeSlots,
           }
         : cur.ui
@@ -2380,6 +2474,23 @@ export class CanvasStore {
       this.notify(cur.localName)
       this.followIfShapingChanged(id, prev, cur)
       this.reshape(cur.localName)
+    }
+
+    this.hearDrafts(id, asset.drafts ?? undefined)
+    const held = this.heldDrafts(id)
+    if (held.refusedAt !== undefined && !held.owed.length && !((snapshot.beganOf?.[asset.name] ?? snapshot.wholeBegan) <= held.refusedAt)) {
+      held.refusedAt = undefined
+      if (this.getById(id)?.ui.hereWords) this.ensureDraftForId(id)
+    }
+    const drafts = this.draftTakes.get(id)
+    const now = this.getById(id)
+    if (drafts?.activeDraftId && now) {
+      const followed = followBox(drafts, this.liveSeedFor(now), held.kept.find((draft) => draft.id === drafts.activeDraftId))
+      if (followed !== drafts) {
+        this.draftTakes.set(id, followed)
+        if (followed.activeDraftId !== drafts.activeDraftId) void this.keepDrafts(id)
+        this.notify(now.localName)
+      }
     }
 
     // Landing notification for newly produced successful take (failed takes notify via `this.failed`).
@@ -2576,7 +2687,7 @@ export class CanvasStore {
         },
       }
       this.commitRecord(record)
-      this.hydrateDraftTakesForNode(id, item.name, item.asset)
+      this.hearDrafts(id, item.asset?.drafts ?? undefined)
       this.seedNotifiedFailures(id, item.asset)
       if (this.initialSelection.delete(item.name)) this.selectedIds.add(id)
       for (const num of making) this.owners.set(num, id)
@@ -2879,7 +2990,7 @@ export class CanvasStore {
     const asset = rec?.asset
     if (!rec || !asset) return
     if (rec.ui.hereWords && !watched(rec)) {
-      this.syncActiveDraftFromLive(rec.id, true, false)
+      this.syncActiveDraftFromLive(rec.id)
       void this.save(rec.localName)
     }
     this.looked(name)
@@ -2933,13 +3044,13 @@ export class CanvasStore {
     const versions = asset.prefixes?.length ? asset.prefixes : [{ number: 1, prefix: "", main: from }]
     const key = rec.localName
     const { viewed } = rec.ui
-    const next = Math.max(rec.ui.maxVersionSeen ?? 0, highestVersionIn(asset), 1) + 1
+    const next = Math.max(projectNodeTakes(rec).highestNumber, 1) + 1
     const cut: Cut = { of: number ?? shownOf(rec)?.number ?? 1, path: from.path, rect }
     const main = { ...from, ...size, display_aspect: undefined, run: undefined, absent: true, cut }
     const edit = this.step(`Cropped ${key}`, [key])
     this.over<CropAssetResponse>(
       key,
-      { prefixes: [...versions, { number: next, prefix: "", main }], versions: versions.length + 1, version: next, approved: next, pinned: true },
+      { prefixes: [...versions, { number: next, prefix: "", main }], versions: versions.length + 1, last_number: next, version: next, approved: next, pinned: true },
       (served, write) => this.client.cropAsset(this.projectId!, served, { ...(number === undefined ? {} : { version: number }), ...rect }, write),
       "crop",
       edit,
@@ -2999,7 +3110,8 @@ export class CanvasStore {
         },
       }))
       this.ensureDraftForId(id, false)
-      this.syncActiveDraftFromLive(id, true, false)
+      this.syncActiveDraftFromLive(id)
+      void this.keepDrafts(id)
       this.focusing = now.localName
     } catch (error) {
       this.note("Couldn't load this video's prompts", error)
@@ -3059,7 +3171,7 @@ export class CanvasStore {
     const asset = rec?.asset
     if (!rec || !asset) return
     if (!skipDraftSync && !words && rec.ui.hereWords && !watched(rec)) {
-      this.syncActiveDraftFromLive(rec.id, true, false)
+      this.syncActiveDraftFromLive(rec.id)
     }
     this.looked(name)
     const runNumber = asset.takes?.find((held) => held.id === take)?.run ?? undefined
@@ -3252,7 +3364,7 @@ export class CanvasStore {
         const promoted = removeDraftTake(curDrafts, submittingDraftId, { clearActiveOnRemove: true })
         if (promoted.state.drafts.length > 0) this.draftTakes.set(id, promoted.state)
         else this.draftTakes.delete(id)
-        this.persistDraftTakesNow()
+        void this.keepDrafts(id)
       }
     }
 
@@ -3612,12 +3724,10 @@ export class CanvasStore {
     const wasViewed = rec.ui.viewed === number
     const wasPreview = Boolean(targetVersion?.id && rec.ui.characterPreview === targetVersion.id)
     const backToDraft = wasViewed && !nextStanding && !asset.sha256 && Boolean(asset.tool) && !asset.timeline
-    const nextMaxVersionSeen = Math.max(rec.ui.maxVersionSeen ?? 0, highestVersionIn(asset), number)
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(wasPreview ? { characterPreview: undefined } : {}),
       ...(backToDraft ? { hereWords: true, timelineOpen: undefined } : {}),
-      ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
       this.ensureDraftForId(rec.id, true)
@@ -3821,7 +3931,7 @@ export class CanvasStore {
           ? versionIn(source.asset, file.number)
           : source.asset?.prefixes?.find((held) => !held.failure && held.main?.sha256 === file.sha256)
         : undefined
-      if (version?.main && version.main.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${version.number}`])
+      if (source && version?.main && version.main.sha256 === file.sha256) addPhotos(this, rec.id, [`${source.localName}.${version.number}`])
       else this.note("Choose a saved photo.")
       return true
     }
@@ -3860,7 +3970,7 @@ export class CanvasStore {
       step,
       step.lost.length ? `${name} now uses ${toolName(tool)}, which doesn't take ${step.lost.join(" or ")}` : undefined,
     )
-    this.syncActiveDraftFromLive(rec.id, true, false)
+    this.syncActiveDraftFromLive(rec.id)
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
   }
 
@@ -3878,6 +3988,7 @@ export class CanvasStore {
       noun: tool.makes === "video" ? "take" : "version",
       tool: tool.id,
       versions: 0,
+      last_number: 0,
       status: "",
       fields,
       chosen: [],
@@ -3921,7 +4032,7 @@ export class CanvasStore {
     if (!rec?.asset) return
     const key = rec.localName
     this.draftTakes.delete(rec.id)
-    this.persistDraftTakesNow()
+    void this.keepDrafts(rec.id)
     void this.save(key)
     const before = rec.asset.tool ?? ""
     const known = lookupTool(this.tools.get(), before, rec.asset.kind)
@@ -4294,10 +4405,7 @@ export class CanvasStore {
     this.applyingDraftSnapshot.delete(id)
     this.versionInputsCache.delete(id)
     this.versionFetchInFlight.delete(id)
-    if (localName in this.persistedDraftTakes) {
-      delete this.persistedDraftTakes[localName]
-      this.persistDraftTakesNow()
-    }
+    this.draftsHeld.delete(id)
     this.notifiedFailedTakes.delete(id)
     this.shapes.delete(id)
     this.selectedIds.delete(id)
@@ -4311,6 +4419,8 @@ export class CanvasStore {
     this.pauses.delete(id)
     this.playbacks.get(id)?.attach(null)
     this.playbacks.delete(id)
+    this.going.delete(id)
+    this.newest.delete(id)
     const word = this.lastWords.get(id)
     if (word) {
       this.lastWords.delete(id)
@@ -4383,13 +4493,6 @@ export class CanvasStore {
       this.estimates.set(next)
     }
     renameTriggers(this, from, to)
-    if (from in this.persistedDraftTakes) {
-      this.persistedDraftTakes[to] = this.persistedDraftTakes[from]
-      delete this.persistedDraftTakes[from]
-      this.persistDraftTakesNow()
-    } else if (this.draftTakes.has(id)) {
-      this.persistDraftTakesNow()
-    }
     const menu = this.menu.get()
     if (menu?.name === from) this.menu.set({ ...menu, name: to })
     for (const item of this.landedNow) if (item.id === id) item.name = to
@@ -4449,15 +4552,27 @@ export class CanvasStore {
 
   private begin(id: NodeId, field: string) {
     const rec = this.getById(id)
-    if (!rec || this.typedFrom.get(id)?.has(field)) return
+    if (!rec) return
+    const served = rec.serverName ?? rec.localName
     const sent = sentFieldsOf(rec)
+    if (this.typedFrom.get(id)?.has(field)) {
+      // With nothing typed in it, a field starts again from what's shown: its last start is behind news that came while a save was on its way.
+      // Not if that news is held back, as during a rename: the words shown aren't those of the heads read last.
+      const read = this.state?.assets.find((asset) => asset.name === served)
+      if (field in { ...draftsOf(rec), ...sent } || !same(rec.asset?.fields?.[field], read?.fields?.[field])) return
+    }
     if (rec.overlay.kind === "creating" || (sent && field in sent)) return
-    const heads = this.headsOf(rec.serverName ?? rec.localName)
+    const heads = this.headsOf(served)
     if (!heads.length) return
     this.typedFrom.set(
       id,
       (this.typedFrom.get(id) ?? new Map()).set(field, { value: rec.asset?.fields?.[field] ?? null, heads }),
     )
+  }
+
+  private proseOf(id: NodeId) {
+    const asset = this.getById(id)?.asset
+    return proseIn(lookupTool(this.tools.get(), asset?.tool, asset?.kind)?.fields ?? [])
   }
 
   private body(id: NodeId, fields: Record<string, unknown>, rec?: NodeRecord, asking = true): AssetPatch {
@@ -4472,11 +4587,12 @@ export class CanvasStore {
       const local = sent && field in sent ? sent[field] : value
       const changed =
         base && base.sent === undefined && (!heads || heads.join() === base.heads.join())
-          ? wordsChanged(base.value, local)
+          ? wordsChanged(this.proseOf(id), field, base.value, local)
           : null
-      if (base && asking) base.sent = changed ? local : value
+      if (base && asking) base.sent = local
       if (!base || !changed) {
-        plain[field] = value
+        // What's typed goes with what the page heard since: a list as it was would take out a row that another window added.
+        plain[field] = base ? local : value
         continue
       }
       heads = base.heads
@@ -4491,7 +4607,7 @@ export class CanvasStore {
 
   private typedAnswered(
     id: NodeId,
-    answer: AssetPatched,
+    answer: Pick<AssetPatched, "fields" | "heads">,
     sentFields?: Record<string, unknown>,
     typed = false,
   ) {
@@ -4514,7 +4630,7 @@ export class CanvasStore {
       const rec = this.getById(id)
       const kept = endTrimmed(base.sent)
       if (rec && !same(merged, kept)) {
-        const onto = (local: unknown) => mergeValue(kept, local, merged)
+        const onto = (local: unknown) => mergeValue(this.proseOf(id), field, kept, local, merged)
         const w = writeStateOf(rec.overlay)
         if (w) {
           const nextSent = field in w.sentFields ? { ...w.sentFields, [field]: onto(w.sentFields[field]) } : w.sentFields
@@ -4553,7 +4669,7 @@ export class CanvasStore {
       if (same(said, base.value) || !heads.length) continue
       if (curDrafts && field in curDrafts) {
         nextDrafts ??= { ...curDrafts }
-        nextDrafts[field] = mergeValue(base.value, nextDrafts[field], said)
+        nextDrafts[field] = mergeValue(this.proseOf(id), field, base.value, nextDrafts[field], said)
       }
       Object.assign(base, { value: said, heads })
     }
@@ -4572,7 +4688,7 @@ export class CanvasStore {
       baseRev: rec.serverAsset?.etag ?? null,
     })
     if (!BOX_LEVEL_FIELDS.has(field)) {
-      this.syncActiveDraftFromLive(id, false, false)
+      this.syncActiveDraftFromLive(id)
     }
     this.keepWords(id)
     clearTimeout(this.pauses.get(id))
@@ -4586,7 +4702,6 @@ export class CanvasStore {
   }
 
   flush(going = false) {
-    if (this.draftPersistTimer !== null) this.persistDraftTakesNow()
     for (const rec of this.activeRecords()) {
       if (draftsOf(rec)) void this.save(rec.localName, going)
     }
@@ -4601,12 +4716,17 @@ export class CanvasStore {
   private keepWords(id: NodeId | undefined) {
     const project = this.projectId
     if (!project || !id) return
-    const body = this.wordsNow(id)
-    const was = this.lastWords.get(id)
     const rec = this.getById(id)
-    const name = rec?.serverName ?? rec?.localName
-    if (body && name && was?.name === name && JSON.stringify(was.body) === JSON.stringify(body)) return
-    const word = body && name ? { box: id, name, body, action: crypto.randomUUID(), at: Date.now() } : null
+    const words = this.wordsNow(id)
+    const now = { ...sentFieldsOf(rec), ...draftsOf(rec) }
+    // On their way and nothing typed since: the same ask under its own key, which Calcifer does once, whether or not it got there.
+    const on = words ? this.going.get(id) : undefined
+    const again = on && Object.keys(now).every((field) => same(now[field], on.said[field])) ? on : undefined
+    const body = again?.body ?? words
+    const was = this.lastWords.get(id)
+    const name = again?.name ?? rec?.serverName ?? rec?.localName
+    if (body && name && was?.name === name && (!again || was.action === again.action) && JSON.stringify(was.body) === JSON.stringify(body)) return
+    const word = body && name ? { box: id, name, body, action: again?.action ?? crypto.randomUUID(), at: Date.now() } : null
     if (word) this.lastWords.set(id, word)
     else this.lastWords.delete(id)
     if (word || was) keepLastWord(project, word && plainProject(project) ? word : null, was?.action)
@@ -4616,10 +4736,19 @@ export class CanvasStore {
     const project = this.projectId
     if (!project || this.gone) return
     this.gone = true
-    if (this.draftPersistTimer !== null) this.persistDraftTakesNow()
     for (const id of new Set([...this.lastWords.keys(), ...this.byLocalName.values()])) this.keepWords(id)
     for (const word of this.lastWords.values()) {
       void this.client.patchAsset(project, word.name, word.body, { keepalive: lasts(word.body), action: word.action }).catch(() => {})
+    }
+    for (const [id, held] of this.draftsHeld) {
+      const name = this.getById(id)?.serverName
+      if (!name) continue
+      // Each as it is by now, once, and none as the active one: the box may never get that one's words. Its words show which one it is.
+      for (const owed of new Set(held.owed.map((sent) => sent.id))) {
+        const draft = this.draftTakes.get(id)?.drafts.find((one) => one.id === owed)
+        const body = draft ? asKept(draft, false) : null
+        void this.client.putDraft(project, name, owed, body, { keepalive: lasts(body) }).catch(() => {})
+      }
     }
   }
 
@@ -4632,7 +4761,8 @@ export class CanvasStore {
         done: () => keepLastWord(project, null, word.action),
         refused: (error) => {
           keepLastWord(project, null, word.action)
-          this.note(`Couldn't save what you typed in ${word.name}`, error)
+          // Its Copy has the words: nothing else does any more.
+          this.note(`Couldn't save what you typed in ${word.name}`, error, { copy: Object.values(word.body.typed?.to ?? {}).join("\n") || undefined })
         },
       })
     }
@@ -4667,7 +4797,7 @@ export class CanvasStore {
     key: string,
     fields: Record<string, unknown>,
     what: string,
-    opts: { edit?: string; typed?: boolean; going?: boolean } = {},
+    opts: { edit?: string; typed?: boolean; going?: boolean; refused?(): void } = {},
   ): Promise<boolean> {
     const rec = this.get(key)
     if (!rec?.asset) return Promise.resolve(true)
@@ -4679,26 +4809,39 @@ export class CanvasStore {
       baseRev: rec.serverAsset?.etag ?? null,
     })
     if (!this.applyingDraftSnapshot.has(id) && Object.keys(fields).some((field) => !BOX_LEVEL_FIELDS.has(field))) {
-      this.syncActiveDraftFromLive(id, true, false)
+      this.syncActiveDraftFromLive(id)
     }
     this.keepWords(id)
+    this.newest.set(id, { ...this.newest.get(id), ...Object.fromEntries(Object.keys(fields).map((field) => [field, fields])) })
     let asked: AssetPatch | undefined
+    let now: Pick<AssetPatched, "fields" | "heads"> | undefined
     return new Promise((settledPromise) => {
       this.act(id, {
-        send: (served, write) => {
+        send: async (served, write) => {
           if (!asked) {
             asked = this.body(id, fields, this.getById(id))
+            const sent = sentFieldsOf(this.getById(id))
+            if (opts.typed && write.action) this.going.set(id, { name: served, body: asked, action: write.action, said: { ...fields, ...sent } })
             this.keepWords(id)
           }
-          return this.client.patchAsset(
-            this.projectId!,
-            served,
-            asked,
-            opts.going ? { ...write, keepalive: lasts(asked) } : write,
-          )
+          try {
+            return await this.client.patchAsset(
+              this.projectId!,
+              served,
+              asked,
+              opts.going ? { ...write, keepalive: lasts(asked) } : write,
+            )
+          } catch (error) {
+            // One write goes at a time, so the box as it is now has all that was saved. What's typed goes onto that: what it was typed on may be gone.
+            if (asked.typed && error instanceof ApiError && error.status === 409) {
+              now = await this.client.readAssets(this.projectId!, [served], write.once).then(({ found, heads }) => found[0] && { fields: found[0].fields, heads }, () => undefined)
+            }
+            throw error
+          }
         },
         edit,
         done: (answer) => {
+          this.going.delete(id)
           this.typedAnswered(id, answer, fields, Boolean(opts.typed))
           if (asked && !Object.keys({ ...asked.fields, ...asked.typed?.fields }).length) this.history.unmade(edit)
           const ackSeq = nextProjectOrder()
@@ -4709,20 +4852,27 @@ export class CanvasStore {
           settledPromise(true)
         },
         refused: (error) => {
-          for (const field of Object.keys(fields)) delete this.typedFrom.get(id)?.get(field)?.sent
+          this.going.delete(id)
+          const from = this.typedFrom.get(id)
           const cur = this.getById(id)
+          // The page still shows the old words of a field with nothing typed in it, until its news comes.
+          const typed = { ...draftsOf(cur), ...sentFieldsOf(cur) }
+          for (const [field, base] of from ?? []) if (field in fields || (now && field in typed)) base.sent = now ? base.value : undefined
           if (cur) {
             this.applyOverlayEvent(id, {
               type: "server_error",
               op: "write",
               error,
-              failedFields: fields,
+              // As they are by now: what others changed since is in them.
+              failedFields: Object.fromEntries(Object.entries({ ...fields, ...sentFieldsOf(cur) }).filter(([field]) => this.newest.get(id)?.[field] === fields)),
               fallbackSeq: nextProjectOrder(),
             })
+            if (now) this.typedAnswered(id, now, Object.fromEntries(from ?? []))
             this.note(`Couldn't ${what}`, error)
           }
           this.keepWords(id)
           this.history.forget(edit)
+          opts.refused?.()
           settledPromise(false)
         },
         gone: () => {
@@ -4826,7 +4976,7 @@ export class CanvasStore {
         },
       },
     )
-    this.syncActiveDraftFromLive(rec.id, true, false)
+    this.syncActiveDraftFromLive(rec.id)
     this.reshape(key)
   }
 
@@ -4876,7 +5026,7 @@ export class CanvasStore {
         },
       },
     )
-    this.syncActiveDraftFromLive(rec.id, true, false)
+    this.syncActiveDraftFromLive(rec.id)
     this.reshape(key)
   }
 

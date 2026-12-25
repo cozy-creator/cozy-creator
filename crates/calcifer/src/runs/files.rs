@@ -322,6 +322,10 @@ fn refused(refusal: tensorfs::err::Refusal) -> Refusal {
         Code::OBJECT_ID_MISMATCH => (Kind::Validation, "file_digest_mismatch"),
         Code::CAPACITY_EXHAUSTED => (Kind::Capacity, "disk_full"),
         Code::STORE_BUSY => (Kind::Unavailable, "store_busy"),
+        Code::DISK_FAILED => {
+            let said = format!("This computer's disk failed ({})", refusal.detail);
+            return Refusal(Error::new(Kind::Internal, "disk_failed", said));
+        }
         _ => (Kind::Internal, "file_unwritable"),
     };
     Refusal(Error::new(kind, code, refusal.detail))
@@ -414,7 +418,7 @@ fn hold_with(handle: &StoreHandle, bytes: &[u8]) -> Result<Digest, Error> {
 }
 
 fn hold_with_hook(handle: &StoreHandle, bytes: &[u8], after_put: impl FnOnce()) -> Result<Digest, Error> {
-    let unwritable = |e: tensorfs::store::Error| Error::new(Kind::Internal, "file_unwritable", e.to_string());
+    let unwritable = |e: tensorfs::store::Error| refused(e.refusal()).0;
     // Use the clonable `WriterHandle` strictly outside `Mutex<StoreWriter>` so `Store::maintain`
     // -> `on_short` -> `Service::reclaim_for` can never deadlock on the shared writer mutex, and
     // keep the RAII `StorePin` alive until `used()` records the blob against concurrent GC.

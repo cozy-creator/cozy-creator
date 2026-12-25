@@ -41,6 +41,10 @@ pub trait RunProgressSink: Send {
         self.on_stage(stage);
     }
     fn on_progress(&mut self, step: usize, total: usize, sigma: Option<f64>);
+    /// A step of a loop that can pause after it (`RequestHost::on_step`).
+    fn on_step(&mut self, step: usize, total: usize) {
+        self.on_progress(step, total, None);
+    }
     fn on_preview(&mut self, _frame: PreviewFrame) {}
     /// Stream incremental visible text output for a text/VLM generation field (`cr-401`).
     fn on_text_delta(&mut self, _output: &str, _index: u32, _delta: &str) {}
@@ -383,11 +387,8 @@ pub struct InvokeMeta {
     pub operation_name: Option<String>,
     /// Explicit project / authority scope isolating cross-request reusable LLM KV prefixes.
     pub authority_scope: Option<String>,
-    /// Optional host checkpoint bytes loaded from `Invoke.resume_checkpoint` (`cr-497`).
+    /// The state a paused call goes on from (`cr-497`).
     pub resume_checkpoint: Option<Arc<[u8]>>,
-    /// Target file path inside the active invocation's spool dir where rank 0 atomically writes
-    /// its step-boundary checkpoint on `Request::finish_paused` (`cr-497`).
-    pub pause_checkpoint_path: Option<PathBuf>,
 }
 
 /// Content-addressed reference image provenance recorded in [`RunArtifactMeta::references`].

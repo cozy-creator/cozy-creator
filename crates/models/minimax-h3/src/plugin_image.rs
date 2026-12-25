@@ -18,7 +18,8 @@ use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, build_latent_keep_weights_f32,
-    outpaint_paste_allowed, prepare_edit_frame, resolve_inherited_canvas_aspect,
+    is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
+    resolve_inherited_canvas_aspect,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -135,7 +136,9 @@ fn build_normalized_h3_image(
         aspect_ratio,
         references,
         has_edit_target: edit.is_some(),
-        edit_frame: validated_edit_frame(edit_frame_opt.map(|f| f.to_rect()))?,
+        edit_frame: validated_edit_frame(edit_frame_opt.map(|f| {
+            EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
+        }))?,
         seed: seed_opt.unwrap_or(42),
         num_images: 1,
         output_format: ImageFormat::Webp,
@@ -270,6 +273,8 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     )?;
 
     let has_dynamic_heads = meta.pdd_heads.len() == H3_IMAGE_STEPS;
+    let interior_preserve =
+        is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-32B text encoding, token_refiner, and
     // H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!
@@ -312,8 +317,8 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
                 patch_dim: cfg.dit.video_patch_dim() as usize,
                 max_token_tag: H3_IMAGE_TEXT_TAG,
                 mode: H3ImageSampleMode::PddSingle { has_dynamic_heads },
-                allow_latent_blend: true,
-                allow_outpaint_artifacts: norm.edit_frame.is_some(),
+                allow_latent_blend: interior_preserve,
+                allow_outpaint_artifacts: norm.edit_frame.is_some() && interior_preserve,
             },
         )?;
         let refined_text = req.import(ckpt.refined_text).await?;
@@ -346,17 +351,19 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             let (mask, overlap) = apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, tw, th, vae_grid,
                 H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+                interior_preserve,
             )?;
             (Some((tw, th)), mask, overlap)
         } else {
             (None, None, None)
         };
-        let paste_allowed = match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
-            (Some(frame), Some((w, h)), Some((tw, th))) => {
-                outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)
-            }
-            _ => false,
-        };
+        let paste_allowed = interior_preserve
+            && match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
+                (Some(frame), Some((w, h)), Some((tw, th))) => {
+                    outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)
+                }
+                _ => false,
+            };
 
         let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
         let mut ref_raw_grids = Vec::with_capacity(ref_decoded.len());
@@ -378,7 +385,8 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             Some(dims) => dims,
             None => resolve_minimax_h3_image_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?,
         };
-        let can_latent_blend = H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
+        let can_latent_blend = interior_preserve
+            && H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
             && outpaint_overlap_tok_rect.is_some()
             && ref_vae_resized
                 .first()
@@ -611,7 +619,11 @@ fn prepare_h3_image_generate(
         input.prompt.clone(), input.aspect_ratio.clone(), input.megapixels, input.seed, input.edit_frame.clone(),
     )?;
     let refs = std::mem::take(&mut req.references);
-    let edit_preserve = req.edit_frame.as_ref().is_some_and(EditFrame::has_outpaint);
+    let edit_preserve = is_pure_outpaint(req.edit_frame, &req.prompt, refs.len())
+        || (refs.is_empty()
+            && req.edit_frame.is_some_and(|ef| {
+                ef.has_outpaint() && (ef.preserve_interior || is_blank_edit_prompt(&req.prompt))
+            }));
     build_h3_image_prepare_hints(
         ctx, req.prompt.clone(), req.width, req.height, H3_IMAGE_STEPS, req.seed, req.megapixels,
         req.aspect_ratio.clone(), None, edit_preserve, "h3_image_ref", &refs, req.has_edit_target,
@@ -892,5 +904,145 @@ mod tests {
         assert_eq!(both_key.extra_flags.get("vae_encoder").map(String::as_str), Some(companion_enc_ck.id().sha256.as_str()));
         assert_eq!(both_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae_encoder"));
         assert_eq!(both_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae"));
+    }
+
+    #[test]
+    fn headlock_multi_ref_and_interior_edit_disable_outpaint_locking_while_pure_outpaint_keeps_it() {
+        use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
+        use serde_json::json;
+        use strassen_model::PrepareMeta;
+
+        let pkg = image_package();
+        let meta = PrepareMeta::default();
+        let headlock_frame = EditFrame::rect(-0.0954, 0.0, 1.5155, 0.9354);
+        let pure_outpaint_frame = headlock_frame.with_preserve_interior(true);
+        let frame_json = json!({
+            "x": headlock_frame.x,
+            "y": headlock_frame.y,
+            "w": headlock_frame.w,
+            "h": headlock_frame.h,
+        });
+        let pure_frame_json = json!({
+            "x": pure_outpaint_frame.x,
+            "y": pure_outpaint_frame.y,
+            "w": pure_outpaint_frame.w,
+            "h": pure_outpaint_frame.h,
+            "preserve_interior": true,
+        });
+        let make_staged = |entries: &[(&str, u32, u32)]| -> StagedInputs {
+            let mut staged = StagedInputs::default();
+            for (idx, &(id, w, h)) in entries.iter().enumerate() {
+                let mut item = ResolvedStagedMedia::from_path(
+                    id,
+                    MediaKind::Image,
+                    std::path::PathBuf::from(format!("/virtual/{id}.png")),
+                );
+                item.width = Some(w);
+                item.height = Some(h);
+                item.sha256 = Some(format!("{:064x}", idx + 1));
+                staged.insert(item);
+            }
+            staged
+        };
+
+        // Workflow (2) Edit-with-outpainting: exact `headlock` 4-ref Character swap (`<edit:hold>`
+        // + 2-sheet Character + extra ref) disables `edit_preserve`, disables `LatentEarly`,
+        // disables `PixelPaste`, and crops `<Picture 1>` cleanly to the unpadded `(100, 150)`
+        // overlap without grey edge smear.
+        let staged_4 = make_staged(&[
+            ("hold", 1001, 1600),
+            ("char_face", 1024, 1024),
+            ("char_body", 1024, 1536),
+            ("sophia", 1024, 1024),
+        ]);
+        let headlock_prompt = "<Picture 1> is <Subject 1>. The woman in <Picture 2> and <Picture 3> is <Subject 2>. <Picture 4> is <Subject 3>. Replace both women inside a dark stone dungeon and remove watermarks.";
+        let hints_4 = pkg
+            .prepare_invocation(
+                "generate",
+                json!({
+                    "prompt": {
+                        "text": headlock_prompt,
+                        "references": [
+                            {"key": "hold", "type": "image", "file": "hold", "role": "edit"},
+                            {"key": "Character face", "type": "image", "file": "char_face", "role": "reference"},
+                            {"key": "Character body", "type": "image", "file": "char_body", "role": "reference"},
+                            {"key": "sophia", "type": "image", "file": "sophia", "role": "reference"}
+                        ]
+                    },
+                    "aspect_ratio": "1:1",
+                    "edit_frame": &frame_json
+                }),
+                &meta,
+                Some(&staged_4),
+            )
+            .unwrap();
+        assert!(
+            hints_4.features.get("edit_preserve").is_none(),
+            "4-ref headlock edit must not enable edit_preserve"
+        );
+        assert!(!is_pure_outpaint(Some(headlock_frame), headlock_prompt, 4));
+        assert!(!is_pure_outpaint(Some(pure_outpaint_frame), headlock_prompt, 4));
+
+        let src_rgb = vec![42u8; 100 * 160 * 3];
+        let mut refs_4 = vec![(100u32, 160u32, src_rgb.clone())];
+        let (mask_4, overlap_4) = apply_h3_edit_frame(
+            Some(headlock_frame),
+            &mut refs_4,
+            256,
+            256,
+            H3_IMAGE_GRID,
+            H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+            false,
+        )
+        .unwrap();
+        assert!(mask_4.is_none(), "4-ref edit must produce no outpaint_mask");
+        assert!(overlap_4.is_none(), "4-ref edit must produce no LatentEarly overlap_tok_rect");
+        assert_eq!((refs_4[0].0, refs_4[0].1), (100, 150), "reference 0 stays cleanly cropped unpadded overlap");
+
+        // Workflow (2) single-ref edit with non-empty prompt and default `preserve_interior: false`
+        // also disables interior locking.
+        let interior_prompt = "Replace the grey studio background in <Picture 1> with a dark stone dungeon and remove all Shutterstock watermarks.";
+        assert!(!is_pure_outpaint(Some(headlock_frame), interior_prompt, 1));
+
+        // Workflow (1) Pure Outpainting: explicit `preserve_interior: true` OR blank single-ref
+        // prompt keeps `edit_preserve = true`, `EdgeSmear` padded canvas, and `LatentEarly`
+        // `overlap_tok_rect` (`cl-1463` intact!).
+        let staged_1 = make_staged(&[("hold", 1001, 1600)]);
+        let pure_outpaint_prompt = "Extend <Picture 1> seamlessly beyond the right border, continuing the grey studio background naturally.";
+        let hints_1 = pkg
+            .prepare_invocation(
+                "generate",
+                json!({
+                    "prompt": {
+                        "text": pure_outpaint_prompt,
+                        "references": [
+                            {"key": "hold", "type": "image", "file": "hold", "role": "edit"}
+                        ]
+                    },
+                    "aspect_ratio": "1:1",
+                    "edit_frame": &pure_frame_json
+                }),
+                &meta,
+                Some(&staged_1),
+            )
+            .unwrap();
+        assert_eq!(hints_1.features.get("edit_preserve"), Some(&json!(true)));
+        assert!(is_pure_outpaint(Some(pure_outpaint_frame), pure_outpaint_prompt, 1));
+        assert!(is_pure_outpaint(Some(headlock_frame), "", 1));
+
+        let mut refs_1 = vec![(100u32, 160u32, src_rgb)];
+        let (mask_1, overlap_1) = apply_h3_edit_frame(
+            Some(pure_outpaint_frame),
+            &mut refs_1,
+            256,
+            256,
+            H3_IMAGE_GRID,
+            H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+            true,
+        )
+        .unwrap();
+        assert!(mask_1.is_some(), "pure single-image outpaint must keep outpaint_mask");
+        assert!(overlap_1.is_some(), "pure single-image outpaint must keep LatentEarly overlap_tok_rect");
+        assert_eq!((refs_1[0].0, refs_1[0].1), (256, 256));
     }
 }

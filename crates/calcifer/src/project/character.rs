@@ -1,6 +1,6 @@
 //! A Character render uses the same frozen box, project walk and durable take as any other render.
 //! Only its input selection and its two-sheet result differ. No browser need be present at landing.
-use super::{Error, Kind, Lock, Value, folder, format, written::Written};
+use super::{Error, Kind, Lock, Value, folder, format, graph, written::Written};
 use api::calcifer::project::Runs;
 use serde_json::{Map, json};
 
@@ -13,16 +13,127 @@ fn named<'a>(items: &'a Value, id: &str) -> Result<&'a Value, Error> {
     found.next().filter(|_| found.next().is_none()).ok_or_else(|| invalid("Choose a saved Look and a single source take."))
 }
 
-fn image(lock: &Lock, value: &Value) -> Result<String, Error> {
-    value.as_str().filter(|id| {
-        folder::valid_sha256(id) && lock.files.get(*id).is_some_and(|file| {
-            (file.here || file.stays()) && file.media() == Some("image")
-        })
-    }).map(str::to_owned).ok_or_else(|| invalid("A reference is missing or is not a project image. Choose a saved image."))
+fn valid_image_sha(lock: &Lock, sha: &str) -> bool {
+    folder::valid_sha256(sha)
+        && lock.files.get(sha).is_some_and(|file| (file.here || file.stays()) && file.media() == Some("image"))
 }
 
-/// Like a chat question, rewrite only the render's own copy. Use exact photo digests, so a raw
-/// reference may still be used after its original file box is deleted or has another take.
+fn image(lock: &Lock, value: &Value) -> Result<String, Error> {
+    value
+        .as_str()
+        .filter(|id| valid_image_sha(lock, id))
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("A reference is missing or is not a project image. Choose a saved image."))
+}
+
+fn raw_mention<'a>(raw: &'a str, written: &Written) -> Result<(&'a str, Option<u32>), Error> {
+    let Some(inner) = raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return Err(invalid(&format!("Raw reference {raw} is invalid. Choose a saved photo for each raw reference.")));
+    };
+    if written.get(inner).is_some() {
+        return Ok((inner, None));
+    }
+    let Some(parsed) = graph::mention(inner) else {
+        return Err(invalid(&format!("Raw reference {raw} is invalid. Choose a saved photo for each raw reference.")));
+    };
+    if !parsed.role.is_reference()
+        || parsed.part.is_some()
+        || parsed.span.is_some()
+        || graph::name_key(parsed.name) == graph::SELF
+    {
+        return Err(invalid(&format!("Raw reference {raw} is invalid. Choose a saved photo for each raw reference.")));
+    }
+    Ok((parsed.name, parsed.version))
+}
+
+fn live_selected_image(source: &super::written::Boxed, lock: &Lock) -> Option<String> {
+    if source.get("character").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    if let Some(approved) = format::approved_file(source.get("approved"), lock) {
+        return Some(approved);
+    }
+    lock.asset(&format::read_as(&source.name))
+        .and_then(folder::Asset::latest_succeeded)
+        .and_then(folder::Version::main)
+        .cloned()
+}
+
+fn live_version_image(source: &super::written::Boxed, number: u32, lock: &Lock) -> Option<String> {
+    if source.get("character").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let held = lock.asset(&format::read_as(&source.name));
+    if held.is_some_and(|h| {
+        h.discarded.iter().any(|v| v.number == number)
+            || h.version(number).is_some_and(folder::Version::is_failed)
+    }) {
+        return None;
+    }
+    if let Some(version) = held.and_then(|h| h.version(number)).filter(|v| !v.is_failed()) {
+        return version.main().cloned();
+    }
+    if number == 1 && held.is_none_or(|h| h.on_record().all(folder::Version::is_failed)) {
+        return format::approved_file(source.get("approved"), lock);
+    }
+    None
+}
+
+fn resolve_raw(
+    written: &Written,
+    lock: &Lock,
+    character_name: &str,
+    raw: &Value,
+    pin: Option<&Value>,
+) -> Result<String, Error> {
+    let raw_str = raw.as_str().ok_or_else(|| invalid("Choose a saved photo for each raw reference."))?;
+    let (target_name, version) = raw_mention(raw_str, written)?;
+    if graph::name_key(target_name) == graph::name_key(character_name) {
+        return Err(invalid(&format!("Raw reference {raw_str} cannot reference itself. Choose a saved photo for each raw reference.")));
+    }
+    match version {
+        None => {
+            // Unpinned `<Node>` always resolves live from the node's currently selected take;
+            // never fall back to a stale `rawPins` digest.
+            let source = written.get(target_name).ok_or_else(|| {
+                invalid(&format!("Raw reference {raw_str} is missing. Choose a saved photo for each raw reference."))
+            })?;
+            let sha = live_selected_image(source, lock)
+                .filter(|sha| valid_image_sha(lock, sha))
+                .ok_or_else(|| {
+                    invalid(&format!("Raw reference {raw_str} has no saved photo. Choose a saved photo for each raw reference."))
+                })?;
+            Ok(sha)
+        }
+        Some(number) => {
+            // A pinned `<Node.N>` with a saved `rawPins[i]` digest stays authoritative over
+            // any later node reusing that name; only resolve live when no saved pin exists.
+            if let Some(pin) = pin {
+                return pin["sha256"]
+                    .as_str()
+                    .filter(|sha| valid_image_sha(lock, sha))
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        invalid(&format!("Raw reference {raw_str} is missing or is not a saved photo. Choose a saved photo for each raw reference."))
+                    });
+            }
+            if let Some(sha) = written
+                .get(target_name)
+                .and_then(|source| live_version_image(source, number, lock))
+            {
+                if valid_image_sha(lock, &sha) {
+                    return Ok(sha);
+                }
+                return Err(invalid(&format!("Raw reference {raw_str} is not a saved photo. Choose a saved photo for each raw reference.")));
+            }
+            Err(invalid(&format!("Raw reference {raw_str} is missing or has no saved photo. Choose a saved photo for each raw reference.")))
+        }
+    }
+}
+
+/// Like a chat question, rewrite only the render's own copy. Unpinned `<Node>` raw references
+/// resolve live from that node's current selected take; pinned `<Node.N>` references stay locked
+/// to their saved `rawPins` digest when present, or resolve live take `N` when no pin exists.
 pub(super) fn snapshot(
     written: &mut Written, lock: &Lock, asked: &Runs, id: &str,
 ) -> Result<(), Error> {
@@ -32,15 +143,35 @@ pub(super) fn snapshot(
     {
         return Err(invalid("Prepare one Look at a time. Select another take on the Look itself."));
     }
-    let held = written.get_mut(name)?;
-    let character = held.get("character").ok_or_else(|| invalid("Choose a Character."))?;
+    let character = written
+        .get(name)
+        .ok_or_else(|| Error::new(Kind::NotFound, "asset_unknown", format!("There's no box called {name} in this project.")))?
+        .get("character")
+        .ok_or_else(|| invalid("Choose a Character."))?
+        .clone();
     let look = named(&character["looks"], id)?;
     let mut fields = vec![(format::NODE_KIND.into(), json!("image"))];
     if id == "default" {
-        let pins = character["rawPins"].as_array().filter(|pins| !pins.is_empty()
-            && character["raws"].as_array().is_some_and(|raws| raws.len() == pins.len()))
-            .ok_or_else(|| invalid("Add a saved photo for each raw reference."))?;
-        let images = pins.iter().map(|p| image(lock, &p["sha256"])).collect::<Result<Vec<_>, _>>()?;
+        let raws = character["raws"]
+            .as_array()
+            .filter(|raws| !raws.is_empty())
+            .ok_or_else(|| invalid("Choose a saved photo for each raw reference."))?;
+        let pins = match character.get("rawPins").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let pins = v.as_array().filter(|pins| pins.len() == raws.len())
+                    .ok_or_else(|| invalid("Each source needs its saved photo digest."))?;
+                Some(pins)
+            }
+        };
+        let images = raws
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                let pin = pins.and_then(|p| p.get(i)).filter(|p| !p.is_null());
+                resolve_raw(written, lock, name, raw, pin)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         fields.push(("tool".into(), json!("_/character/prepare")));
         fields.push(("images".into(), json!(images)));
     } else {
@@ -56,17 +187,28 @@ pub(super) fn snapshot(
         fields.push(("body".into(), json!(image(lock, &take["body"])?)));
         fields.push(("instruction".into(), json!(text)));
     }
-    held.fields = fields;
+    written.get_mut(name)?.fields = fields;
     Ok(())
 }
 
 /// Generated takes belong to the project. A client can select a known take, never substitute
 /// a different face or body under an existing id. A write from an older tab may omit later takes.
 fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {
-    let raws = value["raws"].as_array().ok_or_else(|| invalid("A Character needs a list of photos."))?;
-    let pins = value["rawPins"].as_array().map_or(&[][..], Vec::as_slice);
-    if raws.len() != pins.len() || pins.iter().any(|p| !p["sha256"].as_str().is_some_and(folder::valid_sha256)) {
-        return Err(invalid("Each source needs its saved photo digest."));
+    let raws = value["raws"]
+        .as_array()
+        .filter(|items| items.iter().all(Value::is_string))
+        .ok_or_else(|| invalid("A Character needs a list of photos."))?;
+    if let Some(raw_pins) = value.get("rawPins").filter(|v| !v.is_null()) {
+        let pins = raw_pins
+            .as_array()
+            .ok_or_else(|| invalid("Each source needs its saved photo digest."))?;
+        if pins.len() != raws.len()
+            || pins
+                .iter()
+                .any(|p| !p.is_null() && !p["sha256"].as_str().is_some_and(folder::valid_sha256))
+        {
+            return Err(invalid("Each source needs its saved photo digest."));
+        }
     }
     let looks = value.get_mut("looks").and_then(Value::as_array_mut).ok_or_else(|| invalid("A Character needs a default Look."))?;
     if !looks.first().is_some_and(|l| l["id"] == "default") {

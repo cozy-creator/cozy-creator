@@ -289,7 +289,6 @@ impl Writer {
             for window in bytes.chunks(64 << 10) {
                 control.check()?;
                 staged
-                    .file()
                     .write_all(window)
                     .map_err(|e| super::super::io_failure("BF16 staging", e))?;
             }
@@ -313,10 +312,8 @@ impl Writer {
             );
         }
         if staged
-            .file()
-            .metadata()
+            .stream_position()
             .map_err(|e| super::super::io_failure("BF16 staging", e))?
-            .len()
             != pending.output_bytes
         {
             return fail(
@@ -325,12 +322,11 @@ impl Writer {
             );
         }
         staged
-            .file()
             .seek(SeekFrom::Start(0))
             .map_err(|e| super::super::io_failure("BF16 staging", e))?;
         control.check()?;
         let mut checked_reader = CheckedRead {
-            source: staged.file(),
+            source: &mut staged,
             control,
         };
         let written = self.component_writer(&spec.component)?.put(

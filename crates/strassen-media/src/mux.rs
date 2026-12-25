@@ -782,19 +782,20 @@ pub fn ffmpeg_input_args(
 /// stderr concurrently with a tail cap, and verify exit status.
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn run_ffmpeg_stdout_bounded(cmd: Command, max_stdout_bytes: u64, context: &str) -> Result<Vec<u8>> {
-    run_ffmpeg_stdout_bounded_cancellable(cmd, max_stdout_bytes, None, context)
+    run_ffmpeg_stdout_bounded_cancellable(cmd, Stdio::null(), max_stdout_bytes, None, context)
 }
 
 #[cfg(feature = "ffmpeg")]
 fn run_ffmpeg_stdout_bounded_cancellable(
     mut cmd: Command,
+    stdin: Stdio,
     max_stdout_bytes: u64,
     cancel: Option<&AtomicBool>,
     context: &str,
 ) -> Result<Vec<u8>> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { return Err(MediaError::Runtime(format!("{context} cancelled"))); }
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1275,7 +1276,7 @@ pub struct Mp4StreamWriter {
 
 #[cfg(feature = "ffmpeg")]
 impl Mp4StreamWriter {
-    /// Start a streaming MP4 encode session.
+    /// Start a streaming MP4 encode session. The output's folder has to be there: one that has gone meanwhile stays gone.
     pub fn start(config: Mp4StreamWriterConfig) -> Result<Self> {
         config.validate()?;
         validate_local_path_no_nul(&config.output_path)?;
@@ -1294,7 +1295,6 @@ impl Mp4StreamWriter {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
 
         let has_audio = config.audio.is_some();
         let (video_target, tmp_work_dir, tmp_video_path, tmp_audio_path, audio_spool) = if has_audio
@@ -1734,10 +1734,6 @@ pub fn apply_image_conditioning_crf_rgb8(
         &padded_storage
     };
 
-    let work_dir = TempDirGuard::create_private(&std::env::temp_dir(), "crf")?;
-    let mp4_path = work_dir.path().join("cond.mp4");
-    let mp4_arg = ffmpeg_file_arg(&mp4_path)?;
-
     let mut enc = Command::new("ffmpeg");
     enc.args([
         "-y",
@@ -1768,10 +1764,12 @@ pub fn apply_image_conditioning_crf_rgb8(
         "yuv420p",
         "-frames:v",
         "1",
+        "-f",
+        "h264",
+        "pipe:1",
     ])
-    .arg(&mp4_arg)
     .stdin(Stdio::piped())
-    .stdout(Stdio::null())
+    .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
     let mut child = enc.spawn().map_err(|e| {
@@ -1780,6 +1778,7 @@ pub fn apply_image_conditioning_crf_rgb8(
         ))
     })?;
     let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
+    let encoded = child.stdout.take().map_or_else(Stdio::null, Stdio::from);
     let write_res = if let Some(mut stdin) = child.stdin.take() {
         let r = stdin.write_all(enc_rgb).and_then(|()| stdin.flush());
         drop(stdin);
@@ -1794,6 +1793,34 @@ pub fn apply_image_conditioning_crf_rgb8(
             "ffmpeg conditioning CRF stdin pipe unavailable".into(),
         ));
     };
+    let mut dec = Command::new("ffmpeg");
+    dec.args([
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        "h264",
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+        "-sws_flags",
+        "bicubic+accurate_rnd+full_chroma_int",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "pam",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]);
+
+    let max_stdout = ((enc_w as u64).saturating_mul(enc_h as u64).saturating_mul(3))
+        .saturating_add(1024);
+    let decoded =
+        run_ffmpeg_stdout_bounded_cancellable(dec, encoded, max_stdout, None, "ffmpeg conditioning CRF decode");
     let status = child.wait()?;
     let stderr_bytes = stderr_thread
         .and_then(|h| h.join().ok())
@@ -1810,36 +1837,7 @@ pub fn apply_image_conditioning_crf_rgb8(
             stderr.trim()
         )));
     }
-
-    let mut dec = Command::new("ffmpeg");
-    dec.args([
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-i",
-    ])
-    .arg(&mp4_arg)
-    .args([
-        "-frames:v",
-        "1",
-        "-sws_flags",
-        "bicubic+accurate_rnd+full_chroma_int",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "pam",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]);
-
-    let max_stdout = ((enc_w as u64).saturating_mul(enc_h as u64).saturating_mul(3))
-        .saturating_add(1024);
-    let pam_bytes =
-        run_ffmpeg_stdout_bounded(dec, max_stdout, "ffmpeg conditioning CRF decode")?;
-    drop(work_dir);
+    let pam_bytes = decoded?;
 
     let (dec_w, dec_h, dec_rgb) =
         crate::image::try_decode_pam_p7(&pam_bytes, 3).ok_or_else(|| {
@@ -2291,9 +2289,10 @@ impl Mp4Reader {
         if let Some(end) = video_end { cmd.args(["-t", &format!("{end:.6}")]); }
         cmd.args(["-vf", &vf, "-frames:v", &max_f.to_string(), "-f", "image2pipe", "-vcodec", "pam", "-pix_fmt", "rgb24", "pipe:1"]);
         let max_stdout = (u64::from(limit) * u64::from(limit) * 3 + 256).saturating_mul(max_f as u64).min(2_147_483_648);
-        let raw = run_ffmpeg_stdout_bounded_cancellable(cmd, max_stdout, cancel, "ffmpeg video sample")?;
+        let raw = run_ffmpeg_stdout_bounded_cancellable(cmd, Stdio::null(), max_stdout, cancel, "ffmpeg video sample")?;
         let label = path.display().to_string();
         let dec = parse_pam_rgb24_stream(&raw, probe.width.min(limit), probe.height.min(limit), &label)?;
+        drop(raw);
         if dec.frame_count == 0 { return Err(MediaError::Runtime(format!("ffmpeg decoded 0 video frames for {label}"))); }
         let mut frames: Vec<RgbImage> = (0..dec.frame_count).map(|i| RgbImage::new(dec.width as usize, dec.height as usize, dec.frame(i).expect("frame").to_vec())).collect::<Result<_>>()?;
         while frames.len() < min_f { frames.push(frames.last().expect("non-empty").clone()); }
@@ -2572,6 +2571,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_writer_does_not_bring_back_a_folder_that_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("project");
+        let started = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(gone.join("run/clip.mp4"), 64, 64));
+        assert!(matches!(started, Err(MediaError::Io(e)) if e.kind() == ErrorKind::NotFound));
+        assert!(!gone.exists());
+    }
+
+    #[test]
     fn parse_ffmpeg_version_and_fps_mode_floor() {
         for (raw, expected) in [
             ("4.4.2", Some((4, 4))), ("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright", Some((4, 4))),
@@ -2712,6 +2720,22 @@ mod tests {
         let bad_rat = Mp4StreamWriterConfig::new(dir.path().join("bad.mp4"), 16, 16)
             .with_fps_rational(0, 1001);
         assert!(bad_rat.validate().is_err());
+    }
+
+    /// Through both ffmpegs at once, a small picture with odd sides and one larger than a pipe holds: the size is kept and the look nearly so.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn a_conditioning_picture_comes_back_at_its_size() {
+        if !ffmpeg_available() {
+            return;
+        }
+        for (width, height) in [(33u32, 17u32), (1919, 1080)] {
+            let rgb: Vec<u8> = (0..height).flat_map(|y| (0..width).flat_map(move |x| [(x * 255 / width) as u8, (y * 255 / height) as u8, 128])).collect();
+            let back = apply_image_conditioning_crf_rgb8(&rgb, width, height, 18).unwrap();
+            assert_eq!(back.len(), rgb.len());
+            let off: u64 = back.iter().zip(&rgb).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+            assert!(off / (rgb.len() as u64) < 4, "{width}x{height}: off by {off} in {} values", rgb.len());
+        }
     }
 
     #[cfg(feature = "ffmpeg")]

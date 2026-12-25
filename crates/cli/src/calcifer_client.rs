@@ -210,16 +210,11 @@ impl Client {
 
     /// What this home's lock says of its Calcifer, starting nothing.
     pub(crate) fn lock_state(&self) -> Lock {
-        let path = self.0.home.calcifer_lock();
-        if !path.exists() {
-            return Lock::Free;
-        }
         let alive = |pid: u32| {
             process::Birth::of(pid).and_then(|birth| birth.state()).is_ok_and(|s| s != process::State::Gone)
         };
-        let lock = LockFile::new(&path);
-        let free = matches!(lock.try_lock(LockKind::Shared), Ok(Some(_)));
-        if free {
+        let lock = LockFile::new(self.0.home.calcifer_lock());
+        if matches!(lock.taken(), Ok(false)) {
             return Lock::Free;
         }
         match lock.holder().ok().flatten().map(|raw| serde_json::from_slice::<Holder>(&raw)) {
@@ -393,9 +388,11 @@ impl Client {
         }
     }
 
-    /// The answer of `operation` was read, so Calcifer keeps it no longer. Not told, it lets go of it in time.
+    /// The answer of `operation` was read, so the Calcifer that gave it keeps it no longer. It's told once, and none is started for it: one
+    /// that's gone keeps nothing, and one that wasn't told lets go of it in time.
     pub(crate) async fn vault_read(&self, operation: &str) {
-        let _ = self.send(Ask::Write, |c, base| c.delete(format!("{base}{operation}"))).await;
+        let Some(holder) = self.holder() else { return };
+        let _ = self.0.http.delete(format!("http://{}{operation}", holder.address)).bearer_auth(&holder.token).send().await;
     }
 
     async fn vault_reconnect(&self, reconnects: &mut Backoff, moved: bool, reason: &str, progress: &mut impl FnMut(VaultProgress<'_>)) -> Result<(), Error> {
@@ -952,11 +949,8 @@ impl Client {
         self.record().as_ref() == Some(holder) && !self.lock_free()
     }
 
-    /// Checks whether `calcifer.lock` is free using a shared lock probe so this never unlinks
-    /// `calcifer.lock.holder` or conflicts with other readers.
     fn lock_free(&self) -> bool {
-        let path = self.0.home.calcifer_lock();
-        !path.exists() || matches!(LockFile::new(path).try_lock(LockKind::Shared), Ok(Some(_)))
+        matches!(LockFile::new(self.0.home.calcifer_lock()).taken(), Ok(false))
     }
 
     /// Starts Calcifer and waits for its record or its refusal. Concurrent CLI startups serialize
