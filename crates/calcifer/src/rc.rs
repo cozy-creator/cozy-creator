@@ -900,7 +900,7 @@ mod tests {
         let (calcifer, machines, _rc_version) = test_machines(&root, "dev", true).await;
         let name = "pod-failopen";
         insert_rental(&machines, name, "rent-fail-1", &root);
-        machines.record_test_frame(name, ready_frame(&open(), "boot-1", "linux/x86_64"));
+        machines.record_test_frame(name, ready_frame("0.29.0", "boot-1", "linux/x86_64"));
 
         // First boot starts bootstrap update.
         let update = machines.current(name).await.unwrap().update().expect("boot-1 bootstrap");
@@ -918,7 +918,7 @@ mod tests {
             .unwrap();
         // Subsequent `current()` on the same `boot_id` must fail open (never deadlock), and has the run say why.
         let Before::AsItIs(said) = machines.current(name).await.unwrap() else { panic!("work goes to it without a word") };
-        assert!(said.starts_with(&format!("{name} runs Cozy {}, and this computer ", open())), "{said}");
+        assert!(said.starts_with(&format!("{name} runs Cozy 0.29.0, and this computer ")), "{said}");
         assert!(said.ends_with(&format!(": its update failed: simulated failure. If the run fails, update it with `cozy machine update {name}`.")), "{said}");
 
         // A job sent there says so in its own log, before the machine is dialed (nothing answers here).
@@ -953,8 +953,11 @@ mod tests {
         // Missing platform build in `Sums` fails open cleanly.
         let arm_name = "pod-arm";
         insert_rental(&machines, arm_name, "rent-arm-1", &root);
-        machines.record_test_frame(arm_name, ready_frame(&open(), "boot-1", "linux/aarch64"));
+        machines.record_test_frame(arm_name, ready_frame("0.29.0", "boot-1", "linux/aarch64"));
         assert!(matches!(machines.current(arm_name).await.unwrap(), Before::AsItIs(said) if said.contains("has no build for linux/aarch64")));
+        // On this computer's own minor there's nothing to say.
+        machines.record_test_frame(arm_name, ready_frame(&open(), "boot-2", "linux/aarch64"));
+        assert!(matches!(machines.current(arm_name).await.unwrap(), Before::Nothing));
 
         // Non-dev homes (`dev = false`) never bootstrap rentals onto the RC.
         let (stable_calcifer, stable_machines, _) = test_machines(&root, "stable", false).await;

@@ -2538,8 +2538,8 @@ impl Calcifer {
         let mut broken: Option<(Instant, u32)> = None;
         // The update it is held for, and whether its machine runs it, when the machine was last told someone waits on it (cl-1236).
         let mut kept_for: Option<(RunId, bool)> = None;
-        // Whether it has said that its machine is on an older cozy.
-        let mut said_older = false;
+        // What it last said about its machine being on another minor.
+        let mut said_older = String::new();
         loop {
             let run = match self.with_run_store(id.as_str(), |store| store.run(id.as_str())) {
                 Ok(Some(run)) => run,
@@ -2778,12 +2778,12 @@ impl Calcifer {
                 let current = machines.current(&name).await;
                 match current {
                     Ok(Before::Nothing) => {}
-                    Ok(Before::AsItIs(_)) if said_older => {}
+                    Ok(Before::AsItIs(said)) if said == said_older => {}
                     Ok(Before::AsItIs(said)) => {
-                        said_older = true;
                         if let Ok(noted) = self.with_run_store(id.as_str(), |store| store.note(id.as_str(), "warning", &said)) {
                             self.publish(id, noted);
                         }
+                        said_older = said;
                     }
                     Ok(Before::Update(update)) => {
                         let taken = update.status == RunStatus::InProgress && update.machine_state.as_deref() != Some("queued");

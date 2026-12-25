@@ -87,7 +87,7 @@ fn hub_update_components(
 pub(crate) enum Before {
     Nothing,
     Update(Run),
-    /// Nothing, though it's on an older cozy: what the run says about it.
+    /// Nothing, though it's on another minor: what the run says about it.
     AsItIs(String),
 }
 
@@ -102,6 +102,9 @@ impl Before {
     pub(crate) fn as_it_is(name: &str, version: &str, why: &str) -> Self {
         let own = this_release();
         tracing::warn!(machine = name, "work goes to it as it is, on cozy {version}: {why}");
+        if same_minor(version, own) {
+            return Self::Nothing;
+        }
         let why = why.trim_end_matches('.');
         Self::AsItIs(format!("{name} runs Cozy {version}, and this computer {own}: {why}. If the run fails, update it with `cozy machine update {name}`."))
     }
