@@ -1,10 +1,10 @@
-# Plan per-shot Character edits onto a Cozy `video_timeline`
+# Plan per-shot Character edits onto a Cozy `video_timeline` (`cl-1610`)
 
-This native Rust example turns one natural-language editing instruction (or explicit `--replace` assignments) into an editable Cozy `video_timeline` v1 draft with per-shot H3 prompts. It never submits H3 renders, modifies source footage, or changes Characters. You only need the existing Cozy CLI, Rust, FFmpeg, and FFprobe, plus one existing machine with Qwen4 (`_/qwen4/ask`) available.
+This native Rust example turns one natural-language editing instruction (or explicit `--replace` assignments) into an editable Cozy `video_timeline` v1 draft and canonical timestamped **MiniMax-H3 6-section prompts** using a **single batched Qwen4-35B-A3B multimodal call** (automatically chunking into bounded batches only when sampled stills exceed `--max-batch-stills`, default `18`). It never submits H3 renders, modifies source footage, or changes Characters.
 
-From the repository, build the example, then run it inside a scratch Cozy project so the Qwen4 calls and sampled frame uploads belong to that project.
+You only need the existing Cozy CLI, Rust, FFmpeg, and FFprobe, plus one existing machine with Qwen4 (`_/qwen4/ask`) available.
 
-## Natural-language brief mode
+## Natural-language brief mode (1 batched Qwen4 call)
 
 ```sh
 cargo build --locked -p shot-planner
@@ -22,24 +22,38 @@ cd /path/to/scratch-project
   --apply Video1 > plan.json
 ```
 
-Code parses and locks every `<Edit:VideoNode>`, `<Character>`, `<Character.Look>`, `<Face:Character>`, and `<Face:Character.Look>` tag before any model call, rejecting duplicate Characters, conflicting scopes/Looks, or invalid names. Qwen4 extracts structured `source_cue`, per-person `exceptions`, and optional `global_edit` via a strict JSON schema. Code validates distinct non-empty cues (flagging ambiguity for review instead of guessing).
+Code parses and locks every `<Edit:VideoNode>`, `<Character>`, `<Character.Look>`, `<Face:Character>`, and `<Face:Character.Look>` tag before any model call, stripping all `<...>` angle brackets before submitting to `_/qwen4/ask`. For clips up to 18 sampled stills (including single-shot 15 s = 7 stills and 3-shot 18 s = 15 stills), **one** multimodal Qwen4 call extracts `cast_mapping` and inspects every shot's scene, characters, untouched bystanders (`first_seen_s`), and chronological `MM:SS.mmm` beats.
 
-## Explicit `--replace` mode
+## Explicit `--replace` mode (`--mode edit` vs `--mode reference`)
 
 ```sh
-"$planner" /path/to/edit.mp4 --on my-gpu \
-  --replace 'man in the teal shirt=Jay' \
-  --replace 'woman in the silver jacket=Face:Eve.Winter' > plan.json
+# Alissonerdx plate-edit 6-section prompt (`<Edit:Video>`):
+"$planner" /path/to/studio_15s.mp4 --on my-gpu \
+  --mode edit \
+  --replace 'man in the plaid shirt=Eve' \
+  --character-desc 'Eve=Middle-aged woman with short, layered salt-and-pepper hair. She wears a dark green sweater.' \
+  > plan_edit.json
+
+# Akatz video-reference 6-section prompt (`<Video 1>`):
+"$planner" /path/to/studio_15s.mp4 --on my-gpu \
+  --mode reference \
+  --replace 'man in the plaid shirt=Eve' \
+  > plan_ref.json
 ```
 
-Add `--global-edit '...'` for a video-wide style/background/lighting edit that applies even to shots where named performers are absent. Add `--cuts-only` to inspect cut intervals and rational frame rate without submitting any Qwen4 calls.
+- `--mode <edit|reference>` (default: `edit`): selects Alissonerdx plate-edit (`<Edit:Video>` / guide plate) vs. Akatz video-reference (`<Video 1>`).
+- `--prompt-format <h3-six-section|concise>` (default: `h3-six-section`): chooses whether `video_timeline.generate[].prompt` receives the full canonical timestamped 6-section prompt or the concise `edit_instruction` summary. Every edited shot always outputs both `edit_instruction` and standalone `h3_prompt`.
+- `--ref-layout <sheets|portrait>` (default: `sheets`): cites Cozy face+body sheets (`<Picture 1>` + `<Picture 2>`) or a single reference portrait (`<Picture 1>`) in `h3_prompt`.
+- `--character-desc NAME[.Look]=DESCRIPTION`: optional override when running outside a Cozy project (inside a project, approved Character descriptions are fetched automatically from `cozy get`, while `Face:` swaps intentionally omit turnaround wardrobe descriptions).
+- `--global-edit '...'`: video-wide style/background/lighting edit that applies even to shots where named performers are absent.
+- `--cuts-only`: inspect cut intervals, timestamps, and rational frame rate without submitting any Qwen4 calls.
 
-## How `video_timeline` v1 mapping works
+## How `video_timeline` v1 & canonical H3 6-section assembly work
 
-- Code owns cuts, rational `fps`, exact half-open frame ranges `[first, end)`, and total frame count (up to 60 s, 3,600 frames, 12 shots). Shots up to 4 s sample 3 stills (15%, 50%, 85%); longer shots sample up to 5 evenly-spaced stills (10%, 30%, 50%, 70%, 90%).
-- **`replace`**: emits a `video_timeline.generate` span (`{ id, start, end, cut: true, prompt }`) with a self-contained H3 prompt containing only the visible actors' verified `<Character>` / `<Face:Character>` tags, scope rules, exceptions, global edit, and shot visual context.
-- **`keep_source`**: omitted from `video_timeline.generate`, leaving a gap over `source` so zero H3 work runs on untouched footage. Sampled absence is always marked provisional in `review_notes` so the editor can verify brief entrances before rendering.
-- **`review`**: emitted as an empty-prompt draft span (`shot-N-review`, `prompt: ""`) so it is visible on the timeline, passes `Timeline::validate()`, and is blocked by `Timeline::plan()` from silently skipping or executing until the editor edits or deletes it.
-- Mixed-scope shots (full + `Face:` in the same shot) keep both assignments intact and record an explicit review warning.
+- Code owns cuts, rational `fps`, exact half-open frame ranges `[first, end)`, timestamps (`MM:SS.mmm`), and total frame count (up to 60 s, 3,600 frames, 12 shots). Shots `<= 4 s` sample 3 stills (15%, 50%, 85%); `4–9 s` sample 5 stills (10%, 30%, 50%, 70%, 90%); `> 9 s` (e.g. single-pass 15 s) sample 7 stills starting at frame 0 (`0%, 17%, 34%, 50%, 67%, 84%, 97%`).
+- **`replace`**: emits a `video_timeline.generate` span (`{ id, start, end, cut: true, prompt }`), a concise `edit_instruction`, and a full canonical MiniMax-H3 6-section `h3_prompt` (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description` with chronological `MM:SS.mmm` beats, explicit `fully_preserved` untouched bystanders with late-entrance guards, and periodic identity/wardrobe re-anchoring, plus `overall_soundscape` and `non_diegetic_music`).
+- **`keep_source`**: omitted from `video_timeline.generate`, leaving a gap over `source` so zero H3 work runs on untouched footage. Sampled absence is always marked provisional in `review_notes`.
+- **`review`**: emitted as an empty-prompt draft span (`shot-N-review`, `prompt: ""`) so it is visible on the timeline, passes `Timeline::validate()`, and is blocked by `Timeline::plan()` until edited or deleted.
+- **Timing breakdown**: every JSON output records `timing.qwen4_calls`, `timing.qwen4_wall_ms`, `timing.qwen4_execution_ms`, `timing.ffmpeg_wall_ms`, `timing.total_wall_ms`, and per-batch counts.
 
-After inspecting or editing the draft in Canvas or with `cozy get <VideoNode>`, preview and render an approved span explicitly via `cozy plan <VideoNode>` and `cozy render <VideoNode> --video-span <span-id> --on <machine>`. Calcifer's current single-interval H3 executor renders one 5–15 s (120–360 frames) span at 24 fps at a time; multi-span drafts should be reviewed or isolated in Canvas/YAML before rendering.
+After reviewing the draft, preview and render an approved span explicitly via `cozy plan <VideoNode>` and `cozy render <VideoNode> --video-span <span-id> --on <machine>` (Calcifer automatically runs `--video-span` with `no_enhance = true` so the generated 6-section prompt is never double-rewritten).
