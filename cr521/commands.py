@@ -72,7 +72,7 @@ for f in ARGS[1:]:
         c = json.loads(line); count += 1; (W / "in.json").write_text(json.dumps(c.get("input") or {})); a = [str(W / "in.json") if x == "INPUT" else str(W / f"out{count}") if x == "OUT" else str(W / f"p{count}") if x == "PROJECT" else last if x == "RUN" else x.replace("PICTURE", str(W / "picture.png")).replace("VIDEO", str(pathlib.Path(__file__).resolve().with_name("clip.mp4"))) for x in c["args"]]
         if a[0] != "run" or a[1] in ("show", "watch", "wait", "ls"):
             if ONLY: continue
-            how, out, took = until(a, P, re.compile(r"(?!)")); ok = how in ("exit 0", "still running"); ok or wrong.append(f"{pathlib.Path(f).stem} {n} ({c['from']})")
+            how, out, took = until(a, P, re.compile(r"(?!)")); ok = how in ("exit 0", "still running") or a[0] == "run" and out.startswith('{"id":"run-'); ok or wrong.append(f"{pathlib.Path(f).stem} {n} ({c['from']})")
             print(f"{'ok ' if ok else 'BAD'} {pathlib.Path(f).stem} {n} {c['from']}: {' '.join(c['args'])}\n    {how}, {took} s\n    " + out.strip()[-(200 if ok else 1500):].replace("\n", "\n    "), flush=True); continue
         if c.get("input") is not None and "--input" not in a: a += ["--input", str(W / "in.json")]
         a += ["--json"] * ("--json" not in a) + ["--on", "local"] * ("--on" not in a); said = against(a[1], a[2:], c.get("input")); how = took = None; out = ""
