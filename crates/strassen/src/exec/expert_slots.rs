@@ -167,6 +167,9 @@ const SPARE_BYTES: u64 = 512 << 20;
 const SPARE_BYTES_WITH_ALL: u64 = 128 << 20;
 /// The most steps to stream before the experts are tried again: ten times what a try in vain costs.
 const MOST_STREAMED: u64 = 64;
+/// After so many steps with slots, each 1 to 5 ms longer than with all experts on the card, they have cost about what it
+/// takes the experts to come back and leave again. So it no longer counts what was kept before those steps.
+const STRETCH: u64 = 512;
 
 /// What expert slots were chosen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,8 +208,9 @@ pub(crate) struct ExpertFit {
     pub resident: bool,
     /// What the running chat kept when it was last looked at.
     state: u64,
-    /// The most it kept during this request, and during the last one that had a chat.
+    /// The most it kept during this stretch and the last one. One begins with each request, and after [`STRETCH`] steps.
     most: [u64; 2],
+    in_stretch: u64,
     /// What steps needed beyond all that is counted.
     uncounted: u64,
     /// The first layers whose experts RAM could be page-locked for, once it couldn't be for all that should have left.
@@ -272,8 +276,16 @@ impl ExpertFit {
         self.layers.iter().map(ExpertLayer::fewest).max().unwrap_or(0)
     }
 
+    pub(crate) fn step_ran(&mut self) {
+        (self.steps, self.in_stretch) = (self.steps + 1, self.in_stretch + 1);
+        if self.in_stretch == STRETCH {
+            (self.most, self.in_stretch) = ([self.state, self.most[0]], 0);
+        }
+    }
+
     /// A request begins.
     pub(crate) fn next_request(&mut self) {
+        self.in_stretch = 0;
         if self.most[0] > 0 {
             self.most = [0, self.most[0]];
         }
@@ -283,8 +295,8 @@ impl ExpertFit {
     /// because so much more is free than a choice leaves that the next one won't undo it. `state` is what the running chat
     /// keeps; `ram` finds page-locked memory for the experts of the layers it is given. True if they changed.
     ///
-    /// Experts come back only if the most that this request and the last one kept would fit as well, so not for one short
-    /// question between two long ones.
+    /// Experts come back only if the most that was kept in this stretch and the last one would fit as well, so not for one
+    /// short question between two long ones, unless its answer is long.
     pub(crate) fn choose(&mut self, limits: ExpertLimits, state: u64, ram: impl FnMut(&[ExpertLayer]) -> bool) -> bool {
         self.state = state;
         self.most[0] = self.most[0].max(state);
@@ -764,6 +776,19 @@ pub(crate) mod tests {
             assert_eq!(request(&mut fit, steps).len(), 1, "{steps:?}");
         }
         assert_eq!(request(&mut fit, &[1])[1..], [0], "a second short one: all come back at once");
+
+        // During a long answer they come back too, a stretch later if the long chat ended beside it.
+        for (tenths, quarters) in [(&[1][..], 4), (&[54, 1], 8)] {
+            request(&mut fit, &on);
+            request(&mut fit, tenths);
+            assert!(fit.slots.is_some());
+            let back = (1..=12).find(|_| {
+                (0..STRETCH / 4).for_each(|_| fit.step_ran());
+                fit.choose(card, GIB / 10, ram_for(40));
+                fit.slots.is_none()
+            });
+            assert_eq!(back, Some(quarters), "{tenths:?}");
+        }
     }
 
     /// Fails if a passing shortage costs experts, or the draft head, for as long as the model is loaded.

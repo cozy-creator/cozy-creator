@@ -2077,7 +2077,7 @@ impl AuthorSession {
     /// The last step was one of a language model's.
     pub(super) fn note_lm_step(&mut self) {
         self.largest_lm_step_bytes = self.largest_lm_step_bytes.max(self.last_step_bytes);
-        self.expert_fit.steps += 1;
+        self.expert_fit.step_ran();
     }
 
     /// Refuses a step by `plan` if weights would have to leave the device for it, or for the language
@@ -2122,7 +2122,7 @@ impl AuthorSession {
             self.backend.try_replay_warm_decode_graph(fingerprint, host_inputs, direct_handles)?;
         if out.is_some() {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
-            self.expert_fit.steps += 1;
+            self.expert_fit.step_ran();
         }
         Ok(out)
     }
