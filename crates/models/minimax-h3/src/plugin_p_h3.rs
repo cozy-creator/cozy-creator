@@ -40,8 +40,8 @@ use crate::p_h3_image::{
     PH3_IMAGE_TEXT_LAYERS, PH3_IMAGE_UPSCALE_PROMPT, PH3_IMAGE_VISION_PIXELS,
     PH3_TEXT_CONNECTOR_SLOT, PH3ImageConfig, TextConnector, TextConnectorConfig,
     build_ph3_image_packed_layout, draw_ph3_image_rng, encode_ph3_picture_rgb8,
-    looks_like_ph3_text_connector_component, ph3_image_sigmas_f32, ph3_image_timesteps,
-    ph3_upscale_first_step, ph3_upscale_noise_start, size_at_area, size_in_range,
+    ph3_image_sigmas_f32, ph3_image_timesteps, ph3_upscale_first_step, ph3_upscale_noise_start,
+    size_at_area, size_in_range,
 };
 use crate::plugin_image_shared::{
     H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageResumeExpect, H3ImageResumeMeta,
@@ -259,21 +259,34 @@ pub fn resolve_p_h3_image_components_from_weights(
     let primary_ck = weights
         .checkpoint("transformer")
         .ok_or_else(|| Error::Weights("p-h3-image missing primary `transformer` checkpoint".into()))?;
-    let find_tc = |ck: &Arc<Checkpoint>| {
-        ck.header()
-            .component("text_connector")
-            .filter(|c| looks_like_ph3_text_connector_component(c))
-            .or_else(|| ck.header().components().iter().find(|c| looks_like_ph3_text_connector_component(c)))
-            .map(|c| c.name.clone())
+    if !primary_ck.header().is_v2() {
+        return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+    }
+    let find_tc = |ck: &Arc<Checkpoint>| -> strassen::Result<Option<String>> {
+        if !ck.header().is_v2() {
+            return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+        }
+        Ok(ck
+            .header()
+            .components()
+            .iter()
+            .find(|c| {
+                ck.header().component_arch(&c.name)
+                    == Some(tensorfs::format::COZY_ARCH_P_H3_TEXT_CONNECTOR)
+            })
+            .map(|c| c.name.clone()))
     };
     let (conn_ck, conn_name) = if let Some(tck) = weights.checkpoint("text_connector") {
-        (Arc::clone(tck), find_tc(tck).ok_or_else(|| Error::Config("invalid text_connector component".into()))?)
-    } else if let Some(name) = find_tc(primary_ck) {
+        (Arc::clone(tck), find_tc(tck)?.ok_or_else(|| Error::Config("invalid text_connector component".into()))?)
+    } else if let Some(name) = find_tc(primary_ck)? {
         (Arc::clone(primary_ck), name)
     } else {
         return Err(Error::Config("p-h3-image missing required `text_connector` component".into()));
     };
     let (vae_ck, vae_comp) = if let Some(vck) = weights.checkpoint("vae") {
+        if !vck.header().is_v2() {
+            return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+        }
         (Arc::clone(vck), if vck.header().component("vae").is_some() { "vae" } else { "video_vae" })
     } else if primary_ck.header().component("vae").is_some() {
         (Arc::clone(primary_ck), "vae")
@@ -750,12 +763,12 @@ fn mount_ph3_vae_and_meta(
     let primary_ck = weights.require_checkpoint("transformer")?;
     let (conn_ck, conn_name, vae_ck, vae_comp_name) = resolve_p_h3_image_components_from_weights(weights)?;
     let dit_comp = primary_ck.component("transformer").map_err(|e| ModelError::Weights(e.to_string()))?;
-    let mut dit_cfg = MinimaxH3Config::from_component(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let mut dit_cfg = MinimaxH3Config::from_config(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let vae_comp = vae_ck.component(vae_comp_name).map_err(|e| ModelError::Weights(e.to_string()))?;
-    let dec_cfg = H3ViTDecoderConfig::from_component(vae_comp, H3DecoderMode::PH3Image3d)
+    let dec_cfg = H3ViTDecoderConfig::from_config(vae_comp, H3DecoderMode::PH3Image3d)
         .map_err(|e| ModelError::InvalidInput(format!("p-h3-image VAE config: {e}")))?;
     let conn_comp = conn_ck.component(&conn_name).map_err(|e| ModelError::Weights(e.to_string()))?;
-    let _ = TextConnectorConfig::from_component(conn_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let _ = TextConnectorConfig::from_config(conn_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
     let (dit_lane, static_adaln_source, outlier_key_blocks, block_norm_weights) =
         mount_h3_image_dit_trunk(store, primary_ck, &mut dit_cfg, None)?;
@@ -834,7 +847,7 @@ pub fn p_h3_image_package() -> TypedEntrypointPackage {
             Arc::new(|engine, store, w, _slot_cfgs, resources| {
                 mount_ph3_vae_and_meta(engine, store, w, resources)
             }),
-            MinimaxH3Config::from_component,
+            MinimaxH3Config::from_config,
             None,
             None,
             false,

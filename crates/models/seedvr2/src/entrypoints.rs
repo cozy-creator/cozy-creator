@@ -27,13 +27,15 @@ use strassen_model::{
     WarmSessionKeySpec, WeightSlots, align_checkpoint_tensors_on_store, decode_staged_video_rgb8,
     emit_mp4_video, resolve_work_dir,
 };
-use tensorfs::format::Dtype as CozyDtype;
+use tensorfs::format::{
+    COZY_ARCH_SEEDVR2_CONDITIONING, COZY_ARCH_SEEDVR2_DIT, COZY_ARCH_SEEDVR2_VAE,
+    Dtype as CozyDtype, V2_REQUIRED_ERROR,
+};
 use tensorfs::store::Checkpoint;
 
 use crate::config::{
     CONDITIONING_COMPONENT_NAME, DIT_COMPONENT_NAME, SeedVr2Config, SeedVr2DitConfig,
-    SeedVr2VaeConfig, VAE_COMPONENT_NAME, looks_like_seedvr2_conditioning_component,
-    looks_like_seedvr2_dit_component, looks_like_seedvr2_vae_component,
+    SeedVr2VaeConfig, VAE_COMPONENT_NAME,
 };
 use crate::dit::dit_precompute_static;
 use crate::pipeline::{RestoreOptions, restore_window, upscale_video_frames};
@@ -243,39 +245,43 @@ async fn upscale_image(req: &mut Request<'_>, _input: UpscaleImageInput) -> Auth
 // Pure-Rust Weight Mounting, Synthetic Weights & Declarative Package
 // ============================================================================
 
-fn find_component(
+fn find_v2_component_by_arch(
     primary: &Arc<Checkpoint>,
     preferred_slot: Option<&Arc<Checkpoint>>,
     all: &[Arc<Checkpoint>],
     preferred_name: &str,
-    pred: fn(&tensorfs::format::Component) -> bool,
-) -> Option<(Arc<Checkpoint>, String)> {
-    let check = |ck: &Arc<Checkpoint>| -> Option<String> {
-        if let Some(c) = ck.header().component(preferred_name)
-            && pred(c)
-        {
-            return Some(c.name.clone());
+    expected_arch: &str,
+) -> ModelResult<Option<(Arc<Checkpoint>, String)>> {
+    let check = |ck: &Arc<Checkpoint>| -> ModelResult<Option<String>> {
+        if !ck.header().is_v2() {
+            return Err(ModelError::Weights(V2_REQUIRED_ERROR.into()));
         }
-        ck.header()
+        if let Some(c) = ck.header().component(preferred_name)
+            && ck.header().component_arch(&c.name) == Some(expected_arch)
+        {
+            return Ok(Some(c.name.clone()));
+        }
+        Ok(ck
+            .header()
             .components()
             .iter()
-            .find(|c| pred(c))
-            .map(|c| c.name.clone())
+            .find(|c| ck.header().component_arch(&c.name) == Some(expected_arch))
+            .map(|c| c.name.clone()))
     };
     if let Some(ck) = preferred_slot
-        && let Some(n) = check(ck)
+        && let Some(n) = check(ck)?
     {
-        return Some((Arc::clone(ck), n));
+        return Ok(Some((Arc::clone(ck), n)));
     }
-    if let Some(n) = check(primary) {
-        return Some((Arc::clone(primary), n));
+    if let Some(n) = check(primary)? {
+        return Ok(Some((Arc::clone(primary), n)));
     }
     for ck in all {
-        if let Some(n) = check(ck) {
-            return Some((Arc::clone(ck), n));
+        if let Some(n) = check(ck)? {
+            return Ok(Some((Arc::clone(ck), n)));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Mount `dit` (`F16`/`F32` -> `BF16`, preserving `int8.convrot` quantized weights untouched),
@@ -293,30 +299,42 @@ pub fn mount_seedvr2_checkpoints(
         .ok_or_else(|| ModelError::Weights("seedvr2 requires a bound `model` checkpoint".into()))?;
     let all = slots.all_checkpoints();
 
-    let (dit_ck, dit_name) = find_component(
+    let (dit_ck, dit_name) = find_v2_component_by_arch(
         primary,
         slots.checkpoint(DIT_COMPONENT_NAME),
         &all,
         DIT_COMPONENT_NAME,
-        looks_like_seedvr2_dit_component,
-    )
-    .ok_or_else(|| ModelError::Weights("seedvr2 checkpoint missing `dit` (NaDiT) component".into()))?;
-    let (vae_ck, vae_name) = find_component(
+        COZY_ARCH_SEEDVR2_DIT,
+    )?
+    .ok_or_else(|| {
+        ModelError::Weights(format!(
+            "seedvr2 checkpoint missing `{COZY_ARCH_SEEDVR2_DIT}` component"
+        ))
+    })?;
+    let (vae_ck, vae_name) = find_v2_component_by_arch(
         primary,
         slots.checkpoint(VAE_COMPONENT_NAME),
         &all,
         VAE_COMPONENT_NAME,
-        looks_like_seedvr2_vae_component,
-    )
-    .ok_or_else(|| ModelError::Weights("seedvr2 checkpoint missing `vae` component".into()))?;
-    let (cond_ck, cond_name) = find_component(
+        COZY_ARCH_SEEDVR2_VAE,
+    )?
+    .ok_or_else(|| {
+        ModelError::Weights(format!(
+            "seedvr2 checkpoint missing `{COZY_ARCH_SEEDVR2_VAE}` component"
+        ))
+    })?;
+    let (cond_ck, cond_name) = find_v2_component_by_arch(
         primary,
         slots.checkpoint(CONDITIONING_COMPONENT_NAME),
         &all,
         CONDITIONING_COMPONENT_NAME,
-        looks_like_seedvr2_conditioning_component,
-    )
-    .ok_or_else(|| ModelError::Weights("seedvr2 checkpoint missing `conditioning` component".into()))?;
+        COZY_ARCH_SEEDVR2_CONDITIONING,
+    )?
+    .ok_or_else(|| {
+        ModelError::Weights(format!(
+            "seedvr2 checkpoint missing `{COZY_ARCH_SEEDVR2_CONDITIONING}` component"
+        ))
+    })?;
 
     let dit_comp = dit_ck
         .component(&dit_name)
@@ -324,12 +342,9 @@ pub fn mount_seedvr2_checkpoints(
     let vae_comp = vae_ck
         .component(&vae_name)
         .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let cond_comp = cond_ck
-        .component(&cond_name)
-        .map_err(|e| ModelError::Weights(e.to_string()))?;
 
-    let dit_cfg = SeedVr2DitConfig::from_component(dit_comp, Some(cond_comp))?;
-    let vae_cfg = SeedVr2VaeConfig::from_component(vae_comp)?;
+    let dit_cfg = SeedVr2DitConfig::from_config(dit_comp)?;
+    let vae_cfg = SeedVr2VaeConfig::from_config(vae_comp)?;
     let cfg = SeedVr2Config {
         dit: dit_cfg,
         vae: vae_cfg,
@@ -501,32 +516,32 @@ fn seedvr2_mount_plan(weights: &WeightSlots) -> ModelResult<EntrypointMountPlan>
         .or_else(|| weights.checkpoint("primary"))
         .ok_or_else(|| ModelError::Weights("seedvr2 requires a bound `model` checkpoint".into()))?;
     let all = weights.all_checkpoints();
-    let dit_sha = find_component(
+    let dit_sha = find_v2_component_by_arch(
         primary,
         weights.checkpoint(DIT_COMPONENT_NAME),
         &all,
         DIT_COMPONENT_NAME,
-        looks_like_seedvr2_dit_component,
-    )
+        COZY_ARCH_SEEDVR2_DIT,
+    )?
     .map(|(ck, _)| ck.id().sha256.clone())
     .unwrap_or_else(|| primary.id().sha256.clone());
     let mut warm_key = WarmSessionKeySpec::new().with_primary_sha(dit_sha);
-    if let Some((vae_ck, vae_name)) = find_component(
+    if let Some((vae_ck, vae_name)) = find_v2_component_by_arch(
         primary,
         weights.checkpoint(VAE_COMPONENT_NAME),
         &all,
         VAE_COMPONENT_NAME,
-        looks_like_seedvr2_vae_component,
-    ) {
+        COZY_ARCH_SEEDVR2_VAE,
+    )? {
         warm_key = warm_key.with_vae_tag(format!("{}:{vae_name}", vae_ck.id().sha256));
     }
-    if let Some((cond_ck, cond_name)) = find_component(
+    if let Some((cond_ck, cond_name)) = find_v2_component_by_arch(
         primary,
         weights.checkpoint(CONDITIONING_COMPONENT_NAME),
         &all,
         CONDITIONING_COMPONENT_NAME,
-        looks_like_seedvr2_conditioning_component,
-    ) {
+        COZY_ARCH_SEEDVR2_CONDITIONING,
+    )? {
         warm_key = warm_key.with_flag(
             CONDITIONING_COMPONENT_NAME,
             format!("{}:{cond_name}", cond_ck.id().sha256),

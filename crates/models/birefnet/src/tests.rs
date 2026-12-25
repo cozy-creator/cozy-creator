@@ -22,7 +22,6 @@ use strassen_model::{HostAuthorSession, PrepareMeta, WeightSlots};
 
 use crate::config::{
     BiRefNetConfig, DecChannelsInter, DecoderAttention, MulScaleInput, SqueezeBlock,
-    infer_birefnet_config_from_component, looks_like_birefnet_component,
 };
 use crate::entrypoints::{
     BiRefNetResolvedRequest, REMOVE_BACKGROUND, REMOVE_BACKGROUND_REGISTRATION, package,
@@ -711,7 +710,7 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
         let len = raw.len() as u64;
         chunk_bytes.extend_from_slice(&raw);
         tensors.push(tensorfs::format::Tensor {
-            key: format!("model.{key}"),
+            key: key.clone(),
             dtype: tensorfs::format::Dtype::F32,
             shape: shape.iter().map(|&d| d as u64).collect(),
             body: tensorfs::format::Body::Data(tensorfs::format::Location {
@@ -732,7 +731,7 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
         let len = raw.len() as u64;
         chunk_bytes.extend_from_slice(&raw);
         tensors.push(tensorfs::format::Tensor {
-            key: "model.decoder.conv_ms_spvn_4.bias".into(),
+            key: "decoder.conv_ms_spvn_4.bias".into(),
             dtype: tensorfs::format::Dtype::F32,
             shape: vec![4],
             body: tensorfs::format::Body::Data(tensorfs::format::Location {
@@ -747,18 +746,49 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
         chunk_bytes.resize(chunk_bytes.len() + (align - rem), 0);
     }
     let chunk_ref = tensorfs::format::ObjectRef::of(&chunk_bytes);
+    let comp_cfg = serde_json::to_value(&cfg)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    let n_tensors = tensors.len();
     let comp = tensorfs::format::Component {
         name: "model".into(),
         class: tensorfs::format::ClassRef::new("cozy", "0.30.0", "BiRefNet"),
-        config: tensorfs::format::Config::new(),
+        config: comp_cfg,
         tensors,
         assets: BTreeMap::new(),
         config_file: None,
     };
-    let header = tensorfs::format::Header::new(
+    let v1_header = tensorfs::format::Header::new(
+        vec![chunk_ref.clone()],
+        None,
+        vec![comp.clone()],
+        tensorfs::format::Metadata::new(),
+    )
+    .unwrap();
+    let v1_err = BiRefNetConfig::from_v2_header(&v1_header, "model").unwrap_err();
+    assert!(
+        v1_err
+            .to_string()
+            .contains(tensorfs::format::V2_REQUIRED_ERROR),
+        "expected v2 required error, got: {v1_err}"
+    );
+    let header = tensorfs::format::Header::new_v2(
         vec![chunk_ref],
         None,
-        vec![comp],
+        vec![tensorfs::format::ComponentV2 {
+            component: comp,
+            arch: tensorfs::format::COZY_ARCH_BIREFNET.into(),
+            groups: BTreeMap::from([(
+                tensorfs::format::GROUP_PINNED_SHARED,
+                tensorfs::format::GroupMeta {
+                    kind: tensorfs::format::GroupKind::PinnedShared,
+                    aligned_bytes: chunk_bytes.len() as u64,
+                },
+            )]),
+            tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; n_tensors],
+        }],
         tensorfs::format::Metadata::new(),
     )
     .unwrap();
@@ -768,14 +798,11 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
     let tfs_store = tensorfs::store::Store::shared(tmp.path()).unwrap();
     let ckpt = Arc::new(tfs_store.view(&header_cbor, &[chunk_bytes]).unwrap());
 
-    let comp_ref = ckpt.header().component("model").unwrap();
-    assert!(looks_like_birefnet_component(comp_ref));
-    let (inferred_cfg, prefix) = infer_birefnet_config_from_component(comp_ref).unwrap();
-    assert_eq!(prefix, "model.");
-    assert_eq!(inferred_cfg.embed_dim, cfg.embed_dim);
-    assert_eq!(inferred_cfg.depths, cfg.depths);
-    assert_eq!(inferred_cfg.num_heads, cfg.num_heads);
-    assert_eq!(inferred_cfg.window_size, cfg.window_size);
+    let parsed_cfg = BiRefNetConfig::from_v2_header(ckpt.header(), "model").unwrap();
+    assert_eq!(parsed_cfg.embed_dim, cfg.embed_dim);
+    assert_eq!(parsed_cfg.depths, cfg.depths);
+    assert_eq!(parsed_cfg.num_heads, cfg.num_heads);
+    assert_eq!(parsed_cfg.window_size, cfg.window_size);
 
     let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
     mount_birefnet_checkpoint(
@@ -783,8 +810,8 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
         WeightSlot::DEFAULT,
         Arc::clone(&ckpt),
         "model",
-        &prefix,
-        &inferred_cfg,
+        "",
+        &parsed_cfg,
     )
     .expect("mount F32 BiRefNet checkpoint");
 

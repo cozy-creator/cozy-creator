@@ -224,7 +224,7 @@ impl<'a> Mms<'a> {
     }
 }
 
-/// Authoritative fit check validating a `cozytensors/1` [`Header`] against `contract` for `slot`.
+/// Authoritative fit check validating a `cozytensors/2` [`Header`] against `contract` for `slot`.
 pub fn check_header_fit(contract: &WeightContract, slot: &str, header: &Header) -> FitReport {
     let slot_ws: Vec<_> = contract.weights_for_slot(slot).collect();
     let mut mms = Mms(slot, Vec::new());

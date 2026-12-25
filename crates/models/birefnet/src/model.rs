@@ -475,7 +475,7 @@ pub fn birefnet_alpha_forward<'g>(
 // Declarative `CheckpointWeightStore` Mounting
 // ============================================================================
 
-/// Mount a TensorFS `cozytensors/1` BiRefNet checkpoint component into `store` under `slot`.
+/// Mount a TensorFS `cozytensors/2` BiRefNet checkpoint component into `store` under `slot`.
 pub fn mount_birefnet_checkpoint(
     store: &CheckpointWeightStore,
     slot: &str,
@@ -484,6 +484,11 @@ pub fn mount_birefnet_checkpoint(
     key_prefix: &str,
     cfg: &BiRefNetConfig,
 ) -> Result<()> {
+    if !checkpoint.header().is_v2() {
+        return Err(Error::Weights(
+            tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        ));
+    }
     let specs = cfg.weight_specs()?;
     strassen_model::mount_typed_checkpoint_component(
         store,
