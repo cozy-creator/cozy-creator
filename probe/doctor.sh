@@ -3,6 +3,7 @@
 set -euo pipefail
 R=https://github.com/cozy-creator/cozy-creator/releases/download
 w=$(mktemp -d); mkdir "$w/home"
+sudo mount -t tmpfs -o size=3400M,uid=$(id -u) tmpfs "$w/home"
 curl -fsSL -o "$w/old" "$R/rc-0.30.0/cozy-0.30.0-rc.284%2Bgc5cce22e-linux-x86_64"
 curl -fsSL -o "$w/pins.toml" "$R/kernel-blobs-f4d535c87a87/KERNEL-PINS-f4d535c87a87.toml"
 COZY_KERNEL_PINS_FILE="$w/pins.toml" cargo build --locked -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
@@ -15,6 +16,9 @@ echo "== the earlier build installs"; "$w/old" --version; doctor old
 S=$(dirname "$(find "$HOME/.cozy" -name libstrassen_kernels_sm89.so | head -1)"); echo "${S#"$w"}"; show
 echo "== its runtime becomes one of another digest"; printf x >> "$S/libcudart.so.13"; printf '%064d' 0 > "$S/.cuda-runtime.sha256"; show
 echo "== the earlier build again"; doctor old; show
-echo "== the newer build"; "$w/new" --version; doctor new; show
+echo "== the newer build, with too little room"; "$w/new" --version; df -h --output=size,avail "$HOME" | tail -1; doctor new; show
+echo "left behind: $(find "$HOME/.cozy/tmp" -type f 2>/dev/null | wc -l) files; $(du -sh "$S" | cut -f1) in the folder"
+sudo mount -o remount,size=8G "$HOME"
+echo "== the newer build"; doctor new; show
 echo "== the newer build again"; t=$(date +%s); doctor new; echo "$(($(date +%s) - t)) s"; show
 grep -A8 -E 'x86_64-unknown-linux-gnu' "$w/pins.toml" | grep -E "sm89|cuda-runtime|sha256" | head -40
