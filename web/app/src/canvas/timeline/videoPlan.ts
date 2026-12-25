@@ -22,6 +22,7 @@ export interface VideoPlan {
 export interface SourceTake {
   name: string
   takeId?: string
+  number?: number
   file: MainFile
 }
 
@@ -58,11 +59,19 @@ function frameRate(measured?: number | null) {
 export const digestOf = (file: MainFile) => "sha256:" + hexOf(file.sha256)
 export const rateOf = (plan: VideoPlan) => plan.fps.num / plan.fps.den
 
+/** Resolve a video source's frame count once, preferring the exact container frame count when available. */
+export function sourceFrames(take: SourceTake | undefined, seconds = 0): number {
+  const file = take?.file
+  if (file?.frames && Number.isInteger(file.frames) && file.frames > 0) return file.frames
+  const fps = frameRate(file?.fps)
+  return Math.max(1, Math.round(((file?.duration_ms ?? seconds * 1000) / 1000) * fps.num / fps.den))
+}
+
 /** The implied draft is never written merely because the user opened Timeline. */
 export function initialPlan(take: SourceTake | undefined, seconds: number): VideoPlan {
   const file = take?.file
   const fps = frameRate(file?.fps)
-  const frames = file?.frames || Math.max(1, Math.round(((file?.duration_ms ?? seconds * 1000) / 1000) * fps.num / fps.den))
+  const frames = sourceFrames(take, seconds)
   const source = file ? { at: 0, in: 0, out: frames, sha256: digestOf(file), take_id: take?.takeId } : undefined
   return { version: 1, fps, frames, source, generate: [] }
 }

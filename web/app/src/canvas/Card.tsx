@@ -5,7 +5,7 @@ import { AssetEdit, InFrame, TextAsset } from "./AssetEdit"
 import { CornerResize } from "./card/CornerResize"
 import { EditTargetBackdrop } from "./card/EditTargetBackdrop"
 import { FocusActions } from "./card/FocusActions"
-import { FocusControlsRow, FocusFooter, Status } from "./card/FocusFooter"
+import { FocusControlsRow, FocusFooter, hasStatusNotice, Status } from "./card/FocusFooter"
 import { TakesRail } from "./card/TakesRail"
 import {
   canCropOwnImage,
@@ -27,6 +27,7 @@ import { FocusFrame } from "./FocusFrame"
 import { FocusReferences } from "./FocusReferences"
 import { Media, Thumb } from "./Media"
 import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceColumn"
+import { SlowNotice } from "./RenderTime"
 import { LeadIn, VideoTransport } from "./Segments"
 import { bodyWidth, shownOf, valuesOf, widthFor } from "./shown"
 import { type NodeRecord, placingOf } from "./state"
@@ -259,6 +260,7 @@ const CardBody = memo(function CardBody({
   const tools = useSignal(store.tools)
   useSignal(store.names)
   const [cropping, setCropping] = useState(false)
+  const [sourcePreviewFor, setSourcePreviewFor] = useState<string | null>(null)
   const { drafts: cardDrafts, activeDraftId } = useDraftTakes(name)
 
   // Its first text has taken the keys.
@@ -323,7 +325,10 @@ const CardBody = memo(function CardBody({
     hasRefs: focusRefs.length > 0,
   })
 
-  const timeline = videoView(view, vm.plays)
+  const timelineKey = `${name}:${showing ?? ""}:${shownSha ?? ""}:${view.ui.timelineOpen ? 1 : 0}`
+  const inspectSource = sourcePreviewFor === timelineKey
+  const setInspectSource = (open: boolean) => setSourcePreviewFor(open ? timelineKey : null)
+  const timeline = videoView(view, vm.plays, inspectSource)
 
   const applyEditFrame = (frame: CropRect, srcW: number, srcH: number, targetVersion?: number) => {
     const nextFields = buildApplyEditFramePatch({
@@ -373,9 +378,10 @@ const CardBody = memo(function CardBody({
     clearEditFrame,
   }
 
+  const standaloneStatus = !vm.showUnder && !vm.isCropping && Boolean(view.asset) && hasStatusNotice(view, store.nameWillBe(name))
   const style: CSSProperties & Record<`--${string}`, string | number> = {
     width: "100%",
-    "--focus-footer-room": `${vm.footerRoom}px`,
+    "--focus-footer-room": `${vm.footerRoom || (standaloneStatus ? 220 : 0)}px`,
   }
 
   const chat = view.ui.here && view.asset && !placingOf(view) ? store.chatOf(name) : undefined
@@ -409,9 +415,20 @@ const CardBody = memo(function CardBody({
         />
       )}
       {(!timeline || timeline.invalid || timeline.direct) && renderCardSurface(vm.surface, surfaceCtx)}
-      {timeline ? <VideoTimeline view={view} mode={timeline} /> : <FocusControlsRow name={name} view={view} width={width} vm={vm} />}
+      {timeline ? (
+        <VideoTimeline view={view} mode={timeline} onInspectSource={setInspectSource} />
+      ) : (
+        <FocusControlsRow name={name} view={view} width={width} vm={vm} />
+      )}
       {vm.showTakesRail && <TakesRail view={view} name={name} width={width} />}
-      {!timeline && <FocusFooter name={name} view={view} vm={vm} />}
+      {timeline ? (
+        <div className="plan-status-area canvas-control">
+          <SlowNotice name={name} view={view} />
+          <Status view={view} name={name} />
+        </div>
+      ) : (
+        <FocusFooter name={name} view={view} vm={vm} />
+      )}
     </div>
   )
 })

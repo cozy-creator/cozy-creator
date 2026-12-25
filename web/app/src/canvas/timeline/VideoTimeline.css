@@ -21,6 +21,12 @@
   overflow-y: auto;
 }
 .focus-card.planning.has-refs > .video-plan { grid-column: 2; }
+.focus-card.planning > .plan-status-area {
+  grid-column: 1;
+  grid-row: 3;
+}
+.focus-card.planning.has-refs > .plan-status-area { grid-column: 2; }
+.focus-card.planning > .plan-status-area:empty { display: none; }
 .video-plan .tl-bar { flex-wrap: wrap; }
 .video-plan .tl-bar .tb { font-size: var(--body); padding: 2px 10px; min-height: 32px; }
 .video-plan .plan-status { color: var(--mute); font: 14px var(--mono); margin-right: 6px; }
@@ -125,8 +131,6 @@
 .plan-inputs select { max-width: 175px; }
 .plan-prompt { flex: 1 1 270px; min-width: 0; }
 .plan-prompt .mention-text { min-height: 52px; max-height: 16vh; overflow-y: auto; }
-.video-plan[data-expanded="false"] .plan-rows { --plan-row-h: 25px; }
-.video-plan[data-expanded="false"] .plan-span button { font-size: var(--small); padding-inline: 4px; }
 .plan-length {
   margin: 6px 12px;
   color: var(--select);

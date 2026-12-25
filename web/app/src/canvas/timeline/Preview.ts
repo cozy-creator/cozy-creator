@@ -272,6 +272,62 @@ export class Preview {
     this.ready.set(true)
   }
 
+  /** Freeze the current frame for "Remember this view (B)". Throws on gaps or while a seek is still pending. */
+  capture(): { png: Promise<Blob>; frame: number; aspect: number } {
+    const place = this.place()
+    if (!place || !place.clip.path || place.clip.missing) {
+      throw new Error("No frame to remember here.")
+    }
+    if (this.wanted !== null) {
+      throw new Error("Wait for the video frame to appear.")
+    }
+    const video = this.video
+    const liveVideo = Boolean(
+      video &&
+        this.live.get() &&
+        this.ready.get() &&
+        this.loaded === place.clip.path &&
+        !isStill(place.clip) &&
+        video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+        !video.seeking &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0,
+    )
+    const frozen = this.still
+    const hasStill = Boolean(
+      frozen &&
+        this.kept.get()?.path === place.clip.path &&
+        frozen.width > 0 &&
+        frozen.height > 0,
+    )
+    if (!liveVideo && !hasStill) {
+      throw new Error("Wait for the video frame to appear.")
+    }
+    const out = document.createElement("canvas")
+    if (liveVideo && video) {
+      out.width = video.videoWidth
+      out.height = video.videoHeight
+      const context = out.getContext("2d")
+      if (!context) throw new Error("Could not read the video frame.")
+      const picture = typeof VideoFrame === "function" ? new VideoFrame(video) : null
+      try {
+        context.drawImage(picture ?? video, 0, 0, out.width, out.height)
+      } finally {
+        picture?.close()
+      }
+    } else if (frozen) {
+      out.width = frozen.width
+      out.height = frozen.height
+      const context = out.getContext("2d")
+      if (!context) throw new Error("Could not read the video frame.")
+      context.drawImage(frozen, 0, 0, out.width, out.height)
+    }
+    const png = new Promise<Blob>((resolve, reject) => {
+      out.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("Could not encode the video frame."))), "image/png")
+    })
+    return { png, frame: this.frame.get(), aspect: out.width / out.height }
+  }
+
   private letGoSoon() {
     clearTimeout(this.letting)
     if (this.video) this.letting = setTimeout(this.stop, LET_GO_MS)
