@@ -940,8 +940,8 @@ fn it_stops_when_it_gets_nowhere() {
             assert_eq!(chat.does(if i == 0 { "Look" } else { "" }, &same).await[0].again, again);
         }
         let answer = id_of(3);
-        chat.till(|chat| !chat.turn(&answer).ended.is_empty()).await;
-        assert!(chat.work().is_empty() && !chat.went_on(&answer));
+        chat.till(|chat| !chat.turn(&answer).ended.is_empty() && chat.work().is_empty()).await;
+        assert!(!chat.went_on(&answer));
         assert_eq!(chat.says(json!({"say": "go_on", "answer": answer, "on": []})).await.0, 200);
         chat.till(|chat| chat.went_on(&answer)).await;
         assert_eq!(chat.says(json!({"say": "go_on", "answer": answer, "on": []})).await.0 / 100, 4);
