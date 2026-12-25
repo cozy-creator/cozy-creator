@@ -356,7 +356,7 @@ mod tests {
                     let _ = lock.taken();
                 }
             });
-            let refused = (0..20_000).filter(|_| lock.claim().unwrap().is_none()).count();
+            let refused = (0..20_000).filter(|_| !matches!(lock.claim(), Ok(Some(_)))).count();
             looking.store(false, Ordering::Relaxed);
             assert_eq!(refused, 0, "a claim took a look for a holder");
         });
