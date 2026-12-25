@@ -318,7 +318,7 @@ pub(crate) const UNREACHABLE: &str = "hub_unreachable";
 /// (`tensorfs::fetch::Backoff`): its cancel ends the wait, and the run watchs each attempt and why. Nothing has executed, so
 /// asking again re-executes nothing, and what an earlier ask resolved is held. A hint (no run to
 /// stop) is asked once.
-pub(crate) fn patiently<T>(job: &Job, mut prepare: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
+pub(crate) fn patiently<T>(engine: &crate::execution::Engine, job: &Job, mut prepare: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
     let Some(stop) = &job.stop else { return prepare() };
     let mut backoff = tensorfs::fetch::Backoff::call();
     loop {
@@ -330,7 +330,8 @@ pub(crate) fn patiently<T>(job: &Job, mut prepare: impl FnMut() -> Result<T, Fai
             let spent = backoff.spent(&format!("Couldn't connect ({why})"));
             return Err((UNREACHABLE, format!("{spent}. Nothing else is wrong with this run, so run it again once the connection is back.")));
         };
-        tracing::warn!(run = %job.caller, "{said}");
+        let run = job.caller.to_string();
+        tracing::warn!(%run, "can't connect, asked again in {:.0} s{}", wait.as_secs_f64(), crate::private_io::openly(engine, &run, format_args!(": {why}")));
         job.stage(said.clone());
         job.waiting(Some(said));
         if !stop.sleep(wait) {
@@ -415,8 +416,8 @@ impl Answer {
 }
 
 /// The lane held still runs without its Hub.
-fn stays(named: &Named, held: Answer, hardware: &Hardware, (code, why): Failure) -> Answer {
-    tracing::warn!("{} stays in {}, though {:?} bytes are free: {code}: {why}", named.model, held.lane, hardware.free_vram);
+fn stays(held: Answer, hardware: &Hardware, (code, _): Failure) -> Answer {
+    tracing::warn!(code, "a model stays in {}, though {:?} bytes are free", held.lane, hardware.free_vram);
     held
 }
 
@@ -477,7 +478,7 @@ impl Publisher {
             ..Default::default()
         };
         // A disk that can't hold it says what fills it and what would.
-        let mut prepared = patiently(&job, || self.work(service, actor, request, &job)).map_err(|(code, why)| match code {
+        let mut prepared = patiently(&service.engine, &job, || self.work(service, actor, request, &job)).map_err(|(code, why)| match code {
             "machine_disk_full" => (code, crate::reclaim::advised(&why, self.store.root(), 0)),
             _ => (code, why),
         })?;
@@ -942,7 +943,7 @@ impl Publisher {
                         *asked = Some((Instant::now(), answer.clone()));
                         answer
                     }
-                    (Err(failure), Some(answer)) => stays(&named, answer, hardware, failure),
+                    (Err(failure), Some(answer)) => stays(answer, hardware, failure),
                     (Err(failure), None) => return Err(failure),
                 },
             }
@@ -975,7 +976,7 @@ impl Publisher {
                     (Err((code, why)), Some(_)) if old => {
                         return Err((code, format!("This copy of {} is from before its conversion on the Hub, and the new one couldn't be fetched: {why}", named.model)));
                     }
-                    (Err(failure), Some((answer, _))) => stays(&named, answer, hardware, failure),
+                    (Err(failure), Some((answer, _))) => stays(answer, hardware, failure),
                     (Err(failure), None) => return Err(failure),
                 },
             }
@@ -1011,9 +1012,7 @@ impl Publisher {
                 let moved = j.named(&name)?.is_none_or(|(held, _)| held != kept);
                 j.bind_named(&name, &kept)?;
                 if moved {
-                    if crate::private_io::current().is_none() {
-                        tracing::info!(model = %named.model, release = %named.release, lane = %answer.lane, "a held model name resolves anew");
-                    }
+                    tracing::info!(lane = %answer.lane, "a held model name resolves anew");
                     j.move_catalog()?;
                 }
                 Ok(())
@@ -1031,12 +1030,8 @@ impl Publisher {
             let _clear = ClearRefreshing(refreshing, Some(done.clone()));
             crate::sealed_vault::within_optional_scope(vault_scope, || {
                 crate::private_io::within(private, || {
-                    if let Err(why) = read() {
-                        if crate::private_io::current().is_none() {
-                            tracing::info!(name = %done.2, "a held model name stands: reading it again failed: {why}");
-                        } else {
-                            tracing::info!("a held model name stands: reading it again failed");
-                        }
+                    if read().is_err() {
+                        tracing::info!("a held model name stands: reading it again failed");
                     }
                 })
             });
@@ -1072,8 +1067,7 @@ impl Publisher {
         if let Some(held) = held.as_ref().filter(|held| served(held)) {
             return Ok(Named { tree: held.tree.clone(), lane: held.lane.clone(), header: Some(held.header.clone()), ..named });
         }
-        tracing::info!(model = %named.model, checkpoint = %tree.id(), reader = reader.as_deref().unwrap_or("-"),
-            "a commit asked of the Hub as the request's own reader");
+        tracing::info!("a commit asked of the Hub as the request's own reader");
         let failed = |e: Refusal| private(source, &named, refused("model_resolution_failed", e.clone()), &e);
         let object = origin::object(&self.machine, source, &tree.sha256).map_err(failed)?;
         let mut held = match held {
@@ -1282,7 +1276,6 @@ impl Publisher {
                 Ok(held) => held,
                 Err(error) => {
                     tracing::warn!(
-                        package = %request.package,
                         error = crate::private_io::kind(&error),
                         "treating unreadable cached installation as cache miss"
                     );
@@ -1335,7 +1328,6 @@ impl Publisher {
             Ok(preparation) => preparation,
             Err(error) => {
                 tracing::warn!(
-                    package = %request.package,
                     preparation = %id,
                     error = crate::private_io::kind(&error),
                     "treating unreadable cached preparation as cache miss"
@@ -1349,7 +1341,6 @@ impl Publisher {
             Ok(plan) => plan,
             Err(error) => {
                 tracing::warn!(
-                    package = %request.package,
                     preparation = %id,
                     error = crate::private_io::kind(&error),
                     "treating unreadable cached model plan as cache miss"
@@ -1407,7 +1398,6 @@ impl Publisher {
                 Ok(held) => held,
                 Err(error) => {
                     tracing::warn!(
-                        package = %request.package,
                         error = crate::private_io::kind(&error),
                         "treating unreadable cached installation as cache miss"
                     );
@@ -1791,18 +1781,12 @@ impl Publisher {
         };
         match service.uninstall(actor, earlier) {
             Ok((gone, bytes, _)) if !gone.is_empty() => tracing::info!(
-                "package {} {}: replaced {} earlier installation(s), {} freed",
-                installed.package,
-                installed.release,
+                "a package's installation replaced {} earlier one(s), {} freed",
                 gone.len(),
                 crate::reclaim::size(bytes)
             ),
             Ok(_) => {}
-            Err(error) => tracing::warn!(
-                "package {} {}: its earlier installations stay: {error}",
-                installed.package,
-                installed.release
-            ),
+            Err(error) => tracing::warn!("a package's earlier installations stay: {}", crate::private_io::kind(&error)),
         }
         Ok(installed)
     }
@@ -2092,12 +2076,12 @@ impl Publisher {
             let named = self.resolve_by(service, source, named, &hardware, job.order, crate::ahead::hidden(job.caller.sent_as()), &ask)?;
             let granted_remote = granted_remote.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
             if crate::ahead::hidden(job.caller.sent_as()) {
-                tracing::info!("run {}: {path}: the Hub granted its reads in {} ms, resolved {} in {} ms", job.caller, granted.as_millis(), named.model, (began.elapsed() - granted).as_millis());
+                tracing::info!("run {}: the Hub granted a model's reads in {} ms, resolved it in {} ms", job.caller, granted.as_millis(), (began.elapsed() - granted).as_millis());
             }
             let warnings = named.reasons.iter().map(|why| format!("{}: {why}", named.model)).collect();
             if let Some(free) = free_vram {
-                let why = named.reasons.join("; ");
-                tracing::info!("run {}: {path}: {} runs in {} with {:.1} GB free. {why}", job.caller, named.model, named.lane, free as f64 / 1e9);
+                let of = crate::private_io::openly(&service.engine, &request.run, format_args!(". {path}: {}. {}", named.model, named.reasons.join("; ")));
+                tracing::info!("run {}: a model runs in {} with {:.1} GB free{of}", job.caller, named.lane, free as f64 / 1e9);
             }
             let grant = ModelGrant {
                 package: installation.package.clone(),
@@ -2123,7 +2107,7 @@ impl Publisher {
                 let began = std::time::Instant::now();
                 self.structure(request.hub("a Hub model")?, &named, granted, job)?;
                 if crate::ahead::hidden(job.caller.sent_as()) {
-                    tracing::info!("run {}: {}: its structure landed in {} ms", job.caller, grant.slot, began.elapsed().as_millis());
+                    tracing::info!("run {}: a model's structure landed in {} ms", job.caller, began.elapsed().as_millis());
                 }
             }
             let (header, read) = storage::structure(&self.store, &grant.manifest)
@@ -2188,7 +2172,8 @@ impl Publisher {
                 // (`patiently`), and a cancel ends the plan.
                 Err(failure) if may_stay_unbound(slot, &mains) && !matches!(failure.0, CANCELED | UNREACHABLE) => {
                     let (parameter, refusal) = unbound_slot(slot, &choices, failure);
-                    tracing::info!(slot = %parameter, code = %refusal.0, "an on-demand slot is unbound: {}", refusal.1);
+                    let why = crate::private_io::openly(&service.engine, &request.run, format_args!(": {parameter}: {}", refusal.1));
+                    tracing::info!(run = %job.caller, code = refusal.0, "an on-demand slot is unbound{why}");
                     granted.unbound.insert(parameter, refusal);
                 }
                 Err(failure) => return Err(failure),
@@ -2478,6 +2463,8 @@ fn make_source(
         .and_then(|spec| tensorfs_tools::import::remote::list(&spec, &access))
         .map_err(failed)?;
     let pinned = written.unwrap_or(&listed.pinned);
+    // A provider's source by its name; a file written here is a person's own, so its name stays out of the log.
+    let named = if written.is_some() { "a-written-file" } else { tensorfs::fetch::shown(source) };
     let tables = tensorfs_tools::import::tables_digest();
     let families = tensorfs_tools::family::families_digest();
     let identity = json!(["cozy.machine-source-model/1", tensorfs::format::HEADER_FORMAT_V2, pinned, converter, tables, families, choice.trained_on, choice.archs]);
@@ -2499,7 +2486,7 @@ fn make_source(
     };
     let held = crate::storage::local(store, &format!("local/{name}")).map_err(io_failure)?;
     if let Some(local) = held.filter(|local| store.holds(&local.header)) {
-        crate::storage::transport(store, "import", tensorfs::fetch::shown(source), &format!("header={} reused", local.header.id()));
+        crate::storage::transport(store, "import", named, &format!("header={} reused", local.header.id()));
         return Ok(made(local.header));
     }
     // What the import downloaded, for its transport line.
@@ -2525,7 +2512,9 @@ fn make_source(
     };
     let started = Instant::now();
     let (header, files) = tensorfs_tools::import::into_store(store, &request, Some(&name)).map_err(|e| {
-        crate::storage::transport(store, "import-failed", tensorfs::fetch::shown(source), &e.to_string());
+        // Of a written file only the code: the error's text calls it by its name.
+        let why = if named == source { e.to_string() } else { e.code.as_str().to_owned() };
+        crate::storage::transport(store, "import-failed", named, &why);
         match e.code {
             tensorfs::err::Code::ENCODING_CANT_RUN => cant_run(tensorfs::fetch::shown(source), &e.detail, &instead(None, "")),
             _ => failed(e),
@@ -2540,7 +2529,7 @@ fn make_source(
         downloaded.load(std::sync::atomic::Ordering::Relaxed),
         started.elapsed().as_secs_f64()
     );
-    crate::storage::transport(store, "import", tensorfs::fetch::shown(source), &detail);
+    crate::storage::transport(store, "import", named, &detail);
     crate::storage::set_local(store, &name, &header, &files, "").map_err(io_failure)?;
     Ok(made(header))
 }

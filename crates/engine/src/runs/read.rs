@@ -1093,7 +1093,6 @@ impl Runs {
                 Err(error) => {
                     tracing::warn!(
                         installation = %installed.alias,
-                        package = %installed.package,
                         %error,
                         "skipping environment with undecodable cached interface"
                     );
