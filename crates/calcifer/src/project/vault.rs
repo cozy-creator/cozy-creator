@@ -2072,10 +2072,12 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     // copy brought move out also where it can't open beside its original.
     if held(root).is_none() { retire_orphaned_views(root)?; }
     let _mounting = Mounting::of(root);
-    if let Some(known) = api.calcifer.maintenance_store().known_project(&keybag.info().project_id).map_err(|e| error("vault_journal", e))? {
-        if known.path != root && Keybag::load(&known.path.join(KEYBAG_FILE)).is_ok_and(|other| other.info().project_id == keybag.info().project_id) {
-            return Err(Error::new(Kind::Conflict, "vault_project_copy", "this encrypted project's original location still exists; move it away before restoring a copy"));
-        }
+    if let Some(other) = super::original(api.calcifer.maintenance_store(), &keybag.info().project_id, root) {
+        return Err(match encrypted(&other.path) {
+            true => Error::new(Kind::Conflict, "vault_project_copy", "this encrypted project's original location still exists; move it away before restoring a copy"),
+            false => Error::new(Kind::Conflict, "vault_project_copy", format!("{} is known by this project's id, so the project can't be opened beside it.", other.path.display()))
+                .remedy("Move that folder elsewhere, then unlock the project."),
+        });
     }
     if KEY_ROOTS.lock().expect("vault project roots").get(&keybag.info().project_id).is_some_and(|known| known != root && held(known).is_some()) {
         return Err(Error::new(Kind::Conflict, "vault_project_copy", "another location of this encrypted project is unlocked"));
@@ -3410,10 +3412,12 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         let busy = match held(root).filter(|_| !revoked).map(|_| transition(api, root, Closing::Stays, Instant::now() + LOCK_DRAIN)) {
             Some(Ok(transition)) => {
                 let id = project_id(root).ok_or_else(|| error("vault_identity", "the project has no verified identity"))?;
-                match api.projects.transition_store(api, &id, &transition) {
-                    Ok(store) => progress.admit_receipt(&store)?,
-                    Err(error) if stays_shut(api, root, &error) => {}
-                    Err(error) => return Err(error),
+                match api.projects.transition_store(api, &id, &transition).and_then(|store| progress.admit_receipt(&store)) {
+                    // This same lock has started already.
+                    Err(why) if why.kind == Kind::Conflict && why.code.starts_with("vault_operation_") => return Err(why),
+                    // It locks without its record too: whatever keeps that from being written, its files don't stay readable.
+                    Err(why) => tracing::warn!("{}: it locks without a record of this lock: {}", root.display(), why.message),
+                    Ok(()) => {}
                 }
                 None
             }
@@ -3472,7 +3476,12 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     progress.phase("preparing");
     let decrypting = ask.action == "decrypt";
     let failed = |error: Error| if decrypting { decrypt_failed(root, error) } else { error };
-    let made = change(api, root, ask, progress, &transition);
+    // Weak: a session that this replaces ends as it's replaced.
+    let open = held(root).filter(|session| !lapsed(&session.lock().expect("vault session"))).map(|session| Arc::downgrade(&session));
+    let made = change(api, root, ask, progress, &transition).map_err(|why| match held(root).map(|session| Arc::downgrade(&session)) {
+        Some(now) if ask.action == "unlock" && !open.is_some_and(|open| open.ptr_eq(&now)) => shut_again(api, root, &transition, why),
+        _ => why,
+    });
     if encrypted(root) { index_encrypted(api, root); }
     let mut changed = match made {
         // What it ended is still settling: the session is closing, and the sweeper locks it once it has.
@@ -3808,6 +3817,14 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         }
     }
     Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), unfinished, stale_copies })
+}
+
+/// After an unlock that failed for `why`: what it opened closes, its view gone and its keys with it. One that can't go yet stays closing.
+fn shut_again(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, mut why: Error) -> Error {
+    if let Err(left) = close(api, root, transition) && held(root).is_some() {
+        why.message = format!("{} The project isn't locked again yet: {}", why.message, left.message);
+    }
+    why
 }
 
 /// What holds an unlocked vault open: why, whether its end stirs the vault clock (one that doesn't is looked at again shortly), and how
