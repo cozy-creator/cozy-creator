@@ -518,6 +518,99 @@ async fn upgrade_replays_a_skipped_entry_and_republishes_falsely_acknowledged_he
     assert_eq!((steady.pulled_deltas, steady.pushed_deltas), (0, 0));
 }
 
+/// What this computer remembers of the copy, as an earlier build kept it: how many entries it had, and not which was the last.
+fn forget_the_entry(dir: &FsPath) {
+    db::update_sync_meta(&dir.join(db::DB), |raw| {
+        let mut meta: serde_json::Value = serde_json::from_str(raw.unwrap()).unwrap();
+        assert!(meta["peers"]["nas"].as_object_mut().unwrap().remove("last_envelope").is_some());
+        Ok(meta.to_string())
+    })
+    .unwrap();
+}
+
+/// The copy on the peer is lost, or an older one is put back, and then has as many entries again as this computer last saw. The same if that
+/// was before an update: nobody is told then, and the edits get there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_copy_gets_every_computers_edits() {
+    for (kept, a_first, updated) in [(0, false, false), (0, true, false), (1, false, false), (1, true, false), (0, false, true), (1, false, true)] {
+        let f = Fixture::new().await;
+        add_box(&f.a, "deleted", "A");
+        f.replicas().await;
+        add_box(&f.a, "two", "A");
+        // The older copy still has it, and so does the other computer.
+        edit(&f.a, |_, written| written.boxes.retain(|held| held.name != "deleted"));
+        assert!(!f.sync(&f.a).await.replaced);
+        let store = rusqlite::Connection::open(f.home.path().join("peer/var/lib/cozy/engine/vaults/vaults.sqlite3")).unwrap();
+        store.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        store.execute("DELETE FROM log_envelopes WHERE seq > ?1", [kept]).unwrap();
+        store.execute("UPDATE vaults SET next_seq = ?1 + 1", [kept]).unwrap();
+        if kept == 0 {
+            store.execute_batch("DELETE FROM active_keybags; DELETE FROM vaults").unwrap();
+        }
+        if updated {
+            [&f.a, &f.b].map(|dir| forget_the_entry(dir));
+        }
+        if a_first {
+            assert!(f.sync(&f.a).await.replaced);
+        }
+        assert_eq!(f.sync(&f.b).await.replaced, kept == 0 && !updated, "{kept}");
+        add_box(&f.b, "three", "B");
+        f.sync(&f.b).await;
+        if !a_first {
+            // New keys put nothing in place of what this computer hasn't read.
+            let next = f.created.keybag.new_generation(password()).unwrap();
+            let keys = Arc::new(SyncKeys::derive(&next.secret).unwrap());
+            let rotated = sync_project_dir(&f.a, keys, &next.keybag.to_bytes().unwrap(), "nas", &f.client).await;
+            assert_eq!(rotated.unwrap_err().code, "vault_rotation_pending");
+        }
+        assert_eq!(f.sync(&f.a).await.replaced, !a_first && !updated, "{kept}");
+        f.verify_edits().await;
+        for dir in [&f.a, &f.b] {
+            let steady = f.sync(dir).await;
+            assert_eq!((steady.pulled_deltas, steady.pushed_deltas, steady.replaced), (0, 0, false));
+        }
+    }
+}
+
+/// A take deleted for good, whose file older entries still name and another computer still has: it doesn't come back with a sync that reads
+/// the whole log, as each project's first one after an update does, nor with the other computer's next edit, nor in a clone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_deleted_for_good_does_not_come_back() {
+    let f = Fixture::new().await;
+    let [(_, used), (_, gone)] = [import(&f.a, MEDIA), import(&f.a, b"deleted for good")];
+    let file = |dir: &FsPath, hash: &str| dir.join(folder::FILES).join(format!("{}.png", folder::hex_of(hash)));
+    edit(&f.a, |lock, _| {
+        for hash in [&used, &gone] {
+            let path = format!("files/{}.png", folder::hex_of(hash));
+            lock.files.insert(hash.clone(), folder::File { path, ext: ".png".into(), row: true, ..Default::default() });
+        }
+        lock.asset_mut("one", "image").discard(2);
+    });
+    f.replicas().await;
+    edit(&f.a, |lock, _| {
+        lock.asset_mut("one", "image").clear_discarded(None);
+        lock.files.remove(&gone);
+    });
+    fs::remove_file(file(&f.a, &gone)).unwrap();
+    f.sync(&f.a).await;
+    forget_the_entry(&f.a);
+    // One still in use that is missing here does come.
+    fs::remove_file(file(&f.a, &used)).unwrap();
+    for edit_of_b in ["two", "three"] {
+        let synced = f.sync(&f.a).await;
+        assert!(synced.pulled_deltas > 0 && !synced.replaced, "{edit_of_b}");
+        assert_eq!([&used, &gone].map(|hash| file(&f.a, hash).exists()), [true, false], "{edit_of_b}");
+        let at = f.a.join(db::DB);
+        assert!(!db::load(&db::open(&at).unwrap(), &at).unwrap().lock.files.contains_key(&gone), "{edit_of_b}");
+        add_box(&f.b, edit_of_b, "B");
+        assert!(file(&f.b, &gone).exists());
+        f.sync(&f.b).await;
+    }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    assert_eq!([&used, &gone].map(|hash| file(&c, hash).exists()), [true, false]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotation_refuses_to_hide_a_concurrent_old_generation_edit() {
     let f = Fixture::new().await;
