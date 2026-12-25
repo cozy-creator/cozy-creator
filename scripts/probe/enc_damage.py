@@ -45,9 +45,11 @@ def back(): off(); load(GOOD); drop(); sh(f"rsync -a --inplace --delete --exclud
 def opened(tag):
     h.start(); o = p.unlock(); names, err = full(p); say(f"{tag}: unlock {o.code} {(o.err or o.out)[-500:].strip() if o.code else ''}, {names and len([n for n in names if n in saved])} of {len(saved)} edits, {err if names is None else ''} kept {left(p)}"); return names, err, o
 h.start(); p = started("mine", "damage"); saved = []
+# Another program that reads keeps the log from being copied and deleted as Cozy lets go of the project.
+reader = subprocess.Popen([sys.executable, "-c", "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1], isolation_level=None); c.execute('BEGIN'); c.execute('SELECT COUNT(*) FROM sqlite_master').fetchall(); print('reads', flush=True); time.sleep(1e6)", str(p.view() / "project.db")], stdout=subprocess.PIPE, text=True); say("a reader", reader.stdout.readline().strip())
 for n in range(40): c, said = note(p, f"n{n}", random.choice((50, 600, 3000, 9000))); c == 0 and saved.append(f"n{n}")
 v = p.view(); log = v / "project.db-wal"; about = log.stat(); own = (v / "project.db").stat(); w, db = raw(log), raw(v / "project.db"); page, all = frames(w); end = max(at + 24 + page for _, last, at in all if last); block = (end - 1) // B
-say(f"{len(saved)} edits; the log {about.st_size} bytes, its last save ends at {end}, in block {block}"); check("how often a torn save would be refused", True); say(how_often(db, w)); off(); sh(f"rsync -a --exclude=.vault-runtime {p.dir}/ {T / 'saved'}/")
+say(f"{len(saved)} edits; the log {about.st_size} bytes, its last save ends at {end}, in block {block}"); check("how often a torn save would be refused", True); say(how_often(db, w)); h.kill(); reader.kill(); reader.wait(); off(); sh(f"rsync -a --exclude=.vault-runtime {p.dir}/ {T / 'saved'}/")
 f = stored(p, about.st_size, about.st_mtime_ns); check("one encrypted file has the log's size and time", len(f) == 1, f); f = f[0]; main = stored(p, own.st_size, own.st_mtime_ns); check("and one the database's", len(main) == 1, main); main = main[0]; at = 16 + block * C
 def tear(block, begin=2000):
     with open(f, "r+b") as o: o.seek(16 + block * C + begin); o.write(bytes(C - begin)); o.flush(); os.fsync(o.fileno())
