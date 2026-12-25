@@ -226,15 +226,15 @@ async fn ran(api: &Arc<Api>, key: &str, ask: RunRequest) -> Result<Run, Error> {
 }
 
 /// `POST /v1/projects/{id}/openai/responses/compact`'s answer, or a `compaction_trigger`'s: what stands for all of `turns`, what the last run
-/// that summed it up used, and that run.
-pub(super) async fn window_of(api: &Arc<Api>, call: &Call, key: &str, system: &str, turns: &[Turn]) -> Result<(Window, Value, String), Refusal> {
+/// that summed it up used, and that run. No run: nothing is older than what stays.
+pub(super) async fn window_of(api: &Arc<Api>, call: &Call, key: &str, system: &str, turns: &[Turn]) -> Result<(Window, Value, Option<String>), Refusal> {
     if turns.is_empty() {
         return Err(super::invalid("input_empty", "There's nothing to sum up: the request has no messages."));
     }
     let (turns, usage, by) = match sum_up(api, call, key, turns, None, None).await.map_err(Refusal)? {
-        Some(Summed { turns, usage, by }) => (turns, usage, by),
+        Some(Summed { turns, usage, by }) => (turns, usage, Some(by)),
         // As short as it gets.
-        None => (turns.to_vec(), json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}), String::new()),
+        None => (turns.to_vec(), json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}), None),
     };
     Ok((Window::of(system, &turns), usage, by))
 }
