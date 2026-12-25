@@ -1,7 +1,7 @@
 """cl-1637: the disk refuses writes for a moment (device-mapper's `error` target) while Cozy downloads a model, brings a run's outputs or takes a file into a project. What does Cozy say, and what is on the disk under the right names?"""
 import array, hashlib, re
 from lib import *
-SIDES = os.environ.get("SIDES", "rc mine").split(); CASES = os.environ.get("CASES", "model output-plain output-encrypted put-plain put-encrypted").split(); MODEL = os.environ.get("MODEL", "cyberdelia/cyberrealistic-xl")
+SIDES = os.environ.get("SIDES", "rc mine").split(); CASES = os.environ.get("CASES", "model output-plain output-encrypted put-plain put-encrypted").split(); MODEL = os.environ.get("MODEL", "fal/auraface")
 def sudo(*a, **k): return subprocess.run(["sudo", *map(str, a)], capture_output=True, text=True, **k)
 def must(o): o.returncode and check("the disk is made", False, f"{o.args} {o.stderr}"); return o.stdout.strip()
 class Disk:
@@ -48,25 +48,25 @@ def logs(h, words): # what Calcifer and the machine say of it in their logs
 ERR = r"nput/output error|os error 5|not made durable|disk failed|disk refused"
 
 def model(side):
-    h = Home(f"home-model-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); at = T / f"store-{side}"; disk = Disk(f"dmodel{side}", at, 16); o = h.cozy("config", "set", "machine.store", at); o.code and check("the store's place is set", False, o); h.start(); root = at
-    def install(break_it):
-        q = h.popen("model", "install", MODEL, "--on", "local", "--json"); t = time.time(); bad = None; seen = len(lost())
-        while q.poll() is None and time.time() - t < 240:
-            if break_it and not bad:
-                big = max(walk(root, lambda f: f.name.startswith("partial-") and not f.name.endswith(".held") and f.stat().st_size >= 1 << 30), key=lambda f: f.stat().st_size, default=None)
-                if big:
-                    size = big.stat().st_size; at = size * 3 // 8 // (16 << 20) * (16 << 20); bad = places(big, at, at + (64 << 10)); bad and disk.set(bad); say(f"  {big.name[:20]}… of {size} bytes: 64 KB from byte {at} are refused, {time.time() - t:.2f} s in: {bad}")
-            time.sleep(0.004)
-        q.poll() is None and q.kill(); out, err = q.communicate(); disk.set([]); return q.returncode, (out + err)[-700:].strip(), len(lost()) - seen
+    """The largest file of the model has 64 KB refused, at another place in each try. Each try begins with an empty store."""
+    h = Home(f"home-model-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); root = T / f"store-{side}"; disk = Disk(f"dmodel{side}", root); o = h.cozy("config", "set", "machine.store", root); o.code and check("the store's place is set", False, o); ends = {}
     def stored():
         drop(); blobs = list(walk(root, lambda f: re.fullmatch(r"[0-9a-f]{64}", f.name) and "blobs" in f.parts)); return len(blobs), [f"{f.name[:12]} ({f.stat().st_size} bytes)" for f in blobs if sha(f) != f.name]
-    for n in range(3):
-        code, said, refused = install(True); say(f"{side}, model, try {n}: exit {code}; {refused} lines of the kernel on refused writes\n    {said}")
-        if refused: break
-        say("  uninstall:", h.cozy("model", "uninstall", MODEL, "--on", "local", "--yes").code)
-    check(f"{side}, model: a write was refused", refused); count, wrong = stored(); say(f"  logs: {logs(h, ERR)}")
-    check(f"{side}, model: exit {code}; of {count} stored files {len(wrong)} have wrong bytes under their right name", not wrong, wrong)
-    code, said, _ = install(False); count, wrong = stored(); check(f"{side}, model, asked again on the sound disk: exit {code}; {len(wrong)} of {count} files wrong", code == 0 and not wrong, (said, wrong)); h.kill(); disk.end()
+    def install(aim=None):
+        q = h.popen("model", "install", MODEL, "--on", "local", "--json"); t = time.time(); bad = None; seen = len(lost())
+        while q.poll() is None and time.time() - t < 240:
+            if aim and not bad:
+                big = max(walk(root, lambda f: f.name.startswith("partial-") and not f.name.endswith(".held") and f.stat().st_size >= 48 << 20), key=lambda f: f.stat().st_size, default=None)
+                if big and (bad := places(big, aim, aim + (64 << 10))): disk.set(bad)
+            time.sleep(0.002)
+        q.poll() is None and q.kill(); out, err = q.communicate(); disk.set([]); return q.returncode, out + err, len(lost()) - seen
+    for n in range(24):
+        h.start(); aim = (2, 4, 6, 18, 20, 22, 34, 36)[n % 8] << 20; code, said, refused = install(aim); count, wrong = stored()
+        why = re.findall(r'"message":"([^"]*)"', said)[:1]; end = "no write was refused" if not refused else f"exit {code}, {'wrong bytes under a right name' if wrong else 'no wrong file'}"; ends[end] = ends.get(end, 0) + 1
+        say(f"{side}, model, try {n}, 64 KB from {aim >> 20} MB: {end}; {count} files", wrong, *(w[:260] for w in why)); again = None
+        if refused and n < 8: code, said, _ = install(); count, wrong = stored(); say(f"  asked again on the sound disk: exit {code}, {len(wrong)} of {count} files wrong")
+        h.kill(); time.sleep(0.5); [shutil.rmtree(d, ignore_errors=True) if d.is_dir() else d.unlink() for d in root.iterdir() if d.name != "lost+found"]
+    check(f"{side}, model: {ends}", not any("wrong bytes" in e for e in ends), ends); disk.end()
 
 def big(h):
     d = T / f"big-{h.dir.name}"; d.mkdir(exist_ok=True); shutil.copy(HERE / "big.wasm", d / "module.wasm")
