@@ -107,8 +107,8 @@ the current native CRDT document; physical `.history.json` files are never impor
 ## Keys
 
 `keyed::answered`, cl-812's layer, is around every write. A project write under an `Idempotency-Key` writes its key row in its act's
-transaction: the effect and "done" commit together. The answer is kept on that row just after the response is built. The same key and
-ask again is answered what it was (`Idempotent-Replayed: true`); one still going is waited for; another ask is `409
+transaction: the effect and "done" commit together. An answer the act itself says is kept in it, any other on that row just after
+the response is built. `PATCH /view` keeps neither: where the canvas stands can be said twice. The same key and ask again is answered what it was (`Idempotent-Replayed: true`); one still going is waited for; another ask is `409
 idempotency_conflict`. A row with no answer (Calcifer died between commit and keeping it) answers `200 {}` replayed: done once, its
 words lost. `POST /v1/projects`, before there's a project, keeps its answer in `state.db` (cl-812). The page's key is its outbox action's
 id and the ask's hash; the CLI's one per call. The render's own `.keys.json`, `walk.asked` and in-memory maps go.

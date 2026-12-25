@@ -3838,7 +3838,8 @@ mod audit_tests {
         Folder::at(dir)
     }
 
-    /// Another connection's write beside the document (its log folded in, a key kept) leaves the decoded one held; one of the document doesn't.
+    /// Another connection's write beside the document (its log folded in, a key kept) leaves the decoded one held; one of the document
+    /// doesn't, and nor does a lock.
     #[test]
     fn a_reread_decodes_the_document_again_only_when_it_moved() {
         let dir = tempfile::tempdir().unwrap();
@@ -3851,6 +3852,11 @@ mod audit_tests {
         assert!(Arc::ptr_eq(&folder.loaded().unwrap(), &doc));
         db::set_identity(&mut other, &folder.db(), "audit-test-id", "Renamed", None).unwrap();
         assert_eq!(folder.loaded().unwrap().identity().unwrap().1, "Renamed");
+        drop(other);
+        // A lock closes it, and nothing of the document stays, nor comes back with the next read.
+        folder.close_connections(true, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+        assert!(folder.shared.held.lock().is_none());
+        assert!(folder.held().unwrap().as_ref().unwrap().stored.crdt.is_none());
     }
 
     #[test]
