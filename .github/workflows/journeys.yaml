@@ -37,6 +37,10 @@ on:
         description: "JSON list of commands, each on its own runner"
         type: string
         default: "[]"
+      os:
+        description: "What the check job runs on"
+        type: string
+        default: ubuntu-24.04
 permissions:
   contents: read
   actions: read
@@ -47,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         command: ${{ fromJSON(inputs.commands) }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
