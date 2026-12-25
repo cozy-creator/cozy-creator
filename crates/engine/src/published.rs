@@ -2064,7 +2064,7 @@ impl Publisher {
             let why = format!("{param} is not needed by this request");
             granted.unbound.insert(param, (ON_DEMAND_UNNEEDED_CODE.to_owned(), why));
         }
-        let main = main_model(&slots);
+        let mains = main_models(&slots);
         // One slot's grant, its Hub checkpoint, its warnings, and optional free VRAM ceiling.
         let pick = |slot: &Value| -> Result<(ModelGrant, Option<(Named, Option<origin::Remote>)>, Vec<String>, Option<u64>), Failure> {
             let path = slot.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -2095,7 +2095,7 @@ impl Publisher {
             }
             let mut named = choose(choice, &path)?;
             // The run's lane is its main model's; another slot's is its choice's or its own.
-            if Some(slot) == main && !request.lane.is_empty() {
+            if !request.lane.is_empty() && mains.contains(&slot) {
                 named.lane = request.lane.clone();
             }
             // A class that takes no encoded leaves, or raw weights read as data, takes plain lanes only; a lane fits on the
@@ -2246,7 +2246,7 @@ pub(crate) fn left_unneeded(unbound: &BTreeMap<String, (String, String)>) -> BTr
 }
 
 /// The slots a call binds, in order. An unneeded slot constructed up front gives its place to the needed sibling
-/// that shares its model: `--lane` and the plan's precision go by the first slot (`main_model`, `Plan::bits`).
+/// that shares its model: `--lane` and the plan's precision go by the first slot (`main_models`, `Plan::bits`).
 pub(crate) fn bound_slots(slots: &[Value], unneeded: &BTreeSet<String>) -> Vec<Value> {
     let needed = |slot: &Value| api::interface::slot_param(slot).is_none_or(|param| !unneeded.contains(param));
     let mut bound: Vec<Value> = vec![];
@@ -2311,11 +2311,11 @@ fn forward(source: &hub::Source, named: Named) -> (Named, Option<String>) {
     }
 }
 
-/// A function's main model, the one a run's `--lane` names (owner, 10-22): its first slot
-/// constructed up front, neither raw weights nor on demand. Its LoRAs and auxiliary models take
-/// their own choice's lane, else the Hub's pick.
-fn main_model(slots: &[Value]) -> Option<&Value> {
-    slots.iter().find(|slot| crate::gpu_service::constructed(slot) && slot["on_demand"] != true)
+/// A call's main model, the one a run's `--lane` names (owner, 10-22), of the slots it binds. Its LoRAs and auxiliary models
+/// take their own choice's lane, else the Hub's pick.
+fn main_models(slots: &[Value]) -> Vec<&Value> {
+    let built = slots.iter().filter(|slot| crate::gpu_service::constructed(slot));
+    api::choices::main_slots(built.map(|slot| (slot, slot["primary"] == true, slot["on_demand"] != true)))
 }
 
 /// The components a slot reads (`components=`); none declared: all of them.
@@ -5025,6 +5025,42 @@ mod tests {
             };
             assert_eq!(slot_choice(&slots[0], &[selected]).unwrap().model, "local/chosen");
             assert!(unneeded_slots(&doc, "generate", &json!({})).contains("aux"));
+        }
+    }
+
+    #[test]
+    fn a_runs_lane_goes_to_the_model_that_makes_its_output() {
+        for builtin in api::builtins::all() {
+            let interface = promote_native_parent_entrypoint_models(builtin.package, &builtin.interface_value());
+            for name in api::interface::entrypoints(&interface).filter_map(api::interface::name) {
+                let Ok(Some(slots)) = model_slots(&interface, name) else { continue };
+                if name == "quantize" || slots.is_empty() {
+                    continue;
+                }
+                let named = |input: Value| -> Vec<(String, String)> {
+                    let bound = bound_slots(&slots, &unneeded_slots(&interface, name, &input));
+                    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+                    main_models(&bound).into_iter().map(|slot| (api::interface::slot_param(slot).unwrap().to_owned(), text(&slot["default"]))).collect()
+                };
+                let tool = format!("{}/{name}", builtin.package);
+                for input in [json!({}), json!({"turbo": true}), json!({"turbo": false})] {
+                    let mains = named(input.clone());
+                    let [(slot, model)] = mains.as_slice() else { panic!("{tool} {input}: {mains:?}") };
+                    assert!(!api::model_ref::is_auxiliary_slot(slot), "{tool} {input}: --lane names {slot}");
+                    if tool == "_/flux.3-klein/image" {
+                        let base = input["turbo"] == false;
+                        assert_eq!(model.contains("flux-3-klein-base@"), base, "{tool} {input}: {model}");
+                    }
+                }
+                let default = &named(json!({}))[0].0;
+                let card = api::builtins::tools().into_iter().find(|card| tool.ends_with(&format!("/{}", card.id)));
+                if let Some(shown) = card.and_then(|card| card.model) {
+                    assert_eq!(api::model_ref::slot_leaf(&shown.slot), default, "{tool}: its card names another main model");
+                }
+                // A warm-up says nothing of the request: both of Klein's come in the lane.
+                let warm = named(Value::Null);
+                assert_eq!(warm.len(), if tool == "_/flux.3-klein/image" { 2 } else { 1 }, "{tool}: {warm:?}");
+            }
         }
     }
 

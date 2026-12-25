@@ -496,8 +496,8 @@ pub struct SlotSpec {
     pub placeable: &'static [&'static str],
     /// Optional human-readable slot label for Canvas `ModelPicker` (e.g. `"Speed-up LoRA"`).
     pub label: Option<&'static str>,
-    /// Optional primary-slot hint for Canvas `ModelPicker` and Auto routing (`Some(true)` promotes
-    /// out of "More components"; `None` falls back to main-model detection).
+    /// Marks a main model: the one `--lane` names, and which Canvas `ModelPicker` and Auto routing show first (`Some(true)`
+    /// promotes out of "More components"). Marked on none, the main model is the first slot that always loads.
     pub primary: Option<bool>,
     /// Hide this slot from the Canvas `ModelPicker` UI (e.g. internal detector/embedder slots).
     pub hidden: bool,

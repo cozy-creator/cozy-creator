@@ -527,7 +527,7 @@ pub struct Slot {
     /// Optional human-readable label for Canvas `ModelPicker`.
     #[serde(default, deserialize_with = "or_default")]
     pub label: Option<String>,
-    /// Optional primary-slot hint for Canvas `ModelPicker` and Auto routing.
+    /// Marks a main model, the one `--lane` names (`choices::main_slots`), for Canvas `ModelPicker` and Auto routing too.
     #[serde(default, deserialize_with = "or_default")]
     pub primary: Option<bool>,
     /// Hide this slot from the Canvas `ModelPicker` UI.

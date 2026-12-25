@@ -332,10 +332,23 @@ fn lora_slot(slot: &Slot) -> bool {
     slot.weights && slot.class == "Model"
 }
 
-/// A call's main model: its first constructed slot that loads with the call, which `--lane`
-/// names (Engine's `main_model`).
-fn main_slot<'s>(mut slots: impl Iterator<Item = &'s Slot>) -> Option<&'s Slot> {
-    slots.find(|s| !s.weights && !s.on_demand)
+/// A call's main model, the one a run's `--lane` names, of its constructed `slots`: (slot, marked `primary`, loads with every
+/// call). It's the first marked one that always loads, or, when none is marked, the first that does. Of marked ones that all
+/// load on demand (Klein's `full` and `model`) it's each, as a request loads only one.
+pub fn main_slots<T>(slots: impl Iterator<Item = (T, bool, bool)>) -> Vec<T> {
+    let mut slots: Vec<_> = slots.collect();
+    let marked = slots.iter().any(|(_, primary, _)| *primary);
+    slots.retain(|(_, primary, _)| *primary || !marked);
+    if let Some(always) = slots.iter().position(|(.., always)| *always) {
+        return vec![slots.swap_remove(always).0];
+    }
+    slots.into_iter().filter(|_| marked).map(|(slot, ..)| slot).collect()
+}
+
+/// [`main_slots`] as one: of several, the one named as a model usually is.
+fn main_slot<'s>(slots: impl Iterator<Item = &'s Slot>) -> Option<&'s Slot> {
+    let mains = main_slots(slots.filter(|s| !s.weights).map(|s| (s, s.primary == Some(true), !s.on_demand)));
+    model_ref::find_primary_slot(&mains, |s| s.param.as_str()).or(mains.first()).copied()
 }
 
 /// Where a LoRA naming no slot goes (cl-1241), and whether those are alternatives a request chooses between. Of the slots that
@@ -362,7 +375,7 @@ fn lora_models<'s>(own: &'s [Slot], calls: &[&'s Slot]) -> (Vec<(String, &'s Slo
     }
 }
 
-/// A function's main model: its first constructed slot, or each call's when it has none of its own. Each with what `Choices` names it by.
+/// A function's main model, or each call's when it has none of its own. Each with what `Choices` names it by.
 fn main_models<'s>(own: &'s [Slot], calls: &[&'s Slot]) -> Vec<(String, &'s Slot)> {
     if let Some(slot) = main_slot(own.iter()) {
         return vec![(slot.param.clone(), slot)];
