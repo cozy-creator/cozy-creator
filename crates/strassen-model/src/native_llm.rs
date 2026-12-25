@@ -2147,7 +2147,7 @@ mod tests {
                     ("tokenizer.json".into(), tok_ref.clone()),
                     ("config.json".into(), cfg_asset),
                 ]),
-                config_file: None,
+                config_file: Some("aux_config.json".into()),
             },
             arch: "test.mock_lm/1".into(),
             groups: BTreeMap::from([(
