@@ -212,6 +212,9 @@ pub(crate) struct Engine {
     private_roots: Mutex<HashMap<String, crate::storage::Roots>>,
     /// Projects whose folders are gone, going as their last runs settle (cl-1031).
     gone: Mutex<HashSet<String>>,
+    /// Projects whose folders were gone as a run of theirs was to be written, and whether a thread looks for each (`look_for_folders`):
+    /// none of their runs is tried again until its folder is back.
+    away: Mutex<HashMap<String, bool>>,
     /// Projects currently draining async ops for retirement (`close_private_storage` / `erase_project`),
     /// preventing concurrent async journal ops from slipping past `flush_journal()` (`cl-1495`).
     retiring_projects: Mutex<HashSet<String>>,
@@ -489,6 +492,7 @@ impl Engine {
             roots: Mutex::default(),
             private_roots: Mutex::default(),
             gone: Mutex::default(),
+            away: Mutex::default(),
             retiring_projects: Mutex::default(),
             custody: Default::default(),
             active: Mutex::new(HashMap::new()),
@@ -3865,9 +3869,43 @@ impl Engine {
         kept.unwrap_or_else(|| (self.faulted(&key.id, outcome), processes))
     }
 
-    /// Whether a write of run `id` was refused with `error` because its project's folder is gone, which may come back.
+    /// Whether a write of run `id` was refused with `error` because its project's folder was gone, which may come back: then the project
+    /// is `away`. The folder isn't asked, as it may be back already.
     pub(crate) fn folder_gone(&self, id: &str, error: &io::Error) -> bool {
-        error.kind() == io::ErrorKind::PermissionDenied && self.private_storage(id).is_err()
+        if error.kind() != io::ErrorKind::PermissionDenied { return false; }
+        let Ok(Some(project)) = self.read_journal(|j| j.private_descriptor(id)) else { return false };
+        let mut new = false;
+        self.away.lock().unwrap().entry(project.project_id).or_insert_with(|| { new = true; false });
+        if new { self.notify_activity(); }
+        true
+    }
+
+    /// Whether a run of project `of` waits for its folder.
+    pub(crate) fn is_away(&self, of: Option<&api::machine::LocalPrivateStorage>) -> bool {
+        of.is_some_and(|project| self.away.lock().unwrap().contains_key(&project.project_id))
+    }
+
+    /// Looks for the folder of each project that is `away`, on a thread of its own, as the folder may turn silent. Each second: a mount
+    /// comes with an event, but a network drive that answers again doesn't. It ends once the folder is back, which wakes dispatch, once
+    /// the project isn't open here any more, or with this engine.
+    pub(crate) fn look_for_folders(self: &Arc<Self>) {
+        for (project, looked_for) in self.away.lock().unwrap().iter_mut().filter(|(_, looked_for)| !**looked_for) {
+            let (engine, project) = (Arc::downgrade(self), project.clone());
+            let looks = move || while engine.strong_count() > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let held = crate::private_io::look(&project).held;
+                if !held && crate::private_io::is_open(&project) { continue; }
+                let Some(engine) = engine.upgrade() else { return };
+                engine.away.lock().unwrap().remove(&project);
+                // It may have been opened since it was looked at, and dispatch passed it over as `away`.
+                if held || crate::private_io::is_open(&project) { engine.notify_activity(); }
+                return;
+            };
+            match std::thread::Builder::new().name("project-folder".into()).spawn(looks) {
+                Ok(_) => *looked_for = true,
+                Err(error) => tracing::warn!("nothing looks for a project's folder yet: {error}"),
+            }
+        }
     }
 
     /// Whether run `key` ended, its processes too, and only its record doesn't say so yet: it holds nothing any more.
@@ -4477,6 +4515,7 @@ impl Engine {
         for (key, (outcome, processes)) in ends {
             // Its own thread may still be ending it.
             if self.owns_key(&key) { continue; }
+            if self.is_away(self.read_journal(|j| j.private_descriptor(&key.id)).ok().flatten().as_ref()) { continue; }
             let open = if waits { Ok(()) } else { self.writable(&key.id) };
             let record = open.and_then(|()| self.get(&key.id));
             if record.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
@@ -4499,6 +4538,7 @@ impl Engine {
                 Ok(took) => changed |= took,
                 Err(error) => {
                     waits &= !crate::journal::unwritten(&error);
+                    self.folder_gone(&key.id, &error);
                     crate::journal::missed(&mut failed, &key.id, &error);
                 }
             }
@@ -4510,6 +4550,7 @@ impl Engine {
     pub(crate) fn write_last(&self) {
         let waits = self.backend.write_all_records(true);
         self.backend.give_up_records();
+        self.away.lock().unwrap().clear();
         for scope in self.dispatch_scopes() {
             if let (_, Some(error)) = crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.write_ends(waits)) {
                 tracing::warn!("how a run ended couldn't be written: {}", crate::private_io::kind(&error));
@@ -5512,6 +5553,25 @@ pub(crate) mod tests {
             silent.answers(waiting, &held);
             assert!(in_time, "a request without a project waits for that project's folder");
         });
+    }
+
+    /// cl-1529: how a run ended is refused as its project's folder is gone, and the folder is back at once: it's kept, and written.
+    #[test]
+    fn an_end_refused_by_a_folder_that_is_back_already_is_kept() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
+        let ended = Outcome::Failed(crate::journal::Failure::executor("failed", "author", "test", "it ended"));
+        let gone = io::Error::new(io::ErrorKind::PermissionDenied, "its folder was gone");
+        assert!(engine.keep_end(&engine.run_key(&run), ended, vec![], Err::<(), _>(gone)).is_err());
+        engine.owned.lock().clear();
+        engine.look_for_folders();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.is_away(engine.read_journal(|j| j.private_descriptor(&run)).unwrap().as_ref()) {
+            assert!(std::time::Instant::now() < until, "nothing found its folder");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&run).unwrap().state, State::Failed);
     }
 
     /// A project's interrupted runs are taken up as its folder goes silent: once, and other projects' runs go on.

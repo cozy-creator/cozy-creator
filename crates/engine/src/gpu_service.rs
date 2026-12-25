@@ -10594,10 +10594,19 @@ mod option_b_pool_tests {
         }
         /// A run of a project. Its record takes several pages, so writing its end needs new ones.
         fn asks_in(&self, storage: &LocalPrivateStorage, id: &str) -> io::Result<String> {
-            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: Self::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
+            self.asks_with(storage, id, 1)
+        }
+        fn asks_with(&self, storage: &LocalPrivateStorage, id: &str, gpus: u32) -> io::Result<String> {
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: Self::GENERATION.into(), gpus, degree: gpus, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
             let engine = &self.service.engine;
             let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: &[] }], false)?.remove(0)?.0;
-            Ok(engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None)?.id)
+            // Refused while the journal's log is being emptied, and asked again, as `Service::bind_prepared` does.
+            loop {
+                match engine.bind_prepared(&run.id, run.invocation.clone(), "", Default::default(), None) {
+                    Err(error) if crate::journal::unwritten(&error) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    bound => return Ok(bound?.id),
+                }
+            }
         }
         /// Another program's connection to the journal.
         fn journal(&self) -> rusqlite::Connection {
@@ -11232,14 +11241,15 @@ mod option_b_pool_tests {
         machine.comes_to(&run, State::Completed);
     }
 
-    /// cl-1529: a project's folder goes as its run renders, or while its run waits in line. Other runs get the GPU all the same, and
-    /// nothing is tried over and over. Once the folder is back, the run that rendered ends as failed, since its outputs had nowhere to go, and
-    /// the one that waited renders.
+    /// cl-1529: a project's folder goes as its run renders, or while its run waits in line, for a GPU or without one. Other runs get the
+    /// GPU all the same, and nothing is tried over and over. Once the folder is back, and nothing else happens on the machine, the run that
+    /// rendered ends as failed, since its outputs had nowhere to go, and the one that waited goes.
     #[cfg(unix)]
     #[test]
     fn a_folder_gone_with_a_run_keeps_no_other_off_the_gpu() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        for renders in [true, false] {
+        for (renders, gpus) in [(true, 1), (false, 1), (false, 0)] {
+            let case = format!("renders: {renders}, GPUs: {gpus}");
             let machine = OneGpu::new();
             let engine = &machine.service.engine;
             let held = Arc::new(AtomicBool::new(!renders));
@@ -11248,7 +11258,7 @@ mod option_b_pool_tests {
             let answers = machine.answers.clone();
             let answer = answers.lock().unwrap();
             let storage = machine.project("project");
-            let run = machine.asks_in(&storage, "private").unwrap();
+            let run = machine.asks_with(&storage, "private", gpus).unwrap();
             if renders { machine.comes_to(&run, State::Running); }
             let elsewhere = machine.dir.path().join("elsewhere");
             fs::rename(&storage.view_root, &elsewhere).unwrap();
@@ -11259,10 +11269,16 @@ mod option_b_pool_tests {
             let passes = engine.activity_epoch();
             std::thread::sleep(std::time::Duration::from_millis(300));
             let passes = engine.activity_epoch() - passes;
-            assert!(passes < 5, "renders: {renders}: dispatch was woken {passes} times in 300 ms");
+            assert!(passes < 5, "{case}: dispatch was woken {passes} times in 300 ms");
+            let waits = crate::private_journal::for_all(|| engine.get(&run)).unwrap();
+            assert_eq!((waits.state == State::Queued, waits.waiting.is_some_and(|why| why.contains("folder"))), (!renders, !renders), "{case}");
             fs::rename(&elsewhere, &storage.view_root).unwrap();
-            engine.notify_activity();
-            machine.comes_to(&run, if renders { State::Failed } else { State::Completed });
+            if gpus > 0 { machine.comes_to(&run, if renders { State::Failed } else { State::Completed }); continue; }
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while engine.get(&run).unwrap().state == State::Queued {
+                assert!(Instant::now() < until, "{case}: it still waits");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 

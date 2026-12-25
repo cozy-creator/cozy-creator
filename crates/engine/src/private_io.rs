@@ -504,6 +504,11 @@ impl Looked {
     }
 }
 
+/// Whether `project_id` is open here. Its folder isn't asked.
+pub(crate) fn is_open(project_id: &str) -> bool {
+    VERIFIED.lock().unwrap().contains_key(project_id)
+}
+
 /// Whether `project_id` is open here, in a folder that still holds it. The folder may never answer: never asked with a lock held.
 pub(crate) fn look(project_id: &str) -> Looked {
     let open = VERIFIED.lock().unwrap().get(project_id).map(|scope| (Arc::downgrade(scope), scope.descriptor.clone(), scope.token_hash));
