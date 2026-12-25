@@ -246,8 +246,8 @@ pub(crate) struct Project {
     walking: Mutex<bool>,
     /// The answers whose calls are being done (`chat_work`), by id, and whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
-    /// The run that sums up older messages for each question that waits for that, by its take's key (`chat_fit`).
-    summing: Mutex<HashMap<String, RunId>>,
+    /// The summaries of its chats under way (`chat_fit`).
+    sums: tokio::sync::watch::Sender<chat_fit::Sums>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
     measuring: Mutex<Option<bool>>,
     /// Its walk and its chats' calls as they go, stopped if its folder is opened elsewhere (`stop`).
@@ -620,7 +620,7 @@ impl Projects {
                     walker: Mutex::default(),
                     walking: Mutex::new(false),
                     working: Mutex::default(),
-                    summing: Mutex::default(),
+                    sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
                     tasks: Mutex::default(),
                     place,
@@ -1538,6 +1538,7 @@ pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(
     let project = store.project();
     carry_on(api, store, &mut project.walking.lock().expect("walking lock"))?;
     chat_work::go_on(api, project);
+    chat_fit::go_on(api, project);
     Ok(())
 }
 
@@ -2837,7 +2838,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
         .filter_map(|take| Some((take.key.as_str(), take.character_look.as_deref()?)))
         .collect();
     let queued = questions(project, walk);
-    let summing: HashSet<String> = project.summing.lock().expect("summing lock").keys().cloned().collect();
+    let sums = project.sums.borrow();
     let mut takes: HashMap<String, Vec<TakeNow>> = HashMap::new();
     let mut listed = HashSet::new();
     let held = |id: &str| {
@@ -2866,7 +2867,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 after,
                 character_look,
                 why: held(id),
-                summing: summing.contains(id),
+                summing: sums.of(id),
                 summary: pending.and_then(|pending| chat::summary(&pending.version)),
             });
         }
@@ -2954,6 +2955,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     asked: chat::asked(version).map(chat::shown),
                     after: version.turn.as_ref().and_then(|turn| turn.after.clone()),
                     summary: chat::summary(version),
+                    unsummed: version.turn.as_ref().and_then(|turn| turn.unsummed.as_ref()).filter(|failed| !failed.stopped).map(|failed| failed.why.clone()),
                     calls: version.turn.as_ref().map(chat::Turn::called).unwrap_or_default(),
                     ended: version.turn.as_ref().map(|turn| turn.ended.clone()).unwrap_or_default(),
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),
@@ -2982,6 +2984,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         pinned: asset.pin.is_some(),
         starred: asset.starred,
         work: vec![],
+        sums: vec![],
         inputs: standing.inputs.clone(),
         basis: standing.basis.clone(),
         path: main_path(lock, &files),
@@ -3409,7 +3412,8 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         let from_key = name_key(&from);
         let has_lock_row = back.assets.contains_key(&from_key)
             || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
-            || !lock.walk.works.is_empty();
+            || !lock.walk.works.is_empty()
+            || !lock.walk.sums.is_empty();
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
             .chain(lock.pending.values().map(|pending| &pending.version)).filter_map(|version| version.fields.as_ref())
             .any(|fields| fields.iter().any(|(key, value)| key != format::ENHANCED
@@ -3548,6 +3552,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
     for work in lock.walk.works.values_mut() {
         work.renamed(from, to);
     }
+    lock.walk.sums.values_mut().filter(|sum| name_key(&sum.name) == key).for_each(|sum| to.clone_into(&mut sum.name));
     lock.walk.runs.values_mut().flatten().filter(|coming| name_key(&coming.name) == key).for_each(|coming| to.clone_into(&mut coming.name));
 }
 
@@ -4257,6 +4262,7 @@ fn cancelled(api: &Arc<Api>, project: &Arc<Project>, names: &[String], takes: &[
     project.join(&lock);
     let (dropped, canceled) = stop_jobs(api, project, &wanted, why).map_err(Refusal)?;
     chat_work::stopped(folder, &lock, &wanted).map_err(Refusal)?;
+    chat_fit::halted(api, project, &wanted).map_err(Refusal)?;
     project.asked.notify_one();
     sync_jobs(project, numbered(api, &project.id)).map_err(Refusal)?;
     // `all` stops what its machines have ready ahead for it too; the walker drops what fewer leave unneeded from their lists.
@@ -7356,7 +7362,9 @@ impl Walk {
                 Some(take) => mine.takes.iter().any(|still| still.key == take.key),
                 None => !mine.sent.contains(&name_key(&self.called(&key, &name))),
             });
-            let refused = next.take.as_ref().and_then(|take| take.chat.as_ref()?.refused);
+            let refused = next.take.as_ref().and_then(|take| take.chat.as_ref()?.refused.clone());
+            // One key is one run: a question its model refused is asked again under another.
+            let under = if refused.is_some() { format!("{key}-2") } else { key.clone() };
             let chat = chat::prompt_of(&callable.request);
             let picks_up = pickup.is_some();
             // A chat goes on from an answer by its words, no frame of it.
@@ -7410,12 +7418,12 @@ impl Walk {
                         let clip = self.clips.lock().expect("clips lock").get(file).cloned();
                         clip.map(|clip| self.folder().keep(&clip)).transpose()?;
                     }
-                    let asking = chat_fit::Asking { key: &key, name: &name, doc, i, stand, lock: &now, target: &target, waited: asked.is_some_and(|asked| asked.waited), stands: &stands, member: &member };
-                    let (view, unsummed) = self.fitted(&asking, &package, prompt, &input, refused, &mut turn, view).await?;
+                    let how = chat_fit::How::Question { waited: asked.is_some_and(|asked| asked.waited), member: &member };
+                    let asking = chat_fit::Asking { key: &key, name: &name, doc, i, stand, lock: &now, target: &target, stands: &stands, how };
+                    let view = self.fitted(&asking, &package, prompt, &input, refused, &mut turn, view).await?;
                     if view.cut {
                         warnings.push(format!("{name}: an earlier answer was deleted, so the model doesn't see what came before it."));
                     }
-                    warnings.extend(unsummed);
                     if !view.messages.is_empty() {
                         input.insert(chat::MESSAGES.into(), Value::Array(view.messages));
                     }
@@ -7579,8 +7587,6 @@ impl Walk {
                 })?;
             }
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
-            // One key is one run: a question its model refused is asked again under another.
-            let under = if refused.is_some() { format!("{key}-2") } else { key.clone() };
             self.submit(&under, input, prompt, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
         };
         let sent = tokio::select! {
@@ -7588,8 +7594,11 @@ impl Walk {
             // What it waited for ends with it, as its prompt's rewrite does: nothing sent, nothing failed.
             () = self.canceled(&key) => return Ok(()),
         };
-        if sent.is_err() {
-            self.folder().update_walk(|walk| settle(&mut walk.walk))?;
+        match &sent {
+            // The summary it waited for saw the stop first.
+            Err(error) if error.code == chat_fit::STOPPED => return Ok(()),
+            Err(_) => self.folder().update_walk(|walk| settle(&mut walk.walk))?,
+            Ok(()) => {}
         }
         sent
     }
@@ -7691,7 +7700,7 @@ impl Walk {
     /// `target`'s machines: everything it reads is where it can be read from. The asset's `models` and `lora`, `made`, go on top, as
     /// `cozy run --input` takes them. `waited`: someone waits for its words.
     #[allow(clippy::too_many_arguments)]
-    async fn ready(&self, key: &str, job: &str, mut payload: Map<String, Value>, package: &Package, name: &str, made: &Map<String, Value>, target: &Target, waited: bool, plate: Option<&video_timeline::Plate>) -> Result<Ready, Error> {
+    async fn ready(&self, key: &str, job: &str, mut payload: Map<String, Value>, package: &Package, name: &str, made: &Map<String, Value>, target: &Target, priority: v1::Priority, plate: Option<&video_timeline::Plate>) -> Result<Ready, Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(name, "its tool has no function to run".into()))?;
         let (on, hub, name) = (target.on.clone(), target.hub.clone(), name.to_owned());
         let named = |e: Error| {
@@ -7785,8 +7794,7 @@ impl Walk {
             payload: Some(v1::Json::parse(payload.to_string()).expect("a payload is JSON")),
             inputs,
             models,
-            // Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
-            priority: if waited { v1::Priority::Interactive } else { v1::Priority::Normal },
+            priority,
             ..Default::default()
         };
         // The request its machine was told it may get, if it was (cl-1123): it names that item, which made it ready.
@@ -7823,8 +7831,8 @@ impl Walk {
         }
         pending.version.tool = Some(renderer.target());
         let job = pending.job_of(key).to_owned();
-        let waited = pending.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited);
-        let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, waited, plate).await?;
+        let priority = pending.take.as_ref().map(|take| take.priority()).unwrap_or_default();
+        let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, priority, plate).await?;
         submit.prompt = prompt;
         submit.warnings.extend(unused.iter().map(|unused| Warning { code: api::calcifer::MENTION_UNUSED.into(), message: unused.line(&name) }));
         // Sent here alone, which asks nothing (cl-1066): said once, as the box's render goes (cl-897).
@@ -7833,7 +7841,8 @@ impl Walk {
         {
             self.say(Told::Said { message: format!("{name}: {line}"), name: Some(name.clone()) });
         }
-        let _on_the_way = OnTheWay::new(&self.on_the_way, key);
+        // By its job's key too, which a stop looks for.
+        let _on_the_way = [key, &job].map(|key| OnTheWay::new(&self.on_the_way, key));
         // Canceled while it was made ready: nothing is sent.
         let mut stopped = false;
         self.folder().note_walk(|walk| match stands(&walk.walk) {
@@ -8091,7 +8100,7 @@ impl Walk {
             let owed: BTreeSet<&String> = walk.walk.asks.iter().map(|ask| &ask.id).collect();
             let Some(pending) = walk.pending.get_mut(key).filter(|pending| !pending.stopped && pending.version.goes_on() && owed.contains(&pending.ask)) else { return };
             let Some(next) = pending.take.as_mut().and_then(|take| take.chat.as_mut()).filter(|next| next.refused.is_none()) else { return };
-            next.refused = Some(room);
+            next.refused = Some((room, pending.version.turn.as_ref().and_then(|turn| turn.summed.clone())));
             again = true;
             walk.owe_again(key);
         })?;
@@ -8301,6 +8310,9 @@ impl Walk {
                 Some(_) if calls => drop(lock.walk.works.insert(id.clone(), chat_work::Work::of(&pending, run))),
                 _ => {}
             }
+            if let Some(sum) = chat_fit::Sum::due(lock, &pending, listed, run) {
+                lock.walk.sums.insert(id.clone(), sum);
+            }
             away.iter().for_each(|(sha256, machine, length, name)| lock.away(sha256, machine, *length, name.as_deref()));
             if let (Some(row), Some(coming)) = (lock.walk.runs.get_mut(&run.number), on_its_way(number)) {
                 *row = Some(coming);
@@ -8323,6 +8335,7 @@ impl Walk {
         if calls {
             chat_work::go_on(&self.host.api(), &self.project);
         }
+        chat_fit::go_on(&self.host.api(), &self.project);
         Ok(on_its_way(number))
     }
 
