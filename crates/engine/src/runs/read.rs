@@ -166,6 +166,7 @@ impl Runs {
             state: state_name(record).into(),
             sequence,
             attempt: record.attempt.max(1),
+            starting_at_ms: record.starting_at_ms,
             started_at_ms: record.started_at_ms,
             target: [invocation.package.as_str(), invocation.entrypoint.as_str()]
                 .into_iter()
@@ -690,7 +691,7 @@ impl Runs {
                 attempt_ordinal: record.attempt.max(1) as u64,
                 at_ms: record.started_at_ms,
                 kind: "running".into(),
-                body_canonical_bytes: canonical(&json!({"generation":record.attempt.max(1)}))?,
+                body_canonical_bytes: canonical(&json!({"generation":record.attempt.max(1),"starting_at_ms":record.starting_at_ms}))?,
                 ..Default::default()
             });
             events.sort_by_key(|event| event.sequence);
@@ -1297,7 +1298,7 @@ impl Runs {
             let mut started = event(
                 record.running_revision,
                 "running",
-                &json!({"generation":attempt}),
+                &json!({"generation":attempt,"starting_at_ms":record.starting_at_ms}),
             )?;
             started.at_ms = record.started_at_ms;
             events.push(started);
@@ -1662,6 +1663,7 @@ impl Log {
             "state" | "running" => {
                 let state = body["state"].as_str().unwrap_or("running").to_owned();
                 v1::Event::State(v1::RunState {
+                    starting_at_ms: body["starting_at_ms"].as_u64().unwrap_or_default(),
                     // Running from this event: its time counts from here.
                     started_at_ms: if state == "running" { event.at_ms } else { 0 },
                     state,
@@ -2080,6 +2082,9 @@ pub(super) mod lease_tests {
         let running = place(&|event| matches!(event, v1::Event::State(state) if state.state == "running"));
         let output = place(&|event| matches!(event, v1::Event::Product(product) if product.output == "image"));
         assert!(running.is_some() && running < output, "{told:?}");
+        let left = engine.get(&run).unwrap().starting_at_ms;
+        let says = |events: &[v1::Event]| events.iter().find_map(|event| match event { v1::Event::State(state) if state.state == "running" => Some(state.starting_at_ms), _ => None });
+        assert_eq!((left > 0, says(&told)), (true, Some(left)));
         // How it ended names every output, also to a follower who never got it.
         let mut without = Log { after: log.after, ..Default::default() };
         engine.finish(&run, empty_completed()).unwrap();
@@ -2087,6 +2092,8 @@ pub(super) mod lease_tests {
             let ended = runs.read(actor, "req-image", log).unwrap();
             assert!(matches!(&ended.last().unwrap().event, v1::Event::Outcome(outcome) if outcome.outputs.len() == 1), "{ended:?}");
         }
+        let ended: Vec<_> = runs.read(actor, "req-image", &mut Log::default()).unwrap().into_iter().map(|event| event.event).collect();
+        assert_eq!(says(&ended), Some(left), "told of only once it has ended");
         pool.stop().unwrap();
     }
 
