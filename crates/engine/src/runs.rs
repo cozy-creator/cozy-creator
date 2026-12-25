@@ -1689,14 +1689,10 @@ impl Runs {
     fn writes_video(&self, stop: &Stop) -> Result<(), Refused> {
         let Some(path) = self.service.pool().and_then(|pool| pool.process_path()) else { return Ok(()) };
         let runtime = tensorfs::fetch::runtime().map_err(|error| refused("preparation_failed", error.to_string()))?;
-        let starts = runtime.block_on(async {
-            tokio::select! {
-                () = stop.cancelled() => true,
-                starts = api::tools::starts_ffmpeg(path.clone()) => starts,
-            }
-        });
-        if starts {
-            return Ok(());
+        match runtime.block_on(stop.unless(api::tools::starts_ffmpeg(path.clone()))) {
+            Some(true) => return Ok(()),
+            Some(false) => (),
+            None => return Err(refused(crate::published::CANCELED, "The run was canceled while it was getting ready.")),
         }
         let anywhere = [path, api::tools::path()].concat();
         Err(refused("ffmpeg_missing", match platform::tools::working_ffmpeg(&anywhere) {
@@ -3622,7 +3618,7 @@ mod model_need_tests {
 
     /// Once a preparation is stopped, its reads may have been cut, so no plan is made of them.
     #[test]
-    fn a_stopped_preparation_makes_no_plan() {
+    fn a_stopped_preparation_comes_to_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let runs = local_package(dir.path(), "_/minimax-h3");
         let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
@@ -3634,6 +3630,10 @@ mod model_need_tests {
         assert_eq!(answer.map(drop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
         assert!(runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap().is_empty());
         assert!(prepared(&runs, "generate", json!({}), &models).is_ok());
+
+        // Nor does a video run take an ffmpeg it stopped waiting for as one that works.
+        assert_eq!(runs.writes_video(&stoppable.stop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
+        assert_eq!(runs.writes_video(&Stop::default()).map_err(|refused| refused.code), Err("ffmpeg_missing"));
     }
 
     /// In a process of its own: a process declares its local origins once.
