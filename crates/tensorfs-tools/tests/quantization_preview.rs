@@ -38,6 +38,7 @@ fn with_rows(dir: &Path, rows: usize) {
                         None,
                     )
                     .unwrap();
+                c.set_arch("cozy.test/1").unwrap();
                 let values: Vec<_> = (0..rows * 256)
                     .flat_map(|n| match n {
                         x if x == (rows - 1) * 256 + 35 => 1f32.to_le_bytes(),

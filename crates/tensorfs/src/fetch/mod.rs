@@ -460,10 +460,7 @@ impl Fetcher {
                 code: Code::IO_FAILED,
                 detail: error.to_string(),
             })?
-            .map_err(|error| Refusal {
-                code: Code::IO_FAILED,
-                detail: format!("reading an admitted document: {error}"),
-            })
+            .map_err(|error| crate::err::classify_io("reading an admitted document", error))
     }
 }
 

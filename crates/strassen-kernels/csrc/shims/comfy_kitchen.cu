@@ -778,10 +778,14 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
         return static_cast<int>(cudaSuccess);
     }
     const int eff_seq_q = seq_q - eff_q_start;
+    // When `seq_q < seq_k` (e.g., cached KV prefix `[K_prefix, K_live]` attended by `Q_live`),
+    // query row `0` corresponds to global key position `kv_prefix_len = seq_k - seq_q`.
+    const int kv_prefix_len = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
+    const int q_key_offset = kv_prefix_len + eff_q_start;
     // `sol_exact_kernel` writes contiguous `[B, T, H, D]` output and `q_offset` must leave
     // queries within `[0, seq_k]` (for `eff_q_start > 0`, contiguous offset output requires `batch == 1`).
     if ((eff_q_start > 0 && batch != 1) ||
-        eff_q_start + eff_seq_q > seq_k ||
+        q_key_offset + eff_seq_q > seq_k ||
         o_seq_stride != static_cast<int64_t>(heads) * head_dim ||
         static_cast<int64_t>(batch) * heads > 65535 ||
         ceil_div_i32(seq_k, 64) > 65535) {
@@ -824,7 +828,7 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
             batch, eff_seq_q, seq_k, heads, head_dim, /*elem=SOL_BF16*/ 0,
             tau, scale, /*key_bias=*/nullptr,
             /*blen=*/nullptr, /*tail=*/1, /*route=*/1,
-            /*sink_start=*/0, sink_end, /*sink_q_start=*/0, sink_q_end, /*q_offset=*/eff_q_start,
+            /*sink_start=*/0, sink_end, /*sink_q_start=*/0, sink_q_end, /*q_offset=*/q_key_offset,
             qs_b, q_seq_stride, head_dim,
             ks_b, k_seq_stride, head_dim,
             vs_b, v_seq_stride, head_dim,

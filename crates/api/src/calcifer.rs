@@ -94,6 +94,9 @@ pub struct SubmitRun {
     /// places it again. A machine its caller named (`--on`, a render naming one) pins it there (cl-1316).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub placed: bool,
+    /// How its prompt was asked, where `spec` doesn't say.
+    #[serde(default, skip_serializing_if = "AskedPrompt::is_empty")]
+    pub prompt: AskedPrompt,
 }
 
 /// `POST /v1/run-quotes`: what a `new` run would rent, and its price. `null` for a run that rents nothing: one Calcifer carries out itself.
@@ -221,9 +224,6 @@ pub struct RunRequest {
     /// Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
     /// Calcifer's own to say: its words are plain, and a `<title>` in them names no box of its project.
     #[serde(skip)]
     pub plain: bool,
@@ -454,8 +454,7 @@ pub struct Run {
     /// Calcifer's jobs (cl-1028) or one another client sent, which its id names.
     #[serde(default)]
     pub name: String,
-    /// One another client of this account sent, as the machine it runs on numbers it: read there,
-    /// never held here.
+    /// Its number on its machine, whose log names it so; none until the machine has taken it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_number: Option<u64>,
     pub kind: Kind,
@@ -693,6 +692,26 @@ pub struct RunAsked {
     /// Its integer seed, given or derived from its key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "AskedPrompt::is_empty")]
+    pub prompt: AskedPrompt,
+}
+
+/// How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AskedPrompt {
+    /// The words they typed, by field, where the input holds a rewriter's. Empty for a field they left out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub typed: BTreeMap<String, String>,
+    /// The rewriter they chose for this run, as `RunRequest.rewriter` takes it; `off` for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewriter: Option<String>,
+}
+
+impl AskedPrompt {
+    pub fn is_empty(&self) -> bool {
+        self.typed.is_empty() && self.rewriter.is_none()
+    }
 }
 
 /// One request field a run's executor served other than as sent (`Outcome.adjustments`).

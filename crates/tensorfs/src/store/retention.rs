@@ -164,7 +164,7 @@ impl Store {
         }
         match guessed {
             true => {
-                fs::create_dir_all(&dir).map_err(fail("create", &dir))?;
+                ::platform::durable::create_dir_below(&self.root, &dir).map_err(fail("create", &dir))?;
                 File::create(&path).map(drop).map_err(fail("create", &path))
             }
             false => match fs::remove_file(&path) {

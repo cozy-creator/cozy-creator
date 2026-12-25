@@ -19,7 +19,7 @@ use crate::err::{Code, Refusal, Result};
 use crate::format::{Config as HeaderConfig, Dtype, ObjectRef, Tree};
 use crate::sha256::hex_digest;
 use crate::store::Store;
-use crate::writer::{Data, Source};
+use crate::writer::Data;
 
 pub(crate) const FIXTURE: &str = "conformance/endpoint";
 
@@ -72,7 +72,8 @@ fn fixture(scratch: &Path) -> Result<(crate::store::StoreWriter, Store, ObjectRe
     let bytes: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
     let config: HeaderConfig = serde_json::from_str(r#"{"conformance":1}"#).unwrap();
     let mut c = w.component("model", Default::default(), config, None).map_err(failed)?;
-    c.put("w", &Dtype::U8, &[bytes.len() as u64], Data::Plain(Source::Read(&mut &bytes[..]))).map_err(failed)?;
+    c.set_arch("cozy.conformance/1").map_err(failed)?;
+    c.put("w", &Dtype::U8, &[bytes.len() as u64], Data::Plain(&mut &bytes[..])).map_err(failed)?;
     let header = w.commit().map_err(failed)?;
     let readme = store.put_bytes(b"# cozytensors distribution conformance\n").map_err(failed)?;
     let tree = Tree::of("int8", header, &[("README.md".to_owned(), readme)].into())

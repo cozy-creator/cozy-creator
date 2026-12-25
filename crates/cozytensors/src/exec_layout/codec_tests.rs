@@ -111,3 +111,14 @@ fn canonical_tensorwise_scale_uses_its_own_rule() {
         Some("fp8.tensorwise")
     );
 }
+
+/// Of the encodings the format knows, exactly the listed ones aren't refused as one that can't run. The Hub chooses from that list.
+#[test]
+fn the_encodings_that_run_are_those_the_loaders_take() {
+    let known: BTreeSet<&str> = crate::format::decode::SCHEMES.iter().map(|scheme| scheme.name).collect();
+    let taken = known.iter().copied().filter(|scheme| {
+        let verdict = ExecLayout::validate_encoding("w", &Encoding::of(scheme, &[]));
+        !verdict.is_err_and(|why| why.to_string().contains("can't run"))
+    });
+    assert_eq!(taken.collect::<BTreeSet<_>>(), ExecLayout::schemes().collect());
+}

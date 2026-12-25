@@ -33,14 +33,14 @@ use crate::exec::graph::{
     BlockId, DType, ElementwiseOp, GateMode, GraphFingerprint, NodeId, OpGraph, OpKind, OpNode,
     SlotId, StateId, TensorDesc, ValId, WeightEncoding, WeightRef, staged_weights_bytes,
 };
-use crate::exec::kernels::{ExecTarget, select_kernel};
+use crate::exec::kernels::{ExecTarget, is_cuda_ggml_linear_kernel, select_kernel};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ResidencyMode, RowTile, ScheduleOp, SlotRef, StreamKind,
     VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, tiled_tensor_desc,
 };
 use crate::exec::schedule_opt::{
     F32DecodeSlot, ScheduleOptPlan, act_quant_layout, collect_zero_copy_reshape_aliases,
-    estimate_full_resident_decode_scratch, ggml_weight_encoding_type, is_scratch_in_ptr_consumer, overwrites_unread,
+    estimate_full_resident_decode_scratch, is_scratch_in_ptr_consumer, overwrites_unread,
     ranges_overlap, reads_raw_while_writing, weight_dense_dtype,
 };
 use crate::exec::ulysses::plan_graph_ulysses;
@@ -2520,15 +2520,7 @@ fn verify_decode_fusions(
         else {
             return Err(err(&sub, "anchor is not Linear(bias: None)".to_owned()));
         };
-        if !matches!(
-            k_lin,
-            "cuda_backend::ggml_q8_0_linear"
-                | "cuda_backend::ggml_q5_0_linear"
-                | "cuda_backend::ggml_q5_1_linear"
-                | "cuda_backend::ggml_q4k_linear"
-                | "cuda_backend::ggml_q5k_linear"
-                | "cuda_backend::ggml_q6k_linear"
-        ) {
+        if !is_cuda_ggml_linear_kernel(k_lin) {
             return Err(err(&sub, format!("anchor kernel {k_lin} is not GGML")));
         }
         let in_d = graph
@@ -2671,15 +2663,7 @@ fn verify_decode_fusions(
                 "op_gate and op_up must be Linear(bias: None)".to_owned(),
             ));
         };
-        if !matches!(
-            k_g,
-            "cuda_backend::ggml_q8_0_linear"
-                | "cuda_backend::ggml_q5_0_linear"
-                | "cuda_backend::ggml_q5_1_linear"
-                | "cuda_backend::ggml_q4k_linear"
-                | "cuda_backend::ggml_q5k_linear"
-                | "cuda_backend::ggml_q6k_linear"
-        ) || k_g != k_u
+        if !is_cuda_ggml_linear_kernel(k_g) || k_g != k_u
             || *kg != sw.k
             || *ku != sw.k
             || *ng != sw.n
@@ -2694,7 +2678,7 @@ fn verify_decode_fusions(
                 "op_gate/op_up geometry, weights, kernel, or input mismatch".to_owned(),
             ));
         }
-        let Some(wt) = ggml_weight_encoding_type(wg.encoding) else {
+        let Some(wt) = GgmlType::of(wg.encoding) else {
             return Err(err(&sub, "unsupported GGML weight encoding".to_owned()));
         };
         let x_d = graph
@@ -2783,15 +2767,7 @@ fn verify_decode_fusions(
                 ));
             }
             let (n_dn, k_dn, _, _, _, _) = compute_at(op_dn, &sub)?;
-            if !matches!(
-                k_dn,
-                "cuda_backend::ggml_q8_0_linear"
-                | "cuda_backend::ggml_q5_0_linear"
-                | "cuda_backend::ggml_q5_1_linear"
-                | "cuda_backend::ggml_q4k_linear"
-                | "cuda_backend::ggml_q5k_linear"
-                | "cuda_backend::ggml_q6k_linear"
-            ) || !matches!(&n_dn.op, OpKind::Linear { in_features, .. } if *in_features == sw.n)
+            if !is_cuda_ggml_linear_kernel(k_dn) || !matches!(&n_dn.op, OpKind::Linear { in_features, .. } if *in_features == sw.n)
             {
                 return Err(err(
                     &sub,
@@ -2868,17 +2844,7 @@ fn verify_decode_fusions(
                     format!("member {} op {} is not Linear(bias: None)", mi, m.op_idx),
                 ));
             };
-            if !matches!(
-                k_id,
-                "cublaslt_matmul_bf16"
-                    | "cublaslt_matmul_f16"
-                    | "cuda_backend::ggml_q8_0_linear"
-                    | "cuda_backend::ggml_q5_0_linear"
-                    | "cuda_backend::ggml_q5_1_linear"
-                    | "cuda_backend::ggml_q4k_linear"
-                    | "cuda_backend::ggml_q5k_linear"
-                    | "cuda_backend::ggml_q6k_linear"
-            ) || w_slot.is_some()
+            if !(matches!(k_id, "cublaslt_matmul_bf16" | "cublaslt_matmul_f16") || is_cuda_ggml_linear_kernel(k_id)) || w_slot.is_some()
                 || weight.bytes == 0
                 || !weight.bytes.is_multiple_of(256)
                 || *in_features != sib.in_features
@@ -3169,15 +3135,7 @@ fn verify_decode_fusions(
                     continue;
                 }
                 let (cn, ck, _, _, _, _) = compute_at(c_op, &sub)?;
-                if matches!(
-                    ck,
-                    "cuda_backend::ggml_q8_0_linear"
-                | "cuda_backend::ggml_q5_0_linear"
-                | "cuda_backend::ggml_q5_1_linear"
-                | "cuda_backend::ggml_q4k_linear"
-                | "cuda_backend::ggml_q5k_linear"
-                | "cuda_backend::ggml_q6k_linear"
-                ) && cn.inputs.first() == Some(&rn.norm_out_val)
+                if is_cuda_ggml_linear_kernel(ck) && cn.inputs.first() == Some(&rn.norm_out_val)
                     && matches!(&cn.op, OpKind::Linear { in_features, .. } if *in_features == dim)
                 {
                     own_ops.insert(c_op);
@@ -3210,17 +3168,7 @@ fn verify_decode_fusions(
                 || df.fused_ggml_swiglu.contains_key(&mid)
                 || df.fused_sibling_linear.get(&mid).is_some_and(|s| s.is_ggml)
                 || compute_at(mid, &sub).is_ok_and(|(_, ck, _, _, _, _)| {
-                    matches!(
-                        ck,
-                        "gemm_int8_mma"
-                            | "gemm_fp8_tma"
-                            | "cuda_backend::ggml_q8_0_linear"
-                            | "cuda_backend::ggml_q5_0_linear"
-                            | "cuda_backend::ggml_q5_1_linear"
-                            | "cuda_backend::ggml_q4k_linear"
-                            | "cuda_backend::ggml_q5k_linear"
-                            | "cuda_backend::ggml_q6k_linear"
-                    )
+                    matches!(ck, "gemm_int8_mma" | "gemm_fp8_tma") || is_cuda_ggml_linear_kernel(ck)
                 })
             {
                 return Err(err(
@@ -3517,15 +3465,7 @@ fn verify_decode_fusions(
                     ..
                 }
             )
-            || !matches!(
-                k_o,
-                "cuda_backend::ggml_q8_0_linear"
-                | "cuda_backend::ggml_q5_0_linear"
-                | "cuda_backend::ggml_q5_1_linear"
-                | "cuda_backend::ggml_q4k_linear"
-                | "cuda_backend::ggml_q5k_linear"
-                | "cuda_backend::ggml_q6k_linear"
-            )
+            || !is_cuda_ggml_linear_kernel(k_o)
             || !matches!(n_o.op, OpKind::Linear { bias: None, .. })
         {
             return Err(err(&sub, "F32 full-attn chain op kind mismatch".to_owned()));
@@ -3931,15 +3871,7 @@ fn verify_decode_fusions(
             let (n_sub, k_sub, _, _, _, _) = compute_at(st.op_sub, &step_sub)?;
             let (n_add, _, _, _, _, _) = compute_at(st.op_add, &step_sub)?;
             let (n_norm, _, _, _, _, _) = compute_at(st.op_norm, &step_sub)?;
-            if !matches!(
-                k_sub,
-                "cuda_backend::ggml_q8_0_linear"
-                | "cuda_backend::ggml_q5_0_linear"
-                | "cuda_backend::ggml_q5_1_linear"
-                | "cuda_backend::ggml_q4k_linear"
-                | "cuda_backend::ggml_q5k_linear"
-                | "cuda_backend::ggml_q6k_linear"
-            ) || !matches!(
+            if !is_cuda_ggml_linear_kernel(k_sub) || !matches!(
                 &n_sub.op,
                 OpKind::Linear { out_features, bias: None, .. } if *out_features == chain.hidden_dim
             ) || !matches!(n_add.op, OpKind::Elementwise(ElementwiseOp::Add))

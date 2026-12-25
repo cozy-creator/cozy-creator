@@ -489,7 +489,7 @@ typedef struct StrassenQsaSparseAttnDesc {
 } StrassenQsaSparseAttnDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (252 slots)
+ * C-ABI kernel prototypes (254 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -882,6 +882,12 @@ STRASSEN_EXPORT CuResult interpolate_bilinear_f16(const void* src, void* dst, in
 
 STRASSEN_KERNEL(fn_type = "FnStrassenBilinearInterpolateNchw", unit = "custom/resample.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f32")
 STRASSEN_EXPORT CuResult interpolate_bilinear_f32(const void* src, void* dst, int batch, int channels, int in_h, int in_w, int out_h, int out_w, int align_corners, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenKvDequantizeFp8E4m3", unit = "custom/kv_fp8.cu", group = "quant", precision = "ieee", sm = "all", os = "all", domain = "fp8_e4m3")
+STRASSEN_EXPORT CuResult kv_dequantize_fp8_e4m3(const uint8_t* src_fp8, const float* src_scales, void* dst, int32_t dst_dtype, int64_t outer_count, int64_t seq_len, int64_t heads, int64_t head_dim, int32_t layout_bhsd, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenKvQuantizeFp8E4m3", unit = "custom/kv_fp8.cu", group = "quant", precision = "ieee", sm = "all", os = "all", domain = "fp8_e4m3")
+STRASSEN_EXPORT CuResult kv_quantize_fp8_e4m3(const void* src, uint8_t* dst_fp8, float* dst_scales, int32_t src_dtype, int64_t outer_count, int64_t seq_len, int64_t heads, int64_t head_dim, int32_t layout_bhsd, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenL2NormalizeRowsF32", unit = "custom/norm.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f32")
 STRASSEN_EXPORT CuResult l2_normalize_f32(const void* src, void* dst, int64_t rows, int cols, float eps, cudaStream_t stream);
@@ -1442,6 +1448,8 @@ STRASSEN_BUNDLE_FIELD(int8_tma_gemm, gemm_int8_tma, false)
 STRASSEN_BUNDLE_FIELD(int8_gemv, gemv_int8_hadamard, false)
 STRASSEN_BUNDLE_FIELD(fp8_quantize, quantize_fp8_rowwise, false)
 STRASSEN_BUNDLE_FIELD(fp8_gemm, gemm_fp8_tma, false)
+STRASSEN_BUNDLE_FIELD(kv_quantize_fp8_e4m3, kv_quantize_fp8_e4m3, false)
+STRASSEN_BUNDLE_FIELD(kv_dequantize_fp8_e4m3, kv_dequantize_fp8_e4m3, false)
 STRASSEN_BUNDLE_FIELD(cutlass_fp8_gemm_evt_workspace_bytes, gemm_fp8_gated_residual_tma_workspace_bytes, false)
 STRASSEN_BUNDLE_FIELD(cutlass_fp8_gemm_evt_res_gate_sm120, gemm_fp8_gated_residual_tma, false)
 STRASSEN_BUNDLE_FIELD(svdq_quantize, svdquant_quantize, false)

@@ -9,7 +9,7 @@ use crate::{
     device_executor::{Answer, Request, StageMemoStore},
     reclaim,
 };
-use platform::durable::Mode;
+use platform::durable::{Mode, create_dir_below};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -69,7 +69,7 @@ fn key_ok(key: &str) -> bool {
 
 impl Memo {
     pub(crate) fn open(root: PathBuf) -> io::Result<Self> {
-        fs::create_dir_all(&root)?;
+        create_dir_below(root.parent().unwrap_or(&root), &root)?;
         Ok(Self {
             root,
             state: Mutex::default(),
@@ -206,7 +206,7 @@ impl Memo {
         let staged = self
             .root
             .join(format!(".{}-{}", offer.key, std::process::id()));
-        fs::create_dir_all(&staged)?;
+        create_dir_below(&self.root, &staged)?;
         let cost_us = (offer.cost_ms.max(0.0) * 1000.0) as u64;
         fs::write(staged.join(format!("{sha256}-{cost_us}")), &raw)?;
         let _ = fs::remove_dir(&home); // an emptied home, if one is left

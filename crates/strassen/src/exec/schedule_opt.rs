@@ -32,7 +32,7 @@ pub use decode::{
     plan_decode_fusions, sibling_linear_output_consumers_max_use, weight_mirror,
 };
 pub(super) use decode::reads_raw_while_writing;
-pub(crate) use decode::{ggml_weight_encoding_type, weight_dense_dtype};
+pub(crate) use decode::weight_dense_dtype;
 pub(super) use late_reads::late_reads;
 
 /// An int8 or fp8 linear's activation quantization workspace: quantized `[m, k]` (1 B/elem)

@@ -27,6 +27,7 @@ use executor_api::{
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
+use platform::shm::{SharedSlab, SharedSlabRo};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tensorfs::sha256::hex_digest;
@@ -43,13 +44,13 @@ use crate::host_binding::{
 };
 use crate::media_io::ImageFormat;
 use crate::plugin_host::{
-    PluginRegistry, ResolvedCheckpoint, TeBinding, check_te_binding_servable,
-    resolve_checkpoint_for_binding,
+    NativeTeEligibility, NativeTeUnavailableReason, PluginRegistry, ResolvedCheckpoint, TeBinding,
+    evaluate_te_binding_load, resolve_checkpoint_for_binding,
 };
 #[cfg(test)]
 use crate::plugin_host::resolve_checkpoint;
 use crate::model_need::{
-    AnswerDemux, DeliveredAnswer, FrameSink, FrameSinkWriter, IpcObjectFetcher, SharedWriter,
+    AnswerDemux, DeliveredAnswer, FrameSink, FrameSinkWriter, IpcObjectFetcher, SendSlab, SharedWriter,
     SwappableObjectFetcher,
 };
 use crate::worker_state::WorkerState;
@@ -73,7 +74,7 @@ use cozy_wasm_host::{
 use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
 use strassen::internal::tokenizer::Tokenizer;
-use strassen::internal::weights::{CheckpointResolver, ResolvedModelWeights};
+use strassen::internal::weights::ResolvedModelWeights;
 use strassen::{Error, Result};
 use strassen_model::LazyResource;
 
@@ -125,9 +126,6 @@ pub struct ServerConfig {
     /// (`cozy __cozy_wasm_gpu_worker`, `#4591`) with its own dedicated CUDA/Metal context,
     /// zero multi-lane sharing, and fail-closed `wasm_module` requirement.
     pub isolated_custom_gpu_kernel_worker: bool,
-    /// Enable strict live `StepVerifier` mode (`--verify-plan`) for every invoke served by this
-    /// session (may also be requested per-invoke via `Invoke::verify_plan`).
-    pub verify_plan: bool,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -149,7 +147,6 @@ impl std::fmt::Debug for ServerConfig {
                 "isolated_custom_gpu_kernel_worker",
                 &self.isolated_custom_gpu_kernel_worker,
             )
-            .field("verify_plan", &self.verify_plan)
             .finish_non_exhaustive()
     }
 }
@@ -172,7 +169,6 @@ impl Default for ServerConfig {
             wasm_sandbox: WasmSandboxConfig::default(),
             builtin_handler: None,
             isolated_custom_gpu_kernel_worker: false,
-            verify_plan: false,
         }
     }
 }
@@ -296,57 +292,82 @@ impl OwnedBoundSlot {
     }
 }
 
-/// `(total, pinned, blocks)` bytes of a component from its header's pack-time group table (`cozytensors/2`), `None` without one.
-fn header_group_layout(header: &tensorfs::format::Header, component: &str) -> Option<(u64, u64, Vec<u64>)> {
-    let groups = header.component_groups(component)?;
-    group_layout(header, component, groups.values().map(|group| (group.kind, group.aligned_bytes)))
-}
-
-/// The same for a checkpoint without the table, by the rule that packing would group its tensors with. For families that have
-/// neither a [`DitLoadedPlan`] nor the LLM layout: without blocks every weight counts as pinned, and a small card is refused.
-fn derived_group_layout(header: &tensorfs::format::Header, component: &str) -> Option<(u64, u64, Vec<u64>)> {
-    let tensors = &header.component(component)?.tensors;
-    group_layout(header, component, tensors.iter().map(|t| (tensorfs_tools::format::layout::default_group_for_key(&t.key).1, stored_tensor_bytes(t))))
-}
-
-fn stored_tensor_bytes(t: &tensorfs::format::Tensor) -> u64 {
-    let stored: u64 = t.locations().into_iter().map(|(_, at)| at.length).sum();
-    match &t.body {
-        tensorfs::format::Body::Data(_) => stored.max(t.dtype.byte_len(&t.shape).unwrap_or(0)),
-        tensorfs::format::Body::Encoded { .. } => stored,
-    }
-}
-
-/// Sums groups into `(total, pinned, blocks)`. Tensors that stay in host RAM (Qwen4's PLE tables) are taken off the pinned part.
-fn group_layout(
+/// Compute exact `(total_stored_bytes, pinned_bytes, block_bytes)` directly from a `cozytensors/2`
+/// header's pack-time [`tensorfs::format::GroupMeta`] table (`tfs-324` Phase 3).
+///
+/// Subtracts CPU-resident tensors (e.g., Qwen4 PLE embedding tables) from `PinnedShared` so GPU
+/// VRAM admission never over-counts host-only tables.
+fn extract_v2_header_group_layout(
     header: &tensorfs::format::Header,
     component: &str,
-    groups: impl Iterator<Item = (tensorfs::format::GroupKind, u64)>,
 ) -> Option<(u64, u64, Vec<u64>)> {
-    use tensorfs::format::GroupKind;
-    let (mut pinned, mut blocks, mut any) = (0u64, BTreeMap::<u32, u64>::new(), false);
-    for (kind, bytes) in groups {
-        any = true;
-        let sum = match kind {
-            GroupKind::PinnedShared | GroupKind::StageOnly => &mut pinned,
-            GroupKind::StreamedBlock { index } => blocks.entry(index).or_insert(0),
-        };
-        *sum = sum.saturating_add(bytes);
+    let groups = header.component_groups(component)?;
+    if groups.is_empty() {
+        return None;
     }
-    let on_host: u64 = header.component(component).map_or(0, |comp| {
-        comp.tensors.iter().filter(|t| tensorfs::precision::is_cpu_resident_tensor(&t.key)).map(stored_tensor_bytes).sum()
-    });
-    pinned = pinned.saturating_sub(on_host);
-    let blocks: Vec<u64> = blocks.into_values().collect();
-    any.then(|| (blocks.iter().fold(pinned, |total, &b| total.saturating_add(b)), pinned, blocks))
+    let (cpu_pinned_bytes, cpu_total_bytes): (u64, u64) = header
+        .component(component)
+        .map(|comp| {
+            let mut cpu_pinned = 0u64;
+            let mut cpu_total = 0u64;
+            for t in &comp.tensors {
+                if !tensorfs::precision::is_cpu_resident_tensor(&t.key) {
+                    continue;
+                }
+                let loc_bytes: u64 = t.locations().into_iter().map(|(_, at)| at.length).sum();
+                let bytes = match &t.body {
+                    tensorfs::format::Body::Data(_) => {
+                        loc_bytes.max(t.dtype.byte_len(&t.shape).unwrap_or(0))
+                    }
+                    tensorfs::format::Body::Encoded { .. } => loc_bytes,
+                };
+                cpu_total = cpu_total.saturating_add(bytes);
+                let in_pinned = header
+                    .tensor_group_id(component, &t.key)
+                    .and_then(|gid| groups.get(&gid))
+                    .is_some_and(|meta| meta.kind == tensorfs::format::GroupKind::PinnedShared);
+                if in_pinned {
+                    cpu_pinned = cpu_pinned.saturating_add(bytes);
+                }
+            }
+            (cpu_pinned, cpu_total)
+        })
+        .unwrap_or((0, 0));
+    let mut pinned: u64 = 0;
+    let mut total: u64 = 0;
+    let mut by_block: BTreeMap<u32, u64> = BTreeMap::new();
+    for meta in groups.values() {
+        total = total.saturating_add(meta.aligned_bytes);
+        match meta.kind {
+            tensorfs::format::GroupKind::PinnedShared => {
+                pinned = pinned.saturating_add(meta.aligned_bytes);
+            }
+            tensorfs::format::GroupKind::StreamedBlock { index } => {
+                let entry = by_block.entry(index).or_insert(0);
+                *entry = entry.saturating_add(meta.aligned_bytes);
+            }
+            tensorfs::format::GroupKind::StageOnly => {
+                // StageOnly groups (LM head, vision tower, MTP draft, AdaLN tables, grafted LoRAs)
+                // are staged on demand and must stay in `total` only — NOT `pinned` — matching
+                // `ResolvedModelWeights::from_v2_header` so 6 GiB VRAM caps do not blow up.
+            }
+        }
+    }
+    if cpu_pinned_bytes > 0 {
+        pinned = pinned.saturating_sub(cpu_pinned_bytes.min(pinned));
+    }
+    if cpu_total_bytes > 0 {
+        total = total.saturating_sub(cpu_total_bytes.min(total));
+    }
+    let blocks: Vec<u64> = by_block.into_values().collect();
+    if blocks.is_empty() {
+        Some((total, total, Vec::new()))
+    } else {
+        Some((total, pinned, blocks))
+    }
 }
 
-struct DitLoadedPlan {
-    weights: ResolvedModelWeights,
-    regime: varena::ExecutionRegime,
-}
-
-/// A construction's LLM text encoder and whether a native encoder can serve it on this build.
+/// A construction's LLM text encoder, and why no native encoder can serve it on this build, when none can.
 #[derive(Clone, Debug)]
 struct LlmTe {
     binding: TeBinding,
@@ -354,7 +375,7 @@ struct LlmTe {
         not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
         allow(dead_code)
     )]
-    servable: bool,
+    unservable: Option<String>,
 }
 
 struct LoadedConstruction {
@@ -369,15 +390,13 @@ struct LoadedConstruction {
     /// Package-level [`EntrypointCapabilities`] baseline (derived from `spec` / manifest).
     capabilities: EntrypointCapabilities,
     model: ResolvedCheckpoint,
-    dit_plan: Option<DitLoadedPlan>,
     /// Execution regime selected directly from a `cozytensors/2` header's pack-time
-    /// `component_groups` (`tfs-325` Phase 2.5), bypassing `DitArchitecture` / `CheckpointResolver`.
-    v2_regime: Option<varena::ExecutionRegime>,
-    /// Physical per-layer weight layout `(total_stored_bytes, pinned_bytes, block_bytes)` parsed
-    /// from `cozytensors/2` `component_groups` (`header_group_layout`), native LLM checkpoint headers
-    /// (`extract_llm_block_layout`) or tensor names (`derived_group_layout`), with 100% weight coverage
-    /// for VRAM regime selection and live admission (`cr-445`, `tfs-325`).
-    block_layout: Option<(u64, u64, Vec<u64>)>,
+    /// `component_groups` (`tfs-324` Phase 3).
+    execution_regime: Option<varena::ExecutionRegime>,
+    /// Physical per-group weight layout `(total_stored_bytes, pinned_bytes, block_bytes)` parsed
+    /// directly from `cozytensors/2` `component_groups` (`extract_v2_header_group_layout`),
+    /// guaranteeing 100% total weight coverage for VRAM regime selection and live admission.
+    weight_layout: Option<(u64, u64, Vec<u64>)>,
     primary_checkpoint: Arc<Checkpoint>,
     /// The LLM text encoder this model's prompts need (`None` when the model does not use an LLM TE).
     llm_te: Option<LlmTe>,
@@ -501,9 +520,7 @@ impl LoadedConstruction {
     /// `WarmResidency::HostRam`.
     fn estimated_host_ram_bytes(&self) -> u64 {
         let mut total = 0u64;
-        if let Some(plan) = &self.dit_plan {
-            total = total.saturating_add(plan.weights.total_stored_bytes);
-        } else if let Some((layout_total, _, _)) = &self.block_layout {
+        if let Some((layout_total, _, _)) = &self.weight_layout {
             total = total.saturating_add(*layout_total);
         }
         if total == 0 {
@@ -559,9 +576,9 @@ impl LoadedConstruction {
             }
         }
         if total == 0
-            && let Some(plan) = &self.dit_plan
+            && let Some((layout_total, _, _)) = &self.weight_layout
         {
-            total = plan.weights.total_stored_bytes;
+            total = *layout_total;
         }
         if total == 0 {
             for obj in self.primary_checkpoint.header().objects() {
@@ -573,7 +590,7 @@ impl LoadedConstruction {
 
     /// Bundled `"vae"` component weight bytes when the resolved VAE lives inside the same
     /// checkpoint manifest as `primary_checkpoint` (so `seen.insert(primary_sha)` would otherwise
-    /// skip it even though `DitLoadedPlan` only accounts for `arch.component_name()`).
+    /// skip it even though `weight_layout` only accounts for `model.component_name()`).
     fn bundled_vae_weight_bytes(&self) -> u64 {
         let Some(vae_ck) = self.resolved_vae_checkpoint() else {
             return 0;
@@ -637,48 +654,28 @@ impl LoadedConstruction {
     }
 
     fn block_count(&self) -> usize {
-        self.dit_plan
+        self.weight_layout
             .as_ref()
-            .map(|p| p.weights.blocks.len())
-            .or_else(|| self.block_layout.as_ref().map(|(_, _, b)| b.len()))
+            .map(|(_, _, b)| b.len())
             .unwrap_or(0)
     }
 
     fn verified_peak_vram(&self) -> u64 {
-        self.dit_plan
+        self.weight_layout
             .as_ref()
-            .map(|p| p.weights.total_stored_bytes)
-            .or_else(|| self.block_layout.as_ref().map(|(total, _, _)| *total))
+            .map(|(total, _, _)| *total)
             .unwrap_or(0)
     }
 
     fn residency_mode_value(&self) -> Option<Value> {
-        self.dit_plan
-            .as_ref()
-            .map(|p| p.regime)
-            .or(self.v2_regime)
+        self.execution_regime
             .map(|regime| Value::String(execution_regime_name(regime).to_owned()))
     }
 
     /// Explicit [`RegimeWeightProfile`] for `varena::select_regime` (zero subtraction).
     fn regime_weight_profile(&self) -> RegimeWeightProfile {
         let weight_bytes = self.estimated_gpu_weight_bytes();
-        if let Some(plan) = self.dit_plan.as_ref() {
-            let max_block = plan
-                .weights
-                .blocks
-                .iter()
-                .map(|b| b.aligned_bytes)
-                .max()
-                .unwrap_or(0);
-            return RegimeWeightProfile {
-                total_weight_bytes: plan.weights.total_stored_bytes.max(weight_bytes),
-                pinned_weight_bytes: plan.weights.pinned.aligned_bytes,
-                max_block_bytes: max_block,
-                tiled_activation_bytes: 0,
-            };
-        }
-        if let Some((total, pinned, blocks)) = self.block_layout.as_ref() {
+        if let Some((total, pinned, blocks)) = self.weight_layout.as_ref() {
             let max_block = blocks.iter().copied().max().unwrap_or(0);
             return RegimeWeightProfile {
                 total_weight_bytes: (*total).max(weight_bytes),
@@ -695,25 +692,12 @@ impl LoadedConstruction {
         }
     }
 
-    /// Infer the model's hidden dimension directly from its resolved block tensor shapes
+    /// Infer the model's hidden dimension directly from its `cozytensors/2` block 0 tensor shapes
     /// (zero hardcoded model names; defaults to `3072` when no 2D block weights exist).
     fn inferred_hidden_dim(&self) -> usize {
         let mut dims: Vec<usize> = Vec::new();
-        if let Some(plan) = self.dit_plan.as_ref() {
-            if let Some(first_block) = plan.weights.blocks.first() {
-                for t in &first_block.tensors {
-                    if t.logical_shape.len() == 2 {
-                        let d0 = usize::try_from(t.logical_shape[0]).unwrap_or(0);
-                        let d1 = usize::try_from(t.logical_shape[1]).unwrap_or(0);
-                        let smaller = d0.min(d1);
-                        if smaller >= 512 && smaller <= 16384 {
-                            dims.push(smaller);
-                        }
-                    }
-                }
-            }
-        } else if self.primary_checkpoint.header().is_v2() {
-            let hdr = self.primary_checkpoint.header();
+        let hdr = self.primary_checkpoint.header();
+        if hdr.is_v2() {
             for t in hdr.group_tensors(self.model.component_name(), 1) {
                 if t.shape.len() == 2 {
                     let d0 = usize::try_from(t.shape[0]).unwrap_or(0);
@@ -742,19 +726,7 @@ impl LoadedConstruction {
     ) -> LiveAdmissionSpec {
         let weight_bytes = self.estimated_gpu_weight_bytes();
         let (total_weight_bytes, pinned_weight_bytes, block_vmm_bytes) =
-            if let Some(plan) = self.dit_plan.as_ref() {
-                let blocks: Vec<u64> = plan
-                    .weights
-                    .blocks
-                    .iter()
-                    .map(|b| crate::gpu_residency::vmm_align_saturating(b.aligned_bytes))
-                    .collect();
-                (
-                    plan.weights.total_stored_bytes.max(weight_bytes),
-                    plan.weights.pinned.aligned_bytes,
-                    blocks,
-                )
-            } else if let Some((total, pinned, blocks)) = self.block_layout.as_ref() {
+            if let Some((total, pinned, blocks)) = self.weight_layout.as_ref() {
                 let block_vmm: Vec<u64> = blocks
                     .iter()
                     .map(|&b| crate::gpu_residency::vmm_align_saturating(b))
@@ -1043,6 +1015,10 @@ pub struct ExecutorSession {
     wasm_construction_use_seq: HashMap<String, u64>,
     call_interfaces: Vec<executor_api::CallInterface>,
     request_seq: Arc<AtomicU64>,
+    /// The state that came with an `Invoke` that goes on with a paused call.
+    resume_state: Option<SharedSlabRo>,
+    /// The state of the call that just paused, for its reply to take along.
+    paused_state: Option<SharedSlabRo>,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     yield_registry: Arc<ActiveYieldRegistry>,
@@ -1160,6 +1136,8 @@ impl ExecutorSession {
             wasm_construction_use_seq: HashMap::new(),
             call_interfaces: Vec::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
+            resume_state: None,
+            paused_state: None,
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             yield_registry: Arc::new(ActiveYieldRegistry::default()),
@@ -2911,21 +2889,25 @@ impl ExecutorSession {
                     .saturating_sub(crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES)
             });
         let header = primary_checkpoint.header();
-        let v2_layout = header
-            .is_v2()
-            .then(|| header_group_layout(header, model.component_name()))
-            .flatten();
-        let block_layout = v2_layout.or_else(|| {
-            if model.family() == "llm" {
-                strassen_model::native_llm::extract_llm_block_layout(header, model.component_name())
-            } else if model.as_dit().is_none() {
-                derived_group_layout(header, model.component_name())
-            } else {
-                None
+        if !header.is_v2() {
+            return refusal(
+                "load",
+                "weight_validation_failed",
+                tensorfs::format::V2_REQUIRED_ERROR,
+            );
+        }
+        for (slot_name, slot) in &slots {
+            if !is_adapter_or_lora_slot(slot) && !slot.checkpoint.header().is_v2() {
+                return refusal(
+                    "load",
+                    "weight_validation_failed",
+                    &format!("slot `{slot_name}`: {}", tensorfs::format::V2_REQUIRED_ERROR),
+                );
             }
-        });
-        let (dit_plan, v2_regime, stored_bytes, dominant_lane) =
-            if let (true, Some((total, pinned, blocks))) = (header.is_v2(), block_layout.as_ref()) {
+        }
+        let weight_layout = extract_v2_header_group_layout(header, model.component_name());
+        let (execution_regime, stored_bytes, dominant_lane) =
+            if let Some((total, pinned, blocks)) = weight_layout.as_ref() {
                 let max_block = blocks.iter().copied().max().unwrap_or(0);
                 let v2_profile = RegimeWeightProfile {
                     total_weight_bytes: *total,
@@ -2939,52 +2921,18 @@ impl ExecutorSession {
                     .component(model.component_name())
                     .map(strassen_model::detect_component_quant_lane)
                     .unwrap_or(QuantLane::Bf16);
-                (None, Some(regime), *total, lane)
-            } else if let Some(arch) = model.as_dit() {
-                let weights = match CheckpointResolver::resolve(header, arch) {
-                    Ok(w) => w,
-                    Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
-                };
-                let max_block = weights
-                    .blocks
-                    .iter()
-                    .map(|b| b.aligned_bytes)
-                    .max()
-                    .unwrap_or(0);
-                let dit_profile = RegimeWeightProfile {
-                    total_weight_bytes: weights.total_stored_bytes,
-                    pinned_weight_bytes: weights.pinned.aligned_bytes,
-                    max_block_bytes: max_block,
-                    tiled_activation_bytes: 0,
-                };
-                let dit_regime = varena::select_regime(dit_profile.to_regime_input(load_usable, 0));
-                let total_bytes = weights.total_stored_bytes;
-                let lane = weights.dominant_lane;
-                (
-                    Some(DitLoadedPlan {
-                        weights,
-                        regime: dit_regime.regime,
-                    }),
-                    None,
-                    total_bytes,
-                    lane,
-                )
+                (Some(regime), *total, lane)
             } else {
-                let total_bytes = block_layout
-                    .as_ref()
-                    .map(|(t, _, _)| *t)
-                    .unwrap_or_else(|| {
-                        header
-                            .component(model.component_name())
-                            .map(|c| {
-                                c.tensors
-                                    .iter()
-                                    .map(|t| t.dtype.byte_len(&t.shape).unwrap_or(0))
-                                    .sum::<u64>()
-                            })
-                            .unwrap_or(0)
-                    });
-                (None, None, total_bytes, QuantLane::Bf16)
+                let total_bytes = header
+                    .component(model.component_name())
+                    .map(|c| {
+                        c.tensors
+                            .iter()
+                            .map(|t| t.dtype.byte_len(&t.shape).unwrap_or(0))
+                            .sum::<u64>()
+                    })
+                    .unwrap_or(0);
+                (None, total_bytes, QuantLane::Bf16)
             };
 
         let variant = model.variant_name().to_owned();
@@ -3024,7 +2972,7 @@ impl ExecutorSession {
                 }
                 None => text_encoder_binding.is_some(),
             };
-        let llm_te = uses_llm_te.then(|| {
+        let llm_te = if uses_llm_te {
             let binding = text_encoder_binding
                 .map(|(snapshot, store, component)| TeBinding {
                     snapshot,
@@ -3038,9 +2986,39 @@ impl ExecutorSession {
                 .unwrap_or_default();
             let bound: Vec<(&str, &Arc<Checkpoint>)> =
                 slots.iter().map(|(k, s)| (k.as_str(), &s.checkpoint)).collect();
-            let servable = check_te_binding_servable(&binding, &bound).is_ok();
-            LlmTe { binding, servable }
-        });
+            let unservable = match evaluate_te_binding_load(&binding, &bound) {
+                NativeTeEligibility::Eligible { .. } => None,
+                NativeTeEligibility::Unavailable {
+                    reason: NativeTeUnavailableReason::UnsupportedCheckpointFormat,
+                    detail,
+                } => {
+                    return refusal("load", "weight_validation_failed", &detail);
+                }
+                NativeTeEligibility::Unavailable { reason, detail } => {
+                    tracing::warn!(
+                        ?reason,
+                        %detail,
+                        snapshot = %binding.snapshot.display(),
+                        "{}",
+                        LlmUnavailable
+                    );
+                    let model = binding
+                        .model_name
+                        .as_ref()
+                        .map(|name| format!("{name}: "))
+                        .unwrap_or_default();
+                    Some(match reason {
+                        NativeTeUnavailableReason::UnsupportedArchitecture => {
+                            format!("{model}{detail}")
+                        }
+                        _ => LlmUnavailable.to_string(),
+                    })
+                }
+            };
+            Some(LlmTe { binding, unservable })
+        } else {
+            None
+        };
 
         let mut loaded = LoadedConstruction {
             application: construction_application,
@@ -3048,9 +3026,8 @@ impl ExecutorSession {
             spec,
             capabilities,
             model,
-            dit_plan,
-            v2_regime,
-            block_layout,
+            execution_regime,
+            weight_layout,
             primary_checkpoint,
             llm_te,
             slots,
@@ -5205,6 +5182,7 @@ impl ExecutorSession {
         let req_id = invoke.request_id.clone();
         let (worker_state, answering, places) = (Arc::clone(&self.worker_state), Arc::clone(&self.active_llm_tasks), self.places.clone());
         let report_dev = first_device_ordinal(&self.devices).unwrap_or(0);
+        let resume_state = self.resume_state.take();
         let finish_frame = |sink: &mut InvokeSink<'_, W>, mut frame: Frame| -> io::Result<Option<Frame>> {
             if frame.request_id.is_empty() && !req_id.is_empty() {
                 frame.request_id = req_id.clone();
@@ -5780,7 +5758,7 @@ impl ExecutorSession {
             }
         }
 
-        let (active_comm_key, active_comm_gen, active_pg, resume_checkpoint_bytes, pause_checkpoint_path) =
+        let (active_comm_key, active_comm_gen, active_pg, resume_checkpoint_bytes) =
             if mode == ConcurrencyMode::Exclusive {
                 if let Some(ref boot) = invoke.nccl_bootstrap {
                     let comm_id = boot.effective_comm_id();
@@ -5882,20 +5860,17 @@ impl ExecutorSession {
                         .as_ref()
                         .is_some_and(|b| b.world_size > 1 && b.rank > 0);
                 let resume_bytes: Option<Arc<[u8]>> = if !is_follower {
-                    if let Some(ref ckpt_path) = invoke.resume_checkpoint {
-                        match fs::read(ckpt_path) {
-                            Ok(bytes) => Some(Arc::from(bytes)),
-                            Err(err) => {
+                    if invoke.resume_checkpoint {
+                        match resume_state {
+                            Some(state) => Some(Arc::from(state.as_slice())),
+                            None => {
                                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                                 return finish_frame(
                                     &mut sink,
                                     typed_invoke_refusal(
                                         invoke.request_id,
                                         "invalid_resume_checkpoint",
-                                        format!(
-                                            "failed to read resume checkpoint {}: {err}",
-                                            ckpt_path.display()
-                                        ),
+                                        "the state to go on from didn't come with the call".into(),
                                         t0,
                                     ),
                                 );
@@ -5907,11 +5882,9 @@ impl ExecutorSession {
                 } else {
                     None
                 };
-                let pause_path = (!is_follower && !invoke.spool.as_os_str().is_empty())
-                    .then(|| invoke.spool.join("step_checkpoint.bin"));
-                (comm_key, comm_gen, pg, resume_bytes, pause_path)
+                (comm_key, comm_gen, pg, resume_bytes)
             } else {
-                (0, 0, None, None, None)
+                (0, 0, None, None)
             };
 
         // Ensure every participating GPU has its own immutable physical capacity, hardware UUID,
@@ -6161,11 +6134,10 @@ impl ExecutorSession {
                 // A prompt no native encoder can serve is refused before idle models are evicted
                 // for it (cr-445).
                 if !prepared_app.call.hints.output_meta.prompt.is_empty()
-                    && self
+                    && let Some(why) = self
                         .constructions
                         .get(&invoke.construction)
-                        .and_then(|c| c.llm_te.as_ref())
-                        .is_some_and(|te| !te.servable)
+                        .and_then(|c| c.llm_te.as_ref()?.unservable.clone())
                 {
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                     return finish_frame(
@@ -6173,7 +6145,7 @@ impl ExecutorSession {
                         typed_invoke_refusal(
                             invoke.request_id,
                             LlmUnavailable::CODE,
-                            LlmUnavailable.to_string(),
+                            why,
                             t0,
                         ),
                     );
@@ -6343,7 +6315,6 @@ impl ExecutorSession {
             active_comm_key,
             active_comm_gen,
             resume_checkpoint_bytes,
-            pause_checkpoint_path,
             child_dispatcher: self.child_dispatcher_of(&req_id),
             mode,
         };
@@ -6357,7 +6328,7 @@ impl ExecutorSession {
                 let _model_need_cancel_guard =
                     self.active_fetcher.serving(&req_id, Some(Arc::clone(&cancel_flag)));
                 let _stage_step_clock_guard = StageStepClockGuard(req_id);
-                let mut frame = run_prepared_plugin_invoke(exec, writer);
+                let mut frame = run_prepared_plugin_invoke(exec, writer, &mut self.paused_state);
                 if frame.poisoned.is_empty()
                     && (!frame.ok
                         || !frame.quiescent
@@ -6411,7 +6382,8 @@ impl ExecutorSession {
                             );
                         }),
                     };
-                    let frame = run_prepared_plugin_invoke(exec, &mut output);
+                    let mut paused_state = None;
+                    let frame = run_prepared_plugin_invoke(exec, &mut output, &mut paused_state);
                     // Whoever waits for the last answer to end finds its memory free to take, and nothing is asked for in an answered call's name.
                     drop(held);
                     active_guard.finish(|last| {
@@ -6425,7 +6397,10 @@ impl ExecutorSession {
                                 last,
                             );
                         }
-                        let _ = write_frame(&mut sink_writer, &frame);
+                        let _ = match paused_state {
+                            Some(state) => send_with_state(&*thread_sink, &frame, &state),
+                            None => write_frame(&mut sink_writer, &frame),
+                        };
                     });
                 });
                 if let Err(err) = spawn_res {
@@ -6684,7 +6659,6 @@ struct PreparedPluginExecution {
     active_comm_key: u64,
     active_comm_gen: u64,
     resume_checkpoint_bytes: Option<Arc<[u8]>>,
-    pause_checkpoint_path: Option<PathBuf>,
     child_dispatcher: Option<Arc<dyn strassen::author::ChildDispatcher>>,
     mode: ConcurrencyMode,
 }
@@ -6692,6 +6666,7 @@ struct PreparedPluginExecution {
 fn run_prepared_plugin_invoke(
     exec: PreparedPluginExecution,
     writer: &mut (dyn Write + Send),
+    paused_state: &mut Option<SharedSlabRo>,
 ) -> Frame {
     let PreparedPluginExecution {
         invoke,
@@ -6728,7 +6703,6 @@ fn run_prepared_plugin_invoke(
         active_comm_key,
         active_comm_gen,
         resume_checkpoint_bytes,
-        pause_checkpoint_path,
         child_dispatcher,
         mode,
     } = exec;
@@ -6816,7 +6790,6 @@ fn run_prepared_plugin_invoke(
         .with_scratch_base(work_base)
         .with_authority_scope(authority_scope)
         .with_resume_checkpoint(resume_checkpoint_bytes)
-        .with_pause_checkpoint_path(pause_checkpoint_path)
         .with_te_binding(te_binding.as_ref());
     if let Some(ref pg) = active_pg {
         run_ctx = run_ctx.with_process_group(Arc::clone(pg));
@@ -6855,13 +6828,23 @@ fn run_prepared_plugin_invoke(
         (res, _) => res,
     };
 
+    let app_res = app_res.and_then(|out| {
+        if let AppOutputs::Paused { state: Some(state), .. } = &out {
+            *paused_state = Some(seal_state(state.bytes()).map_err(|err| InvokeError::Categorized {
+                code: "paused_state",
+                message: err.to_string(),
+            })?);
+        }
+        Ok(out)
+    });
+
     let mut frame = match app_res {
         Ok(app_out) if app_out.is_cancelled() => {
             drop(nccl_guard);
             cancelled_invoke_frame(&req_id, t0)
         }
         Ok(AppOutputs::Paused {
-            checkpoint_path,
+            state,
             next_step,
             total_steps,
             peak_vram_bytes,
@@ -6882,7 +6865,7 @@ fn run_prepared_plugin_invoke(
             attach_frame_adjustments(
                 paused_invoke_frame(
                     &req_id,
-                    checkpoint_path,
+                    state.is_some(),
                     next_step,
                     total_steps,
                     peak,
@@ -7021,6 +7004,24 @@ fn is_weights_only_slot_in_interface(package_interface: Option<&Value>, slot_nam
         }
     }
     saw_weights && !saw_non_weights
+}
+
+fn is_adapter_or_lora_slot(slot: &LoadedSlot) -> bool {
+    if matches!(slot.role, SlotRole::Adapter { .. }) {
+        return true;
+    }
+    let leaf = slot_leaf_name(&slot.slot_name)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    if matches!(leaf.as_str(), "ipadapter" | "pdd" | "plate" | "style")
+        || leaf.contains("lora")
+        || leaf.ends_with("_adapter")
+    {
+        return true;
+    }
+    let comps = slot.checkpoint.header().components();
+    !comps.is_empty() && comps.iter().all(|c| c.class.library == "peft")
 }
 
 fn classify_slot_role(
@@ -8347,11 +8348,14 @@ pub fn send_stage_frame<W: Write + ?Sized>(
     write_frame(writer, &frame)
 }
 
-/// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately.
+/// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately. `phase` is `Denoise` only for the steps of a
+/// loop that can pause: the machine's scheduler counts them against the run's own to tell how much is left.
+#[allow(clippy::too_many_arguments)]
 pub fn send_progress_frame<W: Write + ?Sized>(
     writer: &mut W,
     request_id: &str,
     stage: &str,
+    phase: Option<StagePhase>,
     position: u64,
     total: u64,
     step_ms: f64,
@@ -8368,7 +8372,7 @@ pub fn send_progress_frame<W: Write + ?Sized>(
         kind: Kind::Progress,
         request_id: request_id.to_owned(),
         stage: stage.to_owned(),
-        phase: Some(StagePhase::Denoise),
+        phase,
         position: Some(position),
         total: Some(total),
         stage_fraction: Some(stage_fraction),
@@ -8831,7 +8835,7 @@ fn validate_spool_dir(spool: &Path) -> io::Result<()> {
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(spool)?;
+            platform::durable::create_dir_below(spool.parent().unwrap_or(spool), spool)?;
         }
         Err(e) => return Err(e),
     }
@@ -9510,9 +9514,21 @@ fn cancelled_invoke_frame(request_id: &str, t0: Instant) -> Frame {
     }
 }
 
+/// Memory that has no name and can't be changed any more, holding `state`.
+fn seal_state(state: &[u8]) -> platform::Result<SharedSlabRo> {
+    let mut slab = SharedSlab::create("cozy-paused-state", state.len())?;
+    slab.as_mut_slice().copy_from_slice(state);
+    slab.seal()
+}
+
+/// Sends the reply of a call that paused, and its state right behind.
+fn send_with_state(sink: &dyn FrameSink, frame: &Frame, state: &SharedSlabRo) -> io::Result<()> {
+    sink.send_frame_with_slab(&serde_json::to_value(frame)?, state)
+}
+
 fn paused_invoke_frame(
     request_id: &str,
-    checkpoint_path: Option<PathBuf>,
+    has_state: bool,
     next_step: u32,
     total_steps: u32,
     peak_vram_bytes: u64,
@@ -9530,12 +9546,7 @@ fn paused_invoke_frame(
             code: String::new(),
             message: String::new(),
             traceback: String::new(),
-            paused_checkpoint: checkpoint_path.map(|path| PausedCheckpoint {
-                path,
-                next_step,
-                total_steps,
-                blob_id: String::new(),
-            }),
+            paused_checkpoint: has_state.then_some(PausedCheckpoint { next_step, total_steps }),
         }),
         metrics: Some(Metrics {
             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -10534,10 +10545,12 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     session: &mut ExecutorSession,
     demux: Arc<AnswerDemux>,
     yield_sink: Option<Arc<dyn FrameSink>>,
-    recv_slab: Option<fn(&R) -> std::result::Result<platform::shm::SharedSlabRo, String>>,
+    recv_slab: Option<fn(&R) -> std::result::Result<SharedSlabRo, String>>,
 ) -> Result<()> {
     enum ReaderMsg {
         Command(Command),
+        /// The state for the `Invoke` right behind it to go on from.
+        PausedState(SharedSlabRo),
         Reply(Frame),
         CancelCleanup(String),
         DecodeError(String),
@@ -10550,7 +10563,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let yield_reg = session.yield_registry();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
-    let llm_yield_sink = yield_sink.clone();
+    let (llm_yield_sink, state_sink) = (yield_sink.clone(), yield_sink.clone());
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
@@ -10675,6 +10688,21 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 if tx.send(ReaderMsg::Reply(frame)).is_err() { break; }
                             }
                             Ok(cmd) => {
+                                if let Some(recv) = recv_slab.filter(|_| matches!(&cmd, Command::Invoke(inv) if inv.resume_checkpoint)) {
+                                    let msg = recv(&reader).map_or_else(
+                                        |err| ReaderMsg::IoError(io::Error::other(format!("failed receiving a paused call's state: {err}"))),
+                                        ReaderMsg::PausedState,
+                                    );
+                                    let failed = matches!(msg, ReaderMsg::IoError(_));
+                                    if failed {
+                                        cancel_all_active(&cancel_reg);
+                                        yield_reg.cancel_all();
+                                        reader_demux.close();
+                                    }
+                                    if tx.send(msg).is_err() || failed {
+                                        break;
+                                    }
+                                }
                                 match &cmd {
                                     Command::PrepareRequest(prep) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &prep.request_id);
@@ -10712,6 +10740,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let mut result = Ok(());
     while let Ok(msg) = rx.recv() {
         match msg {
+            ReaderMsg::PausedState(state) => session.resume_state = Some(state),
             ReaderMsg::Command(Command::Invoke(invoke))
                 if llm_yield_sink.is_some()
                     && session.invoke_concurrency_mode(&invoke) == ConcurrencyMode::Multiplexed =>
@@ -10735,7 +10764,11 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                 }
                 match session.handle_command_with_writer(cmd, writer) {
                     Ok(Some(frame)) => {
-                        if let Err(err) = write_frame(&mut *writer, &frame) {
+                        let sent = match (session.paused_state.take(), &state_sink) {
+                            (Some(state), Some(sink)) => send_with_state(&**sink, &frame, &state),
+                            _ => write_frame(&mut *writer, &frame),
+                        };
+                        if let Err(err) = sent {
                             result = Err(Error::Io(err));
                             break;
                         }
@@ -10800,7 +10833,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
 /// `Checkpoint` while keeping `Command::Cancel` responsive out-of-band.
 pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'static>(
     reader: R, writer: W, session: &mut ExecutorSession,
-) -> Result<()> { serve_stream_split_owned_with_slabs(reader, writer, session, None) }
+) -> Result<()> { serve_stream_split_owned_with_slabs(reader, writer, session, None, None) }
 
 /// Pre-release hook executed when a GPU parent parks to await child run(s) (`GEMINI-NEXT-11` §4 #5).
 ///
@@ -10826,9 +10859,10 @@ fn prepare_gpu_park_release(
 
 fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send + 'static>(
     reader: R, writer: W, session: &mut ExecutorSession,
-    recv_slab: Option<fn(&R) -> std::result::Result<platform::shm::SharedSlabRo, String>>,
+    recv_slab: Option<fn(&R) -> std::result::Result<SharedSlabRo, String>>,
+    send_slab: Option<SendSlab<W>>,
 ) -> Result<()> {
-    let mut shared_writer = SharedWriter::new(writer);
+    let mut shared_writer = SharedWriter::new(writer).with_slabs(send_slab);
     let (answer_tx, answer_rx) = mpsc::channel::<DeliveredAnswer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
@@ -10901,7 +10935,13 @@ pub fn serve_ipc_stream_with_session(
 ) -> Result<()> {
     let reader = stream.try_clone()?;
     let shutdown_handle = stream.try_clone().ok();
-    let res = serve_stream_split_owned_with_slabs(reader, stream, &mut session, Some(|s: &LocalStream| platform::shm::recv_slab_fd(s).map_err(|e| e.to_string())));
+    let res = serve_stream_split_owned_with_slabs(
+        reader,
+        stream,
+        &mut session,
+        Some(|s: &LocalStream| platform::shm::recv_slab_fd(s).map_err(|e| e.to_string())),
+        Some(|s: &LocalStream, slab: &SharedSlabRo| platform::shm::send_slab_fd(s, slab).map_err(io::Error::from)),
+    );
     if (res.is_err() || session.is_cuda_poisoned())
         && let Some(handle) = shutdown_handle
     {
@@ -11641,58 +11681,172 @@ mod tests {
     use strassen::prelude::{ModelInputs, Request, entrypoint};
 
     use super::*;
-    use flux_3_klein::Flux3KleinModel;
+    use flux_3_klein::Flux3KleinConfig;
 
     fn align_chunk(offset: u64) -> u64 {
         let align = tensorfs::format::ALIGN;
         (offset + align - 1) & !(align - 1)
     }
 
-    fn build_synthetic_flux2_header_cbor() -> Vec<u8> {
-        let model = Flux3KleinModel::distilled();
-        let mut cursor = 0u64;
-        let mut tensors = Vec::new();
-        for exp in model.expected_tensors() {
-            cursor = align_chunk(cursor);
-            let dtype = Dtype::BF16;
-            let len = dtype.byte_len(&exp.shape).unwrap();
-            tensors.push(Tensor {
-                key: exp.key,
-                dtype,
-                shape: exp.shape,
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: cursor,
-                    length: len,
-                }),
-            });
-            cursor += len;
+    fn build_synthetic_klein_v2_header_cbor(
+        cfg: &Flux3KleinConfig,
+        sha_seed: u8,
+        include_text_encoder: bool,
+    ) -> Vec<u8> {
+        use tensorfs::format::{
+            COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_QWEN3_VL_LM, ComponentV2,
+            GROUP_PINNED_SHARED, GroupKind, GroupMeta,
+        };
+
+        let manifest = flux_3_klein::derive_manifest_from_author_forward(cfg)
+            .expect("derive Flux3Klein manifest");
+        let by_key: BTreeMap<&str, &strassen::manifest::ExpectedWeight> = manifest
+            .weights
+            .iter()
+            .map(|w| (w.key.as_str(), w))
+            .collect();
+
+        let mut pinned_keys: Vec<&str> = Vec::new();
+        let mut block_key_groups: Vec<Vec<&str>> = Vec::new();
+        for grp in &manifest.groups {
+            if grp.weights.is_empty() {
+                continue;
+            }
+            match grp.kind {
+                strassen::models::BlockGroupKind::PinnedShared => {
+                    pinned_keys.extend(grp.weights.iter().map(String::as_str));
+                }
+                strassen::models::BlockGroupKind::StreamedBlock => {
+                    block_key_groups.push(grp.weights.iter().map(String::as_str).collect());
+                }
+            }
         }
-        cursor = align_chunk(cursor);
-        let chunk = ObjectRef {
-            sha256: "0".repeat(64),
-            length: cursor,
+
+        let mut chunks: Vec<ObjectRef> = Vec::new();
+        let mut tensors: Vec<Tensor> = Vec::new();
+        let mut groups: BTreeMap<u32, GroupMeta> = BTreeMap::new();
+        let mut tensor_groups: Vec<u32> = Vec::new();
+
+        let mut push_group = |gid: u32, kind: GroupKind, keys: &[&str]| {
+            if keys.is_empty() {
+                return;
+            }
+            let chunk_idx = chunks.len() as u32;
+            let mut cursor = 0u64;
+            for &key in keys {
+                let w = by_key[key];
+                cursor = align_chunk(cursor);
+                let shape: Vec<u64> = w.shape.to_u64_vec();
+                let len = Dtype::BF16.byte_len(&shape).unwrap();
+                tensors.push(Tensor {
+                    key: w.key.clone(),
+                    dtype: Dtype::BF16,
+                    shape,
+                    body: Body::Data(Location {
+                        chunk: u64::from(chunk_idx),
+                        offset: cursor,
+                        length: len,
+                    }),
+                });
+                tensor_groups.push(gid);
+                cursor += len;
+            }
+            cursor = align_chunk(cursor);
+            chunks.push(ObjectRef {
+                sha256: format!("{:02x}{:062x}", sha_seed, chunk_idx),
+                length: cursor,
+            });
+            groups.insert(
+                gid,
+                GroupMeta {
+                    kind,
+                    aligned_bytes: cursor,
+                },
+            );
         };
-        let comp = Component {
-            name: "transformer".into(),
-            class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
-            config: Config::new(),
-            tensors,
-            assets: BTreeMap::new(),
-            config_file: None,
-        };
-        let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+
+        push_group(GROUP_PINNED_SHARED, GroupKind::PinnedShared, &pinned_keys);
+        for (b_idx, keys) in block_key_groups.iter().enumerate() {
+            let b = b_idx as u32;
+            push_group(b + 1, GroupKind::StreamedBlock { index: b }, keys);
+        }
+
+        let cfg_map = serde_json::to_value(cfg)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        let mut components_v2 = vec![ComponentV2 {
+            component: Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.36.0", "Flux3Transformer2DModel"),
+                config: cfg_map,
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            },
+            arch: COZY_ARCH_FLUX3_KLEIN_DIT.into(),
+            groups,
+            tensor_groups,
+        }];
+
+        if include_text_encoder {
+            let te_chunk_idx = chunks.len() as u32;
+            let te_len = Dtype::BF16.byte_len(&[4, 4]).unwrap();
+            let te_chunk_len = align_chunk(te_len);
+            chunks.push(ObjectRef {
+                sha256: format!("{:02x}{:062x}", sha_seed.wrapping_add(1), te_chunk_idx),
+                length: te_chunk_len,
+            });
+            components_v2.push(ComponentV2 {
+                component: Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "4.51.0", "Qwen3VLForConditionalGeneration"),
+                    config: Config::new(),
+                    tensors: vec![Tensor {
+                        key: "token_embd.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location {
+                            chunk: u64::from(te_chunk_idx),
+                            offset: 0,
+                            length: te_len,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                arch: COZY_ARCH_QWEN3_VL_LM.into(),
+                groups: BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: te_chunk_len,
+                    },
+                )]),
+                tensor_groups: vec![GROUP_PINNED_SHARED],
+            });
+        }
+
+        let header = Header::new_v2(chunks, None, components_v2, Metadata::new()).unwrap();
         header.to_cbor().unwrap()
     }
 
-    /// Synthetic non-Klein `transformer` component header (FLUX.2-style keys) for testing
+    fn build_synthetic_flux2_header_cbor() -> Vec<u8> {
+        build_synthetic_klein_v2_header_cbor(&Flux3KleinConfig::distilled(), 0x10, false)
+    }
+
+    /// Synthetic non-Klein `cozytensors/2` `transformer` component header for testing
     /// cross-family and declared-binding weight validation without linking unmigrated crates.
     fn build_synthetic_foreign_transformer_header_cbor() -> Vec<u8> {
+        use tensorfs::format::{ComponentV2, GROUP_PINNED_SHARED, GroupKind, GroupMeta};
+
         let shape = vec![64u64, 64u64];
         let len = Dtype::BF16.byte_len(&shape).unwrap();
+        let chunk_len = align_chunk(len);
         let chunk = ObjectRef {
             sha256: "f".repeat(64),
-            length: align_chunk(len),
+            length: chunk_len,
         };
         let comp = Component {
             name: "transformer".into(),
@@ -11711,10 +11865,26 @@ mod tests {
             assets: BTreeMap::new(),
             config_file: None,
         };
-        Header::new(vec![chunk], None, vec![comp], Metadata::new())
-            .unwrap()
-            .to_cbor()
-            .unwrap()
+        Header::new_v2(
+            vec![chunk],
+            None,
+            vec![ComponentV2 {
+                component: comp,
+                arch: "cozy.foreign_dit/1".into(),
+                groups: BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: chunk_len,
+                    },
+                )]),
+                tensor_groups: vec![GROUP_PINNED_SHARED],
+            }],
+            Metadata::new(),
+        )
+        .unwrap()
+        .to_cbor()
+        .unwrap()
     }
 
     #[test]
@@ -11779,8 +11949,8 @@ mod tests {
         let base = dir.path().join("base.cozytensors");
         let turbo = dir.path().join("turbo.cozytensors");
         let foreign = dir.path().join("flux.cozytensors");
-        fs::write(&base, build_header_cbor_for_dit(&flux_3_klein::Flux3KleinModel::base())).unwrap();
-        fs::write(&turbo, build_header_cbor_for_dit(&flux_3_klein::Flux3KleinModel::distilled())).unwrap();
+        fs::write(&base, build_synthetic_klein_base_header_cbor()).unwrap();
+        fs::write(&turbo, build_synthetic_flux2_header_cbor()).unwrap();
         fs::write(&foreign, build_synthetic_foreign_transformer_header_cbor()).unwrap();
         for (name, first, second) in [("full", &base, &turbo), ("model", &turbo, &base)] {
             let paths = if name == "full" { ["image.models.full", "image.models.model"] }
@@ -11807,7 +11977,6 @@ mod tests {
             shared: false,
             display_limit: vec![],
             display_pace: None,
-            dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
         })
@@ -11863,8 +12032,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         }))
     }
 
@@ -12036,7 +12204,6 @@ mod tests {
                 shared: false,
                 display_limit: vec![],
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }),
@@ -12150,99 +12317,11 @@ mod tests {
     }
 
     fn build_synthetic_klein_base_header_cbor() -> Vec<u8> {
-        let model = Flux3KleinModel::base();
-        let mut cursor = 0u64;
-        let mut tensors = Vec::new();
-        for exp in model.expected_tensors() {
-            cursor = align_chunk(cursor);
-            let dtype = Dtype::BF16;
-            let len = dtype.byte_len(&exp.shape).unwrap();
-            tensors.push(Tensor {
-                key: exp.key,
-                dtype,
-                shape: exp.shape,
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: cursor,
-                    length: len,
-                }),
-            });
-            cursor += len;
-        }
-        cursor = align_chunk(cursor);
-        let chunk = ObjectRef {
-            sha256: "2".repeat(64),
-            length: cursor,
-        };
-        let comp = Component {
-            name: model.component_name().into(),
-            class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
-            config: Config::new(),
-            tensors,
-            assets: BTreeMap::new(),
-            config_file: None,
-        };
-        let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
-        header.to_cbor().unwrap()
+        build_synthetic_klein_v2_header_cbor(&Flux3KleinConfig::base(), 0x20, false)
     }
 
     fn build_synthetic_klein_with_text_encoder_header_cbor() -> Vec<u8> {
-        let model = Flux3KleinModel::base();
-        let mut cursor = 0u64;
-        let mut tensors = Vec::new();
-        for exp in model.expected_tensors() {
-            cursor = align_chunk(cursor);
-            let dtype = Dtype::BF16;
-            let len = dtype.byte_len(&exp.shape).unwrap();
-            tensors.push(Tensor {
-                key: exp.key,
-                dtype,
-                shape: exp.shape,
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: cursor,
-                    length: len,
-                }),
-            });
-            cursor += len;
-        }
-        cursor = align_chunk(cursor);
-        let te_len = Dtype::BF16.byte_len(&[4, 4]).unwrap();
-        let te_tensor = Tensor {
-            key: "model.embed_tokens.weight".into(),
-            dtype: Dtype::BF16,
-            shape: vec![4, 4],
-            body: Body::Data(Location {
-                chunk: 0,
-                offset: cursor,
-                length: te_len,
-            }),
-        };
-        cursor += te_len;
-        cursor = align_chunk(cursor);
-        let chunk = ObjectRef {
-            sha256: "3".repeat(64),
-            length: cursor,
-        };
-        let dit_comp = Component {
-            name: model.component_name().into(),
-            class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
-            config: Config::new(),
-            tensors,
-            assets: BTreeMap::new(),
-            config_file: None,
-        };
-        let te_comp = Component {
-            name: "text_encoder".into(),
-            class: ClassRef::new("transformers", "4.51.0", "Qwen3VLForConditionalGeneration"),
-            config: Config::new(),
-            tensors: vec![te_tensor],
-            assets: BTreeMap::new(),
-            config_file: None,
-        };
-        let header =
-            Header::new(vec![chunk], None, vec![dit_comp, te_comp], Metadata::new()).unwrap();
-        header.to_cbor().unwrap()
+        build_synthetic_klein_v2_header_cbor(&Flux3KleinConfig::base(), 0x30, true)
     }
 
     #[test]
@@ -12272,7 +12351,6 @@ mod tests {
                     shared: false,
                     display_limit: vec![],
                     display_pace: None,
-                    dev: false,
                     wasm_module: None,
                     wasm_sha256: None,
                 }))
@@ -12302,45 +12380,7 @@ mod tests {
         assert_eq!(te.binding.snapshot, klein_path);
         assert_eq!(te.binding.store.as_deref(), Some(store_root.as_path()));
         assert_eq!(te.binding.component.as_deref(), Some("text_encoder"));
-        assert!(!te.servable);
-    }
-
-    fn build_header_cbor_for_dit(arch: &dyn strassen::internal::models::DitArchitecture) -> Vec<u8> {
-        let mut cursor = 0u64;
-        let align = tensorfs::format::ALIGN;
-        let mut tensors = Vec::new();
-        for exp in arch.expected_tensors() {
-            cursor = (cursor + align - 1) & !(align - 1);
-            let len = tensorfs::format::Dtype::BF16.byte_len(&exp.shape).unwrap();
-            tensors.push(tensorfs::format::Tensor {
-                key: exp.key,
-                dtype: tensorfs::format::Dtype::BF16,
-                shape: exp.shape,
-                body: tensorfs::format::Body::Data(tensorfs::format::Location {
-                    chunk: 0,
-                    offset: cursor,
-                    length: len,
-                }),
-            });
-            cursor += len;
-        }
-        cursor = (cursor + align - 1) & !(align - 1);
-        let chunk = ObjectRef {
-            sha256: "d".repeat(64),
-            length: cursor,
-        };
-        let comp = tensorfs::format::Component {
-            name: arch.component_name().into(),
-            class: tensorfs::format::ClassRef::new("diffusers", "0.36.0", arch.family()),
-            config: tensorfs::format::Config::new(),
-            tensors,
-            assets: BTreeMap::new(),
-            config_file: None,
-        };
-        let header =
-            tensorfs::format::Header::new(vec![chunk], None, vec![comp], tensorfs::format::Metadata::new())
-                .unwrap();
-        header.to_cbor().unwrap()
+        assert!(te.unservable.is_some());
     }
 
     #[test]
@@ -12348,10 +12388,10 @@ mod tests {
         let registry = crate::plugin_host::PluginRegistry::default_builtin();
         let doc = crate::describe::interface_for_application(&registry, "flux_3_klein:app")
             .expect("flux_3_klein:app");
-        let own = ResolvedCheckpoint::non_dit("flux3-klein", "flux3-klein", "transformer");
+        let own = ResolvedCheckpoint::new("flux3-klein", "flux3-klein", "transformer");
         assert!(foreign_weights_detail(&registry, Some(&doc), &own).is_none());
         for foreign in ["flux2", "qwen-image-2", "sdxl", "minimax-h3"] {
-            let weights = ResolvedCheckpoint::non_dit(foreign, foreign, "model");
+            let weights = ResolvedCheckpoint::new(foreign, foreign, "model");
             assert!(
                 foreign_weights_detail(&registry, Some(&doc), &weights).is_some(),
                 "flux_3_klein:app must refuse {foreign} weights"
@@ -12367,10 +12407,10 @@ mod tests {
         // BiRefNet accepts only `bi-ref-net` weights and refuses foreign checkpoints.
         let biref_doc = crate::describe::interface_for_application(&registry, "birefnet:app")
             .expect("birefnet:app");
-        let biref_own = ResolvedCheckpoint::non_dit("bi-ref-net", "birefnet-swin-l", "model");
+        let biref_own = ResolvedCheckpoint::new("bi-ref-net", "birefnet-swin-l", "model");
         assert!(foreign_weights_detail(&registry, Some(&biref_doc), &biref_own).is_none());
         for foreign in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
-            let weights = ResolvedCheckpoint::non_dit(foreign, foreign, "model");
+            let weights = ResolvedCheckpoint::new(foreign, foreign, "model");
             assert!(
                 foreign_weights_detail(&registry, Some(&biref_doc), &weights).is_some(),
                 "birefnet:app must refuse {foreign} weights"
@@ -12380,49 +12420,6 @@ mod tests {
             foreign_weights_detail(&registry, Some(&doc), &biref_own).is_some(),
             "flux_3_klein:app must refuse bi-ref-net weights"
         );
-    }
-
-    fn build_header_cbor_for_manifest(
-        comp_name: &str,
-        class_name: &str,
-        manifest: &strassen::manifest::WeightManifest,
-    ) -> Vec<u8> {
-        let mut cursor = 0u64;
-        let align = tensorfs::format::ALIGN;
-        let mut tensors = Vec::new();
-        for w in &manifest.weights {
-            cursor = (cursor + align - 1) & !(align - 1);
-            let shape: Vec<u64> = w.shape.as_slice().iter().map(|&d| d as u64).collect();
-            let len = tensorfs::format::Dtype::F32.byte_len(&shape).unwrap();
-            tensors.push(tensorfs::format::Tensor {
-                key: w.key.clone(),
-                dtype: tensorfs::format::Dtype::F32,
-                shape,
-                body: tensorfs::format::Body::Data(tensorfs::format::Location {
-                    chunk: 0,
-                    offset: cursor,
-                    length: len,
-                }),
-            });
-            cursor += len;
-        }
-        cursor = (cursor + align - 1) & !(align - 1);
-        let chunk = ObjectRef {
-            sha256: "e".repeat(64),
-            length: cursor,
-        };
-        let comp = tensorfs::format::Component {
-            name: comp_name.into(),
-            class: tensorfs::format::ClassRef::new("cozy", "0.29.0", class_name),
-            config: tensorfs::format::Config::new(),
-            tensors,
-            assets: BTreeMap::new(),
-            config_file: None,
-        };
-        let header =
-            tensorfs::format::Header::new(vec![chunk], None, vec![comp], tensorfs::format::Metadata::new())
-                .unwrap();
-        header.to_cbor().unwrap()
     }
 
     fn make_test_prepare(
@@ -12483,8 +12480,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         }))
     }
 
@@ -12957,23 +12953,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let primary_path = dir.path().join("klein_model.cbor");
-        let base_cbor = build_header_cbor_for_dit(&Flux3KleinModel::base());
+        let base_cbor = build_synthetic_klein_base_header_cbor();
         let base_hdr = Header::from_cbor(&base_cbor).unwrap();
         let mut primary_vae_cfg = Config::new();
         primary_vae_cfg.insert("source".into(), json!("primary_model_vae"));
-        let mut primary_comps = base_hdr.components().to_vec();
-        primary_comps.push(Component {
-            name: "vae".into(),
-            class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLFlux2"),
-            config: primary_vae_cfg,
-            tensors: vec![],
-            assets: BTreeMap::new(),
-            config_file: None,
+        let mut primary_comps_v2: Vec<tensorfs::format::ComponentV2> = base_hdr
+            .components()
+            .iter()
+            .map(|c| {
+                let tensor_groups = c
+                    .tensors
+                    .iter()
+                    .map(|t| base_hdr.tensor_group_id(&c.name, &t.key).unwrap())
+                    .collect();
+                tensorfs::format::ComponentV2 {
+                    component: c.clone(),
+                    arch: base_hdr.component_arch(&c.name).unwrap().to_owned(),
+                    groups: base_hdr.component_groups(&c.name).unwrap().clone(),
+                    tensor_groups,
+                }
+            })
+            .collect();
+        primary_comps_v2.push(tensorfs::format::ComponentV2 {
+            component: Component {
+                name: "vae".into(),
+                class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLFlux2"),
+                config: primary_vae_cfg,
+                tensors: vec![],
+                assets: BTreeMap::new(),
+                config_file: None,
+            },
+            arch: tensorfs::format::COZY_ARCH_AUTOENCODER_KL.into(),
+            groups: BTreeMap::new(),
+            tensor_groups: Vec::new(),
         });
-        let primary_hdr = Header::new(
+        let primary_hdr = Header::new_v2(
             base_hdr.chunks.to_vec(),
             None,
-            primary_comps,
+            primary_comps_v2,
             Metadata::new(),
         )
         .unwrap();
@@ -12982,16 +12999,21 @@ mod tests {
         let vae_path = dir.path().join("explicit_vae.cbor");
         let mut explicit_vae_cfg = Config::new();
         explicit_vae_cfg.insert("source".into(), json!("explicit_companion_vae"));
-        let vae_hdr = Header::new(
+        let vae_hdr = Header::new_v2(
             vec![],
             None,
-            vec![Component {
-                name: "vae".into(),
-                class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLFlux2"),
-                config: explicit_vae_cfg,
-                tensors: vec![],
-                assets: BTreeMap::new(),
-                config_file: None,
+            vec![tensorfs::format::ComponentV2 {
+                component: Component {
+                    name: "vae".into(),
+                    class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLFlux2"),
+                    config: explicit_vae_cfg,
+                    tensors: vec![],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                arch: tensorfs::format::COZY_ARCH_AUTOENCODER_KL.into(),
+                groups: BTreeMap::new(),
+                tensor_groups: Vec::new(),
             }],
             Metadata::new(),
         )
@@ -13016,7 +13038,6 @@ mod tests {
                     shared: false,
                     display_limit: vec![],
                     display_pace: None,
-                    dev: false,
                     wasm_module: None,
                     wasm_sha256: None,
                 }))
@@ -13083,7 +13104,6 @@ mod tests {
                 shared: false,
                 display_limit: vec![],
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13167,7 +13187,6 @@ mod tests {
                 shared: false,
                 display_limit: vec![],
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13327,7 +13346,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13352,7 +13370,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13379,7 +13396,6 @@ mod tests {
                 shared: false,
                 display_limit: vec![20 * gib],
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13407,7 +13423,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13428,7 +13443,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13454,7 +13468,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13561,10 +13574,13 @@ mod tests {
             package_interface: None,
             spec: None,
             capabilities: EntrypointCapabilities::DEFAULT,
-            model: ResolvedCheckpoint::from_dit(Box::new(Flux3KleinModel::distilled())),
-            dit_plan: None,
-            v2_regime: None,
-            block_layout: None,
+            model: ResolvedCheckpoint::new(
+                "flux3-klein",
+                "flux-3-klein-distilled",
+                "transformer",
+            ),
+            execution_regime: None,
+            weight_layout: None,
             primary_checkpoint: Arc::clone(&full_ck),
             llm_te: None,
             slots,
@@ -13609,8 +13625,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -14376,7 +14391,6 @@ mod tests {
             shared: true,
             display_limit: Vec::new(),
             display_pace: None,
-            dev: false,
             wasm_module: None,
             wasm_sha256: None,
         });
@@ -14394,7 +14408,6 @@ mod tests {
             shared: false,
             display_limit: Vec::new(),
             display_pace: None,
-            dev: false,
             wasm_module: None,
             wasm_sha256: None,
         });
@@ -14541,8 +14554,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
@@ -14726,9 +14738,8 @@ mod tests {
             spec: None,
             capabilities: EntrypointCapabilities::DEFAULT,
             model,
-            dit_plan: None,
-            v2_regime: None,
-            block_layout: None,
+            execution_regime: None,
+            weight_layout: None,
             primary_checkpoint: base_dit,
             llm_te: None,
             slots,
@@ -16587,7 +16598,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         // 3. Final step completion reports a tiny post-heartbeat delta (`0.1 ms`), which
         //    `send_progress_frame` restores to the full step wall-clock (`>= 20 ms`).
-        send_progress_frame(&mut wire, req_id, "denoising", 1, 4, 0.1, 1).unwrap();
+        send_progress_frame(&mut wire, req_id, "denoising", Some(StagePhase::Denoise), 1, 4, 0.1, 1).unwrap();
 
         let mut cursor = std::io::Cursor::new(wire);
         let f_stage: Frame =
@@ -16840,15 +16851,57 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     fn native_llm_on_load_priority_guard_encode_only_refusal_and_text_batch_spool() {
         let dir = tempfile::tempdir().unwrap();
         let make_llm_ckpt = |name: &str, model_type: &str| -> PathBuf {
+            use tensorfs::format::{
+                COZY_ARCH_QWEN3_LM, ComponentV2, GROUP_PINNED_SHARED, GroupKind, GroupMeta,
+            };
             let mut cfg = Config::new();
             cfg.insert("model_type".into(), json!(model_type));
+            let chunk_len = align_chunk(16);
             let comp = Component {
-                name: "model".into(), class: ClassRef::new("transformers", "5.0.0", "Qwen3ForCausalLM"), config: cfg,
-                tensors: vec![Tensor { key: "model.embed_tokens.weight".into(), dtype: Dtype::BF16, shape: vec![2, 4], body: Body::Data(Location { chunk: 0, offset: 0, length: 16 }) }],
-                assets: BTreeMap::new(), config_file: None,
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5.0.0", "Qwen3ForCausalLM"),
+                config: cfg,
+                tensors: vec![Tensor {
+                    key: "token_embd.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 16,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
             };
             let p = dir.path().join(name);
-            fs::write(&p, Header::new(vec![ObjectRef { sha256: "1".repeat(64), length: align_chunk(16) }], None, vec![comp], Metadata::new()).unwrap().to_cbor().unwrap()).unwrap();
+            fs::write(
+                &p,
+                Header::new_v2(
+                    vec![ObjectRef {
+                        sha256: "1".repeat(64),
+                        length: chunk_len,
+                    }],
+                    None,
+                    vec![ComponentV2 {
+                        component: comp,
+                        arch: COZY_ARCH_QWEN3_LM.into(),
+                        groups: BTreeMap::from([(
+                            GROUP_PINNED_SHARED,
+                            GroupMeta {
+                                kind: GroupKind::PinnedShared,
+                                aligned_bytes: chunk_len,
+                            },
+                        )]),
+                        tensor_groups: vec![GROUP_PINNED_SHARED],
+                    }],
+                    Metadata::new(),
+                )
+                .unwrap()
+                .to_cbor()
+                .unwrap(),
+            )
+            .unwrap();
             p
         };
         let (qwen, klein) = (make_llm_ckpt("qwen3.cozytensors", "qwen3"), dir.path().join("klein.cozytensors"));
@@ -17133,11 +17186,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         let dir = tempfile::tempdir().unwrap();
         let klein_hdr = dir.path().join("klein-admission.cozytensors");
-        fs::write(
-            &klein_hdr,
-            build_header_cbor_for_dit(&Flux3KleinModel::base()),
-        )
-        .unwrap();
+        fs::write(&klein_hdr, build_synthetic_klein_base_header_cbor()).unwrap();
 
         let mut tight_sess = ExecutorSession::new(ServerConfig::default())
             .with_simulated_device_total_mem(Some(2 * GIB));
@@ -17265,15 +17314,15 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let dir = tempfile::tempdir().unwrap();
 
         let klein_dit_path = dir.path().join("klein-base-dit.cozytensors");
-        fs::write(
-            &klein_dit_path,
-            build_header_cbor_for_dit(&Flux3KleinModel::base()),
-        )
-        .unwrap();
+        fs::write(&klein_dit_path, build_synthetic_klein_base_header_cbor()).unwrap();
         let klein_distilled_path = dir.path().join("klein-distilled-dit.cozytensors");
         fs::write(&klein_distilled_path, build_synthetic_flux2_header_cbor()).unwrap();
 
         let make_small_ckpt = |file_name: &str, comp_name: &str, class_name: &str, sha_ch: &str| {
+            use tensorfs::format::{
+                COZY_ARCH_AUTOENCODER_KL, COZY_ARCH_LORA, ComponentV2, GROUP_PINNED_SHARED,
+                GroupKind, GroupMeta,
+            };
             let chunk = ObjectRef {
                 sha256: sha_ch.repeat(64),
                 length: align_chunk(16),
@@ -17295,13 +17344,35 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 assets: BTreeMap::new(),
                 config_file: None,
             };
+            let arch = if comp_name == "vae" {
+                COZY_ARCH_AUTOENCODER_KL
+            } else {
+                COZY_ARCH_LORA
+            };
+            let groups = BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: chunk.length,
+                },
+            )]);
             let p = dir.path().join(file_name);
             fs::write(
                 &p,
-                Header::new(vec![chunk], None, vec![comp], Metadata::new())
-                    .unwrap()
-                    .to_cbor()
-                    .unwrap(),
+                Header::new_v2(
+                    vec![chunk],
+                    None,
+                    vec![ComponentV2 {
+                        component: comp,
+                        arch: arch.into(),
+                        groups,
+                        tensor_groups: vec![GROUP_PINNED_SHARED],
+                    }],
+                    Metadata::new(),
+                )
+                .unwrap()
+                .to_cbor()
+                .unwrap(),
             )
             .unwrap();
             p
@@ -17476,11 +17547,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let dir = tempfile::tempdir().unwrap();
 
         let klein_dit_path = dir.path().join("klein-base-dit.cozytensors");
-        fs::write(
-            &klein_dit_path,
-            build_header_cbor_for_dit(&Flux3KleinModel::base()),
-        )
-        .unwrap();
+        fs::write(&klein_dit_path, build_synthetic_klein_base_header_cbor()).unwrap();
 
         let separate_vae_path = dir.path().join("separate-vae.cozytensors");
         let vae_chunk = ObjectRef {
@@ -17504,12 +17571,29 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             assets: BTreeMap::new(),
             config_file: None,
         };
+        let vae_groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: vae_chunk.length,
+            },
+        )]);
         fs::write(
             &separate_vae_path,
-            Header::new(vec![vae_chunk], None, vec![vae_comp], Metadata::new())
-                .unwrap()
-                .to_cbor()
-                .unwrap(),
+            Header::new_v2(
+                vec![vae_chunk],
+                None,
+                vec![tensorfs::format::ComponentV2 {
+                    component: vae_comp,
+                    arch: tensorfs::format::COZY_ARCH_AUTOENCODER_KL.into(),
+                    groups: vae_groups,
+                    tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED],
+                }],
+                Metadata::new(),
+            )
+            .unwrap()
+            .to_cbor()
+            .unwrap(),
         )
         .unwrap();
 
@@ -17643,14 +17727,17 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     #[test]
     fn llm_physical_block_layout_blocks_false_full_resident_on_tight_vram() {
             use tensorfs::format::{
-                Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef,
+                Body, COZY_ARCH_QWEN3_5_LM, ClassRef, Component, ComponentV2, Config, Dtype,
+                GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, ObjectRef,
                 Tensor,
             };
 
             const GIB: u64 = 1 << 30;
-            let chunk_obj = ObjectRef::new("a".repeat(64), 16 * GIB).unwrap();
+            // 1 GiB pinned shared + 24 transformer blocks × 640 MiB = 16 GiB total in v2 groups.
+            let block_bytes = (15 * GIB) / 24;
+            let mut chunks = vec![ObjectRef::new("a".repeat(64), GIB).unwrap()];
             let mut tensors = vec![Tensor {
-                key: "model.embed_tokens.weight".into(),
+                key: "token_embd.weight".into(),
                 dtype: Dtype::BF16,
                 shape: vec![1024, GIB / 2048],
                 body: Body::Data(Location {
@@ -17659,19 +17746,38 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                     length: GIB,
                 }),
             }];
-            // 24 transformer blocks × 640 MiB = 15 GiB; total = 16 GiB.
-            let block_bytes = (15 * GIB) / 24;
-            for i in 0..24 {
+            let mut groups = BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: GIB,
+                },
+            )]);
+            let mut tensor_groups = vec![GROUP_PINNED_SHARED];
+            for i in 0u32..24 {
+                let chunk_idx = i + 1;
+                chunks.push(
+                    ObjectRef::new(format!("b{:063x}", chunk_idx), block_bytes).unwrap(),
+                );
                 tensors.push(Tensor {
-                    key: format!("model.layers.{i}.mlp.gate_proj.weight"),
+                    key: format!("blk.{i}.ffn_gate.weight"),
                     dtype: Dtype::BF16,
                     shape: vec![1024, block_bytes / 2048],
                     body: Body::Data(Location {
-                        chunk: 0,
-                        offset: GIB + (i as u64) * block_bytes,
+                        chunk: u64::from(chunk_idx),
+                        offset: 0,
                         length: block_bytes,
                     }),
                 });
+                let gid = i + 1;
+                groups.insert(
+                    gid,
+                    GroupMeta {
+                        kind: GroupKind::StreamedBlock { index: i },
+                        aligned_bytes: block_bytes,
+                    },
+                );
+                tensor_groups.push(gid);
             }
             let comp = Component {
                 name: "model".into(),
@@ -17681,11 +17787,20 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 assets: BTreeMap::new(),
                 ..Default::default()
             };
-            let hdr =
-                Header::new(vec![chunk_obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let hdr = Header::new_v2(
+                chunks,
+                None,
+                vec![ComponentV2 {
+                    component: comp,
+                    arch: COZY_ARCH_QWEN3_5_LM.into(),
+                    groups,
+                    tensor_groups,
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
             let (total, pinned, blocks) =
-                strassen_model::native_llm::extract_llm_block_layout(&hdr, "model")
-                    .expect("layout extracted");
+                extract_v2_header_group_layout(&hdr, "model").expect("layout extracted");
             assert_eq!(blocks.len(), 24);
             assert_eq!(pinned + blocks.iter().sum::<u64>(), total);
             assert_eq!(total, 16 * GIB);
@@ -17703,8 +17818,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 "16 GiB 24-block LLM under 4 GiB usable VRAM MUST NOT select FullResident"
             );
 
-            // Unknown block layout (no layers.<N>. keys) must report pinned == total and refuse
-            // FullResident under a tighter budget.
+            // Monolithic single-group layout (PinnedShared only, zero StreamedBlock groups) must
+            // report pinned == total and refuse FullResident under a tighter budget.
+            let mono_chunk = ObjectRef::new("c".repeat(64), 16 * GIB).unwrap();
             let unknown_comp = Component {
                 name: "model".into(),
                 class: ClassRef::new("cozy", "1", "UnknownLlm"),
@@ -17722,11 +17838,26 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 assets: BTreeMap::new(),
                 ..Default::default()
             };
-            let hdr_u =
-                Header::new(vec![chunk_obj], None, vec![unknown_comp], Metadata::new()).unwrap();
+            let hdr_u = Header::new_v2(
+                vec![mono_chunk],
+                None,
+                vec![ComponentV2 {
+                    component: unknown_comp,
+                    arch: COZY_ARCH_QWEN3_5_LM.into(),
+                    groups: BTreeMap::from([(
+                        GROUP_PINNED_SHARED,
+                        GroupMeta {
+                            kind: GroupKind::PinnedShared,
+                            aligned_bytes: 16 * GIB,
+                        },
+                    )]),
+                    tensor_groups: vec![GROUP_PINNED_SHARED],
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
             let (u_total, u_pinned, u_blocks) =
-                strassen_model::native_llm::extract_llm_block_layout(&hdr_u, "model")
-                    .expect("unknown layout extracted");
+                extract_v2_header_group_layout(&hdr_u, "model").expect("unknown layout extracted");
             assert!(u_blocks.is_empty());
             assert_eq!(u_pinned, u_total);
             let u_profile = RegimeWeightProfile {
@@ -17745,33 +17876,116 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[test]
     fn families_without_a_plan_have_blocks_and_fit_a_small_card() {
-        // cr-554: checkpoints packed without a group table counted as pinned in full, so SeedVR2 was refused at 6 GiB.
-        use strassen::DType;
-        use tensorfs::format::{Body, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
+        // cr-554: SeedVR2 & RelayVSR packed into canonical cozytensors/2 groups via
+        // `default_group_for_key` expose all transformer blocks and fit a 6 GiB card cleanly.
+        use tensorfs::format::{
+            Body, COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SEEDVR2_DIT, Component, ComponentV2, Config,
+            Dtype, GroupMeta, Header, Location, Metadata, ObjectRef, SLAB_ALIGN, Tensor,
+        };
         const GIB: u64 = 1 << 30;
-        let cases = [
-            ("dit", 36, seedvr2::SeedVr2DitConfig::canonical().weight_specs(DType::Bf16).unwrap()),
-            ("wan", 30, relayvsr::WanVsrConfig::default().weight_specs(DType::Bf16).unwrap()),
+        let mut seedvr2_specs: Vec<(String, Vec<usize>)> = vec![
+            ("vid_in.proj.weight".into(), vec![3072, 132]),
+            ("txt_in.weight".into(), vec![3072, 5120]),
+            ("emb_in.proj_out.weight".into(), vec![18432, 3072]),
+            ("vid_out.proj.weight".into(), vec![64, 3072]),
         ];
-        for (name, block_count, specs) in cases {
-            let mut end = 0u64;
-            let tensors: Vec<Tensor> = specs
-                .into_iter()
-                .map(|(key, shape, _)| {
-                    let shape: Vec<u64> = shape.into_iter().map(|d| d as u64).collect();
-                    let (offset, length) = (end.next_multiple_of(4096), 2 * shape.iter().product::<u64>());
-                    end = offset + length;
-                    Tensor { key, dtype: Dtype::BF16, shape, body: Body::Data(Location { chunk: 0, offset, length }) }
-                })
-                .collect();
-            let stored: u64 = tensors.iter().map(stored_tensor_bytes).sum();
-            let comp = Component { name: name.into(), config: Config::default(), tensors, ..Default::default() };
-            let chunk = ObjectRef::new("a".repeat(64), end).unwrap();
-            let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
-            assert!(header_group_layout(&header, name).is_none());
-            let (total, pinned, blocks) = derived_group_layout(&header, name).unwrap();
-            assert_eq!((total, blocks.len()), (stored, block_count), "{name}");
-            assert_eq!(pinned + blocks.iter().sum::<u64>(), total, "{name}");
+        for i in 0..36usize {
+            let p = format!("blocks.{i}");
+            seedvr2_specs.extend([
+                (format!("{p}.attn.proj_qkv.vid.weight"), vec![9216, 3072]),
+                (format!("{p}.attn.proj_qkv.txt.weight"), vec![9216, 3072]),
+                (format!("{p}.attn.proj_out.vid.weight"), vec![3072, 3072]),
+                (format!("{p}.attn.proj_out.txt.weight"), vec![3072, 3072]),
+                (format!("{p}.mlp.vid.proj_in.weight"), vec![12288, 3072]),
+                (format!("{p}.mlp.vid.proj_out.weight"), vec![3072, 12288]),
+                (format!("{p}.mlp.txt.proj_in.weight"), vec![12288, 3072]),
+                (format!("{p}.mlp.txt.proj_out.weight"), vec![3072, 12288]),
+            ]);
+        }
+        let mut relayvsr_specs: Vec<(String, Vec<usize>)> = vec![
+            ("patch_embedding.weight".into(), vec![3072, 48, 1, 2, 2]),
+            ("lq_proj.conv2.weight".into(), vec![3072, 768, 3, 3]),
+            ("prompt_embeds".into(), vec![1, 512, 4096]),
+            ("proj_out.weight".into(), vec![192, 3072]),
+        ];
+        for i in 0..30usize {
+            let p = format!("blocks.{i}");
+            for attn in ["attn1", "attn2"] {
+                for proj in ["to_q", "to_k", "to_v", "to_out.0"] {
+                    relayvsr_specs.push((format!("{p}.{attn}.{proj}.weight"), vec![3072, 3072]));
+                }
+            }
+            relayvsr_specs.push((format!("{p}.ffn.net.0.proj.weight"), vec![14336, 3072]));
+            relayvsr_specs.push((format!("{p}.ffn.net.2.weight"), vec![3072, 14336]));
+        }
+        let cases = [
+            ("dit", COZY_ARCH_SEEDVR2_DIT, 36, seedvr2_specs),
+            ("wan", COZY_ARCH_RELAYVSR_WAN, 30, relayvsr_specs),
+        ];
+        for (name, arch, block_count, specs) in cases {
+            let mut by_group: BTreeMap<u32, (tensorfs::format::GroupKind, Vec<(String, Vec<u64>, u64)>)> =
+                BTreeMap::new();
+            for (key, shape) in specs {
+                let shape_u64: Vec<u64> = shape.into_iter().map(|d| d as u64).collect();
+                let length = 2 * shape_u64.iter().product::<u64>();
+                let (gid, kind) = tensorfs_tools::format::layout::default_group_for_key(&key);
+                by_group
+                    .entry(gid)
+                    .or_insert_with(|| (kind, Vec::new()))
+                    .1
+                    .push((key, shape_u64, length));
+            }
+            let mut chunks = Vec::new();
+            let mut groups = BTreeMap::new();
+            let mut tensors = Vec::new();
+            let mut tensor_groups = Vec::new();
+            for (gid, (kind, items)) in by_group {
+                let chunk_idx = chunks.len() as u64;
+                let mut cursor = 0u64;
+                for (key, shape, length) in items {
+                    let offset = cursor.next_multiple_of(SLAB_ALIGN);
+                    cursor = offset + length;
+                    tensors.push(Tensor {
+                        key,
+                        dtype: Dtype::BF16,
+                        shape,
+                        body: Body::Data(Location {
+                            chunk: chunk_idx,
+                            offset,
+                            length,
+                        }),
+                    });
+                    tensor_groups.push(gid);
+                }
+                let aligned_bytes = cursor.next_multiple_of(SLAB_ALIGN);
+                chunks.push(ObjectRef::new(format!("{chunk_idx:064x}"), aligned_bytes).unwrap());
+                groups.insert(gid, GroupMeta { kind, aligned_bytes });
+            }
+            let comp = Component {
+                name: name.into(),
+                config: Config::default(),
+                tensors,
+                ..Default::default()
+            };
+            let header = Header::new_v2(
+                chunks,
+                None,
+                vec![ComponentV2 {
+                    component: comp,
+                    arch: arch.into(),
+                    groups,
+                    tensor_groups,
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
+            let (total, pinned, blocks) =
+                extract_v2_header_group_layout(&header, name).expect("v2 layout extracted");
+            assert_eq!(blocks.len(), block_count, "{name}");
+            assert!(
+                pinned + blocks.iter().sum::<u64>() <= total,
+                "{name}: pinned ({pinned}) + blocks > total ({total})"
+            );
             let spec = LiveAdmissionSpec {
                 total_weight_bytes: total,
                 pinned_weight_bytes: pinned,
@@ -17780,10 +17994,206 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 min_activation_bytes: GIB / 4,
                 steps: 1,
             };
-            assert!(total > 6 * GIB, "{name} must be larger than the card for this to say anything");
+            assert!(
+                total > 6 * GIB,
+                "{name} must be larger than the card for this to say anything"
+            );
             let card = GpuDeviceResidency::new(-1, 6 * GIB);
-            assert!(card.evaluate_live_admission(&spec, &BTreeSet::new()).is_ok(), "{name}");
+            assert!(
+                card.evaluate_live_admission(&spec, &BTreeSet::new()).is_ok(),
+                "{name}"
+            );
         }
+    }
+
+    #[test]
+    fn extract_v2_header_group_layout_excludes_stage_only_from_pinned_for_6gib_caps() {
+        use tensorfs::format::{
+            Body, COZY_ARCH_QWEN3_5_LM, ClassRef, Component, ComponentV2, Config, Dtype,
+            GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE, GroupKind, GroupMeta, Header, Location,
+            Metadata, ObjectRef, Tensor,
+        };
+
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        // 1 GiB PinnedShared + 24 x 256 MiB StreamedBlock (6 GiB) + 3 GiB StageOnly (LM head /
+        // vision / MTP / grafted LoRA) = 10 GiB total, but only 1 GiB pinned!
+        let pinned_bytes = GIB;
+        let block_bytes = 256 * MIB;
+        let stage_only_bytes = 3 * GIB;
+        let mut chunks = vec![ObjectRef::new("a".repeat(64), pinned_bytes).unwrap()];
+        let mut tensors = vec![Tensor {
+            key: "token_embd.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![1024, pinned_bytes / 2048],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: pinned_bytes,
+            }),
+        }];
+        let mut groups = BTreeMap::from([(
+            GROUP_PINNED_SHARED,
+            GroupMeta {
+                kind: GroupKind::PinnedShared,
+                aligned_bytes: pinned_bytes,
+            },
+        )]);
+        let mut tensor_groups = vec![GROUP_PINNED_SHARED];
+        for i in 0u32..24 {
+            let chunk_idx = i + 1;
+            chunks.push(ObjectRef::new(format!("b{:063x}", chunk_idx), block_bytes).unwrap());
+            tensors.push(Tensor {
+                key: format!("blk.{i}.ffn_gate.weight"),
+                dtype: Dtype::BF16,
+                shape: vec![1024, block_bytes / 2048],
+                body: Body::Data(Location {
+                    chunk: u64::from(chunk_idx),
+                    offset: 0,
+                    length: block_bytes,
+                }),
+            });
+            let gid = i + 1;
+            groups.insert(
+                gid,
+                GroupMeta {
+                    kind: GroupKind::StreamedBlock { index: i },
+                    aligned_bytes: block_bytes,
+                },
+            );
+            tensor_groups.push(gid);
+        }
+        let stage_chunk_idx = chunks.len() as u64;
+        chunks.push(ObjectRef::new("d".repeat(64), stage_only_bytes).unwrap());
+        tensors.push(Tensor {
+            key: "output.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![1024, stage_only_bytes / 2048],
+            body: Body::Data(Location {
+                chunk: stage_chunk_idx,
+                offset: 0,
+                length: stage_only_bytes,
+            }),
+        });
+        groups.insert(
+            GROUP_STAGE_ONLY_BASE,
+            GroupMeta {
+                kind: GroupKind::StageOnly,
+                aligned_bytes: stage_only_bytes,
+            },
+        );
+        tensor_groups.push(GROUP_STAGE_ONLY_BASE);
+
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "1", "Qwen35"),
+            config: Config::default(),
+            tensors,
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let hdr = Header::new_v2(
+            chunks,
+            None,
+            vec![ComponentV2 {
+                component: comp,
+                arch: COZY_ARCH_QWEN3_5_LM.into(),
+                groups,
+                tensor_groups,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+
+        let (total, pinned, blocks) =
+            extract_v2_header_group_layout(&hdr, "model").expect("layout extracted");
+        assert_eq!(total, 10 * GIB);
+        assert_eq!(
+            pinned, pinned_bytes,
+            "StageOnly bytes MUST NOT inflate pinned_weight_bytes"
+        );
+        assert_eq!(blocks.len(), 24);
+        assert_eq!(pinned + blocks.iter().sum::<u64>() + stage_only_bytes, total);
+
+        // Under a 4 GiB usable VRAM budget (6 GiB cap), 1 GiB pinned + 256 MiB blocks fits cleanly
+        // in DoubleBuffered, whereas wrongly counting 3 GiB StageOnly in pinned would blow the cap.
+        let profile = RegimeWeightProfile {
+            total_weight_bytes: total,
+            pinned_weight_bytes: pinned,
+            max_block_bytes: blocks.iter().copied().max().unwrap_or(0),
+            tiled_activation_bytes: 0,
+        };
+        let sel = varena::select_regime(profile.to_regime_input(4 * GIB, 0));
+        assert!(sel.fits, "StageOnly-excluded layout must fit under 4 GiB usable VRAM");
+        assert_eq!(sel.regime, varena::ExecutionRegime::DoubleBuffered);
+
+        // When blocks is empty (only PinnedShared + StageOnly), layout still returns (total, total, []).
+        let mono_chunks = vec![
+            ObjectRef::new("e".repeat(64), pinned_bytes).unwrap(),
+            ObjectRef::new("f".repeat(64), stage_only_bytes).unwrap(),
+        ];
+        let mono_comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "1", "Monolith"),
+            config: Config::default(),
+            tensors: vec![
+                Tensor {
+                    key: "a.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![1024, pinned_bytes / 2048],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: pinned_bytes,
+                    }),
+                },
+                Tensor {
+                    key: "b.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![1024, stage_only_bytes / 2048],
+                    body: Body::Data(Location {
+                        chunk: 1,
+                        offset: 0,
+                        length: stage_only_bytes,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let mono_hdr = Header::new_v2(
+            mono_chunks,
+            None,
+            vec![ComponentV2 {
+                component: mono_comp,
+                arch: COZY_ARCH_QWEN3_5_LM.into(),
+                groups: BTreeMap::from([
+                    (
+                        GROUP_PINNED_SHARED,
+                        GroupMeta {
+                            kind: GroupKind::PinnedShared,
+                            aligned_bytes: pinned_bytes,
+                        },
+                    ),
+                    (
+                        GROUP_STAGE_ONLY_BASE,
+                        GroupMeta {
+                            kind: GroupKind::StageOnly,
+                            aligned_bytes: stage_only_bytes,
+                        },
+                    ),
+                ]),
+                tensor_groups: vec![GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let (m_total, m_pinned, m_blocks) =
+            extract_v2_header_group_layout(&mono_hdr, "model").expect("monolith layout extracted");
+        assert!(m_blocks.is_empty());
+        assert_eq!(m_total, pinned_bytes + stage_only_bytes);
+        assert_eq!(m_pinned, m_total);
     }
 
     #[test]
@@ -17840,7 +18250,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     #[test]
     fn load_qwen35_accepts_ph3_prompt_upsampler_component_and_refuses_unscoped_or_foreign() {
         use tensorfs::format::{
-            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+            Body, COZY_ARCH_P_H3_IMAGE_DIT, COZY_ARCH_P_H3_TEXT_CONNECTOR, COZY_ARCH_PROCESSOR,
+            COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_VL_LM, ClassRef, Component, ComponentV2,
+            Config, Dtype, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata,
             Tensor as TfsTensor,
         };
 
@@ -17848,61 +18260,62 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
         let align = tensorfs::format::ALIGN;
-        let mut cursor = 0u64;
-        let mut alloc_tensor = |key: &str, dtype: Dtype, shape: Vec<u64>| {
-            cursor = (cursor + align - 1) & !(align - 1);
-            let length = dtype.byte_len(&shape).unwrap();
-            let offset = cursor;
-            cursor += length;
-            TfsTensor {
-                key: key.to_owned(),
-                dtype,
-                shape,
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset,
-                    length,
-                }),
-            }
-        };
+        let mut chunks = Vec::new();
+        let mut build_comp_tensors =
+            |specs: &[(&str, Dtype, Vec<u64>)]| -> (Vec<TfsTensor>, BTreeMap<u32, GroupMeta>, Vec<u32>) {
+                let chunk_idx = chunks.len() as u32;
+                let mut cursor = 0u64;
+                let mut tensors = Vec::with_capacity(specs.len());
+                for (key, dtype, shape) in specs {
+                    cursor = (cursor + align - 1) & !(align - 1);
+                    let length = dtype.byte_len(shape).unwrap();
+                    tensors.push(TfsTensor {
+                        key: (*key).to_owned(),
+                        dtype: dtype.clone(),
+                        shape: shape.clone(),
+                        body: Body::Data(Location {
+                            chunk: u64::from(chunk_idx),
+                            offset: cursor,
+                            length,
+                        }),
+                    });
+                    cursor += length;
+                }
+                cursor = (cursor + align - 1) & !(align - 1);
+                let chunk_ref = store.put_bytes(&vec![0u8; cursor as usize]).unwrap();
+                chunks.push(chunk_ref);
+                let n = tensors.len();
+                let groups = BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: cursor,
+                    },
+                )]);
+                (tensors, groups, vec![GROUP_PINNED_SHARED; n])
+            };
 
-        let transformer_tensors = vec![
-            alloc_tensor("audio_proj_in.weight", Dtype::BF16, vec![64, 32]),
-            alloc_tensor("token_refiner.final_norm.weight", Dtype::BF16, vec![64]),
-            alloc_tensor(
-                "transformer_blocks.0.adaln_proj.table",
-                Dtype::BF16,
-                vec![1, 6, 64],
-            ),
-        ];
-        let connector_tensors = vec![
-            alloc_tensor("input_mean", Dtype::F32, vec![4]),
-            alloc_tensor("input_std", Dtype::F32, vec![4]),
-            alloc_tensor("proj.weight", Dtype::F32, vec![4, 4]),
-            alloc_tensor("output_mean", Dtype::F32, vec![4]),
-            alloc_tensor("output_std", Dtype::F32, vec![4]),
-            alloc_tensor("sink_embedding", Dtype::F32, vec![4]),
-        ];
-        let te_tensors = vec![alloc_tensor(
-            "model.language_model.embed_tokens.weight",
-            Dtype::BF16,
-            vec![16, 16],
-        )];
-        let pup_tensors = vec![
-            alloc_tensor(
-                "model.language_model.embed_tokens.weight",
-                Dtype::BF16,
-                vec![16, 16],
-            ),
-            alloc_tensor(
-                "model.language_model.layers.0.mlp.gate_proj.weight",
-                Dtype::BF16,
-                vec![16, 16],
-            ),
-            alloc_tensor("lm_head.weight", Dtype::BF16, vec![16, 16]),
-        ];
-        cursor = (cursor + align - 1) & !(align - 1);
-        let chunk_ref = store.put_bytes(&vec![0u8; cursor as usize]).unwrap();
+        let (transformer_tensors, transformer_groups, transformer_tg) = build_comp_tensors(&[
+            ("audio_proj_in.weight", Dtype::BF16, vec![64, 32]),
+            ("token_refiner.final_norm.weight", Dtype::BF16, vec![64]),
+            ("transformer_blocks.0.adaln_proj.table", Dtype::BF16, vec![1, 6, 64]),
+        ]);
+        let (connector_tensors, connector_groups, connector_tg) = build_comp_tensors(&[
+            ("input_mean", Dtype::F32, vec![4]),
+            ("input_std", Dtype::F32, vec![4]),
+            ("proj.weight", Dtype::F32, vec![4, 4]),
+            ("output_mean", Dtype::F32, vec![4]),
+            ("output_std", Dtype::F32, vec![4]),
+            ("sink_embedding", Dtype::F32, vec![4]),
+        ]);
+        let (te_tensors, te_groups, te_tg) = build_comp_tensors(&[
+            ("token_embd.weight", Dtype::BF16, vec![16, 16]),
+        ]);
+        let (pup_tensors, pup_groups, pup_tg) = build_comp_tensors(&[
+            ("token_embd.weight", Dtype::BF16, vec![16, 16]),
+            ("blk.0.ffn_gate.weight", Dtype::BF16, vec![16, 16]),
+            ("output.weight", Dtype::BF16, vec![16, 16]),
+        ]);
 
         let mk_tok = |marker: &str| {
             let bytes = serde_json::to_vec(&json!({
@@ -17926,6 +18339,18 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let te_tok_ref = mk_tok("te_qwen3vl_tok");
         let pup_tok_ref = mk_tok("pup_qwen35_tok");
 
+        let mut dit_cfg = minimax_h3::MinimaxH3Config::fl2va();
+        dit_cfg.modulation = minimax_h3::MinimaxH3Modulation::AdalnPruned;
+        let dit_cfg_map = serde_json::to_value(&dit_cfg)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        let conn_cfg_map = serde_json::to_value(&minimax_h3::TextConnectorConfig::canonical())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
         let te_cfg = json!({ "model_type": "qwen3_vl", "tie_word_embeddings": false })
             .as_object()
             .unwrap()
@@ -17935,57 +18360,87 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             .unwrap()
             .clone();
 
-        let hdr = Header::new(
-            vec![chunk_ref],
+        let hdr = Header::new_v2(
+            chunks,
             None,
             vec![
-                Component {
-                    name: "transformer".into(),
-                    class: ClassRef::new("diffusers", "0.36.0", "PH3Image"),
-                    config: Config::new(),
-                    tensors: transformer_tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "transformer".into(),
+                        class: ClassRef::new("diffusers", "0.36.0", "PH3Image"),
+                        config: dit_cfg_map,
+                        tensors: transformer_tensors,
+                        assets: BTreeMap::new(),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_P_H3_IMAGE_DIT.into(),
+                    groups: transformer_groups,
+                    tensor_groups: transformer_tg,
                 },
-                Component {
-                    name: "text_connector".into(),
-                    class: ClassRef::new("cozy", "0.30.0", "TextConnector"),
-                    config: Config::new(),
-                    tensors: connector_tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "text_connector".into(),
+                        class: ClassRef::new("cozy", "0.30.0", "TextConnector"),
+                        config: conn_cfg_map,
+                        tensors: connector_tensors,
+                        assets: BTreeMap::new(),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_P_H3_TEXT_CONNECTOR.into(),
+                    groups: connector_groups,
+                    tensor_groups: connector_tg,
                 },
-                Component {
-                    name: "text_encoder".into(),
-                    class: ClassRef::new("transformers", "5", "Qwen3VLModel"),
-                    config: te_cfg,
-                    tensors: te_tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "text_encoder".into(),
+                        class: ClassRef::new("transformers", "5", "Qwen3VLModel"),
+                        config: te_cfg,
+                        tensors: te_tensors,
+                        assets: BTreeMap::new(),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_QWEN3_VL_LM.into(),
+                    groups: te_groups,
+                    tensor_groups: te_tg,
                 },
-                Component {
-                    name: "processor".into(),
-                    class: ClassRef::new("transformers", "5", "Qwen2VLProcessor"),
-                    config: Config::new(),
-                    tensors: vec![],
-                    assets: BTreeMap::from([("tokenizer.json".into(), te_tok_ref)]),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "processor".into(),
+                        class: ClassRef::new("transformers", "5", "Qwen2VLProcessor"),
+                        config: Config::new(),
+                        tensors: vec![],
+                        assets: BTreeMap::from([("tokenizer.json".into(), te_tok_ref)]),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_PROCESSOR.into(),
+                    groups: BTreeMap::new(),
+                    tensor_groups: Vec::new(),
                 },
-                Component {
-                    name: "prompt_upsampler".into(),
-                    class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
-                    config: pup_cfg,
-                    tensors: pup_tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "prompt_upsampler".into(),
+                        class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                        config: pup_cfg,
+                        tensors: pup_tensors,
+                        assets: BTreeMap::new(),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_QWEN3_5_LM.into(),
+                    groups: pup_groups,
+                    tensor_groups: pup_tg,
                 },
-                Component {
-                    name: "prompt_upsampler_processor".into(),
-                    class: ClassRef::new("transformers", "5", "Qwen3_5Processor"),
-                    config: Config::new(),
-                    tensors: vec![],
-                    assets: BTreeMap::from([("tokenizer.json".into(), pup_tok_ref)]),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "prompt_upsampler_processor".into(),
+                        class: ClassRef::new("transformers", "5", "Qwen3_5Processor"),
+                        config: Config::new(),
+                        tensors: vec![],
+                        assets: BTreeMap::from([("tokenizer.json".into(), pup_tok_ref)]),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_PROCESSOR.into(),
+                    groups: BTreeMap::new(),
+                    tensor_groups: Vec::new(),
                 },
             ],
             Metadata::new(),
@@ -18155,10 +18610,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         // 3. `paused_invoke_frame` reports `terminal == "paused"`, `quiescent == true`, carries
         //    `PausedCheckpoint` on rank 0 (None on followers), and is NOT classified as failed/canceled.
-        let ckpt_path = PathBuf::from("/tmp/spool/step_checkpoint.bin");
         let r0_frame = paused_invoke_frame(
             "req-pause-r0",
-            Some(ckpt_path.clone()),
+            true,
             3,
             20,
             128 << 20,
@@ -18171,21 +18625,16 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(r0_out.terminal, "paused");
         assert_eq!(
             r0_out.paused_checkpoint,
-            Some(PausedCheckpoint {
-                path: ckpt_path,
-                next_step: 3,
-                total_steps: 20,
-                blob_id: String::new(),
-            })
+            Some(PausedCheckpoint { next_step: 3, total_steps: 20 })
         );
         let follower_frame =
-            paused_invoke_frame("req-pause-f", None, 3, 20, 64 << 20, true, Instant::now());
+            paused_invoke_frame("req-pause-f", false, 3, 20, 64 << 20, true, Instant::now());
         assert_eq!(
             follower_frame.outcome.as_ref().and_then(|o| o.paused_checkpoint.as_ref()),
             None
         );
 
-        // 4. `Invoke.resume_checkpoint` pointing to a missing file fails closed with
+        // 4. An `Invoke` that is to go on with a paused call without its state fails closed with
         //    `invalid_resume_checkpoint` before GPU kernel probing.
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("flux2.cozytensors");
@@ -18196,7 +18645,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             Command::Invoke(i) => *i,
             _ => unreachable!(),
         };
-        inv.resume_checkpoint = Some(dir.path().join("does-not-exist.bin"));
+        inv.resume_checkpoint = true;
         let frames = round_trip_commands(
             vec![
                 sample_start_command(),
@@ -18560,6 +19009,160 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 .any(|o| o.output_id == "hero_video" && o.media_type == "video/mp4"),
             "expected emitted hero_video (video/mp4) in Frame.outputs, got {:?}",
             inv.outputs
+        );
+    }
+
+    #[test]
+    fn load_refuses_legacy_v1_checkpoint_loudly() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, ObjectRef, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let v2_bytes = build_synthetic_flux2_header_cbor();
+        let v2_path = dir.path().join("primary_v2.cozytensors");
+        fs::write(&v2_path, &v2_bytes).unwrap();
+
+        let v2_hdr = Header::from_cbor(&v2_bytes).unwrap();
+        let v1_hdr = Header::new(
+            v2_hdr.chunks.clone(),
+            None,
+            v2_hdr.components().to_vec(),
+            Metadata::new(),
+        )
+        .unwrap();
+        let v1_path = dir.path().join("legacy_v1.cozytensors");
+        fs::write(&v1_path, v1_hdr.to_cbor().unwrap()).unwrap();
+
+        let make_v1_companion = |file_name: &str, comp_name: &str, class_ns: &str, class_name: &str, sha_ch: &str| {
+            let chunk = ObjectRef {
+                sha256: sha_ch.repeat(64),
+                length: align_chunk(16),
+            };
+            let comp = Component {
+                name: comp_name.into(),
+                class: ClassRef::new(class_ns, "1", class_name),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: format!("{comp_name}.weight"),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 16,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            let p = dir.path().join(file_name);
+            fs::write(
+                &p,
+                Header::new(vec![chunk], None, vec![comp], Metadata::new())
+                    .unwrap()
+                    .to_cbor()
+                    .unwrap(),
+            )
+            .unwrap();
+            p
+        };
+        let v1_vae_path = make_v1_companion("legacy_vae.cozytensors", "vae", "cozy", "AutoencoderKLFlux2", "a");
+        let v1_te_path = make_v1_companion("legacy_te.cozytensors", "text_encoder", "transformers", "Qwen3Model", "b");
+        let v1_lora_path = make_v1_companion("legacy_lora.cozytensors", "lora", "peft", "Adapter", "c");
+
+        let mk_binding = |path: &str, ck: &Path| Binding {
+            model_binding_path: path.into(),
+            model_parameter_name: path.rsplit('.').next().unwrap_or(path).into(),
+            application: "flux_3_klein:app".into(),
+            snapshot: ck.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        assert!(session.handle_command(Command::Hello).unwrap().ok);
+        let Command::Start(mut start) = sample_start_command() else {
+            unreachable!()
+        };
+        start.application = "flux_3_klein:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+
+        // 1. Legacy v1 primary checkpoint is refused loudly.
+        let reply = session
+            .handle_command(sample_load_command(&v1_path))
+            .unwrap();
+        assert!(!reply.ok, "legacy v1 primary checkpoint must be refused on Load");
+        assert!(
+            reply.detail.contains(tensorfs::format::V2_REQUIRED_ERROR),
+            "expected loud v2 migration hint, got: {} ({})",
+            reply.code,
+            reply.detail
+        );
+
+        // 2. v2 primary + legacy v1 companion VAE is refused loudly.
+        let vae_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "v1-vae".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![
+                    mk_binding("generate.models.model", &v2_path),
+                    mk_binding("generate.models.vae", &v1_vae_path),
+                ],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(!vae_reply.ok, "legacy v1 companion VAE slot must be refused on Load");
+        assert!(
+            vae_reply.detail.contains(tensorfs::format::V2_REQUIRED_ERROR),
+            "expected loud v2 migration hint for v1 VAE, got: {} ({})",
+            vae_reply.code,
+            vae_reply.detail
+        );
+
+        // 3. v2 primary + legacy v1 text_encoder is refused loudly (never collapsed to servable=false).
+        let te_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "v1-te".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![
+                    mk_binding("generate.models.model", &v2_path),
+                    mk_binding("generate.models.text_encoder", &v1_te_path),
+                ],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(!te_reply.ok, "legacy v1 text_encoder slot must be refused on Load");
+        assert!(
+            te_reply.detail.contains(tensorfs::format::V2_REQUIRED_ERROR),
+            "expected loud v2 migration hint for v1 TE, got: {} ({})",
+            te_reply.code,
+            te_reply.detail
+        );
+
+        // 4. v2 primary + legacy v1 user-supplied LoRA adapter slot remains allowed on Load.
+        let lora_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "v1-lora".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![
+                    mk_binding("generate.models.model", &v2_path),
+                    mk_binding("generate.models.turbo_lora", &v1_lora_path),
+                ],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(
+            lora_reply.ok,
+            "v2 primary with legacy v1 LoRA slot must stay allowed, got: {} ({})",
+            lora_reply.code,
+            lora_reply.detail
         );
     }
 }

@@ -10,7 +10,8 @@
 //! - **Ephemeral** — tmpfs, ramfs, overlayfs. RAM, or a container's writable layer, which the
 //!   platform discards with the machine or container (a RunPod container disk is erased when
 //!   the pod stops). Nothing a crash could leave behind is ever read again, and a process
-//!   crash leaves the page cache intact, so no fsync buys anything.
+//!   crash leaves the page cache intact, so no fsync is made. What a flush would also say,
+//!   that the disk refused a write, isn't heard there (cl-1647).
 //! - **Network** — NFS, SMB/CIFS, FUSE, Ceph, 9p, AFS, Coda, GFS2, OCFS2, Lustre, GPFS.
 //!   Another machine may read it, and close-to-open is the only ordering that machine sees:
 //!   bytes are flushed before their name is published, as before.
@@ -47,8 +48,19 @@ pub struct Filesystem {
 /// The filesystem holding `path`, from `statfs`; Persistent and `unknown` when that fails.
 #[cfg(target_os = "linux")]
 pub fn filesystem(path: &Path) -> Filesystem {
+    told(rustix::fs::statfs(path))
+}
+
+/// The filesystem holding `file`, as `filesystem` says it.
+#[cfg(target_os = "linux")]
+pub(super) fn filesystem_of(file: &File) -> Filesystem {
+    told(rustix::fs::fstatfs(file))
+}
+
+#[cfg(target_os = "linux")]
+fn told(stat: rustix::io::Result<rustix::fs::StatFs>) -> Filesystem {
     #[allow(clippy::unnecessary_cast)] // f_type's width differs by target
-    let magic = rustix::fs::statfs(path).ok().map(|stat| stat.f_type as u64);
+    let magic = stat.ok().map(|stat| stat.f_type as u64);
     match magic {
         Some(magic) => classify(magic & 0xffff_ffff),
         None => Filesystem {

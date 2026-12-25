@@ -687,6 +687,7 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
     }
 
     let advanced = f.args.advanced;
+    let prose = f.args.prose;
     let hidden = f.args.hidden;
     let type_json = match &f.args.type_json {
         Some(s) => quote! { ::core::option::Option::Some(#s) },
@@ -708,6 +709,7 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
             default: #default_val,
             constraints: &[ #( #constraints ),* ],
             advanced: #advanced,
+            prose: #prose,
             hidden: #hidden,
             type_json: #type_json,
             extra_json: #extra_json,
@@ -1003,6 +1005,7 @@ fn emit_runtime_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenSt
         emit_default_value(f, crate_path)
     };
     let advanced = f.args.advanced;
+    let prose = f.args.prose;
     let hidden = f.args.hidden;
     let type_json_override = match &f.args.type_json {
         Some(raw) => quote! {
@@ -1046,6 +1049,7 @@ fn emit_runtime_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenSt
                 is_prompt: (&&__probe).is_prompt(),
                 is_list: (&&__probe).is_list(),
                 advanced: #advanced,
+                prose: #prose,
                 hidden: #hidden,
             });
         }

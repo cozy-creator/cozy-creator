@@ -1554,7 +1554,8 @@ fn a_walk_an_older_build_saved_is_read_whole() {
     ] {
         let walk = super::folder::WalkFile::read(text.into());
         assert!(walk.unread.is_empty() && walk.pending.len() == 1 && walk.walk.asks.len() == 1 && walk.walk.works.values().any(|work| work.waits.is_some()), "{build}");
-        let mut saved: Value = serde_json::from_str(text).unwrap();
+        // `--verify-plan` checked nothing, and is gone (cr-501).
+        let mut saved: Value = serde_json::from_str(&text.replace(r#","verify_plan":true"#, "")).unwrap();
         // Until rc.280 a question named its boxes (`boxes`), not each one's id (`of`), so a no to it holds for that call alone.
         for work in saved["walk"]["works"].as_object_mut().unwrap().values_mut() {
             work["waits"]["for"]["yes"]["wants"].as_object_mut().unwrap().remove("boxes");

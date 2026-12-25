@@ -777,7 +777,7 @@ fn verify_against_reader(
             return fail(
                 Kind::Invalid,
                 format!(
-                    "table {table_id:?} excluded tensors share {} chunk(s) ({overlap:?}) with non-excluded tensors in component {:?}; repack with `tfs repack` to isolate excluded chunks",
+                    "table {table_id:?} excluded tensors share {} chunk(s) ({overlap:?}) with tensors of component {:?} that are kept, so leaving them out saves no download: only tensors in groups of their own can be left out",
                     overlap.len(),
                     entry.component
                 ),
@@ -1179,7 +1179,7 @@ fn verify_object_ref(
 mod tests {
     use super::*;
     use crate::format::{
-        layout::{plan, Item},
+        layout::{default_group_for_key, plan, Item},
         Body, ClassRef, Component, Config, Location, Metadata, Tensor, TABLE_INDEX_FORMAT,
     };
 
@@ -1210,64 +1210,22 @@ mod tests {
     }
 
     fn write_isolated_h3_repo_dir(dir: &Path) -> (Header, Vec<ObjectRef>) {
-        let items = [
-            Item {
-                component: "transformer",
-                key: "proj_in.weight",
-                length: 4096,
-                standalone: false,
-                group_id: None,
-            },
-            Item {
-                component: "transformer",
-                key: "norm_out.norm.weight",
-                length: 4096,
-                standalone: false,
-                group_id: None,
-            },
-            Item {
-                component: "transformer",
-                key: "time_embedder.linear_1.weight",
-                length: 16_384,
-                standalone: false,
-                group_id: None,
-            },
-            Item {
-                component: "transformer",
-                key: "norm_out.linear.weight",
-                length: 16_384,
-                standalone: false,
-                group_id: None,
-            },
-            Item {
-                component: "transformer",
-                key: "transformer_blocks.0.attn.to_q.weight",
-                length: 32_768,
-                standalone: false,
-                group_id: None,
-            },
-            Item {
-                component: "transformer",
-                key: "transformer_blocks.0.adaln_proj.linear.weight",
-                length: 65_536,
-                standalone: false,
-                group_id: None,
-            },
-            Item {
-                component: "transformer",
-                key: "transformer_blocks.1.attn.to_q.weight",
-                length: 32_768,
-                standalone: false,
-                group_id: None,
-            },
-            Item {
-                component: "transformer",
-                key: "transformer_blocks.1.adaln_proj.linear.weight",
-                length: 65_536,
-                standalone: false,
-                group_id: None,
-            },
+        let keys = [
+            ("proj_in.weight", 4096),
+            ("norm_out.norm.weight", 4096),
+            ("time_embedder.linear_1.weight", 16_384),
+            ("norm_out.linear.weight", 16_384),
+            ("transformer_blocks.0.attn.to_q.weight", 32_768),
+            ("transformer_blocks.0.adaln_proj.linear.weight", 65_536),
+            ("transformer_blocks.1.attn.to_q.weight", 32_768),
+            ("transformer_blocks.1.adaln_proj.linear.weight", 65_536),
         ];
+        let items = keys.map(|(key, length)| Item {
+            component: "transformer",
+            group_id: default_group_for_key(key).0,
+            length,
+            zeroed_tail_bytes: 0,
+        });
         let p = plan(&items);
         let chunks_dir = dir.join(crate::format::CHUNKS_DIR);
         fs::create_dir_all(&chunks_dir).unwrap();
@@ -1279,13 +1237,13 @@ mod tests {
             fs::write(chunks_dir.join(&obj.sha256), &data).unwrap();
             chunks.push(obj);
         }
-        let tensors: Vec<Tensor> = items
+        let tensors: Vec<Tensor> = keys
             .iter()
             .zip(&p.places)
-            .map(|(it, &loc)| Tensor {
-                key: it.key.to_owned(),
+            .map(|(&(key, length), &loc)| Tensor {
+                key: key.to_owned(),
                 dtype: Dtype::U8,
-                shape: vec![it.length],
+                shape: vec![length],
                 body: Body::Data(loc),
             })
             .collect();
@@ -1557,7 +1515,7 @@ mod tests {
         let err = verify_repo_dir(&overlap_dir).unwrap_err();
         assert_eq!(err.kind, Kind::Invalid, "expected overlap error, got {err}");
         assert!(
-            err.detail.contains("share") && err.detail.contains("repack"),
+            err.detail.contains("share") && err.detail.contains("groups of their own"),
             "expected chunk overlap diagnostic, got: {}",
             err.detail
         );

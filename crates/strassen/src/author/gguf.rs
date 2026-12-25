@@ -451,8 +451,8 @@ fn ggml_type_traits(id: u32) -> Option<(&'static str, u64, u64, Option<WeightEnc
     Some(match id {
         0 => ("F32", 1, 4, Some(WeightEncoding::F32)),
         1 => ("F16", 1, 2, Some(WeightEncoding::F16)),
-        2 => ("Q4_0", 32, 18, None),
-        3 => ("Q4_1", 32, 20, None),
+        2 => ("Q4_0", 32, 18, Some(WeightEncoding::GgmlQ4_0)),
+        3 => ("Q4_1", 32, 20, Some(WeightEncoding::GgmlQ4_1)),
         6 => ("Q5_0", 32, 22, Some(WeightEncoding::GgmlQ5_0)),
         7 => ("Q5_1", 32, 24, Some(WeightEncoding::GgmlQ5_1)),
         8 => ("Q8_0", 32, 34, Some(WeightEncoding::GgmlQ8_0)),

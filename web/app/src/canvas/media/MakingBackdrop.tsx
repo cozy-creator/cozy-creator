@@ -5,6 +5,7 @@ import { runFullQuery, runQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { mediaEpoch } from "../../app/media"
 import { percentOf } from "../../panels/format"
+import { textOf } from "../../panels/newrun/fields"
 import { tabShown, useSignal } from "../../ui/signal"
 import type { Ghost } from "../CanvasStore"
 import { useCanvasStore } from "../context"
@@ -211,13 +212,6 @@ export function Ghosts({ name, view, sent, cardWidth = 960 }: { name: string; vi
   )
 }
 
-/** A run's words in a box's prompt: what the binder sent as its text, each mention spelled as its box spells itself (binder.rs `prompt`). */
-function askedIn(input: Record<string, unknown> | undefined, field: string): string | null {
-  const said = input?.[field]
-  const text = typeof said === "object" && said !== null ? (said as { text?: unknown }).text : said
-  return typeof text === "string" ? text : null
-}
-
 /** A run's words can contain model-native labels. Only its structured references identify the files. */
 function MadeFrom({ view, name, run, cardWidth }: { view: NodeRecord; name: string; run?: number; cardWidth: number }) {
   const { client } = useConnection()
@@ -324,7 +318,7 @@ function Making({ view, name, run, cardWidth }: { view: NodeRecord; name: string
   if (!control) return null
   const own = valueIn(view, control.field)
   const asked = run !== undefined && !isError
-  const words = asked ? askedIn(data?.request?.input, control.field) : typeof own === "string" ? own : null
+  const words = asked ? textOf(data?.request?.input[control.field]) : typeof own === "string" ? own : null
   const pictures = asked
     ? (sentPictures(data?.request?.input) ?? [])
     : store.mentionedPictures(name).flatMap((ghost) => (ghost.sha256 ? [ghost.sha256] : []))

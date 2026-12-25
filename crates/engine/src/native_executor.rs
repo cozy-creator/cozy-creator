@@ -1000,7 +1000,6 @@ mod tests {
             shared: false,
             display_limit: vec![],
             display_pace: None,
-            dev: false,
             wasm_module: None,
             wasm_sha256: None,
         }));
@@ -1067,8 +1066,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         })));
         assert!(invoke.ok && invoke.quiescent);
 
@@ -1290,7 +1288,6 @@ mod tests {
                     shared: false,
                     display_limit: vec![],
                     display_pace: None,
-                    dev: false,
                     wasm_module: None,
                     wasm_sha256: None,
                 }),
@@ -1370,8 +1367,7 @@ mod tests {
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
-                    verify_plan: false,
-                    resume_checkpoint: None,
+                    resume_checkpoint: false,
                 })),
                 &mut Baseline,
             )

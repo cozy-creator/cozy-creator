@@ -269,6 +269,19 @@ pub(crate) fn mounted(view: &Path) -> Result<bool> {
     Ok(macos_source(view)?.is_some())
 }
 
+/// Takes a live view away. Says whether what was `serving` it had to be ended for that: never here.
+pub(crate) fn unmount_live(
+    provider: &Provider,
+    view: &Path,
+    _serving: Option<&mut Child>,
+) -> Result<bool> {
+    unmount_with_budget(provider, view, CONTROL_ACK).map(|()| false)
+}
+
+pub(crate) fn in_use(_view: &Path, _serving: u32) -> bool {
+    false
+}
+
 pub(crate) fn unmount_with_budget(
     provider: &Provider,
     view: &Path,
@@ -288,6 +301,14 @@ pub(crate) fn unmount_with_budget(
 }
 
 pub(crate) fn detach_stale(_view: &Path) {}
+
+pub(crate) fn end_left(view: &Path) -> Result<()> {
+    macos_umount(view, false, CONTROL_ACK)?;
+    if mounted(view)? {
+        return Err(Error::Busy(view.to_path_buf()));
+    }
+    Ok(())
+}
 
 pub(crate) fn detach_moved(_view: &Path) {}
 

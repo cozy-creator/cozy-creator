@@ -49,7 +49,7 @@ pub struct ChatArgs {
     on: String,
 
     /// The function that answers.
-    #[arg(long, value_name = "FUNCTION", default_value = "qwen3.5/ask")]
+    #[arg(long, value_name = "FUNCTION", default_value = crate::tools::CHAT)]
     function: String,
 
     /// The checkpoint, as `cozy model ls` names it. Default: the function's own.
@@ -61,7 +61,7 @@ pub struct ChatArgs {
     lane: Option<String>,
 
     /// What check 9 renders its picture with.
-    #[arg(long, value_name = "FUNCTION", default_value = "flux.3-klein/image")]
+    #[arg(long, value_name = "FUNCTION", default_value = crate::tools::IMAGE)]
     image_tool: String,
 
     /// A stock `llama-server` on the same GGUF, which scores the answers after the last check.

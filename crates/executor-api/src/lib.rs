@@ -386,10 +386,6 @@ pub struct Start {
     /// for the desktop to draw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_pace: Option<DisplayPace>,
-    /// A dev machine (`dev = true` in its config.toml): the Runtime audits its CUDA graphs'
-    /// replays against their calls as written.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub dev: bool,
     /// Optional path to a sandboxed WebAssembly Component Model package (`module.wasm`) hosted by
     /// `cozy-runtime` via `wasmtime`. When set, invocations execute inside the Wasm sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,7 +409,6 @@ impl Default for Start {
             shared: false,
             display_limit: Vec::new(),
             display_pace: None,
-            dev: false,
             wasm_module: None,
             wasm_sha256: None,
         }
@@ -681,14 +676,10 @@ pub struct Invoke {
     /// (`Invoke.sources`) mapped during this invocation (`tfs-315`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub store_leases: Vec<String>,
-    /// Strict live `StepVerifier` qualification mode (`--verify-plan`): fail the invocation on any
-    /// plan drift or verifier build error instead of logging in `ObserveOnly` mode.
+    /// Rank 0 goes on with a paused call (`cr-497`): the state it paused with immediately follows this frame via
+    /// `platform::shm::send_slab_fd`, and front-end encoding is skipped.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub verify_plan: bool,
-    /// Optional host checkpoint file produced by a prior paused invocation (`cr-497`).
-    /// When `Some(path)`, rank 0 skips front-end encoding and resumes from `next_step`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_checkpoint: Option<PathBuf>,
+    pub resume_checkpoint: bool,
 }
 
 /// Warm a loaded construction at `level`; with a `payload`, also prepare its entrypoint's program.
@@ -1099,17 +1090,13 @@ impl ResultRef {
     }
 }
 
-/// Compact step-boundary checkpoint emitted when `Outcome.terminal == "paused"` (`cr-497`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Where rank 0 paused when `Outcome.terminal == "paused"` (`cr-497`). The state to go on from immediately follows the frame via
+/// `platform::shm::send_slab_fd`: it's only ever in memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PausedCheckpoint {
-    pub path: PathBuf,
     pub next_step: u32,
     pub total_steps: u32,
-    /// Optional engine `BlobStore` digest (`sha256:<hex>`) for zero-copy `memfd`-backed
-    /// step checkpoints (`cl-1495` + `cr-497`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub blob_id: String,
 }
 
 /// An invocation's typed outcome: its terminal, origin, code and message.
@@ -1167,12 +1154,6 @@ pub struct Metrics {
     pub started_unix: Option<f64>,
     pub gpu_count: Option<u32>,
     pub shape_cell: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_verification_mismatches: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_verification_checked_steps: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_verification_mode: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub planned_kernel_counts: BTreeMap<String, usize>,
 }
@@ -2211,32 +2192,29 @@ mod tests {
             }) if request_id == "req-pause-legacy"
         ));
 
-        // `Invoke.resume_checkpoint` defaults to `None` (omitted on wire) and round-trips `Some(path)`.
+        // `Invoke.resume_checkpoint` defaults to false (omitted on wire) and round-trips.
         let inv_no_ckpt = Command::decode(
             br#"{"cmd":"invoke","request_id":"r-fresh","construction":"c","entrypoint":"e","spool":"/tmp/s"}"#,
         )
         .unwrap();
         match &inv_no_ckpt {
             Command::Invoke(inv) => {
-                assert_eq!(inv.resume_checkpoint, None);
+                assert!(!inv.resume_checkpoint);
                 assert!(!serde_json::to_string(&inv_no_ckpt).unwrap().contains("resume_checkpoint"));
             }
             other => panic!("expected Invoke, got {other:?}"),
         }
         let inv_with_ckpt = Command::decode(
-            br#"{"cmd":"invoke","request_id":"r-res","construction":"c","entrypoint":"e","spool":"/tmp/s","resume_checkpoint":"/tmp/s/step_checkpoint.bin"}"#,
+            br#"{"cmd":"invoke","request_id":"r-res","construction":"c","entrypoint":"e","spool":"/tmp/s","resume_checkpoint":true}"#,
         )
         .unwrap();
         match &inv_with_ckpt {
             Command::Invoke(inv) => {
-                assert_eq!(
-                    inv.resume_checkpoint,
-                    Some(PathBuf::from("/tmp/s/step_checkpoint.bin"))
-                );
+                assert!(inv.resume_checkpoint);
                 let reencoded = serde_json::to_vec(&inv_with_ckpt).unwrap();
                 assert!(matches!(
                     Command::decode(&reencoded).unwrap(),
-                    Command::Invoke(d) if d.resume_checkpoint == Some(PathBuf::from("/tmp/s/step_checkpoint.bin"))
+                    Command::Invoke(d) if d.resume_checkpoint
                 ));
             }
             other => panic!("expected Invoke, got {other:?}"),
@@ -2250,12 +2228,7 @@ mod tests {
             quiescent: true,
             outcome: Some(Outcome {
                 terminal: "paused".into(),
-                paused_checkpoint: Some(PausedCheckpoint {
-                    path: PathBuf::from("/tmp/spool/step_checkpoint.bin"),
-                    next_step: 3,
-                    total_steps: 20,
-                    blob_id: String::new(),
-                }),
+                paused_checkpoint: Some(PausedCheckpoint { next_step: 3, total_steps: 20 }),
                 ..Outcome::default()
             }),
             ..Frame::default()
@@ -2296,7 +2269,7 @@ mod tests {
 
         // Invoke carries Option B fields + resume_checkpoint cleanly with defaults for backward compatibility.
         let gang_invoke = Command::decode(
-            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368,"resume_checkpoint":"/tmp/ckpt.bin"}"#,
+            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368,"resume_checkpoint":true}"#,
         )
         .expect("decode gang invoke");
         match gang_invoke {
@@ -2308,7 +2281,7 @@ mod tests {
                 assert_eq!(inv.group_generation, 7);
                 assert_eq!(inv.vram_budget, Some(25769803776));
                 assert_eq!(inv.host_ram_credit_bytes, Some(34359738368));
-                assert_eq!(inv.resume_checkpoint, Some(PathBuf::from("/tmp/ckpt.bin")));
+                assert!(inv.resume_checkpoint);
             }
             other => panic!("expected Invoke, got {other:?}"),
         }
@@ -2477,21 +2450,6 @@ mod tests {
         assert_eq!((&json["event"], &json["comm_id"], &json["comm_generation"], &json["gpu_uuid"], &json["worker_incarnation"]), (&Value::from("nccl_init_failed"), &Value::from(17), &Value::from(3), &Value::from("GPU-2"), &Value::from(9)));
         let dec: Frame = serde_json::from_slice(&wire).expect("decode nccl_init_failed");
         assert_eq!((dec.event, dec.comm_id, dec.comm_generation, dec.gang_gpus, dec.detail.as_str(), dec.hello.gpu_uuid.as_str(), dec.hello.worker_incarnation), (Some(Event::NcclInitFailed), 17, 3, gang, "ncclCommInitRankConfig timeout", "GPU-2", 9));
-    }
-
-    #[test]
-    fn metrics_plan_verification_fields_roundtrip() {
-        let m = Metrics {
-            plan_verification_mismatches: Some(1),
-            plan_verification_checked_steps: Some(3),
-            plan_verification_mode: Some("observe_only".into()),
-            ..Metrics::default()
-        };
-        let wire = serde_json::to_vec(&m).expect("encode metrics");
-        let dec: Metrics = serde_json::from_slice(&wire).expect("decode metrics");
-        assert_eq!(dec.plan_verification_mismatches, Some(1));
-        assert_eq!(dec.plan_verification_checked_steps, Some(3));
-        assert_eq!(dec.plan_verification_mode.as_deref(), Some("observe_only"));
     }
 }
 

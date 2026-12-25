@@ -97,8 +97,10 @@ pub enum ExecError {
     Unsupported { context: String, detail: String },
 }
 
-/// Default maximum number of compiled plans retained in [`CompiledPlanCache`].
-pub const DEFAULT_COMPILED_PLAN_CACHE_CAP: usize = 64;
+/// Default maximum number of compiled plans retained in [`CompiledPlanCache`]
+/// (aligned with `DEFAULT_GRAPHLET_CACHE_CAP = 256` so 50-block per-layer DiT runs across
+/// capture, dense-cached, and sparse-cached regimes remain warm without plan/graph eviction).
+pub const DEFAULT_COMPILED_PLAN_CACHE_CAP: usize = 256;
 
 const PLAN_KEY_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const PLAN_KEY_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;

@@ -81,6 +81,8 @@ pub(crate) struct HeldGeneration {
 #[derive(Clone)]
 pub(crate) struct Catalog {
     root: PathBuf,
+    /// Where an encrypted project's own packages are, if that isn't beside the others.
+    private: Option<PathBuf>,
 }
 fn invalid(detail: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, detail)
@@ -101,7 +103,11 @@ impl Catalog {
         fs::create_dir_all(root)?;
         Ok(Self {
             root: platform::durable::canonical(root)?,
+            private: None,
         })
+    }
+    pub(crate) fn with_private(self, private: Option<PathBuf>) -> Self {
+        Self { private, ..self }
     }
     pub(crate) fn resolve(&self, identity: &str) -> io::Result<HeldGeneration> {
         let directory = self.directory(identity)?;
@@ -156,7 +162,7 @@ impl Catalog {
     pub(crate) fn record(&self, identity: &str) -> io::Result<Generation> {
         self.read(&self.directory(identity)?, identity)
     }
-    fn directory(&self, identity: &str) -> io::Result<PathBuf> {
+    pub(crate) fn directory(&self, identity: &str) -> io::Result<PathBuf> {
         if identity.len() != 32
             || !identity
                 .bytes()
@@ -166,7 +172,8 @@ impl Catalog {
                 "generation must name a published 32-hex installation",
             ));
         }
-        Ok(self.root.join(identity))
+        let private = self.private.as_ref().map(|private| private.join(identity)).filter(|path| path.is_dir());
+        Ok(private.unwrap_or_else(|| self.root.join(identity)))
     }
     fn read(&self, directory: &Path, identity: &str) -> io::Result<Generation> {
         let manifest = platform::durable::open_nofollow(&directory.join("generation.json"), OpenOptions::new().read(true))?;

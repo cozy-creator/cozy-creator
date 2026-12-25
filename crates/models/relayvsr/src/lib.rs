@@ -20,16 +20,11 @@ pub mod wan_vsr;
 mod tests;
 
 pub use config::{
-    ARCHITECTURE_NAME, DEFAULT_MODEL_ID, FLASH_COMPONENT_NAME, FLASH_ENCODER_SCALE,
-    FLASH_VSR_EXPECTED_TENSOR_COUNT, FRAME_STRIDE, FlashVariant, FlashVsrConfig, RelayVsrConfig,
-    SpatialWindow, WAN_COMPONENT_NAME, WAN_FIXED_TIMESTEP, WAN_LQ_UNSHUFFLE_FACTOR,
-    WAN_VSR_EXPECTED_TENSOR_COUNT, WanVsrConfig, looks_like_flash_vsr_component,
-    looks_like_wan_vsr_component,
+    ARCHITECTURE_NAME, DEFAULT_MODEL_ID, FLASH_COMPONENT_NAME, FLASH_ENCODER_SCALE, FRAME_STRIDE,
+    FlashVariant, FlashVsrConfig, RelayVsrConfig, SpatialWindow, WAN_COMPONENT_NAME,
+    WAN_FIXED_TIMESTEP, WAN_LQ_UNSHUFFLE_FACTOR, WanVsrConfig,
 };
-pub use entrypoints::{
-    RelayVsrResolvedRequest, UPSCALE, UPSCALE_REGISTRATION, mount_relayvsr_checkpoints, package,
-    resolve_relayvsr_flash_component,
-};
+pub use entrypoints::{RelayVsrResolvedRequest, UPSCALE, UPSCALE_REGISTRATION, package};
 pub use flash_vsr::{
     FlashCondition, FlashHistory, build_flash_rope, flash_condition_forward, flash_decode_forward,
 };

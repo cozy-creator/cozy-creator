@@ -246,7 +246,7 @@ impl Runs {
             }
             let Some(submission) = record.submission.as_ref().filter(|s| !s.preparation_id.is_empty()) else { continue };
             // A closed project's runs run nothing now.
-            let Ok(scope) = engine.private_storage(&record.id) else { continue };
+            let Ok(scope) = crate::execution::Engine::project_of(&record) else { continue };
             let preparation = crate::private_io::within(scope, || engine.preparation(&submission.actor, &submission.preparation_id))
                 .map_err(problem)?;
             let Some(plan) = preparation.map(|p| crate::gpu_service::Plan::of(&p)).transpose().map_err(problem)? else { continue };
@@ -256,7 +256,7 @@ impl Runs {
             });
             if reads {
                 let root = if record.invocation.root.is_empty() { &record.id } else { &record.invocation.root };
-                runs.push(engine.caller_id(root));
+                runs.push(engine.run_name(root).sent_as().to_owned());
             }
         }
         runs.sort();
@@ -350,7 +350,7 @@ impl Runs {
             let existing = self
                 .service
                 .engine
-                .read_journal(|j| j.get_artifact_lease(lease_id))
+                .artifact_lease(lease_id)
                 .map_err(problem)?;
             let Some(existing) = existing else {
                 return Err(Error::not_found(
@@ -1000,7 +1000,7 @@ impl Runs {
         let held = self
             .service
             .engine
-            .read_journal(|j| j.object(&crate::private_io::resource_key(&actor_id(actor)), sha256))
+            .object(&crate::private_io::resource_key(&actor_id(actor)), sha256)
             .map_err(problem)?;
         let Some(length) = held else {
             return Err(Error::not_found("object_not_found", "this signer wrote no such object"));
@@ -1022,7 +1022,7 @@ impl Runs {
         let held = self
             .service
             .engine
-            .read_journal(|j| j.object(&crate::private_io::resource_key(actor), sha256_hex))
+            .object(&crate::private_io::resource_key(actor), sha256_hex)
             .map_err(problem)?;
         let Some(length) = held else {
             return Err(Error::not_found(
@@ -1410,7 +1410,7 @@ fn problem(error: io::Error) -> Error {
         }));
         return err;
     }
-    if crate::project_objects::held_open(&error) {
+    if crate::project_objects::held_open(&error) || crate::private_io::silent(&error) {
         return crate::objects::Refused::from(error).into();
     }
     match error.kind() {

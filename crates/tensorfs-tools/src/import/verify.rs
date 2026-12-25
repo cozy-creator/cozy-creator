@@ -101,6 +101,7 @@ fn base(input: &mut Input, bases: &[(String, Vec<usize>)], out: &mut Checked) ->
         let stored: Vec<Stored> = (bases.iter().filter(|(c, _)| fam.def(c).is_some()))
             .map(|(c, idxs)| Stored {
                 name: c.as_str(),
+                arch: None,
                 keys: idxs.iter().map(|&i| (planned[i].key.as_str(), planned[i].shape.as_slice())).collect(),
             })
             .collect();
@@ -144,6 +145,7 @@ fn base(input: &mut Input, bases: &[(String, Vec<usize>)], out: &mut Checked) ->
     let stored: Vec<Stored> = (mine.iter())
         .map(|(c, idxs)| Stored {
             name: c.as_str(),
+            arch: None,
             keys: idxs.iter().map(|&i| (planned[i].key.as_str(), planned[i].shape.as_slice())).collect(),
         })
         .collect();

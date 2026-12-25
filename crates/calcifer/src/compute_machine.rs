@@ -885,11 +885,31 @@ pub(crate) mod tests {
 
     pub(crate) struct FakeMachine {
         id: String,
+        /// Its status says it serves, with a GPU: it is quoted, so runs are placed on it.
+        serves: bool,
     }
 
     impl FakeMachine {
         pub(crate) fn new(id: &str) -> Self {
-            Self { id: id.into() }
+            Self { id: id.into(), serves: false }
+        }
+
+        pub(crate) fn serving(id: &str) -> Self {
+            Self { id: id.into(), serves: true }
+        }
+
+        fn frame(&self) -> v1::StatusFrame {
+            let node = v1::NodeStatus { worker_id: self.id.clone(), ..Default::default() };
+            if !self.serves {
+                return v1::StatusFrame { node, ..Default::default() };
+            }
+            v1::StatusFrame {
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), ..node },
+                gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
+                serving_gpus: 1,
+                queue: Some(vec![]),
+                ..Default::default()
+            }
         }
     }
 
@@ -901,6 +921,7 @@ pub(crate) mod tests {
         fn with_private(&self, scope: crate::private_io::Scope) -> Arc<dyn ComputeMachine> {
             Arc::new(Self {
                 id: format!("{}?project={}", self.id, scope.storage.project_id),
+                serves: self.serves,
             })
         }
 
@@ -915,9 +936,10 @@ pub(crate) mod tests {
                     let scope_id = scope.scope_id_for_worker(&fake_spki).unwrap_or_default();
                     Arc::new(Self {
                         id: format!("{}?scope={scope_id}", self.id),
+                        serves: self.serves,
                     })
                 }
-                None => Arc::new(Self { id: self.id.clone() }),
+                None => Arc::new(Self { id: self.id.clone(), serves: self.serves }),
             }
         }
 
@@ -996,22 +1018,13 @@ pub(crate) mod tests {
         }
 
         fn status(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
-            let worker_id = self.id.clone();
-            Box::pin(async move {
-                Ok(v1::StatusFrame {
-                    node: v1::NodeStatus { worker_id, ..Default::default() },
-                    ..Default::default()
-                })
-            })
+            let frame = self.frame();
+            Box::pin(async move { Ok(frame) })
         }
 
         fn watch(&self) -> BoxFuture<'_, Result<MachineStream<v1::StatusFrame>, MachineError>> {
-            let worker_id = self.id.clone();
+            let frame = self.frame();
             Box::pin(async move {
-                let frame = v1::StatusFrame {
-                    node: v1::NodeStatus { worker_id, ..Default::default() },
-                    ..Default::default()
-                };
                 Ok(Box::pin(futures_util::stream::iter(vec![Ok(frame)])) as MachineStream<v1::StatusFrame>)
             })
         }

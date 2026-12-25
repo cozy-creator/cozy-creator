@@ -2492,6 +2492,8 @@ fn delta_d3_video_streaming_budget_append_and_on_demand_frames() {
     let mut host = SessionRequestHost::new(&mut session)
         .with_host_budget(Arc::clone(&budget))
         .with_video_chunk_bytes(128);
+    let folder = tempfile::tempdir().unwrap();
+    host.artifact_store().lock().unwrap().set_folder(Some(folder.path().into()));
 
     let (video, win_vals) = with_request(&mut host, |req| {
         block_on(async {
