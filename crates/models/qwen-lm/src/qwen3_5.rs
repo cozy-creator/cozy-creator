@@ -742,7 +742,7 @@ pub fn forward<'g>(
     let c = o.config::<Qwen35Config>()?;
     c.validate()?;
 
-    let (_, _, x0) = embed_3d(o, t, "token_embd", c.hidden_size, false, "qwen3_5::forward")?;
+    let (_, _, x0) = embed_3d(o, t, "token_embd", c.hidden_size, c.tie_word_embeddings, false, "qwen3_5::forward")?;
     let mut x = o.tap_layer("embedding", None, x0);
 
     for i in 0..c.trunk_layers {
@@ -811,6 +811,7 @@ pub fn draft_forward<'g>(
         t,
         c.nextn_table_or_target(),
         c.hidden_size,
+        c.tie_word_embeddings,
         false,
         "qwen3_5::draft_forward",
     )?;
