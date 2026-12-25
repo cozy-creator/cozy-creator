@@ -665,3 +665,99 @@ async fn character_unpinned_raw_rename_copy_and_purge_retention() {
 
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn character_pinned_raw_pin_stays_authoritative_across_name_reuse() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, sha_a) = plain_tests::stage(root.path()).await;
+    let folder = &project.folder;
+
+    let keep_file = |name: &str, bytes: &[u8]| -> (String, String) {
+        let p = root.path().join(name);
+        std::fs::write(&p, bytes).unwrap();
+        let sha = folder.keep(&p).unwrap();
+        let ext = std::path::Path::new(name).extension().unwrap().to_str().unwrap();
+        let rel = format!("{}/{}.{ext}", folder::FILES, folder::hex_of(&sha));
+        (sha, rel)
+    };
+    let (sha_b, sha_b_rel) = keep_file("replacement.png", b"replacement-photo-bytes");
+    let (video_sha, video_rel) = keep_file("replacement.mp4", b"replacement-video-bytes");
+
+    folder.update_lock(|lock| {
+        lock.asset_mut("Performer", "image").versions[0].id = "orig-v1".into();
+        lock.files.insert(sha_b.clone(), folder::File { sha256: sha_b.clone(), path: sha_b_rel, here: true, ..Default::default() });
+        lock.files.insert(video_sha.clone(), folder::File { sha256: video_sha.clone(), path: video_rel, here: true, ..Default::default() });
+    }).unwrap();
+
+    let pinned_char = json!({
+        "raws": ["<Performer.1>"],
+        "rawPins": [{"sha256": sha_a, "takeId": "orig-v1"}],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    let pinless_char = json!({
+        "raws": ["<Performer.1>"],
+        "rawPins": [null],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    chat_tests::make(&api, &project, json!({"name": "PinnedActor", "kind": "image", "exact": true, "fields": {"character": pinned_char}})).await;
+    chat_tests::make(&api, &project, json!({"name": "PinlessActor", "kind": "image", "exact": true, "fields": {"character": pinless_char}})).await;
+
+    let run_for = |name: &str| -> Runs {
+        serde_json::from_value(json!({"names": [name], "character_look": "default", "on": ["rental"], "takes": [chat_tests::id_of(40)]})).unwrap()
+    };
+
+    // 1. Delete Performer and reuse the name for a new IMAGE box with a different photo (sha_b).
+    //    PinnedActor must stay locked to its saved rawPin (sha_a), while PinlessActor follows live take 1 (sha_b).
+    folder.edit(|written| {
+        written.removed("Performer")?;
+        written.added("Performer", "", json!({"node_kind": "image"}).as_object().unwrap()).map(drop)
+    }).unwrap();
+    folder.update_lock(|lock| {
+        let held = lock.asset_mut("Performer", "image");
+        held.versions = vec![folder::Version {
+            id: "replacement-img-v1".into(),
+            number: 1,
+            files: folder::Files::from([("image".into(), sha_b.clone())]),
+            ..Default::default()
+        }];
+    }).unwrap();
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        super::character::snapshot(&mut snap, &lock, &run_for("PinnedActor"), "default").unwrap();
+        assert_eq!(snap.get("PinnedActor").unwrap().get("images"), Some(&json!([sha_a])));
+
+        let mut snap_pinless = folder.written().unwrap();
+        super::character::snapshot(&mut snap_pinless, &lock, &run_for("PinlessActor"), "default").unwrap();
+        assert_eq!(snap_pinless.get("PinlessActor").unwrap().get("images"), Some(&json!([sha_b])));
+    }
+
+    // 2. Replace Performer again with a VIDEO box reusing the same name.
+    //    PinnedActor must STILL succeed with sha_a (never fail because of the video replacement),
+    //    while PinlessActor fails cleanly because live take 1 is not an image.
+    folder.edit(|written| {
+        written.removed("Performer")?;
+        written.added("Performer", "", json!({"node_kind": "video"}).as_object().unwrap()).map(drop)
+    }).unwrap();
+    folder.update_lock(|lock| {
+        lock.assets.remove(&super::graph::name_key("Performer"));
+        let held = lock.asset_mut("Performer", "video");
+        held.versions = vec![folder::Version {
+            id: "replacement-vid-v1".into(),
+            number: 1,
+            files: folder::Files::from([("video".into(), video_sha.clone())]),
+            ..Default::default()
+        }];
+    }).unwrap();
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        super::character::snapshot(&mut snap, &lock, &run_for("PinnedActor"), "default").unwrap();
+        assert_eq!(snap.get("PinnedActor").unwrap().get("images"), Some(&json!([sha_a])));
+
+        let mut snap_pinless = folder.written().unwrap();
+        let err = super::character::snapshot(&mut snap_pinless, &lock, &run_for("PinlessActor"), "default").unwrap_err();
+        assert_eq!(err.kind, api::error::Kind::Validation);
+        assert!(err.message.contains("<Performer.1>"), "expected ref name in error, got: {}", err.message);
+    }
+}

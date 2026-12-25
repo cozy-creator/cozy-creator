@@ -1,16 +1,24 @@
 import type { CanvasStore } from "../CanvasStore"
 import { nameKey } from "../names"
-import { baseOf } from "../ranges"
+import { angleOf, baseOf, mentionRoleOf, rangeOf } from "../ranges"
 import type { FocusReferenceItem } from "../referenceColumn"
 import { hexOf, selectedOf } from "../shown"
 import { isRenderAsked, landedOf, placingOf } from "../state"
-import { versionIn, versionOf } from "../versions"
+import { isSelf, versionIn, versionOf } from "../versions"
 import type { Character, RawPin } from "./model"
 
 type RawStore = Pick<CanvasStore, "get" | "mentionOf">
 
 function stripAngle(raw: string): string {
   return raw.startsWith("<") && raw.endsWith(">") ? raw.slice(1, -1) : raw
+}
+
+function isMalformedRaw(raw: string): boolean {
+  if (!raw.startsWith("<") || !raw.endsWith(">")) return true
+  const inner = raw.slice(1, -1)
+  if (!inner || mentionRoleOf(inner).kind !== "reference" || rangeOf(inner) || angleOf(inner)) return true
+  const parsed = versionOf(inner)
+  return isSelf(parsed ? parsed.name : inner)
 }
 
 /** Canonical deduplication key for a Character raw mention (`<Node>` vs `<Node.N>`). */
@@ -36,8 +44,9 @@ function pinnedMedia(node: ReturnType<RawStore["get"]>, number: number) {
 /** Resolve a fixed `<Node.N>` source against the chosen take and bytes. The
  * placement callback can arrive just before the server publishes its take ID. */
 export function rawPin(store: RawStore, name: string, raw: string, expected?: RawPin | null): RawPin | undefined {
+  if (isMalformedRaw(raw)) return
   const ref = store.mentionOf(stripAngle(raw), name)
-  if (!ref?.number) return
+  if (!ref?.number || ref.look) return
   const node = store.get(ref.name)
   if (!node || nameKey(node.localName) === nameKey(name) || node.asset?.fields?.character) return
   const { version, media } = pinnedMedia(node, ref.number)
@@ -51,6 +60,7 @@ export function rawPin(store: RawStore, name: string, raw: string, expected?: Ra
 export function rawTargetNames(store: RawStore, name: string, character: Character): string[] {
   const names = new Set<string>()
   for (const raw of character.raws) {
+    if (isMalformedRaw(raw)) continue
     const mention = stripAngle(raw)
     const said = store.mentionOf(mention, name)
     const target = said?.name ?? versionOf(baseOf(mention))?.name ?? mention
@@ -63,14 +73,28 @@ export function rawTargetNames(store: RawStore, name: string, character: Charact
  * Resolve Character `raws` for Focus mode's left References column.
  * - Unpinned `<Node>` dynamically follows `Node`'s currently selected take (`selectedOf(node)`),
  *   never falling back to a stale `rawPins` digest.
- * - Pinned `<Node.N>` resolves take `N`, falling back to a saved `rawPins[i]` digest only if
- *   the take or node was deleted.
+ * - Pinned `<Node.N>` with a saved `rawPins[i]` stays authoritative over any later node reusing
+ *   that name; pin-less `<Node.N>` resolves live take `N`.
  */
 export function characterReferences(store: RawStore, name: string, character: Character): FocusReferenceItem[] {
   return character.raws.map((raw, i): FocusReferenceItem => {
     const pin = character.rawPins[i] ?? null
     const mention = stripAngle(raw)
+    if (isMalformedRaw(raw)) {
+      return {
+        key: `${i}:${raw}`, mention, displayName: mention, targetName: mention,
+        kind: "image", kindLabel: "Image", role: "reference",
+        missing: true, making: false, clickable: false,
+      }
+    }
     const said = store.mentionOf(mention, name)
+    if (said?.look) {
+      return {
+        key: `${i}:${raw}`, mention, displayName: mention, targetName: said.name,
+        kind: "image", kindLabel: "Image", role: "reference",
+        missing: true, making: false, clickable: false,
+      }
+    }
     const parsedVersion = said
       ? said.number !== undefined
         ? { name: said.name, number: said.number }
@@ -100,12 +124,34 @@ export function characterReferences(store: RawStore, name: string, character: Ch
       }
     }
 
+    if (pin) {
+      const matchedPin = Boolean(rawPin(store, name, raw, pin))
+      const version = matchedPin && node ? versionIn(node.asset, parsedVersion.number) : undefined
+      const aspect = matchedPin && version?.main?.width && version?.main?.height
+        ? version.main.width / version.main.height
+        : undefined
+      return {
+        key: `${i}:${raw}`,
+        mention,
+        displayName: matchedPin && said ? `${said.name}.${parsedVersion.number}` : mention,
+        targetName,
+        version: parsedVersion.number,
+        sha256: pin.sha256,
+        aspect,
+        kind: "image",
+        kindLabel: "Image",
+        role: "reference",
+        missing: false,
+        making: false,
+        clickable: Boolean(matchedPin && node && !placingOf(node)),
+      }
+    }
+
     const { version, media } = node && !isSelfOrChar
       ? pinnedMedia(node, parsedVersion.number)
       : { version: undefined, media: undefined }
     const liveValid = Boolean(media && media.field === "image" && !version?.failure && !version?.main?.absent)
     const liveSha = liveValid && media ? "sha256:" + hexOf(media.sha256) : undefined
-    const sha256 = liveSha ?? pin?.sha256
     const aspect = liveValid && version?.main?.width && version?.main?.height
       ? version.main.width / version.main.height
       : undefined
@@ -115,12 +161,12 @@ export function characterReferences(store: RawStore, name: string, character: Ch
       displayName: said ? `${said.name}.${parsedVersion.number}` : mention,
       targetName,
       version: parsedVersion.number,
-      sha256,
+      sha256: liveSha,
       aspect,
       kind: "image",
       kindLabel: "Image",
       role: "reference",
-      missing: !sha256,
+      missing: !liveSha,
       making: false,
       clickable: Boolean(liveSha && node && !placingOf(node)),
     }

@@ -50,19 +50,11 @@ fn live_selected_image(source: &super::written::Boxed, lock: &Lock) -> Option<St
     if source.get("character").is_some_and(|v| !v.is_null()) {
         return None;
     }
-    let held = lock.asset(&source.name);
-    let versions = held.map(|h| h.versions.as_slice()).unwrap_or_default();
     if let Some(approved) = format::approved_file(source.get("approved"), lock) {
-        let selected_id = format::selected_version_id(source.get(format::SELECTED_VERSION_ID)).ok().flatten();
-        let selected_num = format::selected_version(source.get(format::SELECTED_VERSION)).ok().flatten();
-        let matched = selected_id
-            .as_deref()
-            .and_then(|id| versions.iter().find(|v| !v.is_failed() && v.id == id && v.main() == Some(&approved)))
-            .or_else(|| selected_num.and_then(|num| versions.iter().find(|v| !v.is_failed() && v.number == num && v.main() == Some(&approved))))
-            .or_else(|| versions.iter().rev().find(|v| !v.is_failed() && v.main() == Some(&approved)));
-        return Some(matched.and_then(folder::Version::main).cloned().unwrap_or(approved));
+        return Some(approved);
     }
-    held.and_then(folder::Asset::latest_succeeded)
+    lock.asset(&format::read_as(&source.name))
+        .and_then(folder::Asset::latest_succeeded)
         .and_then(folder::Version::main)
         .cloned()
 }
@@ -71,7 +63,7 @@ fn live_version_image(source: &super::written::Boxed, number: u32, lock: &Lock) 
     if source.get("character").is_some_and(|v| !v.is_null()) {
         return None;
     }
-    let held = lock.asset(&source.name);
+    let held = lock.asset(&format::read_as(&source.name));
     if held.is_some_and(|h| {
         h.discarded.iter().any(|v| v.number == number)
             || h.version(number).is_some_and(folder::Version::is_failed)
@@ -114,6 +106,17 @@ fn resolve_raw(
             Ok(sha)
         }
         Some(number) => {
+            // A pinned `<Node.N>` with a saved `rawPins[i]` digest stays authoritative over
+            // any later node reusing that name; only resolve live when no saved pin exists.
+            if let Some(pin) = pin {
+                return pin["sha256"]
+                    .as_str()
+                    .filter(|sha| valid_image_sha(lock, sha))
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        invalid(&format!("Raw reference {raw_str} is missing or is not a saved photo. Choose a saved photo for each raw reference."))
+                    });
+            }
             if let Some(sha) = written
                 .get(target_name)
                 .and_then(|source| live_version_image(source, number, lock))
@@ -123,19 +126,14 @@ fn resolve_raw(
                 }
                 return Err(invalid(&format!("Raw reference {raw_str} is not a saved photo. Choose a saved photo for each raw reference.")));
             }
-            if let Some(pin) = pin
-                && let Some(sha) = pin["sha256"].as_str().filter(|sha| valid_image_sha(lock, sha))
-            {
-                return Ok(sha.to_owned());
-            }
             Err(invalid(&format!("Raw reference {raw_str} is missing or has no saved photo. Choose a saved photo for each raw reference.")))
         }
     }
 }
 
 /// Like a chat question, rewrite only the render's own copy. Unpinned `<Node>` raw references
-/// resolve live from that node's current selected take; pinned `<Node.N>` references resolve take
-/// `N` (falling back to a saved `rawPins` digest if the original node or take was deleted).
+/// resolve live from that node's current selected take; pinned `<Node.N>` references stay locked
+/// to their saved `rawPins` digest when present, or resolve live take `N` when no pin exists.
 pub(super) fn snapshot(
     written: &mut Written, lock: &Lock, asked: &Runs, id: &str,
 ) -> Result<(), Error> {

@@ -302,6 +302,10 @@ function makeMockStore(initialNodes) {
       byName.delete(name)
       byId.delete(node.id)
     },
+    putNode(node) {
+      byName.set(node.localName, node)
+      byId.set(node.id, node)
+    },
     mentionOf(said) {
       const exact = byName.get(said)
       if (exact) return { name: exact.localName }
@@ -432,6 +436,49 @@ describe("Character live unpinned vs pinned raw references (cl-1479)", () => {
       assert.equal(character.rawPins[0], null)
       assert.equal(character.rawPins[1].sha256, sha2)
       assert.equal(character.rawPins[2].sha256, shaImport)
+
+      // 8. Reusing a deleted pinned source's name for a replacement image OR video node must
+      //    never hijack or break the saved rawPin, and malformed raw mentions are marked missing.
+      const shaReplacement = sha("9")
+      const shaVideo = sha("8")
+      const pinnedChar = model.characterOf({
+        raws: ["<Portrait.1>", "<Portrait>", "<edit:Portrait>", "<Portrait:0-24>", "<self.1>"],
+        rawPins: [{ sha256: sha1, takeId: "p-take-1" }, null, null, null, null],
+        looks: [{ id: "default", name: "Default", prompt: "", takes: [] }],
+      })
+      store.putNode(makeImageNode("Portrait", [
+        { number: 1, id: "p-replacement-1", sha256: shaReplacement },
+      ], 1))
+      refs = references.characterReferences(store, "Actor", pinnedChar)
+      // Pinned `<Portrait.1>` stays locked to sha1 (non-clickable since the replacement differs).
+      assert.equal(refs[0].sha256, sha1)
+      assert.equal(refs[0].missing, false)
+      assert.equal(refs[0].clickable, false)
+      // Unpinned `<Portrait>` dynamically follows the replacement image node.
+      assert.equal(refs[1].sha256, shaReplacement)
+      assert.equal(refs[1].missing, false)
+      assert.equal(refs[1].clickable, true)
+      // Malformed raw mentions are rejected as missing.
+      for (const idx of [2, 3, 4]) {
+        assert.equal(refs[idx].missing, true)
+        assert.equal(refs[idx].sha256, undefined)
+        assert.equal(refs[idx].clickable, false)
+      }
+
+      // Replacing `Portrait` with a video node keeps pinned `<Portrait.1>` intact while unpinned `<Portrait>` is missing.
+      const videoNode = makeImageNode("Portrait", [{ number: 1, id: "v-replacement-1", sha256: shaVideo }], 1, {
+        fields: { node_kind: "video" },
+        asset: { kind: "video" },
+      })
+      videoNode.asset.prefixes[0].main.field = "video"
+      store.putNode(videoNode)
+      refs = references.characterReferences(store, "Actor", pinnedChar)
+      assert.equal(refs[0].sha256, sha1)
+      assert.equal(refs[0].missing, false)
+      assert.equal(refs[0].clickable, false)
+      assert.equal(refs[1].missing, true)
+      assert.equal(refs[1].sha256, undefined)
+      assert.equal(refs[1].clickable, false)
     } finally {
       await vite.close()
     }
