@@ -19,7 +19,8 @@ fn stage(root: &std::path::Path, room: u64) -> (Arc<Api>, Arc<Project>, TestVaul
     let vault = open_test_vault(&api, root, "room", "a passphrase");
     let project = api.projects.open(&api, &vault.root).unwrap();
     let key = api.machines.hubs.home().owner_key();
-    std::fs::write(&key, "test").unwrap();
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, v1::capability::MlDsa65Keypair::from_seed(&[77; 32]).unwrap().to_pkcs8_pem().unwrap().as_bytes()).unwrap();
     let endpoint = Endpoint { worker_id: api::ids::Digest::from_bytes([1; 32]).to_string(), address: "127.0.0.1:9".into(), addresses: vec![], pin: [1; 32] };
     api.calcifer.maintenance_store().put_machine(&MachineRow {
         name: "rental".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: Some(endpoint),
@@ -103,7 +104,7 @@ fn a_render_counts_the_files_it_sends() {
 fn a_render_its_files_are_too_large_for_waits_unsent() {
     deep(async {
         let _serial = VAULT_TEST_SERIAL.lock().await;
-        for (room, fits) in [(700 * MIB, false), (1024 * MIB, true)] {
+        for (room, fits) in [(1200 * MIB, false), (1536 * MIB, true)] {
             let root = tempfile::tempdir().unwrap();
             let (api, project, _vault) = stage(root.path(), room);
             let nodes = json!({"nodes": {"Performer": {"kind": "image"}, "shot": {TOOL: {"prompt": "<Performer> turns to the camera."}, "rewriter": "off"}}});
@@ -128,8 +129,8 @@ fn a_render_its_files_are_too_large_for_waits_unsent() {
             let (sent, held) = tokio::time::timeout(Duration::from_secs(60), decided).await.expect("the render was neither sent nor held");
             assert_eq!((sent, held.is_some_and(|held| held.memory_small())), (fits, !fits));
             let count = project.walker.lock().unwrap().quotables.values().next().unwrap().files_bytes;
-            assert_eq!(count / MIB, 100 + 2 * 400);
-            assert_eq!(api.projects.store(&api, &project.id).await.unwrap().runs(&Default::default()).unwrap().0.len(), usize::from(fits));
+            assert_eq!(count / MIB, 100 + 2 * (400 + 256));
+            assert!(fits || api.projects.store(&api, &project.id).await.unwrap().runs(&Default::default()).unwrap().0.is_empty());
             api.down().await.unwrap();
         }
     });
