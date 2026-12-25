@@ -34,6 +34,7 @@ pub mod mux;
 pub mod rational;
 pub mod resize;
 pub mod tiling;
+pub mod video;
 
 use thiserror::Error;
 
@@ -87,7 +88,8 @@ pub use edit_preserve::{
 };
 pub use fit::{
     DeliveredFrameSlicer, FrameGrid, SizeRule, VideoCanvasRule, clamp_aspect_dims, cover,
-    resample_frame_count_at_fps, sample_uniform_video_frames, scaled_grid_size, video_canvas,
+    cover_within_aspect, fit_resampled_rgb8_frames, resample_frame_count_at_fps,
+    sample_uniform_video_frames, scaled_grid_size, video_canvas,
 };
 pub use image::{
     ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
@@ -136,24 +138,30 @@ pub use mux::{
 };
 pub use rational::Rational;
 pub use resize::{
-    CropRegion, PadMode, RoundingMode, bilinear_interpolate_planes_f32, center_crop_rgb_u8,
-    center_crop_rgba_u8, cover_crop_region, crop_rgb_u8, downsample_rgb8_max_pixels,
-    fit_resize_rgba8_lanczos, pad_rgb8, pad_rgba8, replicate_pad_nchw_f32, resize_area_chw_f32,
-    resize_bicubic_interleaved_f32, resize_bilinear_rgb8,
-    resize_cover_crop_bicubic_interleaved_f32, resize_cover_crop_lanczos3_chw_f32,
-    resize_cover_crop_plane_u8, resize_cover_crop_rgb8, resize_cover_crop_rgba8,
-    resize_lanczos3_chw_f32, resize_lanczos3_plane_u8, resize_lanczos3_rgb8,
-    resize_lanczos_rgba8_premultiplied, restore_rgb_u8,
+    CropRegion, PadMode, PaddedReferenceRgba, RoundingMode, bilinear_interpolate_planes_f32,
+    center_crop_rgb_u8, center_crop_rgba_u8, cover_crop_region, crop_rgb_u8,
+    downsample_rgb8_max_pixels, fit_crop_rgba8_to_grid, fit_cropped_grid_dims,
+    fit_pad_rgba8_to_grid, fit_padded_grid_dims, fit_resize_rgba8_lanczos, pad_rgb8, pad_rgba8,
+    replicate_pad_nchw_f32, resize_area_chw_f32, resize_bicubic_interleaved_f32,
+    resize_bilinear_rgb8, resize_cover_crop_bicubic_interleaved_f32,
+    resize_cover_crop_lanczos3_chw_f32, resize_cover_crop_plane_u8, resize_cover_crop_rgb8,
+    resize_cover_crop_rgba8, resize_lanczos3_chw_f32, resize_lanczos3_plane_u8,
+    resize_lanczos3_rgb8, resize_lanczos_rgba8_premultiplied, resize_rgb8_bicubic_pillow_nchw_f32,
+    restore_rgb_u8,
 };
 pub use tiling::{
-    CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow, LatentStats,
-    TileGrid2d, TileGrid3d, TileGridPlan, TilePlan, TileRect2d, TileRect3d,
-    accumulate_tile_nchw_f32, blend_f32, blend_temporal_windows, centered_linear_ramp_weight,
+    AxisTilePlan, CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow,
+    LatentStats, Rgb8FrameChunk, TileGridPlan, blend_f32, blend_temporal_windows,
     compute_tile_ranges, concat_axis_f32, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
-    denormalize_ncthw_to_rgb8_frames, extract_tile_nchw_f32, f16_bits_to_f32, f32_to_f16_bits,
-    feather_ramp_1d, feather_weights_2d, feather_weights_3d, linear_blend_weights,
-    normalize_accumulated_nchw_f32, normalize_rgb8_frames_to_ncthw, round_trip_f16_f32,
+    denormalize_ncthw_to_rgb8_frames, f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights,
+    normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
     stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, temporal_blend_weights,
     tile_spans_1d,
 };
+pub use video::{
+    DecodedResampledVideo, center_crop_rgb8_frames, extract_stereo_audio_window,
+    resample_frame_indices, resample_inline_video_rgb8, trim_stereo_audio_to_frames,
+};
+#[cfg(feature = "ffmpeg")]
+pub use video::{decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8};

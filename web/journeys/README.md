@@ -17,3 +17,7 @@ Screenshots are in `web/journeys/artifacts/screenshots/canvas-smoke/`. The JSON 
 Run `COZY_UI_URL=http://127.0.0.1:8818 agent-run --mem 3G -- pnpm --dir web/journeys smoke:typing` to check the shared keyboard and draft-save path without inference. It tests both a plain text card and an empty `ltx-2.5/generate` video card in Focus with `Off (Raw)` and zero key delay (plus copying and continuing to type), and verifies the saved values through `cozy get`.
 
 This guards against the React maximum-update-depth regression seen during early zero-delay video smoke runs, where `CopyPromptButton`'s `useEffect([text])` scheduled a `DefaultLane` `setCopied(false)` update on each `SyncLane` `CanvasStore.setDraft` commit until React's 50-update depth guard threw inside `CanvasStore.notify`.
+
+## Rewrite drawer check
+
+`COZY_UI_URL=http://127.0.0.1:8818 agent-run --mem 3G -- pnpm --dir web/journeys smoke:rewrite` checks a box's rewritten prompt in Focus: it's only read, one box can skip it, it goes when anything it was written from changes, and it waits for a mentioned box that isn't made. The rewriter's answers are stubbed, so nothing runs on a machine. It needs `ffmpeg`.

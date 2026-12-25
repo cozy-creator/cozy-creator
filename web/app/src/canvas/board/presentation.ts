@@ -11,6 +11,7 @@ import {
 } from "../CanvasStore"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
+import { lookupTool } from "../autoRoute"
 import { ratioWords } from "../ratios"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
@@ -179,7 +180,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   let words = line?.words ?? "", at = line?.at
   // A box of words a tool wrote shows what it wrote, as a picture shows its picture (xs-204).
   if (shown?.field === "text" && asset?.tool) { words = shown.text ?? ""; at = undefined }
-  const tool = asset?.tool ? tools.get(asset.tool) : undefined
+  const tool = asset?.tool ? lookupTool(tools, asset.tool, asset.kind) : undefined
   const run = node.runContext?.run ?? view.run
   const arriving = Boolean(shown?.absent && run?.status === "completed" && run.output.some((item) => !item.stays && !item.checkpoint && !item.url))
   const output = pictureOf(view)

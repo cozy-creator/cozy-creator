@@ -2,6 +2,7 @@
   "name": "cozy-web",
   "private": true,
   "version": "0.0.0",
+  "license": "MIT OR Apache-2.0",
   "packageManager": "pnpm@11.0.0",
   "type": "module",
   "scripts": {
@@ -22,7 +23,7 @@
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
     "react-qr-code": "2.2.0",
-    "react-router-dom": "7.18.2"
+    "react-router-dom": "7.18.8"
   },
   "devDependencies": {
     "@types/node": "^24",
@@ -30,6 +31,6 @@
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^6",
     "typescript": "~6",
-    "vite": "^8"
+    "vite": "^8.3.7"
   }
 }

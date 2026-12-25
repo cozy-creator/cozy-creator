@@ -50,50 +50,12 @@ export interface ModelSpecMeta {
 
 /** Exact canonical `package/function` target union for all built-in Cozy models. */
 export type ModelTarget =
-  | "anima/generate"
-  | "anima/image"
-  | "anima/quantize"
   | "birefnet/remove_background"
-  | "face-identity/extract_faces"
-  | "face-identity/refine_faces"
-  | "face-identity/swap_face"
-  | "fibo-2/generate"
-  | "fibo-2/generate_turbo"
-  | "fibo-2/image"
-  | "fibo-2/quantize"
-  | "flux-2/generate"
-  | "flux-2/generate_turbo"
-  | "flux-2/image"
-  | "flux-2/quantize"
-  | "flux-2/upscale"
   | "flux.3-klein/generate"
   | "flux.3-klein/generate_turbo"
   | "flux.3-klein/image"
   | "flux.3-klein/quantize"
   | "flux.3-klein/upscale"
-  | "hidream-o1/generate"
-  | "hidream-o1/generate_turbo"
-  | "hidream-o1/quantize"
-  | "hunyuan-image-3/generate"
-  | "hunyuan-image-3/generate_turbo"
-  | "hunyuan-image-3/image"
-  | "hunyuan-image-3/quantize"
-  | "hunyuan-image-3/think"
-  | "hy-nomas/generate"
-  | "hy-nomas/quantize"
-  | "ideogram-4-6/generate"
-  | "ideogram-4-6/image"
-  | "ideogram-4-6/quantize"
-  | "kandinsky-6/generate"
-  | "kandinsky-6/quantize"
-  | "kandinsky-6/upscale"
-  | "krea-2/generate"
-  | "krea-2/generate_turbo"
-  | "krea-2/image"
-  | "krea-2/quantize"
-  | "ltx-2.5/generate"
-  | "ltx-2.5/quantize"
-  | "ltx-2.5/retake"
   | "minimax-h3/edit"
   | "minimax-h3/fl2va_segment"
   | "minimax-h3/generate"
@@ -104,14 +66,6 @@ export type ModelTarget =
   | "minimax-h3/upscale"
   | "minimax-h3-image/generate"
   | "minimax-h3-image/quantize"
-  | "moss-image/control"
-  | "moss-image/edit"
-  | "moss-image/generate"
-  | "moss-image/image"
-  | "moss-image/image_to_image"
-  | "moss-image/quantize"
-  | "moss-image/text_to_image"
-  | "moss-image/upscale"
   | "orbit/orbit"
   | "p-h3-image/generate"
   | "p-h3-image/quantize"
@@ -129,50 +83,20 @@ export type ModelTarget =
   | "qwen3.5/caption"
   | "qwen3.5/quantize"
   | "qwen3.5/write"
-  | "qwen3.6/ask"
-  | "qwen3.6/caption"
-  | "qwen3.6/quantize"
-  | "qwen3.6/write"
   | "qwen4/ask"
   | "qwen4/caption"
   | "qwen4/quantize"
   | "qwen4/write"
   | "relayvsr/upscale"
-  | "rmbg-3/remove_background"
-  | "sdxl/generate"
-  | "sdxl/image"
-  | "sdxl/quantize"
-  | "sdxl/upscale"
+  | "seedvr2/upscale"
+  | "seedvr2/upscale_image"
   | "upscale-models/upscale_image"
 ;
 
 /** Canonical target constants grouped by model and entrypoint. */
 export const MODEL_TARGETS = {
-  anima: {
-    generate: "anima/generate",
-    image: "anima/image",
-    quantize: "anima/quantize",
-  },
   birefnet: {
     remove_background: "birefnet/remove_background",
-  },
-  face_identity: {
-    extract_faces: "face-identity/extract_faces",
-    refine_faces: "face-identity/refine_faces",
-    swap_face: "face-identity/swap_face",
-  },
-  fibo_2: {
-    generate: "fibo-2/generate",
-    generate_turbo: "fibo-2/generate_turbo",
-    image: "fibo-2/image",
-    quantize: "fibo-2/quantize",
-  },
-  flux_2: {
-    generate: "flux-2/generate",
-    generate_turbo: "flux-2/generate_turbo",
-    image: "flux-2/image",
-    quantize: "flux-2/quantize",
-    upscale: "flux-2/upscale",
   },
   flux_3_klein: {
     generate: "flux.3-klein/generate",
@@ -180,43 +104,6 @@ export const MODEL_TARGETS = {
     image: "flux.3-klein/image",
     quantize: "flux.3-klein/quantize",
     upscale: "flux.3-klein/upscale",
-  },
-  hidream_o1: {
-    generate: "hidream-o1/generate",
-    generate_turbo: "hidream-o1/generate_turbo",
-    quantize: "hidream-o1/quantize",
-  },
-  hunyuan_image_3: {
-    generate: "hunyuan-image-3/generate",
-    generate_turbo: "hunyuan-image-3/generate_turbo",
-    image: "hunyuan-image-3/image",
-    quantize: "hunyuan-image-3/quantize",
-    think: "hunyuan-image-3/think",
-  },
-  hy_nomas: {
-    generate: "hy-nomas/generate",
-    quantize: "hy-nomas/quantize",
-  },
-  ideogram_4_6: {
-    generate: "ideogram-4-6/generate",
-    image: "ideogram-4-6/image",
-    quantize: "ideogram-4-6/quantize",
-  },
-  kandinsky_6: {
-    generate: "kandinsky-6/generate",
-    quantize: "kandinsky-6/quantize",
-    upscale: "kandinsky-6/upscale",
-  },
-  krea_2: {
-    generate: "krea-2/generate",
-    generate_turbo: "krea-2/generate_turbo",
-    image: "krea-2/image",
-    quantize: "krea-2/quantize",
-  },
-  ltx_2_5: {
-    generate: "ltx-2.5/generate",
-    quantize: "ltx-2.5/quantize",
-    retake: "ltx-2.5/retake",
   },
   minimax_h3: {
     edit: "minimax-h3/edit",
@@ -231,16 +118,6 @@ export const MODEL_TARGETS = {
   minimax_h3_image: {
     generate: "minimax-h3-image/generate",
     quantize: "minimax-h3-image/quantize",
-  },
-  moss_image: {
-    control: "moss-image/control",
-    edit: "moss-image/edit",
-    generate: "moss-image/generate",
-    image: "moss-image/image",
-    image_to_image: "moss-image/image_to_image",
-    quantize: "moss-image/quantize",
-    text_to_image: "moss-image/text_to_image",
-    upscale: "moss-image/upscale",
   },
   orbit: {
     orbit: "orbit/orbit",
@@ -269,12 +146,6 @@ export const MODEL_TARGETS = {
     quantize: "qwen3.5/quantize",
     write: "qwen3.5/write",
   },
-  qwen3_6: {
-    ask: "qwen3.6/ask",
-    caption: "qwen3.6/caption",
-    quantize: "qwen3.6/quantize",
-    write: "qwen3.6/write",
-  },
   qwen4: {
     ask: "qwen4/ask",
     caption: "qwen4/caption",
@@ -284,14 +155,9 @@ export const MODEL_TARGETS = {
   relayvsr: {
     upscale: "relayvsr/upscale",
   },
-  rmbg_3: {
-    remove_background: "rmbg-3/remove_background",
-  },
-  sdxl: {
-    generate: "sdxl/generate",
-    image: "sdxl/image",
-    quantize: "sdxl/quantize",
-    upscale: "sdxl/upscale",
+  seedvr2: {
+    upscale: "seedvr2/upscale",
+    upscale_image: "seedvr2/upscale_image",
   },
   upscale_models: {
     upscale_image: "upscale-models/upscale_image",
@@ -300,39 +166,6 @@ export const MODEL_TARGETS = {
 
 /** Static catalog metadata indexed by canonical `ModelTarget`. */
 export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
-  "anima/generate": {
-    target: "anima/generate",
-    package: "anima",
-    function: "generate",
-    title: "Anima",
-    summary: "Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: [],
-  },
-  "anima/image": {
-    target: "anima/image",
-    package: "anima",
-    function: "image",
-    title: "Anima",
-    summary: "Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: [],
-  },
-  "anima/quantize": {
-    target: "anima/quantize",
-    package: "anima",
-    function: "quantize",
-    title: "Anima",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: [],
-  },
   "birefnet/remove_background": {
     target: "birefnet/remove_background",
     package: "birefnet",
@@ -343,138 +176,6 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "image",
     internal: false,
     aliases: [],
-  },
-  "face-identity/extract_faces": {
-    target: "face-identity/extract_faces",
-    package: "face-identity",
-    function: "extract_faces",
-    title: "Face Identity",
-    summary: "Detect faces in reference images and return cropped, upscaled face portraits.",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["face-detailer", "face-swap", "refine-faces", "swap-face"],
-  },
-  "face-identity/refine_faces": {
-    target: "face-identity/refine_faces",
-    package: "face-identity",
-    function: "refine_faces",
-    title: "Face Identity",
-    summary: "Detect, match, and refine faces in an image against supplied reference portraits.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["face-detailer", "face-swap", "refine-faces", "swap-face"],
-  },
-  "face-identity/swap_face": {
-    target: "face-identity/swap_face",
-    package: "face-identity",
-    function: "swap_face",
-    title: "Face Identity",
-    summary: "Swap and lock matched reference identities onto detected faces with occlusion-aware blending.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["face-detailer", "face-swap", "refine-faces", "swap-face"],
-  },
-  "fibo-2/generate": {
-    target: "fibo-2/generate",
-    package: "fibo-2",
-    function: "generate",
-    title: "Fibo 2.0",
-    summary: "Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: [],
-  },
-  "fibo-2/generate_turbo": {
-    target: "fibo-2/generate_turbo",
-    package: "fibo-2",
-    function: "generate_turbo",
-    title: "Fibo 2.0",
-    summary: "Fibo 2.0 Edit Turbo, 4 steps without guidance: text to image, or an edit of up to four ordered pictures.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: [],
-  },
-  "fibo-2/image": {
-    target: "fibo-2/image",
-    package: "fibo-2",
-    function: "image",
-    title: "Fibo 2.0",
-    summary: "Fibo 2.0 on a canvas: Edit Turbo, or Dev.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: [],
-  },
-  "fibo-2/quantize": {
-    target: "fibo-2/quantize",
-    package: "fibo-2",
-    function: "quantize",
-    title: "Fibo 2.0",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: [],
-  },
-  "flux-2/generate": {
-    target: "flux-2/generate",
-    package: "flux-2",
-    function: "generate",
-    title: "FLUX.2 Klein",
-    summary: "FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`).",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["flux2", "flux-2-klein", "flux.2-klein"],
-  },
-  "flux-2/generate_turbo": {
-    target: "flux-2/generate_turbo",
-    package: "flux-2",
-    function: "generate_turbo",
-    title: "FLUX.2 Klein",
-    summary: "Fast 4-step FLUX.2 Klein generation (defaults to 9B; 4B selectable via `model=`).",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["flux2", "flux-2-klein", "flux.2-klein"],
-  },
-  "flux-2/image": {
-    target: "flux-2/image",
-    package: "flux-2",
-    function: "image",
-    title: "FLUX.2 Klein",
-    summary: "FLUX.2 Klein on a canvas: defaults to FLUX.2 Klein 9B (switch to 4B in Models & LoRAs).",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["flux2", "flux-2-klein", "flux.2-klein"],
-  },
-  "flux-2/quantize": {
-    target: "flux-2/quantize",
-    package: "flux-2",
-    function: "quantize",
-    title: "FLUX.2 Klein",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["flux2", "flux-2-klein", "flux.2-klein"],
-  },
-  "flux-2/upscale": {
-    target: "flux-2/upscale",
-    package: "flux-2",
-    function: "upscale",
-    title: "FLUX.2 Klein",
-    summary: "The picture larger: FLUX.2 Klein edits it at the size asked, Lanczos-upscaled to the canvas both as the reference and, below `denoise`, as the start.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["flux2", "flux-2-klein", "flux.2-klein"],
   },
   "flux.3-klein/generate": {
     target: "flux.3-klein/generate",
@@ -530,259 +231,6 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "image",
     internal: false,
     aliases: ["flux-3-klein", "flux3-klein"],
-  },
-  "hidream-o1/generate": {
-    target: "hidream-o1/generate",
-    package: "hidream-o1",
-    function: "generate",
-    title: "HiDream-O1",
-    summary: "HiDream-O1-Image: 50 UniPC steps with CFG 5.0 over the first 40. The model HiDream recommends for editing.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["hidream_o1"],
-  },
-  "hidream-o1/generate_turbo": {
-    target: "hidream-o1/generate_turbo",
-    package: "hidream-o1",
-    function: "generate_turbo",
-    title: "HiDream-O1",
-    summary: "HiDream-O1-Image-Dev: 28 distilled steps, no CFG. A one-picture edit samples flow-match Euler.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["hidream_o1"],
-  },
-  "hidream-o1/quantize": {
-    target: "hidream-o1/quantize",
-    package: "hidream-o1",
-    function: "quantize",
-    title: "HiDream-O1",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["hidream_o1"],
-  },
-  "hunyuan-image-3/generate": {
-    target: "hunyuan-image-3/generate",
-    package: "hunyuan-image-3",
-    function: "generate",
-    title: "HunyuanImage 3.0",
-    summary: "HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["hunyuan-image3"],
-  },
-  "hunyuan-image-3/generate_turbo": {
-    target: "hunyuan-image-3/generate_turbo",
-    package: "hunyuan-image-3",
-    function: "generate_turbo",
-    title: "HunyuanImage 3.0",
-    summary: "HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["hunyuan-image3"],
-  },
-  "hunyuan-image-3/image": {
-    target: "hunyuan-image-3/image",
-    package: "hunyuan-image-3",
-    function: "image",
-    title: "HunyuanImage 3.0",
-    summary: "HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps).",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["hunyuan-image3"],
-  },
-  "hunyuan-image-3/quantize": {
-    target: "hunyuan-image-3/quantize",
-    package: "hunyuan-image-3",
-    function: "quantize",
-    title: "HunyuanImage 3.0",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["hunyuan-image3"],
-  },
-  "hunyuan-image-3/think": {
-    target: "hunyuan-image-3/think",
-    package: "hunyuan-image-3",
-    function: "think",
-    title: "HunyuanImage 3.0",
-    summary: "HunyuanImage 3.0 native think-then-recaption prompt enhancer.",
-    runtime: "strassen",
-    output: "text",
-    internal: false,
-    aliases: ["hunyuan-image3"],
-  },
-  "hy-nomas/generate": {
-    target: "hy-nomas/generate",
-    package: "hy-nomas",
-    function: "generate",
-    title: "Hy-Nomas",
-    summary: "Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option.",
-    runtime: "strassen",
-    output: "video",
-    internal: false,
-    aliases: ["hynomas"],
-  },
-  "hy-nomas/quantize": {
-    target: "hy-nomas/quantize",
-    package: "hy-nomas",
-    function: "quantize",
-    title: "Hy-Nomas",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["hynomas"],
-  },
-  "ideogram-4-6/generate": {
-    target: "ideogram-4-6/generate",
-    package: "ideogram-4-6",
-    function: "generate",
-    title: "Ideogram 4.6",
-    summary: "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["ideogram-4.6", "ideogram46"],
-  },
-  "ideogram-4-6/image": {
-    target: "ideogram-4-6/image",
-    package: "ideogram-4-6",
-    function: "image",
-    title: "Ideogram 4.6",
-    summary: "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["ideogram-4.6", "ideogram46"],
-  },
-  "ideogram-4-6/quantize": {
-    target: "ideogram-4-6/quantize",
-    package: "ideogram-4-6",
-    function: "quantize",
-    title: "Ideogram 4.6",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["ideogram-4.6", "ideogram46"],
-  },
-  "kandinsky-6/generate": {
-    target: "kandinsky-6/generate",
-    package: "kandinsky-6",
-    function: "generate",
-    title: "Kandinsky 6.0",
-    summary: "Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.",
-    runtime: "strassen",
-    output: "video",
-    internal: false,
-    aliases: ["kandinsky6", "kandinsky-6.0"],
-  },
-  "kandinsky-6/quantize": {
-    target: "kandinsky-6/quantize",
-    package: "kandinsky-6",
-    function: "quantize",
-    title: "Kandinsky 6.0",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["kandinsky6", "kandinsky-6.0"],
-  },
-  "kandinsky-6/upscale": {
-    target: "kandinsky-6/upscale",
-    package: "kandinsky-6",
-    function: "upscale",
-    title: "Kandinsky 6.0",
-    summary: "Kandinsky 6.0 VSR 2.0 2-step Full HD video super-resolution (2x / 2.25x / 4x) with Hann-blended spatial tiling and original stereo audio preservation.",
-    runtime: "strassen",
-    output: "video",
-    internal: false,
-    aliases: ["kandinsky6", "kandinsky-6.0"],
-  },
-  "krea-2/generate": {
-    target: "krea-2/generate",
-    package: "krea-2",
-    function: "generate",
-    title: "Krea 2",
-    summary: "The full model, Krea 2 Raw (or a fine-tune of it): 52 steps at guidance 3.5, 2048².",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["krea2"],
-  },
-  "krea-2/generate_turbo": {
-    target: "krea-2/generate_turbo",
-    package: "krea-2",
-    function: "generate_turbo",
-    title: "Krea 2",
-    summary: "The fast model, Krea 2 Turbo (or a fine-tune of it): 8 steps without guidance at its fixed shift, 2048².",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["krea2"],
-  },
-  "krea-2/image": {
-    target: "krea-2/image",
-    package: "krea-2",
-    function: "image",
-    title: "Krea 2",
-    summary: "Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["krea2"],
-  },
-  "krea-2/quantize": {
-    target: "krea-2/quantize",
-    package: "krea-2",
-    function: "quantize",
-    title: "Krea 2",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["krea2"],
-  },
-  "ltx-2.5/generate": {
-    target: "ltx-2.5/generate",
-    package: "ltx-2.5",
-    function: "generate",
-    title: "LTX-2.5",
-    summary: "LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made.",
-    runtime: "strassen",
-    output: "video",
-    internal: false,
-    aliases: ["ltx-2-5", "ltx25"],
-  },
-  "ltx-2.5/quantize": {
-    target: "ltx-2.5/quantize",
-    package: "ltx-2.5",
-    function: "quantize",
-    title: "LTX-2.5",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["ltx-2-5", "ltx25"],
-  },
-  "ltx-2.5/retake": {
-    target: "ltx-2.5/retake",
-    package: "ltx-2.5",
-    function: "retake",
-    title: "LTX-2.5",
-    summary: "A range of a take made again from text, the frames and sound on both sides held as context: upstream's retake (`TemporalRegionMask`) on LTX Desktop's window and sampler, at most 20 s a canvas, a longer range in pieces left to right. Only the range's span is read for the model. The take's own frames and sound come back outside the range, blending into the made ones over 16 frames and 40 ms; at a shot change the range ends there instead.",
-    runtime: "strassen",
-    output: "video",
-    internal: false,
-    aliases: ["ltx-2-5", "ltx25"],
   },
   "minimax-h3/edit": {
     target: "minimax-h3/edit",
@@ -891,94 +339,6 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
     runtime: "strassen",
     output: "multi",
-    internal: false,
-    aliases: [],
-  },
-  "moss-image/control": {
-    target: "moss-image/control",
-    package: "moss-image",
-    function: "control",
-    title: "MOSS-Image",
-    summary: "`generate` under its first control map, the kind's adapter stacked on `model` by its caller (thedeoxen's workflows, ComfyUI's `ai-toolkit` edit format): the map at the picture's size is the one noise-free reference at t = 0, the image beside it at f = 0 (`MossImage.denoise`'s `edit_format`), and the text encoder sees it before the text in both branches; 30 Euler steps at CFG 4 against `CONTROL_NEGATIVE`, at the map's size unless the request names `aspect_ratio` or `megapixels` (their workflows' latent is the map's size). Each adapter trained alone on one map, so one map steers.",
-    runtime: "strassen",
-    output: "image",
-    internal: true,
-    aliases: [],
-  },
-  "moss-image/edit": {
-    target: "moss-image/edit",
-    package: "moss-image",
-    function: "edit",
-    title: "MOSS-Image",
-    summary: "`generate` with pictures, Moss-Image-Edit stacked on `model` by its caller: each picture a noise-free reference at t = 0 (`MossImage.denoise`'s `references`), 30 Euler steps at CFG 4 against an empty negative that attends to them too, at the first picture's ratio (ComfyUI's Moss-Image-Edit workflows).",
-    runtime: "strassen",
-    output: "image",
-    internal: true,
-    aliases: [],
-  },
-  "moss-image/generate": {
-    target: "moss-image/generate",
-    package: "moss-image",
-    function: "generate",
-    title: "MOSS-Image",
-    summary: "MOSS-Image from the text (`text_to_image`); with a control map, `control` under its kind's LoRA slot (at the map's strength); else with pictures mentioned, `edit` under the `edit_lora` slot (Moss-Image-Edit).",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: [],
-  },
-  "moss-image/image": {
-    target: "moss-image/image",
-    package: "moss-image",
-    function: "image",
-    title: "MOSS-Image",
-    summary: "MOSS-Image on a canvas: `generate` from the box, steered by its first control map when it has one, else an edit of its pictures when it mentions any.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: [],
-  },
-  "moss-image/image_to_image": {
-    target: "moss-image/image_to_image",
-    package: "moss-image",
-    function: "image_to_image",
-    title: "MOSS-Image",
-    summary: "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: [],
-  },
-  "moss-image/quantize": {
-    target: "moss-image/quantize",
-    package: "moss-image",
-    function: "quantize",
-    title: "MOSS-Image",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: [],
-  },
-  "moss-image/text_to_image": {
-    target: "moss-image/text_to_image",
-    package: "moss-image",
-    function: "text_to_image",
-    title: "MOSS-Image",
-    summary: "MOSS-Image SFT, 50 Euler steps at CFG 3, with `regions` laid out as upstream's layout JSON.",
-    runtime: "strassen",
-    output: "image",
-    internal: true,
-    aliases: [],
-  },
-  "moss-image/upscale": {
-    target: "moss-image/upscale",
-    package: "moss-image",
-    function: "upscale",
-    title: "MOSS-Image",
-    summary: "The picture larger: `remake` at the size asked, from `UPSCALE_PROMPT` (50-step schedule, CFG 3).",
-    runtime: "strassen",
-    output: "image",
     internal: false,
     aliases: [],
   },
@@ -1169,50 +529,6 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     internal: false,
     aliases: [],
   },
-  "qwen3.6/ask": {
-    target: "qwen3.6/ask",
-    package: "qwen3.6",
-    function: "ask",
-    title: "Qwen3.6",
-    summary: "Answer each prompt about its text, images and videos, all prompts in one pass.",
-    runtime: "native_llm",
-    output: "text",
-    internal: false,
-    aliases: [],
-  },
-  "qwen3.6/caption": {
-    target: "qwen3.6/caption",
-    package: "qwen3.6",
-    function: "caption",
-    title: "Qwen3.6",
-    summary: "What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask.",
-    runtime: "native_llm",
-    output: "text",
-    internal: false,
-    aliases: [],
-  },
-  "qwen3.6/quantize": {
-    target: "qwen3.6/quantize",
-    package: "qwen3.6",
-    function: "quantize",
-    title: "Qwen3.6",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "native_llm",
-    output: "multi",
-    internal: false,
-    aliases: [],
-  },
-  "qwen3.6/write": {
-    target: "qwen3.6/write",
-    package: "qwen3.6",
-    function: "write",
-    title: "Qwen3.6",
-    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
-    runtime: "native_llm",
-    output: "text",
-    internal: false,
-    aliases: [],
-  },
   "qwen4/ask": {
     target: "qwen4/ask",
     package: "qwen4",
@@ -1268,60 +584,27 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     internal: false,
     aliases: ["relay-vsr"],
   },
-  "rmbg-3/remove_background": {
-    target: "rmbg-3/remove_background",
-    package: "rmbg-3",
-    function: "remove_background",
-    title: "RMBG 3.0",
-    summary: "Bria RMBG 3.0 generative soft alpha matting (4-step Fibo 2.0 + FLUX.2 VAE): transparent RGBA cutout, white composite, or 8-bit grayscale alpha matte.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["rmbg3", "rmbg-3.0", "fibo-edit-rmbg"],
-  },
-  "sdxl/generate": {
-    target: "sdxl/generate",
-    package: "sdxl",
-    function: "generate",
-    title: "SDXL",
-    summary: "SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["stable-diffusion-xl"],
-  },
-  "sdxl/image": {
-    target: "sdxl/image",
-    package: "sdxl",
-    function: "image",
-    title: "SDXL",
-    summary: "SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["stable-diffusion-xl"],
-  },
-  "sdxl/quantize": {
-    target: "sdxl/quantize",
-    package: "sdxl",
-    function: "quantize",
-    title: "SDXL",
-    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-    runtime: "strassen",
-    output: "multi",
-    internal: false,
-    aliases: ["stable-diffusion-xl"],
-  },
-  "sdxl/upscale": {
-    target: "sdxl/upscale",
-    package: "sdxl",
+  "seedvr2/upscale": {
+    target: "seedvr2/upscale",
+    package: "seedvr2",
     function: "upscale",
-    title: "SDXL",
-    summary: "The picture larger: Lanczos to the size asked, then SDXL img2img over the whole canvas (DPM++ 2M Karras).",
+    title: "SeedVR2 7B",
+    summary: "A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio.",
+    runtime: "strassen",
+    output: "video",
+    internal: false,
+    aliases: ["seedvr2-7b", "seed-vr2"],
+  },
+  "seedvr2/upscale_image": {
+    target: "seedvr2/upscale_image",
+    package: "seedvr2",
+    function: "upscale_image",
+    title: "SeedVR2 7B",
+    summary: "A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside.",
     runtime: "strassen",
     output: "image",
     internal: false,
-    aliases: ["stable-diffusion-xl"],
+    aliases: ["seedvr2-7b", "seed-vr2"],
   },
   "upscale-models/upscale_image": {
     target: "upscale-models/upscale_image",
@@ -1336,164 +619,11 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
   },
 } as const;
 
-/** Request payload for `anima/generate`: Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture. */
-export interface AnimaGenerateRequest {
-  prompt?: string;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  image?: ModelMediaInput | null;
-  denoise?: number;
-  control?: Array<{ image: ModelMediaInput; kind: "inpaint"; strength?: number }>;
-  steps?: number | null;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  cfg_interval_start?: number;
-  cfg_interval_stop?: number;
-  first_block_cache?: number;
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `anima/image`: Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit. */
-export interface AnimaImageRequest {
-  prompt?: string;
-  image?: ModelMediaInput | null;
-  denoise?: number;
-  control?: Array<{ image: ModelMediaInput; kind: "inpaint"; strength?: number }>;
-  aspect_ratio?: string | null;
-  megapixels?: "1" | "2.25" | "4";
-  negative_prompt?: string | null;
-  seed?: number | null;
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `anima/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface AnimaQuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
 /** Request payload for `birefnet/remove_background`: An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG. */
 export interface BirefnetRemoveBackgroundRequest {
   image: ModelMediaInput;
   output_mode?: "rgba" | "white" | "mask";
   output_format?: "webp" | "png";
-}
-
-/** Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits. */
-export interface FaceIdentityExtractFacesRequest {
-  references: ModelMediaInput[];
-  max_crops_per_reference?: number;
-  max_total_crops?: number;
-  target_size?: number;
-  max_face_area_fraction?: number;
-}
-
-/** Request payload for `face-identity/refine_faces`: Detect, match, and refine faces in an image against supplied reference portraits. */
-export interface FaceIdentityRefineFacesRequest {
-  image: ModelMediaInput;
-  references: ModelMediaInput[];
-  strength?: number;
-  max_faces?: number;
-}
-
-/** Request payload for `face-identity/swap_face`: Swap and lock matched reference identities onto detected faces with occlusion-aware blending. */
-export interface FaceIdentitySwapFaceRequest {
-  image: ModelMediaInput;
-  references: ModelMediaInput[];
-  strength?: number;
-  max_faces?: number;
-}
-
-/** Request payload for `fibo-2/generate`: Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures. */
-export interface Fibo2GenerateRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `fibo-2/generate_turbo`: Fibo 2.0 Edit Turbo, 4 steps without guidance: text to image, or an edit of up to four ordered pictures. */
-export interface Fibo2GenerateTurboRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `fibo-2/image`: Fibo 2.0 on a canvas: Edit Turbo, or Dev. */
-export interface Fibo2ImageRequest {
-  prompt?: ModelPromptInput;
-  turbo?: boolean;
-  aspect_ratio?: string | null;
-  megapixels?: 1 | 2 | 4;
-  seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `fibo-2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface Fibo2QuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `flux-2/generate`: FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`). */
-export interface Flux2GenerateRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  guidance?: number | null;
-  steps?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
-}
-
-/** Request payload for `flux-2/generate_turbo`: Fast 4-step FLUX.2 Klein generation (defaults to 9B; 4B selectable via `model=`). */
-export interface Flux2GenerateTurboRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
-}
-
-/** Request payload for `flux-2/image`: FLUX.2 Klein on a canvas: defaults to FLUX.2 Klein 9B (switch to 4B in Models & LoRAs). */
-export interface Flux2ImageRequest {
-  prompt?: ModelPromptInput;
-  turbo?: boolean;
-  aspect_ratio?: string | null;
-  megapixels?: 1 | 2 | 4;
-  seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
-}
-
-/** Request payload for `flux-2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface Flux2QuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `flux-2/upscale`: The picture larger: FLUX.2 Klein edits it at the size asked, Lanczos-upscaled to the canvas both as the reference and, below `denoise`, as the start. */
-export interface Flux2UpscaleRequest {
-  image: ModelMediaInput;
-  megapixels?: 2 | 4;
-  denoise?: number;
-  seed?: number | null;
 }
 
 /** Request payload for `flux.3-klein/generate`: Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures. */
@@ -1550,259 +680,6 @@ export interface Flux3KleinUpscaleRequest {
   image: ModelMediaInput;
   megapixels?: 2 | 4;
   denoise?: number;
-  seed?: number | null;
-}
-
-/** Request payload for `hidream-o1/generate`: HiDream-O1-Image: 50 UniPC steps with CFG 5.0 over the first 40. The model HiDream recommends for editing. */
-export interface HidreamO1GenerateRequest {
-  prompt?: ModelPromptInput;
-  pictures?: Array<{ image: ModelMediaInput; name?: string; box?: null | number[] }>;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  guidance_interval?: boolean;
-}
-
-/** Request payload for `hidream-o1/generate_turbo`: HiDream-O1-Image-Dev: 28 distilled steps, no CFG. A one-picture edit samples flow-match Euler. */
-export interface HidreamO1GenerateTurboRequest {
-  prompt?: ModelPromptInput;
-  pictures?: Array<{ image: ModelMediaInput; name?: string; box?: null | number[] }>;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-}
-
-/** Request payload for `hidream-o1/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface HidreamO1QuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `hunyuan-image-3/generate`: HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures. */
-export interface HunyuanImage3GenerateRequest {
-  prompt?: ModelPromptInput;
-  pictures?: Array<{ name: string; image: ModelMediaInput }>;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  steps?: number | null;
-  guidance?: number | null;
-  seed?: number | null;
-}
-
-/** Request payload for `hunyuan-image-3/generate_turbo`: HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures. */
-export interface HunyuanImage3GenerateTurboRequest {
-  prompt?: ModelPromptInput;
-  pictures?: Array<{ name: string; image: ModelMediaInput }>;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  steps?: number | null;
-  guidance?: number | null;
-  seed?: number | null;
-}
-
-/** Request payload for `hunyuan-image-3/image`: HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps). */
-export interface HunyuanImage3ImageRequest {
-  prompt?: ModelPromptInput;
-  turbo?: boolean;
-  aspect_ratio?: string | null;
-  megapixels?: 1 | 2 | 4 | 8 | 16;
-  seed?: number | null;
-}
-
-/** Request payload for `hunyuan-image-3/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface HunyuanImage3QuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `hunyuan-image-3/think`: HunyuanImage 3.0 native think-then-recaption prompt enhancer. */
-export interface HunyuanImage3ThinkRequest {
-  prompt?: string;
-  images?: ModelMediaInput[];
-  aspect_ratio?: string | null;
-  max_tokens?: number;
-  thinking?: boolean;
-  temperature?: number | null;
-  top_p?: number | null;
-  seed?: number | null;
-}
-
-/** Request payload for `hy-nomas/generate`: Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option. */
-export interface HyNomasGenerateRequest {
-  prompt?: string;
-  first_frame?: ModelMediaInput | null;
-  session_id?: string;
-  reset_session?: boolean;
-  rollback_turn?: boolean;
-  camera_preset?: "none" | "static" | "pan_left" | "pan_right" | "tilt_up" | "tilt_down" | "dolly_in" | "dolly_out" | "truck_left" | "truck_right" | "orbit_left" | "orbit_right";
-  decoder?: "pixelumm" | "dcae_v";
-  kv_precision?: "float" | "int8";
-  duration_s?: number;
-  width?: number;
-  height?: number;
-  steps?: number;
-  seed?: number | null;
-  camera_extrinsics?: null | Array<{ m: number[] }>;
-  camera_wasd?: null | { forward?: number; right?: number; up?: number; yaw_deg_per_sec?: number; pitch_deg_per_sec?: number };
-}
-
-/** Request payload for `hy-nomas/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface HyNomasQuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `ideogram-4-6/generate`: Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing. */
-export interface Ideogram46GenerateRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing. */
-export interface Ideogram46ImageRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: 1 | 2 | 4 | 8 | 16;
-  seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface Ideogram46QuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `kandinsky-6/generate`: Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley. */
-export interface Kandinsky6GenerateRequest {
-  prompt?: string;
-  negative_prompt?: string;
-  first_frame?: ModelMediaInput | null;
-  last_frame?: ModelMediaInput | null;
-  audio_input?: ModelMediaInput | null;
-  video_input?: ModelMediaInput | null;
-  duration_s?: number;
-  aspect_ratio?: string | null;
-  steps?: number | null;
-  guidance?: number | null;
-  seed?: number | null;
-  audio?: boolean;
-}
-
-/** Request payload for `kandinsky-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface Kandinsky6QuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `kandinsky-6/upscale`: Kandinsky 6.0 VSR 2.0 2-step Full HD video super-resolution (2x / 2.25x / 4x) with Hann-blended spatial tiling and original stereo audio preservation. */
-export interface Kandinsky6UpscaleRequest {
-  video: ModelMediaInput;
-  resolution_scale?: 2 | 2.25 | 4;
-  steps?: number | null;
-  lq_noise_scale?: number;
-  seed?: number | null;
-}
-
-/** Request payload for `krea-2/generate`: The full model, Krea 2 Raw (or a fine-tune of it): 52 steps at guidance 3.5, 2048². */
-export interface Krea2GenerateRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  image?: ModelMediaInput | null;
-  denoise?: number | null;
-  control?: Array<{ image: ModelMediaInput; kind: "depth" | "inpaint" | "lineart" | "pose"; strength?: number }>;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `krea-2/generate_turbo`: The fast model, Krea 2 Turbo (or a fine-tune of it): 8 steps without guidance at its fixed shift, 2048². */
-export interface Krea2GenerateTurboRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  image?: ModelMediaInput | null;
-  denoise?: number | null;
-  control?: Array<{ image: ModelMediaInput; kind: "depth" | "inpaint" | "lineart" | "pose"; strength?: number }>;
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `krea-2/image`: Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions. */
-export interface Krea2ImageRequest {
-  prompt?: ModelPromptInput;
-  turbo?: boolean;
-  aspect_ratio?: string | null;
-  megapixels?: 1 | 2 | 4;
-  seed?: number | null;
-  image?: ModelMediaInput | null;
-  denoise?: number | null;
-  control?: Array<{ image: ModelMediaInput; kind: "depth" | "inpaint" | "lineart" | "pose"; strength?: number }>;
-  mask?: ModelMediaInput | null;
-}
-
-/** Request payload for `krea-2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface Krea2QuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `ltx-2.5/generate`: LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made. */
-export interface Ltx25GenerateRequest {
-  prompt?: string;
-  first_frame?: ModelMediaInput | null;
-  last_frame?: ModelMediaInput | null;
-  duration_s?: number;
-  resolution?: "720p" | "1080p" | "4k";
-  aspect_ratio?: string | null;
-  seed?: number | null;
-  audio?: boolean;
-  audio_input?: ModelMediaInput | null;
-  video_input?: ModelMediaInput | null;
-  dfr?: boolean;
-  pickup?: null | { take: ModelMediaInput; out_frame: number };
-}
-
-/** Request payload for `ltx-2.5/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface Ltx25QuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `ltx-2.5/retake`: A range of a take made again from text, the frames and sound on both sides held as context: upstream's retake (`TemporalRegionMask`) on LTX Desktop's window and sampler, at most 20 s a canvas, a longer range in pieces left to right. Only the range's span is read for the model. The take's own frames and sound come back outside the range, blending into the made ones over 16 frames and 40 ms; at a shot change the range ends there instead. */
-export interface Ltx25RetakeRequest {
-  video: ModelMediaInput;
-  start_s: number;
-  end_s: number;
-  prompt?: string;
-  redo?: "both" | "sound" | "video";
   seed?: number | null;
 }
 
@@ -1938,97 +815,6 @@ export interface MinimaxH3ImageQuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `moss-image/control` [internal]: `generate` under its first control map, the kind's adapter stacked on `model` by its caller (thedeoxen's workflows, ComfyUI's `ai-toolkit` edit format): the map at the picture's size is the one noise-free reference at t = 0, the image beside it at f = 0 (`MossImage.denoise`'s `edit_format`), and the text encoder sees it before the text in both branches; 30 Euler steps at CFG 4 against `CONTROL_NEGATIVE`, at the map's size unless the request names `aspect_ratio` or `megapixels` (their workflows' latent is the map's size). Each adapter trained alone on one map, so one map steers. */
-export interface MossImageControlRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "lineart" | "pose" | "sketch"; strength?: number }>;
-}
-
-/** Request payload for `moss-image/edit` [internal]: `generate` with pictures, Moss-Image-Edit stacked on `model` by its caller: each picture a noise-free reference at t = 0 (`MossImage.denoise`'s `references`), 30 Euler steps at CFG 4 against an empty negative that attends to them too, at the first picture's ratio (ComfyUI's Moss-Image-Edit workflows). */
-export interface MossImageEditRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "lineart" | "pose" | "sketch"; strength?: number }>;
-}
-
-/** Request payload for `moss-image/generate`: MOSS-Image from the text (`text_to_image`); with a control map, `control` under its kind's LoRA slot (at the map's strength); else with pictures mentioned, `edit` under the `edit_lora` slot (Moss-Image-Edit). */
-export interface MossImageGenerateRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "lineart" | "pose" | "sketch"; strength?: number }>;
-}
-
-/** Request payload for `moss-image/image`: MOSS-Image on a canvas: `generate` from the box, steered by its first control map when it has one, else an edit of its pictures when it mentions any. */
-export interface MossImageImageRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: 1 | 2 | 4;
-  negative_prompt?: string | null;
-  seed?: number | null;
-  control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "lineart" | "pose" | "sketch"; strength?: number }>;
-  regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-}
-
-/** Request payload for `moss-image/image_to_image`: The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped. */
-export interface MossImageImageToImageRequest {
-  image: ModelMediaInput;
-  prompt?: string;
-  denoise?: number;
-  megapixels?: number | null;
-  steps?: number | null;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  seed?: number | null;
-}
-
-/** Request payload for `moss-image/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface MossImageQuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `moss-image/text_to_image` [internal]: MOSS-Image SFT, 50 Euler steps at CFG 3, with `regions` laid out as upstream's layout JSON. */
-export interface MossImageTextToImageRequest {
-  prompt?: ModelPromptInput;
-  aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  steps?: number | null;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "lineart" | "pose" | "sketch"; strength?: number }>;
-}
-
-/** Request payload for `moss-image/upscale`: The picture larger: `remake` at the size asked, from `UPSCALE_PROMPT` (50-step schedule, CFG 3). */
-export interface MossImageUpscaleRequest {
-  image: ModelMediaInput;
-  megapixels?: 2 | 4;
-  denoise?: number;
-  seed?: number | null;
-}
-
 /** Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions. */
 export interface OrbitOrbitRequest {
   prompt?: ModelPromptInput;
@@ -2111,8 +897,8 @@ export interface Qwen3AskRequest {
   images?: ModelMediaInput[];
   videos?: ModelMediaInput[];
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
-  /** The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
+  /** The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn before called. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: string; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
@@ -2130,6 +916,8 @@ export interface Qwen3AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2160,8 +948,8 @@ export interface Qwen3QuantizeRequest {
 /** Request payload for `qwen3/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen3WriteRequest {
   prompt?: ModelPromptInput;
-  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: ModelPromptInput; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string }>;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
@@ -2173,6 +961,8 @@ export interface Qwen3WriteRequest {
   presence_penalty?: number | null;
   seed?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2182,8 +972,8 @@ export interface Qwen35AskRequest {
   images?: ModelMediaInput[];
   videos?: ModelMediaInput[];
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
-  /** The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
+  /** The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn before called. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: string; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
@@ -2201,6 +991,8 @@ export interface Qwen35AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2239,8 +1031,8 @@ export interface Qwen35QuantizeRequest {
 /** Request payload for `qwen3.5/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen35WriteRequest {
   prompt?: ModelPromptInput;
-  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: ModelPromptInput; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string }>;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
@@ -2251,70 +1043,9 @@ export interface Qwen35WriteRequest {
   presence_penalty?: number | null;
   seed?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
-}
-
-/** Request payload for `qwen3.6/ask`: Answer each prompt about its text, images and videos, all prompts in one pass. */
-export interface Qwen36AskRequest {
-  prompt?: string;
-  images?: ModelMediaInput[];
-  videos?: ModelMediaInput[];
-  prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
-  system?: string;
-  thinking?: boolean;
-  max_tokens?: number;
-  temperature?: number;
-  top_p?: number;
-  seed?: number;
-  presence_penalty?: number;
-  stop?: string[];
-  fps?: number | null;
-  min_frames?: number | null;
-  max_frames?: number | null;
-  max_edge?: number | null;
-  video_end?: number | null;
-  schema?: Record<string, JsonValue> | null;
-}
-
-/** Request payload for `qwen3.6/caption`: What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask. */
-export interface Qwen36CaptionRequest {
-  prompt?: string;
-  images?: ModelMediaInput[];
-  videos?: ModelMediaInput[];
-  prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
-  system?: string;
-  thinking?: boolean;
-  max_tokens?: number;
-  temperature?: number;
-  top_p?: number;
-  seed?: number;
-  presence_penalty?: number;
-  stop?: string[];
-  fps?: number | null;
-  min_frames?: number | null;
-  max_frames?: number | null;
-  max_edge?: number | null;
-  video_end?: number | null;
-}
-
-/** Request payload for `qwen3.6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface Qwen36QuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `qwen3.6/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
-export interface Qwen36WriteRequest {
-  prompt?: ModelPromptInput;
-  thinking?: boolean;
-  system?: string;
-  max_tokens?: number;
-  temperature?: number;
-  top_p?: number;
-  presence_penalty?: number;
-  seed?: number | null;
 }
 
 /** Request payload for `qwen4/ask`: Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos. */
@@ -2323,8 +1054,8 @@ export interface Qwen4AskRequest {
   images?: ModelMediaInput[];
   videos?: ModelMediaInput[];
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
-  /** The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
+  /** The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn before called. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: string; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
@@ -2342,6 +1073,8 @@ export interface Qwen4AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2380,8 +1113,8 @@ export interface Qwen4QuantizeRequest {
 /** Request payload for `qwen4/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen4WriteRequest {
   prompt?: ModelPromptInput;
-  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: ModelPromptInput; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string }>;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
@@ -2392,6 +1125,8 @@ export interface Qwen4WriteRequest {
   presence_penalty?: number | null;
   seed?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2404,59 +1139,29 @@ export interface RelayvsrUpscaleRequest {
   window_size?: number;
 }
 
-/** Request payload for `rmbg-3/remove_background`: Bria RMBG 3.0 generative soft alpha matting (4-step Fibo 2.0 + FLUX.2 VAE): transparent RGBA cutout, white composite, or 8-bit grayscale alpha matte. */
-export interface Rmbg3RemoveBackgroundRequest {
-  image: ModelMediaInput;
-  output_mode?: "rgba" | "white" | "mask";
-  output_format?: "webp" | "png";
+/** Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio. */
+export interface Seedvr2UpscaleRequest {
+  video: ModelMediaInput;
+  resolution?: "1080p" | "1440p" | "2160p";
   seed?: number;
-}
-
-/** Request payload for `sdxl/generate`: SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture. */
-export interface SdxlGenerateRequest {
-  prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
-  megapixels?: number | null;
-  seed?: number | null;
-  image?: ModelMediaInput | null;
-  denoise?: number;
-  control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "inpaint" | "lineart" | "pose" | "sketch"; strength?: number }>;
-  reference_strength?: number;
-  steps?: number | null;
-  guidance?: number | null;
-  negative_prompt?: string | null;
-  hidiffusion?: boolean | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
+  batch_size?: number | null;
+  uniform_batch_size?: boolean;
+  temporal_overlap?: number;
+  prepend_frames?: number;
+  color_correction?: "lab" | "wavelet" | "wavelet_adaptive" | "hsv" | "adain" | "none";
+  input_noise_scale?: number;
+  latent_noise_scale?: number;
 }
 
-/** Request payload for `sdxl/image`: SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit. */
-export interface SdxlImageRequest {
-  prompt?: ModelPromptInput;
-  image?: ModelMediaInput | null;
-  denoise?: number;
-  control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "inpaint" | "lineart" | "pose" | "sketch"; strength?: number }>;
-  reference_strength?: number;
-  aspect_ratio?: string | null;
-  megapixels?: 1 | 2 | 4 | 8 | 16;
-  negative_prompt?: string | null;
-  seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
-}
-
-/** Request payload for `sdxl/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
-export interface SdxlQuantizeRequest {
-  lane: string;
-  package: string;
-  release: string;
-  recipe?: string;
-}
-
-/** Request payload for `sdxl/upscale`: The picture larger: Lanczos to the size asked, then SDXL img2img over the whole canvas (DPM++ 2M Karras). */
-export interface SdxlUpscaleRequest {
+/** Request payload for `seedvr2/upscale_image`: A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside. */
+export interface Seedvr2UpscaleImageRequest {
   image: ModelMediaInput;
-  megapixels?: 2 | 4 | 8;
-  denoise?: number;
-  seed?: number | null;
+  resolution?: "1080p" | "1440p" | "2160p";
+  seed?: number;
+  color_correction?: "lab" | "wavelet" | "wavelet_adaptive" | "hsv" | "adain" | "none";
+  input_noise_scale?: number;
+  latent_noise_scale?: number;
 }
 
 /** Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it. */
@@ -2467,50 +1172,12 @@ export interface UpscaleModelsUpscaleImageRequest {
 
 /** Mapping from canonical `ModelTarget` to its typed request interface. */
 export interface ModelRequestMap {
-  "anima/generate": AnimaGenerateRequest;
-  "anima/image": AnimaImageRequest;
-  "anima/quantize": AnimaQuantizeRequest;
   "birefnet/remove_background": BirefnetRemoveBackgroundRequest;
-  "face-identity/extract_faces": FaceIdentityExtractFacesRequest;
-  "face-identity/refine_faces": FaceIdentityRefineFacesRequest;
-  "face-identity/swap_face": FaceIdentitySwapFaceRequest;
-  "fibo-2/generate": Fibo2GenerateRequest;
-  "fibo-2/generate_turbo": Fibo2GenerateTurboRequest;
-  "fibo-2/image": Fibo2ImageRequest;
-  "fibo-2/quantize": Fibo2QuantizeRequest;
-  "flux-2/generate": Flux2GenerateRequest;
-  "flux-2/generate_turbo": Flux2GenerateTurboRequest;
-  "flux-2/image": Flux2ImageRequest;
-  "flux-2/quantize": Flux2QuantizeRequest;
-  "flux-2/upscale": Flux2UpscaleRequest;
   "flux.3-klein/generate": Flux3KleinGenerateRequest;
   "flux.3-klein/generate_turbo": Flux3KleinGenerateTurboRequest;
   "flux.3-klein/image": Flux3KleinImageRequest;
   "flux.3-klein/quantize": Flux3KleinQuantizeRequest;
   "flux.3-klein/upscale": Flux3KleinUpscaleRequest;
-  "hidream-o1/generate": HidreamO1GenerateRequest;
-  "hidream-o1/generate_turbo": HidreamO1GenerateTurboRequest;
-  "hidream-o1/quantize": HidreamO1QuantizeRequest;
-  "hunyuan-image-3/generate": HunyuanImage3GenerateRequest;
-  "hunyuan-image-3/generate_turbo": HunyuanImage3GenerateTurboRequest;
-  "hunyuan-image-3/image": HunyuanImage3ImageRequest;
-  "hunyuan-image-3/quantize": HunyuanImage3QuantizeRequest;
-  "hunyuan-image-3/think": HunyuanImage3ThinkRequest;
-  "hy-nomas/generate": HyNomasGenerateRequest;
-  "hy-nomas/quantize": HyNomasQuantizeRequest;
-  "ideogram-4-6/generate": Ideogram46GenerateRequest;
-  "ideogram-4-6/image": Ideogram46ImageRequest;
-  "ideogram-4-6/quantize": Ideogram46QuantizeRequest;
-  "kandinsky-6/generate": Kandinsky6GenerateRequest;
-  "kandinsky-6/quantize": Kandinsky6QuantizeRequest;
-  "kandinsky-6/upscale": Kandinsky6UpscaleRequest;
-  "krea-2/generate": Krea2GenerateRequest;
-  "krea-2/generate_turbo": Krea2GenerateTurboRequest;
-  "krea-2/image": Krea2ImageRequest;
-  "krea-2/quantize": Krea2QuantizeRequest;
-  "ltx-2.5/generate": Ltx25GenerateRequest;
-  "ltx-2.5/quantize": Ltx25QuantizeRequest;
-  "ltx-2.5/retake": Ltx25RetakeRequest;
   "minimax-h3/edit": MinimaxH3EditRequest;
   "minimax-h3/fl2va_segment": MinimaxH3Fl2vaSegmentRequest;
   "minimax-h3/generate": MinimaxH3GenerateRequest;
@@ -2521,14 +1188,6 @@ export interface ModelRequestMap {
   "minimax-h3/upscale": MinimaxH3UpscaleRequest;
   "minimax-h3-image/generate": MinimaxH3ImageGenerateRequest;
   "minimax-h3-image/quantize": MinimaxH3ImageQuantizeRequest;
-  "moss-image/control": MossImageControlRequest;
-  "moss-image/edit": MossImageEditRequest;
-  "moss-image/generate": MossImageGenerateRequest;
-  "moss-image/image": MossImageImageRequest;
-  "moss-image/image_to_image": MossImageImageToImageRequest;
-  "moss-image/quantize": MossImageQuantizeRequest;
-  "moss-image/text_to_image": MossImageTextToImageRequest;
-  "moss-image/upscale": MossImageUpscaleRequest;
   "orbit/orbit": OrbitOrbitRequest;
   "p-h3-image/generate": PH3ImageGenerateRequest;
   "p-h3-image/quantize": PH3ImageQuantizeRequest;
@@ -2546,20 +1205,13 @@ export interface ModelRequestMap {
   "qwen3.5/caption": Qwen35CaptionRequest;
   "qwen3.5/quantize": Qwen35QuantizeRequest;
   "qwen3.5/write": Qwen35WriteRequest;
-  "qwen3.6/ask": Qwen36AskRequest;
-  "qwen3.6/caption": Qwen36CaptionRequest;
-  "qwen3.6/quantize": Qwen36QuantizeRequest;
-  "qwen3.6/write": Qwen36WriteRequest;
   "qwen4/ask": Qwen4AskRequest;
   "qwen4/caption": Qwen4CaptionRequest;
   "qwen4/quantize": Qwen4QuantizeRequest;
   "qwen4/write": Qwen4WriteRequest;
   "relayvsr/upscale": RelayvsrUpscaleRequest;
-  "rmbg-3/remove_background": Rmbg3RemoveBackgroundRequest;
-  "sdxl/generate": SdxlGenerateRequest;
-  "sdxl/image": SdxlImageRequest;
-  "sdxl/quantize": SdxlQuantizeRequest;
-  "sdxl/upscale": SdxlUpscaleRequest;
+  "seedvr2/upscale": Seedvr2UpscaleRequest;
+  "seedvr2/upscale_image": Seedvr2UpscaleImageRequest;
   "upscale-models/upscale_image": UpscaleModelsUpscaleImageRequest;
 }
 
@@ -2602,31 +1254,8 @@ export function runModelWith<T extends ModelTarget, TJson = JsonValue>(
 
 /** Typed endpoint helper signatures for every built-in Cozy model. */
 export interface CozyModels {
-  readonly anima: {
-    readonly generate: <TJson = JsonValue>(input?: AnimaGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly image: <TJson = JsonValue>(input?: AnimaImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: AnimaQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
   readonly birefnet: {
     readonly remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly face_identity: {
-    readonly extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly refine_faces: <TJson = JsonValue>(input: FaceIdentityRefineFacesRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly swap_face: <TJson = JsonValue>(input: FaceIdentitySwapFaceRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly fibo_2: {
-    readonly generate: <TJson = JsonValue>(input?: Fibo2GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly generate_turbo: <TJson = JsonValue>(input?: Fibo2GenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly image: <TJson = JsonValue>(input?: Fibo2ImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: Fibo2QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly flux_2: {
-    readonly generate: <TJson = JsonValue>(input?: Flux2GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly generate_turbo: <TJson = JsonValue>(input?: Flux2GenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly image: <TJson = JsonValue>(input?: Flux2ImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: Flux2QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly upscale: <TJson = JsonValue>(input: Flux2UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly flux_3_klein: {
     readonly generate: <TJson = JsonValue>(input?: Flux3KleinGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -2634,43 +1263,6 @@ export interface CozyModels {
     readonly image: <TJson = JsonValue>(input?: Flux3KleinImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly quantize: <TJson = JsonValue>(input: Flux3KleinQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: Flux3KleinUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly hidream_o1: {
-    readonly generate: <TJson = JsonValue>(input?: HidreamO1GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly generate_turbo: <TJson = JsonValue>(input?: HidreamO1GenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: HidreamO1QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly hunyuan_image_3: {
-    readonly generate: <TJson = JsonValue>(input?: HunyuanImage3GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly generate_turbo: <TJson = JsonValue>(input?: HunyuanImage3GenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly image: <TJson = JsonValue>(input?: HunyuanImage3ImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: HunyuanImage3QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly think: <TJson = JsonValue>(input?: HunyuanImage3ThinkRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly hy_nomas: {
-    readonly generate: <TJson = JsonValue>(input?: HyNomasGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: HyNomasQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly ideogram_4_6: {
-    readonly generate: <TJson = JsonValue>(input?: Ideogram46GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly image: <TJson = JsonValue>(input?: Ideogram46ImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly kandinsky_6: {
-    readonly generate: <TJson = JsonValue>(input?: Kandinsky6GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: Kandinsky6QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly upscale: <TJson = JsonValue>(input: Kandinsky6UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly krea_2: {
-    readonly generate: <TJson = JsonValue>(input?: Krea2GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly generate_turbo: <TJson = JsonValue>(input?: Krea2GenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly image: <TJson = JsonValue>(input?: Krea2ImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: Krea2QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly ltx_2_5: {
-    readonly generate: <TJson = JsonValue>(input?: Ltx25GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: Ltx25QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly retake: <TJson = JsonValue>(input: Ltx25RetakeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly minimax_h3: {
     readonly edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -2685,16 +1277,6 @@ export interface CozyModels {
   readonly minimax_h3_image: {
     readonly generate: <TJson = JsonValue>(input?: MinimaxH3ImageGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly quantize: <TJson = JsonValue>(input: MinimaxH3ImageQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly moss_image: {
-    readonly control: <TJson = JsonValue>(input?: MossImageControlRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly edit: <TJson = JsonValue>(input?: MossImageEditRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly generate: <TJson = JsonValue>(input?: MossImageGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly image: <TJson = JsonValue>(input?: MossImageImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly image_to_image: <TJson = JsonValue>(input: MossImageImageToImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: MossImageQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly text_to_image: <TJson = JsonValue>(input?: MossImageTextToImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly upscale: <TJson = JsonValue>(input: MossImageUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly orbit: {
     readonly orbit: <TJson = JsonValue>(input?: OrbitOrbitRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -2723,12 +1305,6 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: Qwen35QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly write: <TJson = JsonValue>(input?: Qwen35WriteRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
-  readonly qwen3_6: {
-    readonly ask: <TJson = JsonValue>(input?: Qwen36AskRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly caption: <TJson = JsonValue>(input?: Qwen36CaptionRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: Qwen36QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly write: <TJson = JsonValue>(input?: Qwen36WriteRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
   readonly qwen4: {
     readonly ask: <TJson = JsonValue>(input?: Qwen4AskRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly caption: <TJson = JsonValue>(input?: Qwen4CaptionRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -2738,14 +1314,9 @@ export interface CozyModels {
   readonly relayvsr: {
     readonly upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
-  readonly rmbg_3: {
-    readonly remove_background: <TJson = JsonValue>(input: Rmbg3RemoveBackgroundRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
-  readonly sdxl: {
-    readonly generate: <TJson = JsonValue>(input?: SdxlGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly image: <TJson = JsonValue>(input?: SdxlImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly quantize: <TJson = JsonValue>(input: SdxlQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly upscale: <TJson = JsonValue>(input: SdxlUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  readonly seedvr2: {
+    readonly upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly upscale_models: {
     readonly upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -2755,31 +1326,8 @@ export interface CozyModels {
 /** Bind typed model endpoint helpers to a `CozyClient` instance. */
 export function createModels(client: CozyClient): CozyModels {
   return {
-    anima: {
-      generate: <TJson = JsonValue>(input?: AnimaGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("anima/generate", { ...options, input: toRawInput(input) }),
-      image: <TJson = JsonValue>(input?: AnimaImageRequest, options?: ModelCallOptions) => client.run<TJson>("anima/image", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: AnimaQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("anima/quantize", { ...options, input: toRawInput(input) }),
-    },
     birefnet: {
       remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => client.run<TJson>("birefnet/remove_background", { ...options, input: toRawInput(input) }),
-    },
-    face_identity: {
-      extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/extract_faces", { ...options, input: toRawInput(input) }),
-      refine_faces: <TJson = JsonValue>(input: FaceIdentityRefineFacesRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/refine_faces", { ...options, input: toRawInput(input) }),
-      swap_face: <TJson = JsonValue>(input: FaceIdentitySwapFaceRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/swap_face", { ...options, input: toRawInput(input) }),
-    },
-    fibo_2: {
-      generate: <TJson = JsonValue>(input?: Fibo2GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("fibo-2/generate", { ...options, input: toRawInput(input) }),
-      generate_turbo: <TJson = JsonValue>(input?: Fibo2GenerateTurboRequest, options?: ModelCallOptions) => client.run<TJson>("fibo-2/generate_turbo", { ...options, input: toRawInput(input) }),
-      image: <TJson = JsonValue>(input?: Fibo2ImageRequest, options?: ModelCallOptions) => client.run<TJson>("fibo-2/image", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: Fibo2QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("fibo-2/quantize", { ...options, input: toRawInput(input) }),
-    },
-    flux_2: {
-      generate: <TJson = JsonValue>(input?: Flux2GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("flux-2/generate", { ...options, input: toRawInput(input) }),
-      generate_turbo: <TJson = JsonValue>(input?: Flux2GenerateTurboRequest, options?: ModelCallOptions) => client.run<TJson>("flux-2/generate_turbo", { ...options, input: toRawInput(input) }),
-      image: <TJson = JsonValue>(input?: Flux2ImageRequest, options?: ModelCallOptions) => client.run<TJson>("flux-2/image", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: Flux2QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("flux-2/quantize", { ...options, input: toRawInput(input) }),
-      upscale: <TJson = JsonValue>(input: Flux2UpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("flux-2/upscale", { ...options, input: toRawInput(input) }),
     },
     flux_3_klein: {
       generate: <TJson = JsonValue>(input?: Flux3KleinGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/generate", { ...options, input: toRawInput(input) }),
@@ -2787,43 +1335,6 @@ export function createModels(client: CozyClient): CozyModels {
       image: <TJson = JsonValue>(input?: Flux3KleinImageRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/image", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: Flux3KleinQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: Flux3KleinUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/upscale", { ...options, input: toRawInput(input) }),
-    },
-    hidream_o1: {
-      generate: <TJson = JsonValue>(input?: HidreamO1GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("hidream-o1/generate", { ...options, input: toRawInput(input) }),
-      generate_turbo: <TJson = JsonValue>(input?: HidreamO1GenerateTurboRequest, options?: ModelCallOptions) => client.run<TJson>("hidream-o1/generate_turbo", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: HidreamO1QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("hidream-o1/quantize", { ...options, input: toRawInput(input) }),
-    },
-    hunyuan_image_3: {
-      generate: <TJson = JsonValue>(input?: HunyuanImage3GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/generate", { ...options, input: toRawInput(input) }),
-      generate_turbo: <TJson = JsonValue>(input?: HunyuanImage3GenerateTurboRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/generate_turbo", { ...options, input: toRawInput(input) }),
-      image: <TJson = JsonValue>(input?: HunyuanImage3ImageRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/image", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: HunyuanImage3QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/quantize", { ...options, input: toRawInput(input) }),
-      think: <TJson = JsonValue>(input?: HunyuanImage3ThinkRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/think", { ...options, input: toRawInput(input) }),
-    },
-    hy_nomas: {
-      generate: <TJson = JsonValue>(input?: HyNomasGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("hy-nomas/generate", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: HyNomasQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("hy-nomas/quantize", { ...options, input: toRawInput(input) }),
-    },
-    ideogram_4_6: {
-      generate: <TJson = JsonValue>(input?: Ideogram46GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/generate", { ...options, input: toRawInput(input) }),
-      image: <TJson = JsonValue>(input?: Ideogram46ImageRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/image", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/quantize", { ...options, input: toRawInput(input) }),
-    },
-    kandinsky_6: {
-      generate: <TJson = JsonValue>(input?: Kandinsky6GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("kandinsky-6/generate", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: Kandinsky6QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("kandinsky-6/quantize", { ...options, input: toRawInput(input) }),
-      upscale: <TJson = JsonValue>(input: Kandinsky6UpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("kandinsky-6/upscale", { ...options, input: toRawInput(input) }),
-    },
-    krea_2: {
-      generate: <TJson = JsonValue>(input?: Krea2GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("krea-2/generate", { ...options, input: toRawInput(input) }),
-      generate_turbo: <TJson = JsonValue>(input?: Krea2GenerateTurboRequest, options?: ModelCallOptions) => client.run<TJson>("krea-2/generate_turbo", { ...options, input: toRawInput(input) }),
-      image: <TJson = JsonValue>(input?: Krea2ImageRequest, options?: ModelCallOptions) => client.run<TJson>("krea-2/image", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: Krea2QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("krea-2/quantize", { ...options, input: toRawInput(input) }),
-    },
-    ltx_2_5: {
-      generate: <TJson = JsonValue>(input?: Ltx25GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("ltx-2.5/generate", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: Ltx25QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("ltx-2.5/quantize", { ...options, input: toRawInput(input) }),
-      retake: <TJson = JsonValue>(input: Ltx25RetakeRequest, options?: ModelCallOptions) => client.run<TJson>("ltx-2.5/retake", { ...options, input: toRawInput(input) }),
     },
     minimax_h3: {
       edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/edit", { ...options, input: toRawInput(input) }),
@@ -2838,16 +1349,6 @@ export function createModels(client: CozyClient): CozyModels {
     minimax_h3_image: {
       generate: <TJson = JsonValue>(input?: MinimaxH3ImageGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3-image/generate", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: MinimaxH3ImageQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3-image/quantize", { ...options, input: toRawInput(input) }),
-    },
-    moss_image: {
-      control: <TJson = JsonValue>(input?: MossImageControlRequest, options?: ModelCallOptions) => client.run<TJson>("moss-image/control", { ...options, input: toRawInput(input) }),
-      edit: <TJson = JsonValue>(input?: MossImageEditRequest, options?: ModelCallOptions) => client.run<TJson>("moss-image/edit", { ...options, input: toRawInput(input) }),
-      generate: <TJson = JsonValue>(input?: MossImageGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("moss-image/generate", { ...options, input: toRawInput(input) }),
-      image: <TJson = JsonValue>(input?: MossImageImageRequest, options?: ModelCallOptions) => client.run<TJson>("moss-image/image", { ...options, input: toRawInput(input) }),
-      image_to_image: <TJson = JsonValue>(input: MossImageImageToImageRequest, options?: ModelCallOptions) => client.run<TJson>("moss-image/image_to_image", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: MossImageQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("moss-image/quantize", { ...options, input: toRawInput(input) }),
-      text_to_image: <TJson = JsonValue>(input?: MossImageTextToImageRequest, options?: ModelCallOptions) => client.run<TJson>("moss-image/text_to_image", { ...options, input: toRawInput(input) }),
-      upscale: <TJson = JsonValue>(input: MossImageUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("moss-image/upscale", { ...options, input: toRawInput(input) }),
     },
     orbit: {
       orbit: <TJson = JsonValue>(input?: OrbitOrbitRequest, options?: ModelCallOptions) => client.run<TJson>("orbit/orbit", { ...options, input: toRawInput(input) }),
@@ -2876,12 +1377,6 @@ export function createModels(client: CozyClient): CozyModels {
       quantize: <TJson = JsonValue>(input: Qwen35QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("qwen3.5/quantize", { ...options, input: toRawInput(input) }),
       write: <TJson = JsonValue>(input?: Qwen35WriteRequest, options?: ModelCallOptions) => client.run<TJson>("qwen3.5/write", { ...options, input: toRawInput(input) }),
     },
-    qwen3_6: {
-      ask: <TJson = JsonValue>(input?: Qwen36AskRequest, options?: ModelCallOptions) => client.run<TJson>("qwen3.6/ask", { ...options, input: toRawInput(input) }),
-      caption: <TJson = JsonValue>(input?: Qwen36CaptionRequest, options?: ModelCallOptions) => client.run<TJson>("qwen3.6/caption", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: Qwen36QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("qwen3.6/quantize", { ...options, input: toRawInput(input) }),
-      write: <TJson = JsonValue>(input?: Qwen36WriteRequest, options?: ModelCallOptions) => client.run<TJson>("qwen3.6/write", { ...options, input: toRawInput(input) }),
-    },
     qwen4: {
       ask: <TJson = JsonValue>(input?: Qwen4AskRequest, options?: ModelCallOptions) => client.run<TJson>("qwen4/ask", { ...options, input: toRawInput(input) }),
       caption: <TJson = JsonValue>(input?: Qwen4CaptionRequest, options?: ModelCallOptions) => client.run<TJson>("qwen4/caption", { ...options, input: toRawInput(input) }),
@@ -2891,14 +1386,9 @@ export function createModels(client: CozyClient): CozyModels {
     relayvsr: {
       upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/upscale", { ...options, input: toRawInput(input) }),
     },
-    rmbg_3: {
-      remove_background: <TJson = JsonValue>(input: Rmbg3RemoveBackgroundRequest, options?: ModelCallOptions) => client.run<TJson>("rmbg-3/remove_background", { ...options, input: toRawInput(input) }),
-    },
-    sdxl: {
-      generate: <TJson = JsonValue>(input?: SdxlGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("sdxl/generate", { ...options, input: toRawInput(input) }),
-      image: <TJson = JsonValue>(input?: SdxlImageRequest, options?: ModelCallOptions) => client.run<TJson>("sdxl/image", { ...options, input: toRawInput(input) }),
-      quantize: <TJson = JsonValue>(input: SdxlQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("sdxl/quantize", { ...options, input: toRawInput(input) }),
-      upscale: <TJson = JsonValue>(input: SdxlUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("sdxl/upscale", { ...options, input: toRawInput(input) }),
+    seedvr2: {
+      upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale", { ...options, input: toRawInput(input) }),
+      upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale_image", { ...options, input: toRawInput(input) }),
     },
     upscale_models: {
       upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("upscale-models/upscale_image", { ...options, input: toRawInput(input) }),

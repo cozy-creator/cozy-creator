@@ -49,9 +49,6 @@ pub(crate) async fn show(ctx: &Context, package: &PackageRef) -> Result<ExitCode
         .field("latest", detail.latest_release.as_deref().unwrap_or("—"))
         .field("releases", detail.releases.len())
         .print(ctx);
-    for warning in &detail.warnings {
-        output::warn(warning);
-    }
     if !detail.releases.is_empty() {
         let mut table = Table::new(ctx, ["RELEASE", "PUBLISHED", "STATUS"]);
         for release in &detail.releases {

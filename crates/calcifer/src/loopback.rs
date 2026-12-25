@@ -101,7 +101,8 @@ static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 /// and answer `localhost` (browsers try ::1 first). Where ::1 can't be had, only `127.0.0.1` names Calcifer.
 pub(crate) static LOCALHOST: AtomicBool = AtomicBool::new(false);
 
-/// What sent a `/v1` request: Calcifer's own page, or a program with the lock record's bearer (this computer's cozy).
+/// What sent a `/v1` request: Calcifer's own page, or a program of this account: cozy with the lock record's bearer, or any at a
+/// project's address for apps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Client {
     Page,
@@ -228,11 +229,15 @@ fn browser(method: &Method, path: &str, headers: &HeaderMap) -> Option<Option<Cl
     }
 }
 
-/// `/v1`'s rule: Calcifer's account, then its own page or this computer's cozy with the bearer.
-pub(crate) async fn admitted(api: &Api, peer: &Peer, method: &Method, path: &str, headers: &HeaderMap) -> Result<Client, Refusal> {
+/// `/v1`'s rule: Calcifer's account, then its own page or this computer's cozy with the bearer. At a project's address for apps
+/// (`route`, cl-1485) every check but the bearer is the same: an app can't know it, and what an SDK sends as a key is ignored.
+/// Owner decision (2026-12-23): "just use the same security system / security boundary as regular requests, when using the responses-api".
+pub(crate) async fn admitted(api: &Api, peer: &Peer, method: &Method, path: &str, route: &str, headers: &HeaderMap) -> Result<Client, Refusal> {
     own_user(peer).await?;
+    let app = [crate::responses::CREATE, crate::responses::MODELS].contains(&route);
     let (code, said) = match (browser(method, path, headers), bearer(headers)) {
         (Some(None), _) => ("not_own_page", "Calcifer's API answers its own page only: not another site, another port, an extension, or a URL opened directly"),
+        (None, _) if app => return Ok(Client::Native),
         (_, Some(token)) if !api.admits(token) => ("unauthenticated", "this isn't the bearer in Calcifer's lock record"),
         (Some(Some(client)), _) => return Ok(client),
         (None, Some(_)) => return Ok(Client::Native),

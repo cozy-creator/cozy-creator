@@ -176,7 +176,7 @@ const CONFIGS: [&str; 5] = [
     "tokenizer_config.json",
 ];
 
-/// Header metadata: the pinned source (a list when there are several).
+/// Header metadata: the pinned source (a list when there are several), as [`remote::recorded`] says it.
 pub(crate) const SOURCE: &str = "source";
 /// Header metadata: run data a pinned reference supplied, `{from, files, note}`.
 pub(crate) const FILLED: &str = "filled";
@@ -251,7 +251,7 @@ impl std::fmt::Display for SourceFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Imported {
     pub format: SourceFormat,
-    /// The pinned sources.
+    /// The sources, as [`remote::recorded`] says them.
     pub sources: Vec<String>,
     /// Each pinned reference that supplied run data the source lacks, with the paths.
     pub filled: Vec<(String, Vec<String>)>,
@@ -880,10 +880,12 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     progress("resolving", 0, 0);
     stopped(req)?;
     let mut pinned = Vec::new();
+    let mut recorded = Vec::new();
     let mut members: Vec<remote::Member> = Vec::new();
     for raw in req.sources {
-        let listing = remote::Scope::new(req.access, req.stop).list(&remote::parse(raw)?)?;
-        pinned.push(listing.pinned.clone());
+        let spec = remote::parse(raw)?;
+        let listing = remote::Scope::new(req.access, req.stop).list(&spec)?;
+        let (pin, exact) = (listing.pinned.clone(), listing.exact);
         let read = |m: &remote::Member| remote::Scope::new(req.access, req.stop).read_small(m);
         let ggufs: Vec<String> = (listing.members.iter()).map(|m| m.path.clone()).filter(|p| is_gguf(p)).collect();
         // One model's folder deeper in its repository is its component, named by its last part (`models/image_encoder`
@@ -897,6 +899,8 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         for m in &mut selected {
             m.path = m.path.strip_prefix(above.as_str()).unwrap_or(&m.path).to_owned();
         }
+        recorded.extend(remote::recorded(&spec, (&pin, exact), &selected));
+        pinned.push(pin);
         for m in selected {
             match members.iter().find(|o| o.path == m.path) {
                 None => members.push(m),
@@ -1039,10 +1043,13 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
             unknown.push(format!("{}: GGUF of {arch}, whose names no table maps", p.path));
         }
         formats.extend(plan.arch.as_ref().map(|a| format!("gguf.{a}")));
+        let into = match component.as_str() {
+            ROOT_COMPONENT => folder(&p.path),
+            own => own,
+        };
         let record = serde_json::to_vec(&plan.meta).expect("the record serializes");
-        files.insert(format!("{}.json", p.path), record);
+        files.insert(join(into, &format!("{file}.json")), record);
         if let Some(reference) = &plan.reference {
-            let into = folder(&p.path);
             let (pin, added) = gguf_documents(reference, into, req, &area, &mut files, &mut versions)?;
             filled.extend((!added.is_empty()).then_some((pin, added)));
         }
@@ -1193,7 +1200,7 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
             asked: req.converter.map(str::to_owned),
             detected,
         },
-        sources: pinned,
+        sources: recorded,
         filled,
         file_metadata,
         family: checked.family,
@@ -1224,6 +1231,8 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
+
+    use serde_json::json;
 
     use super::{convert, Access, Layout, Part, Request, Sink, AS_IS};
     use crate::err::{Code, Result};
@@ -1298,10 +1307,8 @@ mod tests {
         }, sink)
     }
 
-    fn peft_import(keys: &[&str], sink: &mut Collected) -> Result<super::Imported> {
-        let dir = tempfile::tempdir().unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let mut file = std::fs::File::create(dir.path().join("adapter_model.safetensors")).unwrap();
+    fn factors(dir: &std::path::Path, keys: &[&str]) {
+        let mut file = std::fs::File::create(dir.join("adapter_model.safetensors")).unwrap();
         let mut header = serde_json::Map::new();
         let mut payload = Vec::new();
         for (i, key) in keys.iter().enumerate() {
@@ -1316,7 +1323,12 @@ mod tests {
         file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
         file.write_all(&header).unwrap();
         file.write_all(&payload).unwrap();
-        drop(file);
+    }
+
+    fn peft_import(keys: &[&str], sink: &mut Collected) -> Result<super::Imported> {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        factors(dir.path(), keys);
         std::fs::write(
             dir.path().join("adapter_config.json"),
             br#"{"peft_type":"LORA","r":1,"lora_alpha":2}"#,
@@ -1535,6 +1547,127 @@ mod tests {
         let checkpoint = store.checkpoint(&id).unwrap();
         assert_eq!(checkpoint.read("model", "weight").unwrap(), weights);
         assert_eq!(checkpoint.asset("model", "tokenizer.json").unwrap(), tokenizer);
+    }
+
+    #[test]
+    fn each_gguf_keeps_its_metadata_on_its_own_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = crate::store::StoreWriter::open_exclusive(dir.path().join("store")).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = writer.store().clone();
+        let f32 = crate::format::decode::ggml::Type::by_id(0).unwrap();
+        let files = ["model", "vision"].map(|name| {
+            let kv = [("general.type".into(), "string".into(), serde_json::json!(name))];
+            let mut bytes = super::gguf::header(3, &kv, &[(format!("{name}.weight"), vec![8], f32)]).unwrap();
+            bytes.extend([name.len() as u8; 32]);
+            let path = dir.path().join(format!("{name}.gguf"));
+            std::fs::write(&path, &bytes).unwrap();
+            (name, path, bytes)
+        });
+        let sources = files.each_ref().map(|(_, path, _)| path.display().to_string());
+        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None,
+            access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
+        let (id, _) = super::into_store(&store, &request, None).unwrap();
+        let checkpoint = store.checkpoint(&id).unwrap();
+        for (name, _, _) in &files {
+            let own: Vec<_> = (checkpoint.header().assets()).filter(|(c, _, _)| c == name).map(|(_, file, _)| file).collect();
+            assert_eq!(own, [format!("{name}.gguf.json").as_str()]);
+            let record: super::gguf::Meta =
+                serde_json::from_slice(&checkpoint.asset(name, own[0]).unwrap()).unwrap();
+            assert_eq!(record.kv[0].2, *name);
+        }
+        let out = dir.path().join("out");
+        assert_eq!(crate::export::gguf(&checkpoint, &out).unwrap(), ["model.gguf", "vision/vision.gguf"]);
+        assert_eq!(std::fs::read(out.join("model.gguf")).unwrap(), files[0].2);
+        assert_eq!(std::fs::read(out.join("vision/vision.gguf")).unwrap(), files[1].2);
+    }
+
+    fn store(dir: &std::path::Path) -> (crate::store::StoreWriter, crate::store::Store) {
+        let mut writer = crate::store::StoreWriter::open_exclusive(dir).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = writer.store().clone();
+        (writer, store)
+    }
+
+    /// One file, or one folder, is one checkpoint wherever it was imported from, and its header says no path of that computer (tfs-327).
+    #[test]
+    fn a_local_source_is_one_checkpoint_from_any_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = store(&dir.path().join("store"));
+        let import = |source: std::path::PathBuf, converter| {
+            let request = Request { sources: &[source.display().to_string()], converter, source_variant: None, trained_on: None,
+                access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
+            super::into_store(&store, &request, None).unwrap().0
+        };
+        let [alice, bob] = ["alice", "bob"].map(|home| {
+            let home = dir.path().join(home);
+            let at = |path: &str| home.join(path).display().to_string();
+            weights(&home.join("face.safetensors"), &["w"], 7);
+            weights(&home.join("toy/transformer/model.safetensors"), &["w"], 7);
+            for (path, document) in [
+                ("toy/model_index.json", json!({"_class_name":"ToyPipeline", "_name_or_path":at("toy"),
+                    "transformer":["diffusers","Toy"], "tokenizer":["transformers","ToyTokenizer"]})),
+                ("toy/transformer/config.json", json!({"width":2, "_name_or_path":at("toy"),
+                    "text_config":{"_name_or_path":"C:\\toy","depth":3}, "vision_config":{"_name_or_path":"author/eye"}})),
+                ("toy/tokenizer/tokenizer_config.json", json!({"name_or_path":at("toy"), "tokenizer_file":at("toy/tokenizer.json"),
+                    "special_tokens_map_file":"~/toy/special.json", "unk_token":"/", "pattern":"\\p{L}+"})),
+                ("lora/adapter_config.json", json!({"peft_type":"LORA", "r":1, "lora_alpha":2, "base_model_name_or_path":at("models/base")})),
+            ] {
+                std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+                std::fs::write(home.join(path), document.to_string()).unwrap();
+            }
+            factors(&home.join("lora"), &["proj.lora_A.weight", "proj.lora_B.weight"]);
+            [import(home.join("face.safetensors"), Some(AS_IS)), import(home.join("toy"), Some(AS_IS)), import(home.join("lora"), None)]
+        });
+        assert_eq!(alice, bob);
+        let [face, toy, lora] = alice.map(|id| {
+            let bytes = store.read(&id).unwrap();
+            let said = String::from_utf8_lossy(&bytes).into_owned();
+            for place in ["alice", "bob", dir.path().to_str().unwrap()] {
+                assert!(!said.contains(place), "the header says {place}: {said}");
+            }
+            crate::format::Header::from_cbor(&bytes).unwrap()
+        });
+        assert_eq!(face.metadata[super::SOURCE].as_str(), Some("face.safetensors"));
+        assert_eq!(toy.metadata[super::SOURCE].as_str(), Some("transformer/model.safetensors"));
+        // The author's own absolute paths are left out, and nothing else of theirs is.
+        let config = |header: &crate::format::Header, name: &str| serde_json::Value::Object(header.component(name).unwrap().config.clone());
+        assert_eq!(config(&toy, "transformer"), json!({"width":2, "text_config":{"depth":3}, "vision_config":{"_name_or_path":"author/eye"}}));
+        assert_eq!(config(&toy, "tokenizer"), json!({"unk_token":"/", "pattern":"\\p{L}+"}));
+        let adapter = &lora.components()[0].config;
+        assert_eq!((adapter.get("base_model_name_or_path"), &adapter["lora_alpha"]), (None, &json!(2)));
+    }
+
+    /// A header an earlier version wrote, with the path of a file in `source` and `composed`, is published without it, and so is one the
+    /// Hub holds already when it's recorded under another model.
+    #[tokio::test]
+    async fn an_older_header_is_published_without_its_paths() {
+        use crate::format::{Header, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = store(&dir.path().join("store"));
+        let chunk = store.put_bytes(&[7; 4096]).unwrap();
+        let (hub, path) = ("hf://org/base@0123", "/home/alice/My Models/written-00/face.safetensors");
+        let headed = |sources: [&str; 2], face: &str| {
+            let map = |entries: Vec<(&str, Value)>| Value::Map(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
+            let metadata = Metadata::from([
+                ("source".to_owned(), Value::List(sources.map(Value::from).to_vec())),
+                ("composed".to_owned(), map(vec![("base", map(vec![("model", "org/base".into())])), ("components", map(vec![("face", face.into())]))])),
+                // An author's file says what it says.
+                ("safetensors_metadata".to_owned(), map(vec![("face", map(vec![("trained_in", "/workspace/author".into())]))])),
+            ]);
+            Header::new(vec![chunk.clone()], None, vec![], metadata).unwrap()
+        };
+        let old = store.put_bytes(&headed([hub, path], &format!("{hub} {path}")).to_cbor().unwrap()).unwrap();
+        let config = crate::Config { cache_dir: store.root().to_path_buf(), ..crate::Config::from_env() };
+        let endpoint = crate::Endpoint::with_config("local", &config).unwrap();
+        let client = crate::Client::with_store(config, store.clone()).unwrap();
+        let commit = client.publish_checkpoint(&"local/face".parse().unwrap(), &old, "u8").await.unwrap();
+        let held = store.put_tree(&crate::format::Tree::of("u8", old, &Default::default()).unwrap()).unwrap();
+        assert_eq!(endpoint.without_paths(&held).await.unwrap(), commit);
+        assert_eq!(endpoint.without_paths(&commit).await.unwrap(), commit);
+        let published = client.open("local/face", &crate::Open::default()).await.unwrap();
+        let wanted = headed([hub, "face.safetensors"], &format!("{hub} face.safetensors")).to_cbor().unwrap();
+        assert_eq!(store.read(published.id()).unwrap(), wanted);
     }
 
     #[test]

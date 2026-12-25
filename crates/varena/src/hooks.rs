@@ -1,7 +1,7 @@
 //! External reclaim hook registry for `varena::GpuMemoryManager`.
 //!
 //! Every GPU cache or workspace outside `varena`'s direct slabs (cuDNN scratch, cuBLAS workspace,
-//! `cuDeviceGraphMemTrim`, `GraphCache`, shared VAE caches, idle sidecars) registers a
+//! `cuDeviceGraphMemTrim`, captured graphs, shared VAE caches, idle sidecars) registers a
 //! [`ReclaimHook`] so ZERO VRAM is invisible to the 4-rung [`crate::GpuMemoryManager::reclaim`]
 //! ladder.
 //!
@@ -22,7 +22,7 @@ pub enum HookPriority {
     /// scratch / warm caches.
     ZeroCost = 0,
     /// Rung 3 (only after cold weight eviction): e.g. cuDNN scratch, LoRA cache, engine ephemera,
-    /// `GraphCache`, shared VAE caches.
+    /// captured graphs, shared VAE caches.
     WarmCache = 1,
     /// Rung 4 (last resort, after individual pending-fence waits).
     LastResort = 2,

@@ -3,7 +3,7 @@
 //!
 //! **Single VRAM authority (`var-043`):** `varena::GpuMemoryManager` is the sole authority for
 //! VRAM budgets, 2 MiB VMM allocations, `ReclaimHook`s (cuDNN scratch, `cuDeviceGraphMemTrim`,
-//! engine `GraphCache`), and the 4-rung
+//! captured graphs), and the 4-rung
 //! `reclaim()` ladder. This module holds ONLY node-wide multi-GPU model residency metadata
 //! (for `TePlacementRouter`, `Map` replies, and multi-GPU Ulysses gang reservations) and thin
 //! calls straight into `varena::GpuMemoryManager`.
@@ -1118,7 +1118,7 @@ pub(crate) fn reclaim_pending_persistent_vram(gpu_id: i32) -> u64 {
 }
 
 /// Fallible bounded idle reclaim on `gpu_id` for explicit unload/quiesce paths without issuing a
-/// blind `reclaim(usize::MAX)` sweep that smashes cuDNN workspaces and `StepGraph` generations:
+/// blind `reclaim(usize::MAX)` sweep that smashes cuDNN workspaces and captured CUDA graphs:
 /// 1. Runs Rung-1 zero-sync `trim_fast()` (completed `PersistentPool` frees + graph mempool).
 /// 2. If pending `PersistentPool` stream-fenced frees remain (e.g. just-dropped `CudaExecBackend`
 ///    `DeviceBuf` slabs), waits directly on those individual fences off-lock via

@@ -49,6 +49,7 @@ struct Monitor {
     last_ok_ms: AtomicI64,
     started: AtomicBool,
     nvml_available: AtomicBool,
+    after_sample: RwLock<Vec<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for Monitor {
@@ -59,6 +60,7 @@ impl Default for Monitor {
             last_ok_ms: AtomicI64::new(0),
             started: AtomicBool::new(false),
             nvml_available: AtomicBool::new(false),
+            after_sample: RwLock::default(),
         }
     }
 }
@@ -100,6 +102,11 @@ pub fn start_monitor(gpus: &[(u32, String)]) {
     let _ = std::thread::Builder::new()
         .name("nvml-sampler".into())
         .spawn(move || sample_loop(mon));
+}
+
+/// Calls `hook` on the sampler's thread after each pass, for as long as the process runs. It must not block.
+pub fn after_each_sample(hook: impl Fn() + Send + Sync + 'static) {
+    monitor().after_sample.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(hook));
 }
 
 fn sample_loop(mon: &'static Monitor) {
@@ -168,6 +175,9 @@ fn sample_loop(mon: &'static Monitor) {
                     book.by_id.insert(uuid, snap);
                 }
             }
+        }
+        for hook in mon.after_sample.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            hook();
         }
         std::thread::sleep(NVML_SAMPLE_INTERVAL);
     }

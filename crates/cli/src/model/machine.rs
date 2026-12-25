@@ -355,7 +355,7 @@ fn display(ctx: &Context, shown: &Displayed) {
     }
 }
 
-/// A Hub checkpoint recorded as a checkpoint of another model: no machine pulled it and no byte uploaded.
+/// A Hub checkpoint recorded as a checkpoint of another model: no machine pulled it and no weight uploaded.
 fn recorded(ctx: &Context, made: &RecordedCheckpoint, show_next: bool, stream_typed: bool) {
     made.warnings.iter().for_each(|warning| output::warn(warning));
     if ctx.json {
@@ -367,7 +367,7 @@ fn recorded(ctx: &Context, made: &RecordedCheckpoint, show_next: bool, stream_ty
         return;
     }
     Record::new().field("checkpoint", format!("{}@{}", made.model, made.checkpoint)).field("lane", &made.lane)
-        .field("from", &made.from).note("recorded at the Hub: nothing uploaded").print(ctx);
+        .field("from", &made.from).note("recorded at the Hub: no weights uploaded").print(ctx);
     if show_next {
         output::nexts(ctx, &made.next);
     }

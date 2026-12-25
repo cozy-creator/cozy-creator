@@ -17,15 +17,15 @@ use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
-use crate::image_h3::unpatchify_h3_image_rows;
+use crate::image_h3::{build_h3_packed_image_layout, unpatchify_h3_image_rows};
 use crate::pdd::AdalnTableLayout;
-use crate::ref2va::{GaussianRng, StepTimestepPlan, frame_position_grid};
+use crate::ref2va::{GaussianRng, StepTimestepPlan};
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
 use crate::video_vae::encoder::{H3VaeEncoderConfig, encode_h3_vae_condition_f32};
 use crate::video_vae::tiling::normalize_rgb8_frames_to_ncthw;
 use crate::{
-    H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_KEYFRAME_NOISE_AUG, H3_PATCH_SIZE, H3_TEXT_TAG,
-    H3_VIDEO_FLOW_SHIFT, H3_VIDEO_TAG, MinimaxH3Config, MinimaxH3Error, MinimaxH3Model, Result,
+    H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_KEYFRAME_NOISE_AUG, H3_PATCH_SIZE,
+    H3_VIDEO_FLOW_SHIFT, MinimaxH3Config, MinimaxH3Error, MinimaxH3Model, Result,
     patchify_video_latents,
 };
 
@@ -514,28 +514,13 @@ pub fn ph3_upscale_noise_start(start_latent: &[f32], noise: &[f32], first_step: 
 }
 
 pub fn ph3_image_adaln_table_layout() -> Result<AdalnTableLayout> {
-    let (mut timesteps, mut block_keys, mut seen) = (Vec::new(), Vec::new(), Vec::new());
-    let bits_of = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
-    for t in ph3_image_timesteps() {
-        for (ts, tag) in [
-            (t, H3_VIDEO_TAG),
-            (t, H3_TEXT_TAG),
-            (t, H3_AUDIO_TAG),
-            (t.max(PH3_IMAGE_NOISE_AUG), H3_VIDEO_TAG),
-            (1.0f32, H3_AUDIO_TAG),
-        ] {
-            let b = bits_of(ts);
-            let t_row = match timesteps.iter().position(|&x| bits_of(x) == b) {
-                Some(idx) => idx,
-                None => { timesteps.push(ts); timesteps.len() - 1 }
-            };
-            if !seen.contains(&(b, tag)) {
-                seen.push((b, tag));
-                block_keys.push((t_row, tag));
-            }
-        }
-    }
-    Ok(AdalnTableLayout::new(timesteps, block_keys)?)
+    let ts = ph3_image_timesteps();
+    Ok(AdalnTableLayout::from_dual_schedule(
+        &ts,
+        &ts,
+        Some(PH3_IMAGE_NOISE_AUG),
+        Some(1.0_f32),
+    )?)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -572,73 +557,34 @@ pub fn build_ph3_image_packed_layout_with_offsets(
     target_latent_h: u32,
     target_latent_w: u32,
 ) -> Result<PH3ImagePackedLayout> {
-    if text_tags.is_empty() || text_tags.iter().any(|&t| t > H3_AUDIO_TAG) {
-        return Err(MinimaxH3Error::InvalidRequest("invalid p-h3-image text_tags".into()));
-    }
-    if ref_specs.len() > PH3_IMAGE_MAX_PICTURES {
-        return Err(MinimaxH3Error::InvalidRequest("too many p-h3-image references".into()));
-    }
-    let (ph, pw) = (PH3_IMAGE_PATCH_SIZE[1], PH3_IMAGE_PATCH_SIZE[2]);
-    if target_latent_h == 0 || target_latent_w == 0
-        || !target_latent_h.is_multiple_of(ph) || !target_latent_w.is_multiple_of(pw)
-    {
-        return Err(MinimaxH3Error::Geometry("p-h3-image target latent grid must be positive even".into()));
-    }
-    let mut condition_rows = 0usize;
-    for &(rh, rw, _) in ref_specs {
-        if rh == 0 || rw == 0 || !rh.is_multiple_of(ph) || !rw.is_multiple_of(pw) {
-            return Err(MinimaxH3Error::Geometry("p-h3-image reference latent grid must be positive even".into()));
-        }
-        condition_rows += ((rh / ph) * (rw / pw)) as usize;
-    }
-    let texts = text_tags.len();
-    let audio_rows = PH3_IMAGE_DUMMY_AUDIO_ROWS;
-    let target_rows = ((target_latent_h / ph) * (target_latent_w / pw)) as usize;
-    let total_tokens = texts + condition_rows + audio_rows + target_rows;
-    let mut position_ids = vec![[0.0f64; 3]; total_tokens];
-    for (i, slot) in position_ids.iter_mut().enumerate().take(texts) { slot[0] = i as f64; }
-    let (mut cursor, mut time) = (texts, texts as f64);
-    for &(rh, rw, offset) in ref_specs {
-        let grid = match offset {
-            Some((ro, co)) => crate::ref2va::subrect_frame_position_grid(
-                rh, rw, ro, co, target_latent_h, target_latent_w, ph, pw,
-            ),
-            None => frame_position_grid(rh, rw, ph, pw).0,
-        };
-        for &(hv, wv) in &grid { position_ids[cursor] = [time, hv, wv]; cursor += 1; }
-        time += 1.0;
-    }
-    let audio_start = cursor;
-    let video_start = audio_start + audio_rows;
-    let (target_grid, width_grid) = frame_position_grid(target_latent_h, target_latent_w, ph, pw);
-    let w_left = width_grid.first().copied().unwrap_or(0.0);
-    let w_right = width_grid.last().copied().unwrap_or(w_left);
-    for ch in 0..PH3_IMAGE_AUDIO_CHANNELS {
-        let w_coord = if ch == 0 { w_left } else { w_right };
-        let base = audio_start + ch * PH3_IMAGE_AUDIO_LATENTS;
-        for i in 0..PH3_IMAGE_AUDIO_LATENTS { position_ids[base + i] = [time + i as f64, 0.0, w_coord]; }
-    }
-    for (idx, &(hv, wv)) in target_grid.iter().enumerate() {
-        position_ids[video_start + idx] = [time, hv, wv];
-    }
-    let mut token_tags = vec![H3_VIDEO_TAG; total_tokens];
-    token_tags[..texts].copy_from_slice(text_tags);
-    for slot in &mut token_tags[audio_start..video_start] { *slot = H3_AUDIO_TAG; }
-    let mut video_indices = Vec::with_capacity(condition_rows + target_rows);
-    video_indices.extend(texts..audio_start);
-    video_indices.extend(video_start..total_tokens);
+    let core = build_h3_packed_image_layout(
+        "p-h3-image",
+        text_tags,
+        H3_AUDIO_TAG,
+        ref_specs,
+        PH3_IMAGE_MAX_PICTURES,
+        (PH3_IMAGE_PATCH_SIZE[1], PH3_IMAGE_PATCH_SIZE[2]),
+        target_latent_h,
+        target_latent_w,
+        Some((PH3_IMAGE_AUDIO_CHANNELS, PH3_IMAGE_AUDIO_LATENTS)),
+    )?;
+    let audio_start = core.text_len + core.ref_rows;
+    let video_start = audio_start + core.audio_rows;
+    let mut video_indices = Vec::with_capacity(core.ref_rows + core.target_rows);
+    video_indices.extend(core.text_len..audio_start);
+    video_indices.extend(video_start..core.total_tokens);
     Ok(PH3ImagePackedLayout {
-        position_ids,
-        token_tags,
-        text_indices: 0..texts,
-        condition_indices: texts..audio_start,
+        position_ids: core.position_ids,
+        token_tags: core.token_tags,
+        text_indices: 0..core.text_len,
+        condition_indices: core.text_len..audio_start,
         audio_indices: audio_start..video_start,
-        target_video_indices: video_start..total_tokens,
+        target_video_indices: video_start..core.total_tokens,
         video_indices,
-        condition_rows,
-        audio_rows,
-        target_rows,
-        total_tokens,
+        condition_rows: core.ref_rows,
+        audio_rows: core.audio_rows,
+        target_rows: core.target_rows,
+        total_tokens: core.total_tokens,
     })
 }
 

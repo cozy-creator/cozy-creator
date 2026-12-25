@@ -117,35 +117,10 @@ impl GgmlType {
         self.block_size() > 1
     }
 
-    /// Whether this type is instantiated in vendored `mmvq` / `mmq`.
-    #[inline]
-    pub const fn is_mmvq_mmq_weight(self) -> bool {
-        matches!(
-            self,
-            Self::Q4_0
-                | Self::Q4_1
-                | Self::Q5_0
-                | Self::Q5_1
-                | Self::Q8_0
-                | Self::Q4K
-                | Self::Q5K
-                | Self::Q6K
-        )
-    }
-
     /// Whether fused gate/up/GLU MMQ is supported for this weight type (`!fallback`).
     #[inline]
     pub const fn is_mmq_fusion_supported(self) -> bool {
         matches!(self, Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8_0)
-    }
-
-    /// Whether this type is instantiated as a KV cache type in vendored `fattn-vec`.
-    #[inline]
-    pub const fn is_fattn_kv(self) -> bool {
-        matches!(
-            self,
-            Self::F16 | Self::Bf16 | Self::Q8_0 | Self::Q4_0 | Self::F8E4m3
-        )
     }
 
     /// Exact byte size of one contiguous row of `cols` elements.
@@ -211,4 +186,47 @@ pub enum GgmlRopeMode {
     MRope = 8,
     Vision = 24,
     IMRope = 40,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ggml_type_discriminants_and_block_sizes_match_llama_b13235() {
+        assert_eq!(GgmlType::F32.as_raw(), 0);
+        assert_eq!(GgmlType::F16.as_raw(), 1);
+        assert_eq!(GgmlType::Q4_0.as_raw(), 2);
+        assert_eq!(GgmlType::Q4_1.as_raw(), 3);
+        assert_eq!(GgmlType::Q5_0.as_raw(), 6);
+        assert_eq!(GgmlType::Q5_1.as_raw(), 7);
+        assert_eq!(GgmlType::Q8_0.as_raw(), 8);
+        assert_eq!(GgmlType::Q8_1.as_raw(), 9);
+        assert_eq!(GgmlType::Q4K.as_raw(), 12);
+        assert_eq!(GgmlType::Q5K.as_raw(), 13);
+        assert_eq!(GgmlType::Q6K.as_raw(), 14);
+        assert_eq!(GgmlType::I32.as_raw(), 26);
+        assert_eq!(GgmlType::Bf16.as_raw(), 30);
+        assert_eq!(GgmlType::F8E4m3.as_raw(), 43);
+
+        assert_eq!(GgmlType::Q4K.row_bytes(4096).unwrap(), 16 * 144);
+        assert_eq!(GgmlType::Q5K.row_bytes(4096).unwrap(), 16 * 176);
+        assert_eq!(GgmlType::Q6K.row_bytes(4096).unwrap(), 16 * 210);
+        assert_eq!(GgmlType::Q8_0.row_bytes(4096).unwrap(), 128 * 34);
+        assert!(GgmlType::Q4K.row_bytes(300).is_err());
+        assert!(GgmlType::Q4K.row_bytes(0).is_err());
+
+        assert_eq!(GgmlType::padded_k(1), 512);
+        assert_eq!(GgmlType::padded_k(512), 512);
+        assert_eq!(GgmlType::padded_k(513), 1024);
+        assert_eq!(GgmlType::q8_1_row_bytes(512), 16 * 36);
+        assert_eq!(GgmlType::weight_tail_bytes(), 512);
+
+        for raw in [0, 1, 2, 3, 6, 7, 8, 9, 12, 13, 14, 26, 30, 43] {
+            let t = GgmlType::from_raw(raw).expect("known ggml_type");
+            assert_eq!(t.as_raw(), raw);
+        }
+        assert!(GgmlType::from_raw(4).is_none());
+        assert!(GgmlType::from_raw(44).is_none());
+    }
 }
