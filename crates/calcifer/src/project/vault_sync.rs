@@ -893,6 +893,10 @@ async fn sync_project_dir_with_gate(
         .cloned()
         .unwrap_or_default();
 
+    // An earlier `project.db` was put back while a sync ran, which then kept its place in it: that names edits this one lacks.
+    if !snapshot.doc.has(&cursor.synced_heads) {
+        cursor = PeerSyncCursor::default();
+    }
     // The peer's store may have been replaced, or an older copy of it put back, and another computer may have synced to it since:
     // the entry this one stopped at isn't there then.
     let stopped_at = if (1..=remote_latest_seq).contains(&cursor.last_synced_seq) {
@@ -949,6 +953,7 @@ async fn sync_project_dir_with_gate(
         }
     }
 
+    let began = cursor.synced_heads.clone();
     let mut had_local_crdt_changes = cursor.heads_changed(&snapshot.doc);
     let mut renamed = vec![];
     let pre_pull_media_digest = media_inventory_digest(&pre_pull_media);
@@ -1047,6 +1052,7 @@ async fn sync_project_dir_with_gate(
                             &pulled_lock_files,
                             pulled_project_code.as_deref(),
                             pulled_project_key.as_deref(),
+                            &began,
                             &merge_cursor,
                             follow,
                         )?;
@@ -1215,7 +1221,7 @@ async fn sync_project_dir_with_gate(
         let expected_id = wire_env.envelope_id.clone();
         let ans = if rotating {
             let rotation = v1::VaultRotation {
-                expected_seq: remote_latest_seq,
+                last_entry: stopped_at,
                 keybag: String::from_utf8(keybag.clone()).map_err(|_| {
                     Error::validation("vault_keybag_invalid", "Invalid portable keybag.")
                 })?,
@@ -1253,6 +1259,8 @@ async fn sync_project_dir_with_gate(
         }
     }
 
+    #[cfg(test)]
+    tests::checkpoint(view_dir, tests::Step::Place).await;
     // 8. Refresh remote usage and atomically merge this peer's sync cursor into `project.db`.
     let final_list = client
         .list_vaults()

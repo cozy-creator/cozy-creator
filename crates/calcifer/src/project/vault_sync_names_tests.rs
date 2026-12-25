@@ -615,7 +615,7 @@ async fn a_merge_and_the_walk_change_names_as_one() {
     let theirs = db::read_sync_snapshot(&f.a.join(db::DB)).unwrap().doc.doc.save();
     project.merged(|follow| {
         let cursor = Default::default();
-        db::apply_synced_merge(&b.join(db::DB), &[theirs], &[], &BTreeMap::new(), None, None, &cursor, &mut |moved, commit| {
+        db::apply_synced_merge(&b.join(db::DB), &[theirs], &[], &BTreeMap::new(), None, None, &[], &cursor, &mut |moved, commit| {
             follow(moved, Box::new(|| {
                 look("before it commits");
                 commit()?;

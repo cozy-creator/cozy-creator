@@ -22,6 +22,8 @@ pub(crate) enum Step {
     Held,
     Listed,
     Merge,
+    /// Before the sync keeps its place in `project.db`.
+    Place,
 }
 
 #[derive(Default)]
@@ -647,6 +649,77 @@ async fn a_copy_replaced_while_it_is_read_gets_every_computers_edits() {
         });
         assert_eq!(stopped.unwrap_err().code, "vault_copy_replaced", "{long} {unsent}");
         assert!(f.sync(&f.a).await.replaced, "{long} {unsent}");
+        names::settled(&f, &[&f.b, &f.a]).await;
+        f.verify_edits().await;
+    }
+}
+
+/// The copy is put back and has as many entries again by the time new keys reach it, the last one another computer's: the rotation replaces
+/// only the log it read, and that computer's edit stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_names_the_last_entry_it_replaces() {
+    let f = Fixture::new().await;
+    f.replicas().await;
+    add_box(&f.a, "two", "A");
+    f.sync(&f.a).await;
+    let next = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
+    let (keys, keybag) = (Arc::new(SyncKeys::derive(&next.secret).unwrap()), next.keybag.to_bytes().unwrap());
+    let rotate = || sync_project_dir(&f.a, keys.clone(), &keybag, "nas", &f.client);
+    let running = pause(&f.a, Step::Merge);
+    let (rotated, ()) = tokio::join!(rotate(), async {
+        running.arrived.notified().await;
+        put_back(&f, 1);
+        add_box(&f.b, "three", "B");
+        assert_eq!(f.sync(&f.b).await.remote_latest_seq, 2);
+        running.resume.notify_one();
+    });
+    assert_eq!(rotated.unwrap_err().code, "vault_rotation_conflict");
+    assert_eq!(rotate().await.unwrap_err().code, "vault_rotation_pending");
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    assert_eq!(box_prompts(&c), box_prompts(&f.b));
+}
+
+/// This computer's own `project.db` is replaced by an earlier one while a sync runs, before it merges or before it keeps its place. The next
+/// syncs bring back all that the copy has, and until then new keys replace nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_put_back_while_a_sync_runs_gets_its_edits_again() {
+    // Whether the earlier one is from before the last sync too, and whether that sync has something to read.
+    for (older, read, step) in [(false, false, Step::Merge), (true, false, Step::Merge), (true, true, Step::Merge), (false, true, Step::Place), (true, true, Step::Place)] {
+        let case = format!("{older} {read} {}", step == Step::Place);
+        let f = Fixture::new().await;
+        f.replicas().await;
+        let (at, earlier) = (f.a.join(db::DB), f.home.path().join("earlier.db"));
+        db::open(&at).unwrap().execute("VACUUM INTO ?1", [earlier.to_str().unwrap()]).unwrap();
+        add_box(&f.a, "two", "A");
+        if older {
+            f.sync(&f.a).await;
+            f.sync(&f.b).await;
+        }
+        if read {
+            add_box(&f.b, "three", "B");
+            f.sync(&f.b).await;
+        }
+        let running = pause(&f.a, step);
+        let keybag = f.created.keybag.to_bytes().unwrap();
+        let (synced, ()) = tokio::join!(sync_project_dir(&f.a, f.keys(), &keybag, "nas", &f.client), async {
+            running.arrived.notified().await;
+            for end in ["", "-wal", "-shm"] {
+                let _ = fs::remove_file(f.a.join(format!("{}{end}", db::DB)));
+            }
+            fs::copy(&earlier, &at).unwrap();
+            running.resume.notify_one();
+        });
+        let merged_into = older && read && step == Step::Merge;
+        assert_eq!(synced.err().map(|e| e.code.clone()), merged_into.then(|| "vault_project_replaced".into()), "{case}");
+        let next = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
+        let keys = Arc::new(SyncKeys::derive(&next.secret).unwrap());
+        let rotated = sync_project_dir(&f.a, keys, &next.keybag.to_bytes().unwrap(), "nas", &f.client).await;
+        assert_eq!(rotated.unwrap_err().code, "vault_rotation_pending", "{case}");
+        if !read {
+            f.sync(&f.b).await;
+            add_box(&f.b, "three", "B");
+        }
         names::settled(&f, &[&f.b, &f.a]).await;
         f.verify_edits().await;
     }
