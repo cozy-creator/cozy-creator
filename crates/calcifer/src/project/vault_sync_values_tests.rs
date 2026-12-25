@@ -117,10 +117,8 @@ async fn a_choice_that_an_earlier_build_changes_too() {
     }
 }
 
-/// What a tool marks as prose merges by character, a built-in's or an installed package's; its other words are one of the two.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_words_that_a_tool_marks() {
-    let f = Fixture::new().await;
+/// A store with `acme/tale`, whose tool `tell` marks `story` as prose, and not `voice`.
+fn tale(f: &Fixture) -> Arc<crate::packages_store::PackagesStore> {
     let packages = Arc::new(crate::packages_store::PackagesStore::new(f.home.path().join("packages")));
     let words = |name: &str, extra: Value| json!({"name": name, "type": "str", "wire": "optional", "default": "", "extra": extra});
     packages.install(crate::packages_store::InstallInput {
@@ -141,15 +139,26 @@ async fn the_words_that_a_tool_marks() {
         signature: None,
         origin: Some("local".into()),
     }).unwrap();
-    let rows = [("qwen3.5/write", "system", true), ("acme/tale/tell", "story", true), ("acme/tale/tell", "voice", false)];
-    let write = |dir: &FsPath, words: &str| {
-        let folder = folder::Folder::at(dir);
-        folder.knows(&packages);
-        folder.act(|| folder.edit(|written| rows.iter().try_for_each(|(tool, field, _)| {
-            let fields = serde_json::Map::from_iter([((*field).to_owned(), json!(words))]);
-            if written.get(field).is_some() { written.set(field, &fields).map(drop) } else { written.added(field, tool, &fields).map(drop) }
-        }))).unwrap();
-    };
+    packages
+}
+
+/// Field `field` of the box of that name says `words`, written where `packages` are installed, or none are.
+fn tell(dir: &FsPath, packages: Option<&Arc<crate::packages_store::PackagesStore>>, tool: &str, field: &str, words: &str) {
+    let folder = folder::Folder::at(dir);
+    if let Some(packages) = packages { folder.knows(packages); }
+    let fields = serde_json::Map::from_iter([(field.to_owned(), json!(words))]);
+    folder.act(|| folder.edit(|written| if written.get(field).is_some() { written.set(field, &fields).map(drop) } else { written.added(field, tool, &fields).map(drop) })).unwrap();
+}
+
+const TELL: &str = "acme/tale/tell";
+
+/// What a tool marks as prose merges by character, a built-in's or an installed package's; its other words are one of the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_words_that_a_tool_marks() {
+    let f = Fixture::new().await;
+    let packages = tale(&f);
+    let rows = [("qwen3.5/write", "system", true), (TELL, "story", true), (TELL, "voice", false)];
+    let write = |dir: &FsPath, words: &str| rows.iter().for_each(|(tool, field, _)| tell(dir, Some(&packages), tool, field, words));
     write(&f.a, "say it in French");
     f.replicas().await;
     write(&f.a, "say it all in French");
@@ -160,4 +169,41 @@ async fn the_words_that_a_tool_marks() {
         assert_eq!(a, b, "{name}");
         assert!(if prose { a == "say it all in French, briefly" } else { a == "say it all in French" || a == "say it in French, briefly" }, "{name}: {a}");
     }
+}
+
+/// One of the computers that change a marked field doesn't know its tool, or didn't when the words were first written: they merge, or one of the
+/// two stands and a warning names the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn marked_words_where_the_tool_is_not_known() {
+    for (first, then, merges) in [(true, false, true), (false, true, false), (false, false, false)] {
+        let f = Fixture::new().await;
+        let packages = tale(&f);
+        tell(&f.a, first.then_some(&packages), TELL, "story", "say it in French");
+        f.replicas().await;
+        tell(&f.a, (first || then).then_some(&packages), TELL, "story", "say it all in French");
+        tell(&f.b, then.then_some(&packages), TELL, "story", "say it in French, briefly");
+        for dir in [&f.a, &f.b, &f.a] { f.sync(dir).await; }
+        let [a, b] = [&f.a, &f.b].map(|dir| field(dir, "story", "story"));
+        assert_eq!(a, b);
+        let told = names::opened(&f.a).conflicts.iter().any(|told| told.starts_with("More than one computer set `story`"));
+        let one = a == "say it all in French" || a == "say it in French, briefly";
+        assert!(if merges { a == "say it all in French, briefly" && !told } else { one && told }, "known first {first}, then {then}: {a}, told {told}");
+    }
+}
+
+/// A sync that renames a mention, which knows no packages, takes nothing from what another computer writes in the same words meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_renames_a_mention_in_marked_words() {
+    let f = Fixture::new().await;
+    let packages = tale(&f);
+    f.replicas().await;
+    names::put_box(&f.a, names::hero(names::A), "hero", "a hero");
+    names::put_box(&f.b, names::hero(names::B), "hero", "a hero");
+    tell(&f.b, Some(&packages), TELL, "story", "<hero> walks");
+    names::at_once(&f, &[&f.a, &f.b], Step::Listed).await;
+    f.sync(&f.a).await;
+    tell(&f.b, Some(&packages), TELL, "story", "<hero> walks home in the rain");
+    f.sync(&f.b).await;
+    names::settled(&f, &[&f.a, &f.b]).await;
+    assert_eq!([&f.a, &f.b].map(|dir| field(dir, "story", "story")), [json!("<hero_2> walks home in the rain"), json!("<hero_2> walks home in the rain")]);
 }

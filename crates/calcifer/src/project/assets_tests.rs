@@ -601,7 +601,10 @@ fn typed_words_follow_their_row() {
     typed(json!([row("a fox"), row("new"), row("it rains"), row("the end")]), json!([row("a fox"), row("new"), row("it rains hard"), row("the end")]));
     typed(json!([row("it rains"), row("the end")]), json!([row("it rains hard"), row("the end")]));
     typed(json!([row("new"), row("a fox"), row("it rains"), row("the end")]), json!([row("new"), row("a fox"), row("it rains hard"), row("the end")]));
-    typed(json!([row("a fox"), row("the end")]), Value::Null);
+    // Automerge's `parents` panics in a debug build for an item with none left after it.
+    for left in [json!([row("a fox"), row("the end")]), json!([row("a fox")]), json!([])] {
+        typed(left, Value::Null);
+    }
 }
 
 

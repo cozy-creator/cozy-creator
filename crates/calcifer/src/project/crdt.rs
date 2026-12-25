@@ -1455,7 +1455,7 @@ fn put_record(doc: &mut AutoCommit, namespace: &str, records: &ObjId, id: &str, 
 pub(super) struct Prose<'a> {
     tool: Option<&'a str>,
     packages: Option<&'a PackagesStore>,
-    marked: OnceCell<BTreeSet<String>>,
+    marked: OnceCell<Option<BTreeSet<String>>>,
 }
 
 impl<'a> Prose<'a> {
@@ -1465,18 +1465,29 @@ impl<'a> Prose<'a> {
 
     /// Whether `key` of a box's fields, at any depth, holds prose: Cozy's own words, and what the box's tool marks `prose`.
     pub(super) fn has(&self, key: &str) -> bool {
+        OWN_PROSE.contains(&key) || self.marked().is_some_and(|marked| marked.contains(key))
+    }
+
+    /// Whether words that are text stay text: prose does, and so does what nothing here can tell, as another computer that has the tool may be
+    /// typing in it. A sync writes names knowing the built-ins alone.
+    fn keeps(&self, key: &str) -> bool {
+        self.has(key) || self.tool.is_some() && self.marked().is_none() && !api::calcifer::tool::PLATFORM.contains(&key)
+    }
+
+    /// What the box's tool marks; None: it's not a tool known here.
+    fn marked(&self) -> Option<&BTreeSet<String>> {
         fn marked(fields: &[ToolField], found: &mut BTreeSet<String>) {
             for field in fields {
                 if is_prose(field) { found.insert(field.field.clone()); }
                 marked(&field.members, found);
             }
         }
-        OWN_PROSE.contains(&key) || self.marked.get_or_init(|| {
-            let tool = self.tool.and_then(|tool| self.packages.and_then(|packages| packages.tool_of(tool)).or_else(|| builtins::tool_of(tool)));
+        self.marked.get_or_init(|| {
+            let tool = self.tool.and_then(|tool| self.packages.and_then(|packages| packages.tool_of(tool)).or_else(|| builtins::tool_of(tool)))?;
             let mut found = BTreeSet::new();
-            tool.inspect(|tool| marked(&tool.fields, &mut found));
-            found
-        }).contains(key)
+            marked(&tool.fields, &mut found);
+            Some(found)
+        }).as_ref()
     }
 }
 
@@ -1490,6 +1501,7 @@ pub(super) fn is_prose(field: &ToolField) -> bool {
 
 /// A box's field, or what's in it: prose, at any depth, is Automerge text, each change to it the one splice that makes it, and every other
 /// value is put whole; the maps and lists holding them stay the same objects, so what's typed in one row merges with what's typed in another.
+/// What a tool marks stays the kind it is, whoever writes: a splice in a text that another computer replaces is lost, and nothing says so.
 fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Value>, after: &Value, insert: bool, prose: &Prose) -> Result<(), Error> {
     let found = if insert { None } else { doc.get(parent, prop.clone()).map_err(invalid)? };
     let made = |doc: &mut AutoCommit, kind: ObjType| -> Result<ObjId, Error> {
@@ -1500,7 +1512,11 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
         .map_err(invalid)
     };
     match after {
-        Value::String(words) if matches!(&prop, Prop::Map(key) if OWN_PROSE.contains(&key.as_str()) || before != Some(after) && prose.has(key)) => {
+        Value::String(words) if matches!(&prop, Prop::Map(key) if OWN_PROSE.contains(&key.as_str()) || before != Some(after) && match &found {
+            Some((AmValue::Object(ObjType::Text), _)) => prose.keeps(key),
+            Some(_) => false,
+            None => prose.has(key),
+        }) => {
             let Some((AmValue::Object(ObjType::Text), text)) = found else {
                 let text = made(doc, ObjType::Text)?;
                 return doc.splice_text(&text, 0, 0, words).map_err(invalid);
@@ -1647,17 +1663,20 @@ fn node_at(doc: &AutoCommit, id: &str, steps: &[String]) -> Option<(AmValue<'sta
 /// Where the words at `steps` of box `id` in `then` are in `now`, by the row or map that holds them. None: it's gone. Outside a list a name
 /// is all there is to go by.
 fn place_now(now: &AutoCommit, then: &AutoCommit, id: &str, steps: &[String]) -> Option<Vec<String>> {
-    let (leaf, held) = steps.split_last()?;
+    let (_, held) = steps.split_last()?;
+    let mut place = steps.to_vec();
     if !held.iter().any(|step| step.parse::<usize>().is_ok()) {
-        return Some(steps.to_vec());
+        return Some(place);
     }
-    let mut place = vec![leaf.clone()];
-    for parent in now.parents(node_at(then, id, held)?.1).ok()? {
-        if !parent.visible { return None; }
-        place.push(match parent.prop { Prop::Map(key) => key, Prop::Seq(index) => index.to_string() });
+    for at in 0..held.len() {
+        let was = node_at(then, id, &steps[..=at])?.1;
+        match node_at(now, id, &place[..at])? {
+            (AmValue::Object(ObjType::List), list) => place[at] = now.list_range(&list, ..).find(|item| item.id() == was)?.index.to_string(),
+            _ if node_at(now, id, &place[..=at])?.1 == was => {}
+            _ => return None,
+        }
     }
-    place.reverse();
-    Some(place.split_off(3))
+    Some(place)
 }
 
 /// What the words at `steps` of box `id` say, text or a plain value; nothing is "".
