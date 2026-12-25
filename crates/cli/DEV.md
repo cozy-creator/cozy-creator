@@ -30,7 +30,8 @@ then runs every 16th replay of a region's CUDA graph against its call as written
 With `dev = true`, each rental this computer orders runs the open RC's newest CI builds: the Runtime (with its
 kernels), TensorFS and the `cozy` a machine runs. Each push to `rc/<x.y.z>` in cozy-runtime and cozy-creator puts them
 on that repository's rolling prerelease `rc-<x.y.z>` (`rc-dev.yaml`, a few minutes after the push). Calcifer moves a
-rental to them once it is ready, before its first run, and again as the RC moves, only while it has no work. The open
+rental to them once it is ready, before its first run, and again as the RC moves, only while it has no work.
+The rental fetches and checks the build itself; one whose cozy can't yet gets it from this computer. The open
 RC is the minor after this cozy's release, or an RC build's own (`0.26.0-dev+g1a2b3c4d`: 0.26.0).
 
 - `cozy machine show <m>` (and the panel) says `rc 0.29.0 current|behind|held|none: …`; a run on dev builds says
