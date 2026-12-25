@@ -4,7 +4,6 @@
 //! so local work executes in the same persistent Rust process as Calcifer while remote/rental
 //! machines continue speaking pinned-TLS HTTP/2.
 use std::{
-    collections::HashSet,
     io::{self, Read as _},
     net::IpAddr,
     path::{Path, PathBuf},
@@ -104,8 +103,6 @@ pub type InProcessStream<T> = Pin<Box<dyn Stream<Item = Result<T, InProcessError
 struct LiveHost {
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
-    /// The projects this engine has seen open: the runs one before it left preparing there are taken up once.
-    projects: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -765,7 +762,7 @@ impl InProcessHost {
         };
 
         let (tasks, webrtc) = boot_guard.take();
-        let live = Arc::new(LiveHost { identity, runs, projects: Mutex::default() });
+        let live = Arc::new(LiveHost { identity, runs });
         let host = Arc::new(Self {
             live: Mutex::new(Some(live)),
             actor_public_key,
@@ -1191,7 +1188,7 @@ impl InProcessMachine {
         let identity_uri = format!("in-process://{}", identity.authority.worker_id);
         Self {
             identity_uri,
-            target: MachineRef::Owned(Arc::new(LiveHost { identity, runs, projects: Mutex::default() })),
+            target: MachineRef::Owned(Arc::new(LiveHost { identity, runs })),
             actor: VerifiedActor { public_key: actor_public_key, owner: true, owns_machine: true },
             private: None,
         }
@@ -1236,39 +1233,14 @@ impl InProcessMachine {
             )
             .into());
         }
-        let checked = descriptor.clone();
-        let token = token.clone();
+        let (runs, project, token) = (live.runs.clone(), descriptor.clone(), token.clone());
         let actor = actor_id(self.actor);
-        let fresh = tokio::task::spawn_blocking(move || {
-            crate::private_io::admit(&checked, &token, &actor)
+        let vault_scope = crate::sealed_vault::current_scope();
+        tokio::task::spawn_blocking(move || {
+            crate::sealed_vault::within_optional_scope(vault_scope, || crate::runs::open_private(&runs, &project, &token, &actor))
         })
         .await
-        .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
-        .map_err(|_| Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"))?;
-        // A project an earlier engine in this process opened is not fresh, and is new to this one.
-        let first = live.projects.lock().unwrap_or_else(|e| e.into_inner()).insert(descriptor.project_id.clone());
-        if fresh || first {
-            let runs = live.runs.clone();
-            let scope = descriptor.clone();
-            let vault_scope = crate::sealed_vault::current_scope();
-            tokio::task::spawn_blocking(move || {
-                crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
-                    crate::private_io::within(Some(scope.clone()), || {
-                        runs.service.engine.reconcile()?;
-                        if let Some(pool) = runs.service.pool() {
-                            let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
-                                &runs.service.engine,
-                                vault_scope.as_deref(),
-                            );
-                        }
-                        crate::runs::resume_private(&runs, &scope.project_id)
-                    })
-                })
-            })
-            .await
-            .map_err(|_| Error::internal("private_storage_stopped", "private workspace recovery stopped"))?
-            .map_err(|_| Error::conflict("private_storage_recovery", "private execution recovery requires the unlocked project"))?;
-        }
+        .map_err(|_| Error::internal("private_storage_stopped", "opening the private workspace stopped"))??;
         Ok(Some(descriptor.clone()))
     }
 

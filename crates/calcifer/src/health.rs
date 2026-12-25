@@ -4,7 +4,7 @@ use std::{fs::OpenOptions, sync::Mutex};
 use platform::{durable, paths::Home};
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
-pub(crate) enum HealthEvent { Started, Stopping, Stopped, StartRefused, Panicked, MountUnread }
+pub(crate) enum HealthEvent { Started, Stopping, Stopped, StartRefused, MountUnread }
 
 static DIAGNOSTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -54,7 +54,6 @@ pub(crate) fn install(home: &Home, diagnostics: bool, engine_logs: Option<&std::
             .ok()
     });
     tracing_subscriber::registry().with(layer).with(warnings).with(engine).try_init().map_err(|_| failed())?;
-    std::panic::set_hook(Box::new(|_| service_health(HealthEvent::Panicked)));
     Ok(())
 }
 
@@ -76,7 +75,6 @@ pub(crate) fn service_health(event: HealthEvent) {
         HealthEvent::Stopping => "stopping",
         HealthEvent::Stopped => "stopped",
         HealthEvent::StartRefused => "start_refused",
-        HealthEvent::Panicked => "panicked",
         // An encrypted project's mount state could not be read; its session was kept as mounted.
         HealthEvent::MountUnread => "mount_unread",
     };
@@ -86,4 +84,10 @@ pub(crate) fn service_health(event: HealthEvent) {
 /// A stop past its deadline: the step it was still on, as Calcifer exits anyway.
 pub(crate) fn stop_late(step: &'static str) {
     tracing::info!(target: "cozy.service_health", event = "stop_late", step, pid = std::process::id(), version = env!("CARGO_PKG_VERSION"));
+}
+
+/// A panic's place in the source. Its message may hold a project's data, so it goes nowhere.
+pub(crate) fn panicked(panic: &std::panic::PanicHookInfo<'_>) {
+    let at = panic.location().map(ToString::to_string).unwrap_or_default();
+    tracing::info!(target: "cozy.service_health", event = "panicked", at, pid = std::process::id(), version = env!("CARGO_PKG_VERSION"));
 }

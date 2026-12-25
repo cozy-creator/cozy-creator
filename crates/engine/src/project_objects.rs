@@ -15,8 +15,26 @@ use tensorfs::format::ObjectRef;
 
 use crate::journal::{ArtifactLeaseRow, HeldMemo};
 
-fn failed(error: rusqlite::Error) -> io::Error {
-    crate::journal::said_of("object bookkeeping", &crate::journal::db_error(error))
+/// A database error of a project's records.
+pub(crate) fn failed(error: rusqlite::Error) -> io::Error {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    match error.sqlite_error_code() {
+        Some(DatabaseBusy | DatabaseLocked) => io::Error::other(Held),
+        _ => crate::journal::said_of("the project's records", &crate::journal::db_error(error)),
+    }
+}
+
+/// Another program is writing to a project's records.
+#[derive(Debug)]
+struct Held;
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This project's .vault-machine/objects.sqlite3 is open in another program. Close it there, and the project's runs go on.")
+    }
+}
+impl std::error::Error for Held {}
+pub(crate) fn held_open(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Held>())
 }
 
 fn now_ms() -> i64 {
@@ -26,8 +44,8 @@ fn now_ms() -> i64 {
 }
 
 /// A project's own database, `objects.sqlite3` in its machine area: the object bookkeeping and the payloads its runs' rows in the
-/// machine journal name (`private_journal`). Its verified scope keeps the one connection (`private_io::records`), which locks the
-/// file for itself: WAL then needs no shared memory, which an encrypted view may not map.
+/// machine journal name (`private_journal`). Its verified scope keeps this machine's one connection (`private_io::records`). Other
+/// programs may read the file at any time, and write to it while the project has no unfinished run here (`keep`).
 pub(crate) struct Records {
     /// None once its scope closed.
     connection: Mutex<Option<Connection>>,
@@ -42,7 +60,7 @@ impl Records {
         let durable = Durable::on_disk(path);
         connection
             .execute_batch(
-                "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;
+                "PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS payloads(sequence INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,context TEXT NOT NULL,body BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS payloads_context ON payloads(context);
         CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,client_sealed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(actor,sha256));
@@ -60,6 +78,8 @@ impl Records {
         connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(failed)?;
         ensure_objects_client_sealed_column(&connection)?;
         crate::private_journal::adopt_files(&mut connection, area)?;
+        // From here on a write is one try: the machine's own journal is locked meanwhile, and all its runs wait for that.
+        connection.busy_timeout(std::time::Duration::ZERO).map_err(failed)?;
         Ok(Self { connection: Mutex::new(Some(connection)), durable })
     }
 
@@ -71,6 +91,17 @@ impl Records {
         let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
         let most = if full { pages } else { 1 << 30 };
         let _: i64 = connection.query_row(&format!("PRAGMA max_page_count={most}"), [], |row| row.get(0)).unwrap();
+    }
+
+    /// The project has an unfinished run: no other program writes here until it has none (`let_go`), so none can come between a run
+    /// and its records. Refused as held if one does now.
+    pub(crate) fn keep(&self) -> io::Result<()> {
+        self.connection.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(Ok(()), sealed::keep).map_err(failed)
+    }
+    pub(crate) fn let_go(&self) {
+        if let Some(Err(error)) = self.connection.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(sealed::let_go) {
+            tracing::warn!("other programs still can't write to a project's records: {error}");
+        }
     }
 
     /// After the work in hand: everything on disk and the file let go, so its folder can be unmounted, copied or moved.

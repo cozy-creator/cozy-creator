@@ -303,13 +303,29 @@ pub(crate) fn records(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Record
 
 /// `register`, with the project's records open once it returns, here where no lock of the machine's journal is held: an earlier
 /// build's files move into them now (`private_journal::adopt_files`). If they can't be opened, the run that needs them says why.
-pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str) -> io::Result<bool> {
+///
+/// If it has runs here that are `unfinished`, no other program writes to its records before they go on (`Records::keep`). While one
+/// does the project isn't open, and the next request opens it.
+pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str, unfinished: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
     let fresh = register(descriptor, token, actor)?;
-    let scope = VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
-    if let Some(Err(error)) = scope.map(|scope| scope.records()) {
+    let Some(scope) = VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned() else { return Ok(fresh) };
+    let keep = |records: Arc<Records>| if fresh && unfinished()? { records.keep() } else { Ok(()) };
+    if let Err(error) = scope.records().and_then(keep) {
+        if fresh && crate::project_objects::held_open(&error) {
+            VERIFIED.lock().unwrap().remove(&descriptor.project_id);
+            return Err(error);
+        }
         tracing::warn!("a project's records couldn't be opened: {error}");
     }
     Ok(fresh)
+}
+
+/// The project has no unfinished run here any more (`Journal::rested`).
+pub(crate) fn let_go(project_id: &str) {
+    let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
+    if let Some(records) = scope.and_then(|scope| scope.records.lock().unwrap().clone()) {
+        records.let_go();
+    }
 }
 
 pub(crate) fn retain(

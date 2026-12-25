@@ -543,7 +543,8 @@ impl Runs {
     pub(crate) fn settled(&self, record: &Execution) {
         let made = self.service.engine.private_storage(&record.id).map_err(problem)
             .and_then(|scope| crate::private_io::within(scope, || self.terminal(record)));
-        if let Err(error) = made {
+        // Another program has the project's file open: the run's reader says so.
+        if let Some(error) = made.err().filter(|error| error.code != "file_held") {
             crate::private_io::warning(&self.service.engine, &record.id,
                 format_args!("outcome is not made yet: {}: {}", error.code, error.message));
         }
@@ -1403,6 +1404,9 @@ fn problem(error: io::Error) -> Error {
             "scope": locked.scope,
         }));
         return err;
+    }
+    if crate::project_objects::held_open(&error) {
+        return crate::objects::Refused::from(error).into();
     }
     match error.kind() {
         io::ErrorKind::NotFound => Error::not_found("not_found", error.to_string()),
