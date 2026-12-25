@@ -4,6 +4,7 @@ use std::{sync::Arc, time::Duration};
 use api::machine as v1;
 use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::{Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
 use crate::{api::Api, store::{RunFilter, RunJournal as _}};
@@ -619,6 +620,16 @@ async fn decided(project: &Project, take: &str) -> Option<folder::Pending> {
     tokio::time::timeout(Duration::from_secs(60), decided).await.expect("the take was neither sent nor dropped")
 }
 
+/// Waits until `take` had its turn: those of one turn are sent together, so one that comes with it would wait for its rewrite too.
+async fn had_its_turn(project: &Project, take: &str) {
+    let turn = async {
+        while !project.walker.lock().unwrap().graph.job(take).is_some_and(|job| job.state == super::walker::State::Going) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), turn).await.expect("the take has no turn")
+}
+
 async fn sent(project: &Project, take: &str) -> folder::Pending {
     decided(project, take).await.expect("the take wasn't sent")
 }
@@ -646,26 +657,31 @@ async fn sent_rewritten(api: &Arc<Api>, project: &Project, take: &str) -> folder
     sent(project, take).await
 }
 
-/// Its run fails on its machine, and that reaches its box: the run's number.
-async fn fails(api: &Arc<Api>, project: &Project, take: &str) -> u64 {
+/// Its run ends on its machine, and that reaches its box: the run's number.
+async fn ends(api: &Arc<Api>, project: &Project, take: &str, outcome: v1::Outcome) -> u64 {
     let store = api.projects.store(api, &project.id).await.unwrap();
     let run = store.run_by_number(sent(project, take).await.run).unwrap().unwrap();
     let (id, machine) = (run.id.as_str(), run.machine.as_deref().unwrap());
     assert!(store.mark_sent(id, machine).unwrap());
     store.accept(id, machine, &v1::RunState { id: id.to_owned(), number: run.number, state: "running".into(), ..Default::default() }).unwrap();
-    api.calcifer.publish(&run.id, store.settle(id, &v1::Outcome { status: "failed".into(), ..Default::default() }, 1).unwrap());
+    api.calcifer.publish(&run.id, store.settle(id, &outcome, 1).unwrap());
     let ended = async {
         while project.folder.walk_now().unwrap().pending.contains_key(take) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(60), ended).await.expect("the failed run is still going");
+    tokio::time::timeout(Duration::from_secs(60), ended).await.expect("the ended run is still going");
     run.number
 }
 
-fn lands(api: &Arc<Api>, project: &Arc<Project>, root: &std::path::Path, take: &str) {
-    let run = super::Run { result: Some(json!({})), output: vec![landing(root, take)], ..super::audit_tests::sample_run(super::RunStatus::Completed, None) };
-    super::Walk::new(api, project).land(take, &run).unwrap();
+async fn fails(api: &Arc<Api>, project: &Project, take: &str) -> u64 {
+    ends(api, project, take, v1::Outcome { status: "failed".into(), ..Default::default() }).await
+}
+
+async fn lands(api: &Arc<Api>, project: &Project, take: &str) {
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(take)));
+    let video = v1::Product { output: "video".into(), rev: 1, length: 42, digest, media_type: "video/mp4".into(), ..Default::default() };
+    ends(api, project, take, v1::Outcome { status: "succeeded".into(), outputs: vec![video], ..Default::default() }).await;
 }
 
 /// Takes are numbered in the order asked, whichever is sent and lands first. A canceled one's number is no other's, also in a later render
@@ -678,6 +694,9 @@ fn takes_are_numbered_in_the_order_asked() {
         applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
         // Two wait for a rewrite nobody makes. The third skips it.
         let waiting = asked(&api, &project, json!({"seeds": [101, 102]})).await.unwrap().takes;
+        for take in &waiting {
+            had_its_turn(&project, take).await;
+        }
         let ahead = asked(&api, &project, json!({"seeds": [103], "no_enhance": true})).await.unwrap().takes.remove(0);
         let pending = sent(&project, &ahead).await;
         assert_eq!((pending.version.number, pending.version.seed), (3, Some(103)));
@@ -688,14 +707,14 @@ fn takes_are_numbered_in_the_order_asked() {
         said.sort_by_key(|(_, number)| *number);
         assert_eq!((said, row.last_number), (vec![(waiting[0].as_str(), Some(1)), (waiting[1].as_str(), Some(2)), (ahead.as_str(), Some(3))], 3));
 
-        lands(&api, &project, root.path(), &ahead);
+        lands(&api, &project, &ahead).await;
         super::stop_jobs(&api, &project, &|name, _| name == "shot", &|_| "canceled".into()).unwrap();
         for take in &waiting {
             assert!(decided(&project, take).await.is_none());
         }
         let next = asked(&api, &project, json!({"seeds": [104], "no_enhance": true})).await.unwrap().takes.remove(0);
         sent(&project, &next).await;
-        lands(&api, &project, root.path(), &next);
+        lands(&api, &project, &next).await;
         let lock = project.folder.lock().unwrap();
         let listed: Vec<_> = lock.asset("shot").unwrap().versions.iter().map(|version| (version.number, version.seed)).collect();
         assert_eq!(listed, [(3, Some(103)), (4, Some(104))]);
@@ -715,7 +734,7 @@ fn a_box_renders_with_its_own_seed_after_another() {
             let other = asked(&api, &project, json!({"seeds": [101]})).await.unwrap().takes.remove(0);
             sent(&project, &other).await;
             if landed {
-                lands(&api, &project, root.path(), &other);
+                lands(&api, &project, &other).await;
             }
             let own = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
             let run = sent(&project, &own).await.run;
@@ -723,9 +742,9 @@ fn a_box_renders_with_its_own_seed_after_another() {
             let payload: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
             assert_eq!(payload["seed"], json!(5), "landed: {landed}");
             if !landed {
-                lands(&api, &project, root.path(), &other);
+                lands(&api, &project, &other).await;
             }
-            lands(&api, &project, root.path(), &own);
+            lands(&api, &project, &own).await;
             for made in [json!({}), json!({"seeds": [5]}), json!({"seeds": [101]})] {
                 for take in asked(&api, &project, made.clone()).await.unwrap().takes {
                     assert!(decided(&project, &take).await.is_none(), "{made}");
@@ -785,7 +804,8 @@ fn takes_an_older_build_left_have_numbers_of_their_own() {
         let (api, project, _) = stage(root.path()).await;
         applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
         let queued = asked(&api, &project, json!({"seeds": [101]})).await.unwrap().takes.remove(0);
-        // Its rewrite is on its way, so it waits.
+        // It waits for its rewrite.
+        had_its_turn(&project, &queued).await;
         assert!(first_run(&api, &project).await.0.contains("prompt-enhancer"));
         let going = asked(&api, &project, json!({"seeds": [102], "no_enhance": true})).await.unwrap().takes.remove(0);
         sent(&project, &going).await;
