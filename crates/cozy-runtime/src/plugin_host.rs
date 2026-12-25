@@ -2185,6 +2185,7 @@ impl PluginHost {
                         for (k, v) in outcome.output_meta {
                             meta.extra_doc_fields.insert(k, v);
                         }
+                        outcome.warnings.into_iter().for_each(|w| run_ctx.warn(w));
                         let st = &outcome.llm_stats;
                         meta.extra_doc_fields.insert(
                             "timing".into(),

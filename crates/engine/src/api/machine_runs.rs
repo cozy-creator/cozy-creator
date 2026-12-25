@@ -54,9 +54,13 @@ pub(crate) async fn follow(
                     let _ = sender.send(Err(error)).await;
                     return;
                 }
-                // A private run is never named in the machine's log: its id is its project's (cl-1130, cl-1259).
-                if scope.is_some() { tracing::warn!("a private run's protected log cannot be read"); }
-                else { tracing::warn!("run {id}: its log can't be read: {error}"); }
+                // A private run is never named in the machine's log: its id is its project's (cl-1130, cl-1259). While another program
+                // has its project's file open, its reader says so and keeps asking.
+                match scope {
+                    _ if error.code == "file_held" => {}
+                    Some(_) => tracing::warn!("a private run's protected log cannot be read"),
+                    None => tracing::warn!("run {id}: its log can't be read: {error}"),
+                }
                 // An outcome that can't be made never can be: said as its outcome, the run ends (cl-773).
                 if matches!(error.code.as_str(), "custody_corrupt" | "result_unreadable") {
                     let error = error.into_inner();
@@ -74,7 +78,8 @@ pub(crate) async fn follow(
                 };
                 if let Ok(mut state) = state {
                     if matches!(state.state.as_str(), "succeeded" | "failed" | "canceled") && owner {
-                        state.waiting = format!("{} ({})", error.message.trim_end_matches('.'), error.code);
+                        let error = error.into_inner();
+                        state.reason = Some(v1::Reason { code: error.code, message: error.message, origin: "machine".into(), ..Default::default() });
                         let _ = sender.send(Ok(v1::RunEvent { sequence: 0, at_ms: 0, event: v1::Event::State(state) })).await;
                         return;
                     }

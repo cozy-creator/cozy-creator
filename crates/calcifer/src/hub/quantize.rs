@@ -109,13 +109,7 @@ fn quantize_terms(
 
 /// `org/name[@release]` as the target of its `quantize`.
 fn published(named: &str) -> Result<String, Refusal> {
-    let invalid = || Refusal(Error::new(Kind::Usage, "package_ref_invalid", format!("{named:?} is not [org/]name[@release]")));
-    // `x/y` is account x's package y.
-    let (package, release) = match Published::parse(named.trim()).map_err(|_| invalid())? {
-        Published { package, function: None, release, .. } => (package, release),
-        Published { owned: Some(owned), release, .. } => (owned, release),
-        _ => return Err(invalid()),
-    };
+    let (package, release) = Published::package(named).map_err(Refusal)?;
     Ok(match release {
         Some(release) => format!("{package}/{RECIPES}@{release}"),
         None => format!("{package}/{RECIPES}"),

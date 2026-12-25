@@ -601,9 +601,15 @@ impl StrassenNativeTeService {
         let reclaim_guard = if engine.is_cuda() {
             let dev = engine.device_ordinal();
             varena::GpuMemoryManager::get(dev).map(|mgr| {
+                let held = |sess: &AuthorSession| {
+                    (sess.backend().resident_pinned_bytes() as usize)
+                        .saturating_add(sess.backend().idle_scratch_bytes())
+                        .saturating_add(sess.tensor_store().resident_tensor_bytes() as usize)
+                };
                 let weak_sess = Arc::downgrade(&session);
+                let idle_sess = weak_sess.clone();
                 let arch_name = mounted.arch_id;
-                mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
+                let hook = varena::FnReclaimHook::new(
                     format!("gpu{dev}:native_te_{arch_name}"),
                     varena::HookPriority::WarmCache,
                     move |_| {
@@ -613,12 +619,7 @@ impl StrassenNativeTeService {
                         let Ok(mut sess) = sess_arc.try_lock() else {
                             return 0;
                         };
-                        let pinned_before = sess.backend().resident_pinned_bytes() as usize;
-                        let scratch_before = sess.backend().idle_scratch_bytes();
-                        let tensor_before = sess.tensor_store().resident_tensor_bytes() as usize;
-                        let before = pinned_before
-                            .saturating_add(scratch_before)
-                            .saturating_add(tensor_before);
+                        let before = held(&sess);
                         if before == 0 {
                             return 0;
                         }
@@ -633,7 +634,11 @@ impl StrassenNativeTeService {
                         // only varena can credit physical slabs once retirement fences complete.
                         0
                     },
-                )))
+                );
+                // Without an owner: it shares the engine of the model that it encodes for, and leaves for its steps.
+                mgr.register_hook(Arc::new(hook.with_reclaimable(move || {
+                    idle_sess.upgrade().map_or(0, |sess| sess.try_lock().map_or(0, |sess| held(&sess)))
+                })))
             })
         } else {
             None

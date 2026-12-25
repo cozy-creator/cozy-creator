@@ -423,45 +423,6 @@ impl std::fmt::Debug for WarmCacheReclaimGuard {
     }
 }
 
-#[cfg(feature = "cuda")]
-struct CallbackWarmReclaimHook<R, F>
-where
-    R: Fn() -> usize + Send + Sync + 'static,
-    F: Fn(usize) -> usize + Send + Sync + 'static,
-{
-    name: String,
-    owner_id: u64,
-    reclaimable_fn: R,
-    reclaim_fn: F,
-}
-
-#[cfg(feature = "cuda")]
-impl<R, F> varena::ReclaimHook for CallbackWarmReclaimHook<R, F>
-where
-    R: Fn() -> usize + Send + Sync + 'static,
-    F: Fn(usize) -> usize + Send + Sync + 'static,
-{
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn priority(&self) -> varena::HookPriority {
-        varena::HookPriority::WarmCache
-    }
-
-    fn owner_id(&self) -> Option<u64> {
-        Some(self.owner_id)
-    }
-
-    fn reclaimable_bytes(&self) -> usize {
-        (self.reclaimable_fn)()
-    }
-
-    fn reclaim(&self, target_bytes: usize) -> usize {
-        (self.reclaim_fn)(target_bytes)
-    }
-}
-
 /// Unified safe execution engine wrapping either a live CUDA runtime (`--features cuda`) or a
 /// deterministic CPU reference/dry-run backend ([`Engine::cpu`]).
 #[derive(Debug)]
@@ -730,14 +691,12 @@ impl Engine {
     {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
-            let guard = c.varena_device.register_hook(Arc::new(CallbackWarmReclaimHook {
-                name: name.into(),
+            let hook = varena::FnReclaimHook::new(name, varena::HookPriority::WarmCache, reclaim_fn)
+                .with_reclaimable(reclaimable_fn)
                 // Pre-invoke relief protects engines belonging to the incoming
                 // construction. Its idle session is about to be used again.
-                owner_id: c.varena_owner.id(),
-                reclaimable_fn,
-                reclaim_fn,
-            }));
+                .with_owner_id(c.varena_owner.id());
+            let guard = c.varena_device.register_hook(Arc::new(hook));
             return WarmCacheReclaimGuard {
                 _guard: Some(guard),
             };

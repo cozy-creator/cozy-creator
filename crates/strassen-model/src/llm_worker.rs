@@ -126,6 +126,7 @@ impl LlmWorkerJob {
 pub struct LlmWorkerOutcome {
     pub raw_output: Value,
     pub output_meta: BTreeMap<String, Value>,
+    pub warnings: Vec<Value>,
     pub peak_vram_bytes: u64,
     pub llm_stats: LlmRuntimeStats,
     pub pinned_uploaded_bytes_delta: u64,
@@ -1085,6 +1086,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                         Poll::Ready(res) => {
                             let reply_tx = task.reply_tx;
                             let output_meta = std::mem::take(&mut task.lane.output_meta);
+                            let warnings = std::mem::take(&mut task.lane.warnings);
                             let llm_stats = task.llm_stats;
                             let peak_vram_bytes = task.peak_vram_bytes;
                             let p_up = task.pinned_uploaded_start;
@@ -1105,6 +1107,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                                 Ok(raw_output) => Ok(LlmWorkerOutcome {
                                     raw_output,
                                     output_meta,
+                                    warnings,
                                     peak_vram_bytes,
                                     llm_stats,
                                     pinned_uploaded_bytes_delta: p_up_end.saturating_sub(p_up),

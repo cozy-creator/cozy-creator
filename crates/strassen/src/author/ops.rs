@@ -2062,17 +2062,6 @@ impl<'g> Ops<'g> {
     ) -> AuthorResult<Value<'g>> {
         self.net.scale_softmax_rows(x, scales_key)
     }
-    pub fn aim_gate_fuse(
-        &self,
-        attened_blc: Value<'g>,
-        conv_nchw: Value<'g>,
-        c_map: Value<'g>,
-        s_map: Value<'g>,
-        swapped: bool,
-    ) -> AuthorResult<Value<'g>> {
-        self.net
-            .aim_gate_fuse(attened_blc, conv_nchw, c_map, s_map, swapped)
-    }
     #[allow(clippy::too_many_arguments)]
     pub fn conv1d(
         &self,

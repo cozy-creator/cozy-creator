@@ -38,7 +38,7 @@ use strassen::exec::{
 use strassen::author::{StagedVideo, UnpackedVideo};
 use strassen::prelude::{DType, HostImage, RationalFps, TensorDesc, VideoSpec};
 use strassen::tokenizer::Tokenizer;
-use strassen_media::image::decode_image_file_rgba;
+use strassen_media::image::{decode_image_file_rgba, probe_file};
 use strassen_media::mux::Mp4Reader;
 use strassen_media::resize::fit_resize_rgba8_lanczos;
 
@@ -78,7 +78,7 @@ impl ResidencyAtomics {
             Ordering::Release,
         );
         self.host_ram_tier_in_use.store(
-            sess.tensor_store().host_ram_tier_bytes() > 0,
+            sess.tensor_store().host_ram_tier_bytes() > 0 || sess.backend().keeps_experts_in_ram(),
             Ordering::Release,
         );
     }
@@ -212,6 +212,22 @@ impl StagedVideo for InputVideo {
     }
 }
 
+/// How many staged pictures are decoded side by side, and their pixels in all: each pixel takes up to 8 bytes meanwhile.
+const PICTURES_AT_ONCE: usize = 4;
+const PIXELS_AT_ONCE: u64 = 50_000_000;
+
+/// How many of `images`, from the first, are decoded side by side. Always one: a picture too large, or of no known size, goes alone.
+fn side_by_side(images: &[&StagedMediaRegistration]) -> usize {
+    let mut room = PIXELS_AT_ONCE;
+    let fit = images.iter().take(PICTURES_AT_ONCE).take_while(|staged| {
+        let pixels = probe_file(&staged.path).map(|header| header.pixels());
+        let left = pixels.and_then(|pixels| room.checked_sub(pixels));
+        room = left.unwrap_or(0);
+        left.is_some()
+    });
+    fit.count().max(1)
+}
+
 /// Stage declared images as RGBA8 (with optional premultiplied-alpha Lanczos3 max-edge resize) into the
 /// caller-owned artifact store, and videos as [`InputVideo`]s.
 pub(crate) fn stage_entrypoint_media_into_store(
@@ -223,46 +239,39 @@ pub(crate) fn stage_entrypoint_media_into_store(
     default_vision_fps: f64,
     cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
-    for staged in images {
-        if !staged.media_type.is_empty() && !staged.media_type.starts_with("image/") {
-            continue;
+    let images: Vec<_> = images
+        .iter()
+        .filter(|staged| staged.media_type.is_empty() || staged.media_type.starts_with("image/"))
+        .collect();
+    let mut rest = images.as_slice();
+    while !rest.is_empty() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ModelError::Cancelled);
         }
-        let lookup_digest = || {
-            image_digests
-                .get(&staged.artifact_id)
-                .and_then(|s| crate::media::parse_sha256_bytes(s))
-        };
-        let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
-            ModelError::Execution(format!(
-                "decode staged image `{}` ({}): {e}",
-                staged.artifact_id,
-                staged.path.display()
-            ))
-        })?;
-        let (width, height, rgba, precomputed_digest) = match image_max_edge {
-            Some(lim) if lim > 0 && width.max(height) > lim => {
-                let (dw, dh, resized) =
-                    fit_resize_rgba8_lanczos(rgba, width, height, lim).map_err(|e| {
-                        ModelError::Execution(format!(
-                            "resize staged image `{}` to max_edge={lim}: {e}",
-                            staged.artifact_id
-                        ))
-                    })?;
-                (dw, dh, resized, None)
-            }
-            _ => (width, height, rgba, lookup_digest()),
-        };
-        let host_img = HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?;
-        artifacts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .register_staged_image_with_digest(
-                &staged.artifact_id,
-                &staged.media_type,
-                host_img,
-                precomputed_digest,
-            )
-            .map_err(map_author_error)?;
+        let (some, later) = rest.split_at(side_by_side(rest));
+        rest = later;
+        let decoded: Vec<_> = std::thread::scope(|scope| {
+            let each: Vec<_> = some
+                .iter()
+                .map(|staged| scope.spawn(|| decode_staged_image(staged, image_digests, image_max_edge)))
+                .collect();
+            each.into_iter()
+                .map(|one| one.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect()
+        });
+        for (staged, picture) in some.iter().zip(decoded) {
+            let (host_img, precomputed_digest) = picture?;
+            artifacts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .register_staged_image_with_digest(
+                    &staged.artifact_id,
+                    &staged.media_type,
+                    host_img,
+                    precomputed_digest,
+                )
+                .map_err(map_author_error)?;
+        }
     }
     let mut store = artifacts.lock().unwrap_or_else(|e| e.into_inner());
     for staged in videos {
@@ -270,6 +279,38 @@ pub(crate) fn stage_entrypoint_media_into_store(
         store.stage_video(&staged.artifact_id, Arc::new(video)).map_err(map_author_error)?;
     }
     Ok(())
+}
+
+/// A staged picture's pixels, no longer than `max_edge`, with its file's digest while they are the file's own.
+fn decode_staged_image(
+    staged: &StagedMediaRegistration,
+    digests: &BTreeMap<String, String>,
+    max_edge: Option<u32>,
+) -> Result<(HostImage, Option<[u8; 32]>)> {
+    let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
+        ModelError::Execution(format!(
+            "decode staged image `{}` ({}): {e}",
+            staged.artifact_id,
+            staged.path.display()
+        ))
+    })?;
+    let (width, height, rgba, digest) = match max_edge {
+        Some(lim) if lim > 0 && width.max(height) > lim => {
+            let (dw, dh, resized) =
+                fit_resize_rgba8_lanczos(rgba, width, height, lim).map_err(|e| {
+                    ModelError::Execution(format!(
+                        "resize staged image `{}` to max_edge={lim}: {e}",
+                        staged.artifact_id
+                    ))
+                })?;
+            (dw, dh, resized, None)
+        }
+        _ => {
+            let digest = digests.get(&staged.artifact_id);
+            (width, height, rgba, digest.and_then(|s| crate::media::parse_sha256_bytes(s)))
+        }
+    };
+    Ok((HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?, digest))
 }
 
 /// Canonicalize & validate requested LLM LoRA adapters (e.g. `magic_prompt_lora`) against mounted
@@ -482,6 +523,11 @@ pub(crate) fn build_live_backend(
     Ok(backend)
 }
 
+/// What [`reclaim_idle_session`] could give back now: nothing while the session runs.
+pub(crate) fn idle_session_bytes(session: &Mutex<AuthorSession>, residency: &ResidencyAtomics) -> usize {
+    session.try_lock().map_or(0, |_| residency.total_gpu_bytes() as usize)
+}
+
 /// Non-blocking idle-session reclaim callback invoked from `varena::HookPriority::WarmCache`.
 ///
 /// Uses `try_lock` so active execution paths never recursively deadlock; `DeviceBuf` drops
@@ -655,11 +701,12 @@ impl ExecHostCore {
     pub(crate) fn register_reclaim_hook(&self, tag: &str) -> WarmCacheReclaimGuard {
         let dev = self.engine.device_ordinal();
         let weak_sess = Arc::downgrade(&self.session);
+        let est_sess = weak_sess.clone();
         let est_res = Arc::clone(&self.residency);
         let reclaim_res = Arc::clone(&self.residency);
         self.engine.register_warm_cache_reclaim_hook(
             format!("gpu{dev}:{tag}"),
-            move || est_res.total_gpu_bytes() as usize,
+            move || est_sess.upgrade().map_or(0, |sess| idle_session_bytes(&sess, &est_res)),
             move |target_bytes| {
                 let Some(sess_arc) = weak_sess.upgrade() else {
                     return 0;
@@ -710,10 +757,11 @@ impl ExecHostCore {
     }
 
     /// Whether this host keeps anything in host RAM besides GPU residency (`cr-514`):
-    /// offloaded chat prefix state, mounted LoRA adapters, or baked adapter weights.
+    /// offloaded chat prefix state, the experts of a mixture, mounted LoRA adapters, or baked adapter weights.
     pub fn keeps_host_ram(&self) -> bool {
         let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         session.tensor_store().host_ram_tier_bytes() > 0
+            || session.backend().keeps_experts_in_ram()
             || !self.store.adapter_names().is_empty()
             || self.baked_cache.stats().current_bytes > 0
     }
@@ -1063,4 +1111,33 @@ pub(crate) fn initial_request_spec(
     budget: HardwareBudget,
 ) -> RequestSpec {
     RequestSpec::new(1, OperationId::new(package, name), budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_pictures_are_decoded_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // A PNG's size is in its header: no pixels needed.
+        let together = |sizes: &[(u32, u32)]| {
+            let staged: Vec<_> = (sizes.iter().enumerate())
+                .map(|(n, (width, height))| {
+                    let path = dir.path().join(format!("{n}.png"));
+                    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+                    png.extend([width.to_be_bytes(), height.to_be_bytes()].concat());
+                    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+                    std::fs::write(&path, png).unwrap();
+                    StagedMediaRegistration { artifact_id: n.to_string(), path, media_type: "image/png".into() }
+                })
+                .collect();
+            side_by_side(&staged.iter().collect::<Vec<_>>())
+        };
+        assert_eq!(together(&[(4000, 3000); 6]), 4);
+        assert_eq!(together(&[(6000, 5000); 2]), 1);
+        assert_eq!(together(&[(10_000, 6000), (100, 100)]), 1);
+        assert_eq!(together(&[(100, 100), (10_000, 6000)]), 1);
+        assert_eq!(together(&[(0, 0)]), 1);
+    }
 }
