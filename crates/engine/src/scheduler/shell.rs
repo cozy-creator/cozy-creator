@@ -271,7 +271,7 @@ impl GangGrant {
     }
 
     pub(crate) fn is_resumed(&self) -> bool {
-        self.ranks.first().is_some_and(|r| r.resume_state.is_some())
+        self.ranks.first().is_some_and(|r| r.resume_state.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
     #[allow(dead_code)]
@@ -702,10 +702,11 @@ impl WorkerClient {
     }
 
     fn rpc_observed(
-        &self, cmd: &WireCommand, slab: Option<&SharedSlabRo>, callbacks: Option<RankCallbacks>,
+        &self, cmd: &WireCommand, slab: Option<SharedSlabRo>, callbacks: Option<RankCallbacks>,
         liveness: &RpcLivenessCtx<'_>, inbox: &mpsc::Sender<InboxMsg>,
     ) -> io::Result<Frame> {
-        let (req_id, expected_reply, rx, wake) = self.start_rpc(cmd, slab, callbacks, self.birth.is_some())?;
+        let (req_id, expected_reply, rx, wake) = self.start_rpc(cmd, slab.as_ref(), callbacks, self.birth.is_some())?;
+        drop(slab);
         let res = self.wait_rpc_observed(expected_reply, matches!(cmd, WireCommand::Invoke(_)), &rx, wake.as_deref(), liveness, inbox);
         if let Some(id) = &req_id {
             if let Some(cb) = self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
@@ -3014,7 +3015,7 @@ impl Reactor {
                             nccl_bootstrap,
                             host_ram_credit_bytes,
                             vram_budget_bytes,
-                            resume_state: if resume_checkpoint { resume_state.take() } else { None },
+                            resume_state: Mutex::new(if resume_checkpoint { resume_state.take() } else { None }),
                         });
                     }
                 }
@@ -3178,8 +3179,8 @@ struct DispatchedRank {
     nccl_bootstrap: Option<NcclBootstrap>,
     host_ram_credit_bytes: u64,
     vram_budget_bytes: u64,
-    /// What rank 0 goes on from.
-    resume_state: Option<SharedSlabRo>,
+    /// What rank 0 goes on from, until its worker has it.
+    resume_state: Mutex<Option<SharedSlabRo>>,
 }
 
 fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32) {
@@ -3698,7 +3699,8 @@ fn run_single_rank(
     if r.vram_budget_bytes > 0 { invoke.vram_budget = Some(r.vram_budget_bytes); }
     invoke.host_ram_credit_bytes = Some(r.host_ram_credit_bytes);
     invoke.store_leases = resident_lease_id.into_iter().chain(invoke_extra_guard.lease_ids()).collect();
-    invoke.resume_checkpoint = r.resume_state.is_some();
+    let resume_state = r.resume_state.lock().unwrap_or_else(|e| e.into_inner()).take();
+    invoke.resume_checkpoint = resume_state.is_some();
 
     let cbs = Some(RankCallbacks {
         rank: r.rank,
@@ -3712,7 +3714,7 @@ fn run_single_rank(
     });
     let reply = r
         .client
-        .rpc_observed(&WireCommand::Invoke(Box::new(invoke)), r.resume_state.as_ref(), cbs, &liveness, inbox);
+        .rpc_observed(&WireCommand::Invoke(Box::new(invoke)), resume_state, cbs, &liveness, inbox);
     drop(invoke_extra_guard);
     let reply = reply
         .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Invoke, reused_worker, err, inbox))?;
@@ -5241,6 +5243,36 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_paused_jobs_state_goes_once_its_worker_has_it() {
+        let spawner = MockSpawner::new();
+        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { yield_at_step: Some((2, 20)), ..Default::default() });
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 48 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
+        let job = |id, priority| JobSpec { id: JobId(id), priority, model_key: "minimax-h3".into(), allowed_widths: vec![1], total_steps: Some(20), per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() };
+        let (tx, ended) = mpsc::channel();
+        sched.submit_job(job(1, JobPriority::Normal), JobMeta::default(), JobAction::GangInvoke { payload: make_gang_payload("bg-goes-on", "minimax-h3"), reply: tx });
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
+        let (tx, urgent) = mpsc::channel();
+        sched.submit_job(job(2, JobPriority::Interactive), JobMeta::default(), JobAction::ExclusiveLease { reply: tx });
+        let urgent = urgent.recv_timeout(Duration::from_secs(5)).expect("urgent lease").expect("lease ok");
+        let states = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter(|fd| {
+            std::fs::read_link(fd.path()).is_ok_and(|to| to.to_string_lossy().contains("state-of-bg-goes-on"))
+        }).count();
+        assert!(wait_until(Duration::from_secs(2), || states() == 1), "the engine alone holds it");
+
+        // Its worker can't end the call while this is held.
+        let going = spawner.progress_steps_on_next_invoke.lock().unwrap();
+        urgent.finish(true, "");
+        assert!(wait_until(Duration::from_secs(3), || !spawner.resumed_with.lock().unwrap().is_empty()));
+        assert!(wait_until(Duration::from_secs(2), || states() == 0), "the engine keeps it while the job goes on");
+        assert!(ended.try_recv().is_err());
+        drop(going);
+        assert!(ended.recv_timeout(Duration::from_secs(5)).expect("it ends").expect("well").ok);
+        sched.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_paused_jobs_state_is_never_a_file_and_goes_with_the_job() {
         let dir = tempfile::tempdir().expect("tempdir");
         let left_behind = dir.path().join("step-checkpoints");
@@ -5277,7 +5309,7 @@ mod tests {
         let states = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter(|fd| {
             std::fs::read_link(fd.path()).is_ok_and(|to| to.to_string_lossy().contains("state-of-bg-cancel-paused"))
         }).count();
-        assert_eq!(states(), 1);
+        assert!(wait_until(Duration::from_secs(2), || states() == 1), "the engine alone holds it");
         for file in std::fs::read_dir(dir.path()).unwrap().flatten() {
             let held = std::fs::read(file.path()).unwrap();
             assert!(!held.windows(11).any(|part| part == b"mock-step-2"), "{:?} holds a paused job's state", file.path());
