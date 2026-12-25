@@ -1286,8 +1286,7 @@ impl AuthorSession {
 
     /// What the expert slots were chosen for; everything if they are fixed, or there are none. Asked before each step:
     /// while layers are streamed nothing is, so that the experts come back as soon as they fit.
-    pub(crate) fn expert_fitted(&mut self, step: GraphFingerprint) -> ExpertFitted {
-        self.expert_fit.steps += 1;
+    pub(crate) fn expert_fitted(&self, step: GraphFingerprint) -> ExpertFitted {
         let (fit, fixed) = (&self.expert_fit, self.expert_slots_are_fixed());
         let current = fit.weights == self.weights_revision_pair();
         let counted = |it: bool| fixed || (current && it);
@@ -1346,9 +1345,7 @@ impl AuthorSession {
 
     /// Experts leave the card before any of these tensors of the running request.
     pub(crate) fn experts_make_way_for(&mut self, tensors: impl Iterator<Item = u64>) {
-        if !self.expert_fit.layers.is_empty() {
-            self.backend.running = tensors.filter(|_| self.expert_fit.resident).collect();
-        }
+        self.backend.running = tensors.filter(|_| self.expert_fit.resident).collect();
     }
 
     /// Makes the room that the choice of slots counts on.
@@ -2074,6 +2071,7 @@ impl AuthorSession {
     /// The last step was one of a language model's.
     pub(super) fn note_lm_step(&mut self) {
         self.largest_lm_step_bytes = self.largest_lm_step_bytes.max(self.last_step_bytes);
+        self.expert_fit.steps += 1;
     }
 
     /// Refuses a step by `plan` if weights would have to leave the device for it, or for the language
@@ -2118,6 +2116,7 @@ impl AuthorSession {
             self.backend.try_replay_warm_decode_graph(fingerprint, host_inputs, direct_handles)?;
         if out.is_some() {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
+            self.expert_fit.steps += 1;
         }
         Ok(out)
     }
