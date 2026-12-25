@@ -417,12 +417,11 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use strassen::exec::graph::{OpGraph, OpKind};
-    use strassen::models::DitArchitecture as _;
     use strassen::exec::{ExecTarget, allocate_arena, plan_residency_ladder, resolve_workspaces, select_kernels_for_graph, verify_schedule};
     use strassen::HardwareBudget;
 
     use super::*;
-    use crate::{QwenImage2Model, build_joint_layout};
+    use crate::build_joint_layout;
 
     /// The model's weights, with the blocks' linear layers in one encoding.
     struct Blocks(BTreeMap<String, Vec<usize>>, WeightEncoding);
@@ -469,8 +468,8 @@ mod tests {
     /// The pass over a prompt with references, one step, and the bytes of the references' keys and values.
     fn graphs(blocks: WeightEncoding, megapixels: u32, references: usize) -> (OpGraph, OpGraph, u64, u64) {
         let cfg = QwenImage2Config::base_21();
-        let shapes = QwenImage2Model::base_21().expected_tensors().into_iter();
-        let shapes = shapes.map(|t| (t.key, t.shape.iter().map(|&n| n as usize).collect()));
+        let shapes = derive_manifest(&cfg).unwrap().weights.into_iter();
+        let shapes = shapes.map(|t| (t.key, t.shape.to_u64_vec().iter().map(|&n| n as usize).collect()));
         let weights = Blocks(shapes.collect(), blocks);
         let side = (f64::from(megapixels << 20).sqrt() / 32.0).round() as u32 * 2;
         let grids: Vec<(u32, u32)> = (0..references).map(|i| if i == 0 { (side, side) } else { (64, 64) }).collect();
