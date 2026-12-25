@@ -175,12 +175,12 @@ describe("Character sheet resolution, failed take scoping, and cancel targeting"
       const watching = makeCharacterNode(
         { characterLook: "winter" },
         {
-          asset: { takes: [{ id: "take-live", queued: false, run: 77, character_look: "winter" }] },
+          asset: { takes: [{ id: "take-live", number: 5, queued: false, run: 77, character_look: "winter" }] },
           render: { kind: "streaming", runNumber: 77, takes: [], watchTakeId: "take-live", canceling: false, suppressedTakes: new Set() },
         },
       )
       assert.equal(shown.shownOf(watching), null)
-      assert.deepEqual(shown.activeTakeOf(watching, 77), { id: "take-live", run: 77, queued: false, characterLook: "winter" })
+      assert.deepEqual(shown.activeTakeOf(watching, 77), { id: "take-live", run: 77, queued: false, number: 5, characterLook: "winter" })
 
       // 6. activeTakeOf resolves exact take for concurrent runs when not watching
       const concurrent = makeCharacterNode(
