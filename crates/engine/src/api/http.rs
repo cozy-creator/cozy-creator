@@ -237,8 +237,8 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
     }).await
 }
 
-/// Calcifer found project `project`'s folder gone (cl-1031): its runs here end, and its executors, memo tier, scope and journal
-/// rows go, now or as the last of its runs settles.
+/// Calcifer found project `project`'s folder gone (cl-1031): its journal rows, scope, executors and memo tier go, now or as the last of
+/// its runs here ends.
 async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, headers: HeaderMap) -> Answer {
     if !m.identity.lifecycle.is_local() {
         return Err(Error::forbidden("local_private_only", "only this computer's local machine runs its projects").into());
@@ -246,17 +246,11 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
-    let actor = actor_id(caller.actor);
     m.call(move |runs| {
-        runs.service.engine.forget_project(&project, &actor).map_err(|error| match error.kind() {
+        runs.service.engine.forget_project(&project).map(drop).map_err(|error| match error.kind() {
             std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
             _ => Error::conflict("private_storage_busy", error.to_string()),
-        })?;
-        if let Some(pool) = runs.service.pool() {
-            if let Err(error) = pool.close_project_namespace(&project) { tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error)); }
-        }
-        runs.purge_private_wasm_memo(&project);
-        Ok(())
+        })
     }).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -271,22 +265,15 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
     caller.machine()?;
     m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
     let gone: v1::ViewGone = serde_json::from_slice(&body).map_err(|_| Error::validation("view_gone_invalid", "a view gone names its path"))?;
-    let actor = actor_id(caller.actor);
     m.call(move |runs| {
         let projects = runs.service.engine.projects_at(&gone.view).map_err(|error| Error::conflict("private_storage_busy", error.to_string()))?;
         for project in projects {
-            // Its executors go first, so its stopped runs end; while they don't close, the clean-up isn't done and Calcifer asks again.
-            if let Some(pool) = runs.service.pool() {
-                pool.close_project_namespace(&project).map_err(|error| {
-                    tracing::warn!("a vault view a lock ended: its executors: {}", crate::private_io::kind(&error));
-                    Error::conflict("private_storage_busy", "the project's executors there didn't close; asked again")
-                })?;
-            }
-            runs.service.engine.end_project(&project, &actor, &gone.view).map_err(|error| match error.kind() {
+            // Now too, however long its runs take to stop.
+            runs.drop_caches(&project);
+            runs.service.engine.end_project(&project, &gone.view).map_err(|error| match error.kind() {
                 std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                 _ => Error::conflict("private_storage_busy", error.to_string()),
             })?;
-            runs.purge_private_wasm_memo(&project);
         }
         // Done: the births kept for the view go with it.
         crate::private_io::forget_births(&gone.view);
