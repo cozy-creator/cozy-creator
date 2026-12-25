@@ -277,7 +277,7 @@ impl Progress {
             Ok(())
         }).map_err(|error| match error {
             crate::store::StoreError::Protected(code) if code.starts_with("vault_operation_") => Error::new(Kind::Conflict, code, "This operation has already started. Check the project's lock status before starting another change.").next("cozy vault status"),
-            _ => Error::new(Kind::Unavailable, "vault_operation_receipt", "Cozy couldn't read the record of this project's operation."),
+            _ => store.refusal().unwrap_or_else(|| Error::new(Kind::Unavailable, "vault_operation_receipt", "Cozy couldn't read the record of this project's operation.")),
         })
     }
     pub(super) fn finish_receipt(&self, store: &super::journal::SealingStore<'_>, state: &str) -> Result<(), Error> {
