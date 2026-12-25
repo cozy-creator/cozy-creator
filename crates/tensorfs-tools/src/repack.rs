@@ -351,7 +351,7 @@ pub fn repack_checkpoint_with_progress(
     }
 
     // 5. Assemble the repacked `Header` preserving every component, class, config, asset,
-    //    metadata, and tensor order/encoding verbatim.
+    //    metadata, and tensor order/encoding verbatim, but for the paths of the computer that made it.
     let mut place_iter = plan.places.iter();
     let new_components: Vec<Component> = src_header
         .components()
@@ -412,6 +412,7 @@ pub fn repack_checkpoint_with_progress(
         new_components,
         src_header.metadata.clone(),
     )?;
+    new_header.forget_paths();
     for comp in src_header.components() {
         for tensor in &comp.tensors {
             if let Some(gid) = src_header.tensor_group_id(&comp.name, &tensor.key) {

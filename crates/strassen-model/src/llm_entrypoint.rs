@@ -5,8 +5,8 @@
 //! model architecture, config parsing, and thin declarative [`TypedEntrypointPackage`] wiring:
 //! - Wire envelopes ([`TextOutput`], [`TextBatchOutput`]), stop reasons, usage aggregation, and
 //!   per-item batch completion summaries.
-//! - Whole-conversation message lists (`system`/`user`/`assistant` with optional assistant
-//!   `thinking` replay and per-message images/videos), batched `prompts`, single `prompt` + media,
+//! - Whole-conversation message lists (`system`/`user`/`assistant`/`tool` with optional assistant
+//!   `thinking` and `calls` replay and per-message images/videos), batched `prompts`, single `prompt` + media,
 //!   `<__media__>` marker placement ([`placed`]), and `PromptInput` named-reference alignment.
 //! - Model-published default sampling resolution via [`LlmArchSpec::default_sampling`] and MTP
 //!   [`DraftPolicy`] parsing (`"auto"`, `"off"`, `"force:1..16"`).
@@ -86,6 +86,18 @@ text_record!(TextBatchOutput, texts: Vec<String>);
 pub enum PlanRole {
     User,
     Assistant,
+    /// What a function the assistant called returned.
+    Tool,
+}
+
+/// A model's call to one of [`LlmResolvedPlan::tools`]' functions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanCall {
+    pub id: String,
+    pub name: String,
+    /// JSON, as the model wrote it.
+    pub arguments: String,
 }
 
 /// One ordered piece of a [`PlanMessage`] in the exact sequence the model reads it.
@@ -104,14 +116,19 @@ pub enum PlanPart {
     },
 }
 
-/// One message in a resolved conversation (`user` or `assistant`, with optional assistant
-/// reasoning trace replayed into the model's chat template).
+/// One message in a resolved conversation, with the reasoning trace and calls of an assistant's
+/// replayed into the model's chat template.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanMessage {
     pub role: PlanRole,
     #[serde(default)]
     pub thinking: String,
     pub parts: Vec<PlanPart>,
+    #[serde(default)]
+    pub calls: Vec<PlanCall>,
+    /// The id of the call a [`PlanRole::Tool`] turn answers.
+    #[serde(default)]
+    pub call: String,
 }
 
 /// Complete immutable execution plan prepared once at the runtime boundary and passed directly
@@ -122,7 +139,7 @@ pub struct PlanMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmResolvedPlan {
     pub system: String,
-    /// One conversation per requested answer, each ending with a `user` turn.
+    /// One conversation per requested answer, each ending with a `user` turn, or what calls returned.
     pub conversations: Vec<Vec<PlanMessage>>,
     pub batch_output: bool,
     pub thinking: bool,
@@ -135,6 +152,7 @@ pub struct LlmResolvedPlan {
     pub seed: u64,
     pub stop: Vec<String>,
     pub schema: Option<Value>,
+    pub tools: Option<Tools>,
     pub draft_policy: DraftPolicy,
 }
 
@@ -270,6 +288,8 @@ pub fn user_message(parts: Vec<PlanPart>) -> Vec<PlanMessage> {
         role: PlanRole::User,
         thinking: String::new(),
         parts,
+        calls: Vec::new(),
+        call: String::new(),
     }]
 }
 
@@ -347,6 +367,7 @@ pub fn opened<'a>(
 enum Said<'a> {
     User(Vec<UserPart<'a>>),
     Assistant(Vec<Part>),
+    Tool(&'a str, Vec<UserPart<'a>>),
 }
 
 impl<'a> Said<'a> {
@@ -360,20 +381,25 @@ impl<'a> Said<'a> {
                 PlanPart::Text { text } => Some(Part::Text(text.clone())),
                 _ => None,
             }));
+            parts.extend(message.calls.iter().cloned().map(|PlanCall { id, name, arguments }| {
+                Part::ToolCall { id, name, arguments }
+            }));
             return Self::Assistant(parts);
         }
-        Self::User(
-            message
-                .parts
-                .iter()
-                .zip(files)
-                .filter_map(|(part, file)| match (part, file) {
-                    (_, Some(file)) => Some(UserPart::Media(file)),
-                    (PlanPart::Text { text }, None) => Some(UserPart::Text(text)),
-                    _ => None,
-                })
-                .collect(),
-        )
+        let parts = message
+            .parts
+            .iter()
+            .zip(files)
+            .filter_map(|(part, file)| match (part, file) {
+                (_, Some(file)) => Some(UserPart::Media(file)),
+                (PlanPart::Text { text }, None) => Some(UserPart::Text(text)),
+                _ => None,
+            })
+            .collect();
+        match message.role {
+            PlanRole::Tool => Self::Tool(&message.call, parts),
+            _ => Self::User(parts),
+        }
     }
 }
 
@@ -382,12 +408,14 @@ impl<'a> Said<'a> {
 /// the conversation anew from there.
 fn held_to<'a>(said: &mut [Said<'a>], form: &'a str) {
     for at in 0..said.len() {
-        let asked = match said.get(at + 1) {
-            None => true,
+        let answers = said[at + 1..].iter().take_while(|said| !matches!(said, Said::User(_)));
+        let asked = match answers.last() {
+            None => at + 1 == said.len(),
             Some(Said::Assistant(parts)) => parts.iter().any(|part| {
                 matches!(part, Part::Text(text) if text.trim_start().starts_with(['{', '[']))
             }),
-            Some(Said::User(_)) => false,
+            // Its functions have returned, and its answer is to come.
+            Some(_) => true,
         };
         if let Said::User(parts) = &mut said[at]
             && asked
@@ -510,6 +538,7 @@ pub async fn run_llm_plan(
     let mut item_usages: Vec<(u32, u32, u32, u32, u32)> =
         Vec::with_capacity(plan.conversations.len());
     let mut item_jsons: Vec<Option<Value>> = Vec::with_capacity(plan.conversations.len());
+    let mut item_calls: Vec<Option<(Vec<PlanCall>, String)>> = Vec::with_capacity(plan.conversations.len());
 
     req.stage("answering");
     for (idx, conversation) in plan.conversations.iter().enumerate() {
@@ -554,13 +583,14 @@ pub async fn run_llm_plan(
         turns.extend(said.iter().map(|said| match said {
             Said::User(parts) => Turn::User(parts),
             Said::Assistant(parts) => Turn::Assistant(parts),
+            Said::Tool(id, content) => Turn::Tool { id, content },
         }));
 
         let chat = Chat {
             turns: &turns,
             generation_prompt: true,
             reasoning,
-            tools: None,
+            tools: plan.tools.as_ref(),
         };
         let prompt_tokens = req.template(&slot, model, &chat)?;
         let mut sess = req.session(&slot).reusable();
@@ -569,8 +599,16 @@ pub async fn run_llm_plan(
             .await?;
 
         let final_text = generated.text.clone();
+        let (mut calls, mut thought) = (Vec::new(), String::new());
+        for part in generated.parts {
+            match part {
+                Part::ToolCall { id, name, arguments } => calls.push(PlanCall { id, name, arguments }),
+                Part::Thinking(words) => thought.push_str(&words),
+                Part::Text(_) => {}
+            }
+        }
         let parsed_json =
-            if plan.schema.is_some() && !matches!(generated.stop, StopReason::Cancelled) {
+            if plan.schema.is_some() && calls.is_empty() && !matches!(generated.stop, StopReason::Cancelled) {
                 serde_json::from_str::<Value>(final_text.trim()).ok()
             } else {
                 None
@@ -594,6 +632,7 @@ pub async fn run_llm_plan(
             generated.usage.accepted,
         ));
         item_jsons.push(parsed_json);
+        item_calls.push((!calls.is_empty()).then_some((calls, thought)));
         texts.push(final_text);
 
         if matches!(generated.stop, StopReason::Cancelled) {
@@ -601,13 +640,20 @@ pub async fn run_llm_plan(
         }
     }
 
-    let summary = summarize_batch_completion(
+    let mut summary = summarize_batch_completion(
         plan.batch_output,
         plan.schema.is_some(),
         item_finishes,
         item_usages,
         item_jsons,
     );
+    // A template writes what the model thought before its calls again beside what they return.
+    for (item, called) in summary.items.iter_mut().zip(item_calls) {
+        if let Some((calls, thought)) = called {
+            item["calls"] = json!(calls);
+            item["thinking"] = json!(thought.trim());
+        }
+    }
     if let Some(j) = summary.single_json {
         req.set_output_meta("json", j);
     }
@@ -933,10 +979,11 @@ fn parse_conversation_messages(
             role @ ("system" | "assistant") if has_files => {
                 return Err(invalid(
                     at,
-                    &format!("is a `{role}` turn: only a `user` turn takes files"),
+                    &format!("is a `{role}` turn: only a `user` or `tool` turn takes files"),
                 ));
             }
             "assistant" => PlanRole::Assistant,
+            "tool" => PlanRole::Tool,
             "system" => {
                 system.push(prompt.text);
                 continue;
@@ -944,12 +991,31 @@ fn parse_conversation_messages(
             other => {
                 return Err(invalid(
                     at,
-                    &format!("has role {other:?}: use `system`, `user` or `assistant`"),
+                    &format!("has role {other:?}: use `system`, `user`, `assistant` or `tool`"),
                 ));
             }
         };
         if role == PlanRole::User && !has_files && prompt.text.trim().is_empty() {
             return Err(invalid(at, "says nothing: give it `text` or a file"));
+        }
+        let calls: Vec<PlanCall> = match message.get("calls") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(calls) => serde_json::from_value(calls.clone())
+                .map_err(|e| invalid(at, &format!("has `calls` that can't be read: {e}")))?,
+        };
+        if role != PlanRole::Assistant && !calls.is_empty() {
+            return Err(invalid(at, "has `calls`: only an `assistant` turn makes them"));
+        }
+        let call = words("call");
+        let called = || {
+            let made = said.iter().rev().find(|before: &&PlanMessage| before.role != PlanRole::Tool);
+            made.is_some_and(|made| made.calls.iter().any(|one| one.id == call))
+        };
+        if role == PlanRole::Tool && !called() {
+            return Err(invalid(
+                at,
+                &format!("is what the call {call:?} returned, but the `assistant` turn before it made no such call"),
+            ));
         }
         if prompt.references.is_empty() {
             parts.push(PlanPart::Text { text: prompt.text });
@@ -960,6 +1026,8 @@ fn parse_conversation_messages(
             role,
             thinking: words("thinking"),
             parts,
+            calls,
+            call,
         });
     }
     Ok((system, said))
@@ -994,10 +1062,10 @@ fn build_conversations(
         let (said, conversation) = parse_conversation_messages(messages, staging)?;
         if conversation
             .last()
-            .is_none_or(|last| last.role != PlanRole::User)
+            .is_none_or(|last| last.role == PlanRole::Assistant)
         {
             return Err(ModelError::InvalidInput(
-                "`messages` must end with a `user` turn".into(),
+                "`messages` must end with a `user` turn, or with what the calls before it returned".into(),
             ));
         }
         *system = whole_system(std::mem::take(system), said);
@@ -1030,6 +1098,15 @@ fn build_conversations(
     Ok(vec![user_message(question(files, prompt, "prompt")?)])
 }
 
+fn parse_tools(tools: Option<&Value>) -> Planned<Option<Tools>> {
+    let Some(tools) = tools.filter(|tools| !tools.is_null()) else {
+        return Ok(None);
+    };
+    let tools: Tools = serde_json::from_value(tools.clone())
+        .map_err(|e| ModelError::InvalidInput(format!("`tools` can't be read: {e}")))?;
+    Ok((!tools.functions.is_empty()).then_some(tools))
+}
+
 fn clamp_max_tokens(asked: Option<i64>) -> u32 {
     asked.map_or(DEFAULT_MAX_TOKENS, |n| {
         n.clamp(1, i64::from(DEFAULT_MAX_TOKENS)) as u32
@@ -1055,6 +1132,8 @@ pub struct LlmAskRequest<'a> {
     pub stop: &'a [String],
     pub video: VideoSamplingParams,
     pub schema: Option<&'a Value>,
+    /// The functions the model may call: a [`Tools`].
+    pub tools: Option<&'a Value>,
     pub draft_policy: Option<&'a str>,
     pub batch_output: bool,
 }
@@ -1074,6 +1153,8 @@ pub struct LlmPromptTurnRequest<'a> {
     pub seed: Option<u64>,
     pub presence_penalty: Option<f64>,
     pub schema: Option<&'a Value>,
+    /// The functions the model may call: a [`Tools`].
+    pub tools: Option<&'a Value>,
     pub draft_policy: Option<&'a str>,
 }
 
@@ -1112,6 +1193,7 @@ pub fn build_llm_ask_plan(
         seed: req.seed.unwrap_or(0),
         stop: req.stop.to_vec(),
         schema: req.schema.cloned(),
+        tools: parse_tools(req.tools)?,
         draft_policy: parse_draft_policy(req.draft_policy)?,
     };
     Ok((plan, staging.images, staging.videos))
@@ -1129,11 +1211,14 @@ pub fn build_llm_prompt_turn_plan(
 )> {
     let mut staging = LlmStaging::new(staged, is_staged, VideoSamplingParams::default());
     let (said, mut turns) = parse_conversation_messages(req.messages, &mut staging)?;
-    turns.extend(user_message(prompt_input_parts(
-        req.prompt,
-        "prompt",
-        &mut staging,
-    )?));
+    let returned = turns.last().is_some_and(|last| last.role == PlanRole::Tool);
+    if !returned || !req.prompt.text.trim().is_empty() || !req.prompt.references.is_empty() {
+        turns.extend(user_message(prompt_input_parts(
+            req.prompt,
+            "prompt",
+            &mut staging,
+        )?));
+    }
     let plan = LlmResolvedPlan {
         system: whole_system(req.system.to_owned(), said),
         conversations: vec![turns],
@@ -1148,6 +1233,7 @@ pub fn build_llm_prompt_turn_plan(
         seed: req.seed.unwrap_or(0),
         stop: Vec::new(),
         schema: req.schema.cloned(),
+        tools: parse_tools(req.tools)?,
         draft_policy: parse_draft_policy(req.draft_policy)?,
     };
     Ok((plan, staging.images, staging.videos))
@@ -1310,6 +1396,7 @@ mod tests {
         #[cozy(default)]
         stop: Vec<String>,
         schema: Option<Value>,
+        tools: Option<Value>,
         draft_policy: Option<String>,
     }
 
@@ -1318,6 +1405,8 @@ mod tests {
     struct TestWriteInput {
         #[cozy(staged_media(image, video), default)]
         prompt: PromptInput,
+        #[cozy(default)]
+        messages: Vec<Value>,
         #[cozy(default = false)]
         thinking: bool,
         #[cozy(default = "")]
@@ -1375,6 +1464,7 @@ mod tests {
             stop: &i.stop,
             video: VideoSamplingParams::default(),
             schema: i.schema.as_ref(),
+            tools: i.tools.as_ref(),
             draft_policy: i.draft_policy.as_deref(),
             batch_output: true,
         }
@@ -1383,8 +1473,9 @@ mod tests {
     fn test_write_req(i: &TestWriteInput) -> LlmPromptTurnRequest<'_> {
         LlmPromptTurnRequest {
             prompt: &i.prompt,
-            messages: &[],
+            messages: &i.messages,
             schema: None,
+            tools: None,
             system: &i.system,
             thinking: i.thinking,
             reasoning_effort: None,
@@ -1419,13 +1510,13 @@ mod tests {
         parallel_degrees: &[1],
         canvas: None,
         prompting: PromptingSpec::NONE,
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[cozy_plugin_spec::RetiredFieldSpec {
             name: "instructions",
             reason: "The `instructions` field is retired; use `prompt` instead.",
         }],
+        capabilities: cozy_plugin_spec::EntrypointCapabilities::MULTIPLEXED_LLM,
     };
 
     fn test_pkg() -> TypedEntrypointPackage {
@@ -1618,6 +1709,8 @@ mod tests {
             role: PlanRole::Assistant,
             thinking: String::new(),
             parts: vec![txt("A barn.")],
+            calls: Vec::new(),
+            call: String::new(),
         });
         going_on.extend(user_message(vec![txt("make it night")]));
         let (sys, read) = opened("", None, Some(&MockFormatter), &going_on, |_| {
@@ -1660,13 +1753,51 @@ mod tests {
             user("Again"),
         ];
         held_to(&mut said, "FORM");
-        let asked: Vec<usize> = (said.iter())
-            .filter_map(|said| match said {
+        let asked = |said: &[Said<'_>]| -> Vec<usize> {
+            let parts = said.iter().filter_map(|said| match said {
                 Said::User(parts) => Some(parts.len()),
-                Said::Assistant(_) => None,
-            })
-            .collect();
-        assert_eq!(asked, [1, 2, 2, 2]);
+                _ => None,
+            });
+            parts.collect()
+        };
+        assert_eq!(asked(&said), [1, 2, 2, 2]);
+        let mut called = [user("Two foxes"), answer(""), Said::Tool("a", vec![UserPart::Text("2")])];
+        held_to(&mut called, "FORM");
+        assert_eq!(asked(&called), [2]);
+    }
+
+    #[test]
+    fn a_conversation_goes_on_with_what_calls_returned() {
+        let pkg = test_pkg();
+        let prepare = |op: &str, input: Value| pkg.prepare_invocation(op, input, &PrepareMeta::default(), None);
+        let calls = json!([{ "id": "a", "name": "now", "arguments": "{}" }]);
+        let messages = json!([
+            { "role": "user", "text": "What time is it?" },
+            { "role": "assistant", "calls": calls },
+            { "role": "tool", "call": "a", "text": "12:00" }
+        ]);
+        let tools = json!({ "functions": [{ "name": "now" }], "choice": "none" });
+        let hints = prepare("ask", json!({ "messages": messages, "tools": tools })).unwrap();
+        let plan = hints.prepared_state::<LlmResolvedPlan>().unwrap();
+        let tools = plan.tools.as_ref().unwrap();
+        assert_eq!((tools.functions[0].name.as_str(), tools.choice, tools.parallel), ("now", ToolChoice::None, true));
+        let turns = &plan.conversations[0];
+        assert_eq!((turns[1].calls[0].name.as_str(), turns[2].role, turns[2].call.as_str()), ("now", PlanRole::Tool, "a"));
+
+        // A prompt may say nothing after them, but not after an answer.
+        let hints = prepare("write", json!({ "messages": messages })).unwrap();
+        assert_eq!(hints.prepared_state::<LlmResolvedPlan>().unwrap().conversations[0].len(), 3);
+        assert!(prepare("write", json!({ "messages": messages.as_array().unwrap()[..2] })).is_err());
+
+        for (refused, why) in [
+            (json!([{ "role": "user", "text": "Hi" }, { "role": "tool", "call": "a", "text": "1" }]), "made no such call"),
+            (json!([{ "role": "user", "text": "Hi", "calls": calls }]), "only an `assistant` turn"),
+            (json!([{ "role": "user", "text": "Hi" }, { "role": "assistant", "calls": calls }]), "must end with"),
+        ] {
+            let refusal = prepare("ask", json!({ "messages": refused })).unwrap_err().to_string();
+            assert!(refusal.contains(why), "{refusal}");
+        }
+        assert!(prepare("ask", json!({ "prompt": "Hi", "tools": { "functions": [], "chioce": "auto" } })).is_err());
     }
 
     #[test]
@@ -1728,7 +1859,7 @@ mod tests {
         assert!(
             bad_media_role
                 .to_string()
-                .contains("only a `user` turn takes files")
+                .contains("only a `user` or `tool` turn takes files")
         );
 
         // Retired field refused loudly.

@@ -8,11 +8,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::v1::ctx::StepCtx;
-use crate::shape::IntoShape;
-use crate::v1::tensor::{DType, Tensor};
-use crate::{Error, Result};
-
 const MT_N: usize = 624;
 const MT_M: usize = 397;
 const MT_MATRIX_A: u32 = 0x9908_b0df;
@@ -250,27 +245,6 @@ impl Noise {
     pub fn randn_f64(&mut self, count: usize) -> Vec<f64> {
         self.0.randn_f64(count)
     }
-
-    /// Materialize a standard-normal [`Tensor`] directly on `ctx` in `dtype` (`F32`, `Bf16`, or
-    /// `Fp16`).
-    pub fn randn_tensor(
-        &mut self,
-        ctx: &StepCtx,
-        shape: impl IntoShape,
-        dtype: DType,
-    ) -> Result<Tensor> {
-        let shape = shape.into_shape()?;
-        let numel = shape.numel()?;
-        let vals = self.randn_f32(numel);
-        match dtype {
-            DType::F32 => ctx.from_host_f32(&vals, shape),
-            DType::Bf16 => ctx.from_host_f32_as_bf16(&vals, shape),
-            DType::Fp16 => ctx.from_host_f32_as_fp16(&vals, shape),
-            other => Err(Error::Unsupported(format!(
-                "Noise::randn_tensor supports F32/Bf16/Fp16, got {other}"
-            ))),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -354,20 +328,5 @@ mod tests {
             / (samples.len() as f64);
         assert!(mean.abs() < 0.03, "mean out of range: {mean}");
         assert!((var - 1.0).abs() < 0.05, "variance out of range: {var}");
-    }
-
-    #[test]
-    fn randn_tensor_materializes_f32_and_bf16_on_step_ctx() {
-        let ctx = StepCtx::new(1024 * 1024);
-        let mut n = Noise::torch_cpu(42);
-        let t_f32 = n.randn_tensor(&ctx, [2, 8], DType::F32).unwrap();
-        assert_eq!(t_f32.shape(), &[2, 8]);
-        assert_eq!(t_f32.dtype(), DType::F32);
-        let host = ctx.to_host_f32(&t_f32).unwrap();
-        assert_eq!(host, Noise::torch_cpu(42).randn_f32(16));
-
-        let mut n_bf16 = Noise::torch_cpu(42);
-        let t_bf16 = n_bf16.randn_tensor(&ctx, [2, 8], DType::Bf16).unwrap();
-        assert_eq!(t_bf16.dtype(), DType::Bf16);
     }
 }

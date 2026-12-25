@@ -165,7 +165,9 @@ export function VaultBody({ id }: { id: string }) {
   const [confirmation, setConfirmation] = useState("")
   const [recovery, setRecovery] = useState("")
   const [credential, setCredential] = useState<"passphrase" | "recovery">("passphrase")
-  const [newRecovery, setNewRecovery] = useState<string | null>(null)
+  // `locked`: the change that made it ended with the project locked, so it's shown all the same.
+  const [newRecovery, setNewRecovery] = useState<{ secret: string; locked: boolean } | null>(null)
+  const [unfinished, setUnfinished] = useState<string | null>(null)
   const [sourceRemoved, setSourceRemoved] = useState(false)
   const [ended, setEnded] = useState<number[]>([])
   const [idle, setIdle] = useState("1800")
@@ -181,7 +183,7 @@ export function VaultBody({ id }: { id: string }) {
 
   useEffect(() => {
     if (status?.state === "plain" || (status?.encrypted && status.state !== "unlocked")) {
-      setPassphrase(""); setConfirmation(""); setRecovery(""); setNewRecovery(null)
+      setPassphrase(""); setConfirmation(""); setRecovery(""); setNewRecovery((shown) => (shown?.locked ? shown : null))
     }
   }, [status?.encrypted, status?.state])
   useEffect(() => {
@@ -197,7 +199,7 @@ export function VaultBody({ id }: { id: string }) {
     }
     if (action === "encrypt") setSourceRemoved(false)
     setPassphrase(""); setConfirmation(""); setRecovery("")
-    setSkipped([])
+    setSkipped([]); setUnfinished(null)
     setOperation({ action, event: null })
     const stop = new AbortController()
     request.current = stop
@@ -229,10 +231,12 @@ export function VaultBody({ id }: { id: string }) {
       }
       if (bridge.projectEpoch(id) !== epoch) {
         // Conversion/rekey can briefly close their own view. Recheck that completed
-        // project before showing its secret; an unrelated lock suppresses late replies.
+        // project before showing what it says; an unrelated lock suppresses late replies.
+        // Not a recovery secret Calcifer still answers with: nothing shows it again.
         const completed = bridge.projectEpoch(id)
         const current = await client.vault(id)
-        if (!mounted.current || !["encrypt", "rotate"].includes(action) || !current.encrypted || current.state !== "unlocked" || bridge.projectEpoch(id) !== completed) {
+        const late = !current.encrypted || current.state !== "unlocked" || bridge.projectEpoch(id) !== completed
+        if (!mounted.current || !["encrypt", "rotate"].includes(action) || (late && !answer.recovery_secret)) {
           delete answer.recovery_secret
           await queries.invalidateQueries({ queryKey: vaultKey(id) })
           return current
@@ -240,8 +244,9 @@ export function VaultBody({ id }: { id: string }) {
         answer.vault = current
       }
       queries.setQueryData(vaultKey(id), answer.vault)
-      if (answer.recovery_secret) setNewRecovery(answer.recovery_secret)
-      if (action === "encrypt") setSourceRemoved(true)
+      if (answer.recovery_secret) setNewRecovery({ secret: answer.recovery_secret, locked: answer.vault.state !== "unlocked" })
+      setUnfinished(answer.unfinished ?? null)
+      if (action === "encrypt") setSourceRemoved(!answer.unfinished)
       if (answer.skipped_files?.length) setSkipped(answer.skipped_files)
       delete answer.recovery_secret
       await queries.invalidateQueries({ queryKey: ["projects"] })
@@ -300,7 +305,8 @@ export function VaultBody({ id }: { id: string }) {
         <p>Done, but these files were missing, so Cozy skipped them:</p>
         <ul>{skipped.map((file, at) => <li key={`${at}:${file}`}><code>{file}</code></li>)}</ul>
       </div>}
-      {newRecovery && status.encrypted && unlocked && <Recovery secret={newRecovery} onDone={() => setNewRecovery(null)} />}
+      {unfinished && <p className="warn">{unfinished}</p>}
+      {newRecovery && (newRecovery.locked || (status.encrypted && unlocked)) && <Recovery secret={newRecovery.secret} onDone={() => setNewRecovery(null)} />}
       {!status.encrypted ? (
         <form className="stack" onSubmit={(event) => submit(event, "encrypt")}>
           <p className="warn">Once the encrypted copy is verified, Cozy removes the unencrypted project. Other unencrypted copies made earlier, backups and shared cache copies aren't erased. Remove or secure those yourself.</p>

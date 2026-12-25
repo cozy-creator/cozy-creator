@@ -2,6 +2,7 @@
   "name": "cozy-web-journeys",
   "private": true,
   "version": "0.0.0",
+  "license": "MIT OR Apache-2.0",
   "packageManager": "pnpm@11.0.0",
   "type": "module",
   "scripts": {
@@ -11,6 +12,7 @@
     "test:gpu": "playwright test --grep @gpu",
     "smoke": "playwright test --config smoke.config.ts",
     "smoke:typing": "playwright test --config typing.config.ts",
+    "smoke:rewrite": "playwright test --config rewrite.config.ts",
     "test:all": "playwright test"
   },
   "devDependencies": {

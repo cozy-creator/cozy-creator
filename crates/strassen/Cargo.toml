@@ -17,13 +17,36 @@ default = []
 cuda = ["strassen-kernels/cuda", "varena/cuda", "dep:libloading"]
 # Dynamic Apple Silicon Metal / MPS FFI + varena unified-memory buffer pool.
 metal = ["strassen-kernels/metal", "varena/metal", "dep:libloading"]
+# Internal fault-injection and logit/draft capture hooks on SessionRequestHost (OFF in production).
+test-hooks = []
+
+[[test]]
+name = "cr434_author_api"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "cr434_external_consumers"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "cr444_controls"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "audit_controls"
+required-features = ["test-hooks"]
+
+[[example]]
+name = "cr434_gpu_conformance"
+required-features = ["test-hooks"]
 
 [dependencies]
 cozy-inputs-derive.workspace = true
 cozy-plugin-spec.workspace = true
 cozytensors.workspace = true
+platform = { workspace = true, features = ["seams-core"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 strassen-kernels = { workspace = true, default-features = false }
 strassen-media = { workspace = true, default-features = false }
 tensorfs = { workspace = true, default-features = false }

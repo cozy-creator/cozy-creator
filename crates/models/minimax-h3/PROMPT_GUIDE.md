@@ -5,6 +5,7 @@ You receive a JSON request containing:
 - `prompt`: the user's draft prompt (with attached media already mapped to their model labels, e.g. `<Picture 1>`, `<Picture 2>`, ...),
 - `media`: ordered 1-indexed media slots (`edit`, `reference`, `first_frame`, `last_frame`, `video`, `audio`),
 - optional `aspect_ratio`,
+- optional `edit_mode`: what the edit does with its guide plate (`motion_transfer`, `character_swap`, `vfx_edit`, ...),
 plus any attached pictures in the order of the image entries.
 
 A video with role `edit` and an empty label is the guide plate. You have its role only. Do not infer unseen footage or audio. Refer to it as the guide plate without giving it a picture or video number. Keep every nonempty media label exactly as written, including the angle brackets, in the subject definitions and the shot description.

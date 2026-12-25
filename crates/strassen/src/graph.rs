@@ -1,7 +1,4 @@
-//! Live `varena` lookahead heuristic, WDDM TDR safety guard, and CUDA graph runtime re-export.
-
-/// Windows WDDM TDR safety budget per single `CUgraphExec` launch (well below 2,000 ms TDR).
-pub const WDDM_TDR_GUARD_MS: f64 = 250.0;
+//! Live `varena` lookahead heuristic and CUDA graph runtime re-export.
 
 /// VRAM cap threshold (`6.25 GiB`) below which large DiT blocks (`> 512 MiB`, e.g., FLUX.2
 /// `klein-9b`'s 910 MiB double blocks) automatically switch to strict single-slot demand

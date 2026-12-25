@@ -151,6 +151,10 @@ joined?: boolean,
  */
 added: number,
 /**
+ * The takes that answer it, by id: those it added, and those going already that it joined (`Runs::join`).
+ */
+takes?: Array<string>,
+/**
  * What it added, each with what is ahead of it.
  */
 queued?: Array<QueuedNow>,
@@ -216,12 +220,16 @@ pinned?: boolean,
  */
 starred?: boolean,
 /**
+ * The answers of it whose calls Calcifer is doing there now.
+ */
+work?: Array<WorkNow>,
+/**
  * Its memo key's inputs now; None while something it reads has no state.
  */
 inputs?: string | null,
 /**
  * What an Enhanced draft written now is written from: its Original prompt and what it references. A draft whose `basis` differs
- * is stale, and a render sends Original.
+ * is stale, and a render doesn't send it.
  */
 basis?: string | null,
 /**
@@ -494,11 +502,11 @@ builtin?: boolean,
 wasm?: boolean, };
 
 /**
- * Who made a change to a project: the page (`client` names its tab), the CLI, or another client of the API.
+ * Who made a change to a project: the page (`client` names its tab), the CLI, a chat box of the project (`client` is its name), or another client of the API.
  */
 export type By = {
 /**
- * `page`, `cli` or `api`.
+ * `page`, `cli`, `chat` or `api`.
  */
 via: string, client?: string | null, };
 
@@ -541,6 +549,23 @@ export type Call = { run: string, index: number, function: string, label?: strin
  * What keyed a memoizable call's code (`Memo::basis`).
  */
 memo_basis?: string, };
+
+/**
+ * A function a chat's answer calls, its `arguments` as JSON. Calcifer does Cozy's own; who asked does any other, and says what it returned.
+ */
+export type Called = { id: string, name: string, arguments: string,
+/**
+ * One of Cozy's functions, which the box lists by name (cl-1486).
+ */
+own?: boolean,
+/**
+ * What it did, in a few words, once it has: `Changed shot_2`.
+ */
+did?: string,
+/**
+ * It did nothing: `did` says so.
+ */
+failed?: boolean, };
 
 /**
  * `GET /v1/projects/{id}/canvas`: each element's row, by name. A name with no row isn't listed, and the page places it.
@@ -605,6 +630,10 @@ export type ClientRun = {
  * `<package>/<function>`; empty: an encrypted project's.
  */
 function?: string,
+/**
+ * Single-authority human-readable display label computed once in Calcifer; empty for encrypted runs.
+ */
+display_label?: string,
 /**
  * The computer that sent it, as it names itself; empty: unnamed.
  */
@@ -877,9 +906,14 @@ run_ms: number,
 line: string, rent: RentFor, };
 
 /**
+ * Semantic UI role of a [`ToolField`] emitted from `cozy.package/1` metadata.
+ */
+export type FieldRole = "prompt" | "negative_prompt" | "chat_history" | "resolution" | "duration" | "shape" | "seed";
+
+/**
  * The control a box draws for a field.
  */
-export type FieldType = "words" | "prompt" | "toggle" | "number" | "choice" | "shape" | "slot" | "group" | "seed" | "timeline";
+export type FieldType = "words" | "prompt" | "toggle" | "number" | "choice" | "shape" | "slot" | "group" | "seed" | "timeline" | "mapping";
 
 /**
  * One attached file: `name` is an input's field path (`image`, `frames.0`) or a label, absent for
@@ -955,6 +989,20 @@ export type FoundPackage = { package: string, latest_release: string | null, cre
  * Authoritative update time when the Hub provides it.
  */
 updated_at?: string | null, };
+
+/**
+ * `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). A chat box whose `tools` lists it by
+ * name lets its model call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
+ */
+export type Function = { name: string, description: string,
+/**
+ * The JSON schema of its arguments.
+ */
+parameters: JsonValue,
+/**
+ * Called by a chat, it waits for its person's yes. A client's call is its own to make.
+ */
+asks: boolean, };
 
 /**
  * A GEMM kernel; one that served below its lane says what it served, what it wanted and why.
@@ -2272,7 +2320,12 @@ speculative?: boolean,
 /**
  * Human-readable label for a speculative preload (e.g. `Qwen-4`, or a model/package name).
  */
-label?: string, };
+label?: string,
+/**
+ * Single-authority human-readable display label computed once in Calcifer
+ * (consulting built-ins, installed `.wasm` packages, and component roles).
+ */
+display_label?: string, };
 
 /**
  * `POST /v1/orgs/{org}/claim` (`{hub}`): the org is the caller's once a handle it lists shows
@@ -2357,14 +2410,13 @@ lease_expires_at_ms?: number | null, };
 export type OutputText = { output: string, index: number, text: string, };
 
 /**
- * `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named
- * with what its publish warned of (its owner sees the warnings).
+ * `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named.
  */
 export type PackageDetail = {
 /**
  * As published: the Hub finds `qwen3-5` for `qwen3.5`.
  */
-package: string, latest_release: string | null, releases: Array<PackageRelease>, warnings?: Array<string>, };
+package: string, latest_release: string | null, releases: Array<PackageRelease>, };
 
 /**
  * One release of a package: when it was published and whether it is yanked.
@@ -2572,7 +2624,11 @@ path: string,
 /**
  * Where the trash keeps it, when the OS says (not the Windows Recycle Bin).
  */
-trashed?: string | null, };
+trashed?: string | null,
+/**
+ * Deleted: a line for each copy from an earlier storage change that Cozy had kept, as the project's record of them goes with it.
+ */
+kept?: Array<string>, };
 
 /**
  * One requested project's refusal, independent of the other projects on the same stream.
@@ -2714,7 +2770,11 @@ export type Question = { text: string,
 /**
  * Its text is longer than a read of the project says: this is how it begins, and its version's `fields` hold all of it.
  */
-cut?: boolean, files?: Array<string>, };
+cut?: boolean, files?: Array<string>,
+/**
+ * What the calls of the answer it goes on from returned.
+ */
+returned?: Array<Returned>, };
 
 /**
  * One thing a project has to do: running, with its run's number once it has one, else queued.
@@ -2806,6 +2866,11 @@ export type Readied = { id: string, state: string, readiness?: Readiness | null,
  * Human-readable label for what is being preloaded (e.g. `Qwen-4`, or a model/package name).
  */
 label?: string,
+/**
+ * Single-authority human-readable display label computed once in Calcifer
+ * (consulting built-ins, installed `.wasm` packages, and component roles).
+ */
+display_label?: string,
 /**
  * Model repository slug being preloaded, when known (e.g. `openuncensored/qwen4-35b-a3b-uncensored`).
  */
@@ -3099,6 +3164,11 @@ replayed_reasoning?: number | null,
 why: string, };
 
 /**
+ * What the call of id `call` returned.
+ */
+export type Returned = { call: string, output: string, };
+
+/**
  * One run as Calcifer holds it.
  */
 export type Run = {
@@ -3119,7 +3189,12 @@ name: string,
  * One another client of this account sent, as the machine it runs on numbers it: read there,
  * never held here.
  */
-machine_number?: number | null, kind: RunKind, target: string, hub: string, machine: string | null,
+machine_number?: number | null, kind: RunKind, target: string,
+/**
+ * Single-authority human-readable model/tool display label computed once in Calcifer
+ * (consulting built-ins and installed `.wasm` packages). Empty for redacted outsider runs.
+ */
+display_label?: string, hub: string, machine: string | null,
 /**
  * The name of the project its outputs land in; none for what is no person's run.
  */
@@ -3375,10 +3450,6 @@ agreed?: Agreed | null,
  */
 stays?: boolean,
 /**
- * Prompt enhancer choice (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
- */
-rewriter?: string | null,
-/**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean,
@@ -3407,6 +3478,10 @@ hub?: string,
  */
 approve?: boolean,
 /**
+ * A take already rendering that is what this asks for answers it, in place of a new one (`cozy render`).
+ */
+join?: boolean,
+/**
  * Pick up from here: one box's new take goes on from this take's frame, or a chat's from this answer (its frame is nothing).
  */
 pickup?: Pickup | null,
@@ -3414,6 +3489,10 @@ pickup?: Pickup | null,
  * What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
  */
 question?: string | null,
+/**
+ * What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
+ */
+returned?: Array<Returned>,
 /**
  * Explicit per-take seeds (`cozy render --seed A,B,C`), overriding any seed saved on the node.
  */
@@ -3428,7 +3507,7 @@ takes?: Array<string>,
  */
 agreed?: Agreed | null,
 /**
- * Per-render prompt enhancer override (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
+ * This render's prompt enhancer (`"auto"`, `"native"`, `"qwen4"` or `"off"`; Owner decision 2026-12-18).
  */
 rewriter?: string | null,
 /**
@@ -3762,7 +3841,40 @@ models?: Array<ToolModel>,
 /**
  * Optional native prompt rewriter / expander exposed by this tool.
  */
-native_rewriter?: ToolRewriter | null, };
+native_rewriter?: ToolRewriter | null,
+/**
+ * Declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
+ */
+role?: ToolRole,
+/**
+ * Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `llm`).
+ */
+category?: string,
+/**
+ * Omit this tool from the Canvas palette and node switcher (e.g. workflow-only utilities or `cozy/auto`).
+ */
+hidden_in_palette?: boolean,
+/**
+ * Disable automatic prompt enhancement for this tool.
+ */
+no_enhance?: boolean,
+/**
+ * Ephemeral / lightweight tool execution hint.
+ */
+ephemeral?: boolean,
+/**
+ * Explicit instruction-edit capability (`<edit:...>`), derived from `cozy.package/1`.
+ */
+supports_edit?: boolean | null,
+/**
+ * Deterministic fallback priority for `cozy/auto` routing (higher wins ties).
+ */
+router_priority?: number,
+/**
+ * Optional per-media-kind field lists for multi-kind tools (`cozy/auto`: `"image"`, `"video"`, `"audio"`),
+ * allowing `GET /v1/tools` to emit a single unique `cozy/auto` descriptor without colliding IDs.
+ */
+kind_fields?: { [key in string]: Array<ToolField> }, };
 
 /**
  * One thing a box asks for: a field of its tool's struct.
@@ -3843,7 +3955,19 @@ members?: Array<ToolField>,
 /**
  * A group of rows rather than one block.
  */
-list?: boolean, min_items?: number | null, max_items?: number | null, };
+list?: boolean, min_items?: number | null, max_items?: number | null,
+/**
+ * Semantic UI role (`prompt`, `negative_prompt`, `chat_history`, `resolution`, `duration`, `shape`, `seed`).
+ */
+role?: FieldRole | null,
+/**
+ * Promote this control into the Focus model bar (e.g. `megapixels`).
+ */
+promoted?: boolean,
+/**
+ * Declarative visibility predicate evaluated by Canvas UI (`"has_image_refs"`, `"!has_image_refs"`, etc.).
+ */
+visible_when?: string | null, };
 
 /**
  * One tool this computer would run poorly.
@@ -3899,7 +4023,27 @@ class?: string | null,
 /**
  * This slot reads raw weights rather than constructing a model.
  */
-weights?: boolean, };
+weights?: boolean,
+/**
+ * Human-readable label for Canvas `ModelPicker` (computed from manifest metadata).
+ */
+label?: string | null,
+/**
+ * Primary slot promoted out of "More components" in Canvas `ModelPicker` and preferred by Auto routing.
+ */
+primary?: boolean,
+/**
+ * Hide this slot from the Canvas `ModelPicker` UI.
+ */
+hidden?: boolean,
+/**
+ * Checkpoint or LoRA identities (`org/name`) incompatible with this slot in Canvas `ModelPicker`.
+ */
+incompatible_models?: Array<string>,
+/**
+ * Declarative visibility predicate for Canvas `ModelPicker` (`"has_image_refs"`, `"!has_image_refs"`, etc.).
+ */
+visible_when?: string | null, };
 
 /**
  * A tool's native prompt rewriter / expander that can replace Cozy's default Qwen-4 rewriter.
@@ -3921,6 +4065,11 @@ description?: string | null,
  * Model slot(s) in `Tool.models` backing this native rewriter.
  */
 slots?: Array<string>, };
+
+/**
+ * Declarative functional role of a callable / canvas tool in `cozy.package/1`.
+ */
+export type ToolRole = "generate" | "edit" | "upscale" | "remove_background" | "face" | "orbit" | "post_process" | "utility" | "llm";
 
 /**
  * `GET /v1/tools`: the same for every machine, and told changed on `/v1/events` (`tools.changed`).
@@ -4032,6 +4181,10 @@ deferred?: Array<string>,
  */
 owed?: string | null,
 /**
+ * Why what comes after the change couldn't be finished. The change itself is made: only this answer has its recovery secret.
+ */
+unfinished?: string | null,
+/**
  * What a lock says when another program holds this computer's project index open: the project's id stays in the index's
  * write log until that program closes (xs-220).
  */
@@ -4062,8 +4215,8 @@ state: string, path: string, view?: string | null, expires_at_ms?: number | null
  */
 holding?: string,
 /**
- * A line for each copy from an earlier storage change that Cozy moved out beside the project, for the person to check and
- * delete: said for as long as the copy is there.
+ * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
+ * next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
  */
 kept?: Array<string>, };
 
@@ -4158,6 +4311,14 @@ asked?: Question | null,
  */
 after?: string | null,
 /**
+ * A chat's: the functions its answer calls.
+ */
+calls?: Array<Called>,
+/**
+ * A chat's that worked on the project: why it stopped here. It goes on if a person says so (`WorkSay::GoOn`).
+ */
+ended?: string,
+/**
  * The machine keeping its latents, when one does: the box warns before a pickup if that machine is gone.
  */
 latents?: string | null,
@@ -4244,6 +4405,46 @@ export type Warning = { code: string, message: string, };
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
 export type When = { field: string, values?: Array<JsonValue>, };
+
+/**
+ * What a call of a chat's would do once its person agrees (`Function::asks`).
+ */
+export type WorkAsks = {
+/**
+ * The call that asks (`Called::id`).
+ */
+call: string,
+/**
+ * After `It wants to`: `render shot_1 (2 takes) and shot_2`.
+ */
+what: string,
+/**
+ * Of a render, as Render of those boxes would make it: each box it makes new takes of, and how many.
+ */
+takes?: { [key in string]: number }, };
+
+/**
+ * A chat whose answer called functions (cl-1486): the answer whose calls Calcifer is doing.
+ */
+export type WorkNow = {
+/**
+ * The answer's id (`VersionPrefix::id`).
+ */
+answer: string,
+/**
+ * What one of them asks a person first. Nothing goes on until they say (`WorkSay`).
+ */
+asks?: WorkAsks | null,
+/**
+ * It waits for a render they agreed to.
+ */
+renders?: boolean, };
+
+/**
+ * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing
+ * then (`Asset::work`).
+ */
+export type WorkSay = { "say": "agree", answer: string, asked: WorkAsks, on: Array<On>, agreed?: Agreed | null, } | { "say": "refuse", answer: string, call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
 
 /** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
 export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]

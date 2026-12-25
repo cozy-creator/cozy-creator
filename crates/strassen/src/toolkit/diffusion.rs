@@ -22,9 +22,6 @@ pub use solvers::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::v1::ctx::StepCtx;
-use crate::v1::nn::{cfg_blend, contiguous, copy_into, euler_step_in_place, scale_in_place};
-use crate::v1::tensor::{DType, Tensor};
 use crate::{Error, Result};
 
 /// Exact IEEE-754 round-to-nearest-even `f32 -> bf16` bit representation.
@@ -821,51 +818,6 @@ pub fn cfg_blend_f32(args: CfgArgs<'_, [f32]>, out: &mut [f32]) -> Result<()> {
     cfg_blend_slice_f32(args, out)
 }
 
-/// Device-resident CFG blend (`uncond + scale * (cond - uncond)`) supporting **both `DType::F32`
-/// and `DType::Bf16`** cleanly across CPU, CUDA, and Metal (never rejecting `F32` and never
-/// silently truncating `F32` to `Bf16`).
-pub fn cfg_blend_f32_or_bf16(ctx: &StepCtx, args: CfgArgs<'_, Tensor>) -> Result<Tensor> {
-    if !args.scale.is_finite() {
-        return Err(Error::Config(format!(
-            "cfg_blend_f32_or_bf16 requires finite scale, got {}",
-            args.scale
-        )));
-    }
-    args.cond.validate_live()?;
-    args.uncond.validate_live()?;
-    if args.cond.shape() != args.uncond.shape() || args.cond.dtype() != args.uncond.dtype() {
-        return Err(Error::Config(format!(
-            "cfg_blend_f32_or_bf16 mismatch: cond={:?} ({}), uncond={:?} ({})",
-            args.cond.shape(),
-            args.cond.dtype(),
-            args.uncond.shape(),
-            args.uncond.dtype()
-        )));
-    }
-    match args.cond.dtype() {
-        DType::Bf16 => cfg_blend(ctx, args.uncond, args.cond, args.scale),
-        DType::F32 => {
-            let cond_c = contiguous(ctx, args.cond)?;
-            let uncond_c = contiguous(ctx, args.uncond)?;
-            let mut out = ctx.alloc_like(&uncond_c)?;
-            // Exact `uncond + scale * (cond - uncond)` in F32 on CPU, CUDA, and Metal using
-            // device-resident F32 scratch ops (100% CUDA Graph safe, zero host sync).
-            ctx.scope(|s| {
-                let mut diff = s.alloc_like(&cond_c)?;
-                copy_into(s, &cond_c, &mut diff)?;
-                euler_step_in_place(s, &mut diff, &uncond_c, -1.0_f32)?;
-                copy_into(s, &uncond_c, &mut out)?;
-                euler_step_in_place(s, &mut out, &diff, args.scale)?;
-                Ok(())
-            })?;
-            Ok(out)
-        }
-        other => Err(Error::Unsupported(format!(
-            "cfg_blend_f32_or_bf16 supports F32 and Bf16, got {other}"
-        ))),
-    }
-}
-
 /// Exact strict-FP32 rectified-flow img2img initialization:
 /// `out[i] = (1 - t0) * start[i] + t0 * noise[i]` with **zero** silent F32->BF16 truncation.
 pub fn img2img_init(start: &[f32], noise: &[f32], t0: f64, out: &mut [f32]) -> Result<()> {
@@ -887,45 +839,6 @@ pub fn img2img_init(start: &[f32], noise: &[f32], t0: f64, out: &mut [f32]) -> R
         out[i] = (s * f64::from(start[i]) + t0 * f64::from(noise[i])) as f32;
     }
     Ok(())
-}
-
-/// Device-resident strict-FP32 img2img initialization: `(1 - t0) * start + t0 * noise`
-/// preserving full `DType::F32` precision.
-pub fn img2img_init_tensor(
-    ctx: &StepCtx,
-    start: &Tensor,
-    noise: &Tensor,
-    t0: f64,
-) -> Result<Tensor> {
-    if !t0.is_finite() || !(0.0..=1.0).contains(&t0) {
-        return Err(Error::Config(format!(
-            "img2img_init_tensor requires finite t0 in [0.0, 1.0], got {t0}"
-        )));
-    }
-    start.validate_live()?;
-    noise.validate_live()?;
-    if start.shape() != noise.shape() || start.dtype() != noise.dtype() {
-        return Err(Error::Config(format!(
-            "img2img_init_tensor mismatch: start={:?} ({}), noise={:?} ({})",
-            start.shape(),
-            start.dtype(),
-            noise.shape(),
-            noise.dtype()
-        )));
-    }
-    if start.dtype() != DType::F32 {
-        return Err(Error::Unsupported(format!(
-            "img2img_init_tensor requires F32 tensors to preserve full precision (got {})",
-            start.dtype()
-        )));
-    }
-    let start_c = contiguous(ctx, start)?;
-    let noise_c = contiguous(ctx, noise)?;
-    let mut out = ctx.alloc_like(&start_c)?;
-    copy_into(ctx, &start_c, &mut out)?;
-    scale_in_place(ctx, &mut out, (1.0 - t0) as f32)?;
-    euler_step_in_place(ctx, &mut out, &noise_c, t0 as f32)?;
-    Ok(out)
 }
 
 /// Floating-point precision used for sinusoidal frequency & trigonometric evaluation.
@@ -1469,57 +1382,11 @@ mod tests {
     }
 
     #[test]
-    fn named_cfg_args_and_f32_or_bf16_blend_preserve_direction_and_f32_precision() {
-        let ctx = StepCtx::new(1024 * 1024);
-        let cond_vals = [1.000_123_f32, -0.500_789, 2.345_678, 0.123_456];
-        let uncond_vals = [0.250_001_f32, 0.500_001, -0.654_321, 0.000_001];
-        let scale = 4.5_f32;
-
-        // Exact F32 tensor path — must NOT truncate to BF16!
-        let cond_f32 = ctx.from_host_f32(&cond_vals, [2, 2]).unwrap();
-        let uncond_f32 = ctx.from_host_f32(&uncond_vals, [2, 2]).unwrap();
-        let blended = cfg_blend_f32_or_bf16(
-            &ctx,
-            CfgArgs {
-                cond: &cond_f32,
-                uncond: &uncond_f32,
-                scale,
-            },
-        )
-        .unwrap();
-        assert_eq!(blended.dtype(), DType::F32);
-        let got = ctx.to_host_f32(&blended).unwrap();
-        let mut expected = [0.0_f32; 4];
-        cfg_blend_slice_f32(
-            CfgArgs {
-                cond: &cond_vals,
-                uncond: &uncond_vals,
-                scale,
-            },
-            &mut expected,
-        )
-        .unwrap();
-        for i in 0..4 {
-            assert!(
-                (got[i] - expected[i]).abs() < 1e-6,
-                "F32 CFG mismatch at {i}: got={}, want={}",
-                got[i],
-                expected[i]
-            );
-        }
-        // Verify BF16 path also works cleanly.
-        let cond_bf16 = ctx.from_host_f32_as_bf16(&cond_vals, [2, 2]).unwrap();
-        let uncond_bf16 = ctx.from_host_f32_as_bf16(&uncond_vals, [2, 2]).unwrap();
-        let blended_bf16 = cfg_blend_f32_or_bf16(
-            &ctx,
-            CfgArgs {
-                cond: &cond_bf16,
-                uncond: &uncond_bf16,
-                scale,
-            },
-        )
-        .unwrap();
-        assert_eq!(blended_bf16.dtype(), DType::Bf16);
+    fn named_cfg_args_blend_preserves_direction() {
+        let args = CfgArgs { cond: &[1.0_f32, -0.5][..], uncond: &[0.25_f32, 0.5][..], scale: 4.0 };
+        let mut out = [0.0_f32; 2];
+        cfg_blend_slice_f32(args, &mut out).unwrap();
+        assert_eq!(out, [3.25, -3.5]);
     }
 
     #[test]
@@ -1560,16 +1427,6 @@ mod tests {
             max_legacy_err > 1e-3,
             "BF16 init must exhibit >1e-3 max truncation loss, got {max_legacy_err}"
         );
-
-        let ctx = StepCtx::new(1024 * 1024);
-        let t_start = ctx.from_host_f32(&start, [4]).unwrap();
-        let t_noise = ctx.from_host_f32(&noise, [4]).unwrap();
-        let t_out = img2img_init_tensor(&ctx, &t_start, &t_noise, t0).unwrap();
-        assert_eq!(t_out.dtype(), DType::F32);
-        let got = ctx.to_host_f32(&t_out).unwrap();
-        for i in 0..4 {
-            assert!((got[i] - out[i]).abs() < 1e-6);
-        }
     }
 
     #[test]

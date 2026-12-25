@@ -1925,7 +1925,7 @@ impl WorkflowManager {
         after_seq: u64,
     ) -> Result<impl Stream<Item = Result<WorkflowEvent, Error>> + Send + 'static, Error> {
         let rec = self.lookup(actor, id)?;
-        let (backlog, rx, done) = {
+        let (backlog, rx, terminal) = {
             let guard = rec.lock().unwrap_or_else(|e| e.into_inner());
             let backlog: VecDeque<WorkflowEvent> = guard
                 .events
@@ -1934,19 +1934,23 @@ impl WorkflowManager {
                 .cloned()
                 .collect();
             let rx = guard.tx.subscribe();
-            let done = guard.state.status.is_terminal();
-            (backlog, rx, done)
+            let terminal = guard.state.status.is_terminal();
+            (backlog, rx, terminal)
         };
         let last_seen = backlog.back().map(|ev| ev.seq).unwrap_or(after_seq);
         let stream = futures_util::stream::unfold(
-            (backlog, rx, done, last_seen),
-            |(mut backlog, mut rx, done, mut last_seen)| async move {
-                if let Some(ev) = backlog.pop_front() {
-                    let is_done = matches!(ev.kind, WorkflowEventKind::Done { .. });
-                    let next_done = done && backlog.is_empty();
-                    return Some((Ok(ev), (backlog, rx, is_done || next_done, last_seen)));
+            (rec, backlog, rx, terminal, false, last_seen),
+            |(rec, mut backlog, mut rx, mut terminal, finished, mut last_seen)| async move {
+                if finished {
+                    return None;
                 }
-                if done {
+                if let Some(ev) = backlog.pop_front() {
+                    last_seen = last_seen.max(ev.seq);
+                    let is_done = matches!(ev.kind, WorkflowEventKind::Done { .. });
+                    let next_finished = is_done || (terminal && backlog.is_empty());
+                    return Some((Ok(ev), (rec, backlog, rx, terminal, next_finished, last_seen)));
+                }
+                if terminal {
                     return None;
                 }
                 loop {
@@ -1957,9 +1961,33 @@ impl WorkflowManager {
                             }
                             last_seen = ev.seq;
                             let is_done = matches!(ev.kind, WorkflowEventKind::Done { .. });
-                            return Some((Ok(ev), (backlog, rx, is_done, last_seen)));
+                            return Some((
+                                Ok(ev),
+                                (rec, backlog, rx, terminal || is_done, is_done, last_seen),
+                            ));
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            // Refill missed events from the record ring buffer so a lagged
+                            // subscriber never drops `WorkflowEventKind::Done` and stalls.
+                            let guard = rec.lock().unwrap_or_else(|e| e.into_inner());
+                            for ev in guard.events.iter().filter(|ev| ev.seq > last_seen) {
+                                backlog.push_back(ev.clone());
+                            }
+                            terminal |= guard.state.status.is_terminal();
+                            drop(guard);
+                            if let Some(ev) = backlog.pop_front() {
+                                last_seen = last_seen.max(ev.seq);
+                                let is_done = matches!(ev.kind, WorkflowEventKind::Done { .. });
+                                let next_finished = is_done || (terminal && backlog.is_empty());
+                                return Some((
+                                    Ok(ev),
+                                    (rec, backlog, rx, terminal, next_finished, last_seen),
+                                ));
+                            }
+                            if terminal {
+                                return None;
+                            }
+                        }
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }
                 }
@@ -2392,6 +2420,13 @@ struct EngineWorkflowBackend {
     dispatcher: Arc<dyn WorkflowDispatcher>,
 }
 
+/// The memo entry of a call with a key: its target's and input's too, and apart from `memo-put`'s entries, whose keys hold no space.
+fn call_memo(spec: &CallSpec) -> Option<String> {
+    let key = spec.memo_key.as_deref()?;
+    let call = serde_json::json!([key, spec.target.trim(), spec.input_json]).to_string();
+    Some(format!("call {}", tensorfs::sha256::hex_digest(call.as_bytes())))
+}
+
 impl EngineWorkflowBackend {
     fn authorize_memo_hit_outputs(&self, cached: &CachedCallOutput) {
         let mut memo_runs = BTreeSet::new();
@@ -2419,7 +2454,8 @@ impl EngineWorkflowBackend {
     }
 
     fn execute_one_call(&self, spec: CallSpec) -> Result<CallOutput, HostError> {
-        if let Some(ref key) = spec.memo_key {
+        let memo = call_memo(&spec);
+        if let Some(ref key) = memo {
             if let Ok(Some(bytes)) = self.dispatcher.memo_get(key) {
                 if let Ok(cached) = serde_json::from_slice::<CachedCallOutput>(&bytes) {
                     self.authorize_memo_hit_outputs(&cached);
@@ -2493,7 +2529,7 @@ impl EngineWorkflowBackend {
             }
         }
         let (_, output) = res?;
-        if let Some(ref key) = spec.memo_key {
+        if let Some(ref key) = memo {
             let cached = CachedCallOutput {
                 result_json: output.result_json.clone(),
                 artifacts: output
@@ -4567,7 +4603,10 @@ mod tests {
             artifacts: vec![(prior_ref.clone(), "image/png".into())],
         };
         let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-memo-2".into(), Arc::clone(&memo_store)));
-        dispatcher.memo_put("shared-step-key", &serde_json::to_vec(&cached).unwrap()).unwrap();
+        let call = |target: &str, input: &str| CallSpec { target: target.into(), input_json: input.into(), memo_key: Some("shared-step-key".into()) };
+        let entry = serde_json::to_vec(&cached).unwrap();
+        dispatcher.memo_put(&call_memo(&call("_/flux-2/image", "{}")).unwrap(), &entry).unwrap();
+        dispatcher.memo_put("own-key", &entry).unwrap();
 
         let (tx, _) = broadcast::channel(8);
         let record = Arc::new(Mutex::new(WorkflowRecord {
@@ -4583,9 +4622,15 @@ mod tests {
         };
 
         assert_eq!(backend.read_artifact_bytes(&prior_ref, 4096).unwrap_err().code, "unauthorized_artifact");
-        let out = backend.call(CallSpec { target: "_/flux-2/image".into(), input_json: "{}".into(), memo_key: Some("shared-step-key".into()) }).expect("memo hit");
+        // The same key on another target or input is another call, and `memo-put` answers none.
+        for other in [call("_/flux-2/edit", "{}"), call("_/flux-2/image", r#"{"seed":2}"#), CallSpec { memo_key: Some("own-key".into()), ..call("_/flux-2/image", "{}") }] {
+            backend.call(other).expect_err("no such call was kept");
+        }
+        let called = record.lock().unwrap().state.child_runs.len();
+        assert_eq!(backend.read_artifact_bytes(&prior_ref, 4096).unwrap_err().code, "unauthorized_artifact");
+        let out = backend.call(call("_/flux-2/image", "{}")).expect("memo hit");
         assert_eq!(out.artifacts[0].id, prior_ref);
-        assert!(record.lock().unwrap().state.child_runs.is_empty());
+        assert_eq!(record.lock().unwrap().state.child_runs.len(), called);
         assert_eq!(backend.read_artifact_bytes(&prior_ref, 4096).expect("memo-hit read"), payload_bytes);
         assert_eq!(backend.emit_output("hero", &prior_ref).expect("memo-hit emit"), prior_ref);
         assert_eq!(backend.read_artifact_bytes(&format!("run:{foreign_child}/outputs/image"), 4096).unwrap_err().code, "unauthorized_artifact");
@@ -5043,5 +5088,147 @@ mod tests {
 
         let _ = done_rx.recv();
         runs.service.force_stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn follow_on_terminal_workflow_drains_multi_event_backlog_and_terminates() {
+        use futures_util::StreamExt as _;
+        let manager = WorkflowManager::new();
+        let actor = owner_actor();
+        let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(MockDispatcher::default());
+        let (tx, _) = broadcast::channel(8);
+        let mut rec = WorkflowRecord {
+            owner_actor: actor_id(actor),
+            vault_scope: None,
+            state: WorkflowState {
+                id: "wf-term-backlog".into(),
+                name: "test.wasm".into(),
+                status: WorkflowStatus::Succeeded,
+                wasm_sha256: "a".repeat(64),
+                started_at_ms: 100,
+                finished_at_ms: Some(200),
+                ..Default::default()
+            },
+            events: VecDeque::new(),
+            next_seq: 0,
+            active_child_runs: Vec::new(),
+            authorized_memo_runs: BTreeSet::new(),
+            cancel: CancelSignal::new(),
+            timed_out: Arc::new(AtomicBool::new(false)),
+            dispatcher,
+            tx,
+        };
+        rec.push_event(WorkflowEventKind::Step {
+            target: "m/f".into(),
+            run_id: "r1".into(),
+            status: "running".into(),
+        });
+        rec.push_event(WorkflowEventKind::Step {
+            target: "m/f".into(),
+            run_id: "r2".into(),
+            status: "completed".into(),
+        });
+        {
+            let mut store = manager.inner.lock().unwrap();
+            store.order.push_back("wf-term-backlog".into());
+            store
+                .records
+                .insert("wf-term-backlog".into(), Arc::new(Mutex::new(rec)));
+        }
+        // Even with >= 2 non-Done backlog events on a terminal workflow, `follow` must drain
+        // all of them and terminate cleanly rather than clearing `terminal` and stalling.
+        let mut stream = Box::pin(manager.follow(actor, "wf-term-backlog", 0).unwrap());
+        let mut seqs = Vec::new();
+        let finished = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(item) = stream.next().await {
+                seqs.push(item.unwrap().seq);
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "terminal workflow stream must not hang");
+        assert_eq!(seqs, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn follow_after_broadcast_lag_refills_without_duplicates_and_reaches_done() {
+        use futures_util::StreamExt as _;
+        let manager = WorkflowManager::new();
+        let actor = owner_actor();
+        let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(MockDispatcher::default());
+        // Tiny broadcast capacity (2) so pushing 4 events before polling guarantees `RecvError::Lagged`.
+        let (tx, _) = broadcast::channel(2);
+        let mut rec = WorkflowRecord {
+            owner_actor: actor_id(actor),
+            vault_scope: None,
+            state: WorkflowState {
+                id: "wf-lag-dedup".into(),
+                name: "test.wasm".into(),
+                status: WorkflowStatus::Running,
+                wasm_sha256: "b".repeat(64),
+                started_at_ms: 100,
+                ..Default::default()
+            },
+            events: VecDeque::new(),
+            next_seq: 0,
+            active_child_runs: Vec::new(),
+            authorized_memo_runs: BTreeSet::new(),
+            cancel: CancelSignal::new(),
+            timed_out: Arc::new(AtomicBool::new(false)),
+            dispatcher,
+            tx,
+        };
+        rec.push_event(WorkflowEventKind::Status {
+            state: rec.state.clone(),
+        });
+        let rec = Arc::new(Mutex::new(rec));
+        {
+            let mut store = manager.inner.lock().unwrap();
+            store.order.push_back("wf-lag-dedup".into());
+            store
+                .records
+                .insert("wf-lag-dedup".into(), Arc::clone(&rec));
+        }
+
+        // Subscribe at seq 1 (so backlog is empty and subscriber sits on `rx`), then overflow `tx`.
+        let mut stream = Box::pin(manager.follow(actor, "wf-lag-dedup", 1).unwrap());
+        {
+            let mut guard = rec.lock().unwrap();
+            for step in 2..=5 {
+                guard.push_event(WorkflowEventKind::Step {
+                    target: "m/f".into(),
+                    run_id: format!("r-{step}"),
+                    status: "running".into(),
+                });
+            }
+        }
+        // Drain refilled events 2..=5, then push seq 6 (`Done`) after lag recovery so `rx` is polled again.
+        let mut seqs = Vec::new();
+        for _ in 0..4 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("lagged refill must not hang")
+                .expect("expected refilled event")
+                .unwrap();
+            seqs.push(ev.seq);
+        }
+        {
+            let mut guard = rec.lock().unwrap();
+            guard.state.status = WorkflowStatus::Succeeded;
+            guard.state.finished_at_ms = Some(200);
+            let final_state = guard.state.clone();
+            guard.push_event(WorkflowEventKind::Done { state: final_state });
+        }
+        let finished = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(item) = stream.next().await {
+                seqs.push(item.unwrap().seq);
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "post-lag Done must terminate stream");
+        assert_eq!(
+            seqs,
+            vec![2, 3, 4, 5, 6],
+            "refilled backlog must update last_seen so broadcast tail never duplicates seqs"
+        );
     }
 }

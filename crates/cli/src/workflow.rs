@@ -386,11 +386,10 @@ async fn watch_stream(
     on: Option<&str>,
     download_to: Option<&Path>,
 ) -> Result<ExitCode, Error> {
-    let base_path = calcifer_client::path(&["v1", "workflows", id]);
-    let stream_path = with_machine_query(base_path, on);
-    let mut stream = client.watch::<WorkflowEvent>(&stream_path).await?;
+    let mut stream = client.workflow_events(id, on);
     let mut final_state: Option<WorkflowState> = None;
     while let Some(ev) = stream.next().await {
+        let ev = ev?;
         if ctx.json {
             if output::try_ndjson(&workflow_ndjson_event(&ev))? == output::StdoutState::Closed {
                 return Ok(ExitCode::SUCCESS);

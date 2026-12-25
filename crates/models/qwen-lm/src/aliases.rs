@@ -2,6 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+/// Split `"{prefix}{digits}.{sub}"` into `(digits, sub)`.
+fn split_indexed<'a>(s: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    let (idx, sub) = s.strip_prefix(prefix)?.split_once('.')?;
+    (!idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit())).then_some((idx, sub))
+}
+
 /// Map Qwen vision, MTP, hybrid attention and per-layer tensors as well as shared text weights.
 pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
     // Normalize stock `llama.cpp b13235` split 4D vision patch kernel spelling (`v.patch_embd.weight.1`
@@ -22,11 +28,7 @@ pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
             "merger.linear_fc1" | "merger.mlp.0" => "mm.fc1".to_owned(),
             "merger.linear_fc2" | "merger.mlp.2" => "mm.fc2".to_owned(),
             _ => {
-                if let Some(after_blk) = vis.strip_prefix("blocks.") {
-                    let (idx, sub) = after_blk.split_once('.')?;
-                    if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
-                        return None;
-                    }
+                if let Some((idx, sub)) = split_indexed(vis, "blocks.") {
                     let mapped_sub = match sub {
                         "norm1" => "ln1",
                         "norm2" => "ln2",
@@ -37,11 +39,7 @@ pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
                         _ => return None,
                     };
                     format!("v.blk.{idx}.{mapped_sub}")
-                } else if let Some(after_ds) = vis.strip_prefix("deepstack_merger_list.") {
-                    let (idx, sub) = after_ds.split_once('.')?;
-                    if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
-                        return None;
-                    }
+                } else if let Some((idx, sub)) = split_indexed(vis, "deepstack_merger_list.") {
                     let mapped_sub = match sub {
                         "norm" => "norm",
                         "linear_fc1" | "mlp.0" => "fc1",
@@ -95,11 +93,7 @@ pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
             core.to_owned()
         }
         _ => {
-            if let Some(after_layers) = core.strip_prefix("layers.") {
-                let (layer_idx, sub) = after_layers.split_once('.')?;
-                if layer_idx.is_empty() || !layer_idx.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
+            if let Some((layer_idx, sub)) = split_indexed(core, "layers.") {
                 let mapped_sub = match sub {
                     // Qwen4Exp Hyper-Connections (`hc_attn`, `hc_ffn`)
                     "hc_attn.norm" => "hc_attn_norm",

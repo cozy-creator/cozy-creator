@@ -30,5 +30,5 @@ pub use model::{
     build_rpe_biases, crop_nchw_f32, dat2_forward, dat2_tile_plan, denormalize_nchw_f32,
     mount_dat2_checkpoint, nchw_f32_to_rgb8, normalize_nchw_f32, passes, picture_size,
     plane_extrema_u8, populate_synthetic_dat2_weights, replicate_pad_min16,
-    resize_lanczos3_plane_u8, resize_lanczos3_rgb8, rgb8_to_nchw_f32, upscale_rgba_with_fn,
+    resize_lanczos3_plane_u8, resize_lanczos3_rgb8, rgb8_to_nchw_f32,
 };

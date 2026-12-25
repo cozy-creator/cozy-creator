@@ -82,6 +82,7 @@ mod consumer_qwen_image_edit {
         forward: test_lm_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     #[entrypoint(package = "consumer-qwen", needs = qwen_needs)]
@@ -268,6 +269,7 @@ mod consumer_klein_base {
         forward: test_lm_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     #[entrypoint(package = "consumer-klein")]
@@ -703,6 +705,7 @@ mod consumer_routed_stateful {
         forward: test_lm_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     #[entrypoint(package = "consumer-routed")]

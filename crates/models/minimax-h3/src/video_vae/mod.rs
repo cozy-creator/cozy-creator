@@ -2,6 +2,7 @@
 //! `AutoencoderKLMiniMaxH3Image`, `AutoencoderKLPH3Image`) on the unified Strassen Developer API.
 
 pub mod decoder;
+pub(crate) mod distributed;
 pub mod encoder;
 pub mod tiling;
 
@@ -12,9 +13,9 @@ use strassen::manifest::WeightManifest;
 pub use decoder::{
     H3_VAE_INT8_MIN_TILE_TOKENS, H3DecoderMode, H3ViTDecoderConfig, PH3_IMAGE_FRAME_POSITION,
     Rgb8FrameChunk, build_h3_vit_decoder_rope_tables, decode_h3_vit_image_rgb8,
-    decode_h3_vit_video_streaming_rgb8, estimate_h3_video_decode_working_set_bytes,
-    forward_h3_vit_decoder_tiles, is_consumer_int8_vae_arch, resolve_h3_vae_block_quant_policy,
-    resolve_h3_vae_quant_policy, resolve_h3_vae_tile_batch_size, select_h3_video_decode_tiling,
+    estimate_h3_video_decode_working_set_bytes, forward_h3_vit_decoder_tiles,
+    is_consumer_int8_vae_arch, resolve_h3_vae_block_quant_policy, resolve_h3_vae_quant_policy,
+    resolve_h3_vae_tile_batch_size, select_h3_video_decode_tiling,
 };
 pub use encoder::{
     H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_clip_f32,
@@ -26,7 +27,7 @@ pub use tiling::{
     FRAME_PRE_PADDING, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD, H3SpatialDecodePlan,
     LatentStats, MIN_OVERLAP, PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO, TEMPORAL_RATIO,
     TEMPORAL_WINDOW_TOKENS, TILE_SIZE, TOKEN_DROP, TOKEN_OVERLAP, TOKENS_CHUNK_SIZE,
-    TemporalDecodePlan, TemporalEncodePlan, TemporalWindow, TileGridPlan, TilePlan, blend_f32,
+    TemporalDecodePlan, TemporalEncodePlan, TemporalWindow, TileGridPlan, AxisTilePlan, blend_f32,
     concat_axis_f32, denormalize_bf16_ncthw_bytes_to_rgb8_frames, denormalize_ncthw_to_rgb8_frames,
     f16_bits_to_f32, f32_to_f16_bits, h3_video_latent_stats, linear_blend_weights,
     normalize_rgb8_frames_to_ncthw, round_trip_f16_f32, round_trip_f16_slice,
@@ -40,7 +41,7 @@ use crate::{MinimaxH3Error, Result};
 pub const H3_VIDEO_VAE_CANONICAL_TENSOR_COUNT: usize = 703;
 
 /// Derive the exact combined encoder + decoder [`WeightManifest`] purely from `Ops::record`
-/// (single source of truth, zero `WeightLoader`).
+/// (single source of truth).
 pub fn h3_video_vae_manifest(
     enc_cfg: &H3VaeEncoderConfig,
     dec_cfg: &H3ViTDecoderConfig,

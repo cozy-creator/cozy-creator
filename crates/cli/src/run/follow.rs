@@ -442,6 +442,8 @@ pub(super) fn write_record(
         return writeln!(out, "{}", output::format_json(run));
     }
     if matches!(run.status, Status::Failed | Status::Canceled) {
+        // What it had said when it was cut, above why: said even where nobody reads that.
+        let kept = scalars(ctx, run, wrote, output::Record::new()).write(out).and_then(|()| out.flush());
         let mut line = match is_job(run) {
             true => format!("{} {}", named(run), status_word(run.status)),
             false => format!("Run {} {}", handle(run), status_word(run.status)),
@@ -455,7 +457,7 @@ pub(super) fn write_record(
             }
         }
         output::failure(ctx, &line, &failure_next(run));
-        return Ok(());
+        return kept;
     }
     fields_after(ctx, run, wrote).write(out)?;
     write_next(ctx, run, out)
@@ -617,6 +619,20 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
             }
         }
     }
+    record = scalars(ctx, run, wrote, record);
+    for row in &run.adjustments {
+        record = record.note(adjustment(row));
+    }
+    for warning in &run.warnings {
+        // A mention its function can't use was left out: said once, nothing to act on.
+        let said = if warning.code == api::calcifer::MENTION_UNUSED { "note" } else { "warning" };
+        record = record.note(format!("{said}: {}", warning.message));
+    }
+    record
+}
+
+/// The scalars of its result, but `wrote`.
+fn scalars(ctx: &Context, run: &Run, wrote: Option<&str>, mut record: output::Record) -> output::Record {
     if let Some(serde_json::Value::Object(result)) = &run.result {
         for (key, value) in result {
             let named = run.output.iter().any(|item| &item.name == key);
@@ -626,14 +642,6 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
             let text = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
             record = record.field(key, output::cut(ctx, &text, false));
         }
-    }
-    for row in &run.adjustments {
-        record = record.note(adjustment(row));
-    }
-    for warning in &run.warnings {
-        // A mention its function can't use was left out: said once, nothing to act on.
-        let said = if warning.code == api::calcifer::MENTION_UNUSED { "note" } else { "warning" };
-        record = record.note(format!("{said}: {}", warning.message));
     }
     record
 }
@@ -1067,6 +1075,8 @@ impl View {
         };
         match heard.rest(&item, text) {
             Some(rest) => self.words_to(&item, rest, out),
+            // Cut with the Calcifer that heard it, it kept a little less than was written here (cl-1500).
+            None if run.status != Status::Completed && heard.words(&item).starts_with(text) => Ok(()),
             None => {
                 self.over(out)?;
                 self.words_to(&item, text, out)
@@ -1356,6 +1366,14 @@ mod tests {
 
         out.clear();
         view.whole(&ended("Two dogs"), &heard, &mut out).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), format!("{over}Two dogs"));
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), format!("{over}Two dogs"));
+
+        // Cut partway, it keeps no more than was written: nothing to add. More of it is written, and another answer is one.
+        for (kept, adds) in [("A c", String::new()), ("A cat s", " s".into()), ("Two", format!("{over}Two"))] {
+            out.clear();
+            view.writing = Some("texts/1".into());
+            view.whole(&Run { result: Some(serde_json::json!({ "texts": [kept] })), ..run_with_status("failed") }, &heard, &mut out).unwrap();
+            assert_eq!(String::from_utf8(out.clone()).unwrap(), adds);
+        }
     }
 }

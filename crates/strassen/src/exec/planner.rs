@@ -25,9 +25,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::panic::resume_unwind;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
     BlockId, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
     TensorDesc, ValId, WeightRef,
@@ -811,9 +814,40 @@ pub struct CompiledPlan {
     #[serde(default)]
     pub segment_opts: Vec<SegmentOptEntry>,
     pub schedule: Vec<ScheduleOp>,
+    #[serde(skip)]
+    pub verified: Verified,
+}
+
+/// The receipt of a plan's first [`verify_schedule`], kept with the plan so that running it again
+/// doesn't check it again. A clone starts unchecked, since clones are what get edited.
+#[derive(Debug, Default)]
+pub struct Verified(OnceLock<CheckReceipt>);
+
+impl Clone for Verified {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Verified {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl CompiledPlan {
+    /// [`verify_schedule`] for a plan about to run on `graph`: the full check the first time, its
+    /// receipt after that. The check reads only the graph and the plan, and neither changes.
+    pub fn verify(&self, graph: &OpGraph) -> Result<CheckReceipt, CheckError> {
+        if graph.fingerprint == self.graph_fingerprint
+            && let Some(receipt) = self.verified.0.get()
+        {
+            return Ok(receipt.clone());
+        }
+        let receipt = verify_schedule(graph, self)?;
+        Ok(self.verified.0.get_or_init(|| receipt).clone())
+    }
+
     /// Look up the planner-verified [`ScheduleOptPlan`] for a contiguous `ComputeRun` range
     /// `[start_op..end_op)`.
     pub fn segment_opt(&self, start_op: usize, end_op: usize) -> Option<&ScheduleOptPlan> {
@@ -1481,7 +1515,12 @@ pub fn plan_residency_ladder_with_policy(
         "arena + pinned + explicit_slots + ulysses_comm",
     )?;
 
-    let mut plans: Vec<CompiledPlan> = Vec::new();
+    // The arena a rung runs in: striped rungs have one each.
+    let arena_of = |striped: Option<usize>| match striped {
+        None => (arena, None),
+        Some(at) => (&tiled_candidates[at].1, Some(tiled_candidates[at].2.as_slice())),
+    };
+    let mut tiers: Vec<Tier> = Vec::new();
     let mut seen_modes: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
     let mut candidates_evaluated: usize = 0;
 
@@ -1491,8 +1530,7 @@ pub fn plan_residency_ladder_with_policy(
     let mut try_push_tier = |mode: ResidencyMode,
                              pinned_prefix: usize,
                              ring_slots: usize,
-                             tier_arena: &ArenaLayout,
-                             tiles: Option<&[RowTile]>|
+                             striped: Option<usize>|
      -> Result<Option<u64>, PlanError> {
         if super::cancel::requested() { return Err(PlanError::Cancelled); }
         if candidates_evaluated >= policy.max_candidates {
@@ -1512,6 +1550,7 @@ pub fn plan_residency_ladder_with_policy(
             return Ok(None);
         }
         candidates_evaluated = candidates_evaluated.saturating_add(1);
+        let (tier_arena, tiles) = arena_of(striped);
 
         let max_tail_vmm = block_vmm_bytes
             .iter()
@@ -1548,9 +1587,7 @@ pub fn plan_residency_ladder_with_policy(
             if quant_scratch_vmm > 0 {
                 let with_scratch =
                     checked_add_u64(base_peak, quant_scratch_vmm, "peak + quant_act_scratch")?;
-                let strictly_smaller = plans
-                    .last()
-                    .is_none_or(|prev| with_scratch < prev.peak_total_vram_bytes);
+                let strictly_smaller = tiers.last().is_none_or(|prev| with_scratch < prev.peak_total);
                 if with_scratch <= cap && strictly_smaller {
                     (raw_quant_scratch, quant_scratch_vmm, with_scratch)
                 } else {
@@ -1570,32 +1607,23 @@ pub fn plan_residency_ladder_with_policy(
         let peak_total = checked_add_u64(peak_total, decode_scratch_vmm.unwrap_or(0), "peak + decode scratch")?;
         // Strictly decreasing ladder invariant: a higher- or equal-VRAM alternative must NEVER
         // be emitted as a lower-memory retry below an earlier tier!
-        if let Some(prev) = plans.last()
-            && peak_total >= prev.peak_total_vram_bytes
+        if let Some(prev) = tiers.last()
+            && peak_total >= prev.peak_total
         {
             return Ok(None);
         }
 
-        let compiled = build_compiled_plan(
-            graph,
-            tier_arena,
-            hw_budget,
+        tiers.push(Tier {
+            striped,
             mode,
             pinned_prefix,
-            effective_ring_slots,
-            tier_arena.vmm_window_bytes,
-            pinned_non_block_vmm,
-            &explicit_slot_vmm,
-            &block_vmm_bytes,
+            ring_slots: effective_ring_slots,
             max_tail_vmm,
             peak_total,
-            tier_quant_scratch_bytes,
-            tier_quant_scratch_vmm,
+            quant_scratch_bytes: tier_quant_scratch_bytes,
+            quant_scratch_vmm: tier_quant_scratch_vmm,
             decode_scratch_vmm,
-            &ulysses_plan,
-            tiles,
-        )?;
-        plans.push(compiled);
+        });
         Ok(Some(peak_total))
     };
 
@@ -1673,7 +1701,7 @@ pub fn plan_residency_ladder_with_policy(
         {
             None
         } else {
-            try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?
+            try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None)?
         }
     } else {
         None
@@ -1716,7 +1744,6 @@ pub fn plan_residency_ladder_with_policy(
                                 },
                                 stepdown_k,
                                 2,
-                                arena,
                                 None,
                             )?
                             .is_some()
@@ -1739,7 +1766,6 @@ pub fn plan_residency_ladder_with_policy(
                                 },
                                 alt_k,
                                 2,
-                                arena,
                                 None,
                             )?;
                         }
@@ -1764,7 +1790,6 @@ pub fn plan_residency_ladder_with_policy(
                             },
                             cand_k,
                             2,
-                            arena,
                             None,
                         )?
                         .is_some()
@@ -1784,31 +1809,29 @@ pub fn plan_residency_ladder_with_policy(
             ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
             0,
             2,
-            arena,
             None,
         )?;
     }
 
     // Tier 4: SingleSlot (1 block resident at a time).
     if policy.allow_single_slot && num_blocks >= 1 {
-        let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, arena, None)?;
+        let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, None)?;
     }
 
     // Tier 5: ActivationStriped { stripes: 2 | 4 } using REAL physically-tiled ArenaLayouts.
     if policy.allow_activation_striped {
         let ring_for_striped = usize::from(num_blocks >= 1);
-        for (stripes, tiled_arena, tiles) in &tiled_candidates {
+        for (at, (stripes, ..)) in tiled_candidates.iter().enumerate() {
             let _ = try_push_tier(
                 ResidencyMode::ActivationStriped { stripes: *stripes },
                 0,
                 ring_for_striped,
-                tiled_arena,
-                Some(tiles.as_slice()),
+                Some(at),
             )?;
         }
     }
 
-    if plans.is_empty() {
+    if tiers.is_empty() {
         return Err(PlanError::SearchExhausted {
             min_floor_bytes,
             cap_bytes: cap,
@@ -1819,6 +1842,36 @@ pub fn plan_residency_ladder_with_policy(
             ),
         });
     }
+
+    // A rung's plan needs nothing of the others', so they are built side by side.
+    let build = |tier: &Tier| {
+        let (tier_arena, tiles) = arena_of(tier.striped);
+        build_compiled_plan(
+            graph,
+            tier_arena,
+            hw_budget,
+            tier.mode,
+            tier.pinned_prefix,
+            tier.ring_slots,
+            tier_arena.vmm_window_bytes,
+            pinned_non_block_vmm,
+            &explicit_slot_vmm,
+            &block_vmm_bytes,
+            tier.max_tail_vmm,
+            tier.peak_total,
+            tier.quant_scratch_bytes,
+            tier.quant_scratch_vmm,
+            tier.decode_scratch_vmm,
+            &ulysses_plan,
+            tiles,
+        )
+    };
+    let plans = std::thread::scope(|threads| {
+        let lower: Vec<_> = tiers[1..].iter().map(|tier| threads.spawn(|| build(tier))).collect();
+        std::iter::once(build(&tiers[0]))
+            .chain(lower.into_iter().map(|plan| plan.join().unwrap_or_else(|panic| resume_unwind(panic))))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
 
     Ok(PlanLadder {
         graph_fingerprint: graph.fingerprint,
@@ -1872,6 +1925,20 @@ pub fn find_max_pinned_prefix(
         }
     }
     Ok(best_k)
+}
+
+/// A rung the search kept, before its plan is built.
+struct Tier {
+    mode: ResidencyMode,
+    pinned_prefix: usize,
+    ring_slots: usize,
+    /// Which tiled candidate's arena it runs in, if not the graph's own.
+    striped: Option<usize>,
+    max_tail_vmm: u64,
+    peak_total: u64,
+    quant_scratch_bytes: u64,
+    quant_scratch_vmm: u64,
+    decode_scratch_vmm: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2120,6 +2187,7 @@ fn build_compiled_plan(
         quant_act_scratch_bytes,
         segment_opts,
         schedule,
+        verified: Verified::default(),
     })
 }
 

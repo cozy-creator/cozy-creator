@@ -1,16 +1,13 @@
-//! RelayVSR configuration, upfront validation, checkpoint detection, `DitArchitecture`
-//! contract, and single-source-of-truth 834-tensor (`WanVSR`) / 200-tensor (`FlashVSR`) manifests.
+//! RelayVSR configuration, upfront validation, checkpoint detection, and single-source-of-truth
+//! 834-tensor (`WanVSR`) / 200-tensor (`FlashVSR`) weight specifications.
 
 use serde::{Deserialize, Serialize};
-use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen::weights::{WeightLoader, WeightManifest};
+use strassen::prelude::DType;
 use strassen::{Error, Result};
-use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
-use crate::attention::SpatialWindow;
-use crate::flash_vsr::FlashVsr;
-use crate::wan_vsr::WanVsr;
+/// Spatial 2D attention window `[rows, cols]`.
+pub type SpatialWindow = [usize; 2];
 
 /// Canonical architecture identifier (`config.json` `model.architecture`).
 pub const ARCHITECTURE_NAME: &str = "RelayVSR";
@@ -41,6 +38,30 @@ pub const FLASH_ENCODER_SCALE: usize = 4;
 
 /// Input LR frame replicate-padding alignment (`STRIDE = 8`, yielding `4 * 8 = 32` at 4× scale).
 pub const FRAME_STRIDE: usize = 8;
+
+fn component_tensor_shape<'a>(component: &'a Component, key: &str) -> Option<&'a [u64]> {
+    component
+        .tensors
+        .iter()
+        .find(|t| t.key == key)
+        .map(|t| t.shape.as_slice())
+}
+
+fn count_indexed_prefix(component: &Component, prefix: &str) -> Option<usize> {
+    let mut max_idx: Option<usize> = None;
+    for t in &component.tensors {
+        let Some(rest) = t.key.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some((idx_str, _)) = rest.split_once('.') else {
+            continue;
+        };
+        if let Ok(idx) = idx_str.parse::<usize>() {
+            max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+        }
+    }
+    max_idx.map(|m| m + 1)
+}
 
 /// Configuration for `WanVSR` (one-step distilled Wan2.2-TI2V-5B keyframe denoiser, 834 tensors).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,7 +113,7 @@ impl Default for WanVsrConfig {
 }
 
 impl WanVsrConfig {
-    /// Canonical RelayVSR `WanVSR` (`refvsr-wan-v1`, 834 BF16 tensors).
+    /// Canonical RelayVSR `WanVSR` (`refvsr-wan-v1`, 834 tensors).
     pub fn canonical() -> Self {
         Self {
             dim: 3072,
@@ -117,7 +138,8 @@ impl WanVsrConfig {
         }
     }
 
-    /// Compact valid `WanVSR` config for fast deterministic CPU unit tests.
+    /// Compact valid `WanVSR` config (`head_dim = 16`, CUDA `window_attention_3d`-compatible)
+    /// for fast deterministic CPU tests and `sm_120` CUDA plan bind checks.
     pub fn tiny_test() -> Self {
         Self {
             dim: 32,
@@ -202,7 +224,7 @@ impl WanVsrConfig {
                 self.lq_proj_hidden_dim1, self.lq_proj_hidden_dim2
             )));
         }
-        let mut span_sum: usize = 0;
+        let mut span_sum = 0usize;
         for (ax, &span) in self.rope_spans.iter().enumerate() {
             if span == 0 || !span.is_multiple_of(2) {
                 return Err(Error::Config(format!(
@@ -255,24 +277,76 @@ impl WanVsrConfig {
             .ok_or_else(|| Error::Config("WanVsrConfig proj_out_dim overflow".into()))
     }
 
-    /// Single-source-of-truth [`WeightManifest`] generated directly by [`WanVsr::load`].
-    pub fn manifest(&self) -> Result<WeightManifest> {
+    /// Exact tensor specification list (`834` tensors for [`Self::canonical`]).
+    pub fn weight_specs(&self, dtype: DType) -> Result<Vec<(String, Vec<usize>, DType)>> {
         self.validate()?;
-        let loader = WeightLoader::manifest();
-        let _ = WanVsr::load(&loader, self)?;
-        Ok(loader.finish_manifest())
-    }
+        let proj_out = self.proj_out_dim()?;
+        let [pt, ph, pw] = self.patch_size;
+        let unshuf_c = 3 * WAN_LQ_UNSHUFFLE_FACTOR * WAN_LQ_UNSHUFFLE_FACTOR;
+        let d = self.dim;
+        let mut specs = Vec::with_capacity(24 + self.num_layers * 27);
+        let mut push = |key: String, shape: Vec<usize>| specs.push((key, shape, dtype));
 
-    /// Exact expected tensors derived directly from [`Self::manifest`].
-    pub fn expected_tensors(&self) -> Result<Vec<ExpectedTensor>> {
-        Ok(self.manifest()?.to_expected_tensors())
+        // 24 shared tensors.
+        push("patch_embedding.weight".into(), vec![d, self.in_channels, pt, ph, pw]);
+        push("patch_embedding.bias".into(), vec![d]);
+        push("condition_embedder.time_embedder.linear_1.weight".into(), vec![d, self.freq_dim]);
+        push("condition_embedder.time_embedder.linear_1.bias".into(), vec![d]);
+        push("condition_embedder.time_embedder.linear_2.weight".into(), vec![d, d]);
+        push("condition_embedder.time_embedder.linear_2.bias".into(), vec![d]);
+        push("condition_embedder.time_proj.weight".into(), vec![6 * d, d]);
+        push("condition_embedder.time_proj.bias".into(), vec![6 * d]);
+        push("condition_embedder.text_embedder.linear_1.weight".into(), vec![d, self.text_dim]);
+        push("condition_embedder.text_embedder.linear_1.bias".into(), vec![d]);
+        push("condition_embedder.text_embedder.linear_2.weight".into(), vec![d, d]);
+        push("condition_embedder.text_embedder.linear_2.bias".into(), vec![d]);
+        push("lq_proj.conv1.weight".into(), vec![self.lq_proj_hidden_dim1, unshuf_c, 1, 1]);
+        push("lq_proj.conv1.bias".into(), vec![self.lq_proj_hidden_dim1]);
+        push("lq_proj.norm1.weight".into(), vec![self.lq_proj_hidden_dim1, 1, 1]);
+        push(
+            "lq_proj.conv2.weight".into(),
+            vec![self.lq_proj_hidden_dim2, self.lq_proj_hidden_dim1, 3, 3],
+        );
+        push("lq_proj.conv2.bias".into(), vec![self.lq_proj_hidden_dim2]);
+        push("lq_proj.norm2.weight".into(), vec![self.lq_proj_hidden_dim2, 1, 1]);
+        push("lq_proj.out_proj.weight".into(), vec![d, self.lq_proj_hidden_dim2]);
+        push("lq_proj.out_proj.bias".into(), vec![d]);
+        push("proj_out.weight".into(), vec![proj_out, d]);
+        push("proj_out.bias".into(), vec![proj_out]);
+        push("scale_shift_table".into(), vec![1, 2, d]);
+        push("prompt_embeds".into(), vec![1, self.text_tokens, self.text_dim]);
+
+        // 27 tensors per transformer block.
+        for i in 0..self.num_layers {
+            let p = format!("blocks.{i}");
+            for attn in ["attn1", "attn2"] {
+                push(format!("{p}.{attn}.to_q.weight"), vec![d, d]);
+                push(format!("{p}.{attn}.to_q.bias"), vec![d]);
+                push(format!("{p}.{attn}.to_k.weight"), vec![d, d]);
+                push(format!("{p}.{attn}.to_k.bias"), vec![d]);
+                push(format!("{p}.{attn}.to_v.weight"), vec![d, d]);
+                push(format!("{p}.{attn}.to_v.bias"), vec![d]);
+                push(format!("{p}.{attn}.to_out.0.weight"), vec![d, d]);
+                push(format!("{p}.{attn}.to_out.0.bias"), vec![d]);
+                push(format!("{p}.{attn}.norm_q.weight"), vec![d]);
+                push(format!("{p}.{attn}.norm_k.weight"), vec![d]);
+            }
+            push(format!("{p}.norm2.weight"), vec![d]);
+            push(format!("{p}.norm2.bias"), vec![d]);
+            push(format!("{p}.ffn.net.0.proj.weight"), vec![self.ffn_dim, d]);
+            push(format!("{p}.ffn.net.0.proj.bias"), vec![self.ffn_dim]);
+            push(format!("{p}.ffn.net.2.weight"), vec![d, self.ffn_dim]);
+            push(format!("{p}.ffn.net.2.bias"), vec![d]);
+            push(format!("{p}.scale_shift_table"), vec![1, 6, d]);
+        }
+
+        Ok(specs)
     }
 
     /// Infer [`WanVsrConfig`] from a `tensorfs` `wan` component's tensor shapes.
     pub fn from_component(component: &Component) -> Result<Self> {
-        let insp = ComponentInspector::new(component);
         let shape_of = |key: &str| -> Result<&[u64]> {
-            insp.tensor_shape(key)
+            component_tensor_shape(component, key)
                 .ok_or_else(|| Error::Weights(format!("WanVSR component missing tensor {key:?}")))
         };
 
@@ -343,8 +417,7 @@ impl WanVsrConfig {
         }
         let out_channels = (proj_out[0] as usize) / patch_prod;
 
-        let num_layers = insp
-            .count_indexed_prefix("blocks.")
+        let num_layers = count_indexed_prefix(component, "blocks.")
             .ok_or_else(|| Error::Weights("WanVSR component contains no blocks.<i/> tensors".into()))?;
 
         let mut cfg = Self::canonical();
@@ -408,7 +481,7 @@ pub struct FlashVsrConfig {
     pub kv_heads: usize,
     /// Per-head dimension (`64`).
     pub head_dim: usize,
-    /// SwiGLU feed-forward hidden width (`ceil(dim * mlp_ratio / 64) * 64 = 1408`).
+    /// SwiGLU feed-forward hidden width (`1408`).
     pub hidden: usize,
     /// Keyframe condition latent channels (`48`).
     pub condition_channels: usize,
@@ -462,15 +535,16 @@ impl FlashVsrConfig {
         }
     }
 
-    /// Compact valid `FlashVSR` config for fast deterministic CPU unit tests.
+    /// Compact valid `FlashVSR` config (`head_dim = 16`, CUDA `window_attention_3d`-compatible)
+    /// for fast deterministic CPU tests and `sm_120` CUDA plan bind checks.
     pub fn tiny_test() -> Self {
         Self {
             variant: FlashVariant::Custom,
             depth: 2,
-            dim: 32,
+            dim: 64,
             heads: 4,
             kv_heads: 2,
-            head_dim: 8,
+            head_dim: 16,
             hidden: 64,
             condition_channels: 8,
             encoder_channels: [8, 16, 16],
@@ -478,7 +552,7 @@ impl FlashVsrConfig {
             upscale_factor: 4,
             rope_theta: 10000.0,
             norm_eps: 1e-5,
-            rope_spans: [2, 2, 4],
+            rope_spans: [4, 6, 6],
             cond_window: [4, 4],
             video_window: [2, 2],
             history_frames: 1,
@@ -487,7 +561,12 @@ impl FlashVsrConfig {
 
     /// Validate all `FlashVSR` structural hyperparameters upfront.
     pub fn validate(&self) -> Result<()> {
-        if self.depth == 0 || self.dim == 0 || self.heads == 0 || self.kv_heads == 0 || self.head_dim == 0 {
+        if self.depth == 0
+            || self.dim == 0
+            || self.heads == 0
+            || self.kv_heads == 0
+            || self.head_dim == 0
+        {
             return Err(Error::Config(format!(
                 "FlashVsrConfig requires positive depth/dim/heads/kv_heads/head_dim, got depth={}, dim={}, heads={}, kv_heads={}, head_dim={}",
                 self.depth, self.dim, self.heads, self.kv_heads, self.head_dim
@@ -509,7 +588,11 @@ impl FlashVsrConfig {
                 self.heads, self.kv_heads
             )));
         }
-        if self.hidden == 0 || self.condition_channels == 0 || self.spatial_head_dim == 0 || self.upscale_factor == 0 {
+        if self.hidden == 0
+            || self.condition_channels == 0
+            || self.spatial_head_dim == 0
+            || self.upscale_factor == 0
+        {
             return Err(Error::Config(format!(
                 "FlashVsrConfig requires positive hidden/condition_channels/spatial_head_dim/upscale_factor, got ({}, {}, {}, {})",
                 self.hidden, self.condition_channels, self.spatial_head_dim, self.upscale_factor
@@ -533,7 +616,7 @@ impl FlashVsrConfig {
                 self.norm_eps
             )));
         }
-        let mut span_sum: usize = 0;
+        let mut span_sum = 0usize;
         for (ax, &span) in self.rope_spans.iter().enumerate() {
             if span == 0 || !span.is_multiple_of(2) {
                 return Err(Error::Config(format!(
@@ -550,7 +633,10 @@ impl FlashVsrConfig {
                 self.head_dim
             )));
         }
-        for (name, win) in [("cond_window", self.cond_window), ("video_window", self.video_window)] {
+        for (name, win) in [
+            ("cond_window", self.cond_window),
+            ("video_window", self.video_window),
+        ] {
             if win[0] < 2 || win[1] < 2 || !win[0].is_multiple_of(2) || !win[1].is_multiple_of(2) {
                 return Err(Error::Config(format!(
                     "FlashVsrConfig {name} {win:?} must have even dimensions >= 2"
@@ -586,29 +672,71 @@ impl FlashVsrConfig {
             .ok_or_else(|| Error::Config("FlashVsrConfig residual_out_channels overflow".into()))
     }
 
-    /// Single-source-of-truth [`WeightManifest`] generated directly by [`FlashVsr::load`].
-    pub fn manifest(&self) -> Result<WeightManifest> {
+    /// Exact tensor specification list (`200` tensors for [`Self::canonical`], including
+    /// training-only `condition_rgb_projection` for 200/200 checkpoint bijection).
+    pub fn weight_specs(&self, dtype: DType) -> Result<Vec<(String, Vec<usize>, DType)>> {
         self.validate()?;
-        let loader = WeightLoader::manifest();
-        let _ = FlashVsr::load(&loader, self)?;
-        Ok(loader.finish_manifest())
-    }
+        let kv_dim = self.kv_dim()?;
+        let res_ch = self.residual_out_channels()?;
+        let [c0, c1, c2] = self.encoder_channels;
+        let d = self.dim;
+        let mut specs = Vec::with_capacity(20 + self.depth * 18);
+        let mut push = |key: String, shape: Vec<usize>| specs.push((key, shape, dtype));
 
-    /// Exact expected tensors derived directly from [`Self::manifest`].
-    pub fn expected_tensors(&self) -> Result<Vec<ExpectedTensor>> {
-        Ok(self.manifest()?.to_expected_tensors())
+        // 20 shared tensors.
+        push("lr_encoder.layers.0.weight".into(), vec![c0, 3, 3, 3]);
+        push("lr_encoder.layers.0.bias".into(), vec![c0]);
+        push("lr_encoder.layers.2.weight".into(), vec![c1, c0, 3, 3]);
+        push("lr_encoder.layers.2.bias".into(), vec![c1]);
+        push("lr_encoder.layers.4.weight".into(), vec![c2, c1, 3, 3]);
+        push("lr_encoder.layers.4.bias".into(), vec![c2]);
+        push("lr_encoder.layers.6.weight".into(), vec![d, c2, 1, 1]);
+        push("lr_encoder.layers.6.bias".into(), vec![d]);
+        push("lr_encoder.norm.weight".into(), vec![d]);
+        push("condition_encoder.projection.weight".into(), vec![d, self.condition_channels, 1, 1]);
+        push("condition_encoder.projection.bias".into(), vec![d]);
+        push("condition_encoder.norm.weight".into(), vec![d]);
+        push("video_type_embedding".into(), vec![1, 1, d]);
+        push("condition_type_embedding".into(), vec![1, 1, d]);
+        push("spatial_head.0.weight".into(), vec![self.spatial_head_dim, d]);
+        push("spatial_head.0.bias".into(), vec![self.spatial_head_dim]);
+        push("residual_projection.weight".into(), vec![res_ch, self.spatial_head_dim]);
+        push("residual_projection.bias".into(), vec![res_ch]);
+        push("condition_rgb_projection.weight".into(), vec![res_ch, self.spatial_head_dim]);
+        push("condition_rgb_projection.bias".into(), vec![res_ch]);
+
+        // 18 tensors per transformer block.
+        for i in 0..self.depth {
+            let p = format!("backbone.blocks.{i}");
+            push(format!("{p}.attention_norm.weight"), vec![d]);
+            push(format!("{p}.attention.query.weight"), vec![d, d]);
+            push(format!("{p}.attention.query.bias"), vec![d]);
+            push(format!("{p}.attention.key.weight"), vec![kv_dim, d]);
+            push(format!("{p}.attention.key.bias"), vec![kv_dim]);
+            push(format!("{p}.attention.value.weight"), vec![kv_dim, d]);
+            push(format!("{p}.attention.value.bias"), vec![kv_dim]);
+            push(format!("{p}.attention.condition_key.weight"), vec![kv_dim, d]);
+            push(format!("{p}.attention.condition_key.bias"), vec![kv_dim]);
+            push(format!("{p}.attention.condition_value.weight"), vec![kv_dim, d]);
+            push(format!("{p}.attention.condition_value.bias"), vec![kv_dim]);
+            push(format!("{p}.attention.key_norm.weight"), vec![self.head_dim]);
+            push(format!("{p}.attention.value_norm.weight"), vec![self.head_dim]);
+            push(format!("{p}.attention.output.weight"), vec![d, d]);
+            push(format!("{p}.attention.output.bias"), vec![d]);
+            push(format!("{p}.feed_forward_norm.weight"), vec![d]);
+            push(format!("{p}.feed_forward.gate_up_proj.weight"), vec![2 * self.hidden, d]);
+            push(format!("{p}.feed_forward.down.weight"), vec![d, self.hidden]);
+        }
+
+        Ok(specs)
     }
 
     /// Infer [`FlashVsrConfig`] from a `tensorfs` `flash` component's tensor shapes.
     pub fn from_component(component: &Component) -> Result<Self> {
-        let insp = ComponentInspector::new(component);
-        let shape_of = |key: &str| -> Result<&[u64]> {
-            insp.tensor_shape(key)
-                .ok_or_else(|| Error::Weights(format!("FlashVSR component missing tensor {key:?}")))
-        };
-
         let expect_rank = |key: &str, rank: usize| -> Result<&[u64]> {
-            let sh = shape_of(key)?;
+            let sh = component_tensor_shape(component, key).ok_or_else(|| {
+                Error::Weights(format!("FlashVSR component missing tensor {key:?}"))
+            })?;
             if sh.len() != rank {
                 return Err(Error::Config(format!(
                     "FlashVSR {key} expected {rank}D shape, got {sh:?}"
@@ -656,9 +784,9 @@ impl FlashVsrConfig {
         }
         let upscale_factor = shuffle / FLASH_ENCODER_SCALE;
 
-        let depth = insp
-            .count_indexed_prefix("backbone.blocks.")
-            .ok_or_else(|| Error::Weights("FlashVSR component contains no backbone.blocks.<i/> tensors".into()))?;
+        let depth = count_indexed_prefix(component, "backbone.blocks.").ok_or_else(|| {
+            Error::Weights("FlashVSR component contains no backbone.blocks.<i/> tensors".into())
+        })?;
 
         let variant = [
             FlashVariant::HalfS,
@@ -703,7 +831,7 @@ impl Default for RelayVsrConfig {
 }
 
 impl RelayVsrConfig {
-    /// Canonical RelayVSR checkpoint configuration (`kopper/relayvsr@0.2.0`).
+    /// Canonical RelayVSR checkpoint configuration (`kopper/relayvsr@0.2.1`).
     pub fn canonical() -> Self {
         Self {
             wan: WanVsrConfig::canonical(),
@@ -711,7 +839,7 @@ impl RelayVsrConfig {
         }
     }
 
-    /// Compact valid paired configuration for fast deterministic CPU unit tests.
+    /// Compact valid paired configuration for fast deterministic CPU & bind tests.
     pub fn tiny_test() -> Self {
         Self {
             wan: WanVsrConfig::tiny_test(),
@@ -756,87 +884,4 @@ pub fn looks_like_flash_vsr_component(component: &Component) -> bool {
         && has("backbone.blocks.0.attention.key_norm.weight")
         && has("backbone.blocks.0.attention.value_norm.weight")
         && has("residual_projection.weight")
-}
-
-/// RelayVSR architecture descriptor implementing [`DitArchitecture`] (`ModelFamily::RelayVsr`).
-#[derive(Debug, Clone)]
-pub struct RelayVsrModel {
-    pub config: RelayVsrConfig,
-}
-
-impl Default for RelayVsrModel {
-    fn default() -> Self {
-        Self::canonical()
-    }
-}
-
-impl RelayVsrModel {
-    /// Construct a `RelayVsrModel` from validated configuration.
-    pub fn new(config: RelayVsrConfig) -> Result<Self> {
-        config.validate()?;
-        Ok(Self { config })
-    }
-
-    /// Canonical `RelayVSR` model (`WanVSR` 834 tensors + `FlashVSR` 200 tensors).
-    pub fn canonical() -> Self {
-        Self {
-            config: RelayVsrConfig::canonical(),
-        }
-    }
-
-    /// Single-source-of-truth 834-tensor `WanVSR` manifest.
-    pub fn wan_manifest(&self) -> Result<WeightManifest> {
-        self.config.wan.manifest()
-    }
-
-    /// Single-source-of-truth 200-tensor `FlashVSR` manifest.
-    pub fn flash_manifest(&self) -> Result<WeightManifest> {
-        self.config.flash.manifest()
-    }
-
-    /// Expected `WanVSR` tensors (`834` for canonical config).
-    pub fn wan_expected_tensors(&self) -> Result<Vec<ExpectedTensor>> {
-        self.config.wan.expected_tensors()
-    }
-
-    /// Expected `FlashVSR` tensors (`200` for canonical config).
-    pub fn flash_expected_tensors(&self) -> Result<Vec<ExpectedTensor>> {
-        self.config.flash.expected_tensors()
-    }
-}
-
-impl DitArchitecture for RelayVsrModel {
-    fn family(&self) -> &'static str {
-        "relay-vsr"
-    }
-
-    fn variant_name(&self) -> String {
-        if self.config == RelayVsrConfig::canonical() {
-            "relayvsr-wan2.2-ti2v-5b-flash-s".to_owned()
-        } else {
-            format!(
-                "relayvsr-custom-wan{}l-flash{}l",
-                self.config.wan.num_layers, self.config.flash.depth
-            )
-        }
-    }
-
-    fn component_name(&self) -> &'static str {
-        WAN_COMPONENT_NAME
-    }
-
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.config
-            .wan
-            .expected_tensors()
-            .expect("validated WanVsrConfig manifest")
-    }
-
-    fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        self.config
-            .wan
-            .manifest()
-            .expect("validated WanVsrConfig manifest")
-            .to_block_group_specs()
-    }
 }

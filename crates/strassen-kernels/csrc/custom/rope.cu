@@ -67,47 +67,6 @@ __global__ void rope_4d_kernel(
     }
 }
 
-__global__ void rope_split_per_head_kernel(
-    __nv_bfloat16* __restrict__ q,
-    __nv_bfloat16* __restrict__ k,
-    const float* __restrict__ cos_table,
-    const float* __restrict__ sin_table,
-    int batch,
-    int seq,
-    int heads,
-    int head_dim,
-    int64_t q_seq_stride,
-    int64_t k_seq_stride) {
-    const int half_dim = head_dim >> 1;
-    const int64_t total_pairs = static_cast<int64_t>(batch) * seq * heads * half_dim;
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total_pairs) {
-        return;
-    }
-    const int pair = static_cast<int>(idx % half_dim);
-    int64_t tmp = idx / half_dim;
-    const int head = static_cast<int>(tmp % heads);
-    tmp /= heads;
-    const int s = static_cast<int>(tmp % seq);
-    const int b = static_cast<int>(tmp / seq);
-
-    // Table layout: [seq, heads, head_dim / 2] (distinct frequencies per head for LTX2 split RoPE).
-    const int64_t f_idx =
-        (static_cast<int64_t>(s) * heads + static_cast<int64_t>(head)) * half_dim + pair;
-    const float c = cos_table[f_idx];
-    const float sv = sin_table[f_idx];
-
-    const int64_t q_base = (static_cast<int64_t>(b) * seq + s) * q_seq_stride
-                           + static_cast<int64_t>(head) * head_dim;
-    apply_rope_pair(q + q_base, pair, half_dim, c, sv, 0);
-
-    if (k != nullptr) {
-        const int64_t k_base = (static_cast<int64_t>(b) * seq + s) * k_seq_stride
-                               + static_cast<int64_t>(head) * head_dim;
-        apply_rope_pair(k + k_base, pair, half_dim, c, sv, 0);
-    }
-}
-
 template <int kWarpsPerBlock>
 __global__ void qk_norm_rope_kernel(
     __nv_bfloat16* q,
@@ -416,41 +375,6 @@ STRASSEN_EXPORT int rope_4d_bf16(
         eff_q,
         eff_k,
         interleaved);
-    return static_cast<int>(cudaGetLastError());
-}
-
-STRASSEN_EXPORT int rope_split_per_head_bf16(
-    void* q,
-    void* k,
-    const float* cos_table,
-    const float* sin_table,
-    int batch,
-    int seq,
-    int heads,
-    int head_dim,
-    int64_t q_seq_stride,
-    int64_t k_seq_stride,
-    cudaStream_t stream) {
-    if (batch <= 0 || seq <= 0 || heads <= 0 || head_dim <= 0 || (head_dim & 1) != 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
-    const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
-    const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;
-    const int64_t total_pairs = static_cast<int64_t>(batch) * seq * heads * (head_dim >> 1);
-    constexpr int kThreads = 256;
-    const unsigned int blocks = static_cast<unsigned int>((total_pairs + kThreads - 1) / kThreads);
-    rope_split_per_head_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<__nv_bfloat16*>(q),
-        static_cast<__nv_bfloat16*>(k),
-        cos_table,
-        sin_table,
-        batch,
-        seq,
-        heads,
-        head_dim,
-        eff_q,
-        eff_k);
     return static_cast<int>(cudaGetLastError());
 }
 

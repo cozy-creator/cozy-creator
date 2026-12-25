@@ -500,6 +500,31 @@ mod tests {
         ] {
             assert!(!safe(bad));
         }
+        // cl-1472: tracked Rust source named `env.rs` is code (still content-scanned), never
+        // refused as a `.env` file, while `.env` / `.env.*` remain refused.
+        let repo_env = checkout();
+        let env_root = repo_env.path();
+        fs::create_dir_all(env_root.join("crates/api/src")).unwrap();
+        fs::write(
+            env_root.join("crates/api/src/env.rs"),
+            "pub fn daemon_env() -> &'static str { \"clean\" }\n",
+        )
+        .unwrap();
+        git(env_root, &["add", "crates/api/src/env.rs"]).unwrap();
+        let archive = pack_checkout(env_root).expect("crates/api/src/env.rs must be allowed");
+        let mut zip = ZipArchive::new(archive.as_file()).unwrap();
+        assert!(zip.by_name("crates/api/src/env.rs").is_ok());
+
+        // Non-build dotenv files (`.env.local`) stay excluded from the archive and flagged by `sensitive()`.
+        assert!(!sensitive("crates/api/src/env.rs"));
+        assert!(sensitive("crates/.env"));
+        assert!(sensitive("crates/.env.local"));
+        assert!(sensitive("crates/local.env"));
+        fs::write(env_root.join("crates/.env.local"), "FOO=bar\n").unwrap();
+        git(env_root, &["add", "-f", "crates/.env.local"]).unwrap();
+        let archive = pack_checkout(env_root).unwrap();
+        let mut zip = ZipArchive::new(archive.as_file()).unwrap();
+        assert!(zip.by_name("crates/.env.local").is_err());
     }
 
     #[test]

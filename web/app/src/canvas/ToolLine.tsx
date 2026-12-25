@@ -3,7 +3,7 @@ import { AnimatePresence } from "framer-motion"
 import { type CSSProperties, useEffect, useRef, useState } from "react"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
-import { AUTO_TOOL_LABEL, AUTO_TOOL_TOOLTIP, isAutoTool } from "./autoRoute"
+import { AUTO_TOOL_LABEL, AUTO_TOOL_TOOLTIP, isAutoTool, lookupTool } from "./autoRoute"
 import { AutoRouteBadge } from "./AutoRouteBadge"
 import { useCanvasStore, useElement } from "./context"
 import { MegapixelsBarControl } from "./MegapixelsControl"
@@ -32,7 +32,7 @@ function ToolName({ name }: { name: string }) {
   )
   if (!asset?.tool) return null
   const auto = isAutoTool(asset.tool)
-  const tool = tools.get(asset.tool)
+  const tool = lookupTool(tools, asset.tool, asset.kind)
   const displayName = auto ? AUTO_TOOL_LABEL : tool ? toolName(tool) : asset.tool
   const options = asset.timeline ? [] : modelSwitcherOptions(asset, tools)
   const canSwitch = !asset.timeline && options.length > 0
@@ -148,7 +148,7 @@ function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; o
   const view = useElement(name)
   const tools = useSignal(store.tools)
   if (isAutoTool(view?.asset?.tool)) return null
-  const tool = tools.get(view?.asset?.tool ?? "")
+  const tool = lookupTool(tools, view?.asset?.tool, view?.asset?.kind)
   if (!visibleSlotsOf(tool).length) return null
   const count = activeModelRows(store, name, view, tool).length
   return (

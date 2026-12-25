@@ -10,8 +10,8 @@
 //      codes instead of ever reaching `__trap()`, `NO_DEVICE_CODE`, or `GGML_ABORT`).
 //   2. Wraps execution in a C++ exception firewall catching `GgmlAbortError`,
 //      `GgmlCudaError`, and `std::exception` so zero exceptions can cross into Rust.
-//   3. Never allocates GPU memory via `cudaMalloc` or `ggml_cuda_pool` — all scratch
-//      buffers are supplied by Strassen's `varena`.
+//   3. Never allocates GPU memory: all scratch buffers are supplied by Strassen's `varena`,
+//      also where upstream asks a `ggml_cuda_pool` for them (`ScratchPool`).
 
 #include "kernel_table.hpp"
 #include "common.cuh"
@@ -19,7 +19,6 @@
 #include "mmid.cuh"
 #include "quantize.cuh"
 #include "getrows.cuh"
-#include "argsort.cuh"
 #include "dsv4-hc.cuh"
 #include "lightning-indexer.cuh"
 #include "ggml/exceptions.hpp"
@@ -133,30 +132,39 @@ bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
 
 namespace {
 
-struct StrassenDisabledGgmlPool final : ggml_cuda_pool {
+// Hands out the caller's scratch in order. Upstream frees in the reverse order.
+struct ScratchPool final : ggml_cuda_pool {
+    uint8_t * base;
+    size_t left;
+
+    ScratchPool(void * scratch, size_t bytes) : base(static_cast<uint8_t *>(scratch)), left(bytes) {}
+
     void * alloc(size_t size, size_t * actual_size) override {
-        (void) size;
-        if (actual_size) {
-            *actual_size = 0;
+        const size_t bytes = GGML_PAD(size, 256);
+        if (bytes > left) {
+            throw strassen_ggml::GgmlCudaError(static_cast<int>(cudaErrorInvalidValue), "scratch is too small");
         }
-        throw strassen_ggml::GgmlCudaError(
-            static_cast<int>(cudaErrorNotSupported),
-            "ggml_cuda_pool::alloc is disabled inside Strassen; all scratch must come from varena");
+        void * ptr = base;
+        base += bytes;
+        left -= bytes;
+        *actual_size = bytes;
+        return ptr;
     }
     void free(void * ptr, size_t size) override {
-        (void) ptr;
-        (void) size;
+        base = static_cast<uint8_t *>(ptr);
+        left += size;
     }
 };
 
 } // namespace
 
+// Upstream's operations that take their pool from the context get none.
 std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(
         ggml_backend_cuda_context & ctx, int device, int stream_no) {
     (void) ctx;
     (void) device;
     (void) stream_no;
-    return std::unique_ptr<ggml_cuda_pool>(new StrassenDisabledGgmlPool());
+    return std::unique_ptr<ggml_cuda_pool>(new ScratchPool(nullptr, 0));
 }
 
 struct ggml_cuda_stream_context {};
@@ -448,104 +456,6 @@ __global__ void __launch_bounds__(256) strassen_qsa_scatter_keys_kernel(
         if (pos >= 0 && pos < kv_capacity) {
             key_cache[static_cast<int64_t>(pos) * indexer_dim + c] = ik[idx];
         }
-    }
-}
-
-__global__ void __launch_bounds__(256) strassen_qsa_update_pools_kernel(
-    const int32_t * __restrict__ d_pos,
-    const float * __restrict__ key_cache,
-    float * __restrict__ pooled_keys,
-    int32_t m,
-    int32_t indexer_dim,
-    int32_t pool_size,
-    int32_t kv_capacity) {
-    const int64_t total = static_cast<int64_t>(m) * indexer_dim;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const float inv_pool = 1.0f / static_cast<float>(pool_size);
-    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += stride) {
-        const int32_t t = static_cast<int32_t>(idx / indexer_dim);
-        const int32_t c = static_cast<int32_t>(idx % indexer_dim);
-        const int32_t pos = d_pos[t];
-        if (pos >= 0 && pos < kv_capacity && ((pos + 1) % pool_size) == 0) {
-            const int32_t p = pos / pool_size;
-            const int32_t start = p * pool_size;
-            float sum = 0.0f;
-            for (int32_t j = 0; j < pool_size; ++j) {
-                sum += key_cache[static_cast<int64_t>(start + j) * indexer_dim + c];
-            }
-            pooled_keys[static_cast<int64_t>(p) * indexer_dim + c] = sum * inv_pool;
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256) strassen_qsa_build_mask_kernel(
-    const float * __restrict__ iq,
-    const int32_t * __restrict__ d_pos,
-    const float * __restrict__ pooled_keys,
-    half * __restrict__ mask_f16_out,
-    int32_t indexer_dim,
-    int32_t pool_size,
-    int32_t top_k_blocks,
-    int32_t kv_capacity,
-    int32_t num_pools) {
-    extern __shared__ unsigned char smem_raw[];
-    float * s_scores = reinterpret_cast<float *>(smem_raw);
-    uint8_t * s_sel = smem_raw + static_cast<size_t>(num_pools) * sizeof(float);
-
-    const int32_t t = static_cast<int32_t>(blockIdx.x);
-    half * mask_row = mask_f16_out + static_cast<int64_t>(t) * kv_capacity;
-    const half zero_h = __float2half(0.0f);
-    const half neg_inf_h = __ushort_as_half(static_cast<unsigned short>(0xFC00u));
-
-    int32_t cur_abs = d_pos[t];
-    if (cur_abs < 0) {
-        for (int32_t k = static_cast<int32_t>(threadIdx.x); k < kv_capacity; k += static_cast<int32_t>(blockDim.x)) {
-            mask_row[k] = neg_inf_h;
-        }
-        return;
-    }
-    if (cur_abs >= kv_capacity) {
-        cur_abs = kv_capacity - 1;
-    }
-
-    const int32_t my_pool = cur_abs / pool_size;
-    int32_t num_complete = (cur_abs + 1) / pool_size;
-    if (num_complete > num_pools) {
-        num_complete = num_pools;
-    }
-    const int32_t eff_top_k = top_k_blocks > 0 ? top_k_blocks : 1;
-    const float * iq_row = iq + static_cast<int64_t>(t) * indexer_dim;
-
-    for (int32_t p = static_cast<int32_t>(threadIdx.x); p < num_complete; p += static_cast<int32_t>(blockDim.x)) {
-        const float * pk = pooled_keys + static_cast<int64_t>(p) * indexer_dim;
-        float dot = 0.0f;
-        for (int32_t c = 0; c < indexer_dim; ++c) {
-            dot += iq_row[c] * pk[c];
-        }
-        s_scores[p] = dot;
-    }
-    __syncthreads();
-
-    for (int32_t p = static_cast<int32_t>(threadIdx.x); p < num_complete; p += static_cast<int32_t>(blockDim.x)) {
-        const float my_score = s_scores[p];
-        int32_t rank = 0;
-        for (int32_t q = 0; q < num_complete; ++q) {
-            const float sq = s_scores[q];
-            if (sq > my_score || (sq == my_score && q < p)) {
-                ++rank;
-            }
-        }
-        s_sel[p] = (rank < eff_top_k) ? 1u : 0u;
-    }
-    __syncthreads();
-
-    for (int32_t k = static_cast<int32_t>(threadIdx.x); k < kv_capacity; k += static_cast<int32_t>(blockDim.x)) {
-        const bool causal_ok = (k <= cur_abs);
-        const int32_t pk = k / pool_size;
-        const bool pool_ok = (pk == my_pool) || (pk < num_complete && s_sel[pk] != 0u);
-        mask_row[k] = (causal_ok && pool_ok) ? zero_h : neg_inf_h;
     }
 }
 
@@ -1140,14 +1050,6 @@ static inline bool is_supported_topk_moe_experts(int32_t n) {
     }
 }
 
-static inline int next_pow2_int(int x) {
-    int n = 1;
-    while (n < x && n < (1 << 30)) {
-        n <<= 1;
-    }
-    return n;
-}
-
 static int validate_fattn_vec_desc(
         const StrassenGgmlFattnVecDesc & d,
         int & out_ncols,
@@ -1699,61 +1601,6 @@ STRASSEN_EXPORT int strassen_ggml_kv_scatter(
     });
 }
 
-STRASSEN_EXPORT int strassen_ggml_qsa_sparse_mask(
-        const float * iq, const float * ik, const int32_t * d_pos,
-        float * key_cache, float * pooled_keys, void * mask_f16_out,
-        int32_t m, int32_t indexer_dim, int32_t pool_size,
-        int32_t top_k_blocks, int32_t kv_capacity, cudaStream_t stream) {
-    return guard_ffi([&]() -> int {
-        if (!ik || !d_pos || !key_cache || !pooled_keys) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-        if (mask_f16_out != nullptr && !iq) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-        if (m <= 0 || indexer_dim <= 0 || pool_size <= 0 || top_k_blocks <= 0 || kv_capacity <= 0) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-        const int32_t num_pools = (kv_capacity + pool_size - 1) / pool_size;
-        const size_t smem_bytes =
-            static_cast<size_t>(num_pools) * sizeof(float) + static_cast<size_t>(num_pools);
-        if (mask_f16_out != nullptr) {
-            const int id = ggml_cuda_get_device();
-            const size_t smpb = ggml_cuda_info().devices[id].smpb;
-            if (smem_bytes > smpb) {
-                return static_cast<int>(cudaErrorNotSupported);
-            }
-        }
-        const int64_t total_kv = static_cast<int64_t>(m) * indexer_dim;
-        constexpr int kThreads = 256;
-        int64_t blocks = (total_kv + kThreads - 1) / kThreads;
-        if (blocks < 1) {
-            blocks = 1;
-        } else if (blocks > 65535) {
-            blocks = 65535;
-        }
-        strassen_qsa_scatter_keys_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
-            ik, d_pos, key_cache, m, indexer_dim, kv_capacity);
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return static_cast<int>(err);
-        }
-        strassen_qsa_update_pools_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
-            d_pos, key_cache, pooled_keys, m, indexer_dim, pool_size, kv_capacity);
-        err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            return static_cast<int>(err);
-        }
-        if (mask_f16_out != nullptr) {
-            strassen_qsa_build_mask_kernel<<<static_cast<unsigned int>(m), kThreads, smem_bytes, stream>>>(
-                iq, d_pos, pooled_keys, static_cast<half *>(mask_f16_out),
-                indexer_dim, pool_size, top_k_blocks, kv_capacity, num_pools);
-            return static_cast<int>(cudaGetLastError());
-        }
-        return static_cast<int>(cudaSuccess);
-    });
-}
-
 STRASSEN_EXPORT int strassen_ggml_fattn_vec_workspace_bytes(
         const StrassenGgmlFattnVecDesc * desc, size_t * out_bytes, int32_t * out_parallel_blocks) {
     return guard_ffi([&]() -> int {
@@ -1884,21 +1731,15 @@ STRASSEN_EXPORT int strassen_ggml_topk_moe(const StrassenGgmlTopkMoeDesc * desc,
     });
 }
 
-STRASSEN_EXPORT int strassen_ggml_argsort_f32(
-        const float * x, int32_t * dst, int32_t ncols, int32_t nrows,
-        int32_t descending, cudaStream_t stream) {
+STRASSEN_EXPORT int strassen_ggml_top_k_f32(
+        const float * x, int32_t * ids, int32_t ncols, int32_t nrows, int32_t k,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream) {
     return guard_ffi([&]() -> int {
-        if (!x || !dst || ncols <= 0 || nrows <= 0) {
+        if (!x || !ids || !scratch || nrows <= 0 || k <= 0 || k > ncols) {
             return static_cast<int>(cudaErrorInvalidValue);
         }
-        const int id = ggml_cuda_get_device();
-        const size_t smpb = ggml_cuda_info().devices[id].smpb;
-        const int ncols_pad = next_pow2_int(ncols);
-        if (static_cast<size_t>(ncols_pad) * sizeof(int32_t) > smpb) {
-            return static_cast<int>(cudaErrorNotSupported);
-        }
-        const ggml_sort_order order = (descending != 0) ? GGML_SORT_ORDER_DESC : GGML_SORT_ORDER_ASC;
-        argsort_f32_i32_cuda_bitonic(x, dst, ncols, nrows, order, stream);
+        ScratchPool pool(scratch, scratch_bytes);
+        strassen_ggml::launch_top_k(pool, x, ids, ncols, nrows, k, stream);
         return static_cast<int>(cudaGetLastError());
     });
 }

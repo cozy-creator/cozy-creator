@@ -313,6 +313,24 @@ pub(super) async fn publish(
     };
 
     let client = api.machines.hubs.client(hub)?;
+    let (already, uploaded_bytes) = send(&client, [&org, &name, &release], &blobs, &benchmarks).await?;
+    Ok(Published {
+        package: format!("{org}/{name}"),
+        release,
+        status: if already { "already published" } else { "published" }.into(),
+        changed: !already,
+        uploaded_bytes,
+        hub: hub.to_string(),
+    })
+}
+
+/// Declares a release, uploads the files the Hub lacks and commits it: whether it already was committed, and the bytes sent.
+async fn send(
+    client: &api::hub::Client,
+    [org, name, release]: [&str; 3],
+    blobs: &[(PackageDeclaredFile, Vec<u8>)],
+    benchmarks: &[PackageBenchmark],
+) -> Result<(bool, u64), Error> {
     let declared: Vec<PackageDeclaredFile> = blobs
         .iter()
         .map(|(f, _)| PackageDeclaredFile {
@@ -323,8 +341,14 @@ pub(super) async fn publish(
         })
         .collect();
 
+    // The Hub commits a release again without saying that it already was.
+    let already = match client.get_package_release(org, name, release).await.map_err(|e| e.refusal(|| "cozy login <email>".into())) {
+        Ok(_) => true,
+        Err(e) if e.kind == Kind::NotFound => false,
+        Err(e) => return Err(e),
+    };
     let grants = client
-        .begin_package_release(&org, &name, &release, &declared, &benchmarks)
+        .begin_package_release(org, name, release, &declared, benchmarks)
         .await
         .map_err(|e| e.refusal(|| "cozy login <email>".into()))?;
 
@@ -368,36 +392,62 @@ pub(super) async fn publish(
         uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
     }
 
-    let finalization = client
-        .finalize_package_release(&org, &name, &release, &grants.publication_id)
+    client
+        .finalize_package_release(org, name, release, &grants.publication_id)
         .await
         .map_err(|e| e.refusal(|| "cozy login <email>".into()))?;
-    if finalization.state == "failed" {
-        let detail = finalization
-            .error
-            .as_ref()
-            .and_then(|v| v.get("message").and_then(Value::as_str))
-            .map(str::to_owned)
-            .unwrap_or_else(|| "Hub rejected the release during finalization".into());
-        return Err(Error::new(
-            Kind::Validation,
-            "package_publish_rejected",
-            detail,
-        ));
+    Ok((already, uploaded_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post, put}};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// The Hub's publish routes as v0.51.0 answers them: what is uploaded, whether the release is committed, and a refusal to
+    /// commit it.
+    #[derive(Clone, Default)]
+    struct Hub(Arc<Mutex<(Vec<u8>, bool, bool)>>);
+    async fn hub() -> (Hub, api::hub::Client) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (hub, upload) = (Hub::default(), format!("{origin}/upload"));
+        let no = |status: StatusCode, code: &str, message: &str| (status, Json(json!({"error": {"code": code, "message": message}})));
+        let card = || (StatusCode::OK, Json(json!({"release": {"release": "1.0.0", "digest": "sha256:00", "created_at": "2026-12-24T00:00:00Z"}, "manifest": {}, "files": [], "benchmark_rows": []})));
+        let routes = Router::new()
+            .route("/v1/packages/{org}/{name}/releases/{release}", get(move |State(hub): State<Hub>| async move {
+                if hub.0.lock().unwrap().1 { card() } else { no(StatusCode::NOT_FOUND, "release.not_found", "no such release") }
+            }))
+            .route("/v1/packages/{org}/{name}/publish/{release}", post(move |State(hub): State<Hub>| async move {
+                let present = !hub.0.lock().unwrap().0.is_empty();
+                Json(json!({"publication_id": "p", "files": [{"path": "manifest.json", "digest": "sha256:00", "length": 2, "present": present, "upload": (!present).then(|| json!({"url": upload}))}]}))
+            }))
+            .route("/upload", put(|State(hub): State<Hub>, body: axum::body::Bytes| async move { hub.0.lock().unwrap().0 = body.to_vec(); }))
+            .route("/v1/packages/{org}/{name}/publish/{release}/finalize", post(move |State(hub): State<Hub>| async move {
+                let mut hub = hub.0.lock().unwrap();
+                if hub.2 { return no(StatusCode::UNPROCESSABLE_ENTITY, "package_release.manifest_invalid", "the manifest names no function"); }
+                hub.1 = true;
+                card()
+            }))
+            .with_state(hub.clone());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        (hub, api::hub::Client::connect(&origin, reqwest::Client::new(), api::hub::Credential::Anonymous))
     }
 
-    let changed = uploaded_bytes > 0 || finalization.state != "already_published";
-    Ok(Published {
-        package: format!("{org}/{name}"),
-        release,
-        status: if changed {
-            "published".into()
-        } else {
-            "already published".into()
-        },
-        changed,
-        uploaded_bytes,
-        hub: hub.to_string(),
-        warnings: finalization.warnings,
-    })
+    #[tokio::test]
+    async fn a_release_is_published_once_and_a_refused_one_is_not() {
+        let (hub, client) = hub().await;
+        let blobs = [(PackageDeclaredFile { digest: "sha256:00".into(), length: 2, path: "manifest.json".into(), media_type: None }, b"{}".to_vec())];
+        let publish = || send(&client, ["a", "b", "1.0.0"], &blobs, &[]);
+        hub.0.lock().unwrap().2 = true;
+        let refused = publish().await.unwrap_err();
+        assert!(refused.to_string().contains("names no function"), "{refused:?}");
+        hub.0.lock().unwrap().2 = false;
+        // Its file is there already, and it still wasn't published before now.
+        assert_eq!(publish().await.unwrap(), (false, 0));
+        assert_eq!(publish().await.unwrap(), (true, 0));
+        assert_eq!(hub.0.lock().unwrap().0, b"{}");
+    }
 }

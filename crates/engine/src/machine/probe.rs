@@ -83,7 +83,7 @@ async fn status(port: u16, leaf: &[u8], authorization: Option<&str>) -> Option<(
 }
 
 /// A TLS session with the listener, which it gets only by presenting exactly `leaf`.
-async fn connect(port: u16, leaf: &[u8]) -> Option<TlsStream<TcpStream>> {
+pub(crate) async fn connect(port: u16, leaf: &[u8]) -> Option<TlsStream<TcpStream>> {
     let provider = api::tls::pq_crypto_provider();
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])

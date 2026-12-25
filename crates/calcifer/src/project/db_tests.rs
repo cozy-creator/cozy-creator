@@ -31,6 +31,22 @@ fn open_never_creates_and_create_never_replaces_existing_paths() {
 }
 
 #[test]
+fn a_first_open_a_power_loss_cut_off_is_put_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let (made, path) = (temp.path().join("made.db"), temp.path().join(DB));
+    drop(current(&made));
+    let conn = Connection::open(&made).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA cache_size=2; CREATE TABLE filler(x);
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO filler SELECT zeroblob(900) FROM n;
+        BEGIN; UPDATE filler SET x = zeroblob(901);").unwrap();
+    std::fs::copy(&made, &path).unwrap();
+    std::fs::copy(temp.path().join("made.db-journal"), temp.path().join("project.db-journal")).unwrap();
+    let opened = open(&path).unwrap();
+    assert_eq!(identity(&opened).unwrap().0, "project-current");
+    assert_eq!(opened.query_row("SELECT MAX(LENGTH(x)) FROM filler", [], |row| row.get::<_, i64>(0)).unwrap(), 900);
+}
+
+#[test]
 fn unsupported_schema_refuses_before_writable_setup_or_backup() {
     for version in [0, 1, 3] {
         let temp = tempfile::tempdir().unwrap();

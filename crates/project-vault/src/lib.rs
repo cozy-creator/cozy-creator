@@ -861,7 +861,7 @@ pub enum Hold {
 }
 
 /// When a limit of `seconds` from `since` ends: the earlier of its wall and monotonic ends.
-fn limit_end(since: Instant, since_wall: SystemTime, seconds: u64) -> Option<SystemTime> {
+pub fn limit_end(since: Instant, since_wall: SystemTime, seconds: u64) -> Option<SystemTime> {
     let (wall, now, limit) = (SystemTime::now(), Instant::now(), Duration::from_secs(seconds));
     let monotonic = wall.checked_add((since + limit).saturating_duration_since(now));
     since_wall.checked_add(limit).into_iter().chain(monotonic).min()
@@ -1028,7 +1028,7 @@ impl SessionTimer {
 pub use keybag_impl::{
     CreatedKeybag, Credential, ENVELOPE_SUITE, FORMAT_VERSION, Hold, KEYBAG_FILE, Keybag,
     KeybagInfo, KeybagSlots, MAX_KEYBAG_BYTES, ProjectSecret, RecoverySecret, SecretString, SessionPolicy,
-    SessionTimer,
+    SessionTimer, limit_end,
 };
 #[cfg(feature = "keybag")]
 pub(crate) use keybag_impl::validate_project_id;

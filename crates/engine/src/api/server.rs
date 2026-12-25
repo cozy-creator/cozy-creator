@@ -233,6 +233,8 @@ pub(crate) async fn serve_http(
     let (http, http1) = http_builders();
     let conns = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let handshakes = Arc::new(Semaphore::new(MAX_PRE_AUTH_HANDSHAKES));
+    // Its connections end with it: one another computer keeps open holds `runs`, and a stop waits for that.
+    let mut connections = tokio::task::JoinSet::new();
     let mut failed = 0u64;
     loop {
         let stream = match listener.accept().await {
@@ -264,9 +266,10 @@ pub(crate) async fn serve_http(
             continue;
         };
         live(&stream);
+        while connections.try_join_next().is_some() {}
         let (tls, http, http1, service) =
             (tls.clone(), http.clone(), http1.clone(), service.clone());
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _conn_permit = conn_permit;
             let tls_res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await;
             drop(hs_permit);
