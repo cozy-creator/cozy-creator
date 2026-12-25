@@ -1,0 +1,136 @@
+//! An encrypted project's render needs room in memory for its files on a rental, counted as they're sent (cl-1585).
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use api::{calcifer::{MachineKind, MachineState, On}, machine as v1};
+use axum::{body::Bytes, extract::{Path, State}};
+use serde_json::{Value, json};
+
+use super::{Placed, Project, Walk, apply, folder::{self, File, Files, Version}, migrate_tests::build_test_api, plain_tests::deep, vault::locking_tests::{TestVault, VAULT_TEST_SERIAL, open_test_vault}};
+use crate::{api::Api, placement, store::{Endpoint, MachineRow, RunJournal as _, Trust}};
+
+const MIB: u64 = 1 << 20;
+const TOOL: &str = "minimax-h3/generate";
+/// Of 100 MiB of zeros.
+const ZEROS: &str = "20492a4d0d84f8beb1767f6616229f85d44c2827b64bdbfb260ee12fa1109e0e";
+
+/// An encrypted project, and a rental called rental that has `room` for one run's files.
+fn stage(root: &std::path::Path, room: u64) -> (Arc<Api>, Arc<Project>, TestVault) {
+    let api = build_test_api(root);
+    let vault = open_test_vault(&api, root, "room", "a passphrase");
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    let key = api.machines.hubs.home().owner_key();
+    std::fs::write(&key, "test").unwrap();
+    let endpoint = Endpoint { worker_id: api::ids::Digest::from_bytes([1; 32]).to_string(), address: "127.0.0.1:9".into(), addresses: vec![], pin: [1; 32] };
+    api.calcifer.maintenance_store().put_machine(&MachineRow {
+        name: "rental".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: Some(endpoint),
+        key, state: MachineState::Ready, served: true, reason: None, tier: None,
+    }).unwrap();
+    api.machines.stream_test_frame("rental", v1::StatusFrame {
+        node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), ..Default::default() },
+        gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
+        serving_gpus: 1,
+        files_memory_bytes: Some(room),
+        ..Default::default()
+    });
+    (api, project, vault)
+}
+
+/// `length` bytes at `path`, none of them written.
+fn sized(path: &std::path::Path, length: u64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::File::create(path).unwrap().set_len(length).unwrap();
+}
+
+/// The project's file `hex`, of `length`, on this computer or not, as a version of `name`: its digest.
+fn made(project: &Project, name: &str, kind: &str, hex: &str, length: u64, here: bool) -> String {
+    let ending = if kind == "image" { "png" } else { "mp4" };
+    let (sha, path) = (format!("sha256:{hex}"), format!("{}/{hex}.{ending}", folder::FILES));
+    if here {
+        sized(&project.folder.dir.join(&path), length);
+    }
+    project.folder.update_lock(|lock| {
+        lock.files.insert(sha.clone(), File { sha256: sha.clone(), path, here, length, ..Default::default() });
+        lock.asset_mut(name, kind).versions.push(Version { number: 1, files: Files::from([(kind.to_owned(), sha.clone())]), ..Default::default() });
+    }).unwrap();
+    sha
+}
+
+/// An interval edit's clip and a cut range count as what's sent, not as the film they're of; another box's output counts as long as it is,
+/// and a file that isn't on this computer as the project says. A machine that doesn't say its room holds nothing up.
+#[test]
+fn a_render_counts_the_files_it_sends() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _vault) = stage(root.path(), 1536 * MIB);
+        let walk = Walk::new(&api, &project);
+        let package = walk.host.foreseen("", "minimax-h3/edit", &project.folder.dir, &[]).await.unwrap();
+        let film = made(&project, "Film", "video", &"a".repeat(64), 600 * MIB, true);
+        let away = made(&project, "Away", "video", &"b".repeat(64), 600 * MIB, false);
+        let clip = |fill: &str| (format!("sha256:{}", fill.repeat(64)), root.path().join(format!("{fill}.mp4")));
+        let (plate, range) = (clip("c"), clip("d"));
+        sized(&plate.1, 10 * MIB);
+        sized(&range.1, 100 * MIB);
+        walk.clips.lock().unwrap().insert(range.0.clone(), range.1.clone());
+
+        let offer = placement::tests::offer("rental");
+        let scope = crate::private_io::of_path(&project.folder.dir).unwrap();
+        {
+            let mut walker = project.walker.lock().unwrap();
+            walker.quotables.insert("take".into(), placement::Job { scope, ..Default::default() });
+            walker.placed.insert("take".into(), Placed { offers: vec![offer.clone()], soonest: offer });
+        }
+        let count = |input: Value, plate: Option<(String, PathBuf)>| {
+            let outgrows = walk.outgrows("take", &package, "edit", input.as_object().unwrap(), plate);
+            (outgrows, project.walker.lock().unwrap().quotables["take"].files_bytes / MIB)
+        };
+        // Its files, 64 frames of each video, and twice what it makes: a video of four times what it reads, at least 256 MiB, and its
+        // latents of 256 MiB.
+        let takes = |read: u64| read + 192 + 2 * ((4 * read).max(256) + 256);
+        assert_eq!(count(json!({"plate": plate.0}), Some(plate.clone())), (false, takes(10)));
+        assert_eq!(count(json!({"references": [{"video": range.0}]}), None), (true, takes(100)));
+        assert_eq!(count(json!({"video": film}), None), (true, takes(600)));
+        assert_eq!(count(json!({"video": away}), None), (true, takes(600)));
+        api.machines.stream_test_frame("rental", v1::StatusFrame::default());
+        assert_eq!(count(json!({"video": film}), None), (false, takes(600)));
+        api.down().await.unwrap();
+    });
+}
+
+/// A render that turns out to need more as it's sent, for the picture it reads, is held back where its machine has too little room, and
+/// sent where there's enough.
+#[test]
+fn a_render_its_files_are_too_large_for_waits_unsent() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        for (room, fits) in [(700 * MIB, false), (1024 * MIB, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _vault) = stage(root.path(), room);
+            let nodes = json!({"nodes": {"Performer": {"kind": "image"}, "shot": {TOOL: {"prompt": "<Performer> turns to the camera."}, "rewriter": "off"}}});
+            let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
+            assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+            made(&project, "Performer", "image", ZEROS, 100 * MIB, true);
+            let ask = json!({"names": ["shot"], "on": ["rental"]});
+            super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            let decided = async {
+                loop {
+                    let sent = project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0);
+                    let held = project.walker.lock().unwrap().unable.values().next().cloned();
+                    if sent || held.is_some() {
+                        return (sent, held);
+                    }
+                    if let Some(error) = project.jobs.board().ended.and_then(|ended| ended.error) {
+                        panic!("the render ended: {}", error.message);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let (sent, held) = tokio::time::timeout(Duration::from_secs(60), decided).await.expect("the render was neither sent nor held");
+            assert_eq!((sent, held.is_some_and(|held| held.memory_small())), (fits, !fits));
+            let count = project.walker.lock().unwrap().quotables.values().next().unwrap().files_bytes;
+            assert_eq!(count / MIB, 100 + 2 * 400);
+            assert_eq!(api.projects.store(&api, &project.id).await.unwrap().runs(&Default::default()).unwrap().0.len(), usize::from(fits));
+            api.down().await.unwrap();
+        }
+    });
+}

@@ -1103,10 +1103,10 @@ pub(crate) fn elsewhere_line(short: &Offer, to: &On, verb: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn offer(machine: &str) -> Offer {
+    pub(crate) fn offer(machine: &str) -> Offer {
         Offer {
             machine: On::Machine(machine.into()),
             fits: true,

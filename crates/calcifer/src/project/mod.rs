@@ -33,6 +33,8 @@ mod plain_tests;
 #[cfg(test)]
 mod rewrite_tests;
 #[cfg(test)]
+mod files_room_tests;
+#[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
 mod inspect;
@@ -4692,12 +4694,9 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         interface.callables.iter().find(|callable| callable.name == renderer.function).is_some_and(|callable| interface.needs_gpu(callable))
     });
     let scope = crate::private_io::of_path(dir).ok().flatten();
+    // Its outputs at least. Which files it sends is known only as it's sent (`Walk::outgrows`).
     let files_bytes = match scope.as_ref().is_some_and(|scope| !scope.storage.ordinary) {
-        true => {
-            let request = request.unwrap_or_default();
-            let read = asked.map(|(asking, _)| asking.reads(dir, &request)).unwrap_or_default();
-            files_bytes(&package, &renderer.function, &request, read)
-        }
+        true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
     let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, gpu, on, scope, source: None, cost, preferred_machines: vec![] };
@@ -4741,19 +4740,6 @@ impl Asking {
     /// rendered yet as its kind, and no pickup (only a gesture makes one). None: it has no such box, or `package` no such function.
     pub(super) fn request(&self, name: &str, package: &Package, function: &str) -> Option<Value> {
         self.with_call(name, package, function, |call| Value::Object(binder::foreseen(&call)))
-    }
-
-    /// The files of the project at `dir` that `request` names, which are there: the media type and size of each.
-    fn reads(&self, dir: &FsPath, request: &Value) -> Vec<(&'static str, u64)> {
-        match request {
-            Value::Object(fields) => fields.values().flat_map(|value| self.reads(dir, value)).collect(),
-            Value::Array(items) => items.iter().flat_map(|value| self.reads(dir, value)).collect(),
-            Value::String(text) => {
-                let path = self.lock.files.get(text).map(|file| dir.join(&file.path));
-                path.and_then(|path| Some((media_type(&path), std::fs::metadata(&path).ok()?.len()))).into_iter().collect()
-            }
-            _ => vec![],
-        }
     }
 
     /// Keep the canvas estimate and the read-only render plan on the same authoring snapshot and binder.
@@ -4850,7 +4836,9 @@ pub(super) fn wants(package: &Package, function: &str, request: Option<&Value>) 
 /// Why the plan placed no machine for ready job `key`, said when that changes: it goes to the first of its machines that takes it.
 fn unplanned(walker: &mut Walker, dir: &str, key: &str, why: String) {
     if walker.unplanned.get(key) != Some(&why) {
-        warn!("{dir}: {key} isn't planned: {why}; it goes to the first of its machines that takes it");
+        if crate::prefetch::named(FsPath::new(dir)) {
+            warn!("{dir}: {key} isn't planned: {why}; it goes to the first of its machines that takes it");
+        }
         crate::private_io::diagnose(FsPath::new(dir), || format!("{key} isn't planned: {why}"));
         walker.unplanned.insert(key.to_owned(), why);
     }
@@ -5756,7 +5744,9 @@ impl Walk {
             }
             moved = true;
             let said = offers.iter().map(|offer| placement::said(offer, now)).collect::<Vec<_>>().join("; ");
-            info!("{}: {key} moves from {held} to {to}: {said}", self.folder().dir.display());
+            if crate::prefetch::named(&self.folder().dir) {
+                info!("{}: {key} moves from {held} to {to}: {said}", self.folder().dir.display());
+            }
             crate::private_io::diagnose(&self.folder().dir, || format!("{key} moves from {held} to {to}: {said}"));
             self.host.placed(&self.project.id, &id, &sooner.placed());
             self.host.quoted(&id, sooner.quoted());
@@ -5780,9 +5770,12 @@ impl Walk {
     async fn plan(&self, update: bool) -> Vec<Unsent> {
         let Ok(walk) = self.folder().walk_now() else { return vec![] };
         let dir = self.folder().dir.display().to_string();
-        let (unsent, ends, foreseen) = {
+        let named = crate::prefetch::named(&self.folder().dir);
+        let (unsent, ends, foreseen, open) = {
             let walker = self.project.walker.lock().expect("walker lock");
             let graph = &walker.graph;
+            // One being sent keeps what it was quoted and where it was placed.
+            let open: HashSet<String> = graph.open_jobs().into_iter().map(|id| graph.jobs[id].key.clone()).collect();
             let ready: HashSet<usize> = graph.ready(usize::MAX).into_iter().collect();
             let unsent: Vec<Unsent> = (graph.open_jobs().into_iter())
                 .filter(|&id| graph.jobs[id].state == walker::State::Waiting)
@@ -5807,7 +5800,7 @@ impl Walk {
             let ends: HashMap<usize, Option<i64>> = (unsent.iter().flat_map(|unsent| unsent.needs.iter().copied()))
                 .filter_map(|need| Some((need, walker.sent.get(&graph.jobs[need].key)?.finish_at_ms)))
                 .collect();
-            (unsent, ends, walker.foreseen.clone())
+            (unsent, ends, walker.foreseen.clone(), open)
         };
         if unsent.is_empty() {
             return vec![];
@@ -5827,7 +5820,7 @@ impl Walk {
         let quotables = {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let pending: HashSet<&str> = walk.pending.iter().map(|(key, pending)| pending.job_of(key)).collect();
-            walker.quotables.retain(|key, _| pending.contains(key.as_str()) || unsent.iter().any(|unsent| unsent.key == *key));
+            walker.quotables.retain(|key, _| pending.contains(key.as_str()) || open.contains(key));
             walker.quotables.clone()
         };
         let jobs: Vec<(usize, placement::Job)> = (unsent.iter().enumerate())
@@ -5947,7 +5940,9 @@ impl Walk {
                     let line = placement::unable_line(held, "render");
                     match walker.unable.insert(unsent.key.clone(), held.clone()) {
                         None => {
-                            info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
+                            if named {
+                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
+                            }
                             roomless.push(Told::Warning { message: format!("{}: {line}", unsent.asset), name: Some(unsent.asset.clone()) });
                             rooms = true;
                         }
@@ -5998,7 +5993,9 @@ impl Walk {
             // Where each job goes, said when that changes: what placement weighed, for anyone asking why a job went where it did.
             if walker.placed.get(&unsent.key).is_none_or(|was| was.soonest.machine != chosen.machine) {
                 let quoted = said(&placement.offers);
-                info!("{dir}: {} goes to {}: {quoted}", unsent.key, chosen.machine);
+                if named {
+                    info!("{dir}: {} goes to {}: {quoted}", unsent.key, chosen.machine);
+                }
                 crate::private_io::diagnose(&self.folder().dir, || format!("{} goes to {}: {quoted}", unsent.key, chosen.machine));
             }
             // Elsewhere for a disk without room for it, as its machines quote it now or as it waited for room: said in a line, once.
@@ -6016,7 +6013,7 @@ impl Walk {
                 unplanned(&mut walker, &dir, &unsent.key, why);
             }
         }
-        walker.placed.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
+        walker.placed.retain(|key, _| open.contains(key));
         walker.unplanned.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.foreseen.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.starts.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
@@ -6077,6 +6074,30 @@ impl Walk {
             self.say(Told::Warning { message, name: Some(asset_name.to_owned()) });
         }
         Ok((chosen, offer))
+    }
+
+    /// Counts what job `key` of an encrypted project needs for its files (`placement::Job::files_bytes`) now that `input` names them all:
+    /// another box's output, a cut range, an interval edit's `plate` (its digest and where it is). Whether that's too much for a machine its plan counted on: then it's
+    /// planned again, with this count.
+    fn outgrows(&self, key: &str, package: &Package, function: &str, input: &Map<String, Value>, plate: Option<(String, PathBuf)>) -> bool {
+        let encrypted = |job: &placement::Job| job.scope.as_ref().is_some_and(|scope| !scope.storage.ordinary);
+        if !self.project.walker.lock().expect("walker lock").quotables.get(key).is_some_and(encrypted) {
+            return false;
+        }
+        let Ok(lock) = self.folder().lock() else { return false };
+        let mut clips = self.clips.lock().expect("clips lock").clone();
+        clips.extend(plate);
+        let input = Value::Object(input.clone());
+        let files = tools::files_in(&input, self.folder(), &lock, &clips);
+        // One that isn't on this computer is as long as the project says.
+        let length = |path: &FsPath, digest: &str| std::fs::metadata(path).map_or_else(|_| lock.files.get(digest).map_or(0, |file| file.length), |file| file.len());
+        let bytes = files_bytes(package, function, &input, files.iter().map(|(_, path, digest)| (media_type(path), length(path, digest))));
+        let mut walker = self.project.walker.lock().expect("walker lock");
+        let Some(job) = walker.quotables.get_mut(key) else { return false };
+        job.files_bytes = bytes;
+        let api = self.host.api();
+        let room = |on: &On| api.machines.frame(&on.to_string()).and_then(|frame| frame.files_memory_bytes);
+        walker.placed.get(key).is_some_and(|placed| placed.offers.iter().any(|offer| offer.fits && room(&offer.machine).is_some_and(|room| bytes > room)))
     }
 
     /// Takes in what was asked since: said once, and what can't be read ends there.
@@ -7199,6 +7220,10 @@ impl Walk {
             // Renamed or another take landed meanwhile: what this read says what was, so its turn comes again.
             // Checked before side effects (draft seed, warnings, clearing failed) so a retry starts cleanly.
             if mine.is_some_and(|mine| mine.digest != ask.digest) {
+                self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                return Ok(());
+            }
+            if self.outgrows(&key, &package, &maker.function, &input, plate.as_ref().map(|plate| (plate.digest.clone(), plate.file.clone()))) {
                 self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                 return Ok(());
             }
