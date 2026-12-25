@@ -11,7 +11,7 @@
 //!    (`carriers`). Recognize from safetensors headers alone: a built-in table claims a group
 //!    when its key set is the table's, and a table whose layout headers cannot tell only when the
 //!    file declares one of its producers (`engine`). A layout nothing recognizes is refused unless
-//!    the caller names [`engine::AS_IS`], which stores every group as it is.
+//!    the caller names [`engine::AS_IS`], which converts none.
 //! 4. Map every other file ([`layout`]): `model_index.json` becomes the pipeline, a component's
 //!    config its structured config, the other run files in its folder its assets; README,
 //!    LICENSE, images, code and docs stay repo files. A table's pinned reference supplies the
@@ -1102,7 +1102,7 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     for (file, component, tensors) in &ggufs_planned {
         inputs.entry(component).or_default().extend(tensors.iter().map(|t| held::Input::Gguf(*file, t)));
     }
-    let held = held::hold(&mut layout.components, inputs, req.archs, as_is, &imported.metadata()).map_err(Error::refusal)?;
+    let held = held::hold(&mut layout.components, inputs, req.archs, &imported.metadata()).map_err(Error::refusal)?;
     for (component, record, meta) in records {
         let kept = held.iter().find(|h| h.comp.name == component).map(held::Held::kept).unwrap_or_default();
         let folder = layout.components.iter_mut().find(|f| f.name == component);
@@ -1257,6 +1257,26 @@ mod tests {
             sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None,
             trained_on: None, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
         }, sink)
+    }
+
+    /// An adapter no table converts is stored in the names the engine applies it by, as `migrate-v2` stores it.
+    #[test]
+    fn an_adapter_kept_unconverted_has_its_architectures_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lokr.safetensors");
+        weights(&path, &["diffusion_model.proj.lokr_w1", "diffusion_model.proj.lokr_w2"], 7);
+        for (named, arch, keys) in [
+            (None, "cozy.lokr/1", ["proj.lokr_w1", "proj.lokr_w2"]),
+            (Some("cozy.unrecognized/1"), "cozy.unrecognized/1", ["diffusion_model.proj.lokr_w1", "diffusion_model.proj.lokr_w2"]),
+        ] {
+            let mut sink = Collected::default();
+            convert(&Request {
+                sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None, trained_on: None,
+                archs: &named.map(|arch: &str| ("*".to_owned(), arch.to_owned())).into_iter().collect(),
+                access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None,
+            }, &mut sink).unwrap();
+            assert_eq!((sink.layout.unwrap().components[0].arch.as_str(), sink.keys), (arch, keys.map(str::to_owned).to_vec()));
+        }
     }
 
     fn factors(dir: &std::path::Path, keys: &[&str]) {

@@ -266,7 +266,10 @@ fn language(declared: &[&str], config: &Config, keys: &BTreeSet<String>) -> Opti
     if qwen_vision && !text {
         return Some(COZY_ARCH_QWEN3_VL_VISION);
     }
-    let first: BTreeSet<&str> = keys.iter().filter_map(|k| k.strip_prefix("blk.0.")?.strip_suffix(".weight")).collect();
+    // A layer's name that Qwen doesn't have stays `layers.0.…`, and counts.
+    let first: BTreeSet<&str> = (keys.iter())
+        .filter_map(|k| k.strip_prefix("blk.0.").or_else(|| k.strip_prefix("layers.0."))?.strip_suffix(".weight"))
+        .collect();
     let qwen3 = [
         "attn_k", "attn_k_norm", "attn_norm", "attn_output", "attn_q", "attn_q_norm", "attn_v", "ffn_down", "ffn_gate",
         "ffn_norm", "ffn_up",

@@ -80,10 +80,10 @@ pub(crate) trait Bytes {
     fn open(&self, tensor: usize, part: usize) -> Result<Box<dyn Read + '_>>;
 }
 
-/// `comp` as `arch`. `as_is` keeps its names and tensors as its source has them, as an architecture not [`ours`] always does.
+/// `comp` as `arch`: one not [`ours`] keeps its names and tensors as its source has them.
 /// An encoding with no kernel is decoded with `decode`, and else refused.
-pub(crate) fn plan(comp: &Component, arch: &str, as_is: bool, decode: bool) -> Result<Plan> {
-    if as_is || !ours(arch) {
+pub(crate) fn plan(comp: &Component, arch: &str, decode: bool) -> Result<Plan> {
+    if !ours(arch) {
         let tensors = (comp.tensors.iter().enumerate())
             .map(|(i, t)| stored(comp, arch, i, t.key.clone(), t.shape.clone(), layout::default_group_for_key(&t.key), decode))
             .collect::<Result<_>>()?;

@@ -29,12 +29,11 @@ pub(crate) struct Held<'a> {
 }
 
 /// Each of `folders` with its tensors of `inputs`, as the architecture `archs` names for it, or else the one it is
-/// detected as; a folder's `arch` and `config` become that architecture's. With `as_is`, nothing is detected or renamed.
+/// detected as; a folder's `arch` and `config` become that architecture's.
 pub(crate) fn hold<'a>(
     folders: &mut [Folder],
     mut inputs: BTreeMap<&'a str, Vec<Input<'a>>>,
     archs: &BTreeMap<String, String>,
-    as_is: bool,
     metadata: &Metadata,
 ) -> Result<Vec<Held<'a>>> {
     if let Some(name) = archs.keys().find(|name| *name != "*" && !folders.iter().any(|f| f.name == **name)) {
@@ -47,17 +46,14 @@ pub(crate) fn hold<'a>(
     for (folder, comp) in folders.iter_mut().zip(&comps) {
         let stated = canonical::stated(comp, &|name| folder.assets.get(name).cloned());
         let named = canonical::named(archs, comp)?;
-        let detected = match as_is && !comp.tensors.is_empty() {
-            true => None,
-            false => detect::detect(comp, &stated, &comps, metadata),
-        };
+        let detected = detect::detect(comp, &stated, &comps, metadata);
         let arch = named.or(detected).unwrap_or(COZY_ARCH_UNRECOGNIZED);
         if canonical::ours(arch) && !comp.tensors.is_empty() {
             folder.config = config::synthesize_config_for_arch(arch, comp, &stated)?;
         }
         folder.arch = arch.to_owned();
         held.push(Held {
-            plan: plan::plan(comp, arch, as_is, true)?,
+            plan: plan::plan(comp, arch, true)?,
             unrecognized: named.is_none() && detected.is_none(),
             inputs: inputs.remove(comp.name.as_str()).unwrap_or_default(),
             comp: comp.clone(),

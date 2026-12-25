@@ -250,7 +250,7 @@ pub(crate) fn normalize(
             let shown = strays[..strays.len().min(4)].join(", ");
             return refuse(Code::UNPLACED_KEYS, format!(
                 "{component}: {} of its {} keys are no LoRA factor, alpha or DoRA magnitude: {shown}. Keep it unconverted \
-                 (--source-format as-is) to store every key as it is", strays.len(), mine.len()));
+                 with --source-format as-is", strays.len(), mine.len()));
         }
         if let Some(m) = magnitudes.iter().find(|m| !modules.contains_key(*m)) {
             return refuse(Code::UNPLACED_KEYS, format!("{component}: {m}{MAGNITUDE} has no A and B factor pair to apply"));
