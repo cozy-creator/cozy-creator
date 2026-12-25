@@ -1,4 +1,4 @@
-"""cr-581 in the page, as a person sees it: a box whose run lacked the GPU's memory or RAM, or didn't get its GPU back. The worker is patched to end that way; the engine, Calcifer and the page are the real ones."""
+"""cr-581 in the page, as a person sees it: a box whose run lacked the GPU's memory or RAM, or didn't get its GPU back. The engine is patched to end a run as its prompt says, the way it ends one whose worker's answer says so; everything after it is the real thing."""
 from lib import *
 import re
 import wasmtime
@@ -41,12 +41,14 @@ with sync_playwright() as pw:
     page.goto(p.cozy("open", "--json").json()["url"]); ready()
     ask = {"package": "journeys/ends", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
     o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); check("the package installs", o[0] < 300, o)
+    o = p.cozy("run", "journeys/ends/paint", "prompt=ends as gpu"); say(o); check("a terminal says it", WANT["gpu"][1] in o.out + o.err, o)
+    if WANT["gpu"][1] not in o.out + o.err: finish()
     applied(p, "".join(f'{name}_shot:\n  kind: image\n  journeys/ends/paint:\n    prompt: "A red fox, ends as {name}"\n' for name in WANT)); page.reload(); ready(); page.screenshot(path=str(SHOTS / "0-canvas.png")); url = page.url.split("?")[0].rstrip("/")
     for name, (code, words) in WANT.items():
         try:
             page.goto(url); ready(); at = page.evaluate("(box) => document.querySelector('.canvas-root').canvasInspection.pointFor(box, 'body')", f"{name}_shot"); page.mouse.dblclick(at["x"], at["y"]); f = page.locator("section.focus-viewport"); f.wait_for()
             render = f.get_by_role("button", name="Render", exact=True).first; at = render.bounding_box(); page.mouse.click(at["x"] + at["width"] / 2, at["y"] + at["height"] / 2)
-            said = page.get_by_text(words[:40]).first; said.wait_for(timeout=90000); page.wait_for_timeout(400); page.screenshot(path=str(SHOTS / f"{name}-1-notice.png")); say(f"  {name}: the page says:", page.locator("body").inner_text().replace("\n", " | ")[-900:])
+            said = page.get_by_text(words[:40]).first; said.wait_for(timeout=40000); page.wait_for_timeout(400); page.screenshot(path=str(SHOTS / f"{name}-1-notice.png")); say(f"  {name}: the page says:", page.locator("body").inner_text().replace("\n", " | ")[-900:])
             view = page.get_by_role("button", name=re.compile("^View")).first
             if view.count(): at = view.bounding_box(); page.mouse.click(at["x"] + at["width"] / 2, at["y"] + at["height"] / 2)
             panel = page.locator(".failed-take-panel"); panel.wait_for(); page.wait_for_timeout(400); page.screenshot(path=str(SHOTS / f"{name}-2-take.png")); head = panel.locator(".failed-take-headline").inner_text()
@@ -57,6 +59,6 @@ with sync_playwright() as pw:
 for r in p.runs(): say(p.cozy("run", "show", str(r.get("number") or r.get("id"))))
 e = Project(h, "kept"); o = e.cozy("run", "journeys/ends/paint", "prompt=A red fox in a secret place, ends as share"); say(o); check("a terminal says it too, in an encrypted project", RAM in o.out + o.err, o)
 o = h.cozy("machine", "logs", "local"); lines = [l for l in o.out.splitlines() if "out of memory at" in l]; say("the machine's log:"); [say("  ", l) for l in lines]
-check("the log has one line of each shortage", len(lines) == 6, o); check("and nothing of what was asked", not any(w in l for l in lines for w in ("fox", "secret", "runner", "cuMem")), lines)
+check("the log has one line of each shortage", len(lines) == 7, o); check("and nothing of what was asked", not any(w in l for l in lines for w in ("fox", "secret", "runner", "cuMem")), lines)
 hit, seen = leaks(h.dir / ".cozy", "in a secret place"); check(f"nor has any of the {seen} files of the machine", not hit, hit)
 finish()
