@@ -844,6 +844,11 @@ pub(crate) fn failed(engine: &crate::execution::Engine, run: &str, what: &'stati
     }
 }
 
+/// Job `job` lacked memory. The log says it of every project's run alike: a `Shortage` holds fixed words and numbers alone.
+pub(crate) fn out_of_memory(job: impl std::fmt::Display, gpu: Option<&executor_api::PhysicalGpuId>, short: &executor_api::Shortage) {
+    tracing::warn!(%job, gpu = gpu.map(tracing::field::display), "{short}");
+}
+
 /// Global machine logs keep only opaque run identity for protected (or unresolved)
 /// storage. The detail goes into the authenticated run's private journal.
 pub(crate) fn warning(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {

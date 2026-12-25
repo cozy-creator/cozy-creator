@@ -107,6 +107,7 @@ pub enum AuthorError {
     },
     #[error("child operation {call_index} cancelled")]
     ChildCancelled { call_index: u64 },
+    /// Something else than memory, such as the GPU that a run gave back while it waited for a call.
     #[error("resource exhausted: {0}")]
     ResourceExhausted(String),
     #[error("child dispatch queue full (capacity {capacity})")]
@@ -133,6 +134,16 @@ impl AuthorError {
                 d.contains("out of memory") || d.contains("cuda_error_out_of_memory")
             }
             _ => false,
+        }
+    }
+
+    /// What ran out, if it was memory.
+    pub fn out_of_memory(&self) -> Option<crate::OutOfMemory> {
+        match self {
+            Self::Exec(err) => err.out_of_memory(),
+            Self::Plan(err) => err.out_of_memory(),
+            Self::Strassen(err) => err.out_of_memory(),
+            _ => None,
         }
     }
 }

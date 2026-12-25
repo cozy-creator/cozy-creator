@@ -19,6 +19,7 @@ use crate::exec::graph::{
     WeightFidelity,
 };
 use crate::kernels::SmArch;
+use crate::{Memory, OutOfMemory, ShortAt, Shortage};
 
 /// Concrete execution target architecture for kernel table selection (one per [`SmArch`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -393,6 +394,15 @@ pub enum PlanError {
         candidates_evaluated: usize,
         detail: String,
     },
+}
+
+impl PlanError {
+    /// What the GPU lacks for the smallest plan.
+    pub fn out_of_memory(&self) -> Option<OutOfMemory> {
+        let &Self::InfeasibleFloor { min_floor_bytes, cap_bytes, .. } = self else { return None };
+        let short = Shortage { asked: Some(min_floor_bytes), limit: Some(cap_bytes), ..Shortage::of(Memory::Gpu, ShortAt::Prepare) };
+        Some(OutOfMemory { short, detail: self.to_string() })
+    }
 }
 
 const EXACT: PrecisionEffects = PrecisionEffects::EXACT_DENSE_F32;
