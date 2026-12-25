@@ -325,6 +325,7 @@ export function VaultBody({ id }: { id: string }) {
         unlockForm
       ) : (
         <>
+          <p>Open an encrypted project only in the private window that <code>cozy open</code> opens.</p>
           {status.view && <p>The unlocked files are in <code>{status.view}</code></p>}
           {pending.count > 0 && <p className="muted">Wait for your edits and uploads to finish saving, then lock it.</p>}
           <button className="tb" type="button" disabled={ask.busy || lockingHere || pending.count > 0} onClick={() => void change("lock")}>Lock project</button>
