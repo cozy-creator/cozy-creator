@@ -88,6 +88,7 @@ use tracing::warn;
 
 use link::{Link, LinkError};
 use store::{Acceptance, Batch, MachineRow, NewRun, RunJournal, RunRow, State, Store, StoreError};
+use update::Before;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -2537,6 +2538,8 @@ impl Calcifer {
         let mut broken: Option<(Instant, u32)> = None;
         // The update it is held for, and whether its machine runs it, when the machine was last told someone waits on it (cl-1236).
         let mut kept_for: Option<(RunId, bool)> = None;
+        // Whether it has said that its machine is on an older cozy.
+        let mut said_older = false;
         loop {
             let run = match self.with_run_store(id.as_str(), |store| store.run(id.as_str())) {
                 Ok(Some(run)) => run,
@@ -2774,8 +2777,15 @@ impl Calcifer {
                 let mut settled = self.machine_watch(&name);
                 let current = machines.current(&name).await;
                 match current {
-                    Ok(None) => {}
-                    Ok(Some(update)) => {
+                    Ok(Before::Nothing) => {}
+                    Ok(Before::AsItIs(_)) if said_older => {}
+                    Ok(Before::AsItIs(said)) => {
+                        said_older = true;
+                        if let Ok(noted) = self.with_run_store(id.as_str(), |store| store.note(id.as_str(), "warning", &said)) {
+                            self.publish(id, noted);
+                        }
+                    }
+                    Ok(Before::Update(update)) => {
                         let taken = update.status == RunStatus::InProgress && update.machine_state.as_deref() != Some("queued");
                         self.keep_for(&machines, &name, id, (update.id.clone(), taken), &mut kept_for).await;
                         self.waiting(id, format!("updating {name} first (run {}, {})", update.name, update.target));

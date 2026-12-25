@@ -83,6 +83,30 @@ fn hub_update_components(
     }
 }
 
+/// What work for a machine waits for ([`Machines::current`]).
+pub(crate) enum Before {
+    Nothing,
+    Update(Run),
+    /// Nothing, though it's on an older cozy: what the run says about it.
+    AsItIs(String),
+}
+
+impl Before {
+    pub(crate) fn update(self) -> Option<Run> {
+        match self {
+            Self::Update(run) => Some(run),
+            Self::Nothing | Self::AsItIs(_) => None,
+        }
+    }
+
+    pub(crate) fn as_it_is(name: &str, version: &str, why: &str) -> Self {
+        let own = this_release();
+        tracing::warn!(machine = name, "work goes to it as it is, on cozy {version}: {why}");
+        let why = why.trim_end_matches('.');
+        Self::AsItIs(format!("{name} runs Cozy {version}, and this computer {own}: {why}. If the run fails, update it with `cozy machine update {name}`."))
+    }
+}
+
 impl Machines {
     /// Whether `e` from [`Machines::current`] means no release could be reached.
     pub(crate) fn unpublished(e: &Error) -> bool {
@@ -91,9 +115,9 @@ impl Machines {
 
     /// What work for `name` waits for first (cl-1069): work goes to a machine of any version. One on
     /// an older minor that this computer may move (`local`, or a rental it ordered, not held by hand,
-    /// with no work going) moves up to this release first, once per boot. A dev home's rental that
+    /// with no work going) moves up to this release first, once per boot; if it can't, the run says so. A dev home's rental that
     /// booted on a non-RC Engine (`!on_rc`) moves onto the open RC before admitting its first job.
-    pub(crate) async fn current(self: &Arc<Self>, name: &str) -> Result<Option<Run>, Error> {
+    pub(crate) async fn current(self: &Arc<Self>, name: &str) -> Result<Before, Error> {
         if self.booting_for_rc(name) {
             return Err(Error::new(Kind::Unavailable, "machine_booting", format!("waiting for {name} to start")));
         }
@@ -110,36 +134,33 @@ impl Machines {
             return Ok(self.bootstrap_rc(name, &frame).await);
         }
         if same_minor(&frame.node.version, own) || rc_version() {
-            return Ok(self.rc_moving(name));
+            return Ok(self.rc_moving(name).map_or(Before::Nothing, Before::Update));
         }
         if !older_minor(&frame.node.version, own) {
-            return Ok(None);
+            return Ok(Before::Nothing);
         }
         let row = self.named(name)?;
         let others = row.as_ref().is_some_and(|row| row.kind == MachineKind::Peer || !self.ordered_here(row));
         if others || held {
-            return Ok(None);
+            return Ok(Before::Nothing);
         }
         let id = row.as_ref().and_then(|row| row.rental_id.clone()).unwrap_or_else(|| name.to_owned());
         let key = format!("minor-{id}-{}-{own}", frame.boot_id);
-        let as_is = |why: String| {
-            tracing::warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.node.version);
-            Ok(None)
-        };
+        let as_is = |why: String| Ok(Before::as_it_is(name, &frame.node.version, &why));
         if let Some(row) = self.store().keyed(&key).map_err(internal)? {
             let run = self.calcifer.record(&row).map_err(|e| Refusal::from(e).0)?;
             return match run.status {
-                Status::Completed => Ok(None),
+                Status::Completed => Ok(Before::Nothing),
                 Status::Failed | Status::Canceled => {
                     let why = run.reason.as_ref().map_or_else(|| "it did not finish".to_owned(), |reason| reason.message.clone());
-                    as_is(format!("its update to cozy {own} failed: {why}"))
+                    as_is(format!("its update failed: {why}"))
                 }
-                _ => Ok(Some(run)),
+                _ => Ok(Before::Update(run)),
             };
         }
         let working = self.calcifer.each_store(|store| store.working(name)).map_err(internal)?.into_iter().sum::<u32>() > 0;
         if working || self.others_on(&frame) > 0 {
-            return Ok(None);
+            return as_is("it has other work, so its update waits".into());
         }
         let m = self.show(name).await?;
         let engine = match placed(self, &m).await {
@@ -152,8 +173,8 @@ impl Machines {
         };
         let ask = MachineUpdate { engine: Some(engine), ..Default::default() };
         match self.update(&key, name, ask).await {
-            Ok((updating, _)) => Ok(updating.run),
-            Err(e) => as_is(format!("its update to cozy {own} was refused: {}", e.message)),
+            Ok((updating, _)) => Ok(updating.run.map_or(Before::Nothing, Before::Update)),
+            Err(e) => as_is(format!("its update was refused: {}", e.message)),
         }
     }
 

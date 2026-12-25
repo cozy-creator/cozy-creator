@@ -24,7 +24,7 @@ use api::{
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::jobs::Job, project::vault, store::RunJournal};
+use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::jobs::Job, project::vault, store::RunJournal, update::Before};
 
 pub(crate) mod bind;
 pub(crate) mod clip;
@@ -1101,7 +1101,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if let (On::Machine(machine), For::Run, 1) = (&on, purpose, set.len()) {
         // Not known yet: its driver asks again before it sends.
         match api.machines.current(&machine).await {
-            Ok(Some(update)) => return Ok(Prepared::Install(update)),
+            Ok(Before::Update(update)) => return Ok(Prepared::Install(update)),
             // Nothing published it may move to (cl-1254): refused here, in that line.
             Err(e) if crate::machines::Machines::unpublished(&e) => return Err(e),
             _ => {}
@@ -1413,7 +1413,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     }
     // The machine placement chose, likewise.
     if let (On::Machine(machine), For::Run, true) = (&submit.on, purpose, placed)
-        && let Ok(Some(update)) = api.machines.current(machine).await
+        && let Ok(Before::Update(update)) = api.machines.current(machine).await
     {
         return Ok(Prepared::Install(update));
     }
