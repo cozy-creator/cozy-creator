@@ -2561,9 +2561,9 @@ impl Calcifer {
         }
     }
 
-    /// What the record of call `id` keeps of its prompt.
-    pub(crate) fn prompt(&self, id: &RunId) -> store::Result<runs::Prompt> {
-        let job = self.with_run_store(id.as_str(), |store| store.job(id.as_str()))?;
+    /// What the record of call `row` keeps of its prompt.
+    pub(crate) fn prompt(&self, row: &RunRow) -> store::Result<runs::Prompt> {
+        let job = self.row_store(row)?.job(row.id.as_str())?;
         job.map_or_else(|| Ok(Default::default()), |job| serde_json::from_slice(&job).map_err(|_| StoreError::Corrupt("a run's prompt".into())))
     }
 
@@ -2572,7 +2572,7 @@ impl Calcifer {
     async fn write_prompt(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify) -> store::Result<bool> {
         use crate::enhance::{EnhanceOutcome, Place};
         let id = &run.id;
-        let runs::Prompt { unwritten: Some(unwritten), mut asked } = self.prompt(id)? else { return Ok(false) };
+        let runs::Prompt { unwritten: Some(unwritten), mut asked } = self.prompt(run)? else { return Ok(false) };
         let Some(api) = self.api() else {
             wake.notified().await;
             return Ok(true);

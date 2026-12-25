@@ -1829,30 +1829,23 @@ impl Engine {
     }
     /// A line the machine writes to the run's log (`{"level", "text"}`).
     pub(crate) fn append_log(&self, id: &str, level: &str, text: &str) -> io::Result<u64> {
-        let key = self.run_key(id);
-        if self.run_table.is_ephemeral_child(&key) {
-            return Ok(0);
-        }
-        let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
-        let private = self.private_storage(id).ok().flatten();
-        let project_id = private.as_ref().map(|p| p.project_id.clone());
-        let seq = self.run_table.next_log_seq(&key, project_id);
-        self.later(key, private, What::Log(line));
-        self.notify_observed();
-        Ok(seq)
+        self.append_line(id, serde_json::json!({"level": level, "text": text}))
     }
     /// A warning the machine says of run `id` itself, by its stable `code` (`slowed`): its controller keeps it among the
     /// run's warnings.
     pub(crate) fn append_coded_warning(&self, id: &str, code: &str, text: &str) -> io::Result<u64> {
+        self.append_line(id, serde_json::json!({"level": "warning", "text": text, "code": code}))
+    }
+    /// A list's item keeps none: nobody reads them, and it doesn't say whose it is (`private_io::said_openly`).
+    fn append_line(&self, id: &str, line: serde_json::Value) -> io::Result<u64> {
         let key = self.run_key(id);
-        if self.run_table.is_ephemeral_child(&key) {
+        if self.run_table.is_ephemeral_child(&key) || crate::ahead::hidden(self.run_name(id).sent_as()) {
             return Ok(0);
         }
-        let line = serde_json::to_vec(&serde_json::json!({"level": "warning", "text": text, "code": code}))?;
         let private = self.private_storage(id).ok().flatten();
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let seq = self.run_table.next_log_seq(&key, project_id);
-        self.later(key, private, What::Log(line));
+        self.later(key, private, What::Log(serde_json::to_vec(&line)?));
         self.notify_observed();
         Ok(seq)
     }

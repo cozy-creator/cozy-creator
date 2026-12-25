@@ -407,9 +407,9 @@ impl Plan {
     /// (`Runs::needs`).
     pub(crate) fn needs(&self, wants: &needs::Wants) -> crate::access::Needs {
         let own = format!("{}.models.", self.entrypoint);
-        let unresolved: Vec<&String> = wants.needed.iter().filter(|slot| slot.starts_with(&own) && self.selected(slot).is_none()).collect();
-        if !unresolved.is_empty() {
-            tracing::warn!("plan {}: no checkpoint here for {unresolved:?}, which its request needs", self.id);
+        let unresolved = wants.needed.iter().filter(|slot| slot.starts_with(&own) && self.selected(slot).is_none()).count();
+        if unresolved > 0 {
+            tracing::warn!("plan {}: no checkpoint here for {unresolved} models that its request needs", self.id);
         }
         crate::access::Needs::of(needs::resolved(wants, |slot| self.reads(slot)))
     }

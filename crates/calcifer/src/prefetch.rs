@@ -635,9 +635,8 @@ impl Lists {
             let upcoming_goes = was.as_ref().is_none_or(|was| started_since(was) || was.upcoming != now.upcoming);
             let prepare_goes = was.as_ref().is_none_or(|was| started_since(was) || was.prepare != now.prepare);
             lock(&self.sent).insert(name.clone(), now);
-            let keys: Vec<&str> = prepare.iter().map(|(_, item)| item.key.as_str()).collect();
             let said = |goes: bool| if goes { "" } else { " (unchanged)" };
-            tracing::info!(target: TARGET, "lists to {name}: {} upcoming{}, prepare {keys:?}{}", upcoming.len(), said(upcoming_goes), said(prepare_goes));
+            tracing::info!(target: TARGET, "lists to {name}: {} upcoming{}, {} to prepare{}", upcoming.len(), said(upcoming_goes), prepare.len(), said(prepare_goes));
             let hubs: Vec<String> = upcoming.iter().map(|listed| listed.hub.clone()).chain(prepare.iter().map(|(hub, _)| hub.clone())).collect();
             let upcoming: Vec<(String, v1::Predicted)> = upcoming.iter().map(|listed| (listed.hub.clone(), listed.item.clone())).collect();
             let (upcoming, prepare) = (upcoming_goes.then_some(upcoming), prepare_goes.then_some(prepare));
