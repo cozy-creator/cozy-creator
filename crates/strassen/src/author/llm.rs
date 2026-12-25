@@ -2228,6 +2228,9 @@ pub enum Stream {
     Parts,
 }
 
+/// The longest answer a language model's functions let anyone ask for.
+pub const MAX_ANSWER_TOKENS: u32 = 32_768;
+
 /// Options passed to `req.generate(&mut session, &prompt, model, &opts)` (`f0fb08ccc` §4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerateOptions {
@@ -3948,14 +3951,23 @@ impl<'s> Held<'s> {
     }
 }
 
-/// Why an answer of `said` tokens, its prompt included, ended before its schema let it.
-fn ended_partway(stop: &StopReason, no_memory: Option<AuthorError>, said: usize) -> AuthorError {
+/// Why an answer of `written` tokens, `said` with its prompt, ended before its schema let it. Its model reads `limit`.
+fn ended_partway(
+    stop: &StopReason,
+    no_memory: Option<AuthorError>,
+    written: usize,
+    said: usize,
+    limit: Option<usize>,
+) -> AuthorError {
     if let Some(err) = no_memory {
         return err;
     }
     let why = match stop {
         StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said },
-        StopReason::MaxTokens => "it ended partway; more `max_tokens` may finish it".to_owned(),
+        StopReason::MaxTokens if written < MAX_ANSWER_TOKENS as usize && limit.is_none_or(|limit| said < limit) => {
+            "it ended partway; more `max_tokens` may finish it".to_owned()
+        }
+        StopReason::MaxTokens => format!("it reached its `max_tokens` ({written})"),
         StopReason::StopString(words) => format!("it stopped at {words:?}"),
         StopReason::Eos | StopReason::StopToken(_) | StopReason::Cancelled => "it ended partway".to_owned(),
     };
@@ -7438,7 +7450,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
         // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
         if let Some(rules) = rules.filter(|_| stop_reason != StopReason::Cancelled) {
-            rules.check(&text, || ended_partway(&stop_reason, st.no_memory, session.history.len()))?;
+            rules.check(&text, || {
+                let (written, said) = (st.generated_tokens.len(), session.history.len());
+                ended_partway(&stop_reason, st.no_memory, written, said, st.max_ctx)
+            })?;
         }
         // The template writes a finished answer differently from how it was generated, so recurrent
         // state taken after one can never be resumed: the point before the answer is the one to keep.
@@ -9554,6 +9569,11 @@ mod mtp_auto_tests {
         );
         let longest = run(None, 4096, never, most(16)).unwrap_err().to_string();
         assert!(longest.contains("more `max_tokens` may finish it"), "{longest}");
+        // Where the model reads no more, or nobody may ask for more, the number is all there is to say.
+        let both = run(None, 260, never, most(7)).unwrap_err().to_string();
+        assert!(both.ends_with("it reached its `max_tokens` (7)"), "{both}");
+        let of_all = ended_partway(&StopReason::MaxTokens, None, MAX_ANSWER_TOKENS as usize, 40_000, Some(1 << 18));
+        assert!(of_all.to_string().ends_with("it reached its `max_tokens` (32768)"), "{of_all}");
         let no_room = run(None, 260, never, most(16)).unwrap_err();
         assert!(
             matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260 }),
