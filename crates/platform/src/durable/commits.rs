@@ -79,6 +79,12 @@ impl Durable {
         self.committed.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// The last commit, if it isn't known to be on disk.
+    pub fn owes(&self) -> Option<u64> {
+        let last = self.committed.load(Ordering::Acquire);
+        (self.flushes() && self.lock_flushed().0 < last).then_some(last)
+    }
+
     #[cfg(feature = "sqlite")]
     pub(super) fn of(&self, log: Option<std::sync::Arc<super::log::Log>>) {
         *self.log.lock().unwrap_or_else(|e| e.into_inner()) = log;

@@ -190,10 +190,9 @@ impl Log {
 
     /// Why no save is taken.
     pub(super) fn refused(&self) -> Option<io::Error> {
-        held(&self.state)
-            .refused
-            .as_ref()
-            .map(|refused| copy(&refused.why))
+        let state = held(&self.state);
+        let refused = state.refused.as_ref().filter(|_| state.open > 0);
+        refused.map(|refused| copy(&refused.why))
     }
 
     /// No save is taken until all have closed the database.
@@ -335,7 +334,7 @@ impl Log {
             if held(&self.state).others > from {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "the disk refused a write, and another program wrote to the database meanwhile",
+                    "another program wrote to the database meanwhile",
                 ));
             }
             let mut bytes = vec![0; (till - from) as usize];
@@ -343,7 +342,7 @@ impl Log {
             if !follows(&file, &bytes[..(to - from) as usize], from, index)? {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "the disk refused a write, and what it was is gone from memory",
+                    "what it was is gone from memory",
                 ));
             }
             write(&file, &bytes, from)?;
@@ -366,7 +365,8 @@ impl Log {
                 Ok(())
             }
             Err(why) => {
-                tracing::error!("{} can't be saved: {why}", self.path.display());
+                let path = self.path.display();
+                tracing::error!("the disk refused a part of {path}, which can't be saved: {why}");
                 let lasts = why.kind() == io::ErrorKind::InvalidData;
                 state.refused = Some(Refused {
                     why: copy(&why),
