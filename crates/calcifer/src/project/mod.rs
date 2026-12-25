@@ -1988,17 +1988,30 @@ fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Result<PathBu
     let written = if starter { format::starter() } else { written::Written::default() };
     let canonical = platform::durable::canonical(dir).map_err(io)?;
     let (id, name) = (fresh_id(), unique_name(api, "", &canonical, name.to_owned())?);
-    new_database(&canonical, &id, &name, written)?;
+    // Its code and key are in it from its first moment. The index has them first, and keeps a folder that's changing.
+    let _changing = vault::Converting::begin(&canonical);
+    new_database_with(&canonical, written, |conn, part| {
+        identify_with(api, &canonical, Some((id, name)), None, vec![], false, |keep| match keep {
+            Keep::Identity { id, name, code } => db::set_identity(conn, part, id, name, Some(code)),
+            Keep::Key { key, fresh } => db::set_key(conn, part, key, fresh),
+        }).map(drop)
+    })?;
     crate::events::project_changed(&canonical);
     Ok(canonical)
 }
 
-fn new_database(dir: &FsPath, id: &str, name: &str, mut written: written::Written) -> Result<(), Error> {
+fn new_database(dir: &FsPath, id: &str, name: &str, written: written::Written) -> Result<(), Error> {
+    new_database_with(dir, written, |conn, part| db::set_identity(conn, part, id, name, None))
+}
+
+/// A project.db made whole under another name, with what `identified` writes, flushed once, then named.
+fn new_database_with(dir: &FsPath, mut written: written::Written, identified: impl FnOnce(&mut rusqlite::Connection, &FsPath) -> Result<(), Error>) -> Result<(), Error> {
     written.stamp_vocab();
     let part = dir.join(format!("{}.new", db::DB));
     let creation=keyed::claimed();
-    db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[],creation.as_ref())?;
-    db::set_identity(&mut db::open(&part)?, &part, id, name, None)?;
+    let mut conn = db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[],creation.as_ref())?;
+    // One that couldn't be finished goes: the folder can be tried again.
+    identified(&mut conn, &part).and_then(|()| db::whole(conn, &part)).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
     std::fs::rename(&part, dir.join(db::DB)).map_err(|e| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display())))?;
     platform::durable::sync_dir(dir).map_err(|e| Error::new(Kind::Unavailable, "project_io", e.to_string()))
 }

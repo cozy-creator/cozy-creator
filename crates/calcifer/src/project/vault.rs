@@ -3813,10 +3813,10 @@ fn require_transition_ready(root: &FsPath, action: &str) -> Result<(), Error> {
     Ok(())
 }
 
-struct Converting(PathBuf);
+pub(super) struct Converting(PathBuf);
 impl Converting {
     /// None while another change of it is going.
-    fn begin(root: &FsPath) -> Option<Self> {
+    pub(super) fn begin(root: &FsPath) -> Option<Self> {
         let root = guarded(root);
         CONVERTING.lock().expect("vault conversions").insert(root.clone()).then(|| Self(root))
     }

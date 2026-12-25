@@ -2,11 +2,12 @@
 //! `enhanced.<key>.beats` tolerance (N2) against synthetic pre-cut `project.db` fixtures.
 use std::collections::BTreeSet;
 
+use api::error::{Error, Kind};
 use axum::{Json, body::Bytes, extract::{Path, Query, State}, http::HeaderMap};
 use serde_json::{Value, json};
 
 use super::{
-    Doc, Read, binder, db, format, history, migrate, new_database, state,
+    Doc, Read, binder, db, format, history, identify, made_new, migrate, new_database, new_database_with, state,
     folder::{Ask, Folder, Pending, Tried, Version},
     written::{Boxed, Written},
 };
@@ -235,6 +236,36 @@ async fn precut_project_opens_migrates_in_one_undoable_entry_and_binds_cleanly()
     assert!(bind_box(&redone_doc, &lock, "shot_12s", "minimax-h3", "generate").is_ok());
 
     drop(project);
+    api.calcifer.close();
+}
+
+/// A new project's database is one whole file from the moment it has its name: its code and key are in it, as the index has them. One
+/// that couldn't be finished leaves its folder as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_project_is_whole_when_it_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = build_test_api(tmp.path());
+    let dir = tmp.path().join("night_film");
+    std::fs::create_dir(&dir).unwrap();
+    let files = || std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+
+    let failed = new_database_with(&dir, format::starter(), |_, _| Err(Error::new(Kind::Conflict, "project_code_conflict", "taken")));
+    assert_eq!(failed.unwrap_err().code, "project_code_conflict");
+    assert_eq!(files(), [""; 0]);
+
+    let made = made_new(&api, &dir, "night_film", true).unwrap();
+    assert!(files().iter().all(|name| !name.contains(".new")), "{:?}", files());
+    let held = || {
+        let conn = db::reader(&dir.join(db::DB)).unwrap();
+        (db::identity(&conn), db::meta(&conn, "code"), db::keys(&conn))
+    };
+    let (identity, code, keys) = held();
+    let (id, name) = identity.clone().unwrap();
+    let known = api.calcifer.store().known_project(&id).unwrap().unwrap();
+    assert_eq!((name.as_str(), code.as_deref(), keys.as_slice()), ("night_film", Some(known.code.as_str()), &["NF".to_owned()][..]));
+    let opened = identify(&api, &made).unwrap();
+    assert_eq!((opened.id, Some(opened.code), vec![opened.key]), (id, code.clone(), keys.clone()));
+    assert_eq!(held(), (identity, code, keys));
     api.calcifer.close();
 }
 
