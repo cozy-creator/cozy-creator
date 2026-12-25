@@ -39,12 +39,12 @@ fn run_tiny_relayvsr(
     mode: WanKvRingStorageMode,
 ) -> (Vec<f32>, Vec<f32>) {
     let mut harness = LocalRunHarness::new().with_engine(engine);
-    let mut ctx = harness.ctx().expect("harness ctx");
+    let mut env = harness.env();
     let cfg_c = cfg.clone();
     let frames_c = frames.to_vec();
     let h = frames[0].height;
     let w = frames[0].width;
-    host.run_request(&mut ctx, 1, move |req| {
+    host.run_request(&mut env, 1, move |req| {
         Box::pin(async move {
             let static_state =
                 wan_precompute_static_prompt(req, &cfg_c.wan, 1, DType::Bf16).await?;
@@ -303,14 +303,12 @@ fn cuda_real_checkpoint_relayvsr_qual() {
         let hints_run = pkg
             .prepare_invocation("upscale", payload.clone(), &meta, Some(&staged))
             .expect("prepare_invocation");
-        let mut harness = LocalRunHarness::new()
-            .with_engine(Arc::clone(&engine))
-            .with_staged_inputs(staged.clone());
-        let mut ctx = harness.ctx().expect("harness ctx");
+        let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+        let mut env = harness.env();
         let t0 = Instant::now();
-        let (_out_json, peak_vram) = host
+        let outcome = host
             .run_entrypoint(
-                &mut ctx,
+                &mut env,
                 &registry,
                 "_/relayvsr",
                 "upscale",
@@ -320,7 +318,8 @@ fn cuda_real_checkpoint_relayvsr_qual() {
             )
             .expect("run_entrypoint upscale");
         let elapsed_s = t0.elapsed().as_secs_f64();
-        let vids = ctx.take_emitted_videos();
+        let peak_vram = outcome.peak_vram_bytes;
+        let vids = outcome.emitted_videos;
         assert_eq!(vids.len(), 1, "expected 1 emitted video");
         let v = &vids[0];
         std::fs::write(&qcfg.output_mp4, &v.bytes).expect("write output mp4");
@@ -340,7 +339,7 @@ fn cuda_real_checkpoint_relayvsr_qual() {
             stats.pinned_bytes_uploaded_last_run,
             stats.pinned_bytes_uploaded_total as f64 / (1024.0 * 1024.0),
             stats.warm_prepare_hits,
-            ctx.run_meta().extra_doc_fields,
+            outcome.meta.extra_doc_fields,
         );
         (elapsed_s, peak_vram, v.bytes.len())
     };

@@ -106,8 +106,17 @@ pub(crate) struct JobMeta {
 /// Progress callback invoked from a worker's dedicated reader thread during an active `Invoke`.
 pub(crate) type ProgressFn = Arc<dyn Fn(u32, &Frame) + Send + Sync>;
 /// Request callback invoked from a worker's dedicated reader thread for `Event::Request`.
-pub(crate) type RequestFn =
-    Arc<dyn Fn(u32, &Frame, Option<File>) -> io::Result<(Answer, Option<File>)> + Send + Sync>;
+/// Supports single-hop deferred completion pushes via `Option<&device_executor::AnswerPush>` (`cl-1495`).
+pub(crate) type RequestFn = Arc<
+    dyn Fn(
+            u32,
+            &Frame,
+            Option<File>,
+            Option<&device_executor::AnswerPush>,
+        ) -> io::Result<device_executor::SeamReply>
+        + Send
+        + Sync,
+>;
 /// Liveness verdict callback invoked by the `cl-1435` evidence-based tracker on permanent worker RPCs.
 pub(crate) type LivenessFn = Arc<dyn Fn(&platform::liveness::Report) + Send + Sync>;
 
@@ -480,6 +489,11 @@ struct RankCallbacks {
     on_progress: Option<ProgressFn>,
     on_request: Option<RequestFn>,
     gang_progress: Option<Arc<AtomicU64>>,
+    /// Gates async `AnswerPush` frames to this invoke's lifetime (`cl-1495`).
+    active: Arc<AtomicBool>,
+    /// Deferred `in_flight_requests` guards owned by this invoke so early exit/error/forget
+    /// always releases `client.in_flight_requests` back to 0 immediately (`cl-1495`).
+    in_flight_guards: Arc<Mutex<Vec<Arc<Mutex<Option<InFlightRequestGuard>>>>>>,
 }
 
 /// Shared rendezvous for captured exit status & stderr tail populated when a worker exits/reaps.
@@ -529,14 +543,14 @@ struct RpcLivenessCtx<'a> {
     sample_interval: Duration, liveness_floor: Duration, busy_without_progress_kill_after: Duration,
 }
 
-struct InFlightRequestGuard<'a>(&'a AtomicUsize);
-impl<'a> InFlightRequestGuard<'a> {
-    fn enter(counter: &'a AtomicUsize) -> Self {
+struct InFlightRequestGuard(Arc<AtomicUsize>);
+impl InFlightRequestGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
-        Self(counter)
+        Self(Arc::clone(counter))
     }
 }
-impl Drop for InFlightRequestGuard<'_> {
+impl Drop for InFlightRequestGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -546,7 +560,11 @@ impl Drop for InFlightRequestGuard<'_> {
 #[derive(Clone)]
 struct WorkerClient {
     gpu: PhysicalGpuId, incarnation: u64, birth: Option<platform::process::Birth>,
-    writer: Arc<Mutex<LocalStream>>, pending_replies: Arc<Mutex<Vec<PendingReply>>>,
+    writer: Arc<Mutex<LocalStream>>,
+    /// Lock-free cloned socket handle used by `shutdown_with_reason` so the reactor thread
+    /// NEVER blocks on `self.writer.lock()` while an `AnswerPush` is writing to a stalled worker.
+    shutdown_stream: Option<Arc<LocalStream>>,
+    pending_replies: Arc<Mutex<Vec<PendingReply>>>,
     callbacks: Arc<Mutex<BTreeMap<String, RankCallbacks>>>,
     /// Serializes cold `Start` + `Load` idempotency checks ONLY (released before `PrepareRequest`
     /// and `Invoke`) so concurrent shared-LLM jobs on one worker never duplicate `Start`/`Load`.
@@ -693,13 +711,45 @@ impl WorkerClient {
     ) -> io::Result<Frame> {
         let (req_id, expected_reply, rx, wake) = self.start_rpc(cmd, callbacks, self.birth.is_some())?;
         let res = self.wait_rpc_observed(expected_reply, matches!(cmd, WireCommand::Invoke(_)), &rx, wake.as_deref(), liveness, inbox);
-        if let Some(id) = &req_id { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id); }
+        if let Some(id) = &req_id {
+            if let Some(cb) = self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
+                cb.active.store(false, Ordering::Release);
+                // Release every deferred request guard owned by this invoke immediately so a
+                // forgotten/abandoned child call never leaks `in_flight_requests` into the next invoke.
+                let guards = std::mem::take(
+                    &mut *cb.in_flight_guards.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                for g in guards {
+                    g.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+                // Only drain `self.writer` when the worker is still healthy and will be reused;
+                // never block teardown waiting on a stalled/killed worker socket.
+                if self.alive.load(Ordering::Acquire) {
+                    let _drain = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
         res
     }
 
     fn shutdown_with_reason(&self, reason: &str) {
         self.alive.store(false, Ordering::Release);
-        let _ = self.writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown(std::net::Shutdown::Both);
+        // Never block the reactor thread on `self.writer.lock()`: shutting down the lock-free
+        // cloned handle immediately unblocks any `AnswerPush` stuck in `write_all` with EPIPE.
+        if let Some(ref handle) = self.shutdown_stream {
+            let _ = handle.shutdown(std::net::Shutdown::Both);
+        } else if let Ok(writer) = self.writer.try_lock() {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        }
+        for (_, cb) in std::mem::take(&mut *self.callbacks.lock().unwrap_or_else(|e| e.into_inner())) {
+            cb.active.store(false, Ordering::Release);
+            let guards = std::mem::take(
+                &mut *cb.in_flight_guards.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            for g in guards {
+                g.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
         for p in std::mem::take(&mut *self.pending_replies.lock().unwrap_or_else(|e| e.into_inner())) {
             let _ = p.tx.send(Err(io::Error::new(io::ErrorKind::UnexpectedEof, reason)));
             if let Some(wake) = &p.wake { wake.set(); }
@@ -1475,8 +1525,10 @@ impl Reactor {
 
     /// Kill immediately on the reactor, then reap process + join threads off-reactor (`P1-13`).
     fn reap_worker_async(&mut self, mut w: WorkerHandle, reason: String) {
-        if let Some(c) = &w.client { c.shutdown_with_reason(&reason); }
+        // Kill the worker process FIRST so the kernel closes the peer socket immediately and
+        // unblocks any thread writing to `client.writer`, then non-blockingly shut down client.
         if let Some(ex) = &w.executor { let _ = ex.kill(); }
+        if let Some(c) = &w.client { c.shutdown_with_reason(&reason); }
         let (client, executor, reader_thread, exit_thread) = (w.client.take(), w.executor.take(), w.reader_thread.take(), w.exit_thread.take());
         #[cfg(test)] let reap_hook = w.reap_hook.take();
         #[cfg(test)] let has_hook = reap_hook.is_some();
@@ -2849,8 +2901,14 @@ impl Reactor {
                     spawned.executor.is_some(), spawned.root_path.clone(), Arc::clone(&stderr_from),
                     #[cfg(test)] spawned.mock_exit_evidence,
                 ));
+                let shutdown_stream = {
+                    let guard = spawned.writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.set_write_timeout(Some(device_executor::WORKER_WRITE_TIMEOUT));
+                    guard.try_clone().ok().map(Arc::new)
+                };
                 let client = WorkerClient {
                     gpu: gpu.clone(), incarnation, birth: spawned.birth, writer: spawned.writer,
+                    shutdown_stream,
                     pending_replies: Arc::new(Mutex::new(Vec::new())), callbacks: Arc::new(Mutex::new(BTreeMap::new())),
                     setup_lock: Arc::new(Mutex::new(())),
                     started_context: Arc::new(Mutex::new(None)), reused: Arc::new(AtomicBool::new(false)),
@@ -3736,6 +3794,8 @@ fn run_single_rank(
         on_progress: (r.rank == 0).then(|| payload.on_progress.clone()).flatten(),
         on_request: payload.on_request.clone(),
         gang_progress: Some(Arc::clone(gang_progress)),
+        active: Arc::new(AtomicBool::new(true)),
+        in_flight_guards: Arc::new(Mutex::new(Vec::new())),
     });
     let reply = r
         .client
@@ -3960,11 +4020,14 @@ fn handle_worker_frame(
                 None
             };
             let handle_request = move |client: &WorkerClient, frame: Frame, descriptor: Option<File>| {
-                let in_flight = InFlightRequestGuard::enter(&client.in_flight_requests);
-                let (mut answer, out_fd) = if !frame.malformed.is_empty() {
-                    (
-                        device_executor::refused(frame.seq, "malformed_request", frame.malformed.clone()),
-                        None,
+                let in_flight = Arc::new(Mutex::new(Some(InFlightRequestGuard::enter(
+                    &client.in_flight_requests,
+                ))));
+                let seq = frame.seq;
+                let disposition = if !frame.malformed.is_empty() {
+                    device_executor::SeamReply::Immediate(
+                        device_executor::refused(seq, "malformed_request", frame.malformed.clone()),
+                        device_executor::SeamAttachments::none(),
                     )
                 } else {
                     let cb = {
@@ -3973,26 +4036,112 @@ fn handle_worker_frame(
                             .then(|| guard.get(&frame.request_id))
                             .flatten()
                             .or_else(|| (guard.len() == 1).then(|| guard.values().next()).flatten());
-                        entry.and_then(|c| c.on_request.clone().map(|f| (c.rank, f)))
+                        entry.and_then(|c| {
+                            c.on_request.clone().map(|f| {
+                                (
+                                    c.rank,
+                                    f,
+                                    Arc::clone(&c.active),
+                                    Arc::clone(&c.in_flight_guards),
+                                )
+                            })
+                        })
                     };
                     match cb {
-                        Some((rank, f)) => f(rank, &frame, descriptor)
-                            .unwrap_or_else(|e| (device_executor::refused(frame.seq, "request_failed", e.to_string()), None)),
-                        None => (Answer::unavailable(frame.seq), None),
+                        Some((rank, f, active, in_flight_guards)) => {
+                            {
+                                let mut guards =
+                                    in_flight_guards.lock().unwrap_or_else(|e| e.into_inner());
+                                if active.load(Ordering::Acquire) {
+                                    guards.push(Arc::clone(&in_flight));
+                                } else {
+                                    in_flight.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                }
+                            }
+                            let push: device_executor::AnswerPush = {
+                                let client_push = client.clone();
+                                let in_flight_push = Arc::clone(&in_flight);
+                                Arc::new(
+                                    move |mut answer: Answer,
+                                          attachments: device_executor::SeamAttachments| {
+                                        let is_progress =
+                                            answer.ok && answer.state == "progress";
+                                        if active.load(Ordering::Acquire)
+                                            && client_push.alive.load(Ordering::Acquire)
+                                        {
+                                            answer.event = "answer".into();
+                                            answer.seq = seq;
+                                            answer.descriptor = attachments.fd.is_some();
+                                            if let Ok(bytes) = serde_json::to_vec(&answer) {
+                                                let mut writer = client_push
+                                                    .writer
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                if active.load(Ordering::Acquire)
+                                                    && client_push.alive.load(Ordering::Acquire)
+                                                    && seam::write_body(&mut writer, &bytes).is_ok()
+                                                {
+                                                    if let Some(fd) = attachments.fd {
+                                                        let _ = platform::handles::send_fd(
+                                                            &writer, &fd,
+                                                        );
+                                                    }
+                                                    for slab in &attachments.slabs {
+                                                        if platform::shm::send_slab_fd(
+                                                            &writer, slab,
+                                                        )
+                                                        .is_err()
+                                                        {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            client_push.note_progress();
+                                        }
+                                        if !is_progress {
+                                            in_flight_push
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .take();
+                                        }
+                                    },
+                                )
+                            };
+                            f(rank, &frame, descriptor, Some(&push)).unwrap_or_else(|e| {
+                                device_executor::SeamReply::Immediate(
+                                    device_executor::refused(seq, "request_failed", e.to_string()),
+                                    device_executor::SeamAttachments::none(),
+                                )
+                            })
+                        }
+                        None => device_executor::SeamReply::Immediate(
+                            Answer::unavailable(seq),
+                            device_executor::SeamAttachments::none(),
+                        ),
                     }
                 };
-                answer.event = "answer".into();
-                answer.seq = frame.seq;
-                answer.descriptor = out_fd.is_some();
-                if let Ok(bytes) = serde_json::to_vec(&answer) {
-                    let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = seam::write_body(&mut writer, &bytes);
-                    if let Some(fd) = out_fd {
-                        let _ = platform::handles::send_fd(&writer, &fd);
+                if let device_executor::SeamReply::Immediate(mut answer, attachments) = disposition
+                {
+                    answer.event = "answer".into();
+                    answer.seq = seq;
+                    answer.descriptor = attachments.fd.is_some();
+                    if let Ok(bytes) = serde_json::to_vec(&answer) {
+                        let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner());
+                        if seam::write_body(&mut writer, &bytes).is_ok() {
+                            if let Some(fd) = attachments.fd {
+                                let _ = platform::handles::send_fd(&writer, &fd);
+                            }
+                            for slab in &attachments.slabs {
+                                if platform::shm::send_slab_fd(&writer, slab).is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
+                    in_flight.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    client.note_progress();
                 }
-                drop(in_flight);
-                client.note_progress();
             };
             if matches!(frame.request, Some(executor_api::Request::GpuReacquire(_))) {
                 let seq = frame.seq;
@@ -4494,7 +4643,7 @@ mod tests {
                                             let _ = std::fs::create_dir_all(&inv.spool);
                                             let path = inv.spool.join(format!("ckpt-{}-step-{step}.bin", inv.request_id));
                                             let _ = std::fs::write(&path, format!("mock-step-{step}"));
-                                            executor_api::PausedCheckpoint { path, next_step: step, total_steps: total }
+                                            executor_api::PausedCheckpoint { path, blob_id: String::new(), next_step: step, total_steps: total }
                                         });
                                         (true, "paused", ckpt)
                                     } else {
@@ -4519,7 +4668,7 @@ mod tests {
                                     } else if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
                                     (true, "succeeded", None)
                                 };
-                                let result_ref = (ok && term == "succeeded" && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42 });
+                                let result_ref = (ok && term == "succeeded" && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42, inline_json: None });
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok, quiescent: true, outcome: Some(Outcome { terminal: term.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint }), result_ref, resident_models: invoke_resident_models.clone(), ..Frame::default() })
                             }
                         }
@@ -5610,10 +5759,10 @@ mod tests {
         let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
         spawner.request_on_next_invoke.lock().unwrap().insert(gpu_id(1));
         let mut busy_payload = make_leased_payload("busy-inv", "model-busy", digests_a.clone(), BTreeSet::new(), false);
-        busy_payload.on_request = Some(Arc::new(move |_, frame, _| {
+        busy_payload.on_request = Some(Arc::new(move |_, frame, _, _| {
             let _ = in_tx.lock().unwrap().send(());
             let _ = go_rx.lock().unwrap().recv();
-            Ok((Answer::ok(frame.seq), None))
+            Ok(device_executor::SeamReply::Immediate(Answer::ok(frame.seq), device_executor::SeamAttachments::none()))
         }));
         let sched_bg = Arc::clone(&sched);
         let busy_thr = std::thread::spawn(move || submit_c2_job(&sched_bg, 33, 1, vec![gpu_id(1)], busy_payload, false));
@@ -5731,9 +5880,9 @@ mod tests {
         let mut payload = make_gang_payload("req-model-need", "h3");
         // Block on_request 4x longer than liveness_floor (80ms) while worker is idle awaiting Engine's Answer.
         payload.liveness_override = Some((Duration::from_millis(15), Duration::from_millis(80), Duration::from_secs(240)));
-        payload.on_request = Some(Arc::new(|_rank, frame, _fd| {
+        payload.on_request = Some(Arc::new(|_rank, frame, _fd, _| {
             std::thread::sleep(Duration::from_millis(320));
-            Ok((Answer::ok(frame.seq), None))
+            Ok(device_executor::SeamReply::Immediate(Answer::ok(frame.seq), device_executor::SeamAttachments::none()))
         }));
         payload.on_liveness = Some(Arc::new(move |rep| {
             if rep.state == platform::liveness::State::Waiting && rep.waits_on.as_deref() == Some("engine request") {
@@ -6003,7 +6152,7 @@ mod tests {
         let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
         spawner.request_on_next_invoke.lock().unwrap().insert(gpu_id(0));
         let mut busy_payload = make_leased_payload("busy-1", "model-busy", digests_busy, BTreeSet::new(), false);
-        busy_payload.on_request = Some(Arc::new(move |_, frame, _| { let _ = in_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv(); Ok((Answer::ok(frame.seq), None)) }));
+        busy_payload.on_request = Some(Arc::new(move |_, frame, _, _| { let _ = in_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv(); Ok(device_executor::SeamReply::Immediate(Answer::ok(frame.seq), device_executor::SeamAttachments::none())) }));
         let sched_bg = Arc::clone(&sched);
         let busy_thr = std::thread::spawn(move || submit_c2_job(&sched_bg, 2, 1, vec![gpu_id(0)], busy_payload, false));
         in_rx.recv_timeout(Duration::from_secs(3)).expect("gpu0 entered Invoke");
@@ -6339,10 +6488,10 @@ mod tests {
             let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
             sp.request_on_next_invoke.lock().unwrap().insert(gpu_id(0));
             let mut payload = make_gang_payload("r2", "m");
-            payload.on_request = Some(Arc::new(move |_, frame, _| {
+            payload.on_request = Some(Arc::new(move |_, frame, _, _| {
                 let _ = in_tx.lock().unwrap().send(());
                 let _ = go_rx.lock().unwrap().recv();
-                Ok((Answer::ok(frame.seq), None))
+                Ok(device_executor::SeamReply::Immediate(Answer::ok(frame.seq), device_executor::SeamAttachments::none()))
             }));
             let run = send(2, GIB, payload);
             in_rx.recv_timeout(Duration::from_secs(3)).expect("entered Invoke");
@@ -6886,5 +7035,90 @@ mod tests {
             "WAL replay must be 100% deterministic: {replay:?}"
         );
         sched.stop();
+    }
+
+    #[test]
+    fn cl1495_shutdown_with_reason_never_deadlocks_while_writer_locked_and_clears_in_flight() {
+        let (tx, _rx) = platform::ipc::pair().expect("ipc pair");
+        let shutdown_stream = tx.try_clone().ok().map(Arc::new);
+        let stderr_from = Arc::new(AtomicU64::new(0));
+        let in_flight_counter = Arc::new(AtomicUsize::new(0));
+        let client = WorkerClient {
+            gpu: gpu_id(0),
+            incarnation: 1,
+            birth: None,
+            writer: Arc::new(Mutex::new(tx)),
+            shutdown_stream,
+            pending_replies: Arc::new(Mutex::new(Vec::new())),
+            callbacks: Arc::new(Mutex::new(BTreeMap::new())),
+            setup_lock: Arc::new(Mutex::new(())),
+            started_context: Arc::new(Mutex::new(None)),
+            reused: Arc::new(AtomicBool::new(false)),
+            loaded: Arc::new(Mutex::new(BTreeSet::new())),
+            wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
+            unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
+            alive: Arc::new(AtomicBool::new(true)),
+            stderr_from: Arc::clone(&stderr_from),
+            progress_counter: Arc::new(AtomicU64::new(0)),
+            in_flight_requests: Arc::clone(&in_flight_counter),
+            exit_evidence: Arc::new(WorkerExitSlot::new(
+                false,
+                PathBuf::new(),
+                stderr_from,
+                None,
+            )),
+        };
+
+        // Simulate a pending deferred child request holding an `InFlightRequestGuard` and a
+        // stalled `AnswerPush` thread holding `client.writer.lock()` indefinitely.
+        let guard = Arc::new(Mutex::new(Some(InFlightRequestGuard::enter(&in_flight_counter))));
+        assert_eq!(in_flight_counter.load(Ordering::Acquire), 1);
+        let (rep_tx, rep_rx) = mpsc::channel();
+        client.pending_replies.lock().unwrap().push(PendingReply {
+            expected_reply: "invoke",
+            request_id: Some("req-stall".into()),
+            tx: rep_tx,
+            wake: None,
+        });
+        client.callbacks.lock().unwrap().insert(
+            "req-stall".into(),
+            RankCallbacks {
+                rank: 0,
+                job_id: JobId(1),
+                on_progress: None,
+                on_request: None,
+                gang_progress: None,
+                active: Arc::new(AtomicBool::new(true)),
+                in_flight_guards: Arc::new(Mutex::new(vec![guard])),
+            },
+        );
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer_holder = Arc::clone(&client.writer);
+        let holder_thr = std::thread::spawn(move || {
+            let _held = writer_holder.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).expect("writer locked");
+
+        // Reactor calls `shutdown_with_reason` WHILE `writer` mutex is held: MUST NOT deadlock!
+        let t0 = Instant::now();
+        client.shutdown_with_reason("worker stalled");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "shutdown_with_reason blocked on writer mutex ({:?})",
+            t0.elapsed()
+        );
+        assert!(rep_rx.try_recv().is_ok(), "pending reply must wake immediately");
+        assert_eq!(
+            in_flight_counter.load(Ordering::Acquire),
+            0,
+            "shutdown must clear leaked in_flight_requests back to 0"
+        );
+
+        let _ = release_tx.send(());
+        holder_thr.join().unwrap();
     }
 }

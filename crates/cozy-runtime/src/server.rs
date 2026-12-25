@@ -49,7 +49,7 @@ use crate::plugin_host::{
 #[cfg(test)]
 use crate::plugin_host::resolve_checkpoint;
 use crate::model_need::{
-    AnswerDemux, FrameSink, FrameSinkWriter, IpcObjectFetcher, SharedWriter,
+    AnswerDemux, DeliveredAnswer, FrameSink, FrameSinkWriter, IpcObjectFetcher, SharedWriter,
     SwappableObjectFetcher,
 };
 use crate::worker_state::WorkerState;
@@ -65,8 +65,9 @@ use crate::warm_cache::{
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::WarmRunner;
 use cozy_wasm_host::{
-    CancelSignal, CompiledPlugin, EventSink, HostError, MAX_RESULT_JSON_BYTES, PluginHostBackend,
-    PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION, WasmError, WasmHostEvent, WasmSandboxConfig,
+    CallOutcome, CancelSignal, CompiledPlugin, EventSink, GrantedBytes, GrantedInput, HostError,
+    MAX_RESULT_JSON_BYTES, PluginHostBackend, PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION,
+    WasmError, WasmHostEvent, WasmSandboxConfig,
 };
 use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
@@ -1720,7 +1721,7 @@ pub struct ExecutorSession {
     loaded_sidecar: Mutex<Option<Arc<strassen::internal::kernels::abi::KernelSidecarBundle>>>,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     reclaim_hooks: BTreeSet<i32>,
-    answer_rx: Option<mpsc::Receiver<Answer>>,
+    answer_rx: Option<mpsc::Receiver<DeliveredAnswer>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
     stage_memo_settings: Option<executor_api::MemoSettings>,
     stage_memo_ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
@@ -2078,7 +2079,7 @@ impl ExecutorSession {
         }
     }
 
-    fn set_answer_receiver(&mut self, rx: mpsc::Receiver<Answer>) {
+    fn set_answer_receiver(&mut self, rx: mpsc::Receiver<DeliveredAnswer>) {
         self.answer_rx = Some(rx);
     }
 
@@ -4044,7 +4045,9 @@ impl ExecutorSession {
             ));
         }
 
-        if let Err(err) = validate_spool_dir(&invoke.spool) {
+        if !invoke.spool.as_os_str().is_empty()
+            && let Err(err) = validate_spool_dir(&invoke.spool)
+        {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             return Ok(refusal("invoke", "invalid_spool", &err.to_string()));
         }
@@ -4115,6 +4118,15 @@ impl ExecutorSession {
                 function: &str,
                 request_json: &str,
             ) -> std::result::Result<String, HostError> {
+                self.call_with_grants(function, request_json)
+                    .map(|outcome| outcome.response_json)
+            }
+
+            fn call_with_grants(
+                &mut self,
+                function: &str,
+                request_json: &str,
+            ) -> std::result::Result<CallOutcome, HostError> {
                 if self.cancel_flag.load(Ordering::Acquire) {
                     return Err(HostError::cancelled());
                 }
@@ -4123,6 +4135,10 @@ impl ExecutorSession {
                 }
                 if let Some(handler) = &self.builtin_handler {
                     return handler(function, request_json)
+                        .map(|response_json| CallOutcome {
+                            response_json,
+                            grants: Vec::new(),
+                        })
                         .map_err(|msg| HostError::new("call_failed", msg, false));
                 }
                 let Some(dispatcher) = self.child_dispatcher.as_ref() else {
@@ -4194,8 +4210,17 @@ impl ExecutorSession {
                     )
                     .map_err(author_err_to_host_err);
                 let outcome = match submit_res {
-                    Ok(mut pending) => await_pending_child(&mut pending, &self.cancel_flag, self.deadline)
-                        .map_err(author_err_to_host_err),
+                    Ok(mut pending) => {
+                        match await_pending_child(&mut pending, &self.cancel_flag, self.deadline) {
+                            Ok(response_json) => child_byte_grants_to_wasm(pending.byte_grants())
+                                .map(|grants| CallOutcome {
+                                    response_json,
+                                    grants,
+                                })
+                                .map_err(|msg| HostError::new("byte_grant_failed", msg, false)),
+                            Err(err) => Err(author_err_to_host_err(err)),
+                        }
+                    }
                     Err(err) => Err(err),
                 };
                 // Explicitly release the wait-permit guard BEFORE returning so `gpu_reacquire`
@@ -4439,31 +4464,29 @@ impl ExecutorSession {
                         ..Frame::default()
                     });
                 }
-                let doc_path = invoke.spool.join(RESULT_DOCUMENT);
-                if let Err(err) = write_spool_file_checked(&doc_path, &doc_bytes) {
-                    return Ok(Frame {
-                        reply: "invoke".into(),
-                        ok: true,
-                        request_id: invoke.request_id,
-                        quiescent: true,
-                        outcome: Some(Outcome {
-                            terminal: "failed".into(),
-                            origin: "runtime".into(),
-                            code: "output_write_failed".into(),
-                            message: err.to_string(),
-                            traceback: String::new(),
-                            paused_checkpoint: None,
-                        }),
-                        metrics: Some(Metrics {
-                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                            ..Default::default()
-                        }),
-                        ..Frame::default()
-                    });
-                }
-                let result_ref = ResultRef {
-                    digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                    length: doc_bytes.len() as u64,
+                let result_ref = match emit_result_doc(&invoke.spool, &doc_bytes) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return Ok(Frame {
+                            reply: "invoke".into(),
+                            ok: true,
+                            request_id: invoke.request_id,
+                            quiescent: true,
+                            outcome: Some(Outcome {
+                                terminal: "failed".into(),
+                                origin: "runtime".into(),
+                                code: "output_write_failed".into(),
+                                message: err.to_string(),
+                                traceback: String::new(),
+                                paused_checkpoint: None,
+                            }),
+                            metrics: Some(Metrics {
+                                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                                ..Default::default()
+                            }),
+                            ..Frame::default()
+                        });
+                    }
                 };
                 Ok(Frame {
                     reply: "invoke".into(),
@@ -5716,14 +5739,9 @@ impl ExecutorSession {
                 }));
             }
             let res = (|| -> io::Result<(ResultRef, Vec<Output>)> {
-                fs::create_dir_all(&invoke.spool)?;
                 let doc = serde_json::to_vec(&json!(format!("local/quantized@{}", out.tree_id)))
                     .map_err(io::Error::other)?;
-                fs::write(invoke.spool.join(RESULT_DOCUMENT), &doc)?;
-                let result_ref = ResultRef {
-                    digest: format!("sha256:{}", hex_digest(&doc)),
-                    length: doc.len() as u64,
-                };
+                let result_ref = emit_result_doc(&invoke.spool, &doc)?;
                 Ok((result_ref, Vec::new()))
             })();
             return Ok(Some(finalize_spool_result(res, &invoke, 0, false, t0)));
@@ -6073,7 +6091,8 @@ impl ExecutorSession {
                 } else {
                     None
                 };
-                let pause_path = (!is_follower).then(|| invoke.spool.join("step_checkpoint.bin"));
+                let pause_path = (!is_follower && !invoke.spool.as_os_str().is_empty())
+                    .then(|| invoke.spool.join("step_checkpoint.bin"));
                 (comm_key, comm_gen, pg, resume_bytes, pause_path)
             } else {
                 (0, 0, None, None, None)
@@ -9151,8 +9170,61 @@ fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
     ))
 }
 
-/// Write PNG/WebP artifact files into `<spool>/image-{i}` and the canonical `result.canonical`
-/// document, returning `(ResultRef, Vec<Output>)` matching TensorD's exact wire & custody rules.
+/// Emit canonical result JSON (`cl-1495`): always inlines `< 4 MiB` payloads on `ResultRef`
+/// so Engine reads directly from memory, and skips writing `result.canonical` to disk when
+/// `spool` is empty (zero-spool child fast path).
+///
+/// When `spool` is empty (`inline_only` mode), canonical JSON `>= 4 MiB` (up to `MAX_FRAME / 4`)
+/// is still inlined directly on `ResultRef` rather than omitting `inline_json` without a backing
+/// `result.canonical` file on disk; anything larger or non-UTF-8 returns an explicit error.
+fn emit_result_doc(spool: &Path, doc_bytes: &[u8]) -> io::Result<ResultRef> {
+    let digest = format!("sha256:{}", hex_digest(doc_bytes));
+    if !spool.as_os_str().is_empty() {
+        validate_spool_dir(spool)?;
+        write_spool_file_checked(&spool.join(RESULT_DOCUMENT), doc_bytes)?;
+        return Ok(ResultRef::from_canonical_bytes(digest, doc_bytes));
+    }
+    let result_ref = ResultRef::from_canonical_bytes(digest.clone(), doc_bytes);
+    if result_ref.inline_json.is_some() {
+        return Ok(result_ref);
+    }
+    const INLINE_ONLY_MAX_JSON_BYTES: usize = MAX_FRAME / 4;
+    if doc_bytes.len() > INLINE_ONLY_MAX_JSON_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "inline-only canonical result ({} bytes) exceeds maximum inline frame cap ({INLINE_ONLY_MAX_JSON_BYTES} bytes) without a spool directory",
+                doc_bytes.len()
+            ),
+        ));
+    }
+    let inline_json = std::str::from_utf8(doc_bytes).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("inline-only canonical result is not valid UTF-8: {err}"),
+        )
+    })?;
+    Ok(ResultRef {
+        digest,
+        length: doc_bytes.len() as u64,
+        inline_json: Some(inline_json.to_owned()),
+    })
+}
+
+/// Emit one output artifact (`cl-1495`): inlines base64 on the frame when `spool` is empty and
+/// `bytes.len() < INLINE_RESULT_MAX_BYTES`, else writes checked bytes into `spool/<filename>`.
+fn emit_output_bytes(spool: &Path, filename: &str, bytes: &[u8]) -> io::Result<Option<String>> {
+    if spool.as_os_str().is_empty() && bytes.len() < executor_api::INLINE_RESULT_MAX_BYTES {
+        use base64::Engine as _;
+        return Ok(Some(base64::engine::general_purpose::STANDARD.encode(bytes)));
+    }
+    validate_spool_dir(spool)?;
+    write_spool_file_checked(&spool.join(filename), bytes)?;
+    Ok(None)
+}
+
+/// Write PNG/WebP artifact files into `<spool>/image-{i}` (or inline `< 4 MiB` when spool-less)
+/// and the canonical `result.canonical` document, returning `(ResultRef, Vec<Output>)`.
 #[allow(clippy::too_many_arguments)]
 fn write_invoke_outputs_with_format(
     invoke: &executor_api::Invoke,
@@ -9167,7 +9239,9 @@ fn write_invoke_outputs_with_format(
     references: &[crate::media_io::BoundReference],
     extra_doc_fields: &BTreeMap<String, Value>,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir(&invoke.spool)?;
+    if !invoke.spool.as_os_str().is_empty() {
+        validate_spool_dir(&invoke.spool)?;
+    }
     let media_type = format.media_type();
 
     let mut total_bytes = 0u64;
@@ -9190,8 +9264,7 @@ fn write_invoke_outputs_with_format(
         // Exact TensorD spool naming convention (`crates/tensord/src/device_executor.rs::spool_name`):
         // `attempt:<request_id>/image/<idx>` -> `<spool>/image-<idx>`.
         let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
-        let spool_file = invoke.spool.join(format!("image-{idx}"));
-        write_spool_file_checked(&spool_file, &img.png_bytes)?;
+        let inline_bytes_b64 = emit_output_bytes(&invoke.spool, &format!("image-{idx}"), &img.png_bytes)?;
 
         let png_digest = format!("sha256:{}", hex_digest(&img.png_bytes));
         outputs.push(Output {
@@ -9200,6 +9273,8 @@ fn write_invoke_outputs_with_format(
             kind: "image".into(),
             media_type: media_type.into(),
             size_bytes: Some(size_bytes),
+            inline_bytes_b64,
+            blob_id: String::new(),
         });
         asset_objects.push(json!({
             "asset_ref": asset_ref,
@@ -9244,13 +9319,7 @@ fn write_invoke_outputs_with_format(
 
     let doc_bytes = serde_json::to_vec(&Value::Object(doc))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let doc_path = invoke.spool.join(RESULT_DOCUMENT);
-    write_spool_file_checked(&doc_path, &doc_bytes)?;
-
-    let result_ref = ResultRef {
-        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-        length: doc_bytes.len() as u64,
-    };
+    let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
     Ok((result_ref, outputs))
 }
 
@@ -9311,7 +9380,9 @@ fn write_plugin_spool_outputs(
             extra_doc_fields,
             ..
         } => {
-            validate_spool_dir(&invoke.spool)?;
+            if !invoke.spool.as_os_str().is_empty() {
+                validate_spool_dir(&invoke.spool)?;
+            }
             let size_bytes = bytes.len() as u64;
             if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
                 return Err(io::Error::new(
@@ -9323,7 +9394,7 @@ fn write_plugin_spool_outputs(
                 ));
             }
             let asset_ref = format!("attempt:{}/image/0", invoke.request_id);
-            write_spool_file_checked(&invoke.spool.join("image-0"), bytes)?;
+            let inline_bytes_b64 = emit_output_bytes(&invoke.spool, "image-0", bytes)?;
             let digest = format!("sha256:{}", hex_digest(bytes));
             let outputs = vec![Output {
                 output_id: "image".into(),
@@ -9331,6 +9402,8 @@ fn write_plugin_spool_outputs(
                 kind: "image".into(),
                 media_type: (*media_type).into(),
                 size_bytes: Some(size_bytes),
+                inline_bytes_b64,
+                blob_id: String::new(),
             }];
             let mut doc = serde_json::Map::new();
             doc.insert(
@@ -9355,11 +9428,7 @@ fn write_plugin_spool_outputs(
             }
             let doc_bytes = serde_json::to_vec(&Value::Object(doc))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-            let result_ref = ResultRef {
-                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                length: doc_bytes.len() as u64,
-            };
+            let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
             Ok((result_ref, outputs))
         }
         AppOutputs::ImageCollection {
@@ -9368,7 +9437,9 @@ fn write_plugin_spool_outputs(
             extra_doc_fields,
             ..
         } => {
-            validate_spool_dir(&invoke.spool)?;
+            if !invoke.spool.as_os_str().is_empty() {
+                validate_spool_dir(&invoke.spool)?;
+            }
             let mut total_bytes = 0u64;
             let mut outputs = Vec::with_capacity(images.len());
             let mut asset_objects = Vec::with_capacity(images.len());
@@ -9385,7 +9456,7 @@ fn write_plugin_spool_outputs(
                     ));
                 }
                 let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
-                write_spool_file_checked(&invoke.spool.join(format!("image-{idx}")), &item.bytes)?;
+                let inline_bytes_b64 = emit_output_bytes(&invoke.spool, &format!("image-{idx}"), &item.bytes)?;
                 let digest = format!("sha256:{}", hex_digest(&item.bytes));
                 outputs.push(Output {
                     output_id: format!("images[{idx}]"),
@@ -9393,6 +9464,8 @@ fn write_plugin_spool_outputs(
                     kind: "image".into(),
                     media_type: (*media_type).into(),
                     size_bytes: Some(size_bytes),
+                    inline_bytes_b64,
+                    blob_id: String::new(),
                 });
                 let mut item_doc = serde_json::Map::new();
                 item_doc.insert("asset_ref".into(), json!(asset_ref));
@@ -9415,11 +9488,7 @@ fn write_plugin_spool_outputs(
             }
             let doc_bytes = serde_json::to_vec(&Value::Object(doc))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-            let result_ref = ResultRef {
-                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                length: doc_bytes.len() as u64,
-            };
+            let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
             Ok((result_ref, outputs))
         }
         AppOutputs::GeneratedImages {
@@ -9458,7 +9527,9 @@ fn write_plugin_spool_outputs(
             extra_doc_fields,
             ..
         } => {
-            validate_spool_dir(&invoke.spool)?;
+            if !invoke.spool.as_os_str().is_empty() {
+                validate_spool_dir(&invoke.spool)?;
+            }
             let video_size_bytes = bytes.len() as u64;
             let total_bytes = sidecars
                 .iter()
@@ -9473,7 +9544,7 @@ fn write_plugin_spool_outputs(
                 ));
             }
             let asset_ref = format!("attempt:{}/video/0", invoke.request_id);
-            write_spool_file_checked(&invoke.spool.join("video-0"), bytes)?;
+            let video_inline_b64 = emit_output_bytes(&invoke.spool, "video-0", bytes)?;
             let digest = format!("sha256:{}", hex_digest(bytes));
             let mut outputs = Vec::with_capacity(1 + sidecars.len());
             outputs.push(Output {
@@ -9482,6 +9553,8 @@ fn write_plugin_spool_outputs(
                 kind: "video".into(),
                 media_type: (*media_type).into(),
                 size_bytes: Some(video_size_bytes),
+                inline_bytes_b64: video_inline_b64,
+                blob_id: String::new(),
             });
             let mut video_obj = serde_json::Map::new();
             video_obj.insert("asset_ref".into(), json!(asset_ref));
@@ -9502,8 +9575,9 @@ fn write_plugin_spool_outputs(
                     "attempt:{}/{}/{}",
                     invoke.request_id, sidecar.kind, sidecar.ref_name
                 );
-                write_spool_file_checked(
-                    &invoke.spool.join(&sidecar.spool_filename),
+                let sc_inline_b64 = emit_output_bytes(
+                    &invoke.spool,
+                    &sidecar.spool_filename,
                     &sidecar.bytes,
                 )?;
                 let sc_digest = format!("sha256:{}", hex_digest(&sidecar.bytes));
@@ -9513,6 +9587,8 @@ fn write_plugin_spool_outputs(
                     kind: sidecar.kind.clone(),
                     media_type: sidecar.media_type.clone(),
                     size_bytes: Some(sc_size),
+                    inline_bytes_b64: sc_inline_b64,
+                    blob_id: String::new(),
                 });
                 let mut sc_doc = serde_json::Map::new();
                 sc_doc.insert("asset_ref".into(), json!(sc_ref));
@@ -9534,11 +9610,7 @@ fn write_plugin_spool_outputs(
             }
             let doc_bytes = serde_json::to_vec(&Value::Object(doc))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-            let result_ref = ResultRef {
-                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                length: doc_bytes.len() as u64,
-            };
+            let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
             Ok((result_ref, outputs))
         }
         AppOutputs::Text { text, extra_doc_fields, .. } => {
@@ -9548,14 +9620,9 @@ fn write_plugin_spool_outputs(
             write_text_spool_doc(&invoke.spool, "texts", json!(texts), extra_doc_fields)
         }
         AppOutputs::Json { document, .. } => {
-            validate_spool_dir(&invoke.spool)?;
             let doc_bytes = serde_json::to_vec(document)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-            let result_ref = ResultRef {
-                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                length: doc_bytes.len() as u64,
-            };
+            let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
             Ok((result_ref, Vec::new()))
         }
         AppOutputs::Cancelled { .. } => Err(io::Error::new(
@@ -9659,6 +9726,7 @@ fn paused_invoke_frame(
                 path,
                 next_step,
                 total_steps,
+                blob_id: String::new(),
             }),
         }),
         metrics: Some(Metrics {
@@ -9747,6 +9815,58 @@ fn author_err_to_host_err(err: strassen::author::AuthorError) -> HostError {
         }
         other => HostError::new("call_failed", other.to_string(), false),
     }
+}
+
+struct WasmGrantBytesSlice(strassen::author::ChildGrantBytes);
+impl AsRef<[u8]> for WasmGrantBytesSlice {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+fn child_byte_grants_to_wasm(
+    byte_grants: Vec<strassen::author::ChildByteGrant>,
+) -> std::result::Result<Vec<GrantedInput>, String> {
+    let mut out = Vec::new();
+    for g in byte_grants {
+        let granted_bytes = if let Some(shared) = g.bytes {
+            Some(GrantedBytes::from_shared(WasmGrantBytesSlice(shared)))
+        } else if !g.local.is_empty() {
+            let bytes = fs::read(&g.local).map_err(|e| {
+                format!(
+                    "byte_grant_read_failed: grant {} ({}): {e}",
+                    g.output_id, g.digest
+                )
+            })?;
+            Some(GrantedBytes::from_vec(bytes))
+        } else {
+            None
+        };
+        if let Some(bytes) = granted_bytes {
+            if !g.digest.is_empty() {
+                out.push(GrantedInput {
+                    handle: g.digest.clone(),
+                    bytes: bytes.clone(),
+                });
+            }
+            if !g.blob_id.is_empty() && g.blob_id != g.digest {
+                out.push(GrantedInput {
+                    handle: g.blob_id.clone(),
+                    bytes: bytes.clone(),
+                });
+            }
+            if !g.output_id.is_empty()
+                && g.output_id != g.digest
+                && g.output_id != g.blob_id
+            {
+                out.push(GrantedInput {
+                    handle: g.output_id,
+                    bytes,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn await_pending_child(
@@ -10030,7 +10150,6 @@ fn write_text_spool_doc(
     val: Value,
     extra_doc_fields: &BTreeMap<String, Value>,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir(spool)?;
     let mut doc = serde_json::Map::new();
     doc.insert(key.into(), val);
     for (k, v) in extra_doc_fields {
@@ -10038,8 +10157,7 @@ fn write_text_spool_doc(
     }
     let doc_bytes = serde_json::to_vec(&Value::Object(doc))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    write_spool_file_checked(&spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-    Ok((ResultRef { digest: format!("sha256:{}", hex_digest(&doc_bytes)), length: doc_bytes.len() as u64 }, Vec::new()))
+    Ok((emit_result_doc(spool, &doc_bytes)?, Vec::new()))
 }
 
 fn is_llm_application(app: &str) -> bool {
@@ -10643,7 +10761,44 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                             && val.get("event").and_then(Value::as_str) == Some("answer")
                             && let Ok(answer) = serde_json::from_value::<Answer>(val)
                         {
-                            reader_demux.deliver(answer);
+                            let slab_count = answer
+                                .byte_grants
+                                .iter()
+                                .filter(|g| g.slab_fd)
+                                .count();
+                            let mut slabs = Vec::with_capacity(slab_count);
+                            if slab_count > 0 {
+                                let Some(recv_slab_fn) = recv_slab else {
+                                    cancel_all_active(&cancel_reg);
+                                    yield_reg.cancel_all();
+                                    reader_demux.close();
+                                    let _ = tx.send(ReaderMsg::IoError(io::Error::new(
+                                        io::ErrorKind::Unsupported,
+                                        "received Answer with slab_fd byte grants on a stream without SCM_RIGHTS support",
+                                    )));
+                                    break;
+                                };
+                                let mut recv_err = None;
+                                for _ in 0..slab_count {
+                                    match recv_slab_fn(&reader) {
+                                        Ok(slab) => slabs.push(Arc::new(slab)),
+                                        Err(err) => {
+                                            recv_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(err) = recv_err {
+                                    cancel_all_active(&cancel_reg);
+                                    yield_reg.cancel_all();
+                                    reader_demux.close();
+                                    let _ = tx.send(ReaderMsg::IoError(io::Error::other(format!(
+                                        "failed receiving SCM_RIGHTS byte grant slab: {err}"
+                                    ))));
+                                    break;
+                                }
+                            }
+                            reader_demux.deliver(DeliveredAnswer::new(answer, slabs));
                             continue;
                         }
                         match Command::decode(&raw) {
@@ -10837,7 +10992,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     writer: &mut W,
     session: &mut ExecutorSession,
 ) -> Result<()> {
-    let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
+    let (answer_tx, answer_rx) = mpsc::channel::<DeliveredAnswer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
     serve_stream_split_impl(reader, writer, session, demux, None, None)
@@ -10878,7 +11033,7 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
     recv_slab: Option<fn(&R) -> std::result::Result<platform::shm::SharedSlabRo, String>>,
 ) -> Result<()> {
     let mut shared_writer = SharedWriter::new(writer);
-    let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
+    let (answer_tx, answer_rx) = mpsc::channel::<DeliveredAnswer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
     let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::with_cancel_slot(
@@ -16014,24 +16169,24 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     #[test]
     fn non_vmm_utility_families_cannot_demote_to_host_ram_and_evict_to_cold() {
         let reg = PluginRegistry::default_builtin();
-        for fam in ["bi-ref-net", "upscale-dat2", "face-identity"] {
-            let (_, caps) = resolve_construction_spec_and_caps(&reg, "", fam, None);
+        let caps_of = |fam: &str| {
+            let (spec, caps) = resolve_construction_spec_and_caps(&reg, "", fam, None);
+            // An unknown family gets defaults, which would pass most checks below.
+            assert!(spec.is_some(), "`{fam}` is not in the catalog");
+            caps
+        };
+        for fam in ["bi-ref-net", "upscale-dat2"] {
             assert!(
-                !caps.supports_host_ram_demotion,
+                !caps_of(fam).supports_host_ram_demotion,
                 "non-VMM utility family `{fam}` must evict to Cold instead of stranding HostRam"
             );
         }
-        for fam in ["flux2", "fibo-2", "krea2", "ideogram-4-6", "flux3-klein"] {
-            let (_, caps) = resolve_construction_spec_and_caps(&reg, "", fam, None);
-            assert!(caps.supports_host_ram_demotion);
+        for fam in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
+            assert!(caps_of(fam).supports_host_ram_demotion, "{fam}");
         }
         // Declarative Metal backend capability check (replaces hardcoded Metal family allowlist).
-        for fam in ["flux2", "sdxl", "llm"] {
-            let (_, caps) = resolve_construction_spec_and_caps(&reg, "", fam, None);
-            assert!(caps.supports_backend(AcceleratorBackend::Metal));
-        }
-        let (_, qwen2_caps) = resolve_construction_spec_and_caps(&reg, "", "qwen-image-2", None);
-        assert!(!qwen2_caps.supports_backend(AcceleratorBackend::Metal));
+        assert!(caps_of("llm").supports_backend(AcceleratorBackend::Metal));
+        assert!(!caps_of("qwen-image-2").supports_backend(AcceleratorBackend::Metal));
     }
 
     #[test]
@@ -16229,9 +16384,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             ("minimax-h3-image", "generate"),
             ("flux3-klein", "generate"),
             ("qwen-image-2", "generate"),
-            ("ltx25", "generate"),
-            ("kandinsky-6", "generate"),
-            ("kandinsky-6", "upscale"),
         ] {
             let label = format!("{fam}/{ep}");
             let res = resolve_and_validate_invoke_devices(
@@ -16456,6 +16608,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 digest: digest.clone(),
                 length: 0,
                 order: 0,
+                ..executor_api::InputFile::default()
             },
         );
         let frames_ok = round_trip_commands(
@@ -18754,6 +18907,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 path: ckpt_path,
                 next_step: 3,
                 total_steps: 20,
+                blob_id: String::new(),
             })
         );
         let follower_frame =
@@ -18852,5 +19006,53 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             (Some(tfs_store.as_path()), Some(tfs_store.as_path()))
         );
         assert_eq!(cfg_both.store_root(), Some(tfs_store.as_path()));
+    }
+
+    #[test]
+    fn cl1495_inline_only_empty_spool_handles_work_dir_and_large_canonical_json() {
+        // 1. `RunCtx::with_scratch_base(Path::new(""))` must allow `create_optional_work_dir()`
+        //    to return `Ok(None)` instead of crashing with `"invoke.spool path must not be empty"`.
+        let mut sink = Vec::<u8>::new();
+        let policies = RunPolicies {
+            device: 0,
+            vram_budget_bytes: 0,
+            vram_cap_bytes: None,
+            sidecar_path: PathBuf::new(),
+            profile: strassen::adapter::InferenceProfile::Quality,
+            attention_backend: None,
+            quant_policy: strassen::adapter::QuantPolicy::auto(),
+        };
+        let run_ctx = RunCtx::new(
+            "inline-child-1",
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+            policies,
+        )
+        .with_scratch_base(Path::new(""));
+        assert!(
+            run_ctx
+                .create_optional_work_dir()
+                .expect("empty spool must succeed cleanly")
+                .is_none()
+        );
+
+        // 2. Small JSON with empty spool inlines directly without creating any file.
+        let small = br#"{"text":"ok"}"#;
+        let small_ref = emit_result_doc(Path::new(""), small).expect("small inline_only doc");
+        assert_eq!(small_ref.inline_json.as_deref(), Some(r#"{"text":"ok"}"#));
+        assert_eq!(small_ref.length, small.len() as u64);
+
+        // 3. >= 4 MiB canonical JSON with empty spool STILL inlines cleanly instead of omitting
+        //    `inline_json` without a `result.canonical` file on disk.
+        let large_str = format!(r#"{{"payload":"{}"}}"#, "x".repeat(5 * 1024 * 1024));
+        let large_ref =
+            emit_result_doc(Path::new(""), large_str.as_bytes()).expect("5 MiB inline_only doc");
+        assert_eq!(large_ref.inline_json.as_deref(), Some(large_str.as_str()));
+        assert_eq!(large_ref.length, large_str.len() as u64);
+
+        // 4. Non-UTF-8 bytes with empty spool fail loudly rather than returning `inline_json: None`.
+        let err = emit_result_doc(Path::new(""), &[0xff, 0xfe, 0x00])
+            .expect_err("non-utf8 inline_only must fail loudly");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

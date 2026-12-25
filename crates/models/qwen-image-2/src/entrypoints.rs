@@ -1120,7 +1120,7 @@ mod tests {
     use strassen::yield_gate::StepYieldGate;
     use strassen::{SmArch, WeightResolver};
     use strassen_model::{
-        HostAuthorSession, InvokeMeta, LocalRunHarness, PrepareMeta, RunCtx,
+        HostAuthorSession, InvocationEnv, InvokeMeta, LocalRunHarness, PrepareMeta,
         VRAM_CAP_BYTES_RESOURCE_KEY, read_pdd_plan,
     };
 
@@ -1167,8 +1167,8 @@ mod tests {
         )))
     }
 
-    fn eval_proj(host: &mut HostAuthorSession, ctx: &mut RunCtx<'_>) -> Vec<f32> {
-        host.run_request(ctx, 1, |req| {
+    fn eval_proj(host: &mut HostAuthorSession, env: &mut InvocationEnv<'_>) -> Vec<f32> {
+        host.run_request(env, 1, |req| {
             Box::pin(async move {
                 let x = req
                     .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
@@ -1384,10 +1384,10 @@ mod tests {
 
         let (mut host, _) = make_cpu_host_with_proj(None);
         let mut harness = LocalRunHarness::new();
-        let mut ctx = harness.ctx().unwrap();
-        let draw = |host: &mut HostAuthorSession, ctx: &mut RunCtx<'_>, digests: &[String]| {
+        let mut env = harness.env();
+        let draw = |host: &mut HostAuthorSession, env: &mut InvocationEnv<'_>, digests: &[String]| {
             let spec = qwen2_latent_noise_spec(42, 8, 4, digests);
-            host.run_request(ctx, 1, move |req| {
+            host.run_request(env, 1, move |req| {
                 Box::pin(async move {
                     let t = req.noise(&spec)?;
                     req.readback(&t).await
@@ -1397,10 +1397,10 @@ mod tests {
             .to_f32()
             .unwrap()
         };
-        let n_t2i = draw(&mut host, &mut ctx, &[]);
-        let n_a1 = draw(&mut host, &mut ctx, &ref_a);
-        let n_a2 = draw(&mut host, &mut ctx, &ref_a);
-        let n_b = draw(&mut host, &mut ctx, &ref_b);
+        let n_t2i = draw(&mut host, &mut env, &[]);
+        let n_a1 = draw(&mut host, &mut env, &ref_a);
+        let n_a2 = draw(&mut host, &mut env, &ref_a);
+        let n_b = draw(&mut host, &mut env, &ref_b);
         assert_eq!(n_a1, n_a2);
         assert_ne!(n_t2i, n_a1);
         assert_ne!(n_a1, n_b);
@@ -1414,8 +1414,8 @@ mod tests {
                                harness: &mut LocalRunHarness,
                                loras: &Arc<LoraSet>|
          -> Vec<f32> {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(loras));
-            eval_proj(host, &mut ctx)
+            let mut env = harness.env().with_loras(Arc::clone(loras));
+            eval_proj(host, &mut env)
         };
 
         let make_plan = |steps: usize| PddPlan {
@@ -1538,13 +1538,13 @@ mod tests {
         });
         harness.yield_gate = Some(Arc::clone(&gate));
 
-        let mut ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+        let mut env = harness.env().with_invoke_meta(InvokeMeta {
             vram_cap_bytes: Some(cap),
             ..Default::default()
         });
 
         let out = host
-            .run_request(&mut ctx, 3, |req| {
+            .run_request(&mut env, 3, |req| {
                 Box::pin(async move {
                     let x = req
                         .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
@@ -1607,10 +1607,10 @@ mod tests {
             )
             .unwrap();
         let mut harness = LocalRunHarness::new();
-        let mut ctx = harness.ctx().unwrap();
+        let mut env = harness.env();
         let err = host
             .run_entrypoint(
-                &mut ctx,
+                &mut env,
                 &reg,
                 "_/qwen-image-2",
                 "generate_turbo",
@@ -1859,13 +1859,13 @@ mod tests {
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
             };
-            let mut ctx = harness.ctx().unwrap().with_invoke_meta(meta);
+            let mut env = harness.env().with_invoke_meta(meta);
             let cfg_c = cfg.clone();
             let prompt_c = prompt_ht.clone();
             let ref_c = ref_ht.clone();
             let init_c = init_ht.clone();
             let gate_c = Arc::clone(&gate);
-            let res = host.run_request(&mut ctx, 4, move |req| {
+            let res = host.run_request(&mut env, 4, move |req| {
                 Box::pin(async move {
                     let mut sampler = Sampler::new(
                         SamplerKind::Euler,

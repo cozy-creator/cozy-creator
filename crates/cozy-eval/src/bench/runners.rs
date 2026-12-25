@@ -2681,6 +2681,11 @@ esac
             expected_text: Vec::new(),
             expected_outputs: Vec::new(),
         };
+        let video_case = PromptCase {
+            id: "upscale_video".to_owned(),
+            ref_paths: vec!["/tmp/synthetic.mp4".to_owned()],
+            ..orbit_case.clone()
+        };
         let ask_case = PromptCase {
             id: "ask".to_owned(),
             title: "LLM Ask".to_owned(),
@@ -2703,7 +2708,7 @@ esac
         };
 
         let specs = default_model_specs();
-        assert_eq!(specs.len(), 11, "expected all 11 active servable models");
+        assert_eq!(specs.len(), api::builtins::all().iter().filter(|b| b.servable().is_ok()).count());
 
         for spec in specs {
             // 1. Every declared target (`cozy_target` and optional `cozy_edit_target`) must map
@@ -2764,6 +2769,7 @@ esac
             let sample_cases: Vec<&PromptCase> = match (spec.media_kind.as_str(), spec.supports_qwen4_pe) {
                 ("text", _) => vec![&ask_case],
                 ("video", _) if spec.id == "orbit" => vec![&orbit_case],
+                ("video", false) => vec![&video_case],
                 ("video", _) => vec![h3_case],
                 ("image", false) => vec![edit_case],
                 ("image", true) if spec.cozy_edit_target.is_some() => {

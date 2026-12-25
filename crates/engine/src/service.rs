@@ -449,6 +449,7 @@ impl Service {
         if let Some(pool) = self.pool() {
             pool.stop()?;
         }
+        let _ = self.engine.flush_journal();
         self.engine.flush_and_lock_sealed();
         self.engine.notify_activity();
         crate::reclaim::wake_all();
@@ -493,6 +494,7 @@ impl Service {
         if let Some(calls) = self.calls.lock().unwrap().take() {
             calls.stop(&self.engine);
         }
+        let _ = self.engine.flush_journal();
         self.engine.flush_and_lock_sealed();
         self.store_writer.lock().unwrap().take();
         pool_result
@@ -508,7 +510,7 @@ impl Service {
             let mut errors = vec![];
             for scope in &scopes {
                 crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
-                    errors.extend(self.engine.reconcile().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
+                    errors.extend(self.engine.reconcile_if_needed().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
                 });
             }
             self.retained.lock().unwrap().retain(|key, _| {
@@ -610,7 +612,7 @@ impl Service {
     ) -> io::Result<(Vec<crate::journal::Installation>, u64, Vec<String>)> {
         let mut removed = vec![];
         for installed in self.engine.installations(actor)?.into_iter().filter(|i| named(i)) {
-            if let Some(gone) = self.engine.with_journal(|j| j.remove_installation(actor, &installed.alias))? {
+            if let Some(gone) = self.engine.remove_installation(actor, &installed.alias)? {
                 removed.push(gone);
             }
         }

@@ -12,6 +12,9 @@
 //!   whenever the checkpoint contains MTP draft weights.
 //! - Optional 32-step per-token F32 logits dump (`--dump-logits-32 <dir>`) via `LlmLogitFilter`
 //!   for exact top-1 agreement & KL divergence against stock `llama.cpp b13235`.
+//! - Instead of all that, a mixture's speed, words and copies with only some experts of each layer on the card
+//!   (`--experts 26 --prompts <JSON list of texts>`). `--once` asks each text once and nothing before it,
+//!   `--together` asks them two at a time, a token each in turn.
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +26,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
 use serde::Serialize;
-use strassen::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
+use strassen::author::facade::{LaneState, LlmLogitFilter, SessionRequestHost, with_request, with_request_pool};
 use strassen::author::{
     AuthorResult, AuthorSession, CheckpointWeightStore, OperationId, RequestSpec, WeightResolver,
 };
@@ -89,6 +92,11 @@ struct CliArgs {
     decode_tokens: u32,
     dump_logits_32: Option<PathBuf>,
     out_json: Option<PathBuf>,
+    experts: Option<usize>,
+    draft: bool,
+    once: bool,
+    together: bool,
+    prompts: Vec<String>,
 }
 
 fn parse_cli() -> Result<CliArgs, String> {
@@ -103,6 +111,11 @@ fn parse_cli() -> Result<CliArgs, String> {
         decode_tokens: 48,
         dump_logits_32: None,
         out_json: None,
+        experts: None,
+        draft: false,
+        once: false,
+        together: false,
+        prompts: Vec::new(),
     };
     let mut i = 0;
     let next = |raw: &[String], idx: &mut usize, flag: &str| -> Result<String, String> {
@@ -132,6 +145,17 @@ fn parse_cli() -> Result<CliArgs, String> {
             }
             "--dump-logits-32" => args.dump_logits_32 = Some(PathBuf::from(next(&raw, &mut i, "--dump-logits-32")?)),
             "--out-json" => args.out_json = Some(PathBuf::from(next(&raw, &mut i, "--out-json")?)),
+            "--experts" => {
+                let count = next(&raw, &mut i, "--experts")?.parse();
+                args.experts = Some(count.map_err(|e| format!("invalid --experts: {e}"))?);
+            }
+            "--draft" => args.draft = true,
+            "--once" => args.once = true,
+            "--together" => args.together = true,
+            "--prompts" => {
+                let text = std::fs::read(next(&raw, &mut i, "--prompts")?).map_err(|e| e.to_string())?;
+                args.prompts = serde_json::from_slice(&text).map_err(|e| format!("invalid --prompts: {e}"))?;
+            }
             other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
@@ -262,8 +286,10 @@ fn build_session(
     store: Arc<CheckpointWeightStore>,
     budget: HardwareBudget,
     retain_pinned: bool,
+    experts: Option<usize>,
 ) -> Result<AuthorSession, String> {
-    let spec = RequestSpec::new(1, OperationId::new("strassen-model", "cr445-shipped-qual"), budget);
+    let mut spec = RequestSpec::new(1, OperationId::new("strassen-model", "cr445-shipped-qual"), budget);
+    spec.expert_slots = experts;
     let mut cfg = LiveBackendConfig {
         enable_cuda_graphs,
         ..LiveBackendConfig::default()
@@ -368,6 +394,131 @@ async fn run_chat_turn(
     Ok((prompt_ids, out, ttft_ms, dec_s))
 }
 
+/// Each layer's `(experts copied in, experts picked, bytes of one)` so far.
+fn expert_copies(session: &AuthorSession) -> Vec<(u32, u32, u64)> {
+    #[cfg(feature = "cuda")]
+    {
+        let layers = session.backend().expert_copies().unwrap();
+        layers.into_iter().map(|(_, copied, picked, bytes)| (copied, picked, bytes)).collect()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = session;
+        Vec::new()
+    }
+}
+
+type Answer = (Vec<u32>, Generated, f64, f64);
+
+/// Two questions at the same moment, a token each in turn, as the worker does it.
+fn ask_together(
+    host: &mut SessionRequestHost<'_>,
+    model: &'static Lm,
+    prompts: [&str; 2],
+    opts: &GenerateOptions,
+) -> Vec<Answer> {
+    with_request_pool(host, |pool| {
+        let mut chats = Vec::new();
+        for (id, prompt) in (1u64..).zip(prompts) {
+            let mut req = pool.mint_request(id);
+            let turn = async move { run_chat_turn(&mut req, model, "You are helpful.", &[], prompt, opts, false).await };
+            let lane = LaneState { request_id: Some(id), ..LaneState::default() };
+            chats.push((lane, Box::pin(turn), None::<Answer>));
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        while chats.iter().any(|(.., answer)| answer.is_none()) {
+            for (lane, turn, answer) in &mut chats {
+                if answer.is_none() {
+                    pool.with_host_mut(|h| h.swap_lane(lane));
+                    if let Poll::Ready(done) = turn.as_mut().poll(&mut cx) {
+                        *answer = Some(done.unwrap());
+                    }
+                    pool.with_host_mut(|h| h.swap_lane(lane));
+                }
+            }
+        }
+        chats.into_iter().filter_map(|(.., answer)| answer).collect()
+    })
+}
+
+/// Some questions with `experts` of each layer on the card.
+fn ask_with_experts(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    store: &Arc<CheckpointWeightStore>,
+    mounted: &MountedNativeLlm,
+    budget: HardwareBudget,
+    args: &CliArgs,
+    experts: usize,
+) -> Vec<serde_json::Value> {
+    let t_load = Instant::now();
+    let mut session =
+        build_session(engine, is_cuda, true, Arc::clone(store), budget, true, Some(experts)).unwrap();
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("llm", &mounted.config_json)
+        .unwrap()
+        .with_tokenizer("llm", mounted.tokenizer.clone());
+    let mut ask = |prompts: &[String], max_tokens: u32| {
+        let opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens,
+            draft: if args.draft { DraftPolicy::Force(2) } else { DraftPolicy::Off },
+            ..GenerateOptions::default()
+        };
+        let before = expert_copies(host.session());
+        let answers = match prompts {
+            [one, two] => ask_together(&mut host, mounted.model, [one, two], &opts),
+            one => vec![with_request(&mut host, |req| {
+                block_on(run_chat_turn(req, mounted.model, "You are helpful.", &[], &one[0], &opts, false)).unwrap()
+            })],
+        };
+        host.session_mut().backend_mut().settle_request_keep_warm();
+        let mut moved = [0u64; 3];
+        for (i, (copied, picked, bytes)) in expert_copies(host.session()).into_iter().enumerate() {
+            let (c, p, _) = before.get(i).copied().unwrap_or_default();
+            let copied = u64::from(copied.wrapping_sub(c));
+            moved = [moved[0] + copied, moved[1] + u64::from(picked.wrapping_sub(p)), moved[2] + copied * bytes];
+        }
+        (answers, moved)
+    };
+    if !args.once {
+        ask(&["Say hello.".to_owned()], 8);
+    }
+    let load_s = t_load.elapsed().as_secs_f64();
+    let mut rows = Vec::new();
+    for prompts in args.prompts.chunks_exact(if args.together { 2 } else { 1 }) {
+        // `run_chat_turn` evaluates the prompt twice. Once more by itself, from the state the answer starts from too,
+        // it shows what to take off for that.
+        let fresh = (!args.once).then(|| ask(prompts, 1));
+        let again = (!args.once).then(|| ask(prompts, 1));
+        let (answers, mut moved) = ask(prompts, args.decode_tokens);
+        let (alone, prompt_moved) = again.unwrap_or_else(|| ask(prompts, 1));
+        if !args.once {
+            moved = std::array::from_fn(|i| moved[i].saturating_sub(2 * prompt_moved[i]));
+        }
+        for (i, (ids, out, first_ms, decode_s)) in answers.into_iter().enumerate() {
+            let first_ms = fresh.as_ref().map_or(first_ms, |(fresh, _)| fresh[i].2);
+            let writing_s = decode_s - alone[i].2 / 1e3;
+            let tok_s = out.tokens.len().saturating_sub(2).max(1) as f64 / writing_s;
+            eprintln!(
+                "{experts} experts, prompt {} of {} tokens: first word {first_ms:.0} ms, {tok_s:.1} tokens/s, {} of {} picks copied",
+                rows.len(),
+                ids.len(),
+                moved[0],
+                moved[1],
+            );
+            rows.push(serde_json::json!({
+                "experts": experts, "proposed": out.usage.drafted, "kept": out.usage.accepted, "prompt": rows.len(),
+                "prompt_tokens": ids.len(), "tokens": out.tokens, "text": out.text,
+                "first_ms": first_ms, "tok_s": tok_s, "load_s": load_s, "gpu_bytes": sample_nvml_process_bytes(engine),
+                "copied_picked_bytes": moved, "prompt_copied_picked_bytes": fresh.as_ref().map_or(prompt_moved, |(_, moved)| *moved),
+            }));
+        }
+    }
+    rows
+}
+
 #[derive(Debug, Serialize)]
 struct LogitDumpMeta {
     arch: String,
@@ -392,7 +543,8 @@ fn main() {
     let (engine, is_cuda) = if args.cuda {
         #[cfg(feature = "cuda")]
         {
-            match Engine::cuda(EngineConfig::default()) {
+            let cap = args.vram_cap_gib.map(|gib| (gib * 1024.0 * 1024.0 * 1024.0) as u64);
+            match Engine::cuda(EngineConfig::default().with_optional_vram_budget_bytes(cap)) {
                 Ok(e) => (e, true),
                 Err(err) => {
                     eprintln!("Engine::cuda failed: {err}");
@@ -473,13 +625,23 @@ fn main() {
         budget.usable_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
     );
 
+    if let Some(experts) = args.experts {
+        let rows = ask_with_experts(&engine, is_cuda, &store, &mounted, budget, &args, experts);
+        let json = serde_json::to_string_pretty(&rows).unwrap();
+        match &args.out_json {
+            Some(path) => std::fs::write(path, json).unwrap(),
+            None => println!("{json}"),
+        }
+        return;
+    }
+
     // Optional 32-step per-token F32 logits dump for stock llama.cpp b13235 parity!
     let logits_dump_json = if let Some(ref dump_dir) = args.dump_logits_32 {
         std::fs::create_dir_all(dump_dir).unwrap();
         let prompt = "The history of modern computing began in the twentieth century when";
         let recorded = Arc::new(Mutex::new(Vec::<Vec<f32>>::new()));
         let mut session =
-            build_session(&engine, is_cuda, false, Arc::clone(&store), budget, true).unwrap();
+            build_session(&engine, is_cuda, false, Arc::clone(&store), budget, true, None).unwrap();
         let mut host = SessionRequestHost::new(&mut session)
             .with_resolver(store.as_ref())
             .with_slot_config("llm", &mounted.config_json)
@@ -551,7 +713,7 @@ fn main() {
     let turn2_user = "Now explain in one sentence why sunsets appear red using the same physical principle.";
 
     let mut session =
-        build_session(&engine, is_cuda, true, Arc::clone(&store), budget, true).unwrap();
+        build_session(&engine, is_cuda, true, Arc::clone(&store), budget, true, None).unwrap();
     let mut host = SessionRequestHost::new(&mut session)
         .with_resolver(store.as_ref())
         .with_slot_config("llm", &mounted.config_json)
@@ -755,7 +917,7 @@ fn main() {
     // prefill chunking so ONLY CUDA Graph capture/replay differs between the two runs!)
     let (eager_parity_ok, eager_tokens_16, graphed_tokens_16) = {
         let mut s_eager =
-            build_session(&engine, is_cuda, false, Arc::clone(&store), budget, true).unwrap();
+            build_session(&engine, is_cuda, false, Arc::clone(&store), budget, true, None).unwrap();
         let mut h_eager = SessionRequestHost::new(&mut s_eager)
             .with_resolver(store.as_ref())
             .with_slot_config("llm", &mounted.config_json)
