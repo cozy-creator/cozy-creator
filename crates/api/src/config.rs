@@ -140,9 +140,6 @@ pub struct MachineConfig {
     /// Read only when top-level `dev = true`.
     #[serde(deserialize_with = "provider_api_origin")]
     pub provider_api_origin: Option<String>,
-    /// Dev-only flag enabling executor CUDA-graph replay auditing (read only when `dev = true`).
-    #[serde(default)]
-    pub cuda_graph_replay_audit: bool,
     pub worker_id: Option<String>,
     /// A development rental's SSH key.
     pub ssh_public_key: Option<String>,
@@ -924,7 +921,6 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec { key: "machine.idle_seconds", secret: false, dev_only: true, applies_live: false, kind: KeyKind::U32 },
     KeySpec { key: "machine.gpu_samples", secret: false, dev_only: true, applies_live: true, kind: KeyKind::String },
     KeySpec { key: "machine.provider_api_origin", secret: false, dev_only: true, applies_live: false, kind: KeyKind::String },
-    KeySpec { key: "machine.cuda_graph_replay_audit", secret: false, dev_only: true, applies_live: true, kind: KeyKind::Bool },
 ];
 
 /// Resolves a dotted key name (plus CLI shorthands `send_performance_data` and `use_ssh`) to its
@@ -986,7 +982,6 @@ fn format_config_value(config: &Config, key: &str) -> String {
         "machine.idle_seconds" => config.machine.idle_seconds.map_or_else(String::new, |s| s.to_string()),
         "machine.gpu_samples" => config.machine.gpu_samples.as_ref().map_or_else(String::new, |p| p.display().to_string()),
         "machine.provider_api_origin" => config.machine.provider_api_origin.clone().unwrap_or_default(),
-        "machine.cuda_graph_replay_audit" => config.machine.cuda_graph_replay_audit.to_string(),
         _ => String::new(),
     }
 }

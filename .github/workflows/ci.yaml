@@ -168,13 +168,12 @@ jobs:
               -p strassen -p strassen-components -p strassen-media -p strassen-model
               -p cozy-eval
           # On its own: cargo tests one package after another, so a test that hangs hides every package behind it.
-          # The skipped test hangs until cl-1578 is fixed; that PR takes the skip out again.
           - shard: calcifer
             description: Calcifer
             lib_only_label: ""
             lib_only_packages: ""
             packages: >-
-              -p calcifer -- --skip a_routed_tool_is_not_pinned_to_the_machine_its_routing_rented
+              -p calcifer
           - shard: runtime-image
             description: image & utility model crates
             lib_only_label: cozy-runtime

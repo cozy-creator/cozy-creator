@@ -94,9 +94,6 @@ pub(crate) struct Args {
     /// Skip automatic prompt enhancement for this render and send Original verbatim.
     #[arg(long = "no-enhance", visible_alias = "raw")]
     no_enhance: bool,
-    /// Enable strict live StepVerifier qualification mode (fails on any plan drift).
-    #[arg(long = "verify-plan")]
-    verify_plan: bool,
 }
 
 /// Render a single project node (used when `cozy run <node>` resolves to a node in the current project).
@@ -108,7 +105,6 @@ pub(crate) async fn render_node(
     detach: bool,
     rewriter: Option<String>,
     no_enhance: bool,
-    verify_plan: bool,
 ) -> Result<ExitCode, Error> {
     exec(
         ctx,
@@ -124,7 +120,6 @@ pub(crate) async fn render_node(
             video_span: None,
             rewriter,
             no_enhance,
-            verify_plan,
         },
     )
     .await
@@ -188,7 +183,6 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             agreed: None,
             rewriter: args.rewriter.clone(),
             no_enhance: args.no_enhance,
-            verify_plan: args.verify_plan,
         };
         return action::submit(ctx, &project, &args, runs).await;
     }
@@ -212,7 +206,6 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         agreed: None,
         rewriter: args.rewriter.clone(),
         no_enhance: args.no_enhance,
-        verify_plan: args.verify_plan,
     };
     // One rental for all it sends, quoted and agreed first as `cozy run --on new:<card>` is (cl-1066). None: it sends nothing to a machine.
     if matches!(runs.on.as_slice(), [On::New(_)]) {

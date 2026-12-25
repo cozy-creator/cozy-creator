@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::format::{Component, Config, Header, Metadata, Value};
+use crate::canonical::{self, plan};
+use crate::format::{Body, Component, ComponentV2, Config, Dtype, Header, Location, Metadata, Tensor, Value};
 
 #[cfg(feature = "import")]
 macro_rules! family {
@@ -352,23 +353,7 @@ pub fn with_adapters(header: &Header, adapters: &BTreeMap<String, Adapter>) -> c
     all.extend(adapters.iter().map(|(c, a)| (c.clone(), a.clone())));
     let mut metadata = header.metadata.clone();
     metadata.insert(ADAPTER.into(), Adapter::value_all(&all));
-    if header.is_v2() {
-        let components_v2 = header
-            .components()
-            .iter()
-            .map(|c| {
-                header.component_v2(&c.name).ok_or_else(|| {
-                    crate::format::Error::Invalid(format!(
-                        "component {:?}: missing cozytensors/2 metadata",
-                        c.name
-                    ))
-                })
-            })
-            .collect::<crate::format::Result<Vec<_>>>()?;
-        Header::new_v2(header.chunks.clone(), header.pipeline().cloned(), components_v2, metadata)
-    } else {
-        Header::new(header.chunks.clone(), header.pipeline().cloned(), header.components().to_vec(), metadata)
-    }
+    Header::new_v2(header.chunks.clone(), header.pipeline().cloned(), crate::format::components(header)?, metadata)
 }
 
 /// Every family component all of `targets` fit: an adapter with no record of its family is one when that's a single one.
@@ -479,7 +464,7 @@ fn verified<'h>(header: &'h Header, bases: &[&'h Component]) -> Option<(&'static
     let check = |family: &'static Family| {
         let (named, rest): (Vec<&Component>, Vec<&Component>) = bases.iter().copied().filter(|c| family.def(&c.name).is_some()).partition(|c| family.classes.contains(&c.class.name));
         let stored: Vec<Stored> = (if named.is_empty() { rest } else { named }.iter())
-            .map(|c| Stored { name: &c.name, keys: c.tensors.iter().map(|t| (t.key.as_str(), t.shape.as_slice())).collect() })
+            .map(|c| Stored::of(c, header.component_arch(&c.name)))
             .collect();
         let form = family.form_of(&stored).ok().filter(|_| !stored.is_empty())?;
         Some((family, form, stored.iter().map(|s| s.name).collect()))
@@ -495,10 +480,36 @@ fn verified<'h>(header: &'h Header, bases: &[&'h Component]) -> Option<(&'static
 /// One stored component: its name and every tensor's key and logical shape.
 pub(crate) struct Stored<'a> {
     pub name: &'a str,
+    /// The architecture whose names its keys are; none for its source's own, which a family lists.
+    pub arch: Option<&'a str>,
     pub keys: Vec<(&'a str, &'a [u64])>,
 }
 
+impl<'a> Stored<'a> {
+    pub(crate) fn of(c: &'a Component, arch: Option<&'a str>) -> Stored<'a> {
+        Stored { name: &c.name, arch, keys: c.tensors.iter().map(|t| (t.key.as_str(), t.shape.as_slice())).collect() }
+    }
+}
+
 type Expected = BTreeMap<String, Vec<Option<u64>>>;
+
+/// `expected` as a checkpoint holds it under `arch`: its names, without the tensors `arch` drops or folds.
+fn held(expected: Expected, arch: &str) -> Expected {
+    // Any extent.
+    const ANY: u64 = u64::MAX;
+    let tensors = (expected.into_iter())
+        .map(|(key, shape)| Tensor {
+            key,
+            dtype: Dtype::BF16,
+            shape: shape.into_iter().map(|d| d.unwrap_or(ANY)).collect(),
+            body: Body::Data(Location::default()),
+        })
+        .collect();
+    let planned = plan::plan(&Component { tensors, ..Component::default() }, arch, plan::Foreign::Refuse);
+    (planned.into_iter().flat_map(|p| p.tensors))
+        .map(|t| (t.key, t.shape.into_iter().map(|d| Some(d).filter(|d| *d != ANY)).collect()))
+        .collect()
+}
 
 /// `*` matches any run of characters.
 pub(crate) fn glob(pattern: &str, text: &str) -> bool {
@@ -602,26 +613,29 @@ impl Family {
     fn differences(&self, stored: &[Stored], form: &str) -> Vec<String> {
         let mut out = Vec::new();
         for s in stored {
-            let Some(expected) = self.expected(s.name, form) else {
+            let Some(mut expected) = self.expected(s.name, form) else {
                 out.push(format!("{} is no component of {}", s.name, self.name));
                 continue;
             };
-            let optional: BTreeSet<&str> = (self.def(s.name).into_iter())
-                .flat_map(|(_, d)| d.optional.iter().map(String::as_str))
-                .collect();
+            let mut optional: BTreeSet<String> =
+                (self.def(s.name).into_iter()).flat_map(|(_, d)| d.optional.iter().cloned()).collect();
+            if let Some(arch) = s.arch {
+                expected = held(expected, arch);
+                optional = optional.iter().map(|key| canonical::keys::normalize_key_for_arch(arch, key)).collect();
+            }
             let got: BTreeMap<&str, &[u64]> = s.keys.iter().copied().collect();
             for (key, shape) in &got {
                 match expected.get(*key) {
                     Some(want) if !fits(want, shape) => {
                         out.push(format!("{}/{key} is {shape:?}, {} {form} has {}", s.name, self.name, shown(want)))
                     }
-                    None if !optional.contains(key) => {
+                    None if !optional.contains(*key) => {
                         out.push(format!("{}/{key} is not in {} {form}", s.name, self.name))
                     }
                     _ => {}
                 }
             }
-            for key in expected.keys().filter(|k| !got.contains_key(k.as_str()) && !optional.contains(k.as_str())) {
+            for key in expected.keys().filter(|k| !got.contains_key(k.as_str()) && !optional.contains(*k)) {
                 out.push(format!("{}/{key} is missing for {} {form}", s.name, self.name));
             }
         }
@@ -754,8 +768,8 @@ impl Record {
 /// `metadata`'s `family` re-read for the base components a writer lays out: the form they are
 /// now (a lane its recipe pruned is the pruned form), or no `family` when they are no form of it.
 /// A derived lane carries its base's metadata; this keeps `family` true of what was written.
-pub fn reverify(metadata: &mut Metadata, components: &[Component]) {
-    let bases: Vec<&Component> = components.iter().filter(|c| !c.tensors.is_empty() && !is_lora(c)).collect();
+pub fn reverify(metadata: &mut Metadata, components: &[ComponentV2]) {
+    let bases: Vec<&ComponentV2> = (components.iter()).filter(|c| !c.component.tensors.is_empty() && !is_lora(&c.component)).collect();
     let Some(mut record) = Record::read(metadata).filter(|_| !bases.is_empty()) else {
         metadata.remove(FAMILY);
         return;
@@ -765,7 +779,7 @@ pub fn reverify(metadata: &mut Metadata, components: &[Component]) {
         // Standalone runtime builds (`cozy-runtime` without `import`) do not link family key/shape
         // JSON tables; keep `family.components` truthful when components are dropped/emptied and
         // strip the family claim if none of the recorded components survive.
-        record.components.retain(|c, _| bases.iter().any(|b| &b.name == c));
+        record.components.retain(|c, _| bases.iter().any(|b| &b.component.name == c));
         if record.components.is_empty() {
             metadata.remove(FAMILY);
         } else {
@@ -778,15 +792,13 @@ pub fn reverify(metadata: &mut Metadata, components: &[Component]) {
             metadata.remove(FAMILY);
             return;
         };
-        let stored: Vec<Stored> = (bases.iter())
-            .map(|c| Stored { name: &c.name, keys: c.tensors.iter().map(|t| (t.key.as_str(), t.shape.as_slice())).collect() })
-            .collect();
+        let stored: Vec<Stored> = bases.iter().map(|c| Stored::of(&c.component, Some(&c.arch))).collect();
         match family.form_of(&stored) {
             Ok(form) => {
                 record.form = form;
-                record.components.retain(|c, _| bases.iter().any(|b| &b.name == c));
+                record.components.retain(|c, _| bases.iter().any(|b| &b.component.name == c));
                 for b in &bases {
-                    record.components.entry(b.name.clone()).or_insert_with(|| b.name.clone());
+                    record.components.entry(b.component.name.clone()).or_insert_with(|| b.component.name.clone());
                 }
                 metadata.insert(FAMILY.into(), record.value());
             }
@@ -880,7 +892,7 @@ impl Adapter {
 #[cfg(all(test, feature = "import"))]
 mod tests {
     use super::*;
-    use crate::format::{Body, ClassRef, Dtype, Location, ObjectRef, Pipeline, Tensor};
+    use crate::format::{ClassRef, ObjectRef, Pipeline};
 
     fn make_component(name: &str, class: (&str, &str, &str), tensors: Vec<(String, Vec<u64>)>) -> Component {
         let tensors = tensors
@@ -953,9 +965,20 @@ mod tests {
         assert_eq!(record.name, "flux-3-klein");
         assert_eq!(record.form, CANONICAL);
 
+        // As `cozytensors/2` holds them: an LLM's `blk.N` names, no wrapper prefixes, nothing only training reads.
+        let archs = [canonical::COZY_ARCH_FLUX3_KLEIN_DIT, canonical::COZY_ARCH_QWEN3_VL_LM, canonical::COZY_ARCH_AUTOENCODER_KL];
+        let held: Vec<ComponentV2> = (header.components().iter().zip(archs))
+            .map(|(c, arch)| {
+                let tensors = (plan::plan(c, arch, plan::Foreign::Refuse).unwrap().tensors.into_iter())
+                    .map(|t| Tensor { key: t.key, dtype: t.dtype, shape: t.shape, body: Body::Data(Location::default()) })
+                    .collect();
+                ComponentV2 { component: Component { tensors, ..c.clone() }, arch: arch.into(), groups: BTreeMap::new(), tensor_groups: vec![] }
+            })
+            .collect();
+        assert!(held[1].component.tensors.iter().any(|t| t.key == "blk.0.attn_q.weight"));
         let mut metadata = Metadata::new();
         metadata.insert(FAMILY.into(), record.value());
-        reverify(&mut metadata, header.components());
+        reverify(&mut metadata, &held);
         let reverified = Record::read(&metadata).expect("reverified family");
         assert_eq!(reverified.name, "flux-3-klein");
         assert_eq!(reverified.form, CANONICAL);

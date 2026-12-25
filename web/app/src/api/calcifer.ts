@@ -166,6 +166,19 @@ next?: Array<string>,
 board: Board, };
 
 /**
+ * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
+ */
+export type AskedPrompt = {
+/**
+ * The words they typed, by field, where the input holds a rewriter's. Empty for a field they left out.
+ */
+typed?: { [key in string]: string },
+/**
+ * The rewriter they chose for this run, as `RunRequest.rewriter` takes it; `off` for none.
+ */
+rewriter?: string | null, };
+
+/**
  * An asset: a stable name holding a set of files.
  */
 export type Asset = { name: string, standing: Standing,
@@ -1118,12 +1131,16 @@ export type HeldRequest = { digests: Array<string>, };
 /**
  * `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.
  */
-export type History = { entries: Array<HistoryEntry>, undo?: number | null, redo?: number | null, };
+export type History = { entries: Array<HistoryEntry>, undo?: string | null, redo?: string | null, };
 
 /**
  * One edit of a project as its history keeps it: what it did in plain words, and whether it's undone.
  */
-export type HistoryEntry = { id: number, at_ms: number, by: By, words: string,
+export type HistoryEntry = {
+/**
+ * The same on every computer that has the project, and no other entry's.
+ */
+id: string, at_ms: number, by: By, words: string,
 /**
  * The assets it touched.
  */
@@ -1134,23 +1151,19 @@ names?: Array<string>,
 edits?: Array<string>, undone?: Undone | null, };
 
 /**
- * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with `to`, every entry back to it (undo)
- * or up to it (redo); with nothing, the next.
+ * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
  */
-export type HistoryStep = { entry?: number | null, edit?: string | null, to?: number | null, };
+export type HistoryStep = { entry?: string | null, edit?: string | null, };
 
 /**
- * What a step undid or redid, in the order it did them; `already` when the entry asked was so already.
+ * What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.
  */
 export type HistoryStepped = { entries: Array<HistoryEntry>, already?: boolean,
 /**
- * What refused the next of a `to`, short of it.
+ * What came back without its files or not at all, as a person says it: a box whose undo window ended (cl-919), a field where a sync kept
+ * another computer's edit.
  */
-stopped?: ErrorBody | null,
-/**
- * What came back without its files, as a person says it: a box whose undo window ended (cl-919).
- */
-lost?: Array<string>, undo?: number | null, redo?: number | null, };
+lost?: Array<string>, undo?: string | null, redo?: string | null, };
 
 /**
  * When a Hub last answered a machine listing.
@@ -1718,6 +1731,10 @@ others?: Array<ClientRun>,
  * When a keepalive last restarted its idle clock, while the clock counts from it (cl-1193).
  */
 kept_alive_ms?: number | null,
+/**
+ * Encrypted projects locked there: what they hold isn't counted anywhere here.
+ */
+locked_projects?: number,
 /**
  * Shared status protocol version ([`NODE_PROTOCOL_VERSION`]); 0 from older nodes.
  */
@@ -3185,8 +3202,7 @@ number: number,
  */
 name: string,
 /**
- * One another client of this account sent, as the machine it runs on numbers it: read there,
- * never held here.
+ * Its number on its machine, whose log names it so; none until the machine has taken it.
  */
 machine_number?: number | null, kind: RunKind, target: string,
 /**
@@ -3304,7 +3320,7 @@ input: { [key in string]: JsonValue },
 /**
  * Its integer seed, given or derived from its key.
  */
-seed?: number | null, };
+seed?: number | null, prompt?: AskedPrompt, };
 
 /**
  * One event of a run's stream.
@@ -3454,11 +3470,7 @@ rewriter?: string | null,
 /**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean,
-/**
- * Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
- */
-verify_plan?: boolean, };
+no_enhance?: boolean, };
 
 /**
  * Where a run is: queued, in progress, or completed, failed or canceled.
@@ -3527,11 +3539,7 @@ rewriter?: string | null,
 /**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean,
-/**
- * Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
- */
-verify_plan?: boolean, };
+no_enhance?: boolean, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -4211,11 +4219,6 @@ owed?: string | null,
  */
 unfinished?: string | null,
 /**
- * What a lock says when another program holds this computer's project index open: the project's id stays in the index's
- * write log until that program closes (xs-220).
- */
-index?: string | null,
-/**
  * The machines whose synced copy still opens with the passphrase, recovery secret or keys this change replaced, until its
  * next sync.
  */
@@ -4233,7 +4236,7 @@ export type VaultEvent = { "type": "accepted", action: string, } | { "type": "pr
 export type VaultStatus = { encrypted: boolean,
 /**
  * plain, unlocked, locking (`holding` says what it waits for), locked: nothing of it is open or mounted, or
- * storage_update_required: its last storage change isn't finished, which its next unlock does.
+ * storage_update_required: its folder has an unfinished storage change, or readable files copied with it. Its next unlock sees to both.
  */
 state: string, path: string, view?: string | null, expires_at_ms?: number | null, idle_timeout_s: number, next?: Array<string>,
 /**
@@ -4248,7 +4251,7 @@ holding?: string,
 held_by?: string,
 /**
  * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
- * next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
+ * next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
  */
 kept?: Array<string>, };
 

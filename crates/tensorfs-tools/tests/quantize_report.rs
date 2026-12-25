@@ -37,6 +37,7 @@ fn fixture(dir: &Path, interrupt: bool) {
                         None,
                     )
                     .unwrap();
+                c.set_arch("cozy.test/1").unwrap();
                 c.put(
                     "weight",
                     Dtype::F32,

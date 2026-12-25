@@ -95,7 +95,7 @@ use axum::{
 };
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use api::{
-    calcifer::{Kind as RunKind, NoteLevel, On, Run, RunQuote, StagedInput, Status as RunStatus, SubmitRun, Warning},
+    calcifer::{AskedPrompt, Kind as RunKind, NoteLevel, On, Run, RunQuote, StagedInput, Status as RunStatus, SubmitRun, Warning},
     choices::{self, Choices},
     config::Origin,
     error::{Error, Kind},
@@ -758,11 +758,34 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     // An earlier Calcifer may have opened one of its own folders: its row stays, unlisted and unopened.
     here.retain(|entry| !own_folder(&entry.path));
     // Every project has a code, its only address (cl-1171): a plain one with none in the index gets one now; an encrypted one's is its
-    // keybag's (`as_named`).
-    for entry in here.iter_mut().filter(|entry| entry.code.is_empty() && !vault::encrypted(&entry.path)) {
-        entry.code = backfill_code(store, entry)?;
+    // keybag's (`as_named`). One whose decryption finished only now has its own.
+    for entry in &mut here {
+        if entry.id.starts_with(LOCKED) {
+            if let Some(plain) = plain_again(store, entry) { *entry = plain; }
+        } else if entry.code.is_empty() && !vault::encrypted(&entry.path) {
+            entry.code = backfill_code(store, entry)?;
+        }
     }
     Ok(here)
+}
+
+/// The project of a row that says only its folder (`Store::project_locked`), if it's encrypted no more: known by the id and code in its
+/// `project.db`, which the index keeps. None while that can't be read, and for a copy of a project in another folder, whose id is that
+/// one's: the row stays as it is, and opening the project says why, or gives it an id.
+pub(crate) fn plain_again(store: &crate::store::Store, entry: &crate::state::KnownProject) -> Option<crate::state::KnownProject> {
+    if !entry.id.starts_with(LOCKED) || vault::encrypted(&entry.path) || vault::changing(&entry.path) { return None; }
+    let (id, kept) = vault::plain_address(&entry.path)?;
+    if original(store, &id, &entry.path).is_some() { return None; }
+    let plain = crate::state::KnownProject { id, ..entry.clone() };
+    let code = match kept.map(|code| reserve_code(store, &plain.id, &plain.name, &plain.path, Some(&code))) {
+        Some(reserved) if !reserved.as_ref().is_err_and(|error| error.code == "project_code_conflict") => reserved,
+        // It holds none, or another project's.
+        _ => backfill_code(store, &plain),
+    };
+    match code {
+        Ok(code) => Some(crate::state::KnownProject { code, ..plain }),
+        Err(error) => { warn!("{}: the index couldn't keep its id: {}", entry.path.display(), error.message); None }
+    }
 }
 
 /// A plain project's code, for an index from before codes: its `project.db`'s when that's free here, else a new one, kept in the index and,
@@ -1136,12 +1159,21 @@ enum Keep<'a> {
 /// symlink, a second mount, its name in another case) holds no other project.
 fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate::state::KnownProject> {
     use platform::durable::FileId;
-    let known = store.known_project(id).ok().flatten().filter(|known| known.path != dir)?;
-    if FileId::at(&known.path).is_ok_and(|other| FileId::at(dir).is_ok_and(|here| here == other)) { return None; }
-    let holds = if vault::encrypted(&known.path) {
-        project_vault::Keybag::load(&known.path.join(project_vault::KEYBAG_FILE)).is_ok_and(|keybag| keybag.info().project_id == id)
-    } else { kept_identity(&known.path).is_some_and(|(held, _)| held == id) };
-    holds.then_some(known)
+    let here = |path: &FsPath| path == dir || FileId::at(path).is_ok_and(|other| FileId::at(dir).is_ok_and(|here| here == other));
+    let holds = |path: &FsPath| if vault::encrypted(path) { vault::kept_in_keybag(path) } else { kept_identity(path) }.is_some_and(|(held, _)| held == id);
+    match store.known_project(id).ok().flatten() {
+        Some(known) if here(&known.path) => return None,
+        Some(known) if holds(&known.path) => return Some(known),
+        _ => {}
+    }
+    // A locked project is in the index by its folder alone (cl-1598): the keybag there says its id. Of two encrypted folders with one id,
+    // each opens while the other is locked, and one that's decrypted keeps it, there (`plain_again`) and wherever it's moved.
+    if vault::encrypted(dir) { return None; }
+    let mut locked = store.project_roots().ok()?;
+    locked.retain(|(row, _)| row.starts_with(LOCKED));
+    if locked.iter().any(|(_, path)| here(path)) { return None; }
+    let (row, _) = locked.into_iter().find(|(_, path)| holds(path) && !vault::decrypted_since(dir, id, path))?;
+    store.known_project(&row).ok().flatten()
 }
 
 /// The turn to give a new copy in `dir` its own id, from before its identity is read until it's written: opened twice at once, it gets
@@ -1355,12 +1387,17 @@ pub(crate) fn resume(api: &Arc<Api>) {
 }
 
 async fn resume_one(api: &Arc<Api>, entry: &crate::state::KnownProject) {
-    if !tokio::task::block_in_place(|| owes_work(&entry.path)) { return; }
+    let Some(entry) = tokio::task::block_in_place(|| owing(api, entry)) else { return };
     if let Err(error) = api.projects.store(api, &entry.id).await {
         warn!("resuming {}: {}", entry.path.display(), error.message);
     } else if vault::encrypted(&entry.path) {
         vault::stir();
     }
+}
+
+/// `entry` if its project holds work an earlier Calcifer left (`owes_work`), as it's known now that its storage change is finished.
+fn owing(api: &Api, entry: &crate::state::KnownProject) -> Option<crate::state::KnownProject> {
+    owes_work(&entry.path).then(|| api.calcifer.store().settled(entry.clone()))
 }
 
 /// Whether the project at `root` holds work an earlier Calcifer left: a run not settled, an output not exported, or a walk. A storage
@@ -1825,6 +1862,7 @@ impl Project {
         drop(walking);
         ended.into_iter().for_each(|job| keep_job(&self.folder, Some(job)));
         self.asked.notify_one();
+        history::tell(&self.folder);
         Ok(merged)
     }
 
@@ -3691,7 +3729,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         }
         if doc.tool(i).is_some() {
             said(&name, format!("{name} is made on this computer, for free"));
-            takes.push(Take { key: new_key(), asset: name.clone(), asked_as: asked_as(i), target: target.clone(), approve, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan, ..Take::default() });
+            takes.push(Take { key: new_key(), asset: name.clone(), asked_as: asked_as(i), target: target.clone(), approve, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, ..Take::default() });
             continue;
         }
         if asset.hollow {
@@ -3730,7 +3768,6 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             seed: asked.seeds.get(idx as usize).copied(),
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance || asked.character_look.is_some() || asked.video_span.is_some(),
-            verify_plan: asked.verify_plan,
             ..Take::default()
         };
         takes.extend((0..n).map(take));
@@ -3924,7 +3961,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -3934,10 +3971,13 @@ async fn retry(
         let said = format!("{name} ran local code, which goes from its folder");
         return Err(Refusal(Error::new(Kind::Usage, "retry_local_code", said).next(format!("cozy run {} …", row.target))));
     };
+    // One that ended before its prompt was rewritten has that done now.
+    let prompt = api.calcifer.prompt(&row.id).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
+    let rewriter = prompt.unwritten.map(|unwritten| unwritten.rewriting.mode.to_string());
     // Its input as it was bound: what its words named is in it already.
-    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, ..Default::default() };
+    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
     vault::project_reply(&api, Some(&id), async {
-        let submitted = crate::runs::request(&api, &key, ask).await.map_err(Refusal)?;
+        let submitted = crate::runs::request_again(&api, &key, ask, prompt.asked).await.map_err(Refusal)?;
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
         Ok((status, Json(submitted)))
     }).await
@@ -6902,6 +6942,7 @@ impl Walk {
             } else {
                 api.machines.prompt_enhancer()
             };
+            let chosen_rewriter = (take_no_enhance || take_rewriter.is_some() || asset.rewriter.is_some()).then(|| enhancer_mode.to_string());
             let auto_models = auto_plan.as_ref().and_then(|p| p.models_override.as_ref());
             let model_key = if is_auto {
                 format::model_key(&effective_with, auto_models.or_else(|| asset.made.get("models")))
@@ -6971,31 +7012,24 @@ impl Walk {
                         };
                         if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
-                            let outcome = api
-                                .enhancer
-                                .enhance_canonical(
-                                    &api,
-                                    crate::enhance::EnhanceRequest {
-                                        package: &package.name,
-                                        entrypoint: &maker.function,
-                                        model_target: &model_key,
-                                        callable: &callable,
-                                        interface: Some(&iface),
-                                        made: enhance_made.as_ref().unwrap_or(&asset.made),
-                                        canonical: &canonical,
-                                        mode: enhancer_mode,
-                                        project_id: Some(&self.project.id),
-                                        on: target.on.clone(),
-                                        hub: target.hub.clone(),
-                                        agreed: None,
-                                        gpus: None,
-                                        speculative: false,
-                                        force: false,
-                                        hard_fail: false,
-                                        cancel,
-                                    },
-                                )
-                                .await;
+                            let prompt = crate::enhance::PromptFor {
+                                package: &package.name,
+                                entrypoint: &maker.function,
+                                model_target: &model_key,
+                                callable: &callable,
+                                interface: Some(&iface),
+                                made: enhance_made.as_ref().unwrap_or(&asset.made),
+                                canonical: &canonical,
+                                mode: enhancer_mode,
+                            };
+                            let place = crate::enhance::Place {
+                                project: Some(self.project.id.clone()),
+                                on: target.on.clone(),
+                                hub: target.hub.clone(),
+                                cancel,
+                                ..Default::default()
+                            };
+                            let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false)).await;
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
@@ -7008,10 +7042,12 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
                                     enhance_note = Some(note);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Off) | Err(_) => {}
+                                Ok(crate::enhance::EnhanceOutcome::Off) => {}
+                                // Cut off by Calcifer's stop: the take stays in the queue, for the next one to send (cl-1628).
+                                Err(_) => std::future::pending().await,
                             }
                         }
                     }
@@ -7028,6 +7064,13 @@ impl Walk {
             let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
+            let prompt = AskedPrompt {
+                typed: (active_enhanced.as_ref())
+                    .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
+                    .map(|typed| crate::enhance::typed_words(&typed.payload, &bound.payload))
+                    .unwrap_or_default(),
+                rewriter: chosen_rewriter,
+            };
             // Keep the selected plate alive through upload. The project source itself never
             // enters the list of staged media for this request.
             let plate = if let Some(span) = interval {
@@ -7228,7 +7271,7 @@ impl Walk {
                 })?;
             }
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
-            self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
+            self.submit(&key, input, prompt, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
         };
         let sent = tokio::select! {
             sent = sent => sent,
@@ -7338,7 +7381,7 @@ impl Walk {
     /// (with `settle`: what it settles of the walk) in one write before it is sent. The seed and the asset's `models` and `lora`, as
     /// `cozy run --input` takes them, go on top.
     #[allow(clippy::too_many_arguments)]
-    async fn submit(&self, key: &str, mut payload: Map<String, Value>, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
+    async fn submit(&self, key: &str, mut payload: Map<String, Value>, prompt: AskedPrompt, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
         let (on, hub) = (pending.target.on.clone(), pending.target.hub.clone());
         let name = asset.name.clone();
@@ -7445,7 +7488,6 @@ impl Walk {
             payload: Some(v1::Json::parse(payload.to_string()).expect("a payload is JSON")),
             inputs,
             models,
-            verify_plan: pending.take.as_ref().is_some_and(|take| take.verify_plan),
             // Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
             priority: if pending.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited) { v1::RequestPriority::Interactive } else { v1::RequestPriority::default() },
             ..Default::default()
@@ -7468,6 +7510,7 @@ impl Walk {
             agreed: None,
             stays: package.callable(&renderer.function).map(|callable| api::calcifer::tool::stays(&callable)).unwrap_or_default(),
             placed: pending.target.any,
+            prompt,
         };
         let _on_the_way = OnTheWay::new(&self.on_the_way, key);
         // Canceled while it was made ready: nothing is sent.

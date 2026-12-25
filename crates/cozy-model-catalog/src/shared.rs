@@ -152,38 +152,6 @@ pub const RETIRED_INSTRUCTIONS_KEEP_UNCHANGED: &[RetiredFieldSpec] = &[
     },
 ];
 
-/// Standard GGML quantization exclusion globs shared across catalog recipes (mirrors
-/// `tensorfs_tools::quantize::GGML_DEFAULT_EXCLUDES`).
-pub const GGML_DEFAULT_EXCLUDES: &[&str] = &[
-    "*visual.*",
-    "*vision_tower.*",
-    "*vision_model.*",
-    "*multi_modal_projector.*",
-    "*mm_projector.*",
-    "*embed_vision.*",
-    "*embed_audio.*",
-    "*mlp.gate.weight",
-    "*shared_expert_gate.weight",
-    "*block_sparse_moe.gate.weight",
-];
-
-/// Extended GGML quantization exclusion globs for hybrid linear-attention / SSM models
-/// (`GGML_DEFAULT_EXCLUDES` plus `linear_attn.out_proj` and `ssm_out`).
-pub const GGML_SSM_DEFAULT_EXCLUDES: &[&str] = &[
-    "*visual.*",
-    "*vision_tower.*",
-    "*vision_model.*",
-    "*multi_modal_projector.*",
-    "*mm_projector.*",
-    "*embed_vision.*",
-    "*embed_audio.*",
-    "*mlp.gate.weight",
-    "*shared_expert_gate.weight",
-    "*block_sparse_moe.gate.weight",
-    "*linear_attn.out_proj.weight",
-    "*ssm_out.weight",
-];
-
 /// Canonical bidirectional mapping of the 5 historical family-slug spelling pairs between
 /// `cozy-model-catalog` runtime family slugs (`ModelSpec::family`) and `tensorfs-tools`
 /// Hub/checkpoint family names (`families/*.json`).

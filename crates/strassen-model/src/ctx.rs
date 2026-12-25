@@ -47,6 +47,8 @@ pub trait RunProgressSink: Send {
     }
     /// A stage's count of something other than steps (`strassen::author::Request::count`).
     fn on_count(&mut self, _done: usize, _total: usize, _unit: &str) {}
+    /// The run goes on within what it last named (`strassen::exec::signs`).
+    fn on_sign(&mut self) {}
     fn on_preview(&mut self, _frame: PreviewFrame) {}
     /// Stream incremental visible text output for a text/VLM generation field (`cr-401`).
     fn on_text_delta(&mut self, _output: &str, _index: u32, _delta: &str) {}
@@ -85,8 +87,11 @@ impl RunProgressSink for NoopProgressSink {
 pub struct RecordingProgressSink {
     pub stages: Vec<String>,
     pub progress_events: Vec<(usize, usize, Option<f64>)>,
+    /// Those of `progress_events` a run can pause after.
+    pub steps: Vec<(usize, usize)>,
     pub previews: Vec<PreviewFrame>,
     pub text_deltas: Vec<(String, u32, String)>,
+    pub signs: usize,
 }
 
 impl RunProgressSink for RecordingProgressSink {
@@ -96,6 +101,15 @@ impl RunProgressSink for RecordingProgressSink {
 
     fn on_progress(&mut self, step: usize, total: usize, sigma: Option<f64>) {
         self.progress_events.push((step, total, sigma));
+    }
+
+    fn on_step(&mut self, step: usize, total: usize) {
+        self.steps.push((step, total));
+        self.on_progress(step, total, None);
+    }
+
+    fn on_sign(&mut self) {
+        self.signs += 1;
     }
 
     fn on_preview(&mut self, frame: PreviewFrame) {

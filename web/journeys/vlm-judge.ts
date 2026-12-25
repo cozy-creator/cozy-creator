@@ -2,37 +2,38 @@ import fs from "node:fs"
 import path from "node:path"
 import { deflateSync } from "node:zlib"
 
-export const DEFAULT_UI4_VLM_MIN_SCORE = 6
-export const DEFAULT_UI4_VLM_MAX_NEG_SCORE = 3
-export const DEFAULT_NEGATIVE_CONTROL_PROMPT =
+const MIN_POSITIVE_SCORE = 6
+const MAX_NEGATIVE_SCORE = 3
+const NEGATIVE_CONTROL_PROMPT =
   "A bright white polar bear walking across an arctic glacier in broad daylight"
-export const VLM_JUDGE_SYSTEM_PROMPT =
+const VLM_JUDGE_SYSTEM_PROMPT =
   "You are a strict visual content verifier for an automated video-generation end-to-end test. " +
   "Judge ONLY what is visibly depicted in the supplied image(s). Never assume unseen elements. " +
   "Return ONLY a JSON object with keys: matches_subject (boolean), score_0_10 (number 0-10), " +
   "observed_subject (concise plain description of what is visibly shown), and rationale (1-2 sentences)."
+const VERDICT_SCHEMA = {
+  type: "object",
+  properties: { matches_subject: { type: "boolean" }, score_0_10: { type: "number" }, observed_subject: { type: "string" }, rationale: { type: "string" } },
+  required: ["matches_subject", "score_0_10", "observed_subject", "rationale"],
+  additionalProperties: false,
+}
 
 export interface VlmPromptTurn { text: string; images: string[] }
 export interface VlmVerdict { matches_subject: boolean; score_0_10: number; observed_subject: string; rationale: string }
-export interface VlmPositiveVerdictRecord extends VlmVerdict { vlm_model: string | null; images_sent: string[] }
+export interface VlmPositiveVerdictRecord extends VlmVerdict { images_sent: string[] }
 export interface VlmVisualContentReceipt {
-  vlm_model: string | null; vlm_url: string
   min_positive_score: number; max_negative_score: number; target_prompt: string
   positive_shot: VlmPositiveVerdictRecord; positive_cut: VlmPositiveVerdictRecord
   negative_control: {
     negative_prompt: string; negative_image_path: string; negative_prompt_images_sent: string[]
-    negative_image_verdict: VlmVerdict; negative_prompt_verdict: VlmVerdict; control_rejected: boolean
+    negative_image_verdict: VlmVerdict; negative_prompt_verdict: VlmVerdict
   }
 }
-export interface VlmJudgeConfig {
-  vlmUrl?: string | null; vlmModel?: string | null; vlmApiKey?: string | null
-  minPositiveScore?: number; maxNegativeScore?: number; negativePrompt?: string; seed?: number; maxTokens?: number
-}
-export type VlmFetchFn = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>
 export interface RunVlmVisualJudgeParams {
   evidenceDir: string; targetPrompt: string
-  shotImagePaths: string[]; cutImagePaths: string[]
-  fetchFn?: VlmFetchFn; config?: VlmJudgeConfig
+  shotImagePaths: string[]; cutImagePaths: string[]; seed: number
+  /** Runs the model on a file with its inputs and gives back what `cozy run --json` printed. */
+  ask: (inputs: string) => string
 }
 
 const CRC32_TABLE = (() => {
@@ -132,17 +133,15 @@ export function parseVlmJudgeVerdict(rawText: string): VlmVerdict {
 
 export function assertVlmVisualContent(params: {
   positiveShot: VlmVerdict; positiveCut: VlmVerdict; negativePromptVerdict: VlmVerdict; negativeImageVerdict: VlmVerdict
-  minPositiveScore?: number; maxNegativeScore?: number
 }): void {
-  const minPos = params.minPositiveScore ?? DEFAULT_UI4_VLM_MIN_SCORE, maxNeg = params.maxNegativeScore ?? DEFAULT_UI4_VLM_MAX_NEG_SCORE
   const checkNeg = (label: string, v: VlmVerdict) => {
-    if (v.matches_subject || v.score_0_10 > maxNeg) {
-      throw new Error(`VLM negative control FAILED (${label} was NOT rejected — rubber-stamp judge!): matches_subject=${v.matches_subject}, score_0_10=${v.score_0_10} (required <= ${maxNeg}), observed=${JSON.stringify(v.observed_subject)}, rationale=${JSON.stringify(v.rationale)}`)
+    if (v.matches_subject || v.score_0_10 > MAX_NEGATIVE_SCORE) {
+      throw new Error(`VLM negative control FAILED (${label} was NOT rejected — rubber-stamp judge!): matches_subject=${v.matches_subject}, score_0_10=${v.score_0_10} (required <= ${MAX_NEGATIVE_SCORE}), observed=${JSON.stringify(v.observed_subject)}, rationale=${JSON.stringify(v.rationale)}`)
     }
   }
   const checkPos = (label: string, v: VlmVerdict) => {
-    if (!v.matches_subject || v.score_0_10 < minPos) {
-      throw new Error(`VLM visual content check FAILED for ${label}: matches_subject=${v.matches_subject}, score_0_10=${v.score_0_10} (required >= ${minPos}), observed=${JSON.stringify(v.observed_subject)}, rationale=${JSON.stringify(v.rationale)}`)
+    if (!v.matches_subject || v.score_0_10 < MIN_POSITIVE_SCORE) {
+      throw new Error(`VLM visual content check FAILED for ${label}: matches_subject=${v.matches_subject}, score_0_10=${v.score_0_10} (required >= ${MIN_POSITIVE_SCORE}), observed=${JSON.stringify(v.observed_subject)}, rationale=${JSON.stringify(v.rationale)}`)
     }
   }
   checkNeg("wrong-subject prompt on shot.1", params.negativePromptVerdict)
@@ -151,39 +150,17 @@ export function assertVlmVisualContent(params: {
   checkPos("cut.1", params.positiveCut)
 }
 
-function parseScoreBound(envName: string, fallback: number): number {
-  const raw = process.env[envName]?.trim()
-  if (!raw) return fallback
-  const n = Number(raw)
-  if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error(`Invalid ${envName}=${JSON.stringify(raw)} (expected 0..10)`)
-  return n
-}
-
-async function completeViaOpenAiHttp(
-  turns: VlmPromptTurn[],
-  opts: { baseUrl: string; model: string | null; apiKey: string | null; seed: number; maxTokens: number; fetchFn: VlmFetchFn },
-): Promise<string[]> {
-  const clean = opts.baseUrl.replace(/\/+$/, ""), endpoint = clean.endsWith("/chat/completions") ? clean : `${clean}/chat/completions`
-  const out: string[] = []
-  for (const turn of turns) {
-    const content: Array<Record<string, unknown>> = turn.images.map((p) => {
-      const ext = path.extname(p).toLowerCase()
-      const mime = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : "image/png"
-      return { type: "image_url", image_url: { url: `data:${mime};base64,${fs.readFileSync(p).toString("base64")}` } }
-    })
-    content.push({ type: "text", text: turn.text })
-    const headers: Record<string, string> = { "content-type": "application/json", ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}) }
-    const resp = await opts.fetchFn(endpoint, {
-      method: "POST", headers,
-      body: JSON.stringify({ ...(opts.model ? { model: opts.model } : {}), temperature: 0, max_tokens: opts.maxTokens, seed: opts.seed, messages: [{ role: "system", content: VLM_JUDGE_SYSTEM_PROMPT }, { role: "user", content }] }),
-    })
-    const bodyText = await resp.text()
-    if (!resp.ok) throw new Error(`HTTP VLM judge returned ${resp.status} from ${endpoint}: ${bodyText.slice(0, 300)}`)
-    const msg = (JSON.parse(bodyText) as { choices?: Array<{ message?: { content?: unknown } }> }).choices?.[0]?.message?.content
-    if (typeof msg !== "string" || !msg.trim()) throw new Error(`HTTP VLM judge missing choices[0].message.content: ${bodyText.slice(0, 300)}`)
-    out.push(msg)
-  }
-  return out
+/** Ask every question in one run and return the answers in order. */
+function askAboutImages(turns: VlmPromptTurn[], params: RunVlmVisualJudgeParams): string[] {
+  const request = path.join(params.evidenceDir, "vlm_judge_request.json")
+  fs.writeFileSync(request, JSON.stringify({
+    prompts: turns.map((t) => ({ text: t.text, images: t.images })), system: VLM_JUDGE_SYSTEM_PROMPT,
+    schema: VERDICT_SCHEMA, thinking: false, temperature: 0, max_tokens: 384, seed: params.seed,
+  }))
+  const printed = params.ask(request).trim().split("\n")
+  const texts = (JSON.parse(printed[printed.length - 1]) as { run?: { result?: { texts?: string[] } } }).run?.result?.texts
+  if (texts?.length !== turns.length) throw new Error(`the visual judge answered ${texts?.length ?? 0} of ${turns.length} questions: ${printed[printed.length - 1].slice(0, 300)}`)
+  return texts
 }
 
 function assertExistingImages(label: string, paths: string[]): string[] {
@@ -193,48 +170,29 @@ function assertExistingImages(label: string, paths: string[]): string[] {
   return resolved
 }
 
-/** Run mandatory positive (`shot.1`, `cut.1`) + negative-control VLM checks against an external
- * OpenAI-compatible VLM server (`COZY_UI4_VLM_URL`, e.g. stock `llama-server`) and assert verdicts.
- * cozy-llama was deleted (2026-12-22) and the native judge is pending (cr-445), so there is no in-cozy judge. */
-export async function runVlmVisualJudge(params: RunVlmVisualJudgeParams): Promise<VlmVisualContentReceipt> {
-  const cfg = params.config ?? {}
-  const vlmUrl = cfg.vlmUrl !== undefined ? cfg.vlmUrl : (process.env.COZY_UI4_VLM_URL?.trim() || null)
-  if (!vlmUrl) {
-    throw new Error("VLM judge unavailable: cozy-llama removed; native judge pending (cr-445). Set COZY_UI4_VLM_URL to an OpenAI-compatible VLM server (e.g. stock llama-server).")
-  }
-  const vlmModel = (cfg.vlmModel !== undefined ? cfg.vlmModel : process.env.COZY_UI4_VLM_MODEL?.trim()) || null
-  const vlmApiKey = cfg.vlmApiKey !== undefined ? cfg.vlmApiKey : (process.env.COZY_UI4_VLM_API_KEY?.trim() || null)
-  const minPositiveScore = cfg.minPositiveScore ?? parseScoreBound("COZY_UI4_VLM_MIN_SCORE", DEFAULT_UI4_VLM_MIN_SCORE)
-  const maxNegativeScore = cfg.maxNegativeScore ?? parseScoreBound("COZY_UI4_VLM_MAX_NEG_SCORE", DEFAULT_UI4_VLM_MAX_NEG_SCORE)
-  if (maxNegativeScore >= minPositiveScore) throw new Error(`Invalid VLM thresholds: maxNegativeScore (${maxNegativeScore}) >= minPositiveScore (${minPositiveScore})`)
-  const negativePrompt = cfg.negativePrompt?.trim() || DEFAULT_NEGATIVE_CONTROL_PROMPT
-  const seed = cfg.seed ?? 0, maxTokens = cfg.maxTokens ?? 384
+/** Judge `shot.1` and `cut.1`, with two controls that must be rejected: another subject, and a picture of nothing asked for. */
+export function runVlmVisualJudge(params: RunVlmVisualJudgeParams): VlmVisualContentReceipt {
   const shotImages = assertExistingImages("shot.1", params.shotImagePaths), cutImages = assertExistingImages("cut.1", params.cutImagePaths)
   fs.mkdirSync(params.evidenceDir, { recursive: true })
   const negativeImagePath = path.resolve(path.join(params.evidenceDir, "vlm_negative_control.png"))
   fs.writeFileSync(negativeImagePath, generateNegativeControlPng(256, 256))
 
-  const turns: VlmPromptTurn[] = [
+  const [positiveShot, positiveCut, negativePromptVerdict, negativeImageVerdict] = askAboutImages([
     { text: buildVlmSubjectJudgePrompt(params.targetPrompt, shotImages.length, "shot.1"), images: shotImages },
     { text: buildVlmSubjectJudgePrompt(params.targetPrompt, cutImages.length, "cut.1"), images: cutImages },
-    { text: buildVlmSubjectJudgePrompt(negativePrompt, shotImages.length, "shot.1 (negative-prompt control)"), images: shotImages },
+    { text: buildVlmSubjectJudgePrompt(NEGATIVE_CONTROL_PROMPT, shotImages.length, "shot.1 (negative-prompt control)"), images: shotImages },
     { text: buildVlmSubjectJudgePrompt(params.targetPrompt, 1, "negative-control synthetic pattern"), images: [negativeImagePath] },
-  ]
-  const rawTexts = await completeViaOpenAiHttp(turns, { baseUrl: vlmUrl, model: vlmModel, apiKey: vlmApiKey, seed, maxTokens, fetchFn: params.fetchFn ?? fetch })
-
-  const [positiveShot, positiveCut, negativePromptVerdict, negativeImageVerdict] = rawTexts.map(parseVlmJudgeVerdict)
+  ], params).map(parseVlmJudgeVerdict)
   const receipt: VlmVisualContentReceipt = {
-    vlm_model: vlmModel, vlm_url: vlmUrl,
-    min_positive_score: minPositiveScore, max_negative_score: maxNegativeScore, target_prompt: params.targetPrompt,
-    positive_shot: { ...positiveShot, vlm_model: vlmModel, images_sent: shotImages },
-    positive_cut: { ...positiveCut, vlm_model: vlmModel, images_sent: cutImages },
+    min_positive_score: MIN_POSITIVE_SCORE, max_negative_score: MAX_NEGATIVE_SCORE, target_prompt: params.targetPrompt,
+    positive_shot: { ...positiveShot, images_sent: shotImages },
+    positive_cut: { ...positiveCut, images_sent: cutImages },
     negative_control: {
-      negative_prompt: negativePrompt, negative_image_path: negativeImagePath, negative_prompt_images_sent: shotImages,
+      negative_prompt: NEGATIVE_CONTROL_PROMPT, negative_image_path: negativeImagePath, negative_prompt_images_sent: shotImages,
       negative_image_verdict: negativeImageVerdict, negative_prompt_verdict: negativePromptVerdict,
-      control_rejected: !negativePromptVerdict.matches_subject && negativePromptVerdict.score_0_10 <= maxNegativeScore && !negativeImageVerdict.matches_subject && negativeImageVerdict.score_0_10 <= maxNegativeScore,
     },
   }
   fs.writeFileSync(path.join(params.evidenceDir, "vlm-judge-verdict.json"), JSON.stringify(receipt, null, 2) + "\n")
-  assertVlmVisualContent({ positiveShot, positiveCut, negativePromptVerdict, negativeImageVerdict, minPositiveScore, maxNegativeScore })
+  assertVlmVisualContent({ positiveShot, positiveCut, negativePromptVerdict, negativeImageVerdict })
   return receipt
 }

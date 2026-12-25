@@ -1,5 +1,8 @@
 //! `ggml` type tags and block constants, matching the pinned `ggml-cuda` kernels.
 
+use cozytensors::GgmlQuant;
+
+use crate::exec::graph::WeightEncoding;
 use crate::{DType, Error, Result};
 
 /// Upstream `MATRIX_ROW_PADDING` required by `ggml-cuda` Q8_1 / MMQ activation quantization
@@ -67,6 +70,22 @@ impl GgmlType {
             43 => Some(Self::F8E4m3),
             _ => None,
         }
+    }
+
+    /// The type of a weight in one of ggml's encodings.
+    #[inline]
+    pub const fn of(encoding: WeightEncoding) -> Option<Self> {
+        Some(match encoding.ggml() {
+            Some(GgmlQuant::Q8_0) => Self::Q8_0,
+            Some(GgmlQuant::Q4_0) => Self::Q4_0,
+            Some(GgmlQuant::Q4_1) => Self::Q4_1,
+            Some(GgmlQuant::Q5_0) => Self::Q5_0,
+            Some(GgmlQuant::Q5_1) => Self::Q5_1,
+            Some(GgmlQuant::Q4K) => Self::Q4K,
+            Some(GgmlQuant::Q5K) => Self::Q5K,
+            Some(GgmlQuant::Q6K) => Self::Q6K,
+            None => return None,
+        })
     }
 
     /// Map a dense Strassen [`DType`] to its matching [`GgmlType`].

@@ -212,3 +212,57 @@ pub(super) async fn until(what: &str, done: impl Fn() -> bool) {
     }
     panic!("never {what}");
 }
+
+/// Encrypted, a project is found by its code before it's opened again, after the next start too. Opening it keeps the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encrypted_project_keeps_its_code() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(temp.path()).unwrap();
+    let (root, view) = (base.join("film"), base.join("view"));
+    let api = locking_tests::make_api(&base);
+    let id = made(&api, std::slice::from_ref(&root)).await.remove(0);
+    let (project, created, _) = tokio::task::block_in_place(|| first_keys(&api, &root, SecretString::from("a passphrase of some length".to_owned()))).unwrap();
+    let code = project.code.clone();
+    assert_ne!(code, super::super::code::derived(&id));
+    drop(project);
+    closed(&api);
+    fs::create_dir(&view).unwrap();
+    fs::copy(root.join(super::super::db::DB), view.join(super::super::db::DB)).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    fs::create_dir_all(root.join(BACKING)).unwrap();
+    created.keybag.save(&root.join(KEYBAG_FILE)).unwrap();
+    index_encrypted(&api, &root);
+    let found = |api: &Api| super::super::known(api, &code).map(|known| (known.id, known.path)).unwrap();
+    assert_eq!(found(&api), (id.clone(), root.clone()));
+    let api = restarted(api, &base, std::slice::from_ref(&id)).await;
+    assert_eq!(found(&api), (id.clone(), root.clone()));
+
+    let _cleanup = locking_tests::CleanupRoot { id: id.clone(), root: root.clone() };
+    locking_tests::clocks_off(&root);
+    locking_tests::hold(&root, &view, created.keybag, created.secret);
+    assert_eq!(tokio::task::block_in_place(|| api.projects.open(&api, &root)).unwrap().code, code);
+    assert_eq!(Keybag::load(&root.join(KEYBAG_FILE)).unwrap().info().code, code);
+    let kept: String = rusqlite::Connection::open(view.join(super::super::db::DB)).unwrap().query_row("SELECT value FROM meta WHERE key = 'code'", [], |row| row.get(0)).unwrap();
+    assert_eq!(kept, code);
+}
+
+/// A copy that's encrypted before anything opened it has an id and a code of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encrypted_copy_has_its_own_id_and_code() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(temp.path()).unwrap();
+    let (root, copy) = (base.join("film"), base.join("film copy"));
+    let api = locking_tests::make_api(&base);
+    let id = made(&api, std::slice::from_ref(&root)).await.remove(0);
+    let code = super::super::known(&api, &id).unwrap().code;
+    closed(&api);
+    fs::create_dir(&copy).unwrap();
+    fs::copy(root.join(super::super::db::DB), copy.join(super::super::db::DB)).unwrap();
+    let (project, created, _) = tokio::task::block_in_place(|| first_keys(&api, &copy, SecretString::from("a passphrase of some length".to_owned()))).unwrap();
+    let own = created.keybag.info();
+    assert_eq!((&own.project_id, &own.code), (&project.id, &project.code));
+    assert!(own.project_id != id && own.code != code, "{} {}", own.project_id, own.code);
+    assert_eq!([&own.code, &code].map(|code| super::super::known(&api, code).unwrap().path), [copy, root]);
+}

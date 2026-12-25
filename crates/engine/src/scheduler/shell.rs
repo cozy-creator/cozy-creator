@@ -803,6 +803,14 @@ struct CommMeta {
     ordered_physical_ranks: Vec<u32>,
 }
 
+/// Jobs by their runs, None where it's no run's: those that wait because the computer's RAM is short beside runs' files
+/// (`Core::kept_off_idle_gpus`), and those that have a GPU or wait for a call without it.
+#[derive(Default)]
+pub(crate) struct ShortOfRam {
+    pub(crate) waiting: BTreeMap<JobId, Option<RunKey>>,
+    pub(crate) running: Vec<Option<RunKey>>,
+}
+
 struct PendingJob {
     min_width: u32,
     meta: JobMeta,
@@ -877,8 +885,11 @@ enum InboxMsg {
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
     },
     ReleaseHostRam {
+        files: Option<Vec<u64>>,
         reply: mpsc::Sender<Option<PendingUnloadConfirm>>,
     },
+    HoldFiles { job_id: JobId, bytes: u64, reply: mpsc::Sender<bool> },
+    ShortOfRam { reply: mpsc::Sender<ShortOfRam> },
     /// Released constructions the worker's `Hello` no longer lists.
     UnloadsAnswered {
         client: WorkerClient,
@@ -1327,12 +1338,42 @@ impl NodeScheduler {
     /// Has the worker idle the longest let go of the models that hold the computer's RAM, and waits for its answer. None
     /// when no idle worker has any.
     pub(crate) fn release_host_ram(&self) -> Option<(PhysicalGpuId, Vec<String>)> {
+        self.release_ram(None)
+    }
+
+    /// `release_host_ram`, but only of a worker that makes room by it (`Core::idle_that_make_room`).
+    pub(crate) fn make_room(&self, files: Vec<u64>) -> bool {
+        self.release_ram(Some(files)).is_some()
+    }
+
+    fn release_ram(&self, files: Option<Vec<u64>>) -> Option<(PhysicalGpuId, Vec<String>)> {
         let (reply, rx) = mpsc::channel();
-        self.inbox.send(InboxMsg::ReleaseHostRam { reply }).ok()?;
+        self.inbox.send(InboxMsg::ReleaseHostRam { files, reply }).ok()?;
         let pending = rx.recv().ok().flatten()?;
         let gone = (pending.gpu.clone(), pending.constructions.clone());
         self.confirm_unloads(vec![pending]);
         Some(gone)
+    }
+
+    /// The folder in memory that runs' files are kept in has room for `bytes`.
+    pub(crate) fn files_room(&self, bytes: u64) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::FilesRoom { bytes }));
+    }
+
+    /// Counts the files of a run without a GPU in the computer's RAM, until `files_gone`. False: they don't fit now.
+    pub(crate) fn hold_files(&self, job_id: JobId, bytes: u64) -> bool {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(InboxMsg::HoldFiles { job_id, bytes, reply }).is_ok() && rx.recv().unwrap_or(false)
+    }
+
+    pub(crate) fn files_gone(&self, job_id: JobId) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::FilesGone { job_id }));
+    }
+
+    pub(crate) fn short_of_ram(&self) -> ShortOfRam {
+        let (reply, rx) = mpsc::channel();
+        let _ = self.inbox.send(InboxMsg::ShortOfRam { reply });
+        rx.recv().unwrap_or_default()
     }
 
     /// Terminates all currently idle permanent workers and triggers clean `Core` respawns at
@@ -1975,14 +2016,29 @@ impl Reactor {
                         self.fail_unservable_queued_jobs();
                     }
                 }
-                InboxMsg::ReleaseHostRam { reply } => {
-                    let step = self.idle_gpus().into_iter().find_map(|(_, gpu)| {
+                InboxMsg::ReleaseHostRam { files, reply } => {
+                    let from = files.map(|files| self.core.idle_that_make_room(&files));
+                    let idle = self.idle_gpus().into_iter().filter(|(_, gpu)| from.as_ref().is_none_or(|from| from.contains(gpu)));
+                    let step = idle.into_iter().find_map(|(_, gpu)| {
                         let w = self.workers.get(&gpu)?;
                         let asked = w.client.as_ref()?.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         let holds: Vec<String> = w.holds_ram.iter().filter(|&model| !asked.contains(model)).cloned().collect();
                         self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
                     });
                     let _ = reply.send(step);
+                }
+                InboxMsg::HoldFiles { job_id, bytes, reply } => {
+                    let fits = self.core.files_fit(bytes, &[]);
+                    if fits {
+                        self.apply_event(CoreEvent::FilesHeld { job_id, bytes });
+                    }
+                    let _ = reply.send(fits);
+                }
+                InboxMsg::ShortOfRam { reply } => {
+                    let running = self.core.running.keys().map(|job| self.active_jobs.get(job)?.meta.run_key.clone()).collect();
+                    let waits = |job: &JobId| self.pending_jobs.get(job).or_else(|| self.paused_jobs.get(job))?.meta.run_key.clone();
+                    let waiting = self.core.kept_off_idle_gpus().into_iter().map(|job| (job, waits(&job))).collect();
+                    let _ = reply.send(ShortOfRam { waiting, running });
                 }
                 InboxMsg::EvictIdle { why, reply } => {
                     let mut pending = Vec::new();
@@ -4728,7 +4784,6 @@ mod tests {
                 host_ram_credit_bytes: None,
                 nccl_bootstrap: None,
                 store_leases: vec![],
-                verify_plan: false,
                 resume_checkpoint: false,
             },
             slab_lease: None,

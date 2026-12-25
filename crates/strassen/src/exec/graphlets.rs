@@ -15,7 +15,7 @@ use crate::exec::planner::{CompiledPlan, ResidencyMode, ScheduleOp};
 use crate::engine::{GraphSlotKey, GraphSlotLease};
 
 /// Default bounded-LRU capacity for [`GraphletCache`] (covers 50-block DiTs across dense+sparse
-/// regimes and multi-phase ClipRows transitions without eviction; `DEFAULT_MAX_GRAPH_SLOTS = 1024`).
+/// regimes without eviction; `DEFAULT_MAX_GRAPH_SLOTS = 1024`).
 pub const DEFAULT_GRAPHLET_CACHE_CAP: usize = 256;
 
 /// Engine [`GraphSlotKey`] namespace reserved for streaming graphlets (distinct from `0xEE01`).

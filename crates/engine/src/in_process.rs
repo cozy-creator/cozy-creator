@@ -298,7 +298,6 @@ impl InProcessHost {
                 logs,
                 gpu_samples,
                 dev,
-                cuda_graph_replay_audit,
                 vault_enabled,
                 vault_quota_bytes,
                 encrypt_objects,
@@ -511,7 +510,6 @@ impl InProcessHost {
                     "host": {"mode": mode.name()},
                     "gpu_samples": gpu_samples,
                     "dev": dev,
-                    "cuda_graph_replay_audit": cuda_graph_replay_audit,
                     "broken": broken.as_ref().map(|b| format!("broken: {}", b.message)),
                 });
                 let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(gpu_cfg)
@@ -2254,6 +2252,20 @@ impl Drop for VaultPeerServer {
     }
 }
 
+pub(crate) fn keep_warm(runs: &Runs, actor: &str, items: &[v1::WarmItem]) -> io::Result<()> {
+    let kept = |item: &v1::WarmItem| {
+        let member = crate::gpu_service::KeptMember {
+            installation: String::new(),
+            level: serde_json::to_value(item.level)?.as_str().unwrap_or_default().to_owned(),
+            preparation: String::new(),
+            item: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, serde_json::to_vec(item)?),
+        };
+        Ok(serde_json::to_string(&member)?)
+    };
+    let members = items.iter().map(kept).collect::<io::Result<Vec<_>>>()?;
+    runs.service.engine.with_journal(|journal| journal.replace_warm_set(actor, &members))
+}
+
 /// Real pinned-TLS Engine HTTP server with encrypted-at-rest sealed worker vaults enabled
 /// (`EncryptObjects::Ephemeral`), used by Calcifer integration tests to exercise the full
 /// `Cozy-Project-Scope` + `423 project_locked` auto-unlock + `POST /v1/vault-scopes/{scope}/lock`
@@ -2263,6 +2275,7 @@ pub struct SealedVaultWorkerServer {
     cert_pin: [u8; 32],
     spki_id: [u8; 32],
     engine_dir: PathBuf,
+    runs: Arc<Runs>,
     task: tokio::task::AbortHandle,
 }
 
@@ -2372,7 +2385,7 @@ impl SealedVaultWorkerServer {
             wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
-        let router = crate::api::http::router(identity, runs);
+        let router = crate::api::http::router(identity, runs.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -2402,8 +2415,15 @@ impl SealedVaultWorkerServer {
             cert_pin,
             spki_id,
             engine_dir,
+            runs,
             task,
         })
+    }
+
+    /// `items` are the warm set of `key` in the open `scope`, as a warm run there leaves them.
+    pub fn keep_warm(&self, scope: &str, key: &::api::machine::capability::MlDsa65VerifyingKey, items: &[v1::WarmItem]) -> io::Result<()> {
+        let actor = actor_id(VerifiedActor { public_key: key.actor_bytes(), owner: true, owns_machine: true });
+        crate::sealed_vault::within_scope(scope.to_owned(), || keep_warm(&self.runs, &actor, items))
     }
 
     pub fn address(&self) -> &str {
@@ -2904,6 +2924,86 @@ mod tests {
         InProcessMachine::boot_local(local_options(dir.path(), 17)).await.expect("the next start").shutdown();
     }
 
+    /// In a process of its own: its lines go where a machine's do, whichever thread says them.
+    #[test]
+    fn the_log_says_a_run_by_the_machines_own_number() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "in_process::tests::runs_to_look_for", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by the_log_says_a_run_by_the_machines_own_number"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_to_look_for() {
+        use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
+        const MARK: &str = "qz7sunflower";
+        const LENGTH: usize = 1_234_567;
+        let dir = tempfile::tempdir().unwrap();
+        let options = || local_options(dir.path(), 18);
+        let logs = [dir.path().join("logs"), dir.path().join("tensorfs-store/logs"), dir.path().join("machine-root/var/lib/cozy/machine/logs")];
+        tracing_subscriber::registry().with(crate::config::log_layer(&logs[0]).unwrap()).init();
+        let log = || -> String {
+            let files = logs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten();
+            files.map(|file| String::from_utf8_lossy(&std::fs::read(file.unwrap().path()).unwrap()).into_owned()).collect()
+        };
+        let says = |what: &'static str, of: String| {
+            let log = &log;
+            async move {
+                let until = std::time::Instant::now() + Duration::from_secs(60);
+                while !log().lines().any(|line| line.contains(what) && line.ends_with(&of)) {
+                    assert!(std::time::Instant::now() < until, "never said: {what} {of}\n{}", log());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+
+        // Nothing answers there: a run says so, and asks again.
+        let origin = format!("http://{}", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let picture = dir.path().join(format!("{MARK}.png"));
+        std::fs::write(&picture, vec![7; LENGTH]).unwrap();
+        let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&vec![7; LENGTH]));
+        let call = |prompt: &str| v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: "author/package".into(), ..Default::default() })),
+            entrypoint: "run".into(),
+            payload: Some(v1::Json::parse(&serde_json::json!({"prompt": format!("{MARK} {prompt}"), "picture": format!("{MARK}.png")}).to_string()).unwrap()),
+            inputs: vec![v1::InputFile { field: "picture".into(), digest: digest.clone(), length: LENGTH as u64, media_type: "image/png".into(), order: 0 }],
+            hub: Some(v1::HubAccess { origin: origin.clone(), ..Default::default() }),
+            ..Default::default()
+        };
+        let key = format!("{MARK}-item");
+        let predicted = |spec| v1::RunSpec { predicted: Some(key.clone()), ..spec };
+        let with_token = v1::RunSpec { providers: Some(v1::ProviderAccess { huggingface: MARK.into(), ..Default::default() }), ..call("a field") };
+
+        let host = InProcessMachine::boot_local(options()).await.unwrap();
+        let machine = host.machine();
+        machine.put_objects(vec![(digest.clone(), LENGTH as u64, picture)]).await.unwrap();
+        machine.prepare(v1::Prepare { items: vec![v1::Predicted { key: key.clone(), spec: call("a field"), interface: None }] }).await.unwrap();
+        says("can't connect", String::new()).await;
+        let runs = [("same", predicted(call("a field"))), ("other", predicted(call("a forest"))), ("with-token", with_token)];
+        let runs = runs.map(|(id, spec)| v1::RunRequest { id: format!("{MARK}-{id}"), spec }).to_vec();
+        let sent = machine.submit_batch(v1::RunBatch { runs, ..Default::default() }).await.unwrap().0;
+        let numbers: Vec<u64> = sent.into_iter().map(|run| run.unwrap().number).collect();
+        for number in &numbers {
+            says("can't connect", format!(" run={number}")).await;
+        }
+        machine.prepare(v1::Prepare::default()).await.unwrap();
+        says("dropped", String::new()).await;
+        stop(host);
+        let next = InProcessMachine::boot_local(options()).await.unwrap();
+        says("needs_access", format!(" run={}", numbers[2])).await;
+        stop(next);
+
+        let log = log();
+        assert!(log.contains(&format!("run {} is the request list item ", numbers[0])) && log.contains(&format!("run {} names list item ", numbers[1])), "{log}");
+        let found: Vec<&str> = log.lines().filter(|line| [MARK, &LENGTH.to_string()].iter().any(|told| line.contains(told))).collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
     /// In a process of its own: a process declares its local origins once.
     #[test]
     fn a_stop_ends_runs_whose_hub_does_not_answer_and_the_next_start_prepares_them() {
@@ -3002,10 +3102,12 @@ mod tests {
         // Prepared, but for its model's weights: it's in line, waiting for the Hub to grant them.
         let runs = host.live().unwrap().runs.clone();
         let waiting = {
-            use tensorfs::format::{Body, ClassRef, Component, Dtype, Header, Location, Tensor};
+            use tensorfs::format::{Body, ClassRef, Component, ComponentV2, Dtype, GroupKind, GroupMeta, Header, Location, Tensor};
             let tensor = Tensor { key: "w".into(), dtype: Dtype::F32, shape: vec![32, 32], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
             let part = Component { name: "transformer".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
-            let header = Header::new(vec![tensorfs::format::ObjectRef::of(&[1; 4096])], None, vec![part], Default::default()).unwrap();
+            let groups = [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })].into();
+            let part = ComponentV2 { component: part, arch: "test.weights/1".into(), groups, tensor_groups: vec![0] };
+            let header = Header::new_v2(vec![tensorfs::format::ObjectRef::of(&[1; 4096])], None, vec![part], Default::default()).unwrap();
             let store = runs.publisher.store();
             let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
@@ -3091,6 +3193,8 @@ mod tests {
         let next = InProcessMachine::boot_local(options()).await.expect("the next start");
         let machine = next.machine();
         let in_project = machine.with_private(project, token);
+        // Dispatch may take the kept runs up before the start does, which then doesn't wait for it.
+        comes(machine.clone(), "signed-in", "needs_access").await;
         // Its project is asked for several times at once, and each run is still taken up once; the canceled one isn't.
         let listed = futures_util::future::join_all([&machine, &in_project, &in_project, &in_project].map(|of| of.runs(0, 10))).await;
         let runs: Vec<_> = listed.into_iter().flat_map(|list| list.unwrap().runs).collect();
@@ -3113,6 +3217,131 @@ mod tests {
         stop(next);
     }
 
+    /// A package whose one function runs `body`.
+    fn build_pkg(body: &str) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(component
+              (import "cozy:package/host@0.3.0" (instance $host
+                (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+                (export "error" (type $err (eq $err_t)))))
+              (alias export $host "error" (type $herr))
+              (core module $m
+                (memory (export "memory") 1)
+                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+                (func (export "invoke") (param i32 i32 i32 i32) (result i32) {body} (i32.const 0)))
+              (core instance $i (instantiate $m))
+              (alias core export $i "memory" (core memory $mem))
+              (alias core export $i "cabi_realloc" (core func $realloc))
+              (alias core export $i "invoke" (core func $invoke))
+              (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+                (canon lift (core func $invoke) (memory $mem) (realloc $realloc))))"#
+        ))
+        .unwrap()
+    }
+
+    /// The module's digest, the module, its card's digest and the card.
+    fn stage_pkg(pkg_name: &str, wasm: Vec<u8>) -> (String, Vec<u8>, String, Vec<u8>) {
+        let sha = tensorfs::sha256::hex_digest(&wasm);
+        let iface = serde_json::json!({
+            "format": "cozy.package/1",
+            "package": pkg_name,
+            "release": "0.1.0",
+            "module": { "sha256": sha, "length": wasm.len(), "world": "cozy:package@0.3.0" },
+            "functions": [{
+                "name": "run",
+                "accelerator": false,
+                "request": { "fields": [] },
+                "result": { "fields": [] },
+                "models": []
+            }]
+        });
+        let card = serde_json::to_vec(&serde_json::json!({
+            "interface": iface,
+            "digest": format!("sha256:{sha}"),
+            "wasm": { "sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
+        }))
+        .unwrap();
+        let card_digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&card));
+        (format!("sha256:{sha}"), wasm, card_digest, card)
+    }
+
+    /// This computer's machine is only asked to restart, and goes on until Calcifer stops it: a run the update held waits for the next
+    /// start meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_held_by_an_update_starts_after_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(dir.path().join("machine-root"));
+        config.machine.store = Some(dir.path().join("tensorfs-store"));
+        config.machine.visible_devices = Some(String::new());
+        let actor_public_key = MlDsa65Keypair::from_seed(&[14_u8; 32]).unwrap().verifying_key().actor_bytes();
+        let (asked, restart) = std::sync::mpsc::channel();
+        let asked = Mutex::new(asked);
+        let on_restart: Arc<dyn Fn(i32) + Send + Sync> = Arc::new(move |code| asked.lock().unwrap().send(code).unwrap());
+        let opts = || LocalBootOptions {
+            home: home.clone(),
+            config: config.clone(),
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: Some(on_restart.clone()),
+            on_idle_stop: None,
+        };
+        let host = InProcessMachine::boot_local(opts()).await.unwrap();
+        let machine = host.machine();
+        let (sha, wasm, card_digest, card) = stage_pkg("acme/spins", build_pkg("(loop $s (br $s))"));
+        let (wasm_path, card_path) = (dir.path().join("spins.wasm"), dir.path().join("spins.card.json"));
+        std::fs::write(&wasm_path, &wasm).unwrap();
+        std::fs::write(&card_path, &card).unwrap();
+        machine.put_objects(vec![(sha, wasm.len() as u64, wasm_path), (card_digest.clone(), card.len() as u64, card_path)]).await.unwrap();
+        let batch = |id: &str| {
+            let spec = v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Release(v1::Release { package: "acme/spins".into(), release: "0.1.0".into(), card: card_digest.clone(), ..Default::default() })),
+                entrypoint: "run".into(),
+                payload: Some(v1::Json::parse("{}").unwrap()),
+                ..Default::default()
+            };
+            v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }
+        };
+        async fn until(machine: &InProcessMachine, id: &str, there: fn(&v1::RunState) -> bool) {
+            let mut events = machine.events(id, 0).await.unwrap();
+            while !matches!(events.next().await.unwrap().unwrap().event, v1::Event::State(run) if there(&run)) {}
+        }
+        machine.submit_batch(batch("going")).await.unwrap();
+        until(&machine, "going", |run| run.state == "running").await;
+
+        let updates = host.live().unwrap().identity.updates.clone();
+        updates.request(serde_json::from_value(serde_json::json!({"operation": "op", "gpu_memory_limit": 0})).unwrap(), |_| {}).unwrap();
+        while updates.update("op").unwrap().state != "waiting_activation" {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        machine.submit_batch(batch("held")).await.unwrap();
+        until(&machine, "held", |run| run.waiting == "waiting for this machine to finish updating").await;
+        machine.cancel("going").await.unwrap();
+        restart.recv_timeout(Duration::from_secs(20)).expect("the update asks for a restart");
+        // The machine goes on for a moment, long enough for a run to start.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(updates);
+        stop(host);
+
+        let host = InProcessMachine::boot_local(opts()).await.unwrap();
+        let machine = host.machine();
+        // As it is now: its events would say all it was before the restart too.
+        loop {
+            let held = machine.runs(0, 10).await.unwrap().runs.into_iter().find(|run| run.id == "held").unwrap();
+            assert_eq!(held.finished_at_ms, 0, "it ended as {}", held.state);
+            if held.state == "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        machine.cancel("held").await.unwrap();
+        stop(host);
+    }
+
     /// One weightless `.wasm` run ended and one still runs; neither may keep the store from the next boot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_machine_that_ran_wasm_packages_stops_and_boots_again() {
@@ -3133,54 +3362,8 @@ mod tests {
             on_restart: None,
             on_idle_stop: None,
         };
-        let build_pkg = |body: &str| {
-            wat::parse_str(format!(
-                r#"(component
-                  (import "cozy:package/host@0.3.0" (instance $host
-                    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
-                    (export "error" (type $err (eq $err_t)))))
-                  (alias export $host "error" (type $herr))
-                  (core module $m
-                    (memory (export "memory") 1)
-                    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-                    (func (export "invoke") (param i32 i32 i32 i32) (result i32) {body} (i32.const 0)))
-                  (core instance $i (instantiate $m))
-                  (alias core export $i "memory" (core memory $mem))
-                  (alias core export $i "cabi_realloc" (core func $realloc))
-                  (alias core export $i "invoke" (core func $invoke))
-                  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
-                    (canon lift (core func $invoke) (memory $mem) (realloc $realloc))))"#
-            ))
-            .unwrap()
-        };
-
         let host = InProcessMachine::boot_local(opts()).await.unwrap();
         let machine = host.machine();
-        let stage_pkg = |pkg_name: &str, wasm: Vec<u8>| {
-            let sha = tensorfs::sha256::hex_digest(&wasm);
-            let iface = serde_json::json!({
-                "format": "cozy.package/1",
-                "package": pkg_name,
-                "release": "0.1.0",
-                "module": { "sha256": sha, "length": wasm.len(), "world": "cozy:package@0.3.0" },
-                "functions": [{
-                    "name": "run",
-                    "accelerator": false,
-                    "request": { "fields": [] },
-                    "result": { "fields": [] },
-                    "models": []
-                }]
-            });
-            let card = serde_json::to_vec(&serde_json::json!({
-                "interface": iface,
-                "digest": format!("sha256:{sha}"),
-                "wasm": { "sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
-            }))
-            .unwrap();
-            let card_digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&card));
-            (format!("sha256:{sha}"), wasm, card_digest, card)
-        };
-
         let (sha1, wasm1, card1_digest, card1) = stage_pkg("acme/ended", build_pkg("(unreachable)"));
         let w1_path = dir.path().join("ended.wasm");
         let c1_path = dir.path().join("ended.card.json");

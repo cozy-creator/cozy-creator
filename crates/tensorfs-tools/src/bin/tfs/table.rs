@@ -266,7 +266,7 @@ pub(crate) async fn inspect_savings(client: &Client, args: &Args, target: &str) 
     ];
     if report.overlap_chunks > 0 {
         lines.push(format!(
-            "  WARNING: {} excluded chunk(s) ({}) overlap kept tensors; run `tfs repack` to isolate them",
+            "  WARNING: {} excluded chunk(s) ({}) also hold kept tensors, so they are downloaded anyway",
             report.overlap_chunks,
             format_bytes_human(report.overlap_bytes),
         ));

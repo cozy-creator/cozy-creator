@@ -205,6 +205,12 @@ pub fn resolve_h3_image_vae_components(
     vae_checkpoint: Option<&Arc<Checkpoint>>,
     vae_encoder_checkpoint: Option<&Arc<Checkpoint>>,
 ) -> strassen::Result<ResolvedH3ImageVae> {
+    if !primary_checkpoint.header().is_v2()
+        || vae_checkpoint.is_some_and(|ck| !ck.header().is_v2())
+        || vae_encoder_checkpoint.is_some_and(|ck| !ck.header().is_v2())
+    {
+        return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+    }
     let find_comp = |cks: &[&Arc<Checkpoint>], names: &[&str]| {
         cks.iter().find_map(|&ck| {
             names.iter().find_map(|&n| ck.header().component(n).map(|_| (Arc::clone(ck), n.to_owned())))
@@ -642,12 +648,12 @@ fn mount_h3_image_vae_and_meta(
         resolve_h3_image_vae_components(primary_ck, weights.checkpoint("vae"), weights.checkpoint_by_leaf("vae_encoder"))?;
 
     let dit_comp = primary_ck.component("transformer").map_err(|e| ModelError::Weights(e.to_string()))?;
-    let mut cfg = MinimaxH3ImageConfig::from_component(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let mut cfg = MinimaxH3ImageConfig::from_config(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let pruned_layout = (cfg.dit.modulation == MinimaxH3Modulation::AdalnPruned)
         .then(|| cfg.effective_adaln_table_layout().map_err(|e| ModelError::InvalidInput(e.to_string())))
         .transpose()?;
     let dec_comp = dec_ck.component(&dec_comp_name).map_err(|e| ModelError::Weights(e.to_string()))?;
-    cfg.vae_decoder = H3ViTDecoderConfig::from_component(dec_comp, H3DecoderMode::Image2d)
+    cfg.vae_decoder = H3ViTDecoderConfig::from_config(dec_comp, H3DecoderMode::Image2d)
         .map_err(|e| ModelError::InvalidInput(format!("minimax-h3-image VAE 2D decoder config: {e}")))?;
 
     let (dit_lane, static_adaln_source, outlier_key_blocks, block_norm_weights) =
@@ -732,7 +738,7 @@ pub fn image_package() -> TypedEntrypointPackage {
             Arc::new(|engine, store, w, _slot_cfgs, resources| {
                 mount_h3_image_vae_and_meta(engine, store, w, resources)
             }),
-            MinimaxH3ImageConfig::from_component,
+            MinimaxH3ImageConfig::from_config,
             None,
             None,
             false,
@@ -754,32 +760,57 @@ mod tests {
         comp_names: &[&str],
     ) -> Arc<Checkpoint> {
         use tensorfs::format::{
-            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+            Body, COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_MINIMAX_H3_VAE_ENCODER,
+            COZY_ARCH_MINIMAX_H3_VIDEO_VAE, ClassRef, Component, ComponentV2, Config, Dtype,
+            GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, SLAB_ALIGN,
             Tensor as TfsTensor,
         };
 
-        let obj = store.put_bytes(tag).unwrap();
-        let comps = comp_names
-            .iter()
-            .map(|&name| Component {
-                name: name.into(),
-                class: ClassRef::new("test", "1", name),
-                config: Config::default(),
-                tensors: vec![TfsTensor {
-                    key: "w".into(),
-                    dtype: Dtype::BF16,
-                    shape: vec![1],
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset: 0,
-                        length: 2,
-                    }),
-                }],
-                assets: std::collections::BTreeMap::new(),
-                ..Default::default()
-            })
-            .collect();
-        let header = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
+        let mut chunks = Vec::with_capacity(comp_names.len());
+        let mut comps = Vec::with_capacity(comp_names.len());
+        for (idx, &name) in comp_names.iter().enumerate() {
+            let mut blob = vec![0u8; SLAB_ALIGN as usize];
+            let copy_len = tag.len().min(blob.len().saturating_sub(8));
+            blob[..copy_len].copy_from_slice(&tag[..copy_len]);
+            blob[copy_len..copy_len + 8].copy_from_slice(&(idx as u64).to_le_bytes());
+            let obj = store.put_bytes(&blob).unwrap();
+            let aligned_bytes = obj.length;
+            chunks.push(obj);
+            let arch = match name {
+                "transformer" => COZY_ARCH_MINIMAX_H3_IMAGE_DIT,
+                "vae_encoder" => COZY_ARCH_MINIMAX_H3_VAE_ENCODER,
+                _ => COZY_ARCH_MINIMAX_H3_VIDEO_VAE,
+            };
+            comps.push(ComponentV2 {
+                component: Component {
+                    name: name.into(),
+                    class: ClassRef::new("test", "1", name),
+                    config: Config::default(),
+                    tensors: vec![TfsTensor {
+                        key: "w".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![1],
+                        body: Body::Data(Location {
+                            chunk: idx as u64,
+                            offset: 0,
+                            length: 2,
+                        }),
+                    }],
+                    assets: std::collections::BTreeMap::new(),
+                    ..Default::default()
+                },
+                arch: arch.into(),
+                groups: BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes,
+                    },
+                )]),
+                tensor_groups: vec![GROUP_PINNED_SHARED],
+            });
+        }
+        let header = Header::new_v2(chunks, None, comps, Metadata::new()).unwrap();
         let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
         Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
     }

@@ -178,8 +178,7 @@ pub(crate) mod priority {
             false => order,
         }
     }
-    /// Whether `order` is a caller's guess's (`prepare`, or kept for later): no run's, so it gives way to every run's, in the
-    /// install line too (cl-1104).
+    /// Whether `order` is a caller's guess's (`prepare`, or kept for later): no run's, so it gives way to every run's (cl-1104).
     pub(crate) fn prefetch(order: u64) -> bool {
         order.saturating_sub(2) >> 62 == 3
     }

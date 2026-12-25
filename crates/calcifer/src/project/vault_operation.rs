@@ -208,6 +208,7 @@ fn sanitize(event: &mut VaultEvent, operation: &Operation) {
             ("project_busy", None) => "Close applications using the project, then retry the storage change.".into(),
             ("project_locked", _) => "The project is locked or locking.".into(),
             ("project_unlocked" | "project_storage_pending", _) => std::mem::take(&mut error.message),
+            ("vault_verify" | "vault_copy_mismatch", _) => "The copy doesn't hold what the project does, so Cozy kept the original. This computer's disk may have failed: check it, then try again.".into(),
             _ => "The vault operation could not finish after project access changed; check its protection state before retrying.".into(),
         };
         error.remedy = None;
@@ -252,6 +253,8 @@ pub(super) struct Progress {
     skipped: Vec<PathBuf>,
     /// The files its inventory found, by their paths in the project.
     pub(super) planned: Vec<PathBuf>,
+    /// The files copied, with the digest of what was read of each.
+    pub(super) read: Vec<(PathBuf, [u8; 32])>,
     pub(super) readable: Option<Arc<AtomicBool>>,
     /// Its receipt is admitted: a change it retries (a decrypt's drain) doesn't admit it again.
     pub(super) prepared: bool,
@@ -261,7 +264,7 @@ impl Progress {
     #[cfg(test)]
     fn new(events: watch::Sender<VaultEvent>) -> Self { Self { events: Some(events), ..Self::quiet() } }
     fn with_operation(events: watch::Sender<VaultEvent>, id: String, binding: String) -> Self { Self { operation: Some((id, binding)), events: Some(events), ..Self::quiet() } }
-    pub(super) fn quiet() -> Self { Self { operation: None, events: None, phase: "preparing", files: 0, bytes: 0, files_total: 0, bytes_total: 0, last: Instant::now(), skipped: vec![], planned: vec![], readable: None, prepared: false } }
+    pub(super) fn quiet() -> Self { Self { operation: None, events: None, phase: "preparing", files: 0, bytes: 0, files_total: 0, bytes_total: 0, last: Instant::now(), skipped: vec![], planned: vec![], read: vec![], readable: None, prepared: false } }
     pub(super) fn admit_receipt(&self, store: &super::journal::SealingStore<'_>) -> Result<(), Error> {
         let Some((id, binding)) = &self.operation else { return Ok(()) };
         store.write(|tx| {
@@ -286,7 +289,7 @@ impl Progress {
             Ok(())
         }).map_err(|_| Error::new(Kind::Unavailable, "vault_operation_receipt", "Cozy couldn't save the record of this project's operation."))
     }
-    pub(super) fn begin_inventory(&mut self) { self.files_total = 0; self.bytes_total = 0; self.planned.clear(); }
+    pub(super) fn begin_inventory(&mut self) { self.files_total = 0; self.bytes_total = 0; self.planned.clear(); self.read.clear(); }
     pub(super) fn plan_file(&mut self, path: PathBuf, bytes: u64) { self.files_total += 1; self.planned.push(path); self.bytes_total = self.bytes_total.saturating_add(bytes); }
     pub(super) fn inventory_done(&mut self) { self.report(true); }
     #[cfg(test)]

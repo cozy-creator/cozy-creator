@@ -4,8 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-
 use cozy_model_catalog::models::birefnet::{
     RemoveBackgroundInput, RemoveBackgroundInputFields, SPEC as BIREFNET_SPEC,
 };
@@ -19,15 +17,13 @@ use strassen_media::mask::{
 };
 use strassen_media::resize::bilinear_interpolate_planes_f32;
 use strassen_model::{
-    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, ModelError,
-    TypedEntrypointPackage, TypedPrepareCtx, WeightSlots, resolve_prepared_or,
+    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
+    ModelError, SlotMountKind, TypedEntrypointPackage, TypedPrepareCtx, WeightSlots,
+    resolve_prepared_or, slot_config_extractor,
 };
 
-use crate::config::{
-    BiRefNetConfig, COMPONENT_NAME, infer_birefnet_config_from_component,
-    looks_like_birefnet_component,
-};
-use crate::model::{birefnet_alpha_forward, mount_birefnet_checkpoint, preprocess_rgb_imagenet};
+use crate::config::BiRefNetConfig;
+use crate::model::{birefnet_alpha_forward, preprocess_rgb_imagenet};
 
 fn media_author_err(err: strassen_media::MediaError) -> AuthorError {
     AuthorError::Strassen(strassen::Error::Config(err.to_string()))
@@ -272,31 +268,27 @@ fn prepare_remove_background(
 }
 
 fn birefnet_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
-    EntrypointMountPlan::single_slot_custom(
-        weights,
-        Arc::new(|_engine, store, slots, slot_configs, _resources| {
-            let ckpt = slots.primary_model_checkpoint().ok_or_else(|| {
-                ModelError::Weights("birefnet requires a bound `model` checkpoint".into())
-            })?;
-            let comp = ckpt
-                .header()
-                .components()
-                .iter()
-                .find(|c| looks_like_birefnet_component(c))
-                .or_else(|| ckpt.header().component(COMPONENT_NAME))
-                .ok_or_else(|| {
-                    ModelError::Weights(
-                        "birefnet checkpoint does not contain a BiRefNet model component".into(),
-                    )
-                })?;
-            let (cfg, key_prefix) = infer_birefnet_config_from_component(comp)?;
-            mount_birefnet_checkpoint(store, MODEL_SLOT, Arc::clone(ckpt), &comp.name, &key_prefix, &cfg)?;
-            let cfg_json = serde_json::to_value(&cfg)
-                .map_err(|e| ModelError::Weights(format!("serialize BiRefNetConfig: {e}")))?;
-            slot_configs.insert(MODEL_SLOT.to_owned(), cfg_json);
-            Ok(())
-        }),
-    )
+    EntrypointMountPlan {
+        default_slot: MODEL_SLOT.into(),
+        slots: vec![EntrypointSlotMount {
+            slot_name: MODEL_SLOT.into(),
+            weight_slot: MODEL_SLOT.into(),
+            fallback_weight_slots: vec!["primary".into(), "transformer".into()],
+            required: true,
+            kind: SlotMountKind::CheckpointComponent {
+                preferred_components: vec![MODEL_SLOT.into()],
+                expected_arch: Some(tensorfs::format::COZY_ARCH_BIREFNET),
+                allow_fallback_component: false,
+                align_dense_float_to: Some(BiRefNetConfig::dense_weight_dtype),
+                key_filter: Some(|k| !BiRefNetConfig::is_eval_unused_key(k)),
+                validate_config_json: None,
+                extract_slot_config: Some(slot_config_extractor(BiRefNetConfig::from_config)),
+            },
+        }],
+        declared_roles: vec![MODEL_SLOT.into()],
+        ..EntrypointMountPlan::default()
+    }
+    .with_warm_key_from_slots(weights)
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering BiRefNet's `#[entrypoint]`

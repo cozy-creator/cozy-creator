@@ -16,7 +16,7 @@ use tensorfs::format::{
     Body, Dtype as CozyDtype, Location, Metadata, Part, Tensor as CozyTensor, Value as CozyValue,
 };
 use tensorfs::store::Checkpoint;
-use tensorfs::{ExecLayout, GgmlQuant};
+use tensorfs::ExecLayout;
 
 use crate::author::gguf::{GgufMetadata, GgufMountOptions, parse_gguf_file};
 use crate::author::host_tensor::HostTensor;
@@ -1060,6 +1060,12 @@ impl CheckpointWeightStore {
     }
 
     pub fn mount(&self, mount: CheckpointMount) -> AuthorResult<&Self> {
+        if !mount.checkpoint.header().is_v2() {
+            return Err(AuthorError::InvalidOp {
+                op: "CheckpointWeightStore::mount".into(),
+                detail: tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+            });
+        }
         let comp =
             mount
                 .checkpoint
@@ -2190,18 +2196,7 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
 
 impl WeightByteSource for CheckpointWeightStore {
     fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
-        matches!(
-            encoding,
-            WeightEncoding::Int8
-                | WeightEncoding::Fp8
-                | WeightEncoding::NvFp4
-                | WeightEncoding::GgmlQ8_0
-                | WeightEncoding::GgmlQ5_0
-                | WeightEncoding::GgmlQ5_1
-                | WeightEncoding::GgmlQ4K
-                | WeightEncoding::GgmlQ5K
-                | WeightEncoding::GgmlQ6K
-        )
+        !encoding.is_dense()
     }
 
     fn adapters_for_ref(&self, weight: &WeightRef) -> Result<Option<WeightAdapters>, ExecError> {
@@ -2666,14 +2661,7 @@ fn build_checkpoint_entry(
             };
             let layout = ExecLayout::validate_canonical(t).map_err(|e| refuse(e.to_string()))?;
             if let ExecLayout::Ggml(quant) = layout {
-                let w_enc = match quant {
-                    GgmlQuant::Q8_0 => WeightEncoding::GgmlQ8_0,
-                    GgmlQuant::Q5_0 => WeightEncoding::GgmlQ5_0,
-                    GgmlQuant::Q5_1 => WeightEncoding::GgmlQ5_1,
-                    GgmlQuant::Q4K => WeightEncoding::GgmlQ4K,
-                    GgmlQuant::Q5K => WeightEncoding::GgmlQ5K,
-                    GgmlQuant::Q6K => WeightEncoding::GgmlQ6K,
-                };
+                let w_enc = WeightEncoding::from(quant);
                 let blocks = t
                     .part("blocks")
                     .ok_or_else(|| refuse(format!("{w_enc} missing required 'blocks' part")))?;
@@ -3650,8 +3638,9 @@ mod tests {
         // #5367 parity: accept int8.convrot, fp8.rowwise, nvfp4; refuse w4a8.convrot, svdq.nvfp4,
         // and unencoded plain F8_E4M3 / I8 tensors.
         use tensorfs::format::{
-            ALIGN, Body as TBody, Component, Encoding, GlobalScale, Header, Location, NibbleOrder,
-            Part, ScaleLayout, Tensor as TTensor,
+            ALIGN, Body as TBody, Component, ComponentV2, Encoding, GROUP_PINNED_SHARED,
+            GlobalScale, GroupKind, GroupMeta, Header, Location, NibbleOrder, Part, ScaleLayout,
+            Tensor as TTensor,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -3659,13 +3648,31 @@ mod tests {
         let raw_chunk = vec![0u8; 64 * 1024];
         let chunk_ref = store.put_bytes(&raw_chunk).unwrap();
         let mk_ck = |tensors: Vec<TTensor>| -> Arc<Checkpoint> {
+            let tensor_groups = vec![GROUP_PINNED_SHARED; tensors.len()];
             let comp = Component {
                 name: "model".into(),
                 tensors,
                 ..Default::default()
             };
-            let hdr =
-                Header::new(vec![chunk_ref.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let groups = BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: chunk_ref.length,
+                },
+            )]);
+            let hdr = Header::new_v2(
+                vec![chunk_ref.clone()],
+                None,
+                vec![ComponentV2 {
+                    component: comp,
+                    arch: "cozy.test.linear/1".into(),
+                    groups,
+                    tensor_groups,
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
             let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
             Arc::new(store.checkpoint(&href).unwrap())
         };
@@ -3742,7 +3749,7 @@ mod tests {
             body: TBody::Encoded {
                 encoding: Encoding::w4a8_convrot(256),
                 parts: vec![
-                    mk_part("weight", CozyDtype::U8, &[4, 128], 0),
+                    mk_part("weight", CozyDtype::I8, &[4, 128], 0),
                     mk_part("group_scale", CozyDtype::F8_E4M3, &[4, 16], ALIGN),
                     mk_part("scale", CozyDtype::F32, &[4], 2 * ALIGN),
                 ],
@@ -3794,6 +3801,33 @@ mod tests {
             }),
         }]);
         assert!(CheckpointWeightStore::from_checkpoint("model", plain_i8_ck, "model").is_err());
+
+        // 3. Refused loudly: legacy `cozytensors/1` checkpoint MUST fail with V2_REQUIRED_ERROR.
+        let v1_comp = Component {
+            name: "model".into(),
+            tensors: vec![TTensor {
+                key: "w.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![4, 256],
+                body: TBody::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 2048,
+                }),
+            }],
+            ..Default::default()
+        };
+        let v1_hdr =
+            Header::new(vec![chunk_ref.clone()], None, vec![v1_comp], Metadata::new()).unwrap();
+        let v1_href = store.put_bytes(&v1_hdr.to_cbor().unwrap()).unwrap();
+        let v1_ck = Arc::new(store.checkpoint(&v1_href).unwrap());
+        let v1_err = CheckpointWeightStore::from_checkpoint("model", v1_ck, "model")
+            .err()
+            .expect("legacy v1 checkpoint must be refused");
+        assert!(
+            v1_err.to_string().contains(tensorfs::format::V2_REQUIRED_ERROR),
+            "legacy v1 checkpoint must be refused with V2_REQUIRED_ERROR, got: {v1_err}"
+        );
     }
 
     #[test]
@@ -3996,6 +4030,9 @@ mod tests {
         }
         let lm_off = chunk.len() as u64;
         chunk.extend_from_slice(&lm_bytes);
+        while !chunk.len().is_multiple_of(tensorfs::format::SLAB_ALIGN as usize) {
+            chunk.push(0);
+        }
         let chunk_ref = tfs.put_bytes(&chunk).unwrap();
 
         let q_tensor = CozyTensor {
@@ -4041,7 +4078,25 @@ mod tests {
             tensors: vec![q_tensor, lm_tensor],
             ..Default::default()
         };
-        let hdr = Header::new(vec![chunk_ref], None, vec![comp], BTreeMap::new()).unwrap();
+        let groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: chunk_ref.length,
+            },
+        )]);
+        let hdr = Header::new_v2(
+            vec![chunk_ref],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: comp,
+                arch: tensorfs::format::COZY_ARCH_QWEN3_LM.into(),
+                groups,
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; 2],
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
         let hdr_ref = tfs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
         let ck = Arc::new(tfs.checkpoint(&hdr_ref).unwrap());
 
@@ -4083,9 +4138,13 @@ mod tests {
         let table: Vec<f32> = (0..4000).map(|v| v as f32).collect();
         let mut bytes = vec![0; 4096];
         bytes.extend(encode_f32_slice(&table, DType::F32).unwrap());
+        while !bytes.len().is_multiple_of(tensorfs::format::SLAB_ALIGN as usize) {
+            bytes.push(0);
+        }
         let dir = tempfile::tempdir().unwrap();
         let files = Store::shared(dir.path()).unwrap();
-        let chunks = bytes.chunks(8192).map(|chunk| files.put_bytes(chunk).unwrap()).collect();
+        let chunks: Vec<_> = bytes.chunks(8192).map(|chunk| files.put_bytes(chunk).unwrap()).collect();
+        let total_chunk_bytes: u64 = chunks.iter().map(|c| c.length).sum();
         let model = Component {
             name: "model".into(),
             class: ClassRef::new("test", "1", "Table"),
@@ -4097,7 +4156,25 @@ mod tests {
             }],
             ..Default::default()
         };
-        let header = Header::new(chunks, None, vec![model], Metadata::new()).unwrap();
+        let groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: total_chunk_bytes,
+            },
+        )]);
+        let header = Header::new_v2(
+            chunks,
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: model,
+                arch: "cozy.test.table/1".into(),
+                groups,
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
         let header = files.put_bytes(&header.to_cbor().unwrap()).unwrap();
         let store = CheckpointWeightStore::new();
         store.mount(CheckpointMount::new("llm", Arc::new(files.checkpoint(&header).unwrap()), "model")).unwrap();
@@ -4231,6 +4308,7 @@ mod tests {
 
     #[test]
     fn checkpoint_mount_accepts_tensorfs_ggml_q8_0_and_q4_k_with_hf_aliases() {
+        use tensorfs::GgmlQuant;
         use tensorfs::format::{
             ALIGN, Body as TBody, Component, Encoding, Header, Part, Tensor as TTensor,
         };
@@ -4289,7 +4367,25 @@ mod tests {
             ],
             ..Default::default()
         };
-        let hdr = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();
+        let groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: chunk_ref.length,
+            },
+        )]);
+        let hdr = Header::new_v2(
+            vec![chunk_ref],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: comp,
+                arch: tensorfs::format::COZY_ARCH_QWEN3_LM.into(),
+                groups,
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; 2],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
         let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
         let ck = Arc::new(store.checkpoint(&href).unwrap());
 

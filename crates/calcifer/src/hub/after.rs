@@ -189,6 +189,7 @@ async fn retire(
             agreed: None,
             stays: vec![],
             placed: false,
+            prompt: Default::default(),
             on: On::Machine(machine.to_owned()),
             hub: hub.clone(),
             kind: wire::Kind::Remove,
