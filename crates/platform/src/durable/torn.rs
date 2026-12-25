@@ -562,17 +562,31 @@ impl Log {
             )
     }
 
+    /// Whether the page at `at` is there whole, by the checksum that the page before it has.
+    fn holds(&self, at: usize, step: usize, mark: [u32; 2]) -> bool {
+        let first = at == HEADER;
+        let before = if first { 24 } else { at - step + 16 };
+        if self.is_torn(&(before..before + 8)) || self.is_torn(&(at..at + step)) {
+            return false;
+        }
+        let own = &self.bytes[at..at + step];
+        let header = sum(&self.bytes, self.words(before), &own[..8]);
+        self.word(at) != 0
+            && self.words(at + 8) == mark
+            && (first || self.word(at - step) != 0 && self.words(at - step + 8) == mark)
+            && sum(&self.bytes, header, &own[PAGE_HEADER..]) == self.words(at + 16)
+    }
+
     /// Whether only builds since cl-1631 wrote to this log, which report no save, and copy none into the database, before a flush of all
     /// took it to the disk: every save there that can be read ends `ENDS` times, and one does.
     fn is_ours(&self, step: usize) -> bool {
-        let mark = self.mark(step);
+        let Some(mark) = self.mark(step) else {
+            return false;
+        };
         // Whether the page before is there, how often it was if a save ends with it, and whether its first time was.
         let (mut before, mut times, mut known, mut ours) = (true, 0, true, false);
         for at in self.pages(step) {
-            let there = !self.is_torn(&(at..at + step))
-                && self.word(at) != 0
-                && Some(self.words(at + 8)) == mark;
-            if !there {
+            if !self.holds(at, step, mark) {
                 before = false;
                 continue;
             }
@@ -594,13 +608,13 @@ impl Log {
     /// How many saves may be missing behind the last whole one, which ends at `ends`, in a log that `is_ours`. None if the database has a part
     /// of them all the same (`has`), so a block went bad after it was flushed.
     fn lost(&self, ends: usize, step: usize, has: &impl Fn(u32, usize) -> bool) -> Option<u32> {
-        let (mark, begin) = (self.mark(step), ends.max(HEADER));
+        let (mark, begin) = (self.mark(step)?, ends.max(HEADER));
         let begins = !self.is_torn(&(0..HEADER));
         // Where the last of them may end, and the pages in the last row of those that are there.
         let (mut till, mut row, mut on) = (begin, vec![], false);
         for at in (begin..(self.bytes.len() + 1).saturating_sub(PAGE_HEADER)).step_by(step) {
             let torn = self.is_torn(&(at..at + PAGE_HEADER)) || at + step > self.bytes.len();
-            let there = !torn && self.word(at) != 0 && Some(self.words(at + 8)) == mark;
+            let there = !torn && self.word(at) != 0 && self.words(at + 8) == mark;
             let has = there && has(self.word(at), at + PAGE_HEADER);
             if has && begins {
                 return None;
@@ -608,13 +622,14 @@ impl Log {
             if torn || there && !has {
                 till = at + step;
             }
-            if there && !on {
+            let whole = there && self.holds(at, step, mark);
+            if whole && !on {
                 row.clear();
             }
-            if there {
+            if whole {
                 row.push((self.word(at), has, self.word(at + 4) != 0));
             }
-            on = there;
+            on = whole;
         }
         // Without its header the log may have had nothing yet but what was on its way, and what is there be the log before, all of which the
         // database has: it begins anew only then. A row to its end has the newest of each page.
