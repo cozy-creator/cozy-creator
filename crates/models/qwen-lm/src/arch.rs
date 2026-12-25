@@ -5,7 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-use cozy_model_catalog::shared::{QWEN3_5_LM, QWEN3_LM, QWEN3_VL_LM, QWEN4_LM};
 use serde_json::Value as Json;
 use strassen::author::{CheckpointWeightStore, GgufMetadata, GgufValue, WeightResolver};
 use strassen::prelude::Lm;
@@ -17,7 +16,10 @@ use strassen_model::native_llm::{
     extract_eos_token_ids, gguf_meta_to_common_hf_json, load_scoped_preprocessor_map,
     register_global_llm_archs, resolve_mtp_draft,
 };
-use tensorfs::format::Component as CozyComponent;
+use tensorfs::format::{
+    COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_LM, COZY_ARCH_QWEN3_VL_LM, COZY_ARCH_QWEN4_LM,
+    Component as CozyComponent,
+};
 use tensorfs::store::Checkpoint;
 
 use crate::qwen3::{self, Qwen3Config};
@@ -671,7 +673,7 @@ impl LlmArchSpec for Qwen3ArchSpec {
     }
 
     fn arch(&self) -> &'static str {
-        QWEN3_LM
+        COZY_ARCH_QWEN3_LM
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
@@ -753,7 +755,7 @@ impl LlmArchSpec for Qwen3VlArchSpec {
     }
 
     fn arch(&self) -> &'static str {
-        QWEN3_VL_LM
+        COZY_ARCH_QWEN3_VL_LM
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
@@ -830,7 +832,7 @@ impl LlmArchSpec for Qwen35ArchSpec {
     }
 
     fn arch(&self) -> &'static str {
-        QWEN3_5_LM
+        COZY_ARCH_QWEN3_5_LM
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
@@ -1044,7 +1046,7 @@ impl LlmArchSpec for Qwen4ArchSpec {
     }
 
     fn arch(&self) -> &'static str {
-        QWEN4_LM
+        COZY_ARCH_QWEN4_LM
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
