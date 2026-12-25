@@ -525,6 +525,8 @@ pub struct EditInput {
     pub plate: StagedMedia,
     #[cozy(choices("character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit"), default = "vfx_edit", extra_json = "{\"label\":\"Edit\",\"options\":{\"character_swap\":{\"description\":\"Replace the main guide subject with the character in a reference image while following the guide performance\",\"words\":\"Character swap\"},\"head_swap\":{\"description\":\"Experimental reference-image head replacement over an aligned source video\",\"words\":\"Head swap\"},\"motion_transfer\":{\"description\":\"The character in the reference performs the guide video's motion\",\"words\":\"Motion transfer\"},\"style_transfer\":{\"description\":\"Transfer a visual style from an image or text description onto a video\",\"words\":\"Style transfer\"},\"vfx_edit\":{\"description\":\"General prompt-directed VFX editing with an aligned source video\",\"words\":\"VFX edit\"}}}")]
     pub edit: String,
+    #[cozy(choices("original", "generate", "mute"), default = "original", extra_json = "{\"label\":\"Audio\",\"options\":{\"original\":{\"description\":\"Keep the source video's original soundtrack without generating new audio\",\"words\":\"Keep original\"},\"generate\":{\"description\":\"Synthesize new synchronized audio from the prompt\",\"words\":\"Generate new\"},\"mute\":{\"description\":\"Video only with no audio track\",\"words\":\"Mute\"}}}")]
+    pub audio: String,
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     #[cozy(range(5.0..=15.0), alias = "duration", extra_json = "{\"step\":1,\"unit\":\"s\"}", type_json = OPT_FLOAT_TYPE_JSON)]
@@ -587,9 +589,11 @@ pub struct GenerateInput {
     pub last_frame: Option<StagedMedia>,
     #[cozy(default = true)]
     pub turbo: bool,
+    #[cozy(choices("generate", "original", "mute"), default = "generate", extra_json = "{\"label\":\"Audio\",\"options\":{\"generate\":{\"description\":\"Synthesize synchronized audio from the prompt\",\"words\":\"Generate\"},\"original\":{\"description\":\"Keep the reference video's original soundtrack without generating new audio\",\"words\":\"Keep original\"},\"mute\":{\"description\":\"Video only with no audio track\",\"words\":\"Mute\"}}}")]
+    pub audio: String,
     #[cozy(choices("draft", "standard", "full"), default = "standard")]
     pub quality: String,
-    #[cozy(range(1..=100), advanced, type_json = OPT_INT_TYPE_JSON)]
+    #[cozy(range(1..=100), advanced, extra_json = "{\"visible_when\":\"!turbo\"}", type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
     #[cozy(choices(22, 39, 56), default = 22)]
     pub carried_frames: i64,
@@ -937,7 +941,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)
-        .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0)"), ("steps", "request.steps != null ? double(request.steps) : (request.turbo ? 8.0 : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
+        .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0)"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<Ref2vaSegmentInput>(OutputKind::Video)
         .with_slots(REF2VA_SEGMENT_SLOTS)

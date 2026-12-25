@@ -821,6 +821,7 @@ class MinimaxH3EditRequest(TypedDict, total=False):
 
     plate: MediaInput
     edit: Literal["character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit"]
+    audio: Literal["original", "generate", "mute"]
     prompt: PromptInput
     duration_s: float | None
     turbo: bool
@@ -864,6 +865,7 @@ class MinimaxH3GenerateRequest(TypedDict, total=False):
     first_frame: MediaInput | None
     last_frame: MediaInput | None
     turbo: bool
+    audio: Literal["generate", "original", "mute"]
     quality: Literal["draft", "standard", "full"]
     steps: int | None
     carried_frames: Literal[22, 39, 56]
