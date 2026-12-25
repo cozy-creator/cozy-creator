@@ -178,6 +178,8 @@ The output lane identifies a representation. A named recipe identifies the calle
 
 ### Character preparation
 
+The vision child uses constrained JSON for selecting source photos and locating the head. The package checks subject count, bounds and dimensions before cropping. Malformed replies report a failed analysis separately from an ambiguous photo.
+
 The Character workflow accepts original stills of one subject. It crops the head without upscaling, generates front and back views from the wide original and the crop, and draws neutral and smiling portraits independently from the best corresponding crops. The two inferred portraits occupy fixed panels. The description refers to the generated appearance. The only published assets are the two sheets. A new Look changes the body sheet while reusing the selected face sheet.
 
 ### Reusable results
