@@ -145,9 +145,6 @@ const FLUX3_KLEIN_RETIRED: &[RetiredFieldSpec] = &[RetiredFieldSpec {
 const FLUX3_KLEIN_SPEC: ModelSpec = ModelSpec {
     id: "flux.3-klein",
     aliases: &["_/flux-3-klein", "flux3-klein"],
-    release: "0.13.2",
-    revision: 3,
-    updated_at: "2026-12-18T12:00:00Z",
     title: "FLUX.3 Klein",
     summary: "Cozy text-to-image and reference editing with FLUX.3 Klein, distilled and base.",
     runtime: RuntimeKind::Strassen,
@@ -658,13 +655,11 @@ fn emits_canonical_cozy_package_1_manifest_json() {
     // Canonical cozy.package/1 format only — zero legacy cozy.package.interface/1 keys.
     assert_eq!(manifest["format"], PACKAGE_FORMAT);
     assert_eq!(manifest["package"], "_/flux.3-klein");
-    assert_eq!(manifest["release"], "0.13.2");
     assert_eq!(manifest["family"], "flux.3-klein");
 
     let allowed_top_level = [
         "format",
         "package",
-        "release",
         "cozy",
         "family",
         "module",

@@ -797,9 +797,7 @@ fn canonical_child_package(raw: &str) -> String {
 }
 
 /// Choose the child `Source` for an in-process `.wasm` `child_package_call`: prefer an active
-/// local installation, otherwise use `Source::Release` defaulting empty/unpinned releases of
-/// built-in packages to their embedded release string (avoiding cold-start `release_absent`
-/// when Hub returns `200 {"releases": []}`).
+/// local installation, otherwise use `Source::Release`. A built-in is this Cozy's own, whatever release is asked.
 fn child_package_call_source(
     matching_install: Option<Installation>,
     package: &str,
@@ -808,17 +806,13 @@ fn child_package_call_source(
     match matching_install {
         Some(inst) => Source::Installation(inst.alias),
         None => {
-            let requested_release = release.map(str::trim).filter(|rel| !rel.is_empty());
-            let (effective_package, effective_release) = match requested_release {
-                Some(rel) => (package.to_owned(), rel.to_owned()),
-                None => match api::builtins::find(package) {
-                    Some(builtin) => (builtin.package.to_owned(), builtin.release.to_owned()),
-                    None => (package.to_owned(), String::new()),
-                },
+            let (package, release) = match api::builtins::find(package) {
+                Some(builtin) => (builtin.package, api::RELEASE),
+                None => (package, release.map_or("", str::trim)),
             };
             Source::Release {
-                package: effective_package,
-                release: effective_release,
+                package: package.to_owned(),
+                release: release.to_owned(),
                 digest: String::new(),
                 card: String::new(),
             }
@@ -2458,7 +2452,8 @@ impl Runs {
         self.service.rewarm(&gpu)
     }
 
-    /// One kept member, with its plan as it was bound while the store still holds its weights.
+    /// One kept member, with its plan as it was bound while the store still holds its weights. That plan only loads ahead: a run
+    /// makes its own build's (`resolution_key`), and finds these weights loaded when both construct the same.
     fn restore_member(&self, gpu: &Pool, actor: &str, record: &str) -> Option<Arc<Member>> {
         let kept: KeptMember = serde_json::from_str(record).ok()?;
         let installed = self.service.engine.installation(actor, &kept.installation).ok()??;
@@ -2634,7 +2629,7 @@ impl Runs {
             Source::Installation(alias) => &installed.alias == alias,
             Source::Release { package, release, .. } => {
                 &installed.package == package
-                    && (release.is_empty() || &installed.release == release)
+                    && (release.is_empty() || &installed.release == release || api::builtins::is_builtin(package))
                     && (package.starts_with("local/") || installed.hub.is_empty() || installed.hub == origin)
             }
             Source::Models => false,
@@ -3040,6 +3035,7 @@ impl Runs {
                 list.into_iter().find(|inst| {
                     inst.package == package
                         && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
+                        && !self.is_builtin(inst)
                 })
             });
         let source = child_package_call_source(matching_install, package, release);
@@ -3364,14 +3360,9 @@ impl Runs {
                 )
             })?;
             public_root(entry)?;
-            let effective_release = if compiled_caller.is_some() {
-                builtin.release.to_owned()
-            } else {
-                pinned_release.unwrap_or_else(|| builtin.release.to_owned())
-            };
             let src = Source::Release {
                 package: builtin.package.to_owned(),
-                release: effective_release,
+                release: api::RELEASE.to_owned(),
                 digest: pinned_digest.unwrap_or_default(),
                 card: String::new(),
             };
@@ -3483,6 +3474,12 @@ impl Runs {
         Ok(spec)
     }
 
+    /// Whether `installed` is a built-in's. It may be from before an update: preparing the built-in's release finds it, or
+    /// brings it up to date.
+    fn is_builtin(&self, installed: &Installation) -> bool {
+        self.service.catalog.record(&installed.generation).is_ok_and(|held| held.builtin())
+    }
+
     /// Resolve an actor-owned installed package matching `requested_pkg` and optional
     /// `pinned_release`, verifying the target `entrypoint` exists and is public (`!internal`).
     fn resolve_actor_installed_callee(
@@ -3512,6 +3509,9 @@ impl Runs {
                 if inst.release != rel {
                     continue;
                 }
+            }
+            if self.is_builtin(&inst) {
+                continue;
             }
             let Ok(iface) = serde_json::from_slice::<Value>(&inst.interface) else {
                 continue;
@@ -5151,7 +5151,7 @@ mod model_need_tests {
                 "calls": [
                     { "package": "acme/child-filter", "function": "apply" },
                     { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "digest": format!("sha256:{}", "b".repeat(64)), "schema_hash": "aabbccddeeff0011" },
-                    { "package": "_/flux.3-klein", "function": "generate" }
+                    { "package": "_/flux.3-klein", "function": "image", "release": "0.13.2" }
                 ]
             },
             {
@@ -5318,6 +5318,19 @@ mod model_need_tests {
             "pinned calls[].schema_hash must propagate into Spec.expected_schema_hash (P1-2)"
         );
 
+        // A built-in is the machine's own: neither the number pinned nor what an earlier Cozy installed matters (cl-1546).
+        let gen_klein = "4".repeat(32);
+        let native = crate::native_executor::NativeExecutor::Strassen(std::env::current_exe().unwrap());
+        let earlier = api::builtins::find("_/flux.3-klein").unwrap().interface_value();
+        crate::published::publish_native_generation(&gens_dir, &gen_klein, "_/flux.3-klein", "0.13.2", &earlier, "", &native).unwrap();
+        service.engine.bind_installation(Installation {
+            actor: "alice".into(), alias: "inst-klein".into(), generation: gen_klein, package: "_/flux.3-klein".into(),
+            release: "0.13.2".into(), interface: serde_json::to_vec(&earlier).unwrap(), ..Default::default()
+        }).unwrap();
+        let klein = ChildTarget { package: "_/flux.3-klein".into(), ..Default::default() };
+        let spec = runs.child_spec("alice", &root_a.id, &klein, "image", json!({}), vec![], "d-klein", &[]).expect("Cozy's own has it");
+        assert!(matches!(spec.source, Source::Release { ref package, .. } if package == "_/flux.3-klein"));
+
         // Verify post-fetch `verify_resolved_schema_hash` enforces exact pinned hash match (`P1-2`).
         let fetched_fn = &child_iface["functions"][0];
         let real_hash = api::interface::function_schema_hash("acme/child-filter", fetched_fn).unwrap();
@@ -5441,10 +5454,7 @@ mod model_need_tests {
             .expect("depth > MAX_CHILD_DEPTH must be rejected loudly");
         assert_eq!(depth_err.code, "child_depth_exceeded");
 
-        // 6. Unpinned built-in child calls default `Source::Release.release` to the built-in's
-        //    embedded release string (both `child_spec` and `child_package_call_source`), avoiding
-        //    cold-start `release_absent` when Hub returns `200 {"releases": []}`.
-        let expected_klein_rel = api::builtins::find("_/flux.3-klein").unwrap().release;
+        // 6. A built-in child is this Cozy's own release (both `child_spec` and `child_package_call_source`), so the Hub isn't asked.
         let klein_spec = runs
             .child_spec(
                 "alice",
@@ -5460,7 +5470,7 @@ mod model_need_tests {
         match klein_spec.source {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, expected_klein_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected Source::Release for unpinned _/flux.3-klein child"),
         }
@@ -5468,23 +5478,23 @@ mod model_need_tests {
         match child_package_call_source(None, "_/flux.3-klein", None) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, expected_klein_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected Source::Release for unpinned built-in child_package_call"),
         }
         match child_package_call_source(None, "flux.3-klein", Some("  ")) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, expected_klein_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected blank release on built-in alias to default to embedded release"),
         }
         match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9")) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, "9.9.9");
+                assert_eq!(release, api::RELEASE);
             }
-            _ => panic!("explicit pinned release must be preserved"),
+            _ => panic!("a built-in is this Cozy's own, whatever release is asked"),
         }
         match child_package_call_source(None, "acme/custom-pkg", None) {
             Source::Release { package, release, .. } => {
@@ -5505,13 +5515,12 @@ mod model_need_tests {
             _ => panic!("local installation must win over Source::Release"),
         }
 
-        // 7. Native weightless built-in `_/prompt-enhancer/enhance` -> `_/qwen3.5/ask` defaults
-        //    `Source::Release.release` to the built-in's embedded release string (`cl-1496`,
+        // 7. Native weightless built-in `_/prompt-enhancer/enhance` calls this Cozy's own `_/qwen3.5/ask` (`cl-1496`,
         //    `cl-1479`) and refuses undeclared built-ins.
         let pe = api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin");
         let pe_iface = pe.interface_value();
         let gen_pe = "4".repeat(32);
-        write_wasm_gen(&gen_pe, "_/prompt-enhancer", pe.release, &pe_iface);
+        write_wasm_gen(&gen_pe, "_/prompt-enhancer", api::RELEASE, &pe_iface);
         service
             .engine
             .bind_installation(Installation {
@@ -5519,7 +5528,7 @@ mod model_need_tests {
                 alias: "inst-pe".into(),
                 generation: gen_pe.clone(),
                 package: "_/prompt-enhancer".into(),
-                release: pe.release.into(),
+                release: api::RELEASE.into(),
                 interface: serde_json::to_vec(&pe_iface).unwrap(),
                 ..Default::default()
             })
@@ -5576,11 +5585,10 @@ mod model_need_tests {
                 &[],
             )
             .expect("unpinned _/prompt-enhancer/enhance -> _/qwen3.5/ask must resolve cleanly");
-        let expected_q35_rel = api::builtins::find("_/qwen3.5").unwrap().release;
         match q35_spec.source {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/qwen3.5");
-                assert_eq!(release, expected_q35_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected Source::Release for _/qwen3.5 child"),
         }

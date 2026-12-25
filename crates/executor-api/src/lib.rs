@@ -780,7 +780,7 @@ pub struct View {
 }
 
 /// One model's construction: where its weights are and how to fill them. A weightless binding
-/// names only its release.
+/// names only its package.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Binding {
@@ -799,7 +799,6 @@ pub struct Binding {
     /// guessed from store refs (`tfs-313` / TV-2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
-    pub release: String,
     pub package: String,
     pub model: String,
     /// `snapshot` as a view, when it is one: set only on the Load sent, never planned.

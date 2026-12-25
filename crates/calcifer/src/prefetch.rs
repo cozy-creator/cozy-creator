@@ -997,7 +997,7 @@ pub(crate) fn default_qwen4_prepare_item() -> Option<v1::Predicted> {
             kind: v1::RunKind::Call,
             source: Some(v1::Source::Release(v1::Release {
                 package: builtin.package.to_owned(),
-                release: builtin.release.to_owned(),
+                release: api::RELEASE.to_owned(),
                 ..Default::default()
             })),
             entrypoint: "ask".to_owned(),
@@ -1617,7 +1617,7 @@ mod demand_tests {
         match item.spec.source.as_ref() {
             Some(v1::Source::Release(rel)) => {
                 assert_eq!(rel.package, builtin.package);
-                assert_eq!(rel.release, builtin.release);
+                assert_eq!(rel.release, api::RELEASE);
             }
             other => panic!("expected release source, got {other:?}"),
         }
