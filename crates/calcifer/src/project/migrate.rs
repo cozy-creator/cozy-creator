@@ -2,6 +2,7 @@
 //! - Renames `instructions` -> `prompt` (preserving exact text & references/mentions).
 //! - Composes legacy MiniMax-H3 `summary`/`beats`/`soundscape`/`music` into canonical single-field
 //!   `prompt` + clamped `duration_s` (`5..=15`, emitting a clear overflow warning when > 15s).
+//! - Renames `strength` -> `denoise` on models that left the catalog, before their boxes go to another one.
 //! - Removes retired keys so migrated boxes render cleanly and subsequent PATCHes never fail
 //!   `option_retired`, while keeping loud refusals for all new writes.
 use api::error::Error;
@@ -19,6 +20,12 @@ pub(super) mod request_vocab;
 pub(super) const MIGRATION_EDIT_TAG: &str = "migration:prompt_v1";
 
 const INSTRUCTIONS: &str = "instructions";
+const STRENGTH: &str = "strength";
+const DENOISE: &str = "denoise";
+/// Functions of removed models that re-noised a picture by `strength`, `denoise` since. `request_vocab` reads only the
+/// catalog, so a project may be stamped current with the old word in it.
+const DENOISED_BY_STRENGTH: [(&str, &str); 5] =
+    [("_/anima", "generate"), ("_/anima", "image"), ("_/moss-image", "image_to_image"), ("_/sdxl", "generate"), ("_/sdxl", "image")];
 const LEGACY_H3_FIELDS: [&str; 4] = ["summary", "beats", "soundscape", "music"];
 const H3_MIN_DURATION_S: i64 = 5;
 const H3_MAX_DURATION_S: i64 = 15;
@@ -90,7 +97,18 @@ pub(super) fn has_legacy_fields(written: &Written) -> bool {
         let tool = box_tool(b);
         (LEGACY_H3_FIELDS.iter().any(|f| b.get(f).is_some()) && is_migratable_for_h3(tool))
             || (b.get(INSTRUCTIONS).is_some() && is_migratable_for_instructions(tool))
+            || denoised_by_strength(b)
     })
+}
+
+fn denoised_by_strength(boxed: &Boxed) -> bool {
+    let tool = box_tool(boxed);
+    boxed.get(STRENGTH).is_some()
+        && boxed.get(DENOISE).is_none()
+        && api::builtins::removed(tool).is_some_and(|model| {
+            let function = api::target::Published::parse(api::calcifer::node::plain(tool)).ok().and_then(|named| named.function);
+            DENOISED_BY_STRENGTH.iter().any(|&(package, name)| package == model.package && Some(name) == function.as_deref())
+        })
 }
 
 fn is_local_or_internal(tool: &str) -> bool {
@@ -117,6 +135,7 @@ fn is_migratable_for_instructions(tool: &str) -> bool {
     t.is_empty()
         || api::calcifer::tool::is_auto(t)
         || api::builtins::retired_field_reason(t, INSTRUCTIONS).is_some()
+        || api::builtins::removed(t).is_some()
 }
 
 fn box_tool(boxed: &Boxed) -> &str {
@@ -243,6 +262,11 @@ pub(super) fn migrate_written(before: &Written) -> MigrationOutcome {
     let (mut migrated_names, mut warnings) = (Vec::new(), Vec::new());
     for boxed in &mut after.boxes {
         let tool = box_tool(boxed).to_owned();
+        let denoised = denoised_by_strength(boxed);
+        if denoised && let Some(value) = boxed.get(STRENGTH).cloned() {
+            boxed.set(DENOISE, value);
+            boxed.set(STRENGTH, Value::Null);
+        }
         if LEGACY_H3_FIELDS.iter().any(|f| boxed.get(f).is_some()) && is_migratable_for_h3(&tool) {
             migrate_h3_box(boxed, &mut warnings);
             migrated_names.push(boxed.name.clone());
@@ -270,6 +294,8 @@ pub(super) fn migrate_written(before: &Written) -> MigrationOutcome {
                 boxed.set(PROMPT, val);
             }
             boxed.set(INSTRUCTIONS, Value::Null);
+            migrated_names.push(boxed.name.clone());
+        } else if denoised {
             migrated_names.push(boxed.name.clone());
         }
     }

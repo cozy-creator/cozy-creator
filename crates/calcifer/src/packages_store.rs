@@ -388,6 +388,10 @@ impl PackagesStore {
                 ),
             ));
         }
+        if let Some(model) = builtins::removed(&package) {
+            return Err(Error::conflict("package_name_taken", format!("{} is the name of {}, a model Cozy had built in.", shown(&package), model.title))
+                .remedy("Install it under another name."));
+        }
 
         let version = normalize_version(&input.version)?;
         let sha256 = validate_wasm_bytes(&input.wasm_bytes, input.expected_sha256.as_deref())?;
@@ -1453,21 +1457,22 @@ mod tests {
         assert_eq!(err.kind, Kind::Conflict);
         assert_eq!(err.code, "builtin_package_cannot_uninstall");
 
-        let err = store
-            .install(InstallInput {
-                package: "_/flux.3-klein".into(),
-                version: "1.0.0".into(),
-                summary: "Spoof".into(),
-                wasm_bytes: sample_wasm(),
-                expected_sha256: None,
-                interface_doc: sample_interface(),
-                wit_version: None,
-                signature: None,
-                origin: None,
-            })
-            .unwrap_err();
-        assert_eq!(err.kind, Kind::Conflict);
-        assert_eq!(err.code, "builtin_package_cannot_overwrite");
+        for (package, code) in [("_/flux.3-klein", "builtin_package_cannot_overwrite"), ("sdxl", "package_name_taken")] {
+            let err = store
+                .install(InstallInput {
+                    package: package.into(),
+                    version: "1.0.0".into(),
+                    summary: "Spoof".into(),
+                    wasm_bytes: sample_wasm(),
+                    expected_sha256: None,
+                    interface_doc: sample_interface(),
+                    wit_version: None,
+                    signature: None,
+                    origin: None,
+                })
+                .unwrap_err();
+            assert_eq!((err.kind, err.code.as_str()), (Kind::Conflict, code));
+        }
     }
 
     #[test]
