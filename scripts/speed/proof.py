@@ -13,7 +13,7 @@ with sync_playwright() as pw:
     HOLDUP = {"on": False, "fail": False}
     def files(route):
         if route.request.method != "PUT" or not (HOLDUP["on"] or HOLDUP["fail"]): return route.continue_()
-        if HOLDUP["fail"]: return route.fulfill(status=507, content_type="application/json", body=json.dumps(dict(error=dict(kind="unavailable", code="disk_full", message="The disk is full"))))
+        if HOLDUP["fail"]: return route.fulfill(status=507, content_type="application/json", body=json.dumps(dict(error=dict(kind="capacity", code="disk_full", message="The disk is full"))))
         HELD.append(route)
     HELD = []; g.p.route("**/v1/files/**", files)
     def let_go():
@@ -71,7 +71,7 @@ with sync_playwright() as pw:
     def while_going():
         """A big file on its way: everything else goes on."""
         HOLDUP["on"] = True; at = g.spot(); g.drop(at, fresh("long.mp4", "g")); g.wait(1500); g.shot(f"{kind}-5-video"); g.p.keyboard.press("Enter"); g.wait(400); n = len(g.reqs)
-        dbl("draft_1"); box = g.p.locator(".focus-viewport [contenteditable=true], .focus-viewport textarea").first; box.click(); g.p.keyboard.press("Control+End"); g.p.keyboard.type(" at dusk"); g.wait(900); esc()
+        dbl("draft_1"); box = g.p.locator(".focus-viewport .focus-body [contenteditable]:not([contenteditable=false]), .focus-viewport .focus-body textarea").first; box.click(); g.p.keyboard.press("Control+End"); g.p.keyboard.type(" at dusk"); g.wait(900); esc()
         at = g.at("note"); g.p.mouse.move(at["x"], at["y"]); g.p.mouse.down(); g.p.mouse.move(at["x"] + 40, at["y"] + 160, steps=8); g.p.mouse.up(); g.wait(900); g.p.mouse.click(*[g.at("draft_2")[k] for k in ("x", "y")]); g.wait(300); g.p.keyboard.press("Delete"); g.wait(1200); check("a deleted card goes", "draft_2" not in ns()); g.p.keyboard.press("Control+z"); g.wait(1500); check("Undo brings it back, not the video away", "draft_2" in ns() and any("long" in x for x in ns()), ns())
         w = writes(n); print("sent meanwhile", [x[:2] for x in w]); check("the words, the move, the delete and the undo were all sent meanwhile", "at dusk" in json.dumps(asset("draft_1")["fields"]) and asset("draft_2") is not None and any("undo" in x[1] for x in w)); check("and the video wasn't", not any("imports" in x[1] for x in w))
         small = len(g.reqs); g.shot(f"{kind}-5-meanwhile"); check("the page says something is being saved", "Saving" in text(), [l for l in text().splitlines() if "Sav" in l][:3]); let_go(); g.wait(25000); v = next((a for a in server()["assets"] if "long" in a["name"]), None); check("then the video lands", bool(v and v.get("sha256")), v and v["name"]); g.shot(f"{kind}-5-landed")
@@ -85,14 +85,14 @@ with sync_playwright() as pw:
     def reloaded():
         HOLDUP["on"] = True; before = ns(); g.drop(g.spot(), fresh("drop4k.jpg", "j")); g.wait(800); g.p.keyboard.press("Enter"); g.wait(300); at = g.at("draft_1"); g.p.mouse.click(at["x"], at["y"]); g.p.keyboard.press("Delete"); g.wait(1500); g.p.reload(); HELD.clear(); HOLDUP["on"] = False; g.ready(); g.wait(2500); check("a reload meanwhile leaves no card without its file, and keeps what was done since", sorted(ns()) == sorted(x for x in before if x != "draft_1"), set(ns()) ^ set(before)); g.shot(f"{kind}-7-reloaded")
     def restarted():
-        g.drop(g.spot(), fresh("long.mp4", "k")); g.wait(700); g.p.keyboard.press("Enter"); g.wait(1500); subprocess.run(["pkill", "-9", "-f", str(W/"cozy")]); g.wait(1500); print("opened", h.cozy("open", "--port", "18818", "--no-open", "--json", cwd=proj).stdout[-200:])
+        g.drop(g.spot(), fresh("long.mp4", "k")); g.wait(700); g.p.keyboard.press("Enter"); g.wait(1500); subprocess.run(["pkill", "-9", "-f", str(W/"cozy")]); g.wait(1500); print("opened", h.cozy("open", "--port", "18818", "--json", cwd=proj).stdout[-200:])
         g.wait(40000); g.shot(f"{kind}-8-restarted"); say("page says", text()[:300].replace("\n", " | ")); lands = [x for x in ns() if "long" in x]; a = server().get("assets", []); check("Calcifer killed and started again meanwhile: the file gets there", sum("long" in x["name"] for x in a) >= 2, lands, [x["name"] for x in a if "long" in x["name"]])
     def pasted():
         g.ctx.grant_permissions(["clipboard-read", "clipboard-write"]); before = ns(); g.js("async (b) => { const bytes = Uint8Array.from(atob(b), (c) => c.charCodeAt(0)); await navigator.clipboard.write([new ClipboardItem({ 'image/png': new Blob([bytes], { type: 'image/png' }) })]) }", base64.b64encode((d/"drop1k.png").read_bytes()).decode()); g.p.mouse.click(*g.spot().values()); g.p.keyboard.press("Control+v"); g.wait(3500); new = set(ns()) - set(before); check("a pasted picture is a card", len(new) == 1, new); g.shot(f"{kind}-9-pasted"); g.p.keyboard.press("Control+z"); g.wait(2500); check("and Undo takes it away", sorted(ns()) == sorted(before), set(ns()) ^ set(before))
     def remembered():
-        dbl("vid"); g.wait(2500); before = ns(); g.p.keyboard.press("b"); g.wait(4500); new = set(ns()) - set(before); g.shot(f"{kind}-9-remembered"); check("a remembered view is a card, and says so", len(new) == 1 and "Remembered" in text(), new)
+        dbl("vid"); g.wait(2500); before = ns(); print("video", g.js("() => [...document.querySelectorAll('.focus-viewport video')].map((v) => [v.readyState, v.seeking, v.videoWidth, v.currentTime, v.networkState, v.paused])")); g.p.locator("button[aria-label=Play]").first.click(); g.wait(700); g.p.locator("button[aria-label=Pause]").first.click(); g.wait(600); print("video", g.js("() => [...document.querySelectorAll('.focus-viewport video')].map((v) => [v.readyState, v.seeking, v.videoWidth, v.currentTime, v.networkState, v.paused])")); g.p.keyboard.press("b"); g.wait(4500); new = set(ns()) - set(before); g.shot(f"{kind}-9-remembered"); check("a remembered view is a card, and says so", len(new) == 1 and "Remembered" in text(), new)
     def on_timeline():
-        g.p.mouse.click(*g.spot().values()); before = ns(); g.p.get_by_text("Edit", exact=True).first.click(); g.wait(2500); g.shot(f"{kind}-9-edit"); new = set(ns()) - set(before)
+        g.p.mouse.click(*g.spot().values()); before = ns(); g.p.get_by_text("Video Timeline", exact=True).first.click(); g.wait(2500); g.shot(f"{kind}-9-edit"); new = set(ns()) - set(before)
         if not new: return check("an Edit card was made", False, text()[:300])
         name = new.pop(); dbl(name) if not g.js("() => !!document.querySelector('.focus-viewport')") else None; box = g.p.locator(".timeline, .tl, [class*=tl-track]").first.bounding_box(); print("timeline", box); g.drop(dict(x=box["x"] + box["width"] / 2, y=box["y"] + box["height"] / 2), fresh("clip_3.mp4", "l"), fresh("clip_4.mp4", "l")); g.wait(1500); g.shot(f"{kind}-9-timeline"); g.wait(4000); t = json.dumps(asset(name).get("timeline")); check("two videos dropped on a timeline are its clips, in order", t.count('"clip": ') == 2 and t.index("clip_3") < t.index("clip_4"), t[:400])
     def first_file():

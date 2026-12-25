@@ -100,7 +100,7 @@ class Page:
         else: s.b = pw.chromium.launch(channel="chrome", args=args); s.ctx = s.b.new_context(viewport=dict(width=w, height=height))
         s.p = s.ctx.new_page(); s.p.add_init_script(INIT)
         if webgl: s.p.add_init_script(WEBGL)
-        s.p.on("console", lambda m: m.type == "error" and s.bad.append(m.text[:300])); s.p.on("pageerror", lambda e: s.bad.append(str(e)[:300]))
+        s.p.on("console", lambda m: m.type == "error" and s.bad.append(m.text[:300])); s.p.on("pageerror", lambda e: (s.bad.append(str(e)[:300]), len(s.bad) < 4 and print("pageerror", str(getattr(e, "stack", e))[:700], flush=True)))
         s.cdp = s.ctx.new_cdp_session(s.p); s.cdp.send("Network.enable"); s.cdp.send("Performance.enable")
         s.live = {}
         def sent(e): s.live[e["requestId"]] = r = dict(m=e["request"]["method"], u=e["request"]["url"].split("/", 3)[-1], at=e["wallTime"]*1000, ts=e["timestamp"], type=e.get("type"), body=(e["request"].get("postData") or "")[:200]); s.reqs.append(r)
