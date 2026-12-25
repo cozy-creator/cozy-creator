@@ -18,6 +18,9 @@ use crate::types::{CallSpec, MediaInput, MediaOr, ModelRequest, PromptInput};
 /// Every canonical `package/function` target string across all built-in models (sorted).
 pub const ALL_TARGETS: &[&str] = &[
     "birefnet/remove_background",
+    "character/crop",
+    "character/look",
+    "character/prepare",
     "flux.3-klein/generate",
     "flux.3-klein/generate_turbo",
     "flux.3-klein/image",
@@ -65,6 +68,13 @@ pub mod targets {
     pub mod birefnet {
         pub const PACKAGE: &str = "birefnet";
         pub const REMOVE_BACKGROUND: &str = "birefnet/remove_background";
+    }
+    /// Canonical endpoint targets for `_/character`.
+    pub mod character {
+        pub const PACKAGE: &str = "character";
+        pub const CROP: &str = "character/crop";
+        pub const LOOK: &str = "character/look";
+        pub const PREPARE: &str = "character/prepare";
     }
     /// Canonical endpoint targets for `_/flux.3-klein`.
     pub mod flux_3_klein {
@@ -163,6 +173,46 @@ pub struct BirefnetRemoveBackgroundRequest {
 
 impl ModelRequest for BirefnetRemoveBackgroundRequest {
     const TARGET: &'static str = "birefnet/remove_background";
+}
+
+/// Request payload for `character/crop` [internal]: Extract a rectangle from the original image as an image artifact.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterCropRequest {
+    pub image: MediaInput,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+impl ModelRequest for CharacterCropRequest {
+    const TARGET: &'static str = "character/crop";
+}
+
+/// Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterLookRequest {
+    pub body: MediaInput,
+    pub face: MediaInput,
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
+
+impl ModelRequest for CharacterLookRequest {
+    const TARGET: &'static str = "character/look";
+}
+
+/// Request payload for `character/prepare`: Build a turnaround, expression sheet and description from photos of one person.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterPrepareRequest {
+    pub images: Vec<MediaInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
+
+impl ModelRequest for CharacterPrepareRequest {
+    const TARGET: &'static str = "character/prepare";
 }
 
 /// Structured field payload for `Flux3KleinGenerateRegionsItem`.
@@ -675,7 +725,7 @@ impl ModelRequest for MinimaxH3ImageQuantizeRequest {
     const TARGET: &'static str = "minimax-h3-image/quantize";
 }
 
-/// Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.
+/// Request payload for `orbit/orbit`: Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrbitOrbitRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1602,6 +1652,11 @@ impl<'a> CozyModels<'a> {
         BirefnetModels { ctx: self.ctx }
     }
 
+    /// Typed entrypoints for `_/character`.
+    pub fn character(&self) -> CharacterModels<'a> {
+        CharacterModels { ctx: self.ctx }
+    }
+
     /// Typed entrypoints for `_/flux.3-klein`.
     pub fn flux_3_klein(&self) -> Flux3KleinModels<'a> {
         Flux3KleinModels { ctx: self.ctx }
@@ -1672,6 +1727,42 @@ impl<'a> BirefnetModels<'a> {
 
     /// Build a [`CallSpec`] for `birefnet/remove_background` (for `CozyCtx::join_all` or memoized calls).
     pub fn remove_background_spec(&self, req: &BirefnetRemoveBackgroundRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/character`.
+#[derive(Clone, Copy)]
+pub struct CharacterModels<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> CharacterModels<'a> {
+    /// Invoke `character/crop`.
+    pub async fn crop(&self, req: CharacterCropRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/crop` (for `CozyCtx::join_all` or memoized calls).
+    pub fn crop_spec(&self, req: &CharacterCropRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `character/look`.
+    pub async fn look(&self, req: CharacterLookRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/look` (for `CozyCtx::join_all` or memoized calls).
+    pub fn look_spec(&self, req: &CharacterLookRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `character/prepare`.
+    pub async fn prepare(&self, req: CharacterPrepareRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/prepare` (for `CozyCtx::join_all` or memoized calls).
+    pub fn prepare_spec(&self, req: &CharacterPrepareRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

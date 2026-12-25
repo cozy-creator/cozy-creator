@@ -51,6 +51,9 @@ export interface ModelSpecMeta {
 /** Exact canonical `package/function` target union for all built-in Cozy models. */
 export type ModelTarget =
   | "birefnet/remove_background"
+  | "character/crop"
+  | "character/look"
+  | "character/prepare"
   | "flux.3-klein/generate"
   | "flux.3-klein/generate_turbo"
   | "flux.3-klein/image"
@@ -96,6 +99,11 @@ export type ModelTarget =
 export const MODEL_TARGETS = {
   birefnet: {
     remove_background: "birefnet/remove_background",
+  },
+  character: {
+    crop: "character/crop",
+    look: "character/look",
+    prepare: "character/prepare",
   },
   flux_3_klein: {
     generate: "flux.3-klein/generate",
@@ -170,6 +178,39 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     summary: "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.",
     runtime: "strassen",
     output: "image",
+    internal: false,
+    aliases: [],
+  },
+  "character/crop": {
+    target: "character/crop",
+    package: "character",
+    function: "crop",
+    title: "Character",
+    summary: "Extract a rectangle from the original image as an image artifact.",
+    runtime: "strassen",
+    output: "image",
+    internal: true,
+    aliases: [],
+  },
+  "character/look": {
+    target: "character/look",
+    package: "character",
+    function: "look",
+    title: "Character",
+    summary: "Edit an approved character sheet to give the same person a new outfit.",
+    runtime: "strassen",
+    output: "image",
+    internal: false,
+    aliases: [],
+  },
+  "character/prepare": {
+    target: "character/prepare",
+    package: "character",
+    function: "prepare",
+    title: "Character",
+    summary: "Build a turnaround, expression sheet and description from photos of one person.",
+    runtime: "strassen",
+    output: "multi",
     internal: false,
     aliases: [],
   },
@@ -343,7 +384,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "orbit",
     function: "orbit",
     title: "Orbit",
-    summary: "The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.",
+    summary: "Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -611,6 +652,29 @@ export interface BirefnetRemoveBackgroundRequest {
   output_format?: "webp" | "png";
 }
 
+/** Request payload for `character/crop` [internal]: Extract a rectangle from the original image as an image artifact. */
+export interface CharacterCropRequest {
+  image: ModelMediaInput;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit. */
+export interface CharacterLookRequest {
+  body: ModelMediaInput;
+  face: ModelMediaInput;
+  instruction: string;
+  seed?: number | null;
+}
+
+/** Request payload for `character/prepare`: Build a turnaround, expression sheet and description from photos of one person. */
+export interface CharacterPrepareRequest {
+  images: ModelMediaInput[];
+  seed?: number | null;
+}
+
 /** Request payload for `flux.3-klein/generate`: Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures. */
 export interface Flux3KleinGenerateRequest {
   prompt?: ModelPromptInput;
@@ -800,7 +864,7 @@ export interface MinimaxH3ImageQuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions. */
+/** Request payload for `orbit/orbit`: Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began. */
 export interface OrbitOrbitRequest {
   prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
@@ -1152,6 +1216,9 @@ export interface Seedvr2UpscaleImageRequest {
 /** Mapping from canonical `ModelTarget` to its typed request interface. */
 export interface ModelRequestMap {
   "birefnet/remove_background": BirefnetRemoveBackgroundRequest;
+  "character/crop": CharacterCropRequest;
+  "character/look": CharacterLookRequest;
+  "character/prepare": CharacterPrepareRequest;
   "flux.3-klein/generate": Flux3KleinGenerateRequest;
   "flux.3-klein/generate_turbo": Flux3KleinGenerateTurboRequest;
   "flux.3-klein/image": Flux3KleinImageRequest;
@@ -1235,6 +1302,11 @@ export interface CozyModels {
   readonly birefnet: {
     readonly remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly character: {
+    readonly crop: <TJson = JsonValue>(input: CharacterCropRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly look: <TJson = JsonValue>(input: CharacterLookRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly prepare: <TJson = JsonValue>(input: CharacterPrepareRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly flux_3_klein: {
     readonly generate: <TJson = JsonValue>(input?: Flux3KleinGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly generate_turbo: <TJson = JsonValue>(input?: Flux3KleinGenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1303,6 +1375,11 @@ export function createModels(client: CozyClient): CozyModels {
   return {
     birefnet: {
       remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => client.run<TJson>("birefnet/remove_background", { ...options, input: toRawInput(input) }),
+    },
+    character: {
+      crop: <TJson = JsonValue>(input: CharacterCropRequest, options?: ModelCallOptions) => client.run<TJson>("character/crop", { ...options, input: toRawInput(input) }),
+      look: <TJson = JsonValue>(input: CharacterLookRequest, options?: ModelCallOptions) => client.run<TJson>("character/look", { ...options, input: toRawInput(input) }),
+      prepare: <TJson = JsonValue>(input: CharacterPrepareRequest, options?: ModelCallOptions) => client.run<TJson>("character/prepare", { ...options, input: toRawInput(input) }),
     },
     flux_3_klein: {
       generate: <TJson = JsonValue>(input?: Flux3KleinGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/generate", { ...options, input: toRawInput(input) }),
