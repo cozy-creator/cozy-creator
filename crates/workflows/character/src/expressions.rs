@@ -36,7 +36,12 @@ pub(super) async fn sheet(
             pixels[start..start + data.len()].copy_from_slice(data);
         }
     }
-    let sheet = req.register_image_rgba8((2 * SIDE) as u32, SIDE as u32, pixels)?;
+    let sheet = req
+        .image_from_host(
+            HostImage::from_rgba8((2 * SIDE) as u32, SIDE as u32, pixels)?,
+            &ImageEncode::rgba_png(),
+        )
+        .await?;
     Ok((sheet, neutral))
 }
 

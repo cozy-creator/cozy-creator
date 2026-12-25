@@ -161,7 +161,11 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
         region,
     )
     .map_err(invalid)?;
-    req.register_image_rgba8(input.width, input.height, pixels)
+    req.image_from_host(
+        HostImage::from_rgba8(input.width, input.height, pixels)?,
+        &ImageEncode::rgba_png(),
+    )
+    .await
 }
 
 const TURNAROUND: &str = "Studio catalog photograph. Two head-to-toe views of exactly one adult in a single seamless picture, facing the lens at left and directly away at right. The person at left stands square to camera, head upright and level, eyes straight at lens, relaxed cheeks, closed lips at rest. Both hands open, arms a little clear of the sides, feet shoulder width, both soles on the same ground. Both bodies the same height. The head detail in <image2> shows this person's identity. Copy their actual facial proportions, skin texture, hairline, color and age. Take their clothing and build from <image1>. Pose them afresh, remove props and scenery, create a light gray photo studio with soft even light. Full shoes and top of head visible. No extra figures, details, lettering or borders.";
