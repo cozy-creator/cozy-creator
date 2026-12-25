@@ -1450,7 +1450,7 @@ pub(super) const DISK_FAILED: &str = "disk_failed";
 /// What a person reads of a project whose log the disk refused (`platform::durable`).
 fn disk_failed(why: &std::io::Error) -> Error {
     Error::new(Kind::Unavailable, DISK_FAILED, format!("This computer's disk refused what this project saved last ({why}). It's lost if the computer goes off."))
-        .remedy("Make room on the disk, then close the project and open it again, or copy its folder to another disk and open it there.")
+        .remedy("Make room on the disk. If it goes on, restart Cozy, or copy the project's folder to another disk and open it there.")
 }
 
 /// A refusal of the writer's turn, as the run journal says it.
