@@ -446,15 +446,20 @@ mod tests {
     /// The pass over a prompt with references, one step, and the bytes of the references' keys and values.
     fn graphs(megapixels: u32, references: usize) -> (OpGraph, OpGraph, u64) {
         let cfg = QwenImage2Config::base_21();
-        let side = (f64::from(megapixels << 20).sqrt() / 16.0).round() as u32;
+        let side = (f64::from(megapixels << 20).sqrt() / 32.0).round() as u32 * 2;
         let grids: Vec<(u32, u32)> = (0..references).map(|i| if i == 0 { (side, side) } else { (64, 64) }).collect();
-        let text = 100 + references;
-        let pads: Vec<bool> = (0..text).map(|i| i < references).collect();
+        // Four tokens of a picture take one place in the text.
+        let refs = grids.iter().map(|&(h, w)| (h * w) as usize).sum::<usize>();
+        let mut pads = vec![false; 100];
+        for &(h, w) in &grids {
+            pads.extend(vec![true; (h * w / 4) as usize]);
+            pads.push(false);
+        }
+        let text = pads.len();
         let joint =
             build_joint_layout(text, (side, side), &grids, Some(&pads), false, cfg.axes_dims_rope).unwrap();
         let (prefix, target) = (joint.prefix_len, joint.target_len);
-        let refs = grids.iter().map(|&(h, w)| (h * w) as usize).sum::<usize>();
-        assert_eq!(prefix, text - references + refs);
+        assert_eq!(prefix, 100 + references + refs);
         let bf16 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::Bf16);
         let f32 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
         let (hd, t_c) = (cfg.attention_head_dim as usize, cfg.timestep_embed_dim as usize);
