@@ -1902,7 +1902,7 @@ pub(crate) trait RunJournal {
     }
 
     /// Records the output's file at `path` as holding revision `rev`, and what was measured of it; while that is its current
-    /// revision, the run's next event says it landed.
+    /// revision, the run's next event says it landed. Its flush is the one the project's listing of the file waits for, too.
     fn exported(&self, run: &str, name: &str, index: u32, rev: u64, path: &Path, measured: Measured) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
             tx.execute(

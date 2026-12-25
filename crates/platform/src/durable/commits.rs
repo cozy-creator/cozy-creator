@@ -25,7 +25,7 @@ pub struct Durable {
     /// `(flushed_commit, wal_dir_synced)`: held while flushing, so one flush runs at a time.
     flushed: Mutex<(u64, bool)>,
     syncs: AtomicU64,
-    /// How long the log was as it was last flushed.
+    /// How long the log was as it was last flushed, for the test that cuts the power: true until the log starts over from its beginning.
     flushed_bytes: AtomicU64,
 }
 
