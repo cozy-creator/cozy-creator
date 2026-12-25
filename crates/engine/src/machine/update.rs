@@ -529,6 +529,22 @@ struct SidecarContext {
     allow_unpinned_kernels: bool,
 }
 
+/// An update's thread at work (`Updates::working`), until this goes: a panic ends it too.
+struct Working(Arc<Updates>);
+
+impl Working {
+    fn on(updates: &Arc<Updates>) -> Self {
+        updates.working.store(true, std::sync::atomic::Ordering::Release);
+        Self(updates.clone())
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.0.working.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 struct UpdateState {
     status: Option<Status>,
     /// True once this service has proved readiness and settled any boot activation (`pending.json`).
@@ -1246,7 +1262,7 @@ impl Updates {
         *current = Some(status.clone());
         *self.stop.lock().unwrap() = Stop::default();
         let updates = self.clone();
-        self.working.store(true, std::sync::atomic::Ordering::Release);
+        let working = Working::on(self);
         std::thread::Builder::new()
             .name("runtime-update".into())
             .spawn(move || {
@@ -1268,10 +1284,9 @@ impl Updates {
                     }
                 }
                 // Ended without a restart (one that activates never returns here).
-                updates.working.store(false, std::sync::atomic::Ordering::Release);
+                drop(working);
                 updates.next(exit);
             })
-            .inspect_err(|_| self.working.store(false, std::sync::atomic::Ordering::Release))
             .map_err(server)?;
         crate::activity::status_changed();
         Ok(status)
