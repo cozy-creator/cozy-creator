@@ -1552,7 +1552,7 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     api.machines.close();
 }
 
-/// A list that didn't reach its machine goes there with the machine's next Status, an empty one too.
+/// A list that didn't reach its machine, or may not have, goes there with the machine's next Status, an empty one too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_that_failed_is_sent_again() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
@@ -1563,7 +1563,8 @@ async fn a_list_that_failed_is_sent_again() {
     crate::machines::write_key(&key_path, &key).unwrap();
     let there = tempfile::tempdir().unwrap();
     let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
-    let row = rental("rental-lists", server.address(), &server, key_path);
+    let way = Way::to(server.address()).await;
+    let row = rental("rental-lists", &way.address, &server, key_path);
     api.calcifer.store().put_machine(&row).unwrap();
     follow(&api, &row.name).await;
 
@@ -1576,7 +1577,7 @@ async fn a_list_that_failed_is_sent_again() {
         }
         panic!("it lists {:?}, not {count}", api.machines.frame(&row.name).unwrap().ahead);
     };
-    guesses(vec![crate::prefetch::Guess {
+    let guess = || crate::prefetch::Guess {
         project: std::sync::Weak::new(),
         asset: "box".into(),
         machine: row.name.clone(),
@@ -1595,7 +1596,8 @@ async fn a_list_that_failed_is_sent_again() {
         draft: 0,
         touched: std::time::Instant::now(),
         files: vec![],
-    }]);
+    };
+    guesses(vec![guess()]);
     listed(1).await;
 
     api.calcifer.store().put_machine(&crate::store::MachineRow { endpoint: None, ..row.clone() }).unwrap();
@@ -1603,6 +1605,27 @@ async fn a_list_that_failed_is_sent_again() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     api.calcifer.store().put_machine(&row).unwrap();
     listed(1).await;
+    lists.seen(&api.machines, &row.name);
+    listed(0).await;
+
+    // The project closes while the connection is broken, which the machine doesn't notice.
+    guesses(vec![guess()]);
+    listed(1).await;
+    way.cut(false);
+    while api.machines.live_frame(&row.name).is_some() { tokio::time::sleep(Duration::from_millis(20)).await; }
+    guesses(vec![]);
+    way.mended();
+    listed(0).await;
+
+    // One that waited until another took its place doesn't go.
+    let link = api.calcifer.link(&row.name).unwrap().unwrap();
+    crate::prefetch::put(&api.machines, &row.name, vec![], None, Some(vec![(String::new(), guess().item)])).await.unwrap();
+    assert!(link.status().await.unwrap().ahead.is_empty());
+
+    // Cleared while it can't be told.
+    guesses(vec![guess()]);
+    listed(1).await;
+    lists.clear_machine(&row.name);
     lists.seen(&api.machines, &row.name);
     listed(0).await;
     api.machines.close();

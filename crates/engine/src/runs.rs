@@ -1259,10 +1259,10 @@ impl Runs {
         spec.local_private = crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
             self.service.engine.private_storage(run)
         })?;
+        let stoppable = self.service.engine.stoppable(run);
         let (this, actor, run) = (self.clone(), actor.to_string(), run.to_string());
         let thread = std::thread::Builder::new().name(format!("prepare-{run}"));
         thread.spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(spec.local_private.clone(), || {
-            let stoppable = this.service.engine.stoppable(&run);
             let removes = spec.remove;
             // A panic (a thread the container's task cap refused) ends the run FAILED: no
             // preparation outlives the thread that would end it.

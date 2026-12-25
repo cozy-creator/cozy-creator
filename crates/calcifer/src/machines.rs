@@ -1387,9 +1387,7 @@ impl Machines {
                 prewarm_paused: false,
             });
         }
-        self.lists.clear_machine(&row.name);
-        let _ = link.upcoming(&v1::Upcoming { jobs: vec![] }).await;
-        let _ = link.prepare(&v1::Prepare { items: vec![] }).await;
+        self.lists.empty_machine(&row.name, &link).await;
         let evicted = link.evict().await.map_err(|e| refusal(&row.name, e))?;
         if let Ok(frame) = link.status().await {
             self.observe(&row.name, frame);

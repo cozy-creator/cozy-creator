@@ -1927,12 +1927,13 @@ pub(crate) async fn cancel_prefetch(
     };
     let mut cleared = Vec::with_capacity(machine_names.len());
     for machine_name in machine_names {
-        api.machines.lists.clear_machine(&machine_name);
         if let Ok((row, link)) = api.machines.linked(&machine_name) {
-            let _ = link.upcoming(&v1::Upcoming { jobs: vec![] }).await;
-            let _ = link.prepare(&v1::Prepare { items: vec![] }).await;
+            api.machines.lists.empty_machine(&machine_name, &link).await;
             cleared.push(row.name);
-        } else if target.is_some() && !target.is_some_and(|t| t.eq_ignore_ascii_case("all")) {
+            continue;
+        }
+        api.machines.lists.clear_machine(&machine_name);
+        if target.is_some() && !target.is_some_and(|t| t.eq_ignore_ascii_case("all")) {
             return Err(Refusal(Error::new(
                 Kind::Unavailable,
                 "machine_unavailable",
