@@ -35,8 +35,10 @@ def stored(p, size, when):
 def left(p): v = p.view(); return sorted(str(f.relative_to(v)) for f in v.rglob("*.damaged-*")) if v else None
 def off():
     h.kill()
-    for _ in range(100):
+    for i in range(100):
         if not any(str(p.dir) in l for l in open("/proc/mounts")): return
+        # A killed Calcifer leaves its folder mounted, and the next one unmounts it.
+        for d in p.dir.glob(".vault-runtime/*/view"): subprocess.run(["fusermount3", "-u" if i < 50 else "-uz", str(d)], capture_output=True)
         time.sleep(0.1)
     say("still mounted", [l for l in open("/proc/mounts") if "probe" in l])
 def full(p): o = p.cozy("get", "--json", timeout=60); return [n["name"] for n in (o.json() or {}).get("nodes", [])] if o.code == 0 else None, o.err + o.out
@@ -48,7 +50,7 @@ h.start(); p = started("mine", "damage"); saved = []
 # Another program that reads keeps the log from being copied and deleted as Cozy lets go of the project.
 reader = subprocess.Popen([sys.executable, "-c", "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1], isolation_level=None); c.execute('BEGIN'); c.execute('SELECT COUNT(*) FROM sqlite_master').fetchall(); print('reads', flush=True); time.sleep(1e6)", str(p.view() / "project.db")], stdout=subprocess.PIPE, text=True); say("a reader", reader.stdout.readline().strip())
 for n in range(40): c, said = note(p, f"n{n}", random.choice((50, 600, 3000, 9000))); c == 0 and saved.append(f"n{n}")
-v = p.view(); log = v / "project.db-wal"; about = log.stat(); own = (v / "project.db").stat(); w, db = raw(log), raw(v / "project.db"); page, all = frames(w); end = max(at + 24 + page for _, last, at in all if last); block = (end - 1) // B
+v = p.view(); log = v / "project.db-wal"; about = log.stat(); own = (v / "project.db").stat(); w, db = raw(log), raw(v / "project.db"); page, pages = frames(w); end = max(at + 24 + page for _, last, at in pages if last); block = (end - 1) // B
 say(f"{len(saved)} edits; the log {about.st_size} bytes, its last save ends at {end}, in block {block}"); check("how often a torn save would be refused", True); say(how_often(db, w)); h.kill(); reader.kill(); reader.wait(); off(); sh(f"rsync -a --exclude=.vault-runtime {p.dir}/ {T / 'saved'}/")
 f = stored(p, about.st_size, about.st_mtime_ns); check("one encrypted file has the log's size and time", len(f) == 1, f); f = f[0]; main = stored(p, own.st_size, own.st_mtime_ns); check("and one the database's", len(main) == 1, main); main = main[0]; at = 16 + block * C
 def tear(block, begin=2000):
