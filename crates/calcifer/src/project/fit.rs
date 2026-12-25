@@ -195,8 +195,7 @@ async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec
 async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
     // A packages checkout's first-party package from source (`_/pkg/fn`) is timed by its source's benchmarks; a project's own code
     // (`local/pkg/fn`), by nothing.
-    let (path, release) = job.target.split_once('@').unwrap_or((&job.target, ""));
-    if release.is_empty() && (job.source.is_none() || path.starts_with("local/")) {
+    if job.target.starts_with("local/") {
         return None;
     }
     let cpu = gpu.is_empty() && job.gpu;

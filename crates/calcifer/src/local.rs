@@ -18,11 +18,13 @@ use api::{
     error::{Error, Kind},
 };
 use platform::{
-    lock::{Kind as LockKind, LockFile},
+    lock::LockFile,
     paths::Home,
     watch::{Watcher, Writes},
 };
 use engine::in_process::{InProcessHost, InProcessMachine, LocalBootOptions};
+use futures_util::future::Shared;
+use tokio::sync::oneshot;
 use tracing::info;
 
 use crate::store::Endpoint;
@@ -45,6 +47,8 @@ pub(crate) enum StartedLocal {
     External(Endpoint),
 }
 
+pub(crate) type Start = Shared<oneshot::Receiver<Result<(), Error>>>;
+
 struct HostSlot {
     generation: u64,
     host: Arc<InProcessHost>,
@@ -59,6 +63,8 @@ pub(crate) struct Local {
     /// so isolated/auxiliary `Machines` instances never publish or hold process-global writer state.
     attach_shared_writer: bool,
     pub(crate) starting: tokio::sync::Mutex<()>,
+    /// The start that's going, for everyone who waits for it (`Machines::local_up`).
+    pub(crate) start: Mutex<Option<Start>>,
     next_generation: AtomicU64,
     /// True while this Calcifer is executing `InProcessHost::boot_local` (which holds `agent.lock`
     /// before `self.hosted` is populated), so `external_running()` never misclassifies our own
@@ -95,6 +101,7 @@ impl Local {
             config: config.clone(),
             attach_shared_writer: false,
             starting: tokio::sync::Mutex::new(()),
+            start: Mutex::default(),
             next_generation: AtomicU64::new(1),
             booting: AtomicBool::new(false),
             downloads: tokio::sync::watch::Sender::new(None),
@@ -147,9 +154,9 @@ impl Local {
     /// Whether an external `cozy machine serve` process (not this Calcifer's booting, live, or
     /// shutting-down in-process host) currently holds this computer's machine root.
     pub(crate) fn external_running(&self) -> bool {
-        !self.booting.load(Ordering::Acquire)
-            && self.hosted.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-            && held(&self.lock())
+        let ours = || self.booting.load(Ordering::Acquire) || self.host_generation().is_some();
+        // Asked on both sides of the look: a start or a stop of our own may begin or end at that moment.
+        !ours() && held(&self.lock()) && !ours()
     }
 
     /// Whether this computer's machine is currently running (either hosted live in-process inside
@@ -538,7 +545,7 @@ fn stuck_now(root: PathBuf, log: PathBuf, pid: Option<u32>) -> String {
 
 /// Whether an engine holds the machine root whose lock is at `lock`.
 fn held(lock: &Path) -> bool {
-    lock.exists() && matches!(LockFile::new(lock).try_lock(LockKind::Exclusive), Ok(None))
+    LockFile::new(lock).taken().unwrap_or(false)
 }
 
 /// The engines before this one that can't exit, as their stable parent recorded them (`engine::machine::stuck`), each still there.
@@ -580,8 +587,9 @@ impl Local {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Calcifer, machines::Machines, store::Sent};
+    use crate::{Calcifer, machines::Machines, store::{RunJournal as _, Sent}};
     use api::{ids::Digest, machine as v1};
+    use platform::lock::Kind as LockKind;
     use sha2::{Digest as _, Sha256};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -703,6 +711,84 @@ mod tests {
         assert_eq!(frame2.boot_id, frame.boot_id);
         machines2.close();
         calcifer2.close();
+    }
+
+    /// cl-1611: the engine booted on without its caller and kept the store locked, so no later start worked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_goes_on_when_its_caller_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.machine.root = Some(dir.path().join("machine-root"));
+        cfg.machine.store = Some(dir.path().join("tensorfs-store"));
+        cfg.machine.visible_devices = Some(String::new());
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start(calcifer.clone(), home, dir.path(), &cfg);
+
+        let held = machines.local.starting.lock().await;
+        let task = machines.clone();
+        let caller = tokio::spawn(async move { task.local_up().await });
+        while machines.local.start.lock().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(machines.list(false).await.unwrap().machines[0].state, api::calcifer::MachineState::Booting);
+        drop(held);
+        while !machines.local.booting.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        machines.local_up().await.unwrap();
+        assert!(machines.local_runs());
+        assert_eq!(machines.local.host_generation(), Some(1), "the start its caller left is the one that serves");
+        assert!(machines.local.start.lock().unwrap().is_none());
+        machines.close();
+        calcifer.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_waiting_for_the_start_stays_queued_when_calcifer_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.machine.root = Some(dir.path().join("machine-root"));
+        cfg.machine.store = Some(dir.path().join("tensorfs-store"));
+        cfg.machine.visible_devices = Some(String::new());
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start(calcifer.clone(), home, dir.path(), &cfg);
+
+        let _held = machines.local.starting.lock().await;
+        let submit = api::calcifer::SubmitRun {
+            project: None,
+            agreed: None,
+            stays: vec![],
+            placed: false,
+            on: api::calcifer::On::Machine("local".into()),
+            hub: String::new(),
+            kind: api::calcifer::Kind::Call,
+            target: "_/ideogram-4-6/image".into(),
+            spec: v1::RunSpec::default(),
+            inputs: vec![],
+            held: vec![],
+            out: None,
+            warnings: vec![],
+        };
+        let run = calcifer.submit("waits-for-local", submit, crate::store::Task::None).await.unwrap().run;
+        let waits = async {
+            while machines.local.start.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), waits).await.expect("the run asks for the start");
+        machines.close();
+        // Time for a wrong answer to reach the run.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        calcifer.close();
+        let run = calcifer.maintenance_store().run(run.id.as_str()).unwrap().unwrap();
+        assert_eq!(run.state, crate::store::State::Queued, "{:?}", run.reason);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

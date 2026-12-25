@@ -230,41 +230,7 @@ pub(crate) struct ResultRecord {
     pub asset_bindings: Vec<AssetBinding>,
     /// How its executor served the request other than as sent; a memo answer repeats them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub adjustments: Vec<Adjustment>,
-}
-
-/// One request field its executor served other than as sent (the invoke reply's row).
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct Adjustment {
-    /// The request field's path: `steps`, `assets.2.asset`.
-    pub field: String,
-    pub kind: AdjustmentKind,
-    pub requested: String,
-    pub applied: String,
-    pub reason: String,
-    /// `handler`, or what the Runtime applied: `policy`, `checkpoint:…`, `adapter:…`.
-    pub source: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AdjustmentKind {
-    Adjusted,
-    Clamp,
-    Warn,
-    /// An input the function has no use for, left out (cl-944).
-    Ignored,
-}
-
-impl AdjustmentKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Adjusted => "adjusted",
-            Self::Clamp => "clamp",
-            Self::Warn => "warn",
-            Self::Ignored => "ignored",
-        }
-    }
+    pub adjustments: Vec<executor_api::Adjustment>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -710,7 +676,7 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
         .filter_map(|row| match decoded_execution(&row) {
             Ok(record) => Some(record),
             Err(error) => {
-                tracing::warn!("journal: skipping an unreadable execution row: {error}");
+                tracing::warn!("journal: skipping an unreadable execution row: {}", crate::private_io::kind(&error));
                 None
             }
         })
@@ -718,37 +684,44 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
 }
 
 pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
-    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
-    let code = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
-    match code {
-        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | FileLockingProtocolFailed | SystemIoFailure) => {
-            let why = match code {
-                Some(DiskFull) => FULL,
-                Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed) => HELD,
-                _ => FAILING,
-            };
-            io::Error::other(Unwritten { said: error.to_string(), why })
-        }
-        _ => io::Error::other(error.to_string()),
+    if let Some(error) = (&error as &dyn std::any::Any).downcast_ref::<serde_json::Error>() {
+        return io::Error::other(executor_api::misread(error));
     }
+    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
+    let any = &error as &dyn std::any::Any;
+    let sqlite = any.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error);
+    let why = sqlite.and_then(|error| match error.code {
+        DiskFull => Some(FULL),
+        DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed => Some(HELD),
+        CannotOpen | SystemIoFailure => Some(FAILING),
+        _ => None,
+    });
+    let misread = any.downcast_ref::<serde_json::Error>().map(executor_api::misread);
+    let open = (any.downcast_ref::<&'static str>().map(|text| (*text).to_owned()))
+        .or_else(|| sqlite.map(|error| format!("SQLite error {}", error.extended_code)))
+        .or_else(|| misread.clone())
+        .or_else(|| any.downcast_ref::<io::Error>().and_then(openly));
+    io::Error::other(Unrecorded { said: misread.unwrap_or_else(|| error.to_string()), why, open })
 }
-/// The journal takes no write now: another program holds it, or its disk is full or failing. The same write may work later, as may one that
-/// another program keeps out of a project's records (`unwritten`).
+/// What the journal or a project's records couldn't do.
 #[derive(Debug)]
-pub(crate) struct Unwritten {
+struct Unrecorded {
     said: String,
-    /// What a run that waits for it waits for, in a person's words.
-    why: &'static str,
+    /// What a run that waits for it waits for, in a person's words: another program holds the records, or their disk is full or
+    /// failing. The same write may work later.
+    why: Option<&'static str>,
+    /// What any log may say of it: a number or words of our own, nothing of a project's.
+    open: Option<String>,
 }
 const HELD: &str = "waiting for another program, which has this machine's records open";
 const FULL: &str = "waiting for room: the disk is full";
 const FAILING: &str = "waiting for the disk, which can't be written to now";
-impl std::fmt::Display for Unwritten {
+impl std::fmt::Display for Unrecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.said)
     }
 }
-impl std::error::Error for Unwritten {}
+impl std::error::Error for Unrecorded {}
 pub(crate) fn unwritten(error: &io::Error) -> bool {
     waits_for(error).is_some()
 }
@@ -757,12 +730,19 @@ pub(crate) fn waits_for(error: &io::Error) -> Option<&'static str> {
     if crate::project_objects::held_open(error) {
         return Some("waiting for another program, which has this project's records open");
     }
-    error.get_ref()?.downcast_ref::<Unwritten>().map(|unwritten| unwritten.why)
+    error.get_ref()?.downcast_ref::<Unrecorded>()?.why
+}
+/// What any log may say of `error` beside its kind.
+pub(crate) fn openly(error: &io::Error) -> Option<String> {
+    match error.raw_os_error() {
+        Some(code) => Some(format!("os error {code}")),
+        None => error.get_ref()?.downcast_ref::<Unrecorded>()?.open.clone(),
+    }
 }
 /// The error of a write that did not reach the journal's file.
 pub(crate) fn not_written(error: &io::Error) -> io::Error {
     let why = if error.kind() == io::ErrorKind::StorageFull { FULL } else { FAILING };
-    io::Error::other(Unwritten { said: error.to_string(), why })
+    io::Error::other(Unrecorded { said: error.to_string(), why: Some(why), open: openly(error) })
 }
 /// Keeps the first error of a pass that goes on past it, naming the run; one that may pass by itself goes before one that won't.
 pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error) {
@@ -770,13 +750,9 @@ pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error)
         *first = Some(said_of(format_args!("run {id}"), error));
     }
 }
-/// `error`, said of `what`: [`Unwritten`] still, if it was.
+/// `error`, said of `what`: one that may pass by itself still.
 pub(crate) fn said_of(what: impl std::fmt::Display, error: &io::Error) -> io::Error {
-    let said = format!("{what}: {error}");
-    match waits_for(error) {
-        Some(why) => io::Error::other(Unwritten { said, why }),
-        None => io::Error::other(said),
-    }
+    io::Error::other(Unrecorded { said: format!("{what}: {error}"), why: waits_for(error), open: openly(error) })
 }
 fn encoded(value: &impl Serialize) -> io::Result<String> {
     serde_json::to_string(value).map_err(db_error)
@@ -890,7 +866,7 @@ impl InstallationRows {
                     tracing::warn!(
                         actor = %actor,
                         alias = %alias,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "skipping undecodable cached installation row"
                     );
                     continue;
@@ -1778,7 +1754,7 @@ impl Journal {
                     tracing::warn!(
                         actor = %record.actor,
                         alias = %record.alias,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "overwriting undecodable cached installation row"
                     );
                     true
@@ -2152,7 +2128,7 @@ impl Journal {
                         tracing::warn!(
                             actor = %real,
                             position,
-                            %error,
+                            error = crate::private_io::kind(&error),
                             "skipping undecodable cached warm set row"
                         );
                         continue;
@@ -2178,7 +2154,7 @@ impl Journal {
                         actor = %actor,
                         installation = %installation,
                         preparation = %id,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "skipping undecodable cached preparation row"
                     );
                 }
@@ -2217,7 +2193,7 @@ impl Journal {
                     tracing::warn!(
                         actor = %record.actor,
                         preparation = %record.id,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "overwriting undecodable cached preparation row"
                     );
                 }
@@ -2270,7 +2246,7 @@ impl Journal {
                 tracing::warn!(
                     actor = %actor,
                     owner = %owner,
-                    %error,
+                    error = crate::private_io::kind(&error),
                     "overwriting undecodable cached native output row"
                 );
             }
@@ -2944,7 +2920,7 @@ impl Journal {
                 message: "the machine restarted while this run was preparing; run it again".into(),
             };
             if let Err(error) = self.end_preparation(&id, Outcome::Failed(failure)) {
-                tracing::warn!(run = %id, "an interrupted preparation can't be read, and stays: {error}");
+                tracing::warn!(run = %id, "an interrupted preparation can't be read, and stays: {}", crate::private_io::kind(&error));
             }
         }
         Ok(())
@@ -2991,7 +2967,7 @@ impl Journal {
             let (id, actor, body) = row.map_err(db_error)?;
             match read_payload(&self.connection, &id, "spec", &body) {
                 Ok(body) => ready.push((id, actor, body)),
-                Err(error) => tracing::warn!(run = %id, "private or unreadable preparation remains deferred: {error}"),
+                Err(error) => tracing::warn!(run = %id, "private or unreadable preparation remains deferred: {}", crate::private_io::kind(&error)),
             }
         }
         Ok(ready)
@@ -4097,17 +4073,13 @@ impl Journal {
         )?;
         Ok(appended.then_some(record.revision))
     }
-    pub(crate) fn calls(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// The execution's settled calls after sequence `after`, oldest first.
+    pub(crate) fn calls(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
-    pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// Its log lines, likewise.
+    pub(crate) fn logs(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
 
     /// What the execution's executor measured of its latest attempt (`run watch`).
@@ -4129,17 +4101,30 @@ impl Journal {
         }
     }
 
-    /// The execution's output log, oldest first.
-    pub(crate) fn products(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// Its outputs, likewise.
+    pub(crate) fn products(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
-    fn stored(&self, query: &str, id: &str) -> io::Result<Vec<StoredProduct>> {
+    /// Does `then` once, as this connection comes to read `table`.
+    #[cfg(test)]
+    pub(crate) fn as_it_reads(&mut self, table: &'static str, then: impl FnOnce() + Send + 'static) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let mut then = Some(then);
+        let hook = move |asked: AuthContext<'_>| {
+            if matches!(asked.action, AuthAction::Read { table_name, .. } if table_name == table) {
+                if let Some(then) = then.take() {
+                    then();
+                }
+            }
+            Authorization::Allow
+        };
+        self.connection.authorizer(Some(hook)).unwrap();
+    }
+    fn stored(&self, query: &str, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
         let mut statement = self.connection.prepare(query).map_err(db_error)?;
         let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
-        let rows = statement.query_map([id], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let rows = statement.query_map(params![id, after], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
         rows.filter_map(|row| {
             let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
                 Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
@@ -4720,7 +4705,7 @@ mod tests {
         let mut journal = Journal::open(&root).unwrap();
         let kept = journal.get(&id).unwrap();
         assert_eq!((kept.state, kept.submission.unwrap().preparation_id.as_str()), (State::Starting, "prepared"));
-        assert!(journal.logs(&id).unwrap().is_empty());
+        assert!(journal.logs(&id, 0).unwrap().is_empty());
         let again = journal.requeue_unstarted(&id).unwrap();
         assert_eq!(again.state, State::Queued);
         assert!(again.revision > told);

@@ -20,6 +20,7 @@ use crate::author::child::{
 };
 use crate::author::net::{AuthorError, AuthorResult, Net, Value, WeightResolver};
 use crate::exec::executor::{ExecBackend, ExecOutput, OomStepDownRunner, StepDownReceipt};
+use crate::exec::expert_slots::SlotLayers;
 use crate::exec::graph::{DType, GraphFingerprint, OpGraph, OpNode, TensorDesc, ValId};
 use crate::exec::kernels::{KernelChoice, PlanError};
 use crate::exec::planner::{
@@ -96,8 +97,8 @@ pub struct RequestSpec {
     /// Optional block-weight byte ceiling above which 1-step multi-block graphs prefer
     /// `FullDoubleBuffered` streaming instead of pinning & immediately unpinning weights.
     pub streaming_block_threshold_bytes: Option<u64>,
-    /// How many experts of each mixture layer are on the card, the others in page-locked RAM; `None` for all.
-    pub expert_slots: Option<usize>,
+    /// Which mixtures keep only some experts on the card, and how many; `None` leaves that to the session.
+    pub expert_slots: Option<SlotLayers>,
     cancel_token: CancelToken,
 }
 
@@ -120,8 +121,8 @@ impl RequestSpec {
         self
     }
 
-    pub fn with_expert_slots(mut self, count: usize) -> Self {
-        self.expert_slots = Some(count);
+    pub fn with_expert_slots(mut self, slots: SlotLayers) -> Self {
+        self.expert_slots = Some(slots);
         self
     }
 

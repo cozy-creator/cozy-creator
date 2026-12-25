@@ -3534,6 +3534,8 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition)?;
             stale_copies = copies;
             drop(project);
+            // Pages that show it go on as an encrypted project's.
+            crate::events::project_vault(&id, &status(root).state);
         }
         "unlock" => {
             progress.phase("opening");

@@ -856,7 +856,7 @@ impl HostAuthorSession {
     }
 
     /// Whether it keeps anything in the computer's RAM besides the GPU (cr-514): the state of earlier
-    /// chats moved off a full card, a LoRA, or the weights one was worked into.
+    /// chats moved off a full card, the experts of a mixture, a LoRA, or the weights one was worked into.
     pub fn keeps_host_ram(&self) -> bool {
         self.core.keeps_host_ram()
     }
@@ -3159,5 +3159,36 @@ mod tests {
             }
         }
         assert!(saw_opaque && saw_transparent);
+    }
+
+    #[test]
+    fn staged_pictures_keep_their_order_and_the_first_unreadable_one_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = |broken: &[u8]| -> Vec<StagedMediaRegistration> {
+            (0..6u8)
+                .map(|n| {
+                    let path = dir.path().join(format!("{n}.png"));
+                    let png = strassen_media::image::encode_png_rgba(&[n, n, n, 255].repeat(4 * 4), 4, 4).unwrap();
+                    std::fs::write(&path, if broken.contains(&n) { b"no picture".to_vec() } else { png }).unwrap();
+                    StagedMediaRegistration { artifact_id: format!("img{n}"), path, media_type: "image/png".into() }
+                })
+                .collect()
+        };
+        let stage = |staged: &[StagedMediaRegistration], canceled: bool| {
+            let store = Arc::new(Mutex::new(ArtifactStore::new()));
+            let cancel = std::sync::atomic::AtomicBool::new(canceled);
+            stage_entrypoint_media_into_store(&store, staged, &BTreeMap::new(), None, &[], 2.0, &cancel).map(|()| store)
+        };
+
+        let store = stage(&staged(&[]), false).unwrap();
+        let guard = store.lock().unwrap();
+        for n in 0..6u8 {
+            let handle = guard.get_image_handle(&format!("img{n}")).unwrap();
+            assert_eq!(&guard.resolve_image(&handle).unwrap().bytes()[..4], &[n, n, n, 255]);
+        }
+
+        let said = stage(&staged(&[2, 5]), false).err().unwrap().to_string();
+        assert!(said.contains("img2") && !said.contains("img5"), "{said}");
+        assert!(matches!(stage(&staged(&[]), true), Err(ModelError::Cancelled)));
     }
 }

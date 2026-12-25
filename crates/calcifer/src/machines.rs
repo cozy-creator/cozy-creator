@@ -42,11 +42,11 @@ use api::{
     machine as v1,
 };
 use api::machine::capability::MlDsa65Keypair;
-use futures_util::StreamExt as _;
+use futures_util::{FutureExt as _, StreamExt as _};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::{
-    sync::{Notify, broadcast::error::RecvError},
+    sync::{Notify, broadcast::error::RecvError, oneshot},
     task::{AbortHandle, JoinSet},
 };
 use tracing::warn;
@@ -101,6 +101,8 @@ pub(crate) struct Machines {
     /// Told when a rental is ordered or a machine is ready on a new boot: a dev home's RC follower fetches the RC's `cozy` for one on its
     /// way and moves one that is idle (cl-1201).
     pub(crate) rc_ready: Notify,
+    /// When the last update by hand of each machine's software was asked, and its key: one asked before it that is ready later isn't done.
+    pub(crate) by_hand: tokio::sync::Mutex<HashMap<String, (std::time::Instant, String)>>,
     /// What each machine is told to have ready (cl-967).
     pub(crate) lists: crate::prefetch::Lists,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
@@ -203,6 +205,16 @@ fn should_vouch_frame(frame: &v1::StatusFrame, mut is_stalled: impl FnMut(&str) 
     })
 }
 
+/// `local`'s start, while it goes: dropped, the next caller begins a new one.
+struct LocalStart(Arc<Machines>);
+
+impl Drop for LocalStart {
+    fn drop(&mut self) {
+        lock(&self.0.local.start).take();
+        self.0.calcifer.machine_changed();
+    }
+}
+
 impl Machines {
     /// Starts the primary serving Calcifer daemon's machine controller: defers ask resumption
     /// until unlocked projects have claimed their boot orders (`serve.rs`), and publishes its
@@ -284,6 +296,7 @@ impl Machines {
             download_url: config.download_url.as_ref().map(|url| url.as_str().to_owned()),
             rc: crate::rc::Rc::default(),
             rc_ready: Notify::new(),
+            by_hand: tokio::sync::Mutex::default(),
             lists: crate::prefetch::Lists::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
@@ -1084,13 +1097,41 @@ impl Machines {
 
     /// Brings `local` up: boots an in-process Engine inside Calcifer (or attaches to an
     /// already-running external `cozy machine serve` such as a rental pod's image machine),
-    /// records it, and follows its Status stream. Callers share one start.
+    /// records it, and follows its Status stream. Callers share one start, a task of Calcifer's own: it goes on when they leave,
+    /// since a boot can't be called back and holds the store (cl-1611).
     pub(crate) async fn local_up(self: &Arc<Self>) -> Result<(), Error> {
         api::calcifer::local_usable("local")?;
         if self.local_runs() {
             return Ok(());
         }
-        let _start = self.local.starting.lock().await;
+        let (begin, start) = {
+            let mut going = lock(&self.local.start);
+            match &*going {
+                Some(start) => (None, start.clone()),
+                None => {
+                    let (done, start) = oneshot::channel();
+                    let start = start.shared();
+                    *going = Some(start.clone());
+                    (Some(done), start)
+                }
+            }
+        };
+        if let Some(done) = begin {
+            let going = LocalStart(self.clone());
+            self.calcifer.machine_changed();
+            // Not among `close`'s tasks: an answer then would fail the runs that wait, which the next Calcifer takes up.
+            tokio::spawn(async move {
+                let me = going.0.clone();
+                let _starting = me.local.starting.lock().await;
+                let up = me.start_local().await;
+                drop(going);
+                let _ = done.send(up);
+            });
+        }
+        start.await.unwrap_or_else(|_| Err(Error::new(Kind::Internal, "machine_start_stopped", "Starting this computer's machine stopped unexpectedly.")))
+    }
+
+    async fn start_local(self: &Arc<Self>) -> Result<(), Error> {
         if self.local_runs() {
             return Ok(());
         }
@@ -1812,10 +1853,11 @@ impl Machines {
             machine.boot = seen.boot;
             machine.attempt = seen.attempt;
         }
-        if row.kind == MachineKind::Local
-            && let Some(words) = self.local.downloads.borrow().clone()
-        {
-            (machine.state, machine.boot) = (MachineState::Booting, Some(words));
+        if row.kind == MachineKind::Local {
+            let words = self.local.downloads.borrow().clone();
+            if words.is_some() || lock(&self.local.start).is_some() {
+                (machine.state, machine.boot) = (MachineState::Booting, words);
+            }
         }
         if let Some(status) = &mut machine.status {
             let listed: HashSet<String> = held.iter().map(|run| crate::store::calcifer_id(&run.id).to_owned()).collect();
@@ -3652,8 +3694,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             .iter()
             .map(|item| wire::WarmItem {
                 source: match &item.source {
-                    Some(v1::WarmSource::Release(r)) if r.release.is_empty() => r.package.clone(),
-                    Some(v1::WarmSource::Release(r)) => format!("{}@{}", r.package, r.release),
+                    Some(v1::WarmSource::Release(r)) => r.name(),
                     Some(v1::WarmSource::Installation(id)) => id.clone(),
                     None => String::new(),
                 },

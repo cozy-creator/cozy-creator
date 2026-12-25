@@ -377,3 +377,387 @@ async fn character_discard_refuses_take_referenced_by_another_look_and_preserves
         server.abort();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn character_unpinned_raw_resolves_live_selected_take_and_pinned_stays_locked() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, raw1) = plain_tests::stage(root.path()).await;
+    let folder = &project.folder;
+
+    // Seed a second photo take on Performer so we can switch between take 1 and take 2.
+    let raw2_path = root.path().join("face2.png");
+    std::fs::write(&raw2_path, b"second face").unwrap();
+    let raw2 = folder.keep(&raw2_path).unwrap();
+    let raw2_rel = format!("{}/{}.png", folder::FILES, folder::hex_of(&raw2));
+
+    // Character with unpinned `<Performer>` (rawPins: [null]) and another with pinned `<Performer.1>`.
+    let unpinned_char = json!({
+        "raws": ["<Performer>"],
+        "rawPins": [null],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    let pinless_char = json!({
+        "raws": ["<Performer>"],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    let pinned_char = json!({
+        "raws": ["<Performer.1>"],
+        "rawPins": [{"sha256": raw1, "takeId": "perf-v1"}],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    folder.update_lock(|lock| {
+        lock.asset_mut("Performer", "image").versions[0].id = "perf-v1".into();
+        lock.files.insert(raw2.clone(), folder::File { sha256: raw2.clone(), path: raw2_rel, here: true, ..Default::default() });
+    }).unwrap();
+    chat_tests::make(&api, &project, json!({"name": "Actor", "kind": "image", "exact": true, "fields": {"character": unpinned_char}})).await;
+    chat_tests::make(&api, &project, json!({"name": "PinlessActor", "kind": "image", "exact": true, "fields": {"character": pinless_char}})).await;
+    chat_tests::make(&api, &project, json!({"name": "PinnedActor", "kind": "image", "exact": true, "fields": {"character": pinned_char}})).await;
+
+    let run_for = |name: &str| -> Runs {
+        serde_json::from_value(json!({"names": [name], "character_look": "default", "on": ["rental"], "takes": [chat_tests::id_of(20)]})).unwrap()
+    };
+
+    // 1. Initially Performer only has take 1 -> both unpinned and pinned resolve raw1.
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        super::character::snapshot(&mut snap, &lock, &run_for("Actor"), "default").unwrap();
+        assert_eq!(snap.get("Actor").unwrap().get("images"), Some(&json!([raw1])));
+
+        let mut snap2 = folder.written().unwrap();
+        super::character::snapshot(&mut snap2, &lock, &run_for("PinlessActor"), "default").unwrap();
+        assert_eq!(snap2.get("PinlessActor").unwrap().get("images"), Some(&json!([raw1])));
+
+        let doc = Doc::load(folder).unwrap();
+        let stand = doc.stand(&lock);
+        let actor_idx = doc.find("Actor").unwrap();
+        let reads = doc.reads_of(actor_idx, &stand[actor_idx].reads);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].name, "Performer");
+        assert_eq!(reads[0].version, None);
+        assert_eq!(reads[0].at, vec!["character.raws.0"]);
+        assert!(reads[0].key.is_some());
+    }
+
+    // 2. Performer adds take 2 (unpinned -> latest succeeded is take 2).
+    //    Unpinned `<Performer>` dynamically picks up raw2; pinned `<Performer.1>` stays on raw1.
+    folder.update_lock(|lock| {
+        lock.asset_mut("Performer", "image").versions.push(folder::Version {
+            id: "perf-v2".into(),
+            number: 2,
+            files: folder::Files::from([("image".into(), raw2.clone())]),
+            ..Default::default()
+        });
+    }).unwrap();
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        super::character::snapshot(&mut snap, &lock, &run_for("Actor"), "default").unwrap();
+        assert_eq!(snap.get("Actor").unwrap().get("images"), Some(&json!([raw2])));
+
+        let mut snap_pinned = folder.written().unwrap();
+        super::character::snapshot(&mut snap_pinned, &lock, &run_for("PinnedActor"), "default").unwrap();
+        assert_eq!(snap_pinned.get("PinnedActor").unwrap().get("images"), Some(&json!([raw1])));
+    }
+
+    // 3. Explicitly selecting take 1 then take 2 on Performer updates unpinned `<Performer>` dynamically,
+    //    even if a legacy/stale rawPins entry holds raw1!
+    folder.edit(|written| {
+        written.selected_version("Performer", 1, Some("perf-v1"), &raw1)?;
+        let mut stale = written.get("Actor").unwrap().get("character").unwrap().clone();
+        stale["rawPins"] = json!([{"sha256": raw1, "takeId": "perf-v1"}]);
+        written.set("Actor", json!({"character": stale}).as_object().unwrap()).map(drop)
+    }).unwrap();
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        super::character::snapshot(&mut snap, &lock, &run_for("Actor"), "default").unwrap();
+        assert_eq!(snap.get("Actor").unwrap().get("images"), Some(&json!([raw1])));
+    }
+    folder.edit(|written| written.selected_version("Performer", 2, Some("perf-v2"), &raw2)).unwrap();
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        super::character::snapshot(&mut snap, &lock, &run_for("Actor"), "default").unwrap();
+        assert_eq!(snap.get("Actor").unwrap().get("images"), Some(&json!([raw2])));
+
+        // Pinned `<Performer.1>` remains locked to take 1 even after Performer selects take 2.
+        let mut snap_pinned = folder.written().unwrap();
+        super::character::snapshot(&mut snap_pinned, &lock, &run_for("PinnedActor"), "default").unwrap();
+        assert_eq!(snap_pinned.get("PinnedActor").unwrap().get("images"), Some(&json!([raw1])));
+    }
+
+    // 4. Deleting Performer causes unpinned `<Performer>` to fail cleanly (never falling back to
+    //    the stale rawPin), while pinned `<Performer.1>` with its rawPin still resolves raw1.
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        snap.removed("Performer").unwrap();
+        let err = super::character::snapshot(&mut snap, &lock, &run_for("Actor"), "default").unwrap_err();
+        assert_eq!(err.kind, api::error::Kind::Validation);
+        assert!(err.message.contains("<Performer>"), "expected missing ref name in error, got: {}", err.message);
+
+        let mut snap_pinned = folder.written().unwrap();
+        snap_pinned.removed("Performer").unwrap();
+        super::character::snapshot(&mut snap_pinned, &lock, &run_for("PinnedActor"), "default").unwrap();
+        assert_eq!(snap_pinned.get("PinnedActor").unwrap().get("images"), Some(&json!([raw1])));
+    }
+
+    // 5. Unpinned `<EmptyPhoto>` pointing to a node with no saved photo fails cleanly.
+    chat_tests::make(&api, &project, json!({"name": "EmptyPhoto", "kind": "image", "exact": true})).await;
+    let empty_char = json!({
+        "raws": ["<EmptyPhoto>"],
+        "rawPins": [null],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    chat_tests::make(&api, &project, json!({"name": "EmptyActor", "kind": "image", "exact": true, "fields": {"character": empty_char}})).await;
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        let err = super::character::snapshot(&mut snap, &lock, &run_for("EmptyActor"), "default").unwrap_err();
+        assert_eq!(err.kind, api::error::Kind::Validation);
+        assert!(err.message.contains("<EmptyPhoto>"), "expected ref name in error, got: {}", err.message);
+    }
+
+    // 6. Box declaration order independence: a Character declared before its unpinned source still resolves reads.
+    let early_char = json!({
+        "raws": ["<LaterPhoto>"],
+        "rawPins": [null],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    chat_tests::make(&api, &project, json!({"name": "EarlyActor", "kind": "image", "exact": true, "fields": {"character": early_char}})).await;
+    chat_tests::make(&api, &project, json!({"name": "LaterPhoto", "kind": "image", "exact": true})).await;
+    folder.update_lock(|lock| {
+        lock.asset_mut("LaterPhoto", "image").versions.push(folder::Version {
+            id: "later-v1".into(),
+            number: 1,
+            files: folder::Files::from([("image".into(), raw2.clone())]),
+            ..Default::default()
+        });
+    }).unwrap();
+    {
+        let lock = folder.lock().unwrap();
+        let doc = Doc::load(folder).unwrap();
+        let stand = doc.stand(&lock);
+        let early_idx = doc.find("EarlyActor").unwrap();
+        let reads = doc.reads_of(early_idx, &stand[early_idx].reads);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].name, "LaterPhoto");
+        assert!(reads[0].key.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn character_unpinned_raw_rename_copy_and_purge_retention() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, raw1) = plain_tests::stage(root.path()).await;
+    let folder = &project.folder;
+
+    let keep_png = |name: &str, bytes: &[u8]| -> (String, String) {
+        let p = root.path().join(name);
+        std::fs::write(&p, bytes).unwrap();
+        let sha = folder.keep(&p).unwrap();
+        let rel = format!("{}/{}.png", folder::FILES, folder::hex_of(&sha));
+        (sha, rel)
+    };
+    let (raw2, raw2_rel) = keep_png("take2.png", b"live-take-two");
+    let (raw_temp, raw_temp_rel) = keep_png("temp.png", b"ephemeral-unrendered");
+    let (face, face_rel) = keep_png("face.png", b"sheet-face");
+    let (body, body_rel) = keep_png("body.png", b"sheet-body");
+
+    chat_tests::make(&api, &project, json!({"name": "TempPhoto", "kind": "image", "exact": true})).await;
+    folder.update_lock(|lock| {
+        for (sha, path) in [(&raw2, &raw2_rel), (&raw_temp, &raw_temp_rel), (&face, &face_rel), (&body, &body_rel)] {
+            lock.files.insert(sha.clone(), folder::File { sha256: sha.clone(), path: path.clone(), here: true, ..Default::default() });
+        }
+        let perf = lock.asset_mut("Performer", "image");
+        perf.versions[0].id = "perf-v1".into();
+        perf.versions.push(folder::Version {
+            id: "perf-v2".into(),
+            number: 2,
+            files: folder::Files::from([("image".into(), raw2.clone())]),
+            ..Default::default()
+        });
+        lock.asset_mut("TempPhoto", "image").versions.push(folder::Version {
+            id: "temp-v1".into(),
+            number: 1,
+            files: folder::Files::from([("image".into(), raw_temp.clone())]),
+            ..Default::default()
+        });
+    }).unwrap();
+
+    // Character declared with mixed unpinned + pinned refs and a completed take recording raw2 in sources.
+    let mixed = json!({
+        "raws": ["<Performer>", "<Performer.1>", "<TempPhoto>"],
+        "rawPins": [null, {"sha256": raw1, "takeId": "perf-v1"}, null],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    chat_tests::make(&api, &project, json!({"name": "Actor", "kind": "image", "exact": true, "fields": {"character": mixed}})).await;
+    let take_id = chat_tests::id_of(30);
+    let landed = folder::Version {
+        id: take_id.clone(),
+        number: 1,
+        run: Some(301),
+        fields: Some(serde_json::Map::from_iter([
+            ("character_look".into(), json!("default")),
+            ("images".into(), json!([raw2.clone(), raw1.clone()])),
+        ])),
+        files: folder::Files::from([("body".into(), body.clone()), ("face".into(), face.clone())]),
+        ..Default::default()
+    };
+    folder.update_lock(|lock| {
+        lock.asset_mut("Actor", "image").list(landed.clone());
+    }).unwrap();
+    folder.edit(|written| super::character::attach(written, "Actor", "default", &landed)).unwrap();
+
+    // 1. Rename Performer -> Hero rewrites BOTH `<Performer>` and `<Performer.1>` in character.raws.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
+    let routes = super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let http = reqwest::Client::new();
+
+    let rename_resp = http.post(format!("{at}/rename")).json(&json!({"from": "Performer", "to": "Hero"})).send().await.unwrap();
+    assert!(rename_resp.status().is_success(), "rename failed: {}", rename_resp.text().await.unwrap());
+    {
+        let written = folder.written().unwrap();
+        let c = written.get("Actor").unwrap().get("character").unwrap();
+        assert_eq!(c["raws"], json!(["<Hero>", "<Hero.1>", "<TempPhoto>"]));
+        assert_eq!(c["rawPins"][0], Value::Null);
+        assert_eq!(c["rawPins"][1]["takeId"], json!("perf-v1"));
+        assert_eq!(c["rawPins"][2], Value::Null);
+        assert_eq!(c["looks"][0]["takes"][0]["sources"], json!([raw2, raw1]));
+    }
+
+    // 2. Copy Actor + Hero together remaps both unpinned `<Hero>` and pinned `<Hero.1>` + takeId.
+    let copy_resp = http.post(format!("{at}/copies"))
+        .json(&json!({"boxes": [{"from": "Actor"}, {"from": "Hero"}]}))
+        .send().await.unwrap();
+    assert!(copy_resp.status().is_success(), "copy failed: {}", copy_resp.text().await.unwrap());
+    let copied: api::calcifer::project::Copied = copy_resp.json().await.unwrap();
+    let (actor_copy, hero_copy) = (&copied.made[0].name, &copied.made[1].name);
+    {
+        let written = folder.written().unwrap();
+        let lock = folder.lock().unwrap();
+        let hero_copy_v1 = &lock.asset(hero_copy).unwrap().versions[0].id;
+        let c = written.get(actor_copy).unwrap().get("character").unwrap();
+        assert_eq!(c["raws"], json!([format!("<{hero_copy}>"), format!("<{hero_copy}.1>"), "<TempPhoto>"]));
+        assert_eq!(c["rawPins"][0], Value::Null);
+        assert_eq!(c["rawPins"][1]["takeId"], json!(hero_copy_v1));
+        assert_eq!(c["rawPins"][2], Value::Null);
+        assert_eq!(c["looks"][0]["takes"][0]["sources"], json!([raw2, raw1]));
+    }
+
+    // 3. Delete Hero, Hero_2, and TempPhoto and purge past undo window:
+    //    - raw1 (pinned via rawPins[1] & take.sources) and raw2 (take.sources) stay retained!
+    //    - raw_temp (only referenced via unpinned `<TempPhoto>`, never rendered) IS purged!
+    for name in ["Hero", hero_copy.as_str(), "TempPhoto"] {
+        assert!(http.delete(format!("{at}/assets/{name}")).send().await.unwrap().status().is_success());
+    }
+    purge::purge(folder, super::now_ms() + purge::window_ms() + 1, &[]).unwrap();
+    {
+        let lock = folder.lock().unwrap();
+        let kept = kept_files(&Doc::load(folder).unwrap(), &lock);
+        assert!(lock.files.contains_key(&raw1) && kept.contains(&raw1));
+        assert!(lock.files.contains_key(&raw2) && kept.contains(&raw2));
+        assert!(!lock.files.contains_key(&raw_temp) && !kept.contains(&raw_temp));
+    }
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn character_pinned_raw_pin_stays_authoritative_across_name_reuse() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, sha_a) = plain_tests::stage(root.path()).await;
+    let folder = &project.folder;
+
+    let keep_file = |name: &str, bytes: &[u8]| -> (String, String) {
+        let p = root.path().join(name);
+        std::fs::write(&p, bytes).unwrap();
+        let sha = folder.keep(&p).unwrap();
+        let ext = std::path::Path::new(name).extension().unwrap().to_str().unwrap();
+        let rel = format!("{}/{}.{ext}", folder::FILES, folder::hex_of(&sha));
+        (sha, rel)
+    };
+    let (sha_b, sha_b_rel) = keep_file("replacement.png", b"replacement-photo-bytes");
+    let (video_sha, video_rel) = keep_file("replacement.mp4", b"replacement-video-bytes");
+
+    folder.update_lock(|lock| {
+        lock.asset_mut("Performer", "image").versions[0].id = "orig-v1".into();
+        lock.files.insert(sha_b.clone(), folder::File { sha256: sha_b.clone(), path: sha_b_rel, here: true, ..Default::default() });
+        lock.files.insert(video_sha.clone(), folder::File { sha256: video_sha.clone(), path: video_rel, here: true, ..Default::default() });
+    }).unwrap();
+
+    let pinned_char = json!({
+        "raws": ["<Performer.1>"],
+        "rawPins": [{"sha256": sha_a, "takeId": "orig-v1"}],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    let pinless_char = json!({
+        "raws": ["<Performer.1>"],
+        "rawPins": [null],
+        "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
+    });
+    chat_tests::make(&api, &project, json!({"name": "PinnedActor", "kind": "image", "exact": true, "fields": {"character": pinned_char}})).await;
+    chat_tests::make(&api, &project, json!({"name": "PinlessActor", "kind": "image", "exact": true, "fields": {"character": pinless_char}})).await;
+
+    let run_for = |name: &str| -> Runs {
+        serde_json::from_value(json!({"names": [name], "character_look": "default", "on": ["rental"], "takes": [chat_tests::id_of(40)]})).unwrap()
+    };
+
+    // 1. Delete Performer and reuse the name for a new IMAGE box with a different photo (sha_b).
+    //    PinnedActor must stay locked to its saved rawPin (sha_a), while PinlessActor follows live take 1 (sha_b).
+    folder.edit(|written| {
+        written.removed("Performer")?;
+        written.added("Performer", "", json!({"node_kind": "image"}).as_object().unwrap()).map(drop)
+    }).unwrap();
+    folder.update_lock(|lock| {
+        let held = lock.asset_mut("Performer", "image");
+        held.versions = vec![folder::Version {
+            id: "replacement-img-v1".into(),
+            number: 1,
+            files: folder::Files::from([("image".into(), sha_b.clone())]),
+            ..Default::default()
+        }];
+    }).unwrap();
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        super::character::snapshot(&mut snap, &lock, &run_for("PinnedActor"), "default").unwrap();
+        assert_eq!(snap.get("PinnedActor").unwrap().get("images"), Some(&json!([sha_a])));
+
+        let mut snap_pinless = folder.written().unwrap();
+        super::character::snapshot(&mut snap_pinless, &lock, &run_for("PinlessActor"), "default").unwrap();
+        assert_eq!(snap_pinless.get("PinlessActor").unwrap().get("images"), Some(&json!([sha_b])));
+    }
+
+    // 2. Replace Performer again with a VIDEO box reusing the same name.
+    //    PinnedActor must STILL succeed with sha_a (never fail because of the video replacement),
+    //    while PinlessActor fails cleanly because live take 1 is not an image.
+    folder.edit(|written| {
+        written.removed("Performer")?;
+        written.added("Performer", "", json!({"node_kind": "video"}).as_object().unwrap()).map(drop)
+    }).unwrap();
+    folder.update_lock(|lock| {
+        lock.assets.remove(&super::graph::name_key("Performer"));
+        let held = lock.asset_mut("Performer", "video");
+        held.versions = vec![folder::Version {
+            id: "replacement-vid-v1".into(),
+            number: 1,
+            files: folder::Files::from([("video".into(), video_sha.clone())]),
+            ..Default::default()
+        }];
+    }).unwrap();
+    {
+        let lock = folder.lock().unwrap();
+        let mut snap = folder.written().unwrap();
+        super::character::snapshot(&mut snap, &lock, &run_for("PinnedActor"), "default").unwrap();
+        assert_eq!(snap.get("PinnedActor").unwrap().get("images"), Some(&json!([sha_a])));
+
+        let mut snap_pinless = folder.written().unwrap();
+        let err = super::character::snapshot(&mut snap_pinless, &lock, &run_for("PinlessActor"), "default").unwrap_err();
+        assert_eq!(err.kind, api::error::Kind::Validation);
+        assert!(err.message.contains("<Performer.1>"), "expected ref name in error, got: {}", err.message);
+    }
+}

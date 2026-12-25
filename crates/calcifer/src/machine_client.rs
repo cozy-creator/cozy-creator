@@ -851,7 +851,8 @@ impl Machine {
                     .query(&[("after", after_s.as_str()), ("limit", limit_s.as_str())])
             })
             .await?;
-        json(resp).await
+        // One entry may be as large as any answer, with a little around it.
+        parse(&String::from_utf8_lossy(&bytes_bounded(resp, MAX_JSON_BYTES + 64 * 1024).await?))
     }
 
     /// Checks which opaque ciphertext blob identifiers the peer holds (`POST /v1/vaults/{vault_id}/blobs/held`).
@@ -1626,8 +1627,7 @@ async fn json<T: DeserializeOwned>(response: Response) -> Result<T, Error> {
 }
 
 fn parse<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
-    serde_json::from_str(text)
-        .map_err(|e| Error::Answer(format!("the machine answered unreadable JSON: {e}")))
+    executor_api::read_json(text.as_bytes()).map_err(|why| Error::Answer(format!("the machine answered unreadable JSON: {why}")))
 }
 
 async fn bytes_bounded(mut response: Response, max: usize) -> Result<Bytes, Error> {

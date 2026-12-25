@@ -161,6 +161,7 @@ pub(super) async fn delete(
 ) -> Result<Json<PackageDeleted>, Refusal> {
     let hub = origin(&api, query?.0.hub.as_deref())?;
     let deleted = (signed_in(&api, &hub)?.delete_package(&org, &name).await).map_err(|e| refusal(&hub, e))?;
+    api.releases.forget(&hub, &format!("{org}/{name}"));
     Ok(Json(PackageDeleted { package: deleted.package }))
 }
 
@@ -237,6 +238,7 @@ pub(super) async fn install(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option
 /// computer (`held::sent`).
 fn release_install(hub: &str, on: On, package: &str, release: &str, agreed: Option<api::calcifer::Agreed>, held: Option<(String, Vec<api::calcifer::StagedInput>)>) -> SubmitRun {
     let (card, inputs) = held.unwrap_or_default();
+    let release = v1::Release { card, ..v1::Release::of(package, release, "") };
     SubmitRun { project: None,
         agreed,
         stays: vec![],
@@ -244,10 +246,10 @@ fn release_install(hub: &str, on: On, package: &str, release: &str, agreed: Opti
         on,
         hub: hub.to_owned(),
         kind: RunKind::Warm,
-        target: format!("{package}@{release}"),
+        target: release.name(),
         spec: v1::RunSpec {
             kind: v1::RunKind::Warm,
-            source: Some(Source::Release(v1::Release { package: package.to_owned(), release: release.to_owned(), card, ..Default::default() })),
+            source: Some(Source::Release(release)),
             ..Default::default()
         },
         inputs,

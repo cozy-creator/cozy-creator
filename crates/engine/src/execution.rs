@@ -1032,12 +1032,19 @@ impl Engine {
         None
     }
 
-    /// Root directory for transient per-run working files (`staging/`, `scratch/`, `tmp/`, `executors/`).
+    /// The machine's own working folder (`tmp/`, `executors/`). A run's files are below `run_root`.
     pub(crate) fn run_data_root(&self) -> &Path {
         self.backend
             .sealed_vault
             .as_ref()
             .map_or(self.root.as_path(), |vault| vault.scratch_root())
+    }
+
+    /// Where the current scope's runs keep their files (`staging/`, `scratch/`, `results/`).
+    pub(crate) fn run_root(&self) -> io::Result<PathBuf> {
+        let Some(vault) = &self.backend.sealed_vault else { return Ok(self.root.clone()) };
+        let scope = crate::sealed_vault::current_scope().ok_or_else(crate::sealed_vault::missing_scope_io_error)?;
+        Ok(vault.run_root(&scope))
     }
 
     /// TensorFS store for per-run input/output objects. Separate from persistent model weights
@@ -1167,7 +1174,10 @@ impl Engine {
     }
     /// Filesystem custody is scoped independently of the machine's one GPU admission root.
     pub(crate) fn custody_root(&self, id: &str) -> io::Result<PathBuf> {
-        Ok(self.private_root(id)?.unwrap_or_else(|| self.run_data_root().to_path_buf()))
+        match self.private_root(id)? {
+            Some(root) => Ok(root),
+            None => self.run_root(),
+        }
     }
     pub(crate) fn root_objects_for(&self, id: &str, objects: &[tensorfs::format::ObjectRef]) -> io::Result<()> {
         match self.private_storage(id)? {
@@ -1248,7 +1258,7 @@ impl Engine {
             .collect();
         active.extend(self.run_table.active_ids_for_project(project_id));
         for id in active {
-            if let Err(error) = self.cancel(&id, actor) { tracing::warn!("run {id} of a project whose folder is gone: {error}"); }
+            if let Err(error) = self.cancel(&id, actor) { tracing::warn!("run {id} of a project whose folder is gone: {}", crate::private_io::kind(&error)); }
         }
         self.erase_project(project_id, ended, false)
     }
@@ -1349,7 +1359,7 @@ impl Engine {
         };
         for (project, roots) in projects {
             if roots.iter().any(|root| holds_project(root, &project)) { continue; }
-            if let Err(error) = self.forget_project(&project, "machine") { tracing::warn!("a project whose folder is gone keeps its records here: {error}"); }
+            if let Err(error) = self.forget_project(&project, "machine") { tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error)); }
         }
     }
     /// Keeps `objects` from the store's eviction while this machine runs, until the next sweep
@@ -1568,6 +1578,13 @@ impl Engine {
         let guard = self.backend.reader.as_ref().expect("local reader").lock().unwrap();
         f(&guard)
     }
+    /// See `Journal::as_it_reads`; `then` has the journal, not its readers' connection.
+    #[cfg(test)]
+    pub(crate) fn as_it_reads(self: &Arc<Self>, table: &'static str, then: impl FnOnce(&mut Journal) -> io::Result<()> + Send + 'static) {
+        let engine = Arc::downgrade(self);
+        let then = move || engine.upgrade().unwrap().with_journal(then).unwrap();
+        self.backend.reader.as_ref().unwrap().lock().unwrap().as_it_reads(table, then);
+    }
     pub(crate) fn bind_installation(
         &self,
         record: crate::journal::Installation,
@@ -1709,7 +1726,7 @@ impl Engine {
         let key = self.run_key(id);
         let progress = self.progress.lock();
         let sequence = self.with_journal_coalesced(|journal| {
-            let Some(product) = decide(&journal.products(id)?)? else {
+            let Some(product) = decide(&journal.products(id, 0)?)? else {
                 return Ok(0);
             };
             journal.append_product(id, progress.get(&key), &product)
@@ -1719,9 +1736,6 @@ impl Engine {
             self.notify_observed();
         }
         Ok(sequence)
-    }
-    pub(crate) fn products(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        self.read_journal(|j| j.products(id))
     }
     /// A line the machine writes to the run's log (`{"level", "text"}`).
     pub(crate) fn append_log(&self, id: &str, level: &str, text: &str) -> io::Result<u64> {
@@ -1915,9 +1929,19 @@ impl Engine {
         }
         self.with_journal_coalesced(|j| j.apply_attention(id))
     }
+    /// What is stored of run `id` after sequence `after`: its outputs, its settled calls and its log lines. Who wants those too that
+    /// are yet to be written flushes first (`flush_journal`); a run that has ended has none.
+    pub(crate) fn history(&self, id: &str, after: u64) -> io::Result<[Vec<crate::journal::StoredProduct>; 3]> {
+        let key = self.run_key(id);
+        if self.run_table.is_ephemeral_child(&key) {
+            return Ok([vec![], self.run_table.call_events(&key).unwrap_or_default(), vec![]]);
+        }
+        self.read_journal(|j| Ok([j.products(id, after)?, j.calls(id, after)?, j.logs(id, after)?]))
+    }
+    #[cfg(test)]
     pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
         self.flush_journal();
-        self.read_journal(|j| j.logs(id))
+        self.history(id, 0).map(|[_, _, logs]| logs)
     }
     /// A settled call of the run (`call` names it), recorded in the run's log once.
     /// Keeps the event in `RunTable` for fast duplicate suppression and flushes to SQLite
@@ -1939,13 +1963,10 @@ impl Engine {
         self.notify_observed();
         Ok(Some(seq))
     }
+    #[cfg(test)]
     pub(crate) fn calls(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        let key = self.run_key(id);
-        if self.run_table.is_ephemeral_child(&key) {
-            return Ok(self.run_table.call_events(&key).unwrap_or_default());
-        }
         self.flush_journal();
-        self.read_journal(|j| j.calls(id))
+        self.history(id, 0).map(|[_, calls, _]| calls)
     }
     pub(crate) fn commit_public_terminal(
         &self,
@@ -1973,7 +1994,7 @@ impl Engine {
             let dir = root.join("results").join(id);
             if let Err(error) = fs::remove_dir_all(&dir) {
                 if error.kind() != io::ErrorKind::NotFound {
-                    tracing::warn!(run = %id, "result copies were not removed immediately: {error}");
+                    crate::private_io::failed(self, id, "result copies were not removed immediately", &error);
                 }
             }
         }
@@ -3553,7 +3574,7 @@ impl Engine {
         // immediately on terminal completion and never expired by a TTL timer).
         // The last run of a project whose folder is gone takes its records with it (cl-1031).
         if let Some(scope) = record.invocation.local_private.as_ref().filter(|scope| record.state.terminal() && self.gone.lock().unwrap().contains(&scope.project_id)) {
-            if let Err(error) = self.erase_project(&scope.project_id, None, false) { tracing::warn!("a project whose folder is gone keeps its records here: {error}"); }
+            if let Err(error) = self.erase_project(&scope.project_id, None, false) { tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error)); }
         }
         Ok(record)
     }
@@ -3570,7 +3591,7 @@ impl Engine {
         }
         if record.invocation.local_private.is_some() {
             if let Err(error) = self.with_journal_coalesced(|journal| Ok(journal.said(record))) {
-                tracing::warn!("other programs still can't write to a project's records: {error}");
+                tracing::warn!("other programs still can't write to a project's records: {}", crate::private_io::kind(&error));
             }
         }
     }
@@ -3794,7 +3815,7 @@ impl Engine {
     /// Removes filesystem directories, in-memory state, and unreferenced store blobs after a
     /// journal purge. Caller MUST hold `self.object_custody`.
     fn reclaim_purged_artifacts(&self, purged: &crate::journal::PurgedExecution) -> io::Result<()> {
-        let run_root = self.run_data_root();
+        let run_root = self.run_root()?;
         let scope = self.current_vault_scope();
         for exec_id in &purged.execution_ids {
             let key = RunKey::new(scope.clone(), exec_id);
@@ -3973,7 +3994,7 @@ impl Engine {
         self.notify_activity();
         match returned {
             // Only bookkeeping: what the run made stands, and its end is written after.
-            Err(error) if crate::journal::unwritten(&error) => tracing::warn!("run {id}: its executor's return wasn't written: {error}"),
+            Err(error) if crate::journal::unwritten(&error) => crate::private_io::failed(self, id, "its executor's return wasn't written", &error),
             returned => drop(returned?),
         }
         Ok(())
@@ -4101,7 +4122,7 @@ impl Engine {
     pub(crate) fn drop_scratch(&self, id: &str) {
         let Ok(root) = self.custody_root(id) else { return };
         match fs::remove_dir_all(root.join("scratch").join(id)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => tracing::warn!(run = %id, "its scratch was not removed: {error}"),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => crate::private_io::failed(self, id, "its scratch was not removed", &error),
             _ => {}
         }
     }
@@ -4113,7 +4134,7 @@ impl Engine {
         source: &Path,
         value: Value,
         bindings: Vec<crate::journal::AssetBinding>,
-        adjustments: Vec<crate::journal::Adjustment>,
+        adjustments: Vec<executor_api::Adjustment>,
     ) -> io::Result<ResultRecord> {
         self.managed_result_record_inline(id, source, value, bindings, &HashMap::new(), adjustments)
     }
@@ -4128,7 +4149,7 @@ impl Engine {
         value: Value,
         bindings: Vec<crate::journal::AssetBinding>,
         inline_blobs: &HashMap<String, Vec<u8>>,
-        adjustments: Vec<crate::journal::Adjustment>,
+        adjustments: Vec<executor_api::Adjustment>,
     ) -> io::Result<ResultRecord> {
         let mut paths: Vec<_> = bindings.iter().map(|b| b.relative_path.clone()).collect();
         // A tree's member files are held beside its manifest, by digest (`tree_binding`).
@@ -4252,7 +4273,7 @@ impl Engine {
         self.backend.give_up_records();
         for scope in self.dispatch_scopes() {
             if let (_, Some(error)) = crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.write_ends(waits)) {
-                tracing::warn!("how a run ended couldn't be written: {error}");
+                tracing::warn!("how a run ended couldn't be written: {}", crate::private_io::kind(&error));
             }
         }
     }
@@ -4839,6 +4860,42 @@ mod tests {
         (dir, engine, crate::uuid::simple().to_string(), base.join("was"), base.join("now"))
     }
 
+    /// What fails for a project is in the machine's log by its kind, and never where the project is; what fails for a run of none,
+    /// with all the error says.
+    #[test]
+    fn the_log_says_a_projects_error_by_its_kind() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let (dir, engine, project, was, beside) = a_project_to_move();
+        let in_theirs = project_open(&project, &was, 1);
+        let theirs = goes_in(&engine, "theirs", &in_theirs);
+        let call = Invocation { parent: theirs.clone(), entrypoint: "upscale".into(), local_private: Some(in_theirs), ..Default::default() };
+        let call = engine.accept_child("actor", "theirs/0", "sha256:call", call, &engine.get(&theirs).unwrap(), None).unwrap().0.id;
+        let accepting = crate::journal::Accepting { id: "free", digest: "sha256:a", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let free = engine.accept_runs("actor", vec![accepting], true).unwrap().remove(0).unwrap().0.id;
+
+        // A folder is where its records' file would be, so they can't be opened.
+        fs::create_dir_all(beside.join(crate::private_io::AREA).join("objects.sqlite3")).unwrap();
+        let storage = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: beside.clone(), ordinary: false };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "1".repeat(64) };
+        fs::write(beside.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+
+        let logs = dir.path().join("logs");
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(crate::config::log_layer(&logs).unwrap()), || {
+            crate::private_io::failed(&engine, &theirs, "its size", &io::Error::other(format!("no room in {}", was.display())));
+            crate::private_io::failed(&engine, &call, "its scratch", &io::Error::other(format!("no room in {}", was.display())));
+            crate::private_io::failed(&engine, &free, "its size", &io::Error::other("no room in the machine's own folder"));
+            crate::private_io::admit(&engine, &storage, &marker.token, "actor").unwrap();
+        });
+        let said: String = fs::read_dir(&logs).unwrap().map(|file| fs::read_to_string(file.unwrap().path()).unwrap()).collect();
+        assert!(crate::private_io::records(&storage).err().unwrap().to_string().contains("objects.sqlite3"), "the run that needs them is told all");
+        assert!(said.contains("its size: other error") && said.contains("its size: no room in the machine's own folder"), "{said}");
+        assert!(said.contains("a project's records couldn't be opened: ") && said.contains("(SQLite error "), "{said}");
+        let kept: String = engine.logs(&theirs).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
+        assert!(kept.contains(&format!("its size: no room in {}", was.display())), "the run's own history has it all: {kept}");
+        assert!(kept.contains(&format!("upscale: its scratch: no room in {}", was.display())), "and what fails for a call of it: {kept}");
+        assert!(!said.contains(was.parent().unwrap().to_str().unwrap()), "{said}");
+    }
+
     /// Its folder went while a run of it went: it isn't gone once it's open where it moved to, before anything ran there and after.
     #[test]
     fn a_project_opened_where_it_moved_keeps_its_records() {
@@ -5371,7 +5428,7 @@ mod tests {
             .commit_public_terminal(&exec_id, b"terminal-events".to_vec())
             .unwrap();
         assert!(
-            !engine.run_data_root().join("results").join(&exec_id).exists(),
+            !engine.custody_root(&exec_id).unwrap().join("results").join(&exec_id).exists(),
             "results/<id>/ must be unlinked immediately after commit_public_terminal"
         );
 
@@ -5873,6 +5930,49 @@ mod tests {
             assert_eq!(res.artifacts.len(), 1);
             assert!(!engine.custody_root(&rec.id).unwrap().join("results").join(&rec.id).exists());
         });
+    }
+
+    /// cl-1612: on a rental each project counts its runs from 1.
+    #[test]
+    fn two_projects_runs_of_one_number_keep_their_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open_with_zero_trace(&dir.path().join("exec"), store, true, false).unwrap();
+        let projects = ["project:alpha", "project:beta"];
+        let start = |scope: &str, request: &str| {
+            crate::sealed_vault::within_scope(scope.into(), || {
+                let invocation = Invocation { package: "org/a".into(), entrypoint: "generate".into(), ..Invocation::default() };
+                let accepting = crate::journal::Accepting { id: request, digest: request, invocation, objects: &[], spec: b"{}" };
+                let (run, _) = engine.accept_runs("actor-a", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+                let spool = Spool(engine.staging(&run.id).unwrap());
+                fs::write(spool.0.join("image.png"), scope).unwrap();
+                (run.id, spool)
+            })
+        };
+        let runs = projects.map(|scope| {
+            engine.sealed_vault().unwrap().unlock_scope(scope, [0x77; 32], "actor-a").unwrap();
+            // Made by the unlock alone: a run makes its folders only below one that is there.
+            assert!(crate::sealed_vault::within_scope(scope.into(), || engine.run_root()).unwrap().is_dir());
+            start(scope, "first")
+        });
+        assert_eq!(runs[0].0, runs[1].0);
+        let results = [0, 1].map(|at| {
+            let (id, spool) = &runs[at];
+            crate::sealed_vault::within_scope(projects[at].into(), || engine.custody(id, &spool.0, serde_json::json!({}), vec!["image.png".into()])).unwrap().artifacts[0].sha256.clone()
+        });
+
+        // The end of one, and a sweep: a run that the other project doesn't have, and a folder whose run is gone.
+        let [(_, alpha), (_, beta)] = runs;
+        drop(beta);
+        let (_, second) = start("project:alpha", "second");
+        let left = crate::sealed_vault::within_scope("project:beta".into(), || engine.run_root()).unwrap().join("staging/2");
+        fs::create_dir_all(&left).unwrap();
+        assert_eq!((left.file_name(), left.parent() == second.0.parent()), (second.0.file_name(), false));
+        let catalog = crate::catalog::Catalog::new(&dir.path().join("generations")).unwrap();
+        let disk = || Ok(crate::reclaim::Disk { capacity: 100 << 30, available: 50 << 30, inodes: 0, available_inodes: 0 });
+        crate::reclaim::sweep(&crate::reclaim::Caches { engine: &engine, catalog: &catalog, bound: &HashSet::new(), kernels: None, memo: None, disk: &disk }).unwrap();
+        let own = projects.map(|scope| tensorfs::sha256::hex_digest(scope.as_bytes()));
+        assert_eq!((results, alpha.0.exists(), second.0.exists(), left.exists()), (own, true, true, false));
     }
 
     #[test]

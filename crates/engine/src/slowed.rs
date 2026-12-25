@@ -143,7 +143,7 @@ fn warn(engine: &Engine, id: &str, code: &'static str, text: &str) {
         }
         tracing::warn!("run {root}: {text}");
         if let Err(error) = engine.append_coded_warning(&root, code, text) {
-            tracing::warn!("run {root}: {code} not said: {error}");
+            crate::private_io::failed(&engine, &root, "a warning of it was not said", &error);
         }
     });
 }

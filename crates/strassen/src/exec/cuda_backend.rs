@@ -38,7 +38,7 @@ use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing, UploadSource};
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan_inner, gelu_erf};
-use crate::exec::expert_slots::ROOM;
+use crate::exec::expert_slots::{ExpertLayer, ROOM};
 #[cfg(feature = "cuda")]
 use crate::exec::expert_slots::{ExpertSlots, RunMark, SlotTable};
 #[cfg(feature = "cuda")]
@@ -898,7 +898,7 @@ struct PinnedWeightBuf {
     // Loaded by a plan that had room for its copy, so a missing one can't be had.
     copy_settled: bool,
     // All of a layer's experts, if this is the room for its slots.
-    experts: Option<experts::HostExperts>,
+    experts: Option<experts::SlotRoom>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1157,6 +1157,8 @@ struct CudaExecState {
     pinned: PinnedWeightCache<PinnedWeightBuf>,
     pinned_epoch: u64,
     expert_run: RunMark,
+    // Experts of layers that are getting another number of slots.
+    experts_in_ram: BTreeMap<WeightKey, Arc<experts::HostExperts>>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     /// For merging adapters into streamed weights whose merged copy doesn't fit in RAM.
     merge_work: Option<MergeWork>,
@@ -1301,6 +1303,7 @@ impl CudaExecState {
             pinned: PinnedWeightCache::new(),
             pinned_epoch: 1,
             expert_run: RunMark::default(),
+            experts_in_ram: BTreeMap::new(),
             staged: BTreeMap::new(),
             merge_work: None,
             events: BTreeMap::new(),
@@ -1474,6 +1477,8 @@ pub struct LiveExecBackend {
     /// session (e.g. `forward_prefix` -> `forward_step` -> `vae_decode`) whenever VRAM budget fits.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     retain_pinned_within_budget: bool,
+    /// Tensors of the running request, which stay on the card while experts can make way for its steps.
+    pub(crate) running: BTreeSet<u64>,
     // Fields drop in declaration order. Every live `DeviceBuf` in `cuda_state` and `tensor_store`
     // records its final event on an engine stream, so release them before dropping `engine` (`#5369`).
     engine: Arc<Engine>,
@@ -1538,6 +1543,7 @@ impl LiveExecBackend {
             inject_node_left_as_it_was: false,
             active_direct_input_ids: BTreeSet::new(),
             retain_pinned_within_budget: false,
+            running: BTreeSet::new(),
             engine,
         }
     }
@@ -1574,7 +1580,7 @@ impl LiveExecBackend {
 
     /// Settle a completed healthy request while keeping pinned weights, the high-water activation
     /// arena, and captured CUDA Graphs warm across back-to-back requests whenever VRAM headroom
-    /// comfortably allows (`pinned + arena + 2 GiB <= usable_budget_bytes`). Falls back to
+    /// comfortably allows (`pinned + arena + CROSS_PLAN_HEADROOM_BYTES <= usable_budget_bytes`). Falls back to
     /// [`ExecBackend::drain_ephemeral_keep_pinned`] on CPU, under tight VRAM caps
     /// (`--gpu-memory-limit 6GiB`), or when streaming ring slots were active.
     pub fn settle_request_keep_warm(&mut self) {
@@ -1593,13 +1599,15 @@ impl LiveExecBackend {
                 let scratch_bytes = state
                     .idle_scratch_bytes()
                     .saturating_sub(prepared_out_bytes) as u64;
+                // The number of expert slots is chosen for all of a model's steps together.
+                let headroom = if experts::has_slots(&state.pinned) { 0 } else { CROSS_PLAN_HEADROOM_BYTES };
                 state.staged.is_empty()
                     && usable_budget_bytes > 0
                     && state
                         .pinned
                         .total_bytes()
                         .saturating_add(scratch_bytes)
-                        .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
+                        .saturating_add(headroom)
                         <= usable_budget_bytes
             });
             if can_keep {
@@ -1818,6 +1826,20 @@ impl LiveExecBackend {
         0
     }
 
+    /// What the model of this session may hold of the card just now: its limit, or less while other programs hold more
+    /// than that leaves, without what is in use beside it.
+    pub(crate) fn room_for_model(&self) -> Option<u64> {
+        let limit = self.memory_limit()?;
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda()
+            && let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal())
+        {
+            let ours = pool.tracked_resident_bytes().saturating_add(pool.free_bytes()) as u64;
+            return Some(limit.min(ours).saturating_sub(self.uncounted_bytes()));
+        }
+        Some(limit)
+    }
+
     /// The GPU bytes this backend may hold: its cap, less what the driver and its libraries take.
     pub(crate) fn memory_limit(&self) -> Option<u64> {
         let cap = self.config.oom_limit_bytes.or_else(|| {
@@ -1834,6 +1856,50 @@ impl LiveExecBackend {
             return Some(cap.map_or(usable, |cap| cap.min(usable)));
         }
         cap
+    }
+
+    /// Whether the experts of `layers` can be page-locked.
+    pub(crate) fn has_ram_for_experts(&self, layers: &[ExpertLayer]) -> bool {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let missing = self.ram_missing_for(layers);
+            return experts::room_in_ram(missing as usize)
+                .inspect_err(|err| tracing::debug!("not all experts that should can leave the card: {err}"))
+                .is_ok();
+        }
+        let _ = layers;
+        false
+    }
+
+    pub(crate) fn has_experts_in_ram(&self, layer: &ExpertLayer) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            let up = &layer.weights.up_proj.scoped_cache_key();
+            return experts::in_ram(state).any(|(key, _)| key == (&*up.0, &*up.1));
+        }
+        let _ = layer;
+        false
+    }
+
+    /// The page-locked RAM that experts have, and what they could still get.
+    pub(crate) fn ram_for_experts(&self) -> u64 {
+        let budget = varena::global_pinned_host_budget();
+        let free = varena::ledger::host::admission(&varena::ledger::host::budget()).max(0) as u64;
+        let free = free.min(budget.remaining_bytes() as u64);
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return free + experts::in_ram(state).map(|(_, all)| all.bytes()).sum::<u64>();
+        }
+        free
+    }
+
+    /// Whether the experts of a layer are kept in RAM besides the card.
+    pub fn keeps_experts_in_ram(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return !state.experts_in_ram.is_empty() || experts::has_slots(&state.pinned);
+        }
+        false
     }
 
     /// Moves the longest idle tensors, up to `bytes` of them, to host memory, counting them in `total`. `in_use` stay.
@@ -1947,7 +2013,7 @@ impl LiveExecBackend {
         if tier_plan.bytes_to_move_to_host_ram == 0 {
             return Ok(());
         }
-        let in_use = self.active_direct_input_ids.clone();
+        let in_use = self.active_direct_input_ids.union(&self.running).copied().collect();
         self.move_idle_tensors(tier_plan.bytes_to_move_to_host_ram, protected_ids, &in_use, &mut 0)
     }
 
@@ -2387,6 +2453,12 @@ impl LiveExecBackend {
         };
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
+            // Any part of a layer's experts may be another now, not only the one whose key they go by.
+            state.experts_in_ram.retain(|key, _| match (replaced, changed_slots) {
+                (Some(binding), _) => key.0 != binding.0,
+                (None, Some(slots)) => !slots.contains(&key.0),
+                (None, None) => false,
+            });
             let before_bytes = state.pinned.total_bytes();
             let any_pinned_affected = state.pinned.keys_any(|k| affected(k));
             let any_staged_affected = state
@@ -8921,7 +8993,7 @@ impl ExecBackend for LiveExecBackend {
         }
         self.check_cuda_required("prepare")?;
         #[cfg(feature = "cuda")]
-        self.drop_other_expert_rooms(graph);
+        self.keep_experts(graph.expert_weights());
         if plan.target != ExecTarget::CpuRef && !self.engine.is_cuda() {
             return Err(ExecError::CudaRequired {
                 context: "prepare".to_owned(),
@@ -9035,7 +9107,6 @@ impl ExecBackend for LiveExecBackend {
             }
             Ok(())
         };
-        let rooms = graph.expert_rooms();
         for w in required_pinned.values() {
             check_encoded(w)?;
         }
@@ -9043,12 +9114,6 @@ impl ExecBackend for LiveExecBackend {
             if let ScheduleOp::WeightH2D { weights, .. } = op {
                 for w in weights {
                     check_encoded(w)?;
-                    if let Some((slots, ..)) = rooms.get(&w.scoped_cache_key()) {
-                        return Err(ExecError::Backend {
-                            context: w.key.clone(),
-                            detail: format!("{} experts a layer don't fit on this card", slots.count),
-                        });
-                    }
                 }
             }
         }
@@ -9056,7 +9121,14 @@ impl ExecBackend for LiveExecBackend {
         // Q1 Option-B: move coldest persistent request tensors to the planner-owned,
         // `PinnedHostBudget`-charged host-RAM tier before Ready if resident persistent tensors +
         // plan VRAM exceed the GPU cap (zero disk I/O, zero post-Ready allocations).
-        self.enforce_persistent_host_ram_tier(plan.peak_total_vram_bytes, 0, &BTreeSet::new())?;
+        // Beside slots, the weights of the model's other steps stay too.
+        #[cfg(feature = "cuda")]
+        let others = (self.cuda_state.as_ref())
+            .filter(|state| experts::beside_slots(&state.pinned, &required_pinned))
+            .map_or(0, |state| state.pinned.bytes_beside(&required_pinned));
+        #[cfg(not(feature = "cuda"))]
+        let others = 0;
+        self.enforce_persistent_host_ram_tier(plan.peak_total_vram_bytes + others, 0, &BTreeSet::new())?;
 
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
@@ -9751,6 +9823,7 @@ impl ExecBackend for LiveExecBackend {
         peak: u64,
         (requested, available): (u64, u64),
         in_use: &BTreeSet<u64>,
+        of_other_models: bool,
     ) -> u64 {
         // On a card without a limit of its own, what the driver took for graphs lowers it.
         #[cfg(feature = "cuda")]
@@ -9776,21 +9849,31 @@ impl ExecBackend for LiveExecBackend {
             _ => requested.saturating_sub(available).max(self.beyond_free(self.not_loaded(&read))),
         };
         let mut moved = 0;
-        if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), in_use, &mut moved) {
+        let mut in_use = in_use.clone();
+        if of_other_models {
+            in_use.extend(&self.running);
+        }
+        if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), &in_use, &mut moved) {
             tracing::warn!("idle tensors stay on the GPU: {error}");
         }
         // The tensors that are left count against the limit, weights don't.
         if moved >= lacking || past_limit(peak.saturating_add(self.tensor_store.resident_tensor_bytes())) {
             return moved;
         }
+        let stays = |key: &WeightKey| {
+            let mut of_its_slot = read.range((key.0.clone(), String::new())..);
+            read.contains_key(key) || of_other_models && of_its_slot.next().is_some_and(|((slot, _), _)| *slot == key.0)
+        };
         let lacking = lacking - moved;
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_ref() {
-            let victims = state.pinned.idle_victims(lacking, |key| read.contains_key(key));
-            return moved + self.evict_pinned(|pinned| pinned.evict_where(|key| victims.contains(key)));
+            let victims = state.pinned.idle_victims(lacking, stays);
+            let (removed, freed) = self.evict_pinned(|pinned| pinned.evict_where(|key| victims.contains(key)));
+            return moved + self.count_evicted(removed, freed);
         }
-        let victims = self.cpu_pinned.idle_victims(lacking, |key| read.contains_key(key));
-        moved + self.evict_cpu_pinned(|pinned| pinned.evict_where(|key| victims.contains(key)))
+        let victims = self.cpu_pinned.idle_victims(lacking, stays);
+        let (removed, freed) = self.cpu_pinned.evict_where(|key| victims.contains(key));
+        moved + self.count_evicted(removed.len(), freed)
     }
 
     fn calibrate_budget(
@@ -10433,14 +10516,15 @@ impl LiveExecBackend {
     fn evict_pinned(
         &mut self,
         evict: impl FnOnce(&mut PinnedWeightCache<PinnedWeightBuf>) -> (Vec<WeightKey>, u64),
-    ) -> u64 {
+    ) -> (usize, u64) {
         if let Ok(cuda) = self.engine.cuda_inner() {
             let _ = cuda.bind_thread_context();
         }
         let _ = self.engine.sync_compute();
         let _ = self.engine.sync_copy();
-        let Some(state) = self.cuda_state.as_mut() else { return 0 };
+        let Some(state) = self.cuda_state.as_mut() else { return (0, 0) };
         let (removed, freed) = evict(&mut state.pinned);
+        let count = removed.len();
         if !removed.is_empty() {
             let removed: BTreeSet<WeightKey> = removed.into_iter().collect();
             let retired = state.captured_plans.retire_referencing_keys(&removed);
@@ -10448,13 +10532,10 @@ impl LiveExecBackend {
                 self.engine.destroy_graph_slots(&retired);
             }
             retire_graphs(&self.engine, state, false);
-            self.stats.pinned_weights_evicted_total =
-                self.stats.pinned_weights_evicted_total.saturating_add(removed.len() as u64);
-            self.stats.pinned_bytes_evicted_total = self.stats.pinned_bytes_evicted_total.saturating_add(freed);
             self.stats.resident_pinned_bytes = state.pinned.total_bytes();
             self.stats.captured_graph_count = state.captured_plans.len() as u64;
         }
-        freed
+        (count, freed)
     }
 
     /// Evict just enough pinned weight slabs to free at least `target_bytes` (prioritizing
@@ -10465,20 +10546,18 @@ impl LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            return self.evict_pinned(|pinned| pinned.evict_to_free_bytes(target_bytes));
+            let (removed, freed) = self.evict_pinned(|pinned| pinned.evict_to_free_bytes(target_bytes));
+            return self.count_evicted(removed, freed);
         }
-        self.evict_cpu_pinned(|pinned| pinned.evict_to_free_bytes(target_bytes))
+        let (removed, freed) = self.cpu_pinned.evict_to_free_bytes(target_bytes);
+        self.count_evicted(removed.len(), freed)
     }
 
-    fn evict_cpu_pinned(
-        &mut self,
-        evict: impl FnOnce(&mut PinnedWeightCache<Vec<u8>>) -> (Vec<WeightKey>, u64),
-    ) -> u64 {
-        let (removed, freed) = evict(&mut self.cpu_pinned);
+    fn count_evicted(&mut self, removed: usize, freed: u64) -> u64 {
         let stats = &mut self.stats;
-        stats.pinned_weights_evicted_total = stats.pinned_weights_evicted_total.saturating_add(removed.len() as u64);
+        stats.pinned_weights_evicted_total = stats.pinned_weights_evicted_total.saturating_add(removed as u64);
         stats.pinned_bytes_evicted_total = stats.pinned_bytes_evicted_total.saturating_add(freed);
-        stats.resident_pinned_bytes = self.cpu_pinned.total_bytes();
+        self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
         freed
     }
 
@@ -10602,6 +10681,7 @@ impl LiveExecBackend {
                     *guard = None;
                 }
                 if clear_pinned && target == usize::MAX {
+                    state.experts_in_ram.clear();
                     state.pinned.clear();
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
                     state.warm_graph_fast_paths.clear();
@@ -12638,7 +12718,9 @@ impl LiveExecBackend {
         }
         let mut rooms = graph.expert_rooms();
         rooms.retain(|k, _| required_pinned.contains_key(k) && !state.pinned.contains_key(k));
-        experts::room_in_ram(rooms.values().map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
+        let in_ram = &mut state.experts_in_ram;
+        let unread = rooms.values().filter(|(_, weights, _)| !in_ram.contains_key(&weights.up_proj.scoped_cache_key()));
+        experts::room_in_ram(unread.map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
         let mut missing_keys: Vec<(WeightKey, u64)> = required_pinned
             .iter()
             .filter(|(k, _)| {
@@ -12960,7 +13042,15 @@ impl LiveExecBackend {
         if done.is_ok() {
             let load = |w: &WeightRef| load_weight_for_dma_ref(host_weights, weight_source, w);
             done = rooms.into_iter().try_for_each(|(key, (slots, weights, experts))| {
-                loaded.push((key, experts::load(cuda, slots, weights, experts, load)?));
+                let layer = weights.up_proj.scoped_cache_key();
+                let all = match in_ram.get(&layer) {
+                    Some(all) => Arc::clone(all),
+                    None => Arc::new(experts::read(cuda, slots, weights, experts, load)?),
+                };
+                // They stay in RAM if there is no room for the slots.
+                in_ram.insert(layer.clone(), Arc::clone(&all));
+                loaded.push((key, experts::make_room(cuda, slots, all)?));
+                in_ram.remove(&layer);
                 uploaded_bytes = uploaded_bytes.saturating_add(slots.first());
                 Ok(())
             });
@@ -18268,25 +18358,6 @@ impl LiveExecBackend {
                     num_heads,
                     rows_per_head,
                     cols,
-                    stream,
-                )
-                .map_err(|e| map_strassen_err(&node.name, 0, e))
-            }
-            OpKind::AimGateFuse { swapped } => {
-                let att_desc = input_descs[0];
-                let [batch, hw, channels] =
-                    [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
-                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: "CUDA AimGateFuse requires conv_vae sidecar ops".to_owned(),
-                })?;
-                let att_ptr = ptr_of(&input_slices[0].1)?;
-                let conv_ptr = ptr_of(&input_slices[1].1)?;
-                let cmap_ptr = ptr_of(&input_slices[2].1)?;
-                let smap_ptr = ptr_of(&input_slices[3].1)?;
-                let out_ptr = ptr_of(&output_slices[0].1)?;
-                cv.aim_gate_fuse_f32(
-                    att_ptr, conv_ptr, cmap_ptr, smap_ptr, out_ptr, batch, channels, hw, *swapped,
                     stream,
                 )
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
@@ -26875,66 +26946,6 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
-            OpKind::AimGateFuse { swapped } => {
-                let att_desc = input_descs[0];
-                let conv_desc = input_descs[1];
-                let cmap_desc = input_descs[2];
-                let smap_desc = input_descs[3];
-                let out_desc = output_descs[0];
-                let [batch, hw, channels] =
-                    [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
-                let att_off = input_slices[0].1.offset as usize;
-                let conv_off = input_slices[1].1.offset as usize;
-                let cmap_off = input_slices[2].1.offset as usize;
-                let smap_off = input_slices[3].1.offset as usize;
-                let out_off = output_slices[0].1.offset as usize;
-                for bi in 0..batch {
-                    for pos in 0..hw {
-                        let sm = read_elem_f32(
-                            &self.cpu_arena,
-                            smap_off,
-                            bi * hw + pos,
-                            smap_desc.dtype,
-                        )?;
-                        let s_gate = exec_sigmoid_f64(f64::from(sm)) as f32;
-                        let row_off = (bi * hw + pos) * channels;
-                        for ci in 0..channels {
-                            let cm = read_elem_f32(
-                                &self.cpu_arena,
-                                cmap_off,
-                                bi * channels + ci,
-                                cmap_desc.dtype,
-                            )?;
-                            let c_gate = exec_sigmoid_f64(f64::from(cm)) as f32;
-                            let a_val = read_elem_f32(
-                                &self.cpu_arena,
-                                att_off,
-                                row_off + ci,
-                                att_desc.dtype,
-                            )?;
-                            let c_val = read_elem_f32(
-                                &self.cpu_arena,
-                                conv_off,
-                                (bi * channels + ci) * hw + pos,
-                                conv_desc.dtype,
-                            )?;
-                            let out_v = if !*swapped {
-                                a_val * c_gate + c_val * s_gate
-                            } else {
-                                a_val * s_gate + c_val * c_gate
-                            };
-                            write_elem_f32(
-                                &mut self.cpu_arena,
-                                out_off,
-                                row_off + ci,
-                                out_desc.dtype,
-                                out_v,
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
-            }
             OpKind::Conv1d {
                 in_channels,
                 out_channels,
@@ -29622,7 +29633,7 @@ mod cr444_runtime_safety_tests {
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let release = |be: &mut LiveExecBackend, peak, lacked| {
-            be.release_idle(&g, &ladder.plans[0], peak, lacked, &in_use)
+            be.release_idle(&g, &ladder.plans[0], peak, lacked, &in_use, false)
         };
         assert_eq!(release(&mut be, 257, (1, 0)), 0);
         assert_eq!(release(&mut be, 65, (256, 255)), 64);

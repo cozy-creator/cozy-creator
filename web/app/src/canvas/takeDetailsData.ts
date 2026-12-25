@@ -1,11 +1,12 @@
 /**
- * Pure provenance extraction for Focus mode's expandable Take Details inspector (cl-1411).
+ * Pure provenance extraction for Focus mode's Take Details bar and inspector (cl-1411, cl-1629).
  *
  * Reads a landed take snapshot from `GET /v1/projects/{id}/nodes?names=<name>.<version>&full=true`
  * and extracts what actually generated that take:
  * - resolved model (including Auto-routed tool/checkpoint overrides)
  * - attached LoRA(s) with strength when present
- * - prompt (primary prompt field or beat descriptions)
+ * - original prompt (primary prompt field)
+ * - enhanced prompt + rewriter label (from `fields.enhanced[model_key]` when distinct from original)
  * - negative prompt (when set)
  * - client-specified seed (ONLY from `fields.seed`, never auto-generated `take.seed`)
  * Returns `null` for imported takes or takes with no generation metadata.
@@ -16,6 +17,7 @@ import {
   isAutoTool,
   isAuxiliaryModelSlot,
   lookupTool,
+  PRIMARY_MODEL_SLOTS,
   resolvePrimaryModelSlot,
   resolveToolLabel,
   slotLeaf,
@@ -36,10 +38,16 @@ export interface TakeModelDetail {
   extraModels: Array<{ slot: string; ref: string; label: string }>
 }
 
+export interface TakeEnhancedPromptDetail {
+  text: string
+  rewriterLabel: string | null
+}
+
 export interface TakeDetailsData {
   model: TakeModelDetail | null
   loras: TakeLoraDetail[]
   originalPrompt: string | null
+  enhancedPrompt: TakeEnhancedPromptDetail | null
   negativePrompt: string | null
   seed: string | null
   routed: AutoRouteProvenance | null
@@ -301,6 +309,165 @@ function extractNegativePrompt(fields: Record<string, unknown>): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null
 }
 
+function stripToolPrefix(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith("_/")) return trimmed.slice(2).trim()
+  if (trimmed.startsWith("local/")) return trimmed.slice(6).trim()
+  return trimmed
+}
+
+function normalizeEnhancedKey(raw: string): string {
+  return stripToolPrefix(raw).toLowerCase()
+}
+
+function normalizeToolIdForEnhanced(raw?: string | null): string {
+  if (typeof raw !== "string") return ""
+  return normalizeEnhancedKey(stripRelease(raw))
+}
+
+function matchesToolKey(normKey: string, normTool: string): boolean {
+  if (!normTool) return false
+  return normKey === normTool || normKey.startsWith(`${normTool}@`)
+}
+
+function formatRewriterLabel(entry: Record<string, unknown>): string | null {
+  const explicit = typeof entry.rewriter_label === "string" ? entry.rewriter_label.trim() : ""
+  if (explicit) return explicit
+  const raw = typeof entry.rewriter === "string" ? entry.rewriter.trim() : ""
+  if (!raw) return null
+  const withoutRelease = stripRelease(raw)
+  const lower = withoutRelease.toLowerCase()
+  if (
+    lower === "qwen4" ||
+    lower === "qwen-4" ||
+    lower === "auto" ||
+    lower === "default" ||
+    lower === "_/prompt-enhancer/enhance" ||
+    lower === "prompt-enhancer/enhance"
+  ) {
+    return "Qwen-4"
+  }
+  if (lower === "official" || lower === "native") {
+    return "Official"
+  }
+  if (lower === "off" || lower === "raw" || lower === "none") {
+    return null
+  }
+  const clean = stripToolPrefix(withoutRelease)
+  return clean || null
+}
+
+function extractPrimaryModelRefFromFields(fields: Record<string, unknown>): string | null {
+  if (!isPlainObject(fields.models)) return null
+  const entries = Object.entries(fields.models)
+    .map(([slot, value]) => {
+      const ref =
+        typeof value === "string"
+          ? value.trim()
+          : isPlainObject(value) && typeof value.ref === "string"
+            ? value.ref.trim()
+            : ""
+      return { slot: slotLeaf(slot), ref }
+    })
+    .filter((item) => item.ref.length > 0 && !isAuxiliaryModelSlot(item.slot))
+    .sort((a, b) => a.slot.localeCompare(b.slot))
+  for (const preferred of PRIMARY_MODEL_SLOTS) {
+    const found = entries.find((item) => item.slot.toLowerCase() === preferred)
+    if (found) return found.ref
+  }
+  return entries[0]?.ref ?? null
+}
+
+/**
+ * Extracts the enhanced prompt provenance entry that actually generated `take` from `fields.enhanced`.
+ * Returns `null` when absent, explicitly disabled (`fields.rewriter` is off/raw/none), empty,
+ * or identical (trimmed) to `originalPrompt`.
+ */
+export function extractEnhancedPrompt(
+  take: NodeTakeSnapshot,
+  fields: Record<string, unknown>,
+  effectiveToolId?: string | null,
+  originalPrompt?: string | null,
+): TakeEnhancedPromptDetail | null {
+  if (typeof fields.rewriter === "string" && /^(off|raw|none)$/i.test(fields.rewriter.trim())) {
+    return null
+  }
+  const rawEnhanced = fields.enhanced
+  if (!isPlainObject(rawEnhanced)) return null
+
+  const candidates: Array<{
+    normKey: string
+    entry: Record<string, unknown>
+    text: string
+    active: boolean
+  }> = []
+
+  for (const [key, value] of Object.entries(rawEnhanced)) {
+    if (!isPlainObject(value) || value.active === false) continue
+    const text = typeof value.prompt === "string" ? value.prompt.trim() : ""
+    if (!text) continue
+    candidates.push({
+      normKey: normalizeEnhancedKey(key),
+      entry: value,
+      text,
+      active: value.active === true,
+    })
+  }
+
+  if (candidates.length === 0) return null
+
+  const normTool = normalizeToolIdForEnhanced(effectiveToolId ?? take.routed?.tool ?? take.tool)
+  const rawCheckpoint = take.routed?.checkpoint?.trim() || extractPrimaryModelRefFromFields(fields) || ""
+  const normCheckpoint = rawCheckpoint ? stripRelease(rawCheckpoint).trim().toLowerCase() : ""
+  const plainCheckpoint = normCheckpoint ? normalizeEnhancedKey(normCheckpoint) : ""
+
+  let selected: (typeof candidates)[number] | undefined
+
+  if (normTool) {
+    // 1. When the take's concrete tool is known, strictly match that tool only (never cross-contaminate across models).
+    const toolMatches = candidates.filter((candidate) => matchesToolKey(candidate.normKey, normTool))
+    if (toolMatches.length === 0) return null
+
+    if (normCheckpoint) {
+      // With a known checkpoint, accept only the exact checkpoint key or bare tool key (never a different @checkpoint).
+      const checkpointKeys = new Set([
+        `${normTool}@${normCheckpoint}`,
+        `${normTool}@${plainCheckpoint}`,
+      ])
+      selected =
+        toolMatches.find((candidate) => candidate.active && checkpointKeys.has(candidate.normKey)) ??
+        toolMatches.find((candidate) => checkpointKeys.has(candidate.normKey)) ??
+        toolMatches.find((candidate) => candidate.active && candidate.normKey === normTool) ??
+        toolMatches.find((candidate) => candidate.normKey === normTool)
+    } else {
+      // Without a checkpoint override, strictly prefer exact `<tool>` over `<tool>@<checkpoint>`.
+      selected =
+        toolMatches.find((candidate) => candidate.active && candidate.normKey === normTool) ??
+        toolMatches.find((candidate) => candidate.normKey === normTool) ??
+        toolMatches.find((candidate) => candidate.active) ??
+        (toolMatches.length === 1 ? toolMatches[0] : undefined)
+    }
+  } else {
+    // 2. Only when tool provenance is absent: fall back to an active entry, else sole non-empty entry.
+    selected = candidates.find((candidate) => candidate.active)
+    if (!selected && candidates.length === 1) {
+      selected = candidates[0]
+    }
+  }
+
+  if (!selected) return null
+
+  const trimmedOriginal = originalPrompt?.trim() ?? ""
+  if (trimmedOriginal && selected.text === trimmedOriginal) {
+    return null
+  }
+
+  return {
+    text: selected.text,
+    rewriterLabel: formatRewriterLabel(selected.entry),
+  }
+}
+
 /**
  * Extracts ONLY a client-specified seed from `take.fields.seed`.
  * Never reads `take.seed`, which Calcifer populates with an auto-generated random seed when the user left Seed unset.
@@ -331,10 +498,11 @@ export function extractTakeDetails(
   const toolObj = lookupTool(tools, effectiveToolId, takeKind(take, fields))
   const { model, loras } = extractModelAndLoras(take, fields, tools)
   const originalPrompt = extractOriginalPrompt(fields, toolObj)
+  const enhancedPrompt = extractEnhancedPrompt(take, fields, effectiveToolId, originalPrompt)
   const negativePrompt = extractNegativePrompt(fields)
   const seed = extractClientSeed(fields)
 
-  if (!model && loras.length === 0 && !originalPrompt && !negativePrompt && !seed) {
+  if (!model && loras.length === 0 && !originalPrompt && !enhancedPrompt && !negativePrompt && !seed) {
     return null
   }
 
@@ -342,6 +510,7 @@ export function extractTakeDetails(
     model,
     loras,
     originalPrompt,
+    enhancedPrompt,
     negativePrompt,
     seed,
     routed: take.routed ?? null,
