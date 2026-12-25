@@ -261,12 +261,12 @@ pub(crate) fn put(
     items: Vec<v1::Predicted>,
     admission: crate::machine::lifecycle::Admission,
 ) -> Result<(), Error> {
-    let mut identities = vec![];
+    let (mut identities, mut connected) = (vec![], vec![]);
     let requests: Vec<v1::RunRequest> = (items.into_iter())
-        .map(|v1::Predicted { key, spec, interface: _, connected }| {
+        .map(|v1::Predicted { key, spec, interface: _, connected: while_connected }| {
             let id = format!("{prefix}{key}");
-            if connected {
-                lock(&runs.service.engine.connected_items).insert(id.clone(), (actor, crate::sealed_vault::current_scope()));
+            if while_connected {
+                connected.push((id.clone(), (actor, crate::sealed_vault::current_scope())));
             }
             identities.push((id.clone(), crate::runs::identity(spec.clone()).unwrap_or_default()));
             if let Some(value) = crate::runs::identity_value(spec.clone()) {
@@ -286,6 +286,8 @@ pub(crate) fn put(
     let ids: Vec<String> = requests.iter().map(|request| request.id.clone()).collect();
     let list = (crate::runs::actor_id(actor), prefix);
     lock(&LISTED).insert(list.clone(), ids.clone());
+    // Only now that they're listed: `forget` takes the others away.
+    lock(&runs.service.engine.connected_items).extend(connected);
     // A prepare list's order is its items' order in the download line (cl-1278).
     let moved = if prefix == PREPARE { placed(&ids) } else { vec![] };
     lock(&PREDICTED).extend(identities);
@@ -389,7 +391,13 @@ fn forget(runs: &Runs) {
             false => runs.purge_artifacts(actor, &id).map(|()| true),
         });
         match done {
-            Ok(true) => drop(lock(&runs.service.engine.connected_items).remove(&id)),
+            Ok(true) => {
+                let mut connected = lock(&runs.service.engine.connected_items);
+                // Listed again since, it's kept.
+                if !lock(&LISTED).values().flatten().any(|listed| *listed == id) {
+                    connected.remove(&id);
+                }
+            }
             Ok(false) => {}
             Err(error) => tracing::warn!("a list item nobody waits for couldn't be erased, and is tried again: {}", error.code),
         }

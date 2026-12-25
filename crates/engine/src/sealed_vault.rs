@@ -1386,7 +1386,7 @@ impl Drop for ScopeUse {
     }
 }
 
-/// One Status stream of a key: while it has any, what it opened stays open.
+/// One Status stream of a key, or one connection it opened something over (`Openers`): while it has any, what it opened stays open.
 pub(crate) struct Connected {
     vault: Arc<SealedVaultManager>,
     actor: String,

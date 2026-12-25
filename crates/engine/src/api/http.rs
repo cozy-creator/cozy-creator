@@ -2575,13 +2575,13 @@ mod tests {
         let request = Request::post(format!("/v1/vault-scopes/{SCOPE}/unlock")).header(header::AUTHORIZATION, &auth);
         assert_eq!(send(&mut app, request.body(Body::from(body)).unwrap()).await.status(), StatusCode::OK);
 
-        // Nothing answers at their Hub, so both are being prepared until they're dropped.
+        // Their Hub can't be reached, so both are being prepared until they're dropped.
         let spec = |prompt: &str| v1::RunSpec {
             kind: v1::RunKind::Call,
             source: Some(v1::Source::Release(v1::Release { package: "author/package".into(), ..Default::default() })),
             entrypoint: "draw".into(),
             payload: Some(v1::Json::parse(serde_json::json!({ "prompt": prompt }).to_string()).unwrap()),
-            hub: Some(v1::HubAccess { origin: "https://127.0.0.1:1".into(), ..Default::default() }),
+            hub: Some(v1::HubAccess { origin: "https://hub.invalid".into(), ..Default::default() }),
             ..Default::default()
         };
         let connected = v1::Predicted { key: "connected".into(), spec: spec("a field"), connected: true, ..Default::default() };
@@ -2622,8 +2622,9 @@ mod tests {
         lists(&[&connected, &kept]).await;
         states(["going", "going"]).await;
         // Its record tells nothing of its request.
-        let asked = crate::runs::identity(connected.spec.clone()).unwrap();
-        assert!(!serde_json::to_string(&record(&ids[0]).unwrap()).unwrap().contains(asked.trim_start_matches("sha256:")));
+        let tensorfs = Some(v1::TensorFSOptions { endpoint: "https://hub.invalid".into(), ..Default::default() });
+        let request = crate::runs::identity(v1::RunSpec { kind: v1::RunKind::Warm, tensorfs, ..connected.spec.clone() }).unwrap();
+        assert_eq!(record(&ids[0]).unwrap().submission.unwrap().invocation_digest, crate::ahead::digest(&request));
 
         drop(first);
         tokio::time::sleep(Duration::from_millis(200)).await;
