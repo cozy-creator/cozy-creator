@@ -33,4 +33,4 @@ kernels="$home/.cozy/sidecars/v0.30.0-dev"; install -d -o $who -g $who -m700 "$h
 for f in /usr/local/lib/cozy/strassen/*; do [ ! -e "$f" ] || [ -e "$kernels/${f##*/}" ] || ln -s "$f" "$kernels/"; done; chown -hR $who: "$home/.cozy/sidecars"; say "its kernels: $(ls "$kernels" | wc -l) files, $(find "$kernels" -type f | wc -l) of them for these builds"
 cp -r "$here/bins" "$here/card.py" "$home/"; chown -R $who: "$home/bins" "$home/card.py"; chmod 755 "$home"/bins/*
 say "the machine: $(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader), load $(cut -d' ' -f1 /proc/loadavg)"
-su - $who -c "timeout 2700 python3 -u ~/card.py ~/bins ~/out $*" || say "card.py ended with $?"
+su - $who -c "unset XDG_RUNTIME_DIR; timeout 2700 python3 -u ~/card.py ~/bins ~/out $*" || say "card.py ended with $?"
