@@ -70,8 +70,8 @@ pub(crate) struct Status {
     #[serde(default)]
     pub pinned: bool,
     /// While `waiting_activation`: the runs in flight it waits for, by their callers' ids
-    /// (or opaque `"sealed:<n>"` placeholders on sealed-vault workers).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// (or opaque `"sealed:<n>"` placeholders for projects' runs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "undigested")]
     pub waiting_on: Vec<String>,
     /// Every state it passed through: the update's run log.
     #[serde(default)]
@@ -91,9 +91,15 @@ pub(crate) struct Step {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub completed: u32,
     /// A `waiting_activation` step's runs in flight, by their callers' ids
-    /// (or opaque `"sealed:<n>"` placeholders on sealed-vault workers).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// (or opaque `"sealed:<n>"` placeholders for projects' runs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "undigested")]
     pub waiting_for: Vec<String>,
+}
+
+/// Ids of runs as an earlier build recorded them, each project's run (`p:<sha256>`) as its placeholder.
+fn undigested<'de, D: serde::Deserializer<'de>>(ids: D) -> Result<Vec<String>, D::Error> {
+    let ids = Vec::<String>::deserialize(ids)?;
+    Ok(ids.into_iter().enumerate().map(|(n, id)| if id.starts_with("p:") { format!("sealed:{}", n + 1) } else { id }).collect())
 }
 
 fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
@@ -628,6 +634,20 @@ impl Updates {
             ended.drain(..over);
             let _ = write_json(&paths.update("ended.json"), &ended);
             let _ = write_json(&paths.update("queued.json"), &queued);
+        }
+        // What an earlier build recorded of projects' runs goes now, not with the next update (`undigested`).
+        let digests = |name: &str| fs::read(paths.update(name)).is_ok_and(|raw| raw.windows(3).any(|at| at == b"\"p:"));
+        let clean = || -> io::Result<()> {
+            if let Some(status) = status.as_ref().filter(|_| digests("status.json")) {
+                write_json(&paths.update("status.json"), status)?;
+            }
+            if digests("ended.json") {
+                write_json(&paths.update("ended.json"), &ended)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = clean() {
+            tracing::warn!("the records of earlier updates couldn't be written again: {error}");
         }
         Ok(Arc::new(Self {
             paths,
@@ -3349,5 +3369,58 @@ mod tests {
 
         engine.fail_unstarted(&child.id, "canceled", "child ended").unwrap();
         assert!(updates.running().is_empty());
+    }
+
+    /// On a person's computer too: what an update waits for is written to plain files, and a project's run is only counted there.
+    #[test]
+    fn an_updates_records_only_count_a_projects_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = platform::durable::canonical(dir.path()).unwrap();
+        let (engine_dir, project) = (base.join("engine"), base.join("project"));
+        for made in [&engine_dir.join("update"), &project] {
+            fs::create_dir_all(made).unwrap();
+        }
+        let engine = crate::execution::Engine::open(&engine_dir, crate::storage::open(&base.join("store")).unwrap()).unwrap();
+        let paths = Paths::new(&engine_dir, &base);
+
+        // What an earlier build left.
+        let digest = format!("p:{}", "ab".repeat(32));
+        let step = Step { state: "waiting_activation".into(), total: 2, waiting_for: vec![digest.clone(), "run-free".into()], ..Default::default() };
+        let before = Status { operation: "op-before".into(), state: "succeeded".into(), history: vec![step], ..Default::default() };
+        write_json(&paths.update("status.json"), &before).unwrap();
+        write_json(&paths.update("ended.json"), &[&before]).unwrap();
+        let updates = Updates::open(paths.clone(), engine.clone(), None, None).unwrap();
+        for name in ["status.json", "ended.json"] {
+            let raw = fs::read_to_string(paths.update(name)).unwrap();
+            assert!(!raw.contains(&digest) && raw.contains(r#""waiting_for":["sealed:1","run-free"]"#), "{name}: {raw}");
+        }
+
+        let storage = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: project.clone(), ordinary: true };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "1".repeat(64) };
+        fs::write(project.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        crate::private_io::register(&storage, &marker.token, "actor").unwrap();
+        let theirs = crate::journal::Invocation { local_private: Some(storage), ..Default::default() };
+        let goes = |id: &str, invocation: crate::journal::Invocation| {
+            let accepting = crate::journal::Accepting { id, digest: "sha256:a", invocation, objects: &[], spec: b"{}" };
+            let run = engine.accept_runs("actor", vec![accepting], true).unwrap().remove(0).unwrap().0;
+            assert!(engine.claim_for_test(&run.id).unwrap());
+            run
+        };
+        let (root, free) = (goes("run-theirs", theirs.clone()), goes("run-free", Default::default()));
+        assert_eq!(updates.running(), ["sealed:1", "run-free"]);
+
+        // A call of it that outlasts it.
+        let call = crate::journal::Invocation { parent: root.id.clone(), ..theirs };
+        let (call, _) = engine.accept_child("actor", "run-theirs/0", "sha256:call", call, &root, None).unwrap();
+        assert!(engine.claim_for_test(&call.id).unwrap());
+        engine.fail_unstarted(&root.id, "canceled", "root ended").unwrap();
+        assert_eq!(updates.running(), ["run-free", "sealed:1"]);
+
+        // The journal can't be read: what this process has in hand still counts.
+        engine.mark_owned_for_test(&free.id, true);
+        let journal = rusqlite::Connection::open(engine_dir.join("executions.sqlite3")).unwrap();
+        journal.execute_batch("ALTER TABLE executions RENAME TO gone").unwrap();
+        assert_eq!(updates.running(), ["sealed:1", "sealed:2"]);
+        journal.execute_batch("ALTER TABLE gone RENAME TO executions").unwrap();
     }
 }

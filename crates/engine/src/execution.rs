@@ -2462,9 +2462,9 @@ impl Engine {
     /// Active (`Starting | Running`) runs across the machine for runtime-update draining
     /// (`Updates::running`).
     ///
-    /// - On unscoped engines: returns caller IDs from the local SQLite journal (where
-    ///   `local_private` runs are already stored as `p:<sha256>`) plus any active in-memory
-    ///   `RunTable` runs (`cl-1495`) not already covered by an active parent/root.
+    /// - On unscoped engines: returns caller IDs from the local SQLite journal plus any active
+    ///   in-memory `RunTable` runs (`cl-1495`) not already covered by an active parent/root; a
+    ///   project's run (`local_private`) is a placeholder too.
     /// - On sealed-vault engines (`zero_trace || encrypt_objects == Ephemeral`): aggregates active
     ///   runs across every unlocked vault scope's in-memory SQLite journal and `RunTable` without
     ///   ever reading or returning raw `request_id`s, `scope_id`s, `project_id`s, or package names,
@@ -2520,12 +2520,15 @@ impl Engine {
         }
 
         let mut started_exec_ids: HashSet<String> = HashSet::new();
-        let mut out: Vec<String> = Vec::new();
-        if let Ok(rows) = self.read_journal(|journal| journal.started_ids()) {
-            for (exec_id, caller_id) in rows {
-                if started_exec_ids.insert(exec_id) {
-                    out.push(caller_id);
-                }
+        let mut out: Vec<Option<String>> = Vec::new();
+        let rows = self.read_journal(|journal| journal.started_ids()).unwrap_or_else(|err| {
+            tracing::warn!("update drain: unable to inspect active runs: {}", crate::private_io::kind(&err));
+            // Those this process has in hand.
+            self.owned.shown().iter().filter(|key| key.scope.is_none()).map(|key| (key.id.clone(), None)).collect()
+        });
+        for (exec_id, caller_id) in rows {
+            if started_exec_ids.insert(exec_id) {
+                out.push(caller_id);
             }
         }
         for (scope, rec) in self.run_table.active_all() {
@@ -2545,17 +2548,23 @@ impl Engine {
                 };
                 if started_exec_ids.insert(dedup_id) {
                     let caller_id = match rec.submission.as_ref() {
-                        Some(sub) if !sub.request_id.is_empty() => crate::journal::stored_id(
-                            rec.invocation.local_private.as_ref(),
-                            &sub.request_id,
-                        ),
-                        _ => rec.id.clone(),
+                        _ if rec.invocation.local_private.is_some() => None,
+                        Some(sub) if !sub.request_id.is_empty() => Some(sub.request_id.clone()),
+                        _ => Some(rec.id.clone()),
                     };
                     out.push(caller_id);
                 }
             }
         }
-        out
+        let mut sealed = 0;
+        out.into_iter()
+            .map(|id| {
+                id.unwrap_or_else(|| {
+                    sealed += 1;
+                    format!("sealed:{sealed}")
+                })
+            })
+            .collect()
     }
     fn select(
         &self,
