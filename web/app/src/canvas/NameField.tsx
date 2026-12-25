@@ -53,6 +53,7 @@ export function NameField({ name, draft, onCancel }: { name: string; draft: stri
     <input
       ref={input}
       className="nm-field canvas-control"
+      autoComplete="off"
       aria-label="Name"
       spellCheck={false}
       value={draft}

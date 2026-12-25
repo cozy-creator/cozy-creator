@@ -500,6 +500,7 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
         <>
           <input
             className="slot-type canvas-control"
+            autoComplete="off"
             aria-label={`${label}: a name`}
             placeholder={`Drag ${wantedLabel} here`}
             value={typed}

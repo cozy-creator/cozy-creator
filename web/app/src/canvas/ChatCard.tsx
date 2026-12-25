@@ -113,6 +113,7 @@ function Calls({ calls, onReturn }: { calls: readonly Called[]; onReturn?: (retu
             <textarea
               className="field area"
               rows={2}
+              autoComplete="off"
               aria-label={`What ${call.name} returned`}
               placeholder={`What ${call.name} returned`}
               value={typed[call.id] ?? ""}

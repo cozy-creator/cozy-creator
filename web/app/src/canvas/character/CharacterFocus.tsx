@@ -160,7 +160,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
       <main className="character-main canvas-control">
         <div className="character-tabs" role="tablist" aria-label="Looks">
           {character.looks.map((item) => renaming === item.id && look === item ? (
-            <input key={item.id} autoFocus aria-label="Look name" defaultValue={item.name}
+            <input key={item.id} autoFocus autoComplete="off" aria-label="Look name" defaultValue={item.name}
               onFocus={(e) => e.target.select()} onBlur={(e) => rename(e.currentTarget.value)}
               onKeyDown={(e) => {
                 e.stopPropagation()
@@ -195,7 +195,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
                 <button type="button" className="tb" onClick={() => approve(take.id)}>Use these sheets</button>
               )}
               {invalidCaption && <span role="alert">Use plain text without brackets.</span>}
-              <textarea id="look-description" aria-invalid={invalidCaption} key={take.id} value={caption} rows={3}
+              <textarea id="look-description" autoComplete="off" aria-invalid={invalidCaption} key={take.id} value={caption} rows={3}
                 readOnly={!current} onBlur={save} onChange={(event) => {
                   const description = event.target.value
                   void change((l) => l.approved === take.id ? { ...l, description } : l, true)
@@ -207,7 +207,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
           <div className="character-draft">
             <h2>{isBase ? "Prepare Character" : look.name}</h2>
             {isBase ? <p>Drop photos here to create both sheets. Use one clear foreground person per photo.</p> : (
-              <textarea key={look.id} aria-label="Look instructions" rows={3}
+              <textarea key={look.id} autoComplete="off" aria-label="Look instructions" rows={3}
                 placeholder="Describe the new Look…" value={look.prompt} onBlur={save}
                 onChange={(e) => {
                   const prompt = e.target.value

@@ -3503,6 +3503,8 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
             unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition)?;
             drop(project);
+            // Pages that show it go on as an encrypted project's: they keep nothing of it in the browser.
+            crate::events::project_vault(&id, &status(root).state);
         }
         "unlock" => {
             progress.phase("opening");

@@ -28,6 +28,7 @@ function JsonField({ value, hint, onChange }: { value: unknown; hint: string; on
     <>
       <textarea
         className="field area"
+        autoComplete="off"
         spellCheck={false}
         placeholder={hint ? `${hint}, as JSON` : "As JSON"}
         rows={Math.min(8, Math.max(2, text.split("\n").length))}
@@ -106,6 +107,7 @@ function Control({ field, value, files, onChange }: { field: RequestField; value
       return (
         <textarea
           className="field area"
+          autoComplete="off"
           spellCheck={false}
           rows={2}
           placeholder={hint}

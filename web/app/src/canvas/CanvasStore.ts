@@ -137,7 +137,7 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { plainProject } from "../app/view"
+import { plainProject, privateProject } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
   EMPTY_SET,
@@ -519,6 +519,7 @@ export class CanvasStore {
     this.ports = { ...DEFAULT_PORTS, ...ports }
     this.history = new PageHistory(client, () => this.projectId)
     this.persistedDraftTakes = loadProjectDraftTakes(projectId)
+    this.storeDraftTakes()
     this.initialSelection = new Set(selected)
     const { signal: abortSignal } = this.lifecycle
     if (typeof document !== "undefined") {
@@ -567,6 +568,7 @@ export class CanvasStore {
   get evictable(): boolean {
     if (this.retired) return true
     if (this.viewport !== null) return false
+    if (privateProject(this.projectId) && Object.keys(this.persistedDraftTakes).length) return false
     for (const rec of this.activeRecords()) {
       if (rec.overlay.kind !== "idle") return false
     }
@@ -1099,7 +1101,14 @@ export class CanvasStore {
       }
     }
     this.persistedDraftTakes = next
-    saveProjectDraftTakes(this.projectId, next)
+    this.storeDraftTakes()
+  }
+
+  /** The browser keeps its storage in plain files: an encrypted project's drafts are only in this page, and what was stored of them goes. */
+  storeDraftTakes() {
+    if (!this.projectId) return
+    if (plainProject(this.projectId)) saveProjectDraftTakes(this.projectId, this.persistedDraftTakes)
+    else if (privateProject(this.projectId)) saveProjectDraftTakes(this.projectId, {})
   }
 
   private schedulePersistDraftTakes() {

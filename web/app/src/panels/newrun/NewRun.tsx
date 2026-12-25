@@ -179,6 +179,7 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
         <>
           <textarea
             className="field area code"
+            autoComplete="off"
             spellCheck={false}
             rows={14}
             aria-label="Input as YAML"

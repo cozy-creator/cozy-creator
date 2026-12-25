@@ -680,7 +680,7 @@ export async function connect(): Promise<Boot> {
     privateViewEpoch.set(privateViewEpoch.get() + 1)
   }
   const bridge = new Bridge(queries, client, stream, canvases, (id, state) => {
-    if (id) protectProjectView(id, true)
+    if (id) { protectProjectView(id, true); canvases.get(id)?.storeDraftTakes() }
     if (state === "unlocked") { outbox.allowProject(id); return }
     if (id) retireProject(id)
     else privateViewEpoch.set(privateViewEpoch.get() + 1)
