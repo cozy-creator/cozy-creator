@@ -16,7 +16,7 @@ for turn in range(8):
         got = []; stop = time.time() + 30; threads = [threading.Thread(target=go, args=(side, k, stop, got)) for k in range(8)]; [t.start() for t in threads]; [t.join() for t in threads]
         f = PS[side].dir / "project.db-wal"; size = f.stat().st_size / 1e6 if f.exists() else 0; most[side] = max(most[side], size)
         took[side] += got; rounds[side].append(len(got)); say(f"{side}: {len(got)} runs, log {size:.1f} MB")
-for side, t in took.items(): t.sort(); say(f"{side}: {len(t)} runs {rounds[side]}, each {t[len(t) // 2]:.0f} ms at the median, {t[len(t) * 9 // 10]:.0f} at the 90th percentile, the longest {t[-1]:.0f}; the log at most {most[side]:.1f} MB")
+for side, t in took.items(): t.sort(); say(f"{side}: {len(t)} runs {rounds[side]}, each {t[len(t) // 2]:.0f} ms at the median, {t[len(t) * 9 // 10]:.0f} at the 90th percentile, {t[len(t) * 99 // 100]:.0f} at the 99th, the longest {', '.join(f'{x:.0f}' for x in t[-8:])}; the log at most {most[side]:.1f} MB")
 check("no run fails", not failed, failed[:2])
 for h in HOMES.values(): h.kill(signal.SIGTERM)
 finish()
