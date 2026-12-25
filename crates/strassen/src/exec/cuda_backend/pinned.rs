@@ -22,7 +22,7 @@ pub(super) fn stage_missing<Host: AsRef<[u8]>, Device>(
 }
 
 /// Generic single-weight-at-a-time staging that supports zero-alloc payloads (e.g.
-/// `LoadedWeightBytes::FileSlices` read straight into the pinned pieces of a `PinnedDmaRing`).
+/// `LoadedWeightBytes::Spans` read straight into the pinned pieces of a `PinnedDmaRing`).
 pub(super) fn stage_missing_payloads<Host, Device>(
     missing: &[(Key, u64)],
     mut load: impl FnMut(&Key) -> Result<Host, ExecError>,
