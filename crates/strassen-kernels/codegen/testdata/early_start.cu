@@ -1,4 +1,4 @@
-// Kernels for the tests in src/early_start.rs: three that may start early, and six that must be caught.
+// Kernels for the tests in src/early_start.rs: three that may start early, and seven that must be caught.
 // for sm in 90 120: nvcc -std=c++20 -O3 -arch=sm_$sm -c early_start.cu -o e.o && cuobjdump -sass e.o |
 //   grep -E 'Function :|^ +/\*[0-9a-f]{4}\*/' | sed -E 's#[[:space:]]+/\* 0x.*##' > early_start.sm$sm.sass
 #include <cstdio>
@@ -49,4 +49,10 @@ __global__ void complains_and_writes(float* y) {
     printf("no code for this card\n");
     y[threadIdx.x] = 1.0f;
     __trap();
+}
+
+__global__ void counts_first(int* count, float* y) {
+    atomicAdd(count, 1);
+    cudaGridDependencySynchronize();
+    y[threadIdx.x] = 1.0f;
 }

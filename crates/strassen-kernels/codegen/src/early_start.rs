@@ -128,26 +128,75 @@ fn kernel_name(symbol: &str) -> &str {
     }
 }
 
-/// Whether an instruction reads or writes memory other kernels see (or prefetches it).
-fn touches_global(opcode: &str) -> bool {
-    let op = opcode.split('.').next().unwrap_or_default();
-    let op = op.strip_prefix('U').unwrap_or(op);
-    if matches!(op, "LDC" | "LDCU" | "LDL" | "STL" | "LDS" | "STS" | "ATOMS") {
-        return false;
+/// The files that give a launch the attribute, each in one place.
+const ATTRIBUTE_SET_IN: &[&str] = &[
+    // `strassen::launch` and llama.cpp's launcher, whose kernels are checked
+    "launch.cuh",
+    "common.cuh",
+    // Products of CUTLASS 4.9.0, launched early whatever stands before them. The warps that load wait before their first
+    // load (`wait_on_dependent_grids`, compiled in by `CUTLASS_ENABLE_GDC_FOR_SM90` and `_SM100`), the others work on what
+    // those loaded. The check can't follow that from warp to warp: it was read in the source, and isn't checked here.
+    "gemm_tma.cuh",
+    "gemm_fp8_gated_residual_tma.cu",
+    "gemm_nvfp4_tcgen05.cu",
+];
+
+/// What may stand before the wait: instructions that work on registers, constants, or the thread's and the block's own
+/// memory (NVIDIA's CUDA Binary Utilities, tables for Hopper and for Blackwell and Rubin). Everything else fails the build.
+#[rustfmt::skip]
+const HARMLESS: &[&str] = &[
+    // floating point
+    "FADD", "FADD2", "FADD32I", "FCHK", "FFMA", "FFMA2", "FFMA32I", "FMNMX", "FMNMX3", "FMUL", "FMUL2", "FMUL32I", "FSEL",
+    "FSET", "FSETP", "MUFU", "HADD2", "HFMA2", "HMNMX2", "HMUL2", "HSETP2", "DADD", "DFMA", "DMUL", "DSETP",
+    // integers
+    "BMSK", "BREV", "FLO", "IABS", "IADD", "IADD3", "IADD32I", "IMAD", "IMNMX", "IMUL", "ISETP", "LEA", "LOP", "LOP3",
+    "LOP32I", "POPC", "SHF", "SHL", "SHR", "VIADD", "VIADDMNMX", "VIMNMX", "VIMNMX3",
+    // conversions, moves, predicates
+    "F2F", "F2I", "F2IP", "FRND", "I2F", "I2FP", "I2I", "I2IP", "MOV", "MOV32I", "MOV64IUR", "PRMT", "SEL", "SGXT",
+    "PLOP3", "PSETP", "P2R", "R2P",
+    // uniform registers
+    "R2UR", "S2UR", "UBMSK", "UBREV", "UCLEA", "UF2F", "UF2FP", "UF2I", "UFADD", "UFFMA", "UFLO", "UFMNMX", "UFMUL",
+    "UFRND", "UFSEL", "UFSETP", "UI2F", "UI2FP", "UIABS", "UIADD3", "UIMAD", "UIMNMX", "UISETP", "ULEA", "ULOP", "ULOP3",
+    "UMOV", "UP2UR", "UPLOP3", "UPOPC", "UPRMT", "UPSETP", "UR2UP", "USEL", "USGXT", "USHF", "USHL", "USHR", "UVIADD",
+    "UVIMNMX",
+    // constants, own memory, the thread's place in the grid
+    "LDC", "LDCU", "ULDC", "LDL", "STL", "LDS", "STS", "S2R", "CS2R", "GETLMEMBASE", "SETLMEMBASE", "LEPC",
+    // letting the next kernel start, meeting and asking the other threads of the warp, nothing
+    "PREEXIT", "BSSY", "BMOV", "WARPSYNC", "YIELD", "VOTE", "VOTEU", "NOP",
+];
+
+/// An instruction without its predicate, and whether it has one that can be false.
+fn split_predicate(text: &str) -> (bool, &str) {
+    match text.strip_prefix('@').and_then(|t| t.split_once(' ')) {
+        Some((p, body)) => (!matches!(p, "PT" | "UPT"), body.trim_start()),
+        None => (false, text),
     }
-    op == "RED"
-        || [
-            "LD", "ST", "ATOM", "TEX", "TLD", "TXD", "TMA", "SULD", "SUST", "SUATOM", "CCTL",
-        ]
-        .iter()
-        .any(|p| op.starts_with(p))
+}
+
+/// `LDG` of `LDG.E.64 R2, …`
+fn opcode(body: &str) -> &str {
+    body.split([' ', '.', ';']).next().unwrap_or_default()
+}
+
+/// What llama.cpp compiles where a card lacks a kernel's instructions (`NO_DEVICE_CODE`): it prints and stops the program.
+fn only_stops(code: &[(u64, String)]) -> bool {
+    let is = |wanted: &str| {
+        code.iter()
+            .any(|(_, t)| split_predicate(t).1.starts_with(wanted))
+    };
+    is("BPT.TRAP")
+        && code.iter().all(|(_, t)| {
+            let body = split_predicate(t).1;
+            let op = opcode(body);
+            HARMLESS.contains(&op)
+                || matches!(op, "BPT" | "BRA" | "EXIT")
+                || body.starts_with("CALL.ABS")
+        })
 }
 
 /// Follows every path from the kernel's entry up to the wait, `ACQBULK`.
 fn check_code(code: &[(u64, String)]) -> Result<(), String> {
-    // What llama.cpp compiles where a card lacks a kernel's instructions (`NO_DEVICE_CODE`): it prints and stops the program.
-    let has = |wanted: fn(&str) -> bool| code.iter().any(|(_, t)| t.split(' ').any(wanted));
-    if has(|word| word.starts_with("BPT.TRAP")) && !has(touches_global) {
+    if only_stops(code) {
         return Ok(());
     }
     let index: HashMap<u64, usize> = code.iter().enumerate().map(|(i, (a, _))| (*a, i)).collect();
@@ -174,16 +223,9 @@ fn check_code(code: &[(u64, String)]) -> Result<(), String> {
             continue;
         }
         let (address, text) = &code[i];
-        let (predicate, body) = match text.strip_prefix('@').and_then(|t| t.split_once(' ')) {
-            Some((p, body)) => (!matches!(p, "PT" | "UPT"), body.trim_start()),
-            None => (false, text.as_str()),
-        };
-        let opcode = body.split(' ').next().unwrap_or_default();
+        let (predicate, body) = split_predicate(text);
         let lost = || format!("{address:#x} `{text}`: this check can't follow it");
-        if touches_global(opcode) {
-            return Err(format!("{address:#x} `{text}` comes before the wait"));
-        }
-        match opcode.split('.').next().unwrap_or_default() {
+        match opcode(body) {
             "ACQBULK" if predicate => return Err(lost()),
             "ACQBULK" => waits = true,
             "BRA" | "JMP" => {
@@ -193,9 +235,9 @@ fn check_code(code: &[(u64, String)]) -> Result<(), String> {
                     todo.push(i + 1);
                 }
             }
-            "BRX" | "JMX" => return Err(lost()),
             "CALL" => todo.extend([target(body).ok_or_else(lost)?, i + 1]),
             "RET" | "EXIT" | "KILL" if !predicate => {}
+            "RET" | "EXIT" | "KILL" => todo.push(i + 1),
             // `BSSY` names the meeting point, a thread gets there through a `BSYNC` or `BREAK` on the same register
             "BSYNC" | "BREAK" => {
                 let register = barrier(body).ok_or_else(lost)?;
@@ -206,7 +248,12 @@ fn check_code(code: &[(u64, String)]) -> Result<(), String> {
                 }
                 todo.push(i + 1);
             }
-            _ => todo.push(i + 1),
+            op if HARMLESS.contains(&op) => todo.push(i + 1),
+            _ => {
+                return Err(format!(
+                    "{address:#x} `{text}` comes before the wait and isn't known to be harmless"
+                ));
+            }
         }
     }
     if waits {
@@ -238,7 +285,8 @@ pub fn check_sass(kernels: &[&str], code: &Kernels) -> Result<usize, String> {
     }
 }
 
-/// Every kernel launched early in `sources` must be listed, unless this library doesn't contain it.
+/// Every kernel launched early in `sources` must be listed, unless this library doesn't contain it, and nobody else may
+/// give a launch the attribute.
 pub fn check_launches(
     kernels: &[&str],
     in_library: &BTreeSet<String>,
@@ -254,6 +302,14 @@ pub fn check_launches(
             .file_name()
             .and_then(|f| f.to_str())
             .unwrap_or(path);
+        let sets = text
+            .matches("programmaticStreamSerializationAllowed")
+            .count();
+        if sets > usize::from(ATTRIBUTE_SET_IN.contains(&file)) {
+            wrong.push(format!(
+                "{file} gives a launch the attribute itself: use `strassen::launch`, or name the file and the reason in ATTRIBUTE_SET_IN"
+            ));
+        }
         for (at, launcher) in LAUNCHERS.iter().flat_map(|l| text.match_indices(l)) {
             if text[..at].ends_with("void ") {
                 continue; // the launcher itself
@@ -352,6 +408,10 @@ mod tests {
         ("waits_on_one_path", "comes before the wait"),
         ("does_nothing", "never waits"),
         ("complains_and_writes", "this check can't follow it"),
+        (
+            "counts_first",
+            "REDG.E.ADD.STRONG.GPU desc[UR4][R2.64], R9` comes before the wait",
+        ),
     ];
     const SASS: &[&str] = &[
         include_str!("../testdata/early_start.sm90.sass"),
@@ -408,6 +468,11 @@ mod tests {
             check("ggml_cuda_kernel_launch(kernel, lp);")
                 .unwrap_err()
                 .contains("LAUNCHED_AS")
+        );
+        assert!(
+            check("attr.val.programmaticStreamSerializationAllowed = 1;")
+                .unwrap_err()
+                .contains("ATTRIBUTE_SET_IN")
         );
         assert!(check("").unwrap_err().contains("no early launch"));
     }

@@ -2,9 +2,12 @@
 // Launches that may start before the previous kernel has ended (sm_90 and later, `cr-522`).
 //
 // The runtime says with `strassen_stream_tail` what stands last on the stream. Only right after a
-// kernel of this library does a launch carry `cudaLaunchAttributeProgrammaticStreamSerialization`.
+// kernel of this library does a launch made here carry `cudaLaunchAttributeProgrammaticStreamSerialization`.
+// (Three launchers of CUTLASS products always set it themselves: `ATTRIBUTE_SET_IN` in the check.)
 // A kernel launched here
 //   - calls `wait_for_previous_kernel()` before its first global read or write, on every path,
+//   - waits in at least one thread of every launch: the kernel after it waits only for this one, so this one
+//     must not end while the kernel before it still runs,
 //   - takes its pointers as `STRASSEN_RESTRICT`: `__restrict__` lets the compiler move a read above the wait,
 //   - is in `EARLY_START_KERNELS` (`codegen/src/early_start.rs`): every kernel build reads its machine code.
 // An export that launches here puts nothing but kernels on the stream.

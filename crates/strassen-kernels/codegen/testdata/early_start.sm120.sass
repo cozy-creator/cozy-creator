@@ -1,7 +1,40 @@
+		Function : _Z12counts_firstPiPf
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_LANEID ;
+        /*0020*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*0030*/                   VOTEU.ANY UR6, UPT, PT ;
+        /*0040*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*0050*/                   S2R R7, SR_TID.X ;
+        /*0060*/                   POPC R9, UR6 ;
+        /*0070*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*0080*/                   UFLO.U32 UR7, UR6 ;
+        /*0090*/                   HFMA2 R11, -RZ, RZ, 1.875, 0 ;
+        /*00a0*/                   ISETP.EQ.U32.AND P0, PT, R0, UR7, PT ;
+        /*00b0*/                   IMAD.WIDE.U32 R4, R7, 0x4, R4 ;
+        /*00c0*/               @P0 REDG.E.ADD.STRONG.GPU desc[UR4][R2.64], R9 ;
+        /*00d0*/                   ACQBULK ;
+        /*00e0*/                   STG.E desc[UR4][R4.64], R11 ;
+        /*00f0*/                   EXIT ;
+        /*0100*/                   BRA 0x100;
+        /*0110*/                   NOP;
+        /*0120*/                   NOP;
+        /*0130*/                   NOP;
+        /*0140*/                   NOP;
+        /*0150*/                   NOP;
+        /*0160*/                   NOP;
+        /*0170*/                   NOP;
+        /*0180*/                   NOP;
+        /*0190*/                   NOP;
+        /*01a0*/                   NOP;
+        /*01b0*/                   NOP;
+        /*01c0*/                   NOP;
+        /*01d0*/                   NOP;
+        /*01e0*/                   NOP;
+        /*01f0*/                   NOP;
 		Function : _Z20complains_and_writesPf
         /*0000*/                   LDC R1, c[0x0][0x37c] ;
-        /*0010*/                   LDCU.64 UR4, c[0x4][0x8] ;
-        /*0020*/                   MOV R2, 0x0 ;
+        /*0010*/                   LDCU.64 UR4, c[0x4][URZ] ;
+        /*0020*/                   MOV R2, 0x8 ;
         /*0030*/                   CS2R R6, SRZ ;
         /*0040*/                   LDCU.64 UR36, c[0x0][0x358] ;
         /*0050*/                   LDC.64 R2, c[0x4][R2] ;
@@ -33,8 +66,8 @@
         /*01f0*/                   NOP;
 		Function : _Z14only_complainsv
         /*0000*/                   LDC R1, c[0x0][0x37c] ;
-        /*0010*/                   LDCU.64 UR4, c[0x4][0x8] ;
-        /*0020*/                   MOV R2, 0x0 ;
+        /*0010*/                   LDCU.64 UR4, c[0x4][URZ] ;
+        /*0020*/                   MOV R2, 0x8 ;
         /*0030*/                   CS2R R6, SRZ ;
         /*0040*/                   LDC.64 R2, c[0x4][R2] ;
         /*0050*/                   MOV R4, UR4 ;
