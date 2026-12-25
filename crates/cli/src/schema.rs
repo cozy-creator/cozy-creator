@@ -85,6 +85,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("inspect", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("render", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, true, false)),
     ("status", meta(Mutability::ReadOnly, Cost::None, true, false)),
+    ("status dismiss", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("plan", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("prefetch", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("key", meta(Mutability::MutatesProject, Cost::None, true, false)),

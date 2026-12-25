@@ -1883,7 +1883,7 @@ pub(super) fn canonical(value: &Value) -> Value {
     }
 }
 
-fn digest(value: &Value) -> String {
+pub(super) fn digest(value: &Value) -> String {
     hex::encode(Sha256::digest(canonical(value).to_string().as_bytes()))
 }
 

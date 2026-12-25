@@ -33,6 +33,8 @@ use super::{
 const BOARD: &str = "board";
 /// The Calcifer that sent the project's runs last.
 const RUNS_OF: &str = "runs_calcifer";
+/// The warning that some of the walk couldn't be read (`WalkFile::unread`).
+pub(super) const UNREAD: &str = "unread";
 /// The machines the project's runs go to (cl-873), as a JSON list of names.
 const MACHINES: &str = "machines";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
@@ -772,19 +774,10 @@ pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> 
 impl WalkFile {
     /// The walk `text` holds; one that can't be read is none, with all of `text` kept.
     pub(super) fn read(text: String) -> Self {
-        #[derive(Deserialize)]
-        struct Whose { bound: Option<Bound> }
         serde_json::from_str(&text).unwrap_or_else(|error| {
             warn!("a project's saved walk couldn't be read, so it's kept aside: {error}");
-            let bound = serde_json::from_str::<Whose>(&text).ok().and_then(|whose| whose.bound);
-            Self { bound, unread: vec![text.into()], ..Self::default() }
+            Self { unread: vec![text.into()], ..Self::default() }
         })
-    }
-
-    /// What the project says of what's kept unread.
-    pub(super) fn unread_said(&self) -> Option<super::ProjectWarning> {
-        let said = "Cozy couldn't read its record of what was rendering here. Renders that had started still finish: what they make is under Runs in the menu (`cozy run ls`), not in its box. The queue is gone, and so is any question a chat was asking. Render again what you still need.";
-        (!self.unread.is_empty()).then(|| super::ProjectWarning::of_project(said.into()))
     }
 
     /// Of `here` while there's any of it.
@@ -917,6 +910,9 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_span: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -2644,6 +2640,39 @@ impl Folder {
         })
     }
 
+    /// What the project says of what's kept unread of its walk, until its person dismisses it: how much its takes left in no box too.
+    pub(super) fn unread_said(&self, lock: &Lock) -> Result<Option<super::ProjectWarning>, Error> {
+        if self.reading_walk(|walk| walk.unread.is_empty())? {
+            return Ok(None);
+        }
+        let boxed = lock.named(|_| true);
+        let loose = lock.runs.iter().filter(|row| !boxed.contains(row.sha256.as_str()) && row.run_id.as_ref().is_some_and(|id| self.take_run(id)));
+        let files: BTreeSet<&str> = loose.map(|row| row.sha256.as_str()).collect();
+        let bytes = crate::bytes(files.iter().map(|sha256| self.size(lock, sha256)).sum::<u64>() as f64);
+        let there = match files.len() {
+            0 => String::new(),
+            1 => format!(" (1 file so far, {bytes})"),
+            many => format!(" ({many} files so far, {bytes})"),
+        };
+        let said = format!("Cozy couldn't read its record of what was rendering here. Renders that had started still finish: what they make is under Runs in the menu (`cozy run ls`), not in its box{there}. The queue is gone, and so is any question a chat was asking. Render again what you still need.");
+        Ok(Some(super::ProjectWarning { id: Some(UNREAD.into()), ..super::ProjectWarning::of_project(said) }))
+    }
+
+    /// Its person has seen that some of the walk couldn't be read: what was kept of that goes, and no file.
+    pub(crate) fn dismiss_unread(&self) -> Result<(), Error> {
+        self.act(|| {
+            let mut idle = false;
+            self.update_walk(|walk| {
+                walk.unread.clear();
+                idle = walk.is_empty();
+            })?;
+            if idle {
+                self.drop_snapshots();
+            }
+            Ok(())
+        })
+    }
+
     /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run:
     /// this one waits for no disk. It is seen at once and outlives this process.
     pub(crate) fn note_walk(&self, change: impl FnOnce(&mut WalkFile)) -> Result<(), Error> {
@@ -2677,7 +2706,11 @@ impl Folder {
                 copied.iter().try_for_each(|id| crate::store::end_copied(tx, id))
             }).map_err(failed)?;
         }
-        let elsewhere = self.reading_walk(|walk| walk.bound.as_ref().is_some_and(|bound| bound.elsewhere(&here)))?;
+        // One just unread says no owner: it came with the runs that did.
+        let elsewhere = self.reading_walk(|walk| match &walk.bound {
+            Some(bound) => bound.elsewhere(&here),
+            None => !walk.unread.is_empty() && !copied.is_empty(),
+        })?;
         if !elsewhere {
             return Ok(());
         }
