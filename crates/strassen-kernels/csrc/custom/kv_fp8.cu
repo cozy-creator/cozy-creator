@@ -94,6 +94,32 @@ __global__ void __launch_bounds__(kKvFp8Threads) kv_quantize_fp8_e4m3_kernel(
     [[maybe_unused]] const int64_t shd = seq_len * heads * head_dim;
     [[maybe_unused]] const int64_t hd = heads * head_dim;
 
+    // Precompute non-BHSD stepping once per thread (zero 64-bit integer divisions inside the
+    // Pass 1 / Pass 2 hot loops, eliminating ptxas register spills on sm_120a).
+    [[maybe_unused]] int64_t s_step = 0;
+    [[maybe_unused]] int64_t d_step = 0;
+    [[maybe_unused]] int64_t s0 = 0;
+    [[maybe_unused]] int64_t d0 = 0;
+    if constexpr (!kLayoutBhsd) {
+        s_step = kKvFp8Threads / head_dim;
+        d_step = kKvFp8Threads - s_step * head_dim;
+        s0 = tid / head_dim;
+        d0 = tid - s0 * head_dim;
+    }
+
+    int64_t b = 0;
+    int64_t h = 0;
+    int64_t b_step = 0;
+    int64_t h_step = 0;
+    if constexpr (!kLayoutBhsd) {
+        const int64_t g0 = static_cast<int64_t>(blockIdx.x);
+        const int64_t gs = static_cast<int64_t>(gridDim.x);
+        b = g0 / heads;
+        h = g0 - b * heads;
+        b_step = gs / heads;
+        h_step = gs - b_step * heads;
+    }
+
     for (int64_t g = static_cast<int64_t>(blockIdx.x);
          g < num_groups;
          g += static_cast<int64_t>(gridDim.x)) {
@@ -101,24 +127,31 @@ __global__ void __launch_bounds__(kKvFp8Threads) kv_quantize_fp8_e4m3_kernel(
         if constexpr (kLayoutBhsd) {
             group_base = g * group_elems;
         } else {
-            const int64_t b = g / heads;
-            const int64_t h = g - b * heads;
             group_base = b * shd + h * head_dim;
         }
 
         float local_max = 0.0f;
-        for (int64_t e = tid; e < group_elems; e += kKvFp8Threads) {
-            int64_t idx;
-            if constexpr (kLayoutBhsd) {
-                idx = group_base + e;
-            } else {
-                const int64_t s = e / head_dim;
-                const int64_t d = e - s * head_dim;
-                idx = group_base + s * hd + d;
+        if constexpr (kLayoutBhsd) {
+            for (int64_t e = tid; e < group_elems; e += kKvFp8Threads) {
+                const float v = load_f32<SrcT>(src[group_base + e]);
+                if (is_finite_f32(v)) {
+                    local_max = fmaxf(local_max, fabsf(v));
+                }
             }
-            const float v = load_f32<SrcT>(src[idx]);
-            if (is_finite_f32(v)) {
-                local_max = fmaxf(local_max, fabsf(v));
+        } else {
+            int64_t s = s0;
+            int64_t d = d0;
+            while (s < seq_len) {
+                const float v = load_f32<SrcT>(src[group_base + s * hd + d]);
+                if (is_finite_f32(v)) {
+                    local_max = fmaxf(local_max, fabsf(v));
+                }
+                s += s_step;
+                d += d_step;
+                if (d >= head_dim) {
+                    d -= head_dim;
+                    ++s;
+                }
             }
         }
 
@@ -142,17 +175,32 @@ __global__ void __launch_bounds__(kKvFp8Threads) kv_quantize_fp8_e4m3_kernel(
         __syncthreads();
 
         const float inv_scale = s_inv_scale;
-        for (int64_t e = tid; e < group_elems; e += kKvFp8Threads) {
-            int64_t idx;
-            if constexpr (kLayoutBhsd) {
-                idx = group_base + e;
-            } else {
-                const int64_t s = e / head_dim;
-                const int64_t d = e - s * head_dim;
-                idx = group_base + s * hd + d;
+        if constexpr (kLayoutBhsd) {
+            for (int64_t e = tid; e < group_elems; e += kKvFp8Threads) {
+                const int64_t idx = group_base + e;
+                const float v = load_f32<SrcT>(src[idx]);
+                dst_fp8[idx] = encode_e4m3_nearest(v * inv_scale);
             }
-            const float v = load_f32<SrcT>(src[idx]);
-            dst_fp8[idx] = encode_e4m3_nearest(v * inv_scale);
+        } else {
+            int64_t s = s0;
+            int64_t d = d0;
+            while (s < seq_len) {
+                const int64_t idx = group_base + s * hd + d;
+                const float v = load_f32<SrcT>(src[idx]);
+                dst_fp8[idx] = encode_e4m3_nearest(v * inv_scale);
+                s += s_step;
+                d += d_step;
+                if (d >= head_dim) {
+                    d -= head_dim;
+                    ++s;
+                }
+            }
+            b += b_step;
+            h += h_step;
+            if (h >= heads) {
+                h -= heads;
+                ++b;
+            }
         }
         __syncthreads();
     }

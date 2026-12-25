@@ -679,18 +679,66 @@ pub fn quantize_kv_to_fp8_e4m3_with_seq_axis(
         });
     }
     let layout = fp8_scale_layout(&desc.shape, granularity, seq_axis);
-    let mut amax = vec![0.0_f32; layout.num_scales];
+    let dtype = desc.dtype;
+    let num_scales = layout.num_scales;
+    const PAR_MIN_ELEMS: usize = 131_072;
 
-    for i in 0..numel {
-        let g = scale_group_index(layout, i);
-        let v = read_elem_f32(bytes, desc.dtype, i).abs();
-        if v.is_finite() && v > amax[g] {
-            amax[g] = v;
+    let n_threads = if numel >= PAR_MIN_ELEMS {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(16)
+    } else {
+        1
+    };
+
+    let amax = if n_threads > 1 {
+        let chunk = numel.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n_threads)
+                .filter_map(|t| {
+                    let start = t * chunk;
+                    if start >= numel {
+                        return None;
+                    }
+                    let end = (start + chunk).min(numel);
+                    Some(s.spawn(move || {
+                        let mut local = vec![0.0_f32; num_scales];
+                        for i in start..end {
+                            let g = scale_group_index(layout, i);
+                            let v = read_elem_f32(bytes, dtype, i).abs();
+                            if v.is_finite() && v > local[g] {
+                                local[g] = v;
+                            }
+                        }
+                        local
+                    }))
+                })
+                .collect();
+            let mut merged = vec![0.0_f32; num_scales];
+            for h in handles {
+                let local = h.join().expect("fp8 amax worker thread panicked");
+                for (dst, src) in merged.iter_mut().zip(local.iter()) {
+                    if *src > *dst {
+                        *dst = *src;
+                    }
+                }
+            }
+            merged
+        })
+    } else {
+        let mut amax = vec![0.0_f32; num_scales];
+        for i in 0..numel {
+            let g = scale_group_index(layout, i);
+            let v = read_elem_f32(bytes, dtype, i).abs();
+            if v.is_finite() && v > amax[g] {
+                amax[g] = v;
+            }
         }
-    }
+        amax
+    };
 
-    let mut scales = Vec::with_capacity(layout.num_scales);
-    let mut inv_scales = Vec::with_capacity(layout.num_scales);
+    let mut scales = Vec::with_capacity(num_scales);
+    let mut inv_scales = Vec::with_capacity(num_scales);
     for &m in &amax {
         let s = if m == 0.0 || !m.is_finite() {
             1.0_f32
@@ -702,10 +750,28 @@ pub fn quantize_kv_to_fp8_e4m3_with_seq_axis(
     }
 
     let mut data = vec![0u8; numel];
-    for (i, dst) in data.iter_mut().enumerate() {
-        let inv = inv_scales[scale_group_index(layout, i)];
-        let v = read_elem_f32(bytes, desc.dtype, i);
-        *dst = encode_e4m3_nearest(v * inv);
+    if n_threads > 1 {
+        let chunk = numel.div_ceil(n_threads);
+        let inv_ref = inv_scales.as_slice();
+        std::thread::scope(|s| {
+            for (t, dst_chunk) in data.chunks_mut(chunk).enumerate() {
+                let base = t * chunk;
+                s.spawn(move || {
+                    for (j, dst) in dst_chunk.iter_mut().enumerate() {
+                        let i = base + j;
+                        let inv = inv_ref[scale_group_index(layout, i)];
+                        let v = read_elem_f32(bytes, dtype, i);
+                        *dst = encode_e4m3_nearest(v * inv);
+                    }
+                });
+            }
+        });
+    } else {
+        for (i, dst) in data.iter_mut().enumerate() {
+            let inv = inv_scales[scale_group_index(layout, i)];
+            let v = read_elem_f32(bytes, dtype, i);
+            *dst = encode_e4m3_nearest(v * inv);
+        }
     }
 
     Ok(KvEncodedTensor {
@@ -773,9 +839,40 @@ fn dequantize_fp8_raw(
     }
 
     let mut out = vec![0u8; out_bytes];
-    for (i, &code) in data.iter().enumerate() {
-        let s = scales[scale_group_index(layout, i)];
-        write_elem_f32(&mut out, desc.dtype, i, decode_e4m3_f32(code) * s);
+    let dtype = desc.dtype;
+    let elem_bytes = match dtype {
+        DType::Bf16 | DType::Fp16 => 2usize,
+        DType::F32 => 4usize,
+        _ => unreachable!("validated float dtype"),
+    };
+    const PAR_MIN_ELEMS: usize = 131_072;
+    let n_threads = if numel >= PAR_MIN_ELEMS {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(16)
+    } else {
+        1
+    };
+    if n_threads > 1 {
+        let chunk_elems = numel.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            for (t, out_chunk) in out.chunks_mut(chunk_elems * elem_bytes).enumerate() {
+                let base = t * chunk_elems;
+                let count = out_chunk.len() / elem_bytes;
+                s.spawn(move || {
+                    for j in 0..count {
+                        let i = base + j;
+                        let sc = scales[scale_group_index(layout, i)];
+                        write_elem_f32(out_chunk, dtype, j, decode_e4m3_f32(data[i]) * sc);
+                    }
+                });
+            }
+        });
+    } else {
+        for (i, &code) in data.iter().enumerate() {
+            let s = scales[scale_group_index(layout, i)];
+            write_elem_f32(&mut out, dtype, i, decode_e4m3_f32(code) * s);
+        }
     }
     Ok(out)
 }
@@ -2710,10 +2807,13 @@ impl TieredKvStore {
         // Tier 1 (`PinnedHost`) or Tier 2 (`Disk`).
         // On CUDA with device-resident inputs, Tier 1 quantizes on GPU and DMAs compact payload
         // directly into `PinnedHostBuf` with ZERO CPU `Vec<u8>` or CPU FP8 quant (B1 + B2)!
+        // If GPU scratch allocation OOMs under tight VRAM (e.g. 20+ GiB model weights or 6 GiB
+        // cap), fall through cleanly to the zero-extra-VRAM host readback + encode path below.
         #[cfg(feature = "cuda")]
         if ctx.cuda.is_some() && handles_are_vram_resident {
+            let mut gpu_encode_oom = false;
             if self.should_try_host_tier(ctx.store, layer, layout.total_bytes as u64)? {
-                if let Some(entry) = self.try_write_host_cuda_from_handles_atomic(
+                let mut host_res = self.try_write_host_cuda_from_handles_atomic(
                     ctx,
                     layer,
                     k,
@@ -2723,47 +2823,72 @@ impl TieredKvStore {
                     layout,
                     logical_bytes,
                     next_seq,
-                )? {
-                    self.commit_layer_entry(ctx.store, layer, next_seq, entry);
-                    return Ok(KvTier::PinnedHost);
+                );
+                if matches!(host_res, Err(ExecError::OutOfMemory { .. })) {
+                    self.staging.release_all_buffers();
+                    host_res = self.try_write_host_cuda_from_handles_atomic(
+                        ctx,
+                        layer,
+                        k,
+                        v,
+                        &k_desc,
+                        &v_desc,
+                        layout,
+                        logical_bytes,
+                        next_seq,
+                    );
                 }
-                if self.config.policy == KvResidencyPolicy::ForceHost {
+                match host_res {
+                    Ok(Some(entry)) => {
+                        self.commit_layer_entry(ctx.store, layer, next_seq, entry);
+                        return Ok(KvTier::PinnedHost);
+                    }
+                    Ok(None) => {
+                        if self.config.policy == KvResidencyPolicy::ForceHost {
+                            return Err(ExecError::OutOfMemory {
+                                location: format!("kv_cache_pinned_host_tier(layer={layer})"),
+                                requested_bytes: layout.total_bytes as u64,
+                                available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
+                            });
+                        }
+                    }
+                    Err(ExecError::OutOfMemory { .. }) => {
+                        gpu_encode_oom = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            if !gpu_encode_oom {
+                if self.config.policy == KvResidencyPolicy::Auto && !self.config.allow_disk_spill {
                     return Err(ExecError::OutOfMemory {
-                        location: format!("kv_cache_pinned_host_tier(layer={layer})"),
+                        location: format!("kv_cache_spill_disabled(layer={layer})"),
                         requested_bytes: layout.total_bytes as u64,
                         available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
                     });
                 }
-            }
 
-            if self.config.policy == KvResidencyPolicy::Auto && !self.config.allow_disk_spill {
-                return Err(ExecError::OutOfMemory {
-                    location: format!("kv_cache_spill_disabled(layer={layer})"),
-                    requested_bytes: layout.total_bytes as u64,
-                    available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
-                });
+                // Tier 2 Disk on CUDA: quantize on GPU first so only compact half-size payload crosses PCIe!
+                match self.cuda_download_packed_slab(ctx, k, v, &k_desc, &v_desc, layout) {
+                    Ok(packed_bytes) => {
+                        let entry = self.build_disk_entry_from_packed(
+                            layer,
+                            next_seq,
+                            &k_desc,
+                            &v_desc,
+                            layout,
+                            &packed_bytes,
+                            logical_bytes,
+                        )?;
+                        self.commit_layer_entry(ctx.store, layer, next_seq, entry);
+                        return Ok(KvTier::Disk);
+                    }
+                    Err(ExecError::OutOfMemory { .. }) => {
+                        self.staging.release_all_buffers();
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-
-            // Tier 2 Disk on CUDA: quantize on GPU first so only compact half-size payload crosses PCIe!
-            let packed_bytes = self.cuda_download_packed_slab(
-                ctx,
-                k,
-                v,
-                &k_desc,
-                &v_desc,
-                layout,
-            )?;
-            let entry = self.build_disk_entry_from_packed(
-                layer,
-                next_seq,
-                &k_desc,
-                &v_desc,
-                layout,
-                &packed_bytes,
-                logical_bytes,
-            )?;
-            self.commit_layer_entry(ctx.store, layer, next_seq, entry);
-            return Ok(KvTier::Disk);
         }
 
         // Host/CPU path (or CUDA inputs already in HostRamTier): encode once into packed bytes.
@@ -3118,7 +3243,17 @@ impl TieredKvStore {
         }
 
         let slot_idx = self.staging.pick_victim_slot();
-        self.stage_layer_into_slot(ctx, layer, slot_idx, true)
+        match self.stage_layer_into_slot(ctx, layer, slot_idx, true) {
+            Ok(()) => Ok(()),
+            Err(ExecError::OutOfMemory { .. }) => {
+                // Best-effort prefetch: under tight VRAM (e.g. 6 GiB cap or while the current
+                // block's decoded `(K, V)` are still live), skip speculative overlap instead of
+                // aborting the run; `read_layer` will stage on demand once VRAM frees up.
+                self.staging.slots[slot_idx].release_buffers();
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Read `(K, V)` handles for `layer` in [`DeviceTensorStore`].
@@ -3214,17 +3349,47 @@ impl TieredKvStore {
 
         // Tier 1 (`PinnedHost`) or Tier 2 (`Disk`): check double-buffered rotating staging ring.
         let write_seq = entry.write_seq;
-        let slot_idx = if let Some(hit_idx) = self.staging.find_matching(layer, write_seq) {
+        let first_attempt = if let Some(hit_idx) = self.staging.find_matching(layer, write_seq) {
             self.prefetch_hits = self.prefetch_hits.saturating_add(1);
-            hit_idx
+            self.consume_staged_slot(ctx, hit_idx)
         } else {
             self.prefetch_misses = self.prefetch_misses.saturating_add(1);
             let victim = self.staging.pick_victim_slot();
-            self.stage_layer_into_slot(ctx, layer, victim, false)?;
-            victim
+            self.stage_layer_into_slot(ctx, layer, victim, false)
+                .and_then(|()| self.consume_staged_slot(ctx, victim))
         };
-
-        self.consume_staged_slot(ctx, slot_idx)
+        match first_attempt {
+            Ok(pair) => Ok(pair),
+            Err(ExecError::OutOfMemory { .. }) => {
+                // Reclaim all other rotating staging buffers and retry single-slot on-demand
+                // staging once; if VRAM is still too tight (e.g. 6 GiB cap), decode on CPU into
+                // `HostRamTier` handles so the graph executor streams them on demand with 0 VRAM.
+                self.staging.release_all_buffers();
+                let victim = self.staging.pick_victim_slot();
+                match self
+                    .stage_layer_into_slot(ctx, layer, victim, false)
+                    .and_then(|()| self.consume_staged_slot(ctx, victim))
+                {
+                    Ok(pair) => Ok(pair),
+                    Err(ExecError::OutOfMemory { .. }) => {
+                        self.staging.release_all_buffers();
+                        let (k_bytes, v_bytes, k_desc, v_desc) =
+                            self.materialize_layer_bytes(ctx, layer)?;
+                        let k_id = ctx.store.insert_host_ram_tier(k_desc, k_bytes)?;
+                        let v_id = match ctx.store.insert_host_ram_tier(v_desc, v_bytes) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                let _ = ctx.store.release_tensor(&k_id);
+                                return Err(err);
+                            }
+                        };
+                        Ok((k_id, v_id))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Return zero-copy `DeviceDirect`-eligible handles `(K, V)` for `layer` if `layer` is

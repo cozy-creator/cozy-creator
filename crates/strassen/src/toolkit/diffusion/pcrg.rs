@@ -36,6 +36,13 @@ pub struct PcrgPruneConfig {
     /// patches with the largest relative L2 deltas are promoted (breaking ties deterministically
     /// by ascending token index `(frame * patches_per_frame + patch)`).
     pub min_keep_ratio: f32,
+    /// Optional upper bound on retained token fraction in `[0.0, 1.0]` (defaults to `1.0` = no
+    /// cap). When real video VAE latents have elevated static-background grain so more than
+    /// `ceil(total_tokens * max_keep_ratio)` tokens exceed `l2_rel_threshold`, non-forced tokens
+    /// are pruned from lowest relative L2 delta upward while keeping 100% of forced anchor/first/
+    /// last/protected tokens and the highest-motion foreground patches.
+    #[serde(default = "default_one")]
+    pub max_keep_ratio: f32,
     /// Always keep 100% of frame `0` (defaults to `true`). When `false`, frame `0` still
     /// establishes the initial temporal reference baseline for frames `1..num_frames` unless a
     /// later frame is kept, but frame `0` patches themselves may be pruned (unless protected or
@@ -51,12 +58,17 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_one() -> f32 {
+    1.0
+}
+
 impl Default for PcrgPruneConfig {
     fn default() -> Self {
         Self {
             anchor_every_frames: 8,
             l2_rel_threshold: 0.08,
             min_keep_ratio: 0.25,
+            max_keep_ratio: 1.0,
             preserve_first_frame: true,
             preserve_last_frame: false,
         }
@@ -154,6 +166,18 @@ pub fn prune_static_video_tokens(
             cfg.min_keep_ratio
         )));
     }
+    if !cfg.max_keep_ratio.is_finite() || !(0.0..=1.0).contains(&cfg.max_keep_ratio) {
+        return Err(Error::Config(format!(
+            "PcrgPruneConfig.max_keep_ratio must be finite and in [0.0, 1.0], got {}",
+            cfg.max_keep_ratio
+        )));
+    }
+    if cfg.max_keep_ratio < cfg.min_keep_ratio {
+        return Err(Error::Config(format!(
+            "PcrgPruneConfig.max_keep_ratio ({}) must be >= min_keep_ratio ({})",
+            cfg.max_keep_ratio, cfg.min_keep_ratio
+        )));
+    }
 
     if patch_dim == 0 {
         return Err(Error::Config(
@@ -199,6 +223,7 @@ pub fn prune_static_video_tokens(
     // against the last emitted token rather than `t - 1`.
     let mut last_kept_frame: Vec<usize> = vec![0; patches_per_frame];
     let mut pruned_candidates: Vec<(usize, f64)> = Vec::new();
+    let mut optional_kept: Vec<(usize, f64)> = Vec::new();
 
     for t in 0..num_frames {
         let is_first = t == 0;
@@ -228,6 +253,7 @@ pub fn prune_static_video_tokens(
                     &latents_f32[ref_off..ref_off + patch_dim],
                 );
                 if delta > threshold {
+                    optional_kept.push((idx, delta));
                     true
                 } else {
                     pruned_candidates.push((idx, delta));
@@ -243,24 +269,38 @@ pub fn prune_static_video_tokens(
         }
     }
 
-    // Avoid IEEE-754 binary32 representation overshoot when ceiling `total_tokens * min_keep_ratio`
-    // (e.g. `0.3_f32` is `0.3000000119...`, so `100 * 0.3_f32 = 30.00000119` would overshoot to 31
-    // under raw `.ceil()`). Snap values within 1 `f32` ULP above an exact integer down to that
-    // integer before applying `.ceil()`.
-    let min_keep = if cfg.min_keep_ratio <= 0.0 {
-        0
-    } else if cfg.min_keep_ratio >= 1.0 {
-        total_tokens
-    } else {
-        let raw = (total_tokens as f64) * f64::from(cfg.min_keep_ratio);
-        let nearest = raw.round();
-        let snapped = if raw > nearest && (raw - nearest) <= f64::from(f32::EPSILON) * nearest.max(1.0) {
-            nearest
+    let ratio_to_count = |ratio: f32| -> usize {
+        if ratio <= 0.0 {
+            0
+        } else if ratio >= 1.0 {
+            total_tokens
         } else {
-            raw
-        };
-        snapped.ceil().clamp(0.0, total_tokens as f64) as usize
+            let raw = (total_tokens as f64) * f64::from(ratio);
+            let nearest = raw.round();
+            let snapped =
+                if raw > nearest && (raw - nearest) <= f64::from(f32::EPSILON) * nearest.max(1.0) {
+                    nearest
+                } else {
+                    raw
+                };
+            snapped.ceil().clamp(0.0, total_tokens as f64) as usize
+        }
     };
+    let min_keep = ratio_to_count(cfg.min_keep_ratio);
+    let max_keep = ratio_to_count(cfg.max_keep_ratio).max(min_keep);
+
+    if kept_tokens > max_keep && !optional_kept.is_empty() {
+        // Drop the lowest-motion optional tokens first (deterministic descending token-index
+        // tie-break so earlier frames/patches survive), never dropping forced anchor/protected tokens.
+        optional_kept.sort_by(|&(idx_a, delta_a), &(idx_b, delta_b)| {
+            delta_a.total_cmp(&delta_b).then_with(|| idx_b.cmp(&idx_a))
+        });
+        let drop_count = (kept_tokens - max_keep).min(optional_kept.len());
+        for &(idx, _) in &optional_kept[..drop_count] {
+            keep_mask[idx] = false;
+            kept_tokens -= 1;
+        }
+    }
 
     if kept_tokens < min_keep && !pruned_candidates.is_empty() {
         // Highest relative L2 delta first; deterministic ascending token-index tie-break.
@@ -327,8 +367,7 @@ mod tests {
             anchor_every_frames: 0,
             l2_rel_threshold: 0.10,
             min_keep_ratio: 0.0,
-            preserve_first_frame: true,
-            preserve_last_frame: false,
+            ..Default::default()
         };
 
         let res = prune_static_video_tokens(&latents, num_frames, patches, dim, None, &cfg)
@@ -360,8 +399,7 @@ mod tests {
             anchor_every_frames: 0,
             l2_rel_threshold: 0.05,
             min_keep_ratio: 0.0,
-            preserve_first_frame: true,
-            preserve_last_frame: false,
+            ..Default::default()
         };
         let static_res =
             prune_static_video_tokens(&static_latents, num_frames, patches, dim, None, &cfg)
@@ -397,8 +435,8 @@ mod tests {
             anchor_every_frames: 4, // keeps frames 0, 4, 8
             l2_rel_threshold: 0.1,
             min_keep_ratio: 0.0,
-            preserve_first_frame: true,
             preserve_last_frame: true, // frame 8 already anchor; let's also test non-anchor last frame below
+            ..Default::default()
         };
         let res = prune_static_video_tokens(
             &latents,
@@ -450,8 +488,7 @@ mod tests {
             anchor_every_frames: 0,
             l2_rel_threshold: 0.50, // threshold prunes everything after t=0
             min_keep_ratio: 0.50,   // requires ceil(8 * 0.5) = 4 kept -> promote top 2!
-            preserve_first_frame: true,
-            preserve_last_frame: false,
+            ..Default::default()
         };
         let res = prune_static_video_tokens(&latents, num_frames, patches, dim, None, &cfg).unwrap();
         // Top 2 deltas are idx 3 (0.04) and idx 4 (0.04).
@@ -501,8 +538,7 @@ mod tests {
                 anchor_every_frames: 0,
                 l2_rel_threshold: 0.1,
                 min_keep_ratio: 0.0,
-                preserve_first_frame: true,
-                preserve_last_frame: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -520,8 +556,7 @@ mod tests {
                 anchor_every_frames: 0,
                 l2_rel_threshold: 100.0,
                 min_keep_ratio: 0.0,
-                preserve_first_frame: true,
-                preserve_last_frame: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -570,8 +605,7 @@ mod tests {
             anchor_every_frames: 0,
             l2_rel_threshold: 0.5,
             min_keep_ratio: 0.3_f32,
-            preserve_first_frame: true,
-            preserve_last_frame: false,
+            ..Default::default()
         };
         let res_exact = prune_static_video_tokens(&latents, 10, 10, 2, None, &cfg_exact).unwrap();
         assert_eq!(res_exact.total_tokens, 100);
@@ -588,12 +622,35 @@ mod tests {
             l2_rel_threshold: 0.1,
             min_keep_ratio: 0.0,
             preserve_first_frame: false,
-            preserve_last_frame: false,
+            ..Default::default()
         };
         let res_no_first =
             prune_static_video_tokens(&latents_f0, 4, 2, 2, None, &cfg_no_first).unwrap();
         assert_eq!(res_no_first.kept_indices(), vec![2 * 2 + 1, 3 * 2 + 1]);
         assert!(!res_no_first.keep_mask[0]);
         assert!(!res_no_first.keep_mask[1]);
+    }
+
+    #[test]
+    fn max_keep_ratio_caps_noisy_latents_to_top_motion_while_preserving_anchors() {
+        // 4 frames x 2 patches = 8 tokens; all non-first patches exceed threshold=0.05
+        // (simulating noisy video VAE background grain), but patch 1 moves much more than patch 0.
+        let latents = vec![
+            1.0, 1.0, // t=0 (anchor: idx 0, 1)
+            1.1, 2.5, // t=1 (deltas: 0.1, 1.5 -> idx 2, 3)
+            1.2, 5.0, // t=2 (deltas: ~0.09, 1.0 -> idx 4, 5)
+            1.3, 9.0, // t=3 (deltas: ~0.08, 0.8 -> idx 6, 7)
+        ];
+        let cfg = PcrgPruneConfig {
+            anchor_every_frames: 0,
+            l2_rel_threshold: 0.05,
+            min_keep_ratio: 0.25,
+            max_keep_ratio: 0.50, // cap at 4/8 tokens: frame 0 (2) + top 2 moving (idx 3, 5)
+            preserve_first_frame: true,
+            preserve_last_frame: false,
+        };
+        let res = prune_static_video_tokens(&latents, 4, 2, 1, None, &cfg).unwrap();
+        assert_eq!(res.kept_tokens, 4);
+        assert_eq!(res.kept_indices(), vec![0, 1, 3, 5]);
     }
 }
