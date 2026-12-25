@@ -3934,8 +3934,11 @@ async fn retry(
         let said = format!("{name} ran local code, which goes from its folder");
         return Err(Refusal(Error::new(Kind::Usage, "retry_local_code", said).next(format!("cozy run {} …", row.target))));
     };
+    // One that ended before its prompt was rewritten has that done now.
+    let unwritten = api.calcifer.unwritten(&row.id).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
+    let rewriter = unwritten.map(|unwritten| unwritten.rewriting.mode.to_string());
     // Its input as it was bound: what its words named is in it already.
-    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, ..Default::default() };
+    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
     vault::project_reply(&api, Some(&id), async {
         let submitted = crate::runs::request(&api, &key, ask).await.map_err(Refusal)?;
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
@@ -6971,31 +6974,24 @@ impl Walk {
                         };
                         if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
-                            let outcome = api
-                                .enhancer
-                                .enhance_canonical(
-                                    &api,
-                                    crate::enhance::EnhanceRequest {
-                                        package: &package.name,
-                                        entrypoint: &maker.function,
-                                        model_target: &model_key,
-                                        callable: &callable,
-                                        interface: Some(&iface),
-                                        made: enhance_made.as_ref().unwrap_or(&asset.made),
-                                        canonical: &canonical,
-                                        mode: enhancer_mode,
-                                        project_id: Some(&self.project.id),
-                                        on: target.on.clone(),
-                                        hub: target.hub.clone(),
-                                        agreed: None,
-                                        gpus: None,
-                                        speculative: false,
-                                        force: false,
-                                        hard_fail: false,
-                                        cancel,
-                                    },
-                                )
-                                .await;
+                            let prompt = crate::enhance::PromptFor {
+                                package: &package.name,
+                                entrypoint: &maker.function,
+                                model_target: &model_key,
+                                callable: &callable,
+                                interface: Some(&iface),
+                                made: enhance_made.as_ref().unwrap_or(&asset.made),
+                                canonical: &canonical,
+                                mode: enhancer_mode,
+                            };
+                            let place = crate::enhance::Place {
+                                project: Some(self.project.id.clone()),
+                                on: target.on.clone(),
+                                hub: target.hub.clone(),
+                                cancel,
+                                ..Default::default()
+                            };
+                            let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false)).await;
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
@@ -7008,10 +7004,12 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
                                     enhance_note = Some(note);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Off) | Err(_) => {}
+                                Ok(crate::enhance::EnhanceOutcome::Off) => {}
+                                // Cut off by Calcifer's stop: the take stays in the queue, for the next one to send (cl-1628).
+                                Err(_) => std::future::pending().await,
                             }
                         }
                     }

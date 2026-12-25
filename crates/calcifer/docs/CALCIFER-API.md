@@ -234,6 +234,7 @@ a spec.
     `adjustments`, and a list of files is cut here, before they go, with a warning.
   - `notes` are what binding said, in order (`info`: a clip cut; `warning`: fields dropped, a list of files cut,
     a machine with no GPU). `preparing`: the run is local package preparation; follow it, then send the same request under the same key.
+  - A prompt that is rewritten (`rewriter`, else Settings) is rewritten after the answer, which says so in `notes`: the run is recorded with the words as asked and stays queued, `waiting` says so once its machine takes runs, and it's sent when they are rewritten (cl-1578). Its log says by whom, or warns why it goes as asked.
   - A package of one public function runs it when the request gives it something to run with. Refusals name
     the field: `function_unnamed` (with the commands that name one), `callable_unknown`,
     `callable_recipe`, `request_payload_invalid`, `asset_media_type`, `input_segment_invalid`, …. `local_unavailable`
