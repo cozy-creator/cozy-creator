@@ -39,11 +39,7 @@ pub(crate) enum Source<'a> {
 impl Call<'_> {
     /// The run's name for people: `org/pkg/fn[@release]`.
     pub(crate) fn target(&self) -> String {
-        let target = format!("{}/{}", self.package, self.callable.name);
-        match self.source {
-            Source::Release(Some(release), _, _) => format!("{target}@{release}"),
-            Source::Release(None, _, _) => target,
-        }
+        self.release().function(&self.callable.name)
     }
 
     /// A CALL of the function with `bound`.
@@ -155,12 +151,6 @@ impl Call<'_> {
 
     fn release(&self) -> v1::Release {
         let Source::Release(release, digest, card) = self.source;
-        let (release, digest, card) = (release.unwrap_or_default(), digest, card.unwrap_or_default());
-        v1::Release {
-            package: self.package.to_owned(),
-            release: release.to_owned(),
-            digest: digest.to_owned(),
-            card: card.to_owned(),
-        }
+        v1::Release { card: card.unwrap_or_default().to_owned(), ..v1::Release::of(self.package, release.unwrap_or_default(), digest) }
     }
 }
