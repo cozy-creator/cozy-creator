@@ -22,8 +22,9 @@ store=$(while read -r f; do [ -z "$f" ] || du -sm "${f%/refs/"$model".json}"; do
 if [ -n "$store" ]; then
   needs=$(du -sm "$store" | cut -f1) room=$(df -m --output=avail "$home" | tail -1)
   say "the model is in $store: $needs MB, $room MB free"; install -d -o $who -g $who "$home/.cache"
-  if cp -a --reflink=always "$store/refs" "$home/.cache/try" 2>/dev/null || [ "$room" -gt $((needs + 10000)) ]; then
-    rm -rf "$home/.cache/try"; time cp -a --reflink=auto "$store" "$home/.cache/tensorfs"
+  # A rental's disk may count what is cloned as used, so there has to be room for all of it.
+  if [ "$room" -gt $((needs + 10000)) ]; then
+    time cp -a --reflink=auto "$store" "$home/.cache/tensorfs"
     rm -rf "$home"/.cache/tensorfs/{leases,uses,logs,tmp}/* "$home/.cache/tensorfs/owner.lock"; chown -R $who: "$home/.cache/tensorfs"
   else say "no room for a copy; it's downloaded"; fi
 else say "the model isn't in a store here; it's downloaded"; fi

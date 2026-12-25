@@ -71,7 +71,7 @@ class Project:
             if isinstance(r, dict): rid = s.rid = rid or r.get("id"); end = r if r.get("status") in ("completed", "failed", "canceled") else end
             if str(v.get("type")).endswith("output_text.delta"):
                 said += v["delta"]; times.append(time.time() - t)
-                if at and len(times) == at: then()
+                if at and (said == at if isinstance(at, str) else len(times) == at): then()
             elif not times:
                 m = v.get("reason") or v.get("message") or (isinstance(v.get("log"), dict) and v["log"].get("text")) or (isinstance(r, dict) and r.get("waiting"))
                 if m and (not told or told[-1][1] != m): told.append((round(time.time() - t, 1), m))
@@ -163,10 +163,10 @@ def beside(b):
         p = project(b, kind); p.run(short(), 60); f = str(p.view / ".vault-machine/objects.sqlite3"); go = lambda s: subprocess.Popen([sys.executable, "-c", GREEDY, f, str(s)], stdout=subprocess.PIPE, text=True)
         q = go(600); time.sleep(1.5)
         with Peak() as peak: got = [p.run(short(), 60, bound=60) for _ in range(6)]
-        stops, ask = [], short(); whole = p.run(ask, 60, bound=60); n, has = whole["pieces"], {k for k, x in p.shown(whole["run"]).items() if x}
+        stops, ask = [], short(); whole = p.run(ask, 60, bound=60); has = {k for k, x in p.shown(whole["run"]).items() if x}
         for _ in range(4):
-            # The same question gives as many pieces again, so the stop comes just after the last one.
-            at = []; r = p.run(ask, 60, n, lambda: (at.append(time.time()), cozy("run", "cancel", p.rid, "--json", cwd=p.dir)), bound=60); v = p.shown(r["run"]); stops.append((r["status"], round(r["t"] + r["took"] - at[0], 2) if at else "not reached", "lacks " + ", ".join(sorted(has - {k for k, x in v.items() if x})) if has - {k for k, x in v.items() if x} else "nothing lacking", flat((v.get("result") or {}).get("text") or "") == flat(r["said"])))
+            # The same question gives the same words again, so the stop comes just after the last one.
+            at = []; r = p.run(ask, 60, whole["said"], lambda: (at.append(time.time()), cozy("run", "cancel", p.rid, "--json", cwd=p.dir)), bound=60); v = p.shown(r["run"]); stops.append((r["status"], round(r["t"] + r["took"] - at[0], 2) if at else "not reached", "lacks " + ", ".join(sorted(has - {k for k, x in v.items() if x})) if has - {k for k, x in v.items() if x} else "nothing lacking", flat((v.get("result") or {}).get("text") or "") == flat(r["said"])))
         q.kill(); q.wait()
         v = {"build": b, "kind": kind, "how": "beside a program that writes whenever it can", "gpu_mib": peak.most, "statuses": [x["status"] for x in got], "first_s": [x["first"] and round(x["first"], 2) for x in got], "last_word_to_end_s": [x["tail"] and round(x["tail"], 2) for x in got], "stopped_just_after_the_last_word": "status, s to its end, what `run show` lacks beside one not stopped, whether its text is what was read", "stops": stops}; BESIDE.append(v); keep("beside", **v); say(v)
         if b == "records": check(f"{b}, {kind}: beside a program that writes whenever it can, each answer completes and ends within 2 s of its last word", all(x["status"] == "completed" and x["tail"] is not None and x["tail"] < 2 for x in got), v)
