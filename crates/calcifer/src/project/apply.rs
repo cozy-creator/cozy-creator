@@ -462,7 +462,7 @@ fn validate_approved(planning: &mut Planning<'_>, merge: &NodeMerge<'_>, path: &
         .flat_map(folder::Asset::succeeded_versions)
         .map(|version| version.number)
         .collect();
-    let numbered = planning.lock.asset(merge.name).map_or(0, |held| held.numbered);
+    let numbered = planning.lock.asset(merge.name).map_or(0, folder::Asset::last_number);
     let coming = number > numbered && (number - numbered) as usize <= merge.wrote.files.len();
     if !numbers.contains(&number) && !coming {
         let has = if numbers.is_empty() {
@@ -934,7 +934,7 @@ impl Planning<'_> {
                 changed.push(at);
             }
         }
-        let numbered = self.lock.asset(&name).map_or(0, |held| held.numbered);
+        let numbered = self.lock.asset(&name).map_or(0, folder::Asset::last_number);
         for (at, _) in wrote.files.iter().enumerate() {
             changed.push(format!("take {}", numbered as usize + at + 1));
         }
