@@ -16,7 +16,7 @@ use tensorfs::format::{
     Body, Dtype as CozyDtype, Location, Metadata, Part, Tensor as CozyTensor, Value as CozyValue,
 };
 use tensorfs::store::Checkpoint;
-use tensorfs::{ExecLayout, GgmlQuant};
+use tensorfs::ExecLayout;
 
 use crate::author::gguf::{GgufMetadata, GgufMountOptions, parse_gguf_file};
 use crate::author::host_tensor::HostTensor;
@@ -4213,6 +4213,7 @@ mod tests {
 
     #[test]
     fn checkpoint_mount_accepts_tensorfs_ggml_q8_0_and_q4_k_with_hf_aliases() {
+        use tensorfs::GgmlQuant;
         use tensorfs::format::{
             ALIGN, Body as TBody, Component, Encoding, Header, Part, Tensor as TTensor,
         };

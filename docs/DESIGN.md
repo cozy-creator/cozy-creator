@@ -490,7 +490,7 @@ pub enum ExecLayout {
     Nvfp4,              // block_size=16, nibble_order="low_first", scale_layout="row_major", global_scale="multiply"
     SvdqNvfp4,          // Canonical Nvfp4 + pre_quant_scale + low-rank branch
     W4a8ConvRot,        // group_size=16, rotation="kron_regular_h4", power-of-four rotation_size
-    Ggml(GgmlQuant),    // Canonical q4_k, q5_k, q6_k, q8_0 (+ fallback q5_0, q5_1) for unified LLM execution
+    Ggml(GgmlQuant),    // Canonical q4_k, q5_k, q6_k, q8_0 (+ fallback q5_0, q5_1; older q4_0, q4_1) for unified LLM execution
 }
 ```
 
