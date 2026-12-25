@@ -108,7 +108,7 @@ fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
             let request = EnhanceRequest {
                 package: builtin.package, entrypoint: "edit", model_target: "minimax-h3/edit", callable, interface: Some(&interface),
                 made: &Map::new(), canonical: &canonical, mode: EnhancerMode::Qwen4, project_id: Some(&id),
-                on: vec![On::Machine("rental".into())], hub: String::new(), agreed: None, rent_for_jobs: Vec::new(), speculative: false, force: false, hard_fail: true, cancel: None,
+                on: vec![On::Machine("rental".into())], hub: String::new(), agreed: None, gpus: None, speculative: false, force: false, hard_fail: true, cancel: None,
             };
             format!("{:?}", asking.enhancer.enhance_canonical(&asking, request).await)
         }).await;

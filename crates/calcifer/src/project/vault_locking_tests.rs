@@ -725,18 +725,53 @@ async fn isolated_homes_do_not_adopt_each_other_and_unadopted_vault_scrubs_state
     assert!(record_a.exists(), "isolated home B must never reap home A's mount record");
     assert!(sock_a.exists(), "isolated home B must never reap home A's socket");
 
-    // Home A running adopt_live reaps the dead record/socket and scrubs the un-adopted project
+    // Home A running adopt_live reaps the dead record/socket, and what it takes up beside its answers scrubs the un-adopted project
     // back to an opaque `locked-*` row in home A's state.db (cl-984).
     adopt_live(&api_a);
     assert!(!record_a.exists(), "dead mount record must be reaped");
     assert!(!sock_a.exists(), "dead mount socket must be reaped");
-    let known_a = api_a.calcifer.store().known_projects().unwrap();
+    let known = || api_a.calcifer.store().known_projects().unwrap();
+    super::super::resume(&api_a);
+    start_tests::until("scrubbed", || known()[0].id != id).await;
+    let known_a = known();
     assert_eq!(known_a.len(), 1);
     assert!(
         known_a[0].id.starts_with("locked-"),
         "un-adopted encrypted project must be scrubbed to locked-* in state.db, got {}",
         known_a[0].id
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_an_operation_has_at_a_start_is_taken_up_once_that_ends() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(temp.path()).unwrap();
+    let api = make_api(&base);
+    let store = api.calcifer.store();
+    // The busy one is looked at first: the last used is.
+    let [busy, other] = [("busy", 2), ("other", 1)].map(|(name, used)| {
+        let (root, id) = (base.join(name), format!("{name}-{}", fresh()));
+        fs::create_dir_all(root.join(BACKING)).unwrap();
+        Keybag::create(&id, SecretString::from("a start's passphrase".to_owned())).unwrap().keybag.save(&root.join(KEYBAG_FILE)).unwrap();
+        store.project_opened(&id, name, &root, Some(used), None).unwrap();
+        store.project_keyed(&id, &root, &[name.to_uppercase()], &[], false, std::iter::empty()).unwrap();
+        (root, id)
+    });
+    let row = |root: &FsPath| store.known_projects().unwrap().into_iter().find(|entry| entry.path == root).unwrap();
+    // Not while Calcifer stops: what it let go of may still be unlocked.
+    begin_shutdown();
+    let stopping = scrub_index(&api, &row(&other.0), true);
+    SHUTTING_DOWN.store(false, Ordering::Release);
+    assert!(stopping && row(&other.0).id == other.1);
+
+    let operation = operating(&busy.0);
+    super::super::resume(&api);
+    start_tests::until("past the busy one", || row(&other.0).id != other.1).await;
+    assert_eq!(row(&busy.0).id, busy.1);
+    assert_eq!(crate::api::keyed_project(&api, "BUSY").await.map_err(|refusal| refusal.0.into_code()).unwrap(), None);
+    drop(operation);
+    start_tests::until("back at it", || row(&busy.0).id.starts_with(super::super::LOCKED)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1312,4 +1347,28 @@ async fn a_copy_of_an_unlocked_project_leaves_it_open() {
     let at = location(&api, copy.to_str().unwrap()).unwrap();
     assert_eq!((status(&at).state.as_str(), at), ("locked", copy));
     assert_eq!(status(&location(&api, &vault.id).unwrap()).state, "unlocked");
+}
+
+/// Locked, a project is listed by its folder under a stand-in id (`Store::project_locked`). Unlocked, it's still called what it was, with
+/// nothing written to its document, and another that has its name is still `film_2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unlocked_project_keeps_its_name() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let relocked = |vault: &TestVault| {
+        let at = vault.mount.view.join(db::DB);
+        let heads = || db::document(&db::open(&at).unwrap(), &at).unwrap().heads();
+        let before = heads();
+        api.calcifer.store().project_locked(&vault.id, &vault.root).unwrap();
+        let name = super::super::identify(&api, &vault.mount.view).unwrap().name;
+        assert_eq!(heads(), before, "{name}");
+        name
+    };
+    let film = open_test_vault(&api, temp.path(), "film", "one");
+    assert_eq!(relocked(&film), "film");
+    let elsewhere = temp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let other = open_test_vault(&api, &elsewhere, "film", "two");
+    assert_eq!(relocked(&other), "film_2");
 }

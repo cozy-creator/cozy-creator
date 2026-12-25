@@ -969,7 +969,7 @@ fn written_of(projection: &Projection) -> Written {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, Error> {
-    T::deserialize(value).map_err(invalid)
+    T::deserialize(value).map_err(|error| invalid(super::unparsed(&error)))
 }
 fn encoded<T: Serialize>(value: &T) -> Value {
     serde_json::to_value(value).expect("a logical project value serializes")

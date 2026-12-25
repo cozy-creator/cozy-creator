@@ -307,7 +307,7 @@ fn identity_rows(conn: &Connection, id: &str, name: &str) -> rusqlite::Result<()
 fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     let e = |error| sql(at, error);
     fn decode<T: serde::de::DeserializeOwned>(at: &Path, record: String) -> Result<T, Error> {
-        serde_json::from_str(&record).map_err(|error| err(at, error))
+        serde_json::from_str(&record).map_err(|error| err(at, super::unparsed(&error)))
     }
     let mut lock = Lock::default();
     let mut rows = conn.prepare("SELECT key, record FROM lock_assets").map_err(e)?;
@@ -681,7 +681,7 @@ fn put(tx: &Transaction, digest: &mut Digest, table: &str, statement: &str, row:
 /// The document as its row says it stands: its heads, and its stream's length (SQLite reads it from the row's header).
 fn document_at(conn: &Connection, at: &Path) -> Result<(std::collections::BTreeSet<String>, i64), Error> {
     let (heads, bytes): (String, i64) = conn.query_row("SELECT heads, length(snapshot) FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|e| sql(at, e))?;
-    let heads: Vec<String> = serde_json::from_str(&heads).map_err(|error| err(at, error))?;
+    let heads: Vec<String> = serde_json::from_str(&heads).map_err(|error| err(at, super::unparsed(&error)))?;
     Ok((heads.into_iter().collect(), bytes))
 }
 
@@ -780,7 +780,7 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
         }
         Ok(found)
     };
-    let value = |sql: &Sql| serde_json::from_str::<serde_json::Value>(&text(sql)?).map_err(|error| err(at, error));
+    let value = |sql: &Sql| serde_json::from_str::<serde_json::Value>(&text(sql)?).map_err(|error| err(at, super::unparsed(&error)));
     let mut head = Vec::new();
     for row in read(HEAD, "SELECT key, ord, value FROM head ORDER BY ord")? {
         head.push((text(&row[0])?, value(&row[2])?));
@@ -816,7 +816,7 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
     if let Some(kept) = &kept {
         digest.flip(CONFLICTS, &[Sql::Text(kept.clone())]);
     }
-    let conflicts: Vec<String> = kept.map(|text| serde_json::from_str(&text).map_err(|error| err(at, error))).transpose()?.unwrap_or_default();
+    let conflicts: Vec<String> = kept.map(|text| serde_json::from_str(&text).map_err(|error| err(at, super::unparsed(&error)))).transpose()?.unwrap_or_default();
     // In the order the document gives them: a change hash orders as its hex.
     let heads: Vec<String> = document_at(conn, at)?.0.into_iter().collect();
     let stored = Stored { written: Arc::new(written), canvas: Arc::new(canvas), heads: Arc::new(heads), conflicts: Arc::new(conflicts), rows_held: true, ..Default::default() };

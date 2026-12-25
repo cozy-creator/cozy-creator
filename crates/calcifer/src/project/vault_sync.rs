@@ -1329,7 +1329,7 @@ async fn pull_log(
             let payload: SyncEnvelopePayload = serde_json::from_slice(&plaintext).map_err(|e| {
                 Error::validation(
                     "vault_envelope_invalid",
-                    format!("corrupt decrypted sync envelope payload: {e}"),
+                    format!("corrupt decrypted sync envelope payload: {}", super::unparsed(&e)),
                 )
             })?;
             if !matches!(payload.version, 1 | SYNC_PAYLOAD_VERSION) {

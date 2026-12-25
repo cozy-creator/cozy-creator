@@ -21,9 +21,9 @@ on:
           - all
         default: linux-x86_64
 
-# Split job-level concurrency (xs-259): superseded `changed` / `build` jobs cancel immediately so
-# pushes never queue behind obsolete builds, while `publish` stays strictly serialized with
-# `cancel-in-progress: false` so release uploads and atomic `SHA256SUMS` swaps are never interrupted.
+# Job-level concurrency (xs-259): a newer push cancels a `changed`, but a running `build` finishes and only the last push to arrive waits for
+# it (cl-1593). Dev homes install these builds instead of compiling: with each push canceling the build before it, a busy evening left
+# them up to 73 minutes without one. `publish` stays strictly serialized, so an upload or a `SHA256SUMS` swap is never interrupted.
 
 permissions:
   contents: write
@@ -244,7 +244,7 @@ jobs:
     if: needs.changed.outputs.build != ''
     concurrency:
       group: rc-dev-build-${{ github.ref_name }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     uses: ./.github/workflows/dev-build.yaml
     with:
       ref: ${{ github.sha }}
@@ -392,11 +392,16 @@ jobs:
             gh release create "$tag" -R "$REPO" --target "$SHA" --prerelease --latest=false \
               --title "$BRANCH dev builds" --notes "The newest machine builds of $BRANCH, for dev homes (cl-922)."
           fi
-          gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true >/dev/null
-          held=$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')
           old=$(gh release download "$tag" -R "$REPO" -p SHA256SUMS -O - 2>/dev/null \
             || gh release download "$tag" -R "$REPO" -p SHA256SUMS.old -O - 2>/dev/null \
             || true)
+          # A push that waited for new kernels gets here after a later one whose kernels were ready: nothing goes over that one's build.
+          newest=$(sed -n 's/.*[ *]cozy-[^ ]*-rc\.\([0-9]*\)+g.*/\1/p' <<< "$old" | sort -n | tail -1)
+          if [ "${newest:-0}" -gt "$RC_NUMBER" ]; then
+            echo "rc.$newest is on $tag already: rc.$RC_NUMBER, an earlier push's, isn't published" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          held=$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')
           cd up
           files=(*)
           # This push's files, then each earlier one the last SHA256SUMS names (newest first, as it wrote them) and the
@@ -440,12 +445,14 @@ jobs:
           subject-path: up/${{ steps.prepare.outputs.cozy_asset }}
 
       - id: attest_sums
+        if: ${{ steps.prepare.outputs.tag != '' }}
         name: Attest RC SHA256SUMS
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: up/SHA256SUMS
 
       - name: Upload attested RC build and atomically swap SHA256SUMS
+        if: ${{ steps.prepare.outputs.tag != '' }}
         env:
           BUILD: ${{ needs.changed.outputs.build }}
           KEEP: 20
@@ -515,6 +522,8 @@ jobs:
           last=$(asset SHA256SUMS); [ -z "$last" ] || rename_asset "$last" SHA256SUMS.old
           # A new one that won't take the name puts the last back: a reader is never left with only SHA256SUMS.old.
           rename_asset "$(asset SHA256SUMS.new)" SHA256SUMS || { [ -z "$last" ] || rename_asset "$last" SHA256SUMS; touch swapped; exit 1; }
+          # The tag names the commit of the newest build that can be had: it moves last.
+          gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true >/dev/null
           sleep 2
           touch swapped && wait "$watcher"
           read -r sums old neither < watched

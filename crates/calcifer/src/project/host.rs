@@ -20,7 +20,6 @@ use serde_json::Value;
 
 use crate::{
     api::{Api, Refusal},
-    rentals::Placing,
     runs::target::{self, Resolved},
     store::RunJournal,
 };
@@ -307,16 +306,16 @@ impl Host {
         }).await
     }
 
-    /// What a job of `with` is placed by on a new rental (cl-1066), its package as this computer knows it, nothing installed or moved
-    /// for it: a published function's release. None: it names no function, so goes nowhere.
-    pub(crate) async fn placing(&self, hub: &str, with: &str, folder: &Path) -> Result<Option<Placing>, Error> {
+    /// Whether a job of `with` goes to a machine (cl-1066), its package as this computer knows it, nothing installed or moved for it:
+    /// one that names no function goes nowhere. Refused when this build can't run it.
+    pub(crate) async fn needs_machine(&self, hub: &str, with: &str, folder: &Path) -> Result<bool, Error> {
         let scope = crate::private_io::of_path(folder)?;
         crate::private_io::context(scope, async {
             if api::target::written_as_path(with) {
                 return Err(target::retired_python_local_code());
             }
             let package = self.published(hub, with, None).await?;
-            let Some(renderer) = package.maker()? else { return Ok(None) };
+            let Some(renderer) = package.maker()? else { return Ok(false) };
             let named = format!("{}/{}", renderer.package, renderer.function);
             crate::runs::check_native_servable(
                 &package.name,
@@ -325,7 +324,7 @@ impl Host {
                 package.is_wasm || package.has_wasm_artifact,
                 false,
             )?;
-            Ok(Some(Placing { release: Some((renderer.package, renderer.release)), function: renderer.function, ..Placing::default() }))
+            Ok(true)
         }).await
     }
 

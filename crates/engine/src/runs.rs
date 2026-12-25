@@ -2114,7 +2114,7 @@ impl Runs {
         }
         let entry = declared.expect("checked above");
         // Root runs always use automatic GPU scheduling (`0`): `spec.gpus` is provisioning-only
-        // (`--on new[:sku] --gpus N`). Child runs inherit their root's bound GPU lane width.
+        // (`--on new:<sku> --gpus N`). Child runs inherit their root's bound GPU lane width.
         let runtime_gpus = if spec.parent.is_empty() { 0 } else { spec.gpus };
         let degree = match (&plan, self.service.pool()) {
             (Some(plan), _) => plan.degree,

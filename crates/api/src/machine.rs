@@ -1716,8 +1716,8 @@ pub enum Basis {
     /// Its release's benchmark of this card (`estimate::References`, cl-1024), scaled to its size.
     Reference,
     /// Estimated: another of the caller's machines' runs of it on another card (cl-1107), else its release's benchmark of another
-    /// card, scaled to this one by how the two compare across the functions both were measured on, else by the Hub's spec speeds
-    /// (`References::time`; Paul 11-15, "a rough guess"). Never counted as measured.
+    /// card, scaled to this one by how the two compare across the functions both were measured on (`References::time`; Paul 11-15,
+    /// "a rough guess"). Never counted as measured.
     Scaled,
     /// Nothing measured relates to it: its time is unknown.
     #[default]

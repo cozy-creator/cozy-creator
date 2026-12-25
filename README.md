@@ -36,7 +36,7 @@ The installer places `cozy` in `~/.local/bin` (state in `~/.cozy`, caches in `~/
 up encrypted-project support (FUSE on Linux, WinFsp on Windows; macOS uses native encrypted APFS
 sparsebundles), `git`, and `ffmpeg`.
 
-| Platform | CLI, Calcifer, Canvas Web UI & Encrypted Projects | Local GPU Inference | Rented (`--on new`) & Paired Linux GPUs |
+| Platform | CLI, Calcifer, Canvas Web UI & Encrypted Projects | Local GPU Inference | Rented (`--on new:<card>`) & Paired Linux GPUs |
 |---|---|---|---|
 | **Linux (NVIDIA CUDA `sm_80`–`sm_121`)** | Supported | Supported (driver only — prebuilt per-SM sidecars + bundled CUDA runtime/cuDNN) | Supported |
 | **macOS (Apple Silicon)** | Supported | Not enabled yet (`local_unavailable`) | Supported |
@@ -88,7 +88,7 @@ Useful flags:
 - `--input request.yaml` with inline `key=value` overrides.
 - `--model SLOT=REF` (repeatable) and `--lora ...` to override model/adapter slots.
 - `--file key=./path` to pass local media by content (Calcifer never reads arbitrary directories on remote machines).
-- `--on <machine>` or `--on new` (auto-rent a Linux GPU); omit `--on` to let Cozy route to the fastest available machine.
+- `--on <machine>`, or `--on new:<card>` to rent a Linux GPU at a price you agree to first (`cozy machine rent` lists the cards and prices); omit `--on` to let Cozy route to the fastest available machine.
 - `-o <dir>` downloads outputs; `--json` emits machine-readable JSON/NDJSON; Ctrl-C stops following without canceling the run (`cozy run watch <N>` reattaches).
 - Local `.wasm` / `cozy.package/1` packages run as `./dir/function`.
 

@@ -1101,12 +1101,13 @@ impl<'g> Kv<'g> {
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
     ) -> AuthorResult<Value<'g>> {
-        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0)
+        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0, 0)
     }
 
-    /// Attend `q` over cached prefix + optional new `(k, v)` with an optional additive mask bias
-    /// (`p.bias = Some(Bias::Key(mask))`) and dense-causal shortcut threshold `mask_dense_up_to`
-    /// (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
+    /// Attend `q` over cached prefix + optional new `(k, v)` with optional compact sparse block
+    /// selection (`p.select = Some(block_indices)` of shape `[seq_q, top_k_blocks + 2]` `I32`,
+    /// block granularity `select_block_size`) and dense-causal shortcut threshold
+    /// `mask_dense_up_to` (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
     #[allow(clippy::too_many_arguments)]
     pub fn attend_with_dense_threshold(
         &mut self,
@@ -1116,28 +1117,32 @@ impl<'g> Kv<'g> {
         q: Value<'g>,
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
+        select_block_size: usize,
         mask_dense_up_to: usize,
     ) -> AuthorResult<Value<'g>> {
-        let mask_bias = match p.bias {
-            None => None,
-            Some(crate::author::ops::Bias::Key(v)) => Some(v),
-            Some(crate::author::ops::Bias::Segment(_)) => {
-                return Err(AuthorError::Unsupported {
-                    op: "Kv::attend".into(),
-                    detail: "Bias::Segment is not supported in Kv::attend".into(),
-                });
-            }
-        };
+        if p.bias.is_some() {
+            return Err(AuthorError::Unsupported {
+                op: "Kv::attend".into(),
+                detail: "additive Bias is not supported in Kv::attend; use Attn::select for sparse block attention".into(),
+            });
+        }
         if p.query_rows.is_some() {
             return Err(AuthorError::Unsupported {
                 op: "Kv::attend".into(),
                 detail: "query_rows subsetting not yet supported in Kv::attend".into(),
             });
         }
-        if p.select.is_some() {
-            return Err(AuthorError::Unsupported {
+        let select_blocks = p.select;
+        if select_blocks.is_some() && select_block_size == 0 {
+            return Err(AuthorError::InvalidOp {
                 op: "Kv::attend".into(),
-                detail: "sparse select indices not yet supported in Kv::attend".into(),
+                detail: "Attn::select requires select_block_size > 0".into(),
+            });
+        }
+        if select_blocks.is_none() && select_block_size != 0 {
+            return Err(AuthorError::InvalidOp {
+                op: "Kv::attend".into(),
+                detail: "select_block_size > 0 requires Attn::select = Some(blocks)".into(),
             });
         }
         let mask = match p.causal {
@@ -1193,7 +1198,8 @@ impl<'g> Kv<'g> {
                     mask,
                     p.scale.map(CanonicalF32::new),
                     None,
-                    mask_bias,
+                    select_blocks,
+                    select_block_size,
                     mask_dense_up_to,
                     prec_override,
                 )
@@ -1230,7 +1236,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
+                        select_blocks,
+                        select_block_size,
                         mask_dense_up_to,
                         prec_override,
                     )
@@ -1286,7 +1293,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
+                        select_blocks,
+                        select_block_size,
                         mask_dense_up_to,
                         prec_override,
                     )
@@ -4640,7 +4648,7 @@ pub(crate) fn kv_bucket_capacity(needed: usize) -> usize {
 /// The room a short step is planned for while a state has `cap`: one plan and one captured graph
 /// serve a chat that grows.
 fn planned_room(cap: usize) -> usize {
-    // More makes the arena larger for every chat. `QsaIndexMask` can't sort more groups of 4 yet.
+    // More makes the arena larger for every chat (`QsaIndexBlocks` scores all live pools).
     const SHORT_CHAT: usize = 32_768;
     cap.next_power_of_two().max(SHORT_CHAT)
 }

@@ -16,7 +16,7 @@ fn stored(connection: &Connection) -> store::Result<ProjectView> {
         .query_row("SELECT document FROM project_view WHERE singleton=1", [], |row| row.get(0))
         .optional()?;
     match document {
-        Some(document) => serde_json::from_str(&document).map_err(|error| StoreError::Corrupt(error.to_string())),
+        Some(document) => serde_json::from_str(&document).map_err(|error| StoreError::Corrupt(super::unparsed(&error))),
         None => Ok(ProjectView::default()),
     }
 }

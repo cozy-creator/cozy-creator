@@ -10,7 +10,7 @@ import type { Agreed, RunQuote } from "../../api/calcifer"
 import { Failure, useAsk, useSignedIn } from "../common"
 import { usd } from "../format"
 import { isHubUnavailable, lost } from "./order"
-import { NewOptions, offered, QuoteNotes } from "./quote"
+import { cardAt, counted, fewest, GpuCount, NewOptions, offered, QuoteNotes } from "./quote"
 import { called, gpusWords } from "./words"
 
 export interface Placed {
@@ -20,7 +20,7 @@ export interface Placed {
   gpus?: number
 }
 
-const isNew = (on: string) => on === "new" || on.startsWith("new:")
+const isNew = (on: string) => on.startsWith("new:")
 
 /**
  * Where an ask goes, and its button. A `new` machine costs money, so its button is a stated price from the ask's quote: changing anything takes
@@ -54,7 +54,7 @@ export function OnMachine<Body extends object, Answer>({
   const [on, setChosen] = useState("")
   const [gpus, setGpus] = useState<number | undefined>()
 
-  const placed = (agreed?: Agreed): Body & Placed => ({ ...body, ...(on ? { on: [on] } : {}), ...(gpus ? { gpus } : {}), ...(agreed ? { agreed } : {}) })
+  const placed = (agreed?: Agreed): Body & Placed => ({ ...body, ...(on ? { on: [on] } : {}), ...(isNew(on) ? { gpus } : {}), ...(agreed ? { agreed } : {}) })
   const asked = JSON.stringify(placed())
   const pricing = useAsk()
   const sending = useAsk()
@@ -107,7 +107,7 @@ export function OnMachine<Body extends object, Answer>({
             value={on}
             onChange={(event) => {
               setChosen(event.target.value)
-              setGpus(undefined)
+              setGpus(fewest(cardAt(skus, event.target.value)))
             }}
           >
             <option value="">Cozy picks</option>
@@ -123,6 +123,7 @@ export function OnMachine<Body extends object, Answer>({
             {signedIn && <NewOptions skus={skus} />}
           </select>
         </label>
+        <GpuCount sku={cardAt(skus, on)} gpus={gpus} onChange={(count) => setGpus(counted(count))} />
         <span className="sp" />
         {children}
         {needsPrice ? (
@@ -143,15 +144,7 @@ export function OnMachine<Body extends object, Answer>({
           to rent a machine for this.
         </p>
       )}
-      {stated && (
-        <QuoteNotes
-          quote={stated}
-          onOther={(other) => {
-            setChosen(`new:${other.sku.toLowerCase()}`)
-            setGpus(other.gpus > 1 ? other.gpus : undefined)
-          }}
-        />
-      )}
+      {stated && <QuoteNotes quote={stated} />}
       {pricing.error && isHubUnavailable(pricing.error) ? (
         <div className="failure" role="alert">
           <span>TensorHub is temporarily unavailable — please try again in a moment.</span>
