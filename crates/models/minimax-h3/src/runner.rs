@@ -1960,12 +1960,15 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
         } else {
             &geom.live_pack_runs
         };
+        let need_static = active_pack_runs
+            .iter()
+            .any(|r| matches!(r, H3PackRun::Static { .. }));
         let mut cur = req
             .compute(
                 &(
                     &cur_v,
                     (target_a_len > 0).then_some(&cur_a),
-                    static_dev,
+                    need_static.then_some(static_dev).flatten(),
                     is_capture.then_some(pad_dev).flatten(),
                 ),
                 |ops, (v_in, a_in, st_in, p_in)| {
@@ -3982,7 +3985,7 @@ mod tests {
         // `ops.sdpa_with_kv_prefix` branch cleanly!).
         let refs_only_vid = vec![RefLayoutEntry::video(3, 4, 4, 0)];
         let mut plan_p0 = Ref2VaPackedPlan::build(
-            &[],
+            &[H3_TEXT_TAG],
             &refs_only_vid,
             64,
             64,
@@ -3998,12 +4001,12 @@ mod tests {
                 vec![0.0_f32; plan_p0.audio_indices.len() * a_dim],
             )
             .unwrap();
-        // Strip target audio rows so `protected_prefix() == 0`.
-        let mut keep_no_audio = vec![true; plan_p0.total_tokens()];
-        for &a_idx in &plan_p0.audio_indices {
-            keep_no_audio[a_idx] = false;
+        // Strip text + target audio rows so `protected_prefix() == 0`.
+        let mut keep_only_video = vec![true; plan_p0.total_tokens()];
+        for &idx in plan_p0.text_indices.iter().chain(&plan_p0.audio_indices) {
+            keep_only_video[idx] = false;
         }
-        plan_p0.select_rows(&keep_no_audio).unwrap();
+        plan_p0.select_rows(&keep_only_video).unwrap();
         assert_eq!(plan_p0.unprotect_reference_videos(&refs_only_vid, 0).unwrap(), 12);
         plan_p0.build_timestep_plan(&schedule).unwrap();
         assert_eq!(plan_p0.protected_prefix(), 0);
