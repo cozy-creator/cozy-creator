@@ -801,6 +801,7 @@ pub async fn dit_denoise_latent<'r>(
         }
 
         f_start = f_end;
+        req.progress(f_end.div_ceil(piece_frames), t_lat.div_ceil(piece_frames), "");
     }
 
     Ok(out_thwc)

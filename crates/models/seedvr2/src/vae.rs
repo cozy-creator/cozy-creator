@@ -501,6 +501,23 @@ async fn decode_slice<'r>(
     Ok(out)
 }
 
+/// How far a pass over all tiles is, one slice of time after another: a single tile of a long video can take minutes.
+struct Slices {
+    done: usize,
+    total: usize,
+}
+
+impl Slices {
+    fn of(total: usize) -> Self {
+        Self { done: 0, total }
+    }
+
+    fn next(&mut self, req: &mut Request<'_>) {
+        self.done += 1;
+        req.progress(self.done, self.total, "");
+    }
+}
+
 /// Encode `[3, T, H, W]` `f32` pixels in `[-1, 1]` into a scaled `[T_lat, H_lat, W_lat, C_lat]`
 /// `f32` latent using causal temporal slicing (`5, 4, 4, ...`), spatial tiling (`64` latent px,
 /// `8` latent px overlap) when `H_lat * W_lat > 4096`, and stochastic posterior sampling drawn
@@ -592,6 +609,7 @@ pub async fn vae_encode_video<'r>(
 
     let mut posterior = vec![0.0_f32; c2 * t_lat * h_lat * w_lat];
     let mut weight_acc = vec![0.0_f32; h_lat * w_lat];
+    let mut slices = Slices::of(y_tiles.len() * x_tiles.len() * t_ranges.len());
 
     for (yi, &(ly0, ly1)) in y_tiles.iter().enumerate() {
         let th_lat = ly1 - ly0;
@@ -648,6 +666,7 @@ pub async fn vae_encode_video<'r>(
                     }
                 }
                 lat_t_off += z_t;
+                slices.next(req);
             }
             debug_assert_eq!(lat_t_off, t_lat);
 
@@ -793,9 +812,12 @@ pub async fn vae_decode_video<'r>(
         &oom,
         &z_ncthw,
         &[1, c_lat, t_lat, h_lat, w_lat],
-        &mut (),
-        |_| Ok(()),
-        async |req, _, tile_z, tile_sh| {
+        &mut Slices::of(plan.num_tiles() * t_ranges.len()),
+        |slices, plan| {
+            *slices = Slices::of(plan.num_tiles() * t_ranges.len());
+            Ok(())
+        },
+        async |req, slices, tile_z, tile_sh| {
             let (th_lat, tw_lat) = (tile_sh[3], tile_sh[4]);
             let (ph, pw) = (th_lat * vs, tw_lat * vs);
             let mut tile_rgb = vec![0.0_f32; 3 * t_out * ph * pw];
@@ -823,6 +845,7 @@ pub async fn vae_decode_video<'r>(
                         .copy_from_slice(&y_f32[src_off..src_off + y_t * frame_hw]);
                 }
                 rgb_t_off += y_t;
+                slices.next(req);
             }
             debug_assert_eq!(rgb_t_off, t_out);
             HostTensor::from_f32(&tile_rgb, [1, 3, t_out, ph, pw])

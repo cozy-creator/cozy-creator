@@ -177,13 +177,17 @@ impl TiledVaePlan {
         Ok((grid.num_tiles() > 1).then_some(grid))
     }
 
+    pub fn num_tiles(&self) -> usize {
+        self.spatial_grid().ok().flatten().map_or(1, |g| g.num_tiles())
+    }
+
     /// Compute the next smaller plan on a typed VRAM OOM: clamps `tile_batch_size` to the actual
     /// executed balanced batch for the current tile grid before halving toward
     /// `policy.min_tile_batch` (preventing no-op halvings when `tile_batch_size > num_tiles`),
     /// then halves `tile_size_px` snapped down to `spatial_ratio` if `policy.allow_tile_halving`
     /// is enabled. Returns `None` at the floor.
     pub fn step_down_on_oom(&self, policy: &TiledVaeOomPolicy) -> Option<Self> {
-        let num_tiles = self.spatial_grid().ok().flatten().map_or(1, |g| g.num_tiles());
+        let num_tiles = self.num_tiles();
         let min_batch = policy.min_tile_batch.max(1);
         let eff_cur = Self::balanced_tile_batch(num_tiles, self.tile_batch_size);
         if eff_cur > min_batch {
@@ -562,7 +566,7 @@ where
 }
 
 /// Layer 1: Single-clip / single-rank 2D spatial tiled decode with VRAM probe, `MemoryPhase`
-/// relief, and automatic OOM batch-halving / tile-halving retry.
+/// relief, and automatic OOM batch-halving / tile-halving retry. `on_reset` gets the plan of the retry.
 #[allow(clippy::too_many_arguments)]
 pub async fn decode_spatial_tiled_with_oom_retry<'r, S, F>(
     req: &mut Request<'r>,
@@ -571,7 +575,7 @@ pub async fn decode_spatial_tiled_with_oom_retry<'r, S, F>(
     z_f32: &[f32],
     shape: &[usize],
     state: &mut S,
-    mut on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
+    mut on_reset: impl FnMut(&mut S, &TiledVaePlan) -> AuthorResult<()>,
     mut decode_tile_batch: F,
 ) -> AuthorResult<(Vec<f32>, Vec<usize>)>
 where
@@ -588,7 +592,7 @@ where
     loop {
         req.check_cancelled()?;
         if attempt > 0 {
-            on_reset(state)?;
+            on_reset(state, &cur_plan)?;
         }
         match decode_spatial_clip_f32(req, &cur_plan, z_f32, shape, state, &mut decode_tile_batch).await {
             Ok(out) => return Ok(out),
@@ -1713,7 +1717,7 @@ mod tests {
             let (out, out_sh) = block_on(decode_spatial_tiled_with_oom_retry(
                 req, &plan, &oom, &z, &[1, 3, 16, 16],
                 &mut st,
-                |s| { s.1 += 1; Ok(()) },
+                |s, plan| { s.1 += 1; assert_eq!(plan.num_tiles(), 9); Ok(()) },
                 async |_, s, tiles, sh| {
                     s.0.push(sh[2] * 2);
                     if sh[2] > 8 {
@@ -1736,7 +1740,7 @@ mod tests {
             let r = block_on(decode_spatial_tiled_with_oom_retry(
                 req, &plan, &oom, &z, &[1, 3, 16, 16],
                 &mut st,
-                |s| { s.1 += 1; Ok(()) },
+                |s, _| { s.1 += 1; Ok(()) },
                 async |_, s, _, _| { s.0 += 1; Err(AuthorError::Cancelled) },
             ));
             (r, st.0, st.1)
