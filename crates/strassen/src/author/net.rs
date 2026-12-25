@@ -3837,40 +3837,6 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
-    /// Fused DAT2 AIM dual-gate merge (`attened_blc`, `conv_nchw`, `c_map`, `s_map`).
-    pub fn aim_gate_fuse(
-        &self,
-        attened_blc: Value<'p>,
-        conv_nchw: Value<'p>,
-        c_map: Value<'p>,
-        s_map: Value<'p>,
-        swapped: bool,
-    ) -> AuthorResult<Value<'p>> {
-        let att_desc = self.desc(attened_blc)?;
-        let conv_desc = self.desc(conv_nchw)?;
-        let op_name = self.anon_op_name("aim_gate_fuse");
-        if att_desc.shape.len() != 3 || conv_desc.shape.len() != 4 {
-            return Err(AuthorError::InvalidShape {
-                op: op_name,
-                detail: format!(
-                    "aim_gate_fuse rank mismatch: att={:?}, conv={:?}",
-                    att_desc.shape, conv_desc.shape
-                ),
-            });
-        }
-        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
-        let outs = self.sink.push_op(
-            op_name.clone(),
-            OpKind::AimGateFuse { swapped },
-            vec![attened_blc.id, conv_nchw.id, c_map.id, s_map.id],
-            vec![(format!("{op_name}.out"), att_desc)],
-            prec,
-            &[],
-            &[],
-        );
-        Ok(self.wrap_val(outs[0]))
-    }
-
     /// Strict-FP32 1D Convolution on `[B, C, L]` with asymmetric `(pad_left, pad_right)`,
     /// dilation, groups, and pad mode (`0 = zero`, `1 = replicate`, `2 = reflect`).
     #[allow(clippy::too_many_arguments)]

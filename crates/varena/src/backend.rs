@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use libloading::Library;
 
 use crate::error::{Error, Result};
+use crate::stream_tail::other_work;
 
 /// Standard 2 MiB VMM physical slab granularity used everywhere in `varena`.
 pub const SLAB_GRANULARITY: usize = 2 * 1024 * 1024;
@@ -715,9 +716,9 @@ impl VmmBackend for CudaBackend {
         check_status("cuEventCreate", unsafe {
             (self.syms.event_create)(&mut event, CU_EVENT_DISABLE_TIMING)
         })?;
-        if let Err(err) = check_status("cuEventRecord", unsafe {
+        if let Err(err) = check_status("cuEventRecord", other_work(stream, || unsafe {
             (self.syms.event_record)(event, stream as usize as Object)
-        }) {
+        })) {
             unsafe {
                 let _ = (self.syms.event_destroy)(event);
             }
@@ -755,9 +756,9 @@ impl VmmBackend for CudaBackend {
 
     fn stream_wait_event(&self, stream: u64, event: u64) -> Result<()> {
         let _ctx = self.push_ctx()?;
-        check_status("cuStreamWaitEvent", unsafe {
+        check_status("cuStreamWaitEvent", other_work(stream, || unsafe {
             (self.syms.stream_wait_event)(stream as usize as Object, event as usize as Object, 0)
-        })
+        }))
     }
 
     fn stream_is_capturing(&self, stream: u64) -> Result<bool> {
@@ -780,9 +781,9 @@ impl VmmBackend for CudaBackend {
         }
         let _ctx = self.push_ctx()?;
         let stream_obj = stream as usize as Object;
-        check_status("cuMemcpyDtoHAsync_v2", unsafe {
+        check_status("cuMemcpyDtoHAsync_v2", other_work(stream, || unsafe {
             (self.syms.copy_to_host_async)(dst.as_mut_ptr().cast(), src_va, dst.len(), stream_obj)
-        })?;
+        }))?;
         check_status("cuStreamSynchronize", unsafe {
             (self.syms.stream_synchronize)(stream_obj)
         })
@@ -794,9 +795,9 @@ impl VmmBackend for CudaBackend {
         }
         let _ctx = self.push_ctx()?;
         let stream_obj = stream as usize as Object;
-        check_status("cuMemcpyHtoDAsync_v2", unsafe {
+        check_status("cuMemcpyHtoDAsync_v2", other_work(stream, || unsafe {
             (self.syms.copy_host_async)(dst_va, src.as_ptr().cast(), src.len(), stream_obj)
-        })?;
+        }))?;
         check_status("cuStreamSynchronize", unsafe {
             (self.syms.stream_synchronize)(stream_obj)
         })
@@ -807,9 +808,9 @@ impl VmmBackend for CudaBackend {
             return Ok(());
         }
         let _ctx = self.push_ctx()?;
-        check_status("cuMemsetD8Async", unsafe {
+        check_status("cuMemsetD8Async", other_work(stream, || unsafe {
             (self.syms.memset_d8_async)(dst_va, value, bytes, stream as usize as Object)
-        })
+        }))
     }
 
     fn mem_info(&self) -> Result<(usize, usize)> {

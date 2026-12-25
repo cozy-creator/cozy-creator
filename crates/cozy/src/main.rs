@@ -11,6 +11,8 @@
 static ALLOCATOR: platform::heap::Counted<mimalloc::MiMalloc> = platform::heap::Counted(mimalloc::MiMalloc);
 
 fn main() -> std::process::ExitCode {
+    // Every role may hold a prompt, a passphrase or a project's data: none writes a core, nor what it starts (cl-1585).
+    let _ = platform::private_exec::limit_own_cores();
     if let Some(code) = project_mount::run_supervisor() { std::process::exit(code); }
     let mut raw_args = std::env::args_os();
     let _exe = raw_args.next();

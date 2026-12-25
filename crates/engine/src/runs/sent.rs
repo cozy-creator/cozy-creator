@@ -356,7 +356,7 @@ fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
 fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> {
     for (run, actor, kept) in runs.service.engine.interrupted_for(project)? {
         let spec = serde_json::from_slice::<Kept>(&kept)
-            .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {e}")));
+            .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {}", executor_api::misread(&e))));
         if spec.as_ref().is_ok_and(|kept| kept.access) {
             runs.service.engine.park(&run)?;
             tracing::info!(run = %runs.service.engine.caller_id(&run), number = %run, "kept across the restart, needs_access: its sender sends its access again");
@@ -429,8 +429,8 @@ impl Runs {
         let private = self.service.engine.private_storage(&run);
         let (mut spec, private) = match (spec, private) {
             (Ok(spec), Ok(private)) => (spec, private),
-            (Err(error), _) => return tracing::warn!(run = %run, "its item isn't planned again: {}", error.message),
-            (_, Err(error)) => return tracing::warn!(run = %run, "its item isn't planned again: {error}"),
+            (Err(error), _) => return crate::private_io::warning(&self.service.engine, &run, format_args!("its item isn't planned again: {}", error.message)),
+            (_, Err(error)) => return crate::private_io::failed(&self.service.engine, &run, "its item isn't planned again", &error),
         };
         spec.local_private.clone_from(&private);
         let this = self.clone();
@@ -442,7 +442,7 @@ impl Runs {
             let _serving = capability.map(|capability| capability.serves(&run, &this.service.engine));
             let stoppable = this.service.engine.stoppable(&run);
             if let Err(refused) = this.prepare(&signer, &run, spec, &stoppable) {
-                tracing::warn!(run = %run, "its item wasn't planned again: {}", refused.message);
+                crate::private_io::warning(&this.service.engine, &run, format_args!("its item wasn't planned again: {}", refused.message));
             }
         })));
         if let Err(error) = started {

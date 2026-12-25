@@ -4,6 +4,7 @@
 
 #include "cuda_common.cuh"
 #include "kernel_table.hpp"
+#include "launch.cuh"
 
 using namespace strassen_kernels_detail;
 
@@ -11,13 +12,15 @@ namespace {
 
 template <typename T>
 __global__ void __launch_bounds__(256) silu_kernel(
-    const T* __restrict__ x,
-    T* __restrict__ out,
+    const T* STRASSEN_RESTRICT x,
+    T* STRASSEN_RESTRICT out,
     int64_t count) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= count) {
         return;
     }
+    strassen::let_next_kernel_start();
+    strassen::wait_for_previous_kernel();
     const float v = load_f32<T>(x[idx]);
     const float s = __fdiv_rn(v, 1.0f + expf(-v));
     out[idx] = store_f32<T>(s);
@@ -180,8 +183,8 @@ __device__ __forceinline__ float load_typed_scalar_f32(
 
 template <typename T>
 __global__ void __launch_bounds__(256) unary_activation_kernel(
-    const T* __restrict__ src,
-    T* __restrict__ dst,
+    const T* STRASSEN_RESTRICT src,
+    T* STRASSEN_RESTRICT dst,
     int op,
     float param,
     int64_t count) {
@@ -189,6 +192,8 @@ __global__ void __launch_bounds__(256) unary_activation_kernel(
     if (idx >= count) {
         return;
     }
+    strassen::let_next_kernel_start();
+    strassen::wait_for_previous_kernel();
     const float v = load_f32(src[idx]);
     float out = v;
     if (op == 0) {
@@ -325,11 +330,11 @@ STRASSEN_EXPORT int silu_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    silu_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        silu_kernel<__nv_bfloat16>, blocks, kThreads, stream,
         static_cast<const __nv_bfloat16*>(x),
         static_cast<__nv_bfloat16*>(out),
         count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int silu_f16(
@@ -342,11 +347,11 @@ STRASSEN_EXPORT int silu_f16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    silu_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        silu_kernel<__half>, blocks, kThreads, stream,
         static_cast<const __half*>(x),
         static_cast<__half*>(out),
         count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int swiglu_bf16(
@@ -494,11 +499,11 @@ STRASSEN_EXPORT int unary_activation_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    unary_activation_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        unary_activation_kernel<__nv_bfloat16>, blocks, kThreads, stream,
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
         op, param, count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int unary_activation_f16(
@@ -516,11 +521,11 @@ STRASSEN_EXPORT int unary_activation_f16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    unary_activation_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        unary_activation_kernel<__half>, blocks, kThreads, stream,
         static_cast<const __half*>(src),
         static_cast<__half*>(dst),
         op, param, count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int unary_activation_f32(
@@ -538,11 +543,11 @@ STRASSEN_EXPORT int unary_activation_f32(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    unary_activation_kernel<float><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        unary_activation_kernel<float>, blocks, kThreads, stream,
         static_cast<const float*>(src),
         static_cast<float*>(dst),
         op, param, count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int snake_f32(

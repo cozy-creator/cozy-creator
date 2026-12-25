@@ -675,7 +675,9 @@ jobs:
             @{ Path = (Get-TomlKey $Pins "windows" "cuda_crt_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_crt_sha256") },
             @{ Path = (Get-TomlKey $Pins "windows" "cuda_cccl_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_cccl_sha256") },
             @{ Path = (Get-TomlKey $Pins "windows" "libnvvm_path"); Sha256 = (Get-TomlKey $Pins "windows" "libnvvm_sha256") },
-            @{ Path = (Get-TomlKey $Pins "windows" "libnvfatbin_path"); Sha256 = (Get-TomlKey $Pins "windows" "libnvfatbin_sha256") }
+            @{ Path = (Get-TomlKey $Pins "windows" "libnvfatbin_path"); Sha256 = (Get-TomlKey $Pins "windows" "libnvfatbin_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_cuobjdump_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_cuobjdump_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_nvdisasm_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_nvdisasm_sha256") }
           )
           foreach ($Item in $Archives) {
             $ZipPath = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($Item.Path))

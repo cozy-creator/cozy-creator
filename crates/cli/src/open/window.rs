@@ -24,8 +24,6 @@ fn flag(name: &str) -> Option<&'static str> {
 /// one installed. Which it opened, or why none did.
 pub(super) async fn open(home: &platform::paths::Home, url: &str) -> Result<String, String> {
     let found = candidates(url);
-    // The window inherits this command's core limit.
-    let _ = platform::private_exec::limit_own_cores();
     let environment = crash_reports(home);
     let mut why = Vec::new();
     for (name, words) in &found {
