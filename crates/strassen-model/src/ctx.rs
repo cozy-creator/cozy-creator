@@ -45,6 +45,8 @@ pub trait RunProgressSink: Send {
     fn on_step(&mut self, step: usize, total: usize) {
         self.on_progress(step, total, None);
     }
+    /// A stage's count of something other than steps (`strassen::author::Request::count`).
+    fn on_count(&mut self, _done: usize, _total: usize, _unit: &str) {}
     /// The run goes on within what it last named (`strassen::exec::signs`).
     fn on_sign(&mut self) {}
     fn on_preview(&mut self, _frame: PreviewFrame) {}

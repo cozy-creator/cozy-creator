@@ -1054,15 +1054,43 @@ pub(crate) struct Unwritten {
     pub(crate) rewriting: crate::enhance::Rewriting,
     /// The field of the run's payload the prompt is in.
     field: String,
+    /// User-explicit fields captured before derived seeds/normalization/defaults so inferred
+    /// parameters can never override user-set values (`xs-291`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    explicit_fields: std::collections::BTreeSet<String>,
 }
 
 impl Unwritten {
-    /// What `run` is sent with once its prompt is `words`, and the words it held.
-    pub(crate) fn payload(&self, run: &crate::store::RunRow, words: &str) -> Option<(v1::Json, std::collections::BTreeMap<String, String>)> {
+    /// Whether `field` (canonical top-level name or dotted `"parent.child"`) was explicitly set
+    /// by the user before binding/normalization.
+    pub(crate) fn has_explicit_field(&self, field: &str) -> bool {
+        self.explicit_fields.contains(field)
+    }
+
+    /// What `run` is sent with once its prompt is `words` and its inferred parameters are
+    /// `inferred_params`, along with the typed prompt words and exact applied inferred parameters.
+    pub(crate) fn payload(
+        &self,
+        run: &crate::store::RunRow,
+        words: &str,
+        inferred_params: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Option<(
+        v1::Json,
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, serde_json::Value>,
+    )> {
         let typed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
         let mut sent = typed.clone();
-        crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words)
-            .then(|| (bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent)))
+        if !crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words) {
+            return None;
+        }
+        let applied = crate::enhance::apply_inferred_params_to_payload(
+            &mut sent,
+            inferred_params,
+            &self.rewriting.inferable_params,
+            &self.explicit_fields,
+        );
+        Some((bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent), applied))
     }
 
     /// Holds the pictures its rewriter reads where the rewrite's run finds them, from the run's own inputs in `given`: `cozy run` may have
@@ -1267,7 +1295,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             on: on.clone(),
         }
     };
-    let (mut submit, mut notes, remote_inputs) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
+    let (mut submit, mut notes, remote_inputs, explicit_fields) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
     for warning in placement_warnings {
         notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
@@ -1370,7 +1398,8 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         && !interface.runs_recipes(callable)
         && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
         && let Some(field) = crate::project::binder::primary_prompt_field(callable)
-        && let Some(canonical) = bound.as_ref().and_then(|payload| crate::enhance::compile_bound_prompt(callable, payload))
+        && let Some(bound_payload) = bound.as_ref()
+        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload)
     {
         let prompt = crate::enhance::PromptFor {
             package,
@@ -1380,11 +1409,13 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             interface: Some(interface),
             made: &direct_run_made_models(&submit.spec.models),
             canonical: &canonical,
+            explicit_inputs: bound_payload,
+            explicit_fields: Some(&explicit_fields),
             mode: direct_enhancer_mode,
         };
         if let Some(rewriting) = prompt.rewriting() {
             notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-            unwritten = Some(Unwritten { rewriting, field: field.to_owned() });
+            unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
         }
     }
     // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
@@ -1546,7 +1577,7 @@ async fn call(
     ask: &RunRequest,
     key: &str,
     hub: &str,
-) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>), Error> {
+) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>, std::collections::BTreeSet<String>), Error> {
     if let Some(gpus) = ask.gpus {
         api::calcifer::gpu_count(&gpus.to_string()).map_err(|why| Error::new(Kind::Usage, "gpus_invalid", why))?;
         validate_provisioning_gpus(&code.on, Some(gpus), ask.warm.is_some())?;
@@ -1634,8 +1665,12 @@ async fn call(
         submission.project = Some(id);
         submission.out = project.as_deref().map(crate::project::landing);
     }
+    let explicit_fields = bound
+        .as_ref()
+        .map(|b| b.explicit_fields.clone())
+        .unwrap_or_default();
     submission.inputs.extend(code.files.iter().cloned());
-    Ok((submission, notes, remote_inputs))
+    Ok((submission, notes, remote_inputs, explicit_fields))
 }
 
 /// Resolves remote artifact inputs after placement picks `submit.on`:
@@ -2500,6 +2535,67 @@ pub(crate) mod tests {
             for guide in [None, Some("Name the subject first.".to_owned())] {
                 other.prompt_guide = guide;
                 assert_eq!(crate::enhance::rewrites("acme/klein", &other, &image), other.prompt_guide.is_some());
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// An answer comes though its run's end was among the events its reader fell behind, and nothing else has the project open: for a question
+    /// Cozy asks itself and at the Responses endpoint, also if the project was moved meanwhile. If the run was deleted, it ends too.
+    #[test]
+    fn an_answer_comes_though_its_runs_end_was_missed() {
+        use axum::{body::Bytes, extract::{Path, State}, response::IntoResponse as _};
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+            up_with(&api, rented(dir.path(), "rental", ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::serving);
+            api.machines.watch(&api.calcifer.maintenance_store().machine("rental").unwrap().unwrap());
+            let keep = reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", "kept").json(&serde_json::json!({"machines": ["rental"]}));
+            assert!(keep.send().await.unwrap().status().is_success());
+            let mut film = dir.path().join("film");
+            for (asks_itself, meanwhile) in [(true, ""), (true, "deleted"), (true, "moved"), (false, ""), (false, "deleted"), (false, "moved")] {
+                let (asking, project, on) = (api.clone(), id.clone(), vec![super::On::Machine("rental".into())]);
+                let mut answer = Box::pin(async move {
+                    if asks_itself {
+                        let backend = crate::vlm::VlmBackend::CalciferRun { api: asking, project_id: Some(project), on, hub: String::new(), agreed: None, target: "qwen4/ask".into(), checkpoint: crate::vlm::default_qwen4_checkpoint().into(), loras: vec![] };
+                        let question = crate::vlm::ChatRequest {
+                            system: String::new(), user: "a cat".into(), plain: true, images: vec![], max_edge: None, max_tokens: 64, temperature: 0.0, top_p: None, top_k: None, presence_penalty: None,
+                            thinking: false, stop: vec![], priority: ::api::machine::RequestPriority::Interactive, allow_rent: false, cancel: None,
+                        };
+                        return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
+                    }
+                    let body = Bytes::from(serde_json::json!({"model": "qwen3/write", "input": "a cat"}).to_string());
+                    let reply = crate::responses::create(State(asking), Path(project), Ok(body)).await.into_response();
+                    String::from_utf8(axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap()
+                });
+                let run = tokio::select! {
+                    said = &mut answer => panic!("answered before its run ended: {said}"),
+                    run = run_that(&api, &id, "is asked", |row| row.state == crate::store::State::Accepted) => run,
+                };
+                // Not asked for its next event from here on.
+                if meanwhile == "moved" {
+                    let next = film.with_file_name(format!("moved_{asks_itself}"));
+                    std::fs::rename(&film, &next).unwrap();
+                    assert_eq!(api.projects.store(&api, next.to_str().unwrap()).await.unwrap().project_id(), id);
+                    film = next;
+                }
+                api.calcifer.ended_here(&run.id, Ok(serde_json::json!({"text": REWRITTEN})));
+                while crate::lock(&api.calcifer.run_owners).contains_key(run.id.as_str()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let deleted = meanwhile == "deleted";
+                if deleted {
+                    let records = rusqlite::Connection::open(film.join("project.db")).unwrap();
+                    assert_eq!(records.execute("DELETE FROM runs WHERE id = ?1", [run.id.as_str()]).unwrap(), 1);
+                }
+                let other = ::api::ids::RunId::mint([0; 12]);
+                for _ in 0..5000 {
+                    let _ = api.calcifer.events.send((other.clone(), ::api::calcifer::Event::Waiting { reason: String::new(), gpus: None }));
+                }
+                api.projects.close_lingering(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                let said = tokio::time::timeout(std::time::Duration::from_secs(20), answer).await.expect("it waits for an end that came");
+                assert!(said.contains(if deleted { "run_not_found" } else { REWRITTEN }), "{meanwhile}: {said}");
+                assert!(deleted || !asks_itself || said.contains("rental"), "where it ran, {meanwhile}: {said}");
             }
             api.down().await.unwrap();
         });

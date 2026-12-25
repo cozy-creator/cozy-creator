@@ -327,6 +327,9 @@ pub(crate) struct Version {
     /// Auto-routing provenance when this version was generated via `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<api::calcifer::project::AutoRouteProvenance>,
+    /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inferred_params: BTreeMap<String, serde_json::Value>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,
@@ -1563,7 +1566,7 @@ impl Drop for Shared {
         if writing.is_none() && reading.is_none() && held.is_none() && journal.is_empty() {
             return;
         }
-        let (dir, owner) = (self.key.1.clone(), self.key.0.clone());
+        let owner = self.key.0.clone();
         *CLOSING.lock().unwrap_or_else(PoisonError::into_inner).entry(owner.clone()).or_default() += 1;
         std::thread::spawn(move || {
             let resident = || platform::contain::host_memory::process(std::process::id()).map_or(0, |memory| memory.rss) >> 20;
@@ -1581,8 +1584,7 @@ impl Drop for Shared {
             super::vault::work_ended(&owner);
             platform::heap::give_back();
             tracing::info!(
-                "{} closed: resident {} → {} MiB, allocator committed {} → {} MiB, in use {} MiB",
-                dir.display(),
+                "a project closed: resident {} → {} MiB, allocator committed {} → {} MiB, in use {} MiB",
                 before.0,
                 resident(),
                 before.1,
@@ -2875,7 +2877,7 @@ impl Folder {
         if !elsewhere {
             return Ok(());
         }
-        warn!("{}: its walk is of another project or Calcifer, so it doesn't go on here", self.dir.display());
+        warn!("a project: its walk is of another project or Calcifer, so it doesn't go on here");
         self.act(|| {
             self.writing_walk(|walk| {
                 *walk = WalkFile::default();
@@ -3987,6 +3989,9 @@ mod audit_tests {
     #[test]
     fn an_answer_that_an_earlier_calcifer_left_waits_for_the_disk() {
         use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root writes to every folder");
+        }
         let (dir, left) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let folder = init_project(dir.path());
         folder.keep_answer("key", "asked", 200, "application/json", b"{}").unwrap();

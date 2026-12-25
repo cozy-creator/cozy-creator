@@ -65,4 +65,6 @@ export interface TargetInterface {
 /** What the page reads of a target's `request` schema (`--describe --json`), JSON too. */
 export interface TargetRequest {
   fields?: RequestField[]
+  /** It takes any other field too. */
+  open?: boolean
 }

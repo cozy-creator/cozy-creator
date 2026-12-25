@@ -145,6 +145,7 @@ impl Take<'_> {
         if let Some(id) = &version.run_id { take.insert("run_id".to_owned(), json!(id)); }
         if let Some(tool) = &version.tool { take.insert("tool".to_owned(), json!(tool)); }
         if let Some(routed) = &version.routed { take.insert("routed".to_owned(), json!(routed)); }
+        if !version.inferred_params.is_empty() { take.insert("inferred_params".to_owned(), json!(version.inferred_params)); }
         if let Some(seed) = version.seed { take.insert("seed".to_owned(), json!(seed)); }
         if let Some(seams) = version.seams.as_deref().filter(|seams| !seams.is_empty()) { take.insert("seams".to_owned(), json!(seams)); }
         if !version.warnings.is_empty() { take.insert("warnings".to_owned(), json!(version.warnings)); }

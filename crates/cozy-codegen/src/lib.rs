@@ -322,4 +322,87 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn model_choice_enums_emit_typed_ts_unions_and_python_literals() {
+        use cozy_plugin_spec::{
+            EntrypointCapabilities, EntrypointSpec, ModelChoice, ModelInputs, OutputKind,
+            PromptingSpec, RuntimeKind, entrypoint_spec,
+        };
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ModelChoice)]
+        enum DemoAudioMode {
+            #[default]
+            Original,
+            Generate,
+            Mute,
+        }
+
+        #[derive(Debug, PartialEq, ModelInputs)]
+        #[cozy(entrypoint = "render", summary = "Demo choice codegen.")]
+        struct DemoRenderInput {
+            #[cozy(choice, default)]
+            audio: DemoAudioMode,
+            #[cozy(choice)]
+            fallback_audio: Option<DemoAudioMode>,
+            #[cozy(choice, default)]
+            tracks: Vec<DemoAudioMode>,
+            #[cozy(choice)]
+            opt_tracks: Option<Vec<DemoAudioMode>>,
+        }
+
+        const DEMO_EPS: &[EntrypointSpec] = &[entrypoint_spec::<DemoRenderInput>(OutputKind::Video)];
+        const DEMO_SPEC: ModelSpec = ModelSpec {
+            id: "_/demo-choice",
+            aliases: &[],
+            title: "Demo Choice",
+            summary: "Demo choice spec",
+            runtime: RuntimeKind::Strassen,
+            family: "demo-choice",
+            application: "demo_choice:app",
+            entrypoints: DEMO_EPS,
+            slots: &[],
+            parallel_degrees: &[1],
+            canvas: None,
+            prompting: PromptingSpec::NONE,
+            prompt_guide: None,
+            recipes: &[],
+            retired_fields: &[],
+            capabilities: EntrypointCapabilities::DEFAULT,
+        };
+
+        let files = generate_all_for(&[&DEMO_SPEC]).expect("codegen for ModelChoice spec");
+        let ts = &files[0].content;
+        for expected in [
+            "audio?: \"original\" | \"generate\" | \"mute\";",
+            "fallback_audio?: \"original\" | \"generate\" | \"mute\" | null;",
+            "tracks?: Array<\"original\" | \"generate\" | \"mute\">;",
+            "opt_tracks?: Array<\"original\" | \"generate\" | \"mute\"> | null;",
+        ] {
+            assert!(ts.contains(expected), "TS missing `{expected}`:\n{ts}");
+        }
+
+        let py = &files[1].content;
+        for expected in [
+            "audio: Literal[\"original\", \"generate\", \"mute\"]",
+            "fallback_audio: Literal[\"original\", \"generate\", \"mute\"] | None",
+            "tracks: Sequence[Literal[\"original\", \"generate\", \"mute\"]]",
+            "opt_tracks: Sequence[Literal[\"original\", \"generate\", \"mute\"]] | None",
+        ] {
+            assert!(py.contains(expected), "Python missing `{expected}`:\n{py}");
+        }
+
+        let rs_sdk = &files[3].content;
+        for expected in [
+            "pub audio: Option<String>,",
+            "pub fallback_audio: Option<String>,",
+            "pub tracks: Option<Vec<String>>,",
+            "pub opt_tracks: Option<Vec<String>>,",
+        ] {
+            assert!(
+                rs_sdk.contains(expected),
+                "Rust SDK missing `{expected}`:\n{rs_sdk}"
+            );
+        }
+    }
 }

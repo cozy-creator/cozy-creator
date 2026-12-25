@@ -269,10 +269,10 @@ async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: 
         true if said.is_some_and(|(status, kind, body)| status == parts.status.as_u16() && kind == content_type && body == bytes) => {}
         true => {
             if let Err(e) = folder.keep_answer(key, &digest, parts.status.as_u16(), &content_type, &bytes) {
-                warn!("keeping what Idempotency-Key {key} answered: {}", e.message);
+                warn!("a project: what a request answered isn't kept: {}", e.code);
             }
         }
-        false => warn!("Idempotency-Key {key}: its answer is longer than {MOST} bytes and isn't kept"),
+        false => warn!("a project: a request's answer is longer than {MOST} bytes and isn't kept"),
     }
     Response::from_parts(parts, Body::from(bytes))
 }

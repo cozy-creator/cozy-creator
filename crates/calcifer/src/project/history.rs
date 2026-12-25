@@ -260,7 +260,7 @@ fn book(folder: &Folder) -> Arc<Book> {
         let entries = match folder.ops() {
             Ok(rows) => rows.into_iter().filter_map(Entry::of).collect(),
             Err(error) => {
-                warn!("{}: its history can't be read: {}", folder.dir.display(), error.message);
+                crate::private_io::warn_of(&folder.dir, &format!("its history can't be read ({})", error.code), || error.message.clone());
                 vec![]
             }
         };

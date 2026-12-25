@@ -495,7 +495,7 @@ impl Publisher {
     fn source_grant(
         &self,
         installation: &Installation,
-        path: &str,
+        (path, slot): (&str, &Value),
         choice: &stored::ModelChoice,
         providers: &Providers,
         job: &Job,
@@ -507,7 +507,7 @@ impl Publisher {
             ));
         }
         let import = crate::activity::Import::new(&choice.source, job.caller.sent_as());
-        let made = self.make(ModelSource::Named(&choice.source), choice, providers, true, job.ends(&self.machine), &|stage, moved, total| {
+        let made = self.make(ModelSource::Named(&choice.source), choice, providers, Some(&Loads::of(slot, &choice.components)), job.ends(&self.machine), &|stage, moved, total| {
             import.moved(stage, moved, total);
             job.set(format!("{stage} for {path}"), moved, total)
         })?;
@@ -537,19 +537,12 @@ impl Publisher {
         let published = source.zip(model.split_once('/').filter(|(org, _)| *org != "local"))
             .and_then(|(source, (org, name))| Catalog::new(source, self.machine.ended()).ok()?.model(org, name).ok())
             .and_then(|card| card.releases.into_iter().find(|published| published.version == release));
-        let mut named = if model.is_empty() { "this checkpoint".to_owned() } else { model.to_owned() };
-        if !release.is_empty() {
-            named = format!("{named}@{release}");
-        }
-        if !lane.is_empty() {
-            named = format!("{named} in {lane}");
-        }
         let foreign = tensorfs::ExecLayout::foreign(read);
         let why = match foreign.is_empty() {
             true => format!("{why}."),
             false => tensorfs::ExecLayout::cant_run(&foreign, read.components().len()),
         };
-        Err(cant_run(&named, &why, &instead(published.as_ref(), lane)))
+        Err(cant_run(&called(model, release, lane), &why, &instead(published.as_ref(), lane)))
     }
 
     /// The component names a held checkpoint's header declares.
@@ -613,14 +606,14 @@ impl Publisher {
         stop: &Stop,
         progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Refused> {
-        self.make(source, choice, providers, false, stop, progress)
+        self.make(source, choice, providers, None, stop, progress)
             .map_err(|(code, message)| Refused { code, message, locked: None })
     }
 
-    /// A provider source or a written file made into a local model as `choice` asks (`make_source`), one maker per source; `to_run`: one
-    /// that can't run is refused before its weights are downloaded.
+    /// A provider source or a written file made into a local model as `choice` asks (`make_source`), one maker per source; `to_run`: for a
+    /// run's slot, so one that can't run is refused before its weights are downloaded.
     fn make(&self, source: ModelSource<'_>, choice: &stored::ModelChoice, providers: &Providers,
-        to_run: bool, stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
+        to_run: Option<&Loads>, stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
         let (source, written) = match source {
@@ -2024,7 +2017,7 @@ impl Publisher {
             job.stage(format!("choosing the model for {path}"));
             let choice = &slot_choice(slot, &choices).ok_or_else(|| choice_absent(&path, &installation.package))?;
             if !choice.source.is_empty() {
-                return Ok((self.source_grant(installation, &path, choice, &request.providers, job)?, None, vec![], None));
+                return Ok((self.source_grant(installation, (&path, slot), choice, &request.providers, job)?, None, vec![], None));
             }
             if let (Some(reference), true) = (
                 choice.manifest.as_ref().filter(|m| m.digest.len() == 32),
@@ -2116,10 +2109,12 @@ impl Publisher {
                 return Err(("model_outdated", outdated(&read, &header.id(), &grant.model)));
             }
             // A model made from its source is called by that, as its person wrote it.
-            match imported.get(&grant.manifest) {
-                Some(source) => self.runnable(None, (tensorfs::fetch::shown(source), "", ""), &read)?,
-                None => self.runnable(request.source.as_ref(), (&grant.model, &grant.release, &grant.lane), &read)?,
-            }
+            let (source, named) = match imported.get(&grant.manifest) {
+                Some(source) => (None, (tensorfs::fetch::shown(source), "", "")),
+                None => (request.source.as_ref(), (grant.model.as_str(), grant.release.as_str(), grant.lane.as_str())),
+            };
+            Loads::of(slot, &slot_choice(slot, &choices).map(|choice| choice.components).unwrap_or_default()).check(named, &read)?;
+            self.runnable(source, named, &read)?;
             if let Some(free) = free_vram.filter(|_| !warnings.is_empty()) {
                 filter_cpu_resident_fit_warnings(&mut warnings, &crate::precision::Profile::of(&read), free);
             }
@@ -2298,6 +2293,52 @@ fn slot_components(slot: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What a slot says it loads (its `archs`), and the model it takes when none is chosen.
+struct Loads {
+    archs: tensorfs_tools::import::Archs,
+    default: String,
+}
+
+impl Loads {
+    /// `chosen`: the only components its model is to give, if any are named. A slot that says nothing readable rules nothing out.
+    fn of(slot: &Value, chosen: &[String]) -> Self {
+        let mut archs: tensorfs_tools::import::Archs = serde_json::from_value(slot["archs"].clone()).unwrap_or_default();
+        if let ([part], Some(any)) = (chosen, archs.get("*").cloned()) {
+            archs.remove("*");
+            archs.entry(part.clone()).or_insert(any);
+        }
+        archs.retain(|component, _| component == "*" || chosen.is_empty() || chosen.contains(component));
+        Self { archs, default: slot["default"].as_str().unwrap_or_default().to_owned() }
+    }
+
+    /// Refuses a checkpoint (its model, release and lane; its header `read`) of an architecture its slot doesn't load.
+    fn check(&self, (model, release, lane): (&str, &str, &str), read: &Header) -> Result<(), Failure> {
+        let parts = read.components().iter().filter(|part| !part.tensors.is_empty());
+        let parts = parts.filter_map(|part| Some((part.name.as_str(), read.component_arch(&part.name)?)));
+        tensorfs_tools::import::cant_load(&self.archs, parts).map_or(Ok(()), |why| Err(self.refusal(&called(model, release, lane), &why)))
+    }
+
+    fn refusal(&self, named: &str, why: &str) -> Failure {
+        let instead = match self.default.is_empty() || named.starts_with(&self.default) {
+            true => String::new(),
+            false => format!(" Take {} instead", self.default),
+        };
+        ("model_arch_unsupported", format!("{named} can't run: {why}{instead}"))
+    }
+}
+
+/// What a checkpoint is called: its model, release and lane, those it has.
+fn called(model: &str, release: &str, lane: &str) -> String {
+    let mut named = if model.is_empty() { "this checkpoint".to_owned() } else { model.to_owned() };
+    if !release.is_empty() {
+        named = format!("{named}@{release}");
+    }
+    if !lane.is_empty() {
+        named = format!("{named} in {lane}");
+    }
+    named
+}
+
 /// What a prepared plan's resolution said, journaled beside it (`Granted`).
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Said {
@@ -2445,7 +2486,7 @@ fn make_source(
     (source, written): (&str, Option<&str>),
     choice: &stored::ModelChoice,
     providers: &Providers,
-    to_run: bool,
+    to_run: Option<&Loads>,
     stop: &Stop,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> Result<Made, Failure> {
@@ -2502,7 +2543,7 @@ fn make_source(
         converter,
         source_variant: None,
         trained_on: Some(choice.trained_on.as_str()).filter(|on| !on.is_empty()),
-        to_run,
+        to_run: to_run.map(|slot| &slot.archs),
         archs: &choice.archs,
         access: &access,
         tmp: &store.root().join("tmp"),
@@ -2513,10 +2554,11 @@ fn make_source(
     let started = Instant::now();
     let (header, files) = tensorfs_tools::import::into_store(store, &request, Some(&name)).map_err(|e| {
         // Of a written file only the code: the error's text calls it by its name.
-        let why = if named == source { e.to_string() } else { e.code.as_str().to_owned() };
+        let why = match written { Some(_) => e.code.as_str().to_owned(), None => e.to_string().replace(source, named) };
         crate::storage::transport(store, "import-failed", named, &why);
-        match e.code {
-            tensorfs::err::Code::ENCODING_CANT_RUN => cant_run(tensorfs::fetch::shown(source), &e.detail, &instead(None, "")),
+        match (e.code, to_run) {
+            (tensorfs::err::Code::ARCH_CANT_RUN, Some(slot)) => slot.refusal(tensorfs::fetch::shown(source), &e.detail),
+            (tensorfs::err::Code::ENCODING_CANT_RUN, _) => cant_run(tensorfs::fetch::shown(source), &e.detail, &instead(None, "")),
             _ => failed(e),
         }
     })?;
@@ -3395,7 +3437,7 @@ fn apply_adapters(
             // A provider-source LoRA (civitai://, hf://) is made here, normalized at ingest.
             let import = crate::activity::Import::new(&adapter.source, job.caller.sent_as());
             let asked = stored::ModelChoice { profiles: adapter.profiles.clone(), ..Default::default() };
-            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, false, job.ends(&publisher.machine), &|stage, moved, total| {
+            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, None, job.ends(&publisher.machine), &|stage, moved, total| {
                 import.moved(stage, moved, total);
                 job.set(format!("{stage} for an adapter of {}", grant.slot), moved, total)
             })?;
@@ -3963,6 +4005,14 @@ fn select_unpinned_installation<'a>(
 mod tests {
     use super::*;
     use crate::native_executor::NativeExecutor;
+
+    #[test]
+    fn a_part_the_person_names_goes_by_its_own_list() {
+        let slot = json!({"archs": {"*": ["acme.a/1"], "vae": ["acme.b/1"]}});
+        let loads = |part: &str| Loads::of(&slot, &[part.to_owned()]).archs;
+        assert_eq!(loads("vae"), BTreeMap::from([("vae".to_owned(), vec!["acme.b/1".to_owned()])]));
+        assert_eq!(loads("model"), BTreeMap::from([("model".to_owned(), vec!["acme.a/1".to_owned()])]));
+    }
 
     #[test]
     fn cr445_review_failed_requests_leave_no_empty_slots() {

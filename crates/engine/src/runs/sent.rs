@@ -329,18 +329,19 @@ pub(crate) fn resume(runs: &Arc<crate::runs::Runs>) -> std::io::Result<()> {
 /// records and it has such runs (`private_io::admit`), and while many requests already wait for its folder.
 pub(crate) fn open_private(runs: &Arc<Runs>, project: &v1::LocalPrivateStorage, token: &str, actor: &str) -> Result<(), Error> {
     let engine = &runs.service.engine;
-    let opened = crate::private_io::asking(crate::private_io::Asked::Opening, &project.view_root, || crate::private_io::admit(engine, project, token, actor));
+    let opened = crate::private_io::asking(crate::private_io::Asked::Opening, project, || crate::private_io::admit(engine, project, token, actor));
     let fresh = opened
         .map_err(|error| match crate::project_objects::held_open(&error) || crate::private_io::silent(&error) {
             true => crate::objects::Refused::from(error).into(),
             false => Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"),
         })?;
+    engine.looked(&project.project_id, true);
     if !fresh {
         return Ok(());
     }
     let resumed = crate::private_io::within(Some(project.clone()), || {
-        // What is left may be another project's, whose disk is full. Dispatch tries it again.
-        if let Err(error) = engine.reconcile() { tracing::warn!("how a run ended couldn't be written: {}", crate::private_io::kind(&error)); }
+        // It opens though a run of it can't be ended, as when its disk is full: dispatch tries that again.
+        if let Err(error) = engine.reconcile_project(&project.project_id) { tracing::warn!("how a run ended couldn't be written: {}", crate::private_io::kind(&error)); }
         if let Some(pool) = runs.service.pool() {
             let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(engine, crate::sealed_vault::current_scope().as_deref());
         }
@@ -351,7 +352,6 @@ pub(crate) fn open_private(runs: &Arc<Runs>, project: &v1::LocalPrivateStorage, 
 
 fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
     runs.service.engine.interrupt_preparations(project)?;
-    runs.service.engine.mark_reconcile_needed();
     resume_scope(runs, Some(project))
 }
 
@@ -627,10 +627,36 @@ mod tests {
             let in_memory = status();
             crate::private_io::finished(&one.project_id, &format!("execution:{waits}"));
             let not = status();
-            silent.answers(waiting, &held);
+            silent.answers([waiting], &held);
             assert_eq!(reading.join().unwrap(), State::Failed);
             assert_eq!((in_memory, not), (Some(1), Some(0)));
         });
+    }
+
+    /// A project's folder was gone and is back without answering, and who looks for it waits there. It's mounted anew in the same place, a
+    /// request finds it, and the project's runs are no longer left out (cl-1529).
+    #[cfg(unix)]
+    #[test]
+    fn a_request_that_finds_a_projects_folder_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = project(dir.path(), "one");
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        let engine = &runs.service.engine;
+        let open = || open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
+        open();
+        let run = accept(&runs, "waits", "", Some(&one));
+        let (marker, anew) = (one.view_root.join(LOCAL_PRIVATE_MARKER), dir.path().join("anew"));
+        std::fs::copy(&marker, &anew).unwrap();
+        let silent = crate::execution::tests::Silent::at(&one.view_root);
+        assert!(engine.folder_gone(&run, &crate::private_io::denied()));
+        engine.look_for_folders();
+        let waits = silent.looked();
+        std::fs::rename(&anew, &marker).unwrap();
+        assert!(engine.is_away(Some(&one)));
+        open();
+        assert!(!engine.is_away(Some(&one)));
+        drop(waits);
     }
 
     /// A project's run ends as Status reads the runs. Status answers all the same (cl-1529).

@@ -138,39 +138,11 @@ if [[ -n "$unexpected_internal" ]]; then
   printf '%s\n' "$unexpected_internal" >&2
 fi
 
-# 5. Shrink-only allowlist of existing scripts/*.py files; fail loudly on any NEW .py file outside
-#    sdk/python/ (legacy e2e/ + release-gate/ suites retired in xs-274).
-allowed_scripts_py=(
-  scripts/oracle-parity.py
-)
-
-is_allowed_py() {
-  local path="$1"
-  case "$path" in
-    sdk/python/*)
-      return 0
-      ;;
-  esac
-  local allowed
-  for allowed in "${allowed_scripts_py[@]}"; do
-    if [[ "$path" == "$allowed" ]]; then
-      return 0
-    fi
-  done
-  return 1
-}
-
-unexpected_py=""
-while IFS= read -r pyfile; do
-  [[ -z "$pyfile" ]] && continue
-  if ! is_allowed_py "$pyfile"; then
-    unexpected_py+="$pyfile"$'\n'
-  fi
-done < <(git ls-files --cached --others --exclude-standard -- '*.py' | sort -u)
-
+# 5. Fail loudly on any .py file outside sdk/python/.
+unexpected_py="$(git ls-files --cached --others --exclude-standard -- '*.py' ':!sdk/python/**' | sort -u)"
 if [[ -n "$unexpected_py" ]]; then
-  fail "New Python script(s) forbidden outside sdk/python/ (shrink-only allowlist in scripts/ci/check-strassen-invariants.sh):"
-  printf '%s' "$unexpected_py" >&2
+  fail "Python is forbidden outside sdk/python/:"
+  printf '%s\n' "$unexpected_py" >&2
 fi
 
 # 6. A call writes in its own folder (`resolve_work_dir`), which goes with it: no shared temporary folder in what runs one, outside tests.
@@ -193,4 +165,4 @@ if [[ "$failures" -ne 0 ]]; then
   exit 1
 fi
 
-echo "Repository invariants OK (0 faer/pulp in cozytensors, 100% #![forbid(unsafe_code)] on safe crates/plugins, 0 strassen::internal in models, no shared temporary folder in a call, shrink-only .py allowlist intact)."
+echo "Repository invariants OK (0 faer/pulp in cozytensors, 100% #![forbid(unsafe_code)] on safe crates/plugins, 0 strassen::internal in models, no shared temporary folder in a call, no .py outside sdk/python)."

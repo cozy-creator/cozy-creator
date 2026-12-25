@@ -99,6 +99,8 @@ codes![
     UNREGISTERED_ENCODING,
     // a run's model, some of it in an encoding no kernel computes with
     ENCODING_CANT_RUN,
+    // a run's model, some of it of an architecture its package doesn't load
+    ARCH_CANT_RUN,
     EVIDENCE_ARM_AMBIGUOUS,
     CROSS_SUBJECT_REPLAY,
     // ingest border (tfs-003): carrier

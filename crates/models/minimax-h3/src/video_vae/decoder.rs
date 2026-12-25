@@ -878,7 +878,7 @@ pub async fn decode_h3_vit_image_rgb8(
         &z_denorm,
         shape,
         &mut tile_ctx,
-        |ctx| {
+        |ctx, _| {
             ctx.clear();
             Ok(())
         },

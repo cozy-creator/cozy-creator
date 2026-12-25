@@ -459,7 +459,7 @@ pub(crate) fn references(hubs: &crate::rentals::Hubs, named: &[String]) -> Refer
 pub(crate) fn source_benchmarks(dir: &std::path::Path) -> Vec<api::estimate::Benchmark> {
     let Ok(text) = std::fs::read(dir.join(crate::hub::author::BENCHMARKS)) else { return vec![] };
     serde_json::from_slice(&text)
-        .inspect_err(|e| tracing::warn!("{}: its {} doesn't read, so its source has no benchmarks: {e}", dir.display(), crate::hub::author::BENCHMARKS))
+        .inspect_err(|e| tracing::warn!("a package's {} doesn't read, so its source has no benchmarks: {e}", crate::hub::author::BENCHMARKS))
         .unwrap_or_default()
 }
 

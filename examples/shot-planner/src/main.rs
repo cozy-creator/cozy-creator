@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use strassen_media::timeline::{Source, Timeline};
 
 use brief::{Scope, SourceRef, name_key, parse_brief, parse_explicit_roles, parse_video_node_arg};
-use h3_prompt::{H3PromptOptions, PromptFormat, RefLayout, VideoMode};
+use h3_prompt::{AudioPlanMode, H3PromptOptions, PromptFormat, RefLayout, VideoMode};
 use plan::{
     DEFAULT_MAX_BATCH_STILLS, MAX_QWEN4_BATCH_STILLS, PlanBuildOptions, ShotSpec, ValidatedBrief,
     batched_plan_request, build_timeline_plan, from_explicit_roles, parse_batched_response,
@@ -63,6 +63,10 @@ struct Args {
     /// or `reference` (Akatz `<Video 1>` + `<Audio 1>` reference).
     #[arg(long, value_enum, default_value_t = VideoMode::Edit)]
     mode: VideoMode,
+    /// Target MiniMax-H3 audio policy (`original` = keep source audio without generating new audio,
+    /// `generate` = synthesize synchronized audio, `mute` = video-only).
+    #[arg(long, value_enum, default_value_t = AudioPlanMode::Original)]
+    audio: AudioPlanMode,
     /// Prompt format written into `video_timeline.generate[].prompt` (`h3-six-section` or `concise`).
     /// Both `edit_instruction` and canonical `h3_prompt` are always emitted on edited shots.
     #[arg(long, value_enum, default_value_t = PromptFormat::H3SixSection)]
@@ -426,6 +430,7 @@ fn run(args: Args) -> Result<Value, String> {
         "fps": media.fps,
         "frames": media.total_frames,
         "duration_s": media.duration_s,
+        "has_audio": media.has_audio,
     });
 
     if args.cuts_only {
@@ -646,6 +651,8 @@ fn run(args: Args) -> Result<Value, String> {
         h3: H3PromptOptions {
             mode: args.mode,
             ref_layout: args.ref_layout,
+            audio: args.audio,
+            source_has_audio: media.has_audio,
         },
         prompt_format: args.prompt_format,
     };
@@ -681,6 +688,7 @@ fn run(args: Args) -> Result<Value, String> {
         "review_required": planned.review_required,
         "has_unresolved_review_shots": planned.has_unresolved_review_shots,
         "mode": args.mode,
+        "audio": args.audio,
         "prompt_format": args.prompt_format,
         "ref_layout": args.ref_layout,
         "source": source_meta,
@@ -1184,8 +1192,8 @@ mod tests {
             })),
         )];
 
-        // 1. `--mode reference` (Akatz `<Video 1>` + `<Audio 1>` + `audio reuse` in direct h3_prompt;
-        //    `video_timeline` span STILL targets `_/minimax-h3/edit`, so ZERO `<Video 1>`/`<Audio 1>`/`<Edit:Video>`!)
+        // 1. `--mode reference --audio generate` over a with-audio source (`<Video 1>` + `<Audio 1>` + `audio reuse`
+        //    in direct h3_prompt; `video_timeline` span STILL targets `_/minimax-h3/edit`, so ZERO `<Video 1>`/`<Audio 1>`/`<Edit:Video>`!)
         let ref_plan = build_timeline_plan(
             Rate { num: 24, den: 1 },
             362,
@@ -1198,6 +1206,8 @@ mod tests {
                 h3: H3PromptOptions {
                     mode: VideoMode::Reference,
                     ref_layout: RefLayout::Sheets,
+                    audio: AudioPlanMode::Generate,
+                    source_has_audio: true,
                 },
                 prompt_format: PromptFormat::H3SixSection,
             },
@@ -1244,7 +1254,8 @@ mod tests {
         );
         assert!(detailed_part.contains("At 00:14.583, <Subject 1>, middle-aged woman with short, layered salt-and-pepper hair"));
 
-        // 2. `--mode edit` (Alissonerdx plain-prose guide plate: ZERO `<Edit:Video>`, `<Video 1>`, `<Audio 1>`, or `audio reuse`)
+        // 2. `--mode edit` with default `audio: original` (Alissonerdx plain-prose guide plate:
+        //    ZERO `<Edit:Video>`, `<Video 1>`, `<Audio 1>`, `audio reuse`, or `lip movement`; both soundscape & music = `N/A`)
         let edit_plan = build_timeline_plan(
             Rate { num: 24, den: 1 },
             362,
@@ -1257,6 +1268,8 @@ mod tests {
                 h3: H3PromptOptions {
                     mode: VideoMode::Edit,
                     ref_layout: RefLayout::Portrait,
+                    audio: AudioPlanMode::Original,
+                    source_has_audio: true,
                 },
                 prompt_format: PromptFormat::H3SixSection,
             },
@@ -1269,6 +1282,9 @@ mod tests {
         assert!(!edit_h3.contains("<Video 1>"));
         assert!(!edit_h3.contains("<Audio 1>"));
         assert!(!edit_h3.contains("audio reuse"));
+        assert!(!edit_h3.contains("lip movement"));
+        assert!(edit_h3.contains("overall_soundscape:\nN/A"));
+        assert!(edit_h3.contains("non_diegetic_music:\nN/A"));
         assert!(edit_h3.contains("<Picture 1>"));
         assert!(!edit_h3.contains("<Picture 2>"));
         let edit_span = &edit_plan.video_timeline.generate[0].prompt;
@@ -1358,6 +1374,8 @@ mod tests {
                 h3: H3PromptOptions {
                     mode: VideoMode::Reference,
                     ref_layout: RefLayout::Sheets,
+                    audio: AudioPlanMode::Original,
+                    source_has_audio: false,
                 },
                 prompt_format: PromptFormat::H3SixSection,
             },

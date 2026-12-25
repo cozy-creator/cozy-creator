@@ -511,6 +511,31 @@ impl Ref2VaPackedPlan {
         video_patch_dim: usize,
         audio_in_channels: usize,
     ) -> Result<Self> {
+        Self::build_with_audio(
+            text_token_tags,
+            references,
+            width,
+            height,
+            num_frames,
+            patch_size,
+            video_patch_dim,
+            audio_in_channels,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_audio(
+        text_token_tags: &[u8],
+        references: &[RefLayoutEntry],
+        width: u32,
+        height: u32,
+        num_frames: u32,
+        patch_size: [u32; 3],
+        video_patch_dim: usize,
+        audio_in_channels: usize,
+        include_target_audio: bool,
+    ) -> Result<Self> {
         if width == 0
             || height == 0
             || !width.is_multiple_of(H3_CANVAS_MULTIPLE)
@@ -529,7 +554,11 @@ impl Ref2VaPackedPlan {
         let num_latent_frames = video_latent_num_frames(num_frames)?;
         let latent_height = height / H3_VAE_SPATIAL_COMPRESSION;
         let latent_width = width / H3_VAE_SPATIAL_COMPRESSION;
-        let num_audio_latents = audio_latent_num_frames(num_frames) as usize;
+        let num_audio_latents = if include_target_audio {
+            audio_latent_num_frames(num_frames) as usize
+        } else {
+            0
+        };
         let audio_channels = H3_AUDIO_CHANNELS as usize;
         let [_, patch_h, patch_w] = patch_size;
 
@@ -1497,9 +1526,12 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
         target_v_shape[4],
     )?;
 
-    // Stage 3: target audio noise.
-    let target_a_rows =
-        rng.draw_normal("target_audio", &[plan.target_audio_rows(), plan.audio_in_channels]);
+    // Stage 3: target audio noise (skipped when `target_audio_rows == 0`, e.g. `audio = original`/`mute`).
+    let target_a_rows = if plan.target_audio_rows() > 0 {
+        rng.draw_normal("target_audio", &[plan.target_audio_rows(), plan.audio_in_channels])
+    } else {
+        Vec::new()
+    };
 
     let mut all_video = Vec::with_capacity(cond_video_rows.len() + target_v_rows.len());
     all_video.extend_from_slice(&cond_video_rows);

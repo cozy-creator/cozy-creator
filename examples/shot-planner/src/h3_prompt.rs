@@ -148,10 +148,24 @@ pub(crate) struct BeatObservation {
     pub(crate) description: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AudioPlanMode {
+    /// Keep the source video's original soundtrack without generating new audio (`overall_soundscape: N/A`, `non_diegetic_music: N/A`).
+    #[default]
+    Original,
+    /// Generate synchronized audio through MiniMax-H3 (reusing `<Audio 1>` only when the source video actually has an audio stream).
+    Generate,
+    /// Video only with no audio track (`overall_soundscape: N/A`, `non_diegetic_music: N/A`).
+    Mute,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct H3PromptOptions {
     pub(crate) mode: VideoMode,
     pub(crate) ref_layout: RefLayout,
+    pub(crate) audio: AudioPlanMode,
+    pub(crate) source_has_audio: bool,
 }
 
 impl Default for H3PromptOptions {
@@ -159,7 +173,15 @@ impl Default for H3PromptOptions {
         Self {
             mode: VideoMode::Edit,
             ref_layout: RefLayout::Sheets,
+            audio: AudioPlanMode::Original,
+            source_has_audio: false,
         }
+    }
+}
+
+impl H3PromptOptions {
+    pub(crate) fn include_generated_audio_reuse(self) -> bool {
+        self.audio == AudioPlanMode::Generate && self.source_has_audio
     }
 }
 
@@ -600,24 +622,32 @@ fn compose_six_section(
         "{setting_label} is the setting of {source_label}: {}.",
         ensure_period(&setting_desc).trim_end_matches('.')
     ));
-    subject_defs.push(format!(
-        "{source_def_prefix}, a {dur_s:.2}-second section at {fps_str} fps. It provides the exact camera framing, camera movement, cuts, timing, body movement, gestures, gaze, expressions, lip movement and choreography."
-    ));
-    if uses_ref_media {
-        subject_defs.push(
-            "<Audio 1> is the synchronized soundtrack of <Video 1> and is reused unchanged."
-                .to_owned(),
-        );
+    let include_audio_reuse = options.include_generated_audio_reuse();
+    let motion_clauses = if include_audio_reuse {
+        "exact camera framing, camera movement, cuts, timing, body movement, gestures, gaze, expressions, lip movement and choreography"
     } else {
-        subject_defs.push(
-            "The synchronized soundtrack of the guide plate is reused unchanged.".to_owned(),
-        );
+        "exact camera framing, camera movement, cuts, timing, body movement, gestures, gaze, expressions, and choreography"
+    };
+    subject_defs.push(format!(
+        "{source_def_prefix}, a {dur_s:.2}-second section at {fps_str} fps. It provides the {motion_clauses}."
+    ));
+    if include_audio_reuse {
+        if uses_ref_media {
+            subject_defs.push(
+                "<Audio 1> is the synchronized soundtrack of <Video 1> and is reused unchanged."
+                    .to_owned(),
+            );
+        } else {
+            subject_defs.push(
+                "The synchronized soundtrack of the guide plate is reused unchanged.".to_owned(),
+            );
+        }
     }
 
     // ------------------------------------------------------------------------
     // 2. summary:
     // ------------------------------------------------------------------------
-    let task_list = if uses_ref_media {
+    let task_list = if uses_ref_media && include_audio_reuse {
         "video editing + reference generation + audio reuse"
     } else {
         "video editing + reference generation"
@@ -655,19 +685,31 @@ fn compose_six_section(
     if let Some(ge) = &global_clean {
         summary_sentences.push(format!("Global edit applied across the shot: {ge}."));
     }
-    let audio_summary_ref = if uses_ref_media {
-        "the <Audio 1> soundtrack"
+    if include_audio_reuse {
+        let audio_summary_ref = if uses_ref_media {
+            "the <Audio 1> soundtrack"
+        } else {
+            "the guide plate's soundtrack"
+        };
+        if global_clean.is_some() {
+            summary_sentences.push(format!(
+                "The camera framing, camera movement, cuts, timing, performance, gestures, unaltered people, and {audio_summary_ref} are preserved unless explicitly altered by the global edit."
+            ));
+        } else {
+            summary_sentences.push(format!(
+                "The camera framing, camera movement, cuts, timing, performance, gestures, setting, lighting, color grade, all other people, and {audio_summary_ref} are preserved exactly."
+            ));
+        }
+    } else if global_clean.is_some() {
+        summary_sentences.push(
+            "The camera framing, camera movement, cuts, timing, performance, gestures, and unaltered people are preserved unless explicitly altered by the global edit."
+                .to_owned(),
+        );
     } else {
-        "the guide plate's soundtrack"
-    };
-    if global_clean.is_some() {
-        summary_sentences.push(format!(
-            "The camera framing, camera movement, cuts, timing, performance, gestures, unaltered people, and {audio_summary_ref} are preserved unless explicitly altered by the global edit."
-        ));
-    } else {
-        summary_sentences.push(format!(
-            "The camera framing, camera movement, cuts, timing, performance, gestures, setting, lighting, color grade, all other people, and {audio_summary_ref} are preserved exactly."
-        ));
+        summary_sentences.push(
+            "The camera framing, camera movement, cuts, timing, performance, gestures, setting, lighting, color grade, and all other people are preserved exactly."
+                .to_owned(),
+        );
     }
     let summary_text = summary_sentences.join(" ");
 
@@ -765,19 +807,26 @@ fn compose_six_section(
     } else {
         "do not preserve replaced faces, and replace hair and clothes only for full-replacement subjects."
     };
-    retention_lines.push(format!(
-        "{source_ret_label} (camera, cuts, timing and performance): partially_preserved - preserve every camera move, cut, pose, gesture, gaze, expression, lip movement and timing; {video_excl}"
-    ));
-    if uses_ref_media {
-        retention_lines.push(
-            "<Audio 1>: fully_copy - <Audio 1> is reused 1:1 as the target video's complete final audio track."
-                .to_owned(),
-        );
+    let perf_preserve = if include_audio_reuse {
+        "preserve every camera move, cut, pose, gesture, gaze, expression, lip movement and timing"
     } else {
-        retention_lines.push(
-            "Soundtrack of the guide plate: fully_copy - the guide plate's synchronized soundtrack is preserved unchanged."
-                .to_owned(),
-        );
+        "preserve every camera move, cut, pose, gesture, gaze, expression, and timing"
+    };
+    retention_lines.push(format!(
+        "{source_ret_label} (camera, cuts, timing and performance): partially_preserved - {perf_preserve}; {video_excl}"
+    ));
+    if include_audio_reuse {
+        if uses_ref_media {
+            retention_lines.push(
+                "<Audio 1>: fully_copy - <Audio 1> is reused 1:1 as the target video's complete final audio track."
+                    .to_owned(),
+            );
+        } else {
+            retention_lines.push(
+                "Soundtrack of the guide plate: fully_copy - the guide plate's synchronized soundtrack is preserved unchanged."
+                    .to_owned(),
+            );
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -972,7 +1021,9 @@ fn compose_six_section(
     // ------------------------------------------------------------------------
     // 5. overall_soundscape: & 6. non_diegetic_music:
     // ------------------------------------------------------------------------
-    let soundscape = if uses_ref_media {
+    let soundscape = if !include_audio_reuse {
+        "N/A"
+    } else if uses_ref_media {
         "The soundtrack <Audio 1> is copied in full."
     } else {
         "Preserve the original synchronized soundtrack from the guide plate."

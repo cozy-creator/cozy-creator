@@ -622,7 +622,7 @@ const CACHED_REFRESH_PREFERENCE: Duration = Duration::from_secs(1);
 async fn asked(api: &Api, hub: &str, package: &str) -> Result<Arc<cards::Releases>, Error> {
     let reader = api.machines.hubs.reader(hub)?;
     // A Hub that takes the request and never answers is the client's to end (`hub_slow`, after 30 s of nothing).
-    Ok(Arc::new(cards::releases(&reader, package).await.inspect_err(|e| tracing::warn!("{package}'s releases at {hub}: {e}"))?))
+    Ok(Arc::new(cards::releases(&reader, package).await.inspect_err(|_| tracing::warn!("a package's releases at {hub} are unread"))?))
 }
 
 impl Releases {

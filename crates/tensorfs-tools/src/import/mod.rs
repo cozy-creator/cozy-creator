@@ -54,6 +54,7 @@ use crate::writer::{Data, Writer};
 pub(crate) use engine::{tables, AS_IS};
 pub use engine::tables_digest;
 pub(crate) use order::constructor_order;
+pub use held::{cant_load, Archs};
 pub use remote::Access;
 
 /// Where a convert's output goes: the writer, or anything that takes a D10 model.
@@ -291,8 +292,8 @@ pub struct Request<'a> {
     pub source_variant: Option<&'a str>,
     /// The component a LoRA was trained on, as its uploader says (`--trained-on`).
     pub trained_on: Option<&'a str>,
-    /// It's for a run: a part in an encoding no kernel computes with refuses it before its weights are downloaded. Else it's stored as it is.
-    pub to_run: bool,
+    /// It's for a run, of a package that loads these: one that can't run is refused before its weights are downloaded. Else it's stored as it is.
+    pub to_run: Option<&'a Archs>,
     /// What components are, by name (`*`: the only one with weights), in place of what they are detected as.
     pub archs: &'a BTreeMap<String, String>,
     pub access: &'a Access,
@@ -1125,7 +1126,24 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         inputs.entry(component).or_default().extend(tensors.iter().map(|t| held::Input::Gguf(*file, t)));
     }
     let held = held::hold(&mut layout.components, inputs, req.archs, &imported.metadata()).map_err(Error::refusal)?;
+    // Where a run looks for a tokenizer before it takes a GGUF's own (strassen-model's `native_llm`).
+    let another = layout.components.iter().any(|folder| {
+        let has = |file: &str| ["", "processor/"].iter().any(|at| folder.assets.contains_key(&format!("{at}{file}")));
+        has("tokenizer.json") || (has("vocab.json") && has("merges.txt"))
+    });
+    if !another && records.is_empty() && held.iter().any(|h| h.comp.name == "model" && h.arch.contains(".lm/")) {
+        let paths = layout.components.iter().flat_map(|folder| folder.assets.keys());
+        if let Some(folder) = paths.filter_map(|path| path.strip_suffix("/tokenizer.json")).next() {
+            progress(&format!(
+                "warning: its tokenizer is in {folder}/, and a chat looks for it only in the top folder and in processor/, so it can't run \
+                 as it is. To run it, import a copy with the tokenizer's files in the top folder"
+            ), 0, 0);
+        }
+    }
     for (component, record, meta) in records {
+        if let Some(doubt) = meta.tokenizer_doubt().filter(|_| !another) {
+            progress(&format!("warning: {}: {doubt}", record.trim_end_matches(".json")), 0, 0);
+        }
         let kept = held.iter().find(|h| h.comp.name == component).map(held::Held::kept).unwrap_or_default();
         let folder = layout.components.iter_mut().find(|f| f.name == component);
         folder.expect("a GGUF's component").assets.insert(record, meta.stored(&kept).to_bytes());
@@ -1158,8 +1176,8 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         );
         imported.format.formats.push(AS_IS.to_owned());
     }
-    if req.to_run {
-        held::runnable(&held)?;
+    if let Some(archs) = req.to_run {
+        held::runnable(&held, archs)?;
     }
     for note in held.iter().flat_map(held::Held::notes) {
         progress(&note, 0, 0);
@@ -1280,7 +1298,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         convert(&Request {
             sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None,
-            trained_on: None, to_run: false, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
+            trained_on: None, to_run: None, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
         }, sink)
     }
 
@@ -1296,7 +1314,7 @@ mod tests {
         ] {
             let mut sink = Collected::default();
             convert(&Request {
-                sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None, trained_on: None, to_run: false,
+                sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None, trained_on: None, to_run: None,
                 archs: &named.map(|arch: &str| ("*".to_owned(), arch.to_owned())).into_iter().collect(),
                 access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None,
             }, &mut sink).unwrap();
@@ -1332,7 +1350,7 @@ mod tests {
         ).unwrap();
         convert(&Request {
             sources: &[dir.path().display().to_string()], converter: None, source_variant: None,
-            trained_on: None, to_run: false, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
+            trained_on: None, to_run: None, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
         }, sink)
     }
 
@@ -1535,7 +1553,7 @@ mod tests {
         writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
         let store = writer.store().clone();
         let sources = [path.display().to_string()];
-        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
+        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, to_run: None, archs: &Default::default(),
             access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
         let (id, ancillary) = super::into_store(&store, &request, Some("native-import")).unwrap();
         assert_eq!(id, crate::format::ObjectRef::of(&header.to_cbor().unwrap()));
@@ -1562,7 +1580,7 @@ mod tests {
             (name, path, bytes)
         });
         let sources = files.each_ref().map(|(_, path, _)| path.display().to_string());
-        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
+        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, to_run: None, archs: &Default::default(),
             access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
         let (id, _) = super::into_store(&store, &request, None).unwrap();
         let checkpoint = store.checkpoint(&id).unwrap();
@@ -1596,7 +1614,7 @@ mod tests {
         std::fs::write(&path, &file).unwrap();
         let said = std::sync::Mutex::new(Vec::new());
         let (id, _) = super::into_store(&store, &Request {
-            sources: &[path.display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
+            sources: &[path.display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: None, archs: &Default::default(),
             access: &Access::default(), tmp: &dir.path().join("staging"),
             progress: &|stage, _, _| said.lock().unwrap().push(stage.to_owned()), stop: None,
         }, None).unwrap();
@@ -1615,16 +1633,82 @@ mod tests {
         assert!(std::fs::read(out.join("model.gguf")).unwrap() == file);
     }
 
+    #[test]
+    fn a_gguf_whose_tokenizer_is_of_an_unknown_kind_says_so_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let q8 = crate::format::decode::ggml::Type::by_name("q8_0").unwrap();
+        let said = |folder: &str, kind: &str, documents: &[&str]| {
+            let kv = [("general.type", "model"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", kind)]
+                .map(|(key, value)| (key.to_owned(), "string".to_owned(), json!(value)));
+            let mut file = super::gguf::header(3, &kv, &[("w.weight".into(), vec![32, 1], q8)]).unwrap();
+            file.resize(file.len() + 64, 1);
+            let source = dir.path().join(folder);
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("model.gguf"), file).unwrap();
+            for document in documents {
+                std::fs::create_dir_all(source.join(document).parent().unwrap()).unwrap();
+                std::fs::write(source.join(document), "{}").unwrap();
+            }
+            let said = std::sync::Mutex::new(Vec::new());
+            convert(&Request {
+                sources: &[source.display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: None,
+                archs: &Default::default(), access: &Access::default(), tmp: &dir.path().join(format!("{folder}-staging")),
+                progress: &|stage, _, _| said.lock().unwrap().push(stage.to_owned()), stop: None,
+            }, &mut Collected::default()).unwrap();
+            let said = said.into_inner().unwrap();
+            let at = |what: &str| said.iter().position(|line| line.contains(what));
+            [at("doesn't know its kind of tokenizer (\"glm4\")"), at("doesn't say how its tokenizer cuts a text"), at("converting")]
+        };
+        let [unknown, unsaid, converting] = said("unknown", "glm4", &[]);
+        assert!(unknown.is_some() && unknown < converting && unsaid.is_none(), "{unknown:?} {converting:?}");
+        assert!(matches!(said("unsaid", "default", &[]), [None, Some(_), _]));
+        assert!(matches!(said("its-own", "glm4", &["tokenizer.json"]), [None, None, _]));
+        assert!(matches!(said("in-two", "glm4", &["vocab.json", "merges.txt"]), [None, None, _]));
+        assert!(matches!(said("where-no-run-looks", "glm4", &["original/tokenizer.json"]), [Some(_), None, _]));
+        assert!(matches!(said("known", "qwen2", &[]), [None, None, _]));
+    }
+
+    #[test]
+    fn a_language_model_whose_tokenizer_no_chat_finds_says_so_first() {
+        let dir = tempfile::tempdir().unwrap();
+        weights(&dir.path().join("model.safetensors"), &["proj.weight"], 1);
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        let said = |arch: &str, tokenizer: &str| {
+            let at = dir.path().join(tokenizer);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, "{}").unwrap();
+            let (said, tmp) = (std::sync::Mutex::new(Vec::new()), tempfile::tempdir().unwrap());
+            convert(&Request {
+                sources: &[dir.path().display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: None,
+                archs: &[("model".to_owned(), arch.to_owned())].into(), access: &Access::default(), tmp: tmp.path(),
+                progress: &|stage, _, _| said.lock().unwrap().push(stage.to_owned()), stop: None,
+            }, &mut Collected::default()).unwrap();
+            std::fs::remove_file(at).unwrap();
+            let said = said.into_inner().unwrap();
+            [format!("its tokenizer is in {}/", tokenizer.split('/').next().unwrap()), "converting".into()].map(|what| said.iter().position(|line| line.contains(&what)))
+        };
+        let [warned, converting] = said("alice/toy.lm/1", "tokenizer-compat/tokenizer.json");
+        assert!(warned.is_some() && warned < converting, "{warned:?} {converting:?}");
+        assert!(matches!(said("alice/toy.lm/1", "tokenizer.json"), [None, Some(_)]));
+        assert!(matches!(said("alice/toy.lm/1", "processor/tokenizer.json"), [None, Some(_)]));
+        assert!(matches!(said("alice/toy.dit/1", "tokenizer-compat/tokenizer.json"), [None, Some(_)]));
+    }
+
     /// The file is 15 GB, and its server gives no more than the first MiB.
     #[test]
     fn a_remote_gguf_is_judged_by_its_header() {
         use std::io::BufRead as _;
         let ty = crate::format::decode::ggml::Type::by_name("q3_k").unwrap();
         let ne = vec![256, 140_000_000];
-        let kv = [("general.type".into(), "string".into(), json!("model"))];
-        let mut head = super::gguf::header(3, &kv, &[("w.weight".into(), ne.clone(), ty)]).unwrap();
-        let length = head.len() as u64 + ty.bytes(ne.iter().product()).unwrap();
-        head.resize(1 << 20, 0);
+        let file = |kv: &[(&str, &str)], tensor: &str| {
+            let kv: Vec<_> = kv.iter().map(|(key, value)| (key.to_string(), "string".to_owned(), json!(value))).collect();
+            let mut head = super::gguf::header(3, &kv, &[(tensor.to_owned(), ne.clone(), ty)]).unwrap();
+            let length = head.len() as u64 + ty.bytes(ne.iter().product()).unwrap();
+            head.resize(1 << 20, 0);
+            (head, length)
+        };
+        let toy = file(&[("general.type", "model")], "w.weight");
+        let moe = file(&[("general.type", "model"), ("general.architecture", "qwen35moe")], "blk.0.ffn_up_exps.weight");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tensorfs::fetch::declare_local([&origin]).unwrap();
@@ -1636,12 +1720,13 @@ mod tests {
                 let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines().map_while(|line| line.ok());
                 let asked: Vec<String> = lines.take_while(|line| !line.is_empty()).map(|line| line.to_ascii_lowercase()).collect();
                 let whole = "range: bytes=0-1048575".to_owned();
+                let (head, length) = if asked.first().is_some_and(|line| line.contains("moe")) { &moe } else { &toy };
                 if asked.first().is_some_and(|line| line.contains("/resolve/")) {
                     served.lock().unwrap().push(asked.iter().find(|line| line.starts_with("range:")).cloned().unwrap_or_default());
                 }
                 let (status, body) = match asked.first() {
                     Some(line) if line.contains("/revision/main") => ("200 OK", json!({"sha": "a".repeat(40)}).to_string().into_bytes()),
-                    Some(line) if line.contains("/tree/") => ("200 OK", json!([{"type": "file", "path": "toy.gguf",
+                    Some(line) if line.contains("/tree/") => ("200 OK", json!([{"type": "file", "path": "model.gguf",
                         "lfs": {"oid": "b".repeat(64), "size": length}}]).to_string().into_bytes()),
                     Some(_) if asked.contains(&whole) => ("206 Partial Content", head.clone()),
                     _ => ("403 Forbidden", Vec::new()),
@@ -1653,21 +1738,31 @@ mod tests {
         });
         let access = Access { huggingface: origin, ..Access::default() };
         let (warned, at) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::Ordering::SeqCst);
-        let import = |to_run| {
+        let import = |repo: &str, named: Option<&str>, to_run: Option<&super::Archs>| {
             let tmp = tempfile::tempdir().unwrap();
             convert(&Request {
-                sources: &["hf://acme/toy/toy.gguf".into()], converter: None, source_variant: None, trained_on: None, to_run,
-                archs: &Default::default(), access: &access, tmp: tmp.path(),
+                sources: &[format!("hf://acme/{repo}/model.gguf")], converter: None, source_variant: None, trained_on: None, to_run,
+                archs: &named.map(|arch| ("*".to_owned(), arch.to_owned())).into_iter().collect(), access: &access, tmp: tmp.path(),
                 progress: &|stage, _, _| if stage.contains("1 of its 1 tensors are in Q3_K") { warned.store(true, at) },
                 stop: Some(&|| warned.load(at)),
             }, &mut Collected::default()).map(|_| ())
         };
-        let refused = import(true).unwrap_err();
-        assert_eq!((refused.code, refused.detail.as_str()), (Code::ENCODING_CANT_RUN, "its model is stored as Q3_K, which this version of Cozy can't compute with."));
+        let loads = |arch: &str| super::Archs::from([("model".to_owned(), vec![arch.to_owned()])]);
+        // A package that doesn't say what it loads, one that says it of a model nobody recognized, and one that loads it.
+        for (named, archs) in [(None, super::Archs::new()), (None, loads("cozy.qwen3.lm/1")), (Some("alice/chat/1"), loads("alice/chat/1"))] {
+            let refused = import("toy", named, Some(&archs)).unwrap_err();
+            assert_eq!((refused.code, refused.detail.as_str()), (Code::ENCODING_CANT_RUN, "its model is stored as Q3_K, which this version of Cozy can't compute with."));
+        }
+        let refused = import("toy", Some("alice/chat/1"), Some(&loads("cozy.qwen3.lm/1"))).unwrap_err();
+        assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here."));
+        // A mixture of experts isn't the model without.
+        let refused = import("moe", None, Some(&loads("cozy.qwen3_5.lm/1"))).unwrap_err();
+        assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here."));
         assert!(!warned.load(at));
-        let stopped = import(false);
+        let stopped = import("toy", Some("alice/chat/1"), None);
         assert!(warned.load(at), "{stopped:?}");
-        assert_eq!(*ranges.lock().unwrap(), ["range: bytes=0-1048575"; 2]);
+        // Each of the six read the header, and no weights.
+        assert_eq!(*ranges.lock().unwrap(), ["range: bytes=0-1048575"; 6]);
     }
 
     #[test]
@@ -1681,7 +1776,7 @@ mod tests {
         let import = |archs: &[(&str, &str)]| {
             let mut sink = Collected::default();
             convert(&Request {
-                sources: &[dir.path().display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: false,
+                sources: &[dir.path().display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: None,
                 archs: &archs.iter().map(|(c, a)| ((*c).to_owned(), (*a).to_owned())).collect(),
                 access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None,
             }, &mut sink).map(|_| sink.layout.unwrap().components.iter().map(|c| c.arch.clone()).collect::<Vec<_>>())
@@ -1705,7 +1800,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_writer, store) = store(&dir.path().join("store"));
         let import = |source: std::path::PathBuf, converter| {
-            let request = Request { sources: &[source.display().to_string()], converter, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
+            let request = Request { sources: &[source.display().to_string()], converter, source_variant: None, trained_on: None, to_run: None, archs: &Default::default(),
                 access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
             super::into_store(&store, &request, None).unwrap().0
         };
@@ -1793,7 +1888,7 @@ mod tests {
                 sources: &sources,
                 converter: Some(AS_IS),
                 source_variant: None,
-                trained_on: None, to_run: false, archs: &Default::default(),
+                trained_on: None, to_run: None, archs: &Default::default(),
                 access: &access,
                 tmp: tmp.path(),
                 progress: &|_, _, _| {},

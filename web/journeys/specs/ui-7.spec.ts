@@ -8,7 +8,6 @@ const DAY = "A wooden cabin beside a lake at noon, bright sunshine, blue sky"
 
 const FAST = `aspect_ratio: "1:1"
     megapixels: 1
-    prompt_drafting: false
     turbo: true`
 
 const BOXES = `shot_1:

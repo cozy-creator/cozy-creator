@@ -378,8 +378,7 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, Path(project): Path<Stri
         let api = answerer;
         let ask = run_of(&api, &within, &asked).await?;
         let key = format!("responses-{}", hex::encode(random()));
-        // Follow any `preparing` run (e.g. `model=auto` routing run, cl-1368) inside Calcifer,
-        // then submit the routed run under the same key.
+        // One Calcifer first prepares for (an update of a machine or of Cozy) is submitted again under the same key once that ended.
         let (submitted, tail) = loop {
             let mut tail = api.calcifer.subscribe();
             let submitted = crate::runs::request_with_priority(&api, &key, ask.clone(), ::api::machine::RequestPriority::Interactive).await.map_err(Refusal)?;
@@ -716,6 +715,8 @@ impl Said {
 struct Answering {
     api: Arc<Api>,
     id: RunId,
+    /// Its project's id.
+    project: Option<String>,
     echo: Value,
     created_at: i64,
     tail: broadcast::Receiver<(RunId, Event)>,
@@ -749,6 +750,7 @@ impl Answering {
         let mut answering = Self {
             api: api.clone(),
             id: run.id.clone(),
+            project: run.project_id.clone(),
             echo,
             created_at: run.created_at_ms / 1000,
             tail,
@@ -867,12 +869,17 @@ impl Answering {
             self.items.clear();
             return;
         }
+        self.give_up("answer_restarted", "The run started over and answers differently. Words already sent can't be taken back, so this response ends here. Ask again.");
+    }
+
+    /// Ends the response before its run ended, and the run with it.
+    fn give_up(&mut self, code: &str, message: &str) {
         if !std::mem::replace(&mut self.ended, true)
             && let Err(e) = self.api.calcifer.cancel(&self.id)
         {
             tracing::warn!(run = %self.id, "canceling a response that can't go on: {e}");
         }
-        self.fail("answer_restarted", "The run started over and answers differently. Words already sent can't be taken back, so this response ends here. Ask again.");
+        self.fail(code, message);
     }
 
     fn fail(&mut self, code: &str, message: &str) {
@@ -881,24 +888,18 @@ impl Answering {
     }
 
     /// What is live of its run now, past what was said, and its end if it ended: after a stream that fell behind.
-    fn caught_up(&mut self) {
+    async fn caught_up(&mut self) {
         for event in self.api.calcifer.live_text(&self.id) {
             self.heard(event);
         }
-        if let Some(run) = self.record()
-            && matches!(
-                run.status,
-                Status::Completed | Status::Failed | Status::Canceled
-            )
-        {
-            self.finish(&run);
+        if self.ended {
+            return;
         }
-    }
-
-    fn record(&self) -> Option<Run> {
-        let calcifer = &self.api.calcifer;
-        let row = calcifer.run_store(self.id.as_str()).and_then(|store| store.run(self.id.as_str())).ok()??;
-        calcifer.record(&row).ok()
+        match crate::api::as_it_stands(&self.api, self.project.as_deref(), &self.id).await {
+            Ok(run) if matches!(run.status, Status::Completed | Status::Failed | Status::Canceled) => self.finish(&run),
+            Ok(_) => {}
+            Err(error) => self.give_up(&error.code, &error.message),
+        }
     }
 
     /// Its run ended: each item's words whole as its result holds them, then the response as it ended.
@@ -951,20 +952,21 @@ impl Answering {
         self.say(json!({"type": format!("response.{status}"), "response": response}));
     }
 
-    fn heard(&mut self, mut event: Event) {
+    /// Says what `event` brings; true if some before it were missed.
+    fn heard(&mut self, mut event: Event) -> bool {
         if self.ended {
-            return;
+            return false;
         }
         match self.heard.hear(&mut event) {
             News::On => {}
             News::Over => {
                 self.over();
                 if self.ended {
-                    return;
+                    return false;
                 }
             }
-            News::Known => return,
-            News::Missed => return self.caught_up(),
+            News::Known => return false,
+            News::Missed => return true,
         }
         match event {
             Event::OutputTextDelta { item_id, delta, .. } => self.words(&item_id, false, &delta),
@@ -972,6 +974,7 @@ impl Answering {
             Event::Completed { run, .. } | Event::Failed { run, .. } | Event::Canceled { run, .. } => self.finish(&run),
             _ => {}
         }
+        false
     }
 
     /// Waits for what its run says next; false once there is no more to hear.
@@ -986,11 +989,13 @@ impl Answering {
                 return false;
             }
         };
-        match received {
-            Ok((id, event)) if id == self.id => self.heard(event),
-            Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => self.caught_up(),
+        let missed = match received {
+            Ok((id, event)) => id == self.id && self.heard(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => true,
             Err(broadcast::error::RecvError::Closed) => return false,
+        };
+        if missed {
+            self.caught_up().await;
         }
         true
     }

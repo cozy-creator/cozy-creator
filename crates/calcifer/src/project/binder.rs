@@ -87,6 +87,9 @@ pub(crate) struct Bound {
     pub cut_slots: Vec<String>,
     /// The mentions its tool can't use, left out.
     pub unused: Vec<Unused>,
+    /// Invocation parameters actually applied from `enhanced.inferred_params` for user-unset
+    /// inferable fields (`xs-291`).
+    pub inferred_params: BTreeMap<String, Value>,
 }
 
 /// A box a mention names, as a function is sent it.
@@ -550,6 +553,95 @@ impl<'a> Binder<'a> {
         self.call.fields.get(&field.name).map(Cow::Borrowed)
     }
 
+    /// Resolves a validated inferred top-level parameter from `call.enhanced.inferred_params`
+    /// ONLY when `field` declares `extra.inferable` and the user did NOT explicitly set the field
+    /// (or any alias of it) to a non-null value (`xs-291`).
+    fn inferred_top_level_value(&self, field: &Field) -> Option<Value> {
+        let enhanced = self.call.enhanced?;
+        if !field.is_inferable() {
+            return None;
+        }
+        // Never override an explicit `edit_frame`'s geometry with an inferred `aspect_ratio`.
+        if field.name == "aspect_ratio"
+            && self.call.fields.get(EDIT_FRAME_FIELD).is_some_and(|v| !v.is_null())
+        {
+            return None;
+        }
+        if self.call.fields.get(&field.name).is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        if field
+            .aliases()
+            .any(|alias| self.call.fields.get(alias).is_some_and(|v| !v.is_null()))
+        {
+            return None;
+        }
+        let raw_val = enhanced.inferred_params.get(&field.name)?;
+        let spec = api::param_inference::InferableParamSpec::from_interface_field(
+            &field.name,
+            field,
+        )?;
+        api::param_inference::sanitize_param_value(raw_val, &spec)
+    }
+
+    /// Applies validated nested inferable sub-fields (e.g. `edit_frame.preserve_interior`) onto
+    /// already-present parent objects in `self.bound.payload`, strictly preserving user-explicit
+    /// sub-field values (`xs-291`).
+    fn apply_nested_inferred_params(&mut self) {
+        let Some(enhanced) = self.call.enhanced else {
+            return;
+        };
+        if enhanced.inferred_params.is_empty() {
+            return;
+        }
+        for field in &self.call.callable.request.fields {
+            let Type::Struct(members) = field.ty.plain() else {
+                continue;
+            };
+            let Some(Value::Object(bound_obj)) = self.bound.payload.get_mut(&field.name) else {
+                continue;
+            };
+            let raw_parent = self
+                .call
+                .fields
+                .get(&field.name)
+                .and_then(Value::as_object);
+            if field.name == EDIT_FRAME_FIELD {
+                let has_outpaint = strassen_media::edit_frame::EditFrame::from_value(
+                    &Value::Object(bound_obj.clone()),
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|ef| ef.has_outpaint());
+                if !has_outpaint {
+                    continue;
+                }
+            }
+            for sub in &members.fields {
+                if !sub.is_inferable() {
+                    continue;
+                }
+                if raw_parent.is_some_and(|obj| obj.get(&sub.name).is_some_and(|v| !v.is_null())) {
+                    continue;
+                }
+                let dotted = format!("{}.{}", field.name, sub.name);
+                let Some(raw_val) = enhanced.inferred_params.get(&dotted) else {
+                    continue;
+                };
+                let Some(spec) =
+                    api::param_inference::InferableParamSpec::from_interface_field(&dotted, sub)
+                else {
+                    continue;
+                };
+                let Some(clean) = api::param_inference::sanitize_param_value(raw_val, &spec) else {
+                    continue;
+                };
+                bound_obj.insert(sub.name.clone(), clean.clone());
+                self.bound.inferred_params.insert(dotted, clean);
+            }
+        }
+    }
+
     /// Returns the original prompt string (with any `<text_box>` wrappers expanded cycle-safely)
     /// when `field` is the primary prompt field currently overridden by a non-empty `enhanced.prompt`,
     /// so Original's media references, `<edit:...>` targets, and `<slot:...>` attachments are always
@@ -789,7 +881,16 @@ impl<'a> Binder<'a> {
                 }
                 continue;
             }
-            let Some(value) = self.effective_value(field) else { continue };
+            let (value, applied_inferred) = match self.effective_value(field) {
+                Some(v) if !v.is_null() => (v, None),
+                other => match self.inferred_top_level_value(field) {
+                    Some(inferred) => (Cow::Owned(inferred.clone()), Some(inferred)),
+                    None => match other {
+                        Some(v) => (v, None),
+                        None => continue,
+                    },
+                },
+            };
             let carried = self.overridden_original_prompt(field);
             let bound = match (field.ty.plain(), value.as_ref(), carried.as_deref()) {
                 (Type::Str, Value::String(_), _) if self.call.enhanced_value(field).is_some() => {
@@ -801,10 +902,16 @@ impl<'a> Binder<'a> {
                 _ => self.typed(at, &ptr, &field.ty, &value)?,
             };
             if let Some(value) = bound {
+                if let Some(inferred_val) = applied_inferred {
+                    self.bound
+                        .inferred_params
+                        .insert(field.name.clone(), inferred_val);
+                }
                 self.bound.payload.insert(at.to_owned(), value);
             }
         }
         self.bind_inline()?;
+        self.apply_nested_inferred_params();
         if let Some(value) = self.bound.payload.get_mut(EDIT_FRAME_FIELD) {
             if !value.is_null() {
                 *value = validate_edit_frame_value(call.name, value)?;
@@ -5727,5 +5834,192 @@ mod tests {
             "expected warning when ignoring saved edit_frame on non-edit tool: {:?}",
             bound_upscale.warnings
         );
+    }
+
+    #[test]
+    fn inferred_params_apply_only_to_unset_inferable_fields_and_never_override_user_locked_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let src_hash = format!("sha256:{}", "a".repeat(64));
+        let mut lock = Lock::default();
+        lock.files.insert(
+            src_hash.clone(),
+            folder::File {
+                sha256: src_hash.clone(),
+                path: "files/src.png".into(),
+                here: true,
+                width: 1024,
+                height: 1024,
+                ..Default::default()
+            },
+        );
+        lock.asset_mut("src", "image").versions.push(folder::Version {
+            number: 1,
+            files: Files::from([("image".into(), src_hash)]),
+            ..Default::default()
+        });
+        let doc = Doc::of(
+            &folder,
+            &super::super::written::Written {
+                head: vec![],
+                boxes: vec![
+                    super::super::written::Boxed {
+                        id: "src".into(),
+                        name: "src".into(),
+                        fields: vec![("node_kind".into(), json!("image"))],
+                        at: None,
+                    },
+                    super::super::written::Boxed {
+                        id: "box".into(),
+                        name: "shot".into(),
+                        fields: vec![
+                            ("node_kind".into(), json!("image")),
+                            ("tool".into(), json!("qwen-image-2/image")),
+                            ("prompt".into(), json!("wide panoramic sunset")),
+                        ],
+                        at: None,
+                    },
+                ],
+            },
+            &lock,
+        )
+        .unwrap();
+        let stand = doc.stand(&lock);
+        let gone = BTreeSet::new();
+        let qwen2 = api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        let qwen2_image = qwen2_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .unwrap();
+
+        let enhanced = EnhancedPrompt {
+            prompt: Some("A sweeping wide panoramic golden sunset.".into()),
+            inferred_params: BTreeMap::from([
+                ("aspect_ratio".into(), json!("16:9")),
+                ("edit_frame.preserve_interior".into(), json!(true)),
+                ("turbo".into(), json!(false)),
+            ]),
+            ..Default::default()
+        };
+
+        // 1. Unset `aspect_ratio` receives inferred `"16:9"`; non-inferable `turbo` is ignored;
+        //    `edit_frame.preserve_interior` is ignored when no `edit_frame` is present.
+        let unset_fields: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "wide panoramic sunset"
+        }))
+        .unwrap();
+        let bound_unset = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: qwen2_image,
+            fields: &unset_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&enhanced),
+        })
+        .unwrap();
+        assert_eq!(bound_unset.payload["aspect_ratio"], json!("16:9"));
+        assert!(!bound_unset.payload.contains_key("turbo"));
+        assert_eq!(
+            bound_unset.inferred_params,
+            BTreeMap::from([("aspect_ratio".into(), json!("16:9"))])
+        );
+
+        // 2. Explicit user-locked `aspect_ratio: "1:1"` is NEVER overridden.
+        let locked_fields: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "wide panoramic sunset",
+            "aspect_ratio": "1:1"
+        }))
+        .unwrap();
+        let bound_locked = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: qwen2_image,
+            fields: &locked_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&enhanced),
+        })
+        .unwrap();
+        assert_eq!(bound_locked.payload["aspect_ratio"], json!("1:1"));
+        assert!(bound_locked.inferred_params.is_empty());
+
+        // 3. Outpainting `edit_frame` without explicit `aspect_ratio` or `preserve_interior`:
+        //    must apply inferred `preserve_interior: true` and must NEVER apply inferred `aspect_ratio`
+        //    over an explicit `edit_frame`.
+        let outpaint_unset: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "Extend <edit:src> into a wide valley",
+            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+        }))
+        .unwrap();
+        let bound_outpaint = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: qwen2_image,
+            fields: &outpaint_unset,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&enhanced),
+        })
+        .unwrap();
+        assert!(!bound_outpaint.payload.contains_key("aspect_ratio"));
+        assert_eq!(bound_outpaint.payload["edit_frame"]["preserve_interior"], json!(true));
+        assert_eq!(
+            bound_outpaint.inferred_params,
+            BTreeMap::from([("edit_frame.preserve_interior".into(), json!(true))])
+        );
+
+        let outpaint_locked: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "Extend <edit:src> into a wide valley",
+            "aspect_ratio": "2:1",
+            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": false}
+        }))
+        .unwrap();
+        let bound_outpaint_locked = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: qwen2_image,
+            fields: &outpaint_locked,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&enhanced),
+        })
+        .unwrap();
+        assert!(bound_outpaint_locked.payload["edit_frame"].get("preserve_interior").is_none());
+        assert!(bound_outpaint_locked.inferred_params.is_empty());
     }
 }
