@@ -10317,11 +10317,10 @@ mod option_b_pool_tests {
                             let free = free_map.lock().unwrap().get(&g).copied().unwrap_or(12 * GIB);
                             let _ = send(&executor_api::Frame { event: Some(executor_api::Event::ResidencyReport), gpu_residency: vec![executor_api::GpuResidency { gpu: g.clone(), local_ordinal: ord, worker_incarnation: inc, nvml_free_bytes: free, varena_reclaimable_bytes: 5 * GIB, resident_models: res.clone(), ..Default::default() }], ..Default::default() });
                             let body = br#"{"outputs":{}}"#;
-                            let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
                             let _ = send(&executor_api::Frame {
                                 reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, resident_models: Some(res),
                                 outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
-                                result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64, inline_json: None }), ..Default::default()
+                                result_ref: Some(executor_api::ResultRef::from_canonical_bytes(format!("sha256:{}", tensorfs::sha256::hex_digest(body)), body)), ..Default::default()
                             });
                         }
                         _ => {}
@@ -10420,6 +10419,29 @@ mod option_b_pool_tests {
         machine.reads(6 * GIB, Some(9 * GIB));
         machine.comes_to(&run, State::Completed);
         assert_eq!(machine.service.engine.get(&run).unwrap().attempt, 2);
+    }
+
+    /// cr-506: so does one that another run called, which is kept in memory only.
+    #[cfg(unix)]
+    #[test]
+    fn a_called_run_its_worker_has_no_memory_for_waits_too() {
+        const GIB: u64 = 1 << 30;
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        machine.reads(12 * GIB, Some(0));
+        machine.short.lock().unwrap().push((GIB, 5 * GIB));
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
+        let parent = engine.accept_runs("u", vec![crate::journal::Accepting { id: "caller", digest: "sha256:caller", invocation: invocation.clone(), objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let run = engine.accept_child("u", "called", "sha256:called", crate::journal::Invocation { parent: parent.id.clone(), ..invocation }, &parent, None).unwrap().0.id;
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while engine.get(&run).unwrap().needs_vram.is_none() {
+            assert!(Instant::now() < until, "{:?} {:?}", engine.get(&run).unwrap().state, engine.get(&run).unwrap().failure);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!((engine.get(&run).unwrap().state, engine.get(&run).unwrap().needs_vram), (State::Queued, Some(5 * GIB)));
+        machine.reads(6 * GIB, Some(9 * GIB));
+        machine.comes_to(&run, State::Completed);
+        assert_eq!(engine.get(&run).unwrap().attempt, 2);
     }
 
     /// cr-506: a run that got less memory than runs usually ask, and ran out of it, runs once more with that.

@@ -545,6 +545,7 @@ impl RunTable {
             executed_ms: 0,
             fetched: None,
             needs: None,
+            needs_vram: None,
             size: None,
             width: 0,
             acceptance_boot_id: String::new(),

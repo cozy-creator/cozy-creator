@@ -1630,7 +1630,11 @@ impl Engine {
         Ok(record.state == State::Starting)
     }
     pub(crate) fn wait_for_vram(&self, id: &str, needs: u64) -> io::Result<()> {
-        self.with_journal(|j| j.wait_for_vram(id, needs))?;
+        if let Some(((), waiters)) = self.run_table.mutate(&self.run_key(id), |live| live.record.wait_for_vram(needs))? {
+            waiters.fire();
+        } else {
+            self.with_journal(|j| j.wait_for_vram(id, needs))?;
+        }
         self.notify_activity();
         Ok(())
     }

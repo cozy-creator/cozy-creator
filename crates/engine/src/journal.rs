@@ -378,6 +378,17 @@ impl CallMemo {
 }
 
 impl Execution {
+    /// A worker refused it for want of GPU memory: it waits again, for a GPU that has `needs` bytes for it.
+    pub(crate) fn wait_for_vram(&mut self, needs: u64) -> io::Result<()> {
+        if !matches!(self.state, State::Starting | State::Running) || self.pending_completion.is_some() {
+            return Err(db_error("only an active attempt without an outcome waits again"));
+        }
+        (self.process, self.executor) = (None, None);
+        (self.running_revision, self.started_at_ms) = (0, 0);
+        self.needs_vram = Some(needs);
+        self.state = if self.cancel_actor.is_some() { State::Canceled } else { State::Queued };
+        Ok(())
+    }
     /// Its root run's acceptance order: GPU work queues by it.
     pub(crate) fn root_seq(&self) -> u64 {
         let root = if self.invocation.root.is_empty() { &self.id } else { &self.invocation.root };
@@ -4015,19 +4026,9 @@ impl Journal {
         })
     }
 
-    /// A worker refused it for want of GPU memory: it waits again, for a GPU that has `needs` bytes for it.
+    /// See [`Execution::wait_for_vram`].
     pub(crate) fn wait_for_vram(&mut self, id: &str, needs: u64) -> io::Result<Execution> {
-        self.update(id, |record| {
-            if !matches!(record.state, State::Starting | State::Running) || record.pending_completion.is_some() {
-                return Err(db_error("only an active attempt without an outcome waits again"));
-            }
-            record.process = None;
-            record.executor = None;
-            (record.running_revision, record.started_at_ms) = (0, 0);
-            record.needs_vram = Some(needs);
-            record.state = if record.cancel_actor.is_some() { State::Canceled } else { State::Queued };
-            Ok(true)
-        })
+        self.update(id, |record| record.wait_for_vram(needs).map(|()| true))
     }
 
     /// The GPUs root `id` took as its first call bound its lane (cl-1187): what its later calls and its time count.
