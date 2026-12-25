@@ -6064,9 +6064,10 @@ mod tests {
             let left = |database: PathBuf, flushed: u64, cut: bool| {
                 let log = PathBuf::from(format!("{}-wal", database.display()));
                 let mut written = fs::read(&log).unwrap();
-                assert!(written.len() as u64 >= flushed);
                 if cut {
-                    written.truncate(flushed as usize);
+                    // A log shorter than its last flush was emptied into its database since: nothing in it is sure.
+                    let sure = if written.len() as u64 >= flushed { flushed } else { 0 };
+                    written.truncate(sure as usize);
                 }
                 [(fs::read(&database).unwrap(), database), (written, log)]
             };
