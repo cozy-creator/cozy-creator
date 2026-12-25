@@ -12246,33 +12246,20 @@ impl LiveExecBackend {
             }
         }
 
+        // What the plan or the room pays for is there, or the step lacks memory and makes room. Going on without a buffer
+        // or a weight copy would pick other kernels, and a chat's words would depend on what else is on the card.
+        let scratch = |bytes: usize, what: &str| {
+            DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, bytes, compute_stream)
+                .map_err(|e| map_strassen_err(what, bytes as u64, e))
+        };
         if !keep_quant && target_quant_scratch > 0 {
-            if planned_quant_scratch > 0 {
-                let buf = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&driver),
-                    device,
-                    target_quant_scratch,
-                    compute_stream,
-                )
-                .map_err(|e| {
-                    map_strassen_err(
-                        "prepare_cuda_quant_scratch",
-                        target_quant_scratch as u64,
-                        e,
-                    )
-                })?;
-                state.quant_act_scratch = Some(buf);
-                self.stats.total_device_allocations =
-                    self.stats.total_device_allocations.saturating_add(1);
-            } else if let Ok(buf) = DeviceBuf::alloc_on_stream(
-                Arc::clone(&driver),
-                device,
-                target_quant_scratch,
-                compute_stream,
-            ) {
-                state.quant_act_scratch = Some(buf);
-                self.stats.total_device_allocations =
-                    self.stats.total_device_allocations.saturating_add(1);
+            match scratch(target_quant_scratch, "prepare_cuda_quant_scratch") {
+                // Where no steps are merged it only saves time, and no plan is given up for that.
+                Err(_) if decode_reserved == 0 && planned_quant_scratch == 0 => {}
+                buf => {
+                    state.quant_act_scratch = Some(buf?);
+                    self.stats.total_device_allocations = self.stats.total_device_allocations.saturating_add(1);
+                }
             }
         }
 
@@ -12297,15 +12284,8 @@ impl LiveExecBackend {
                 exec_layout_changed = true;
                 self.stats.captured_graph_count = 0;
                 state.fused_out_scratch = None;
-                if alloc_fused > 0
-                    && let Ok(buf) = DeviceBuf::alloc_on_stream(
-                        Arc::clone(&driver),
-                        device,
-                        alloc_fused,
-                        compute_stream,
-                    )
-                {
-                    state.fused_out_scratch = Some(buf);
+                if alloc_fused > 0 {
+                    state.fused_out_scratch = Some(scratch(alloc_fused, "prepare_cuda_fused_out_scratch")?);
                     self.stats.total_device_allocations =
                         self.stats.total_device_allocations.saturating_add(1);
                 }
@@ -12333,15 +12313,8 @@ impl LiveExecBackend {
                 exec_layout_changed = true;
                 self.stats.captured_graph_count = 0;
                 state.kv_meta_scratch = None;
-                if alloc_kv_meta > 0
-                    && let Ok(buf) = DeviceBuf::alloc_on_stream(
-                        Arc::clone(&driver),
-                        device,
-                        alloc_kv_meta,
-                        compute_stream,
-                    )
-                {
-                    state.kv_meta_scratch = Some(buf);
+                if alloc_kv_meta > 0 {
+                    state.kv_meta_scratch = Some(scratch(alloc_kv_meta, "prepare_cuda_kv_meta_scratch")?);
                     self.stats.total_device_allocations =
                         self.stats.total_device_allocations.saturating_add(1);
                 }
@@ -12399,15 +12372,9 @@ impl LiveExecBackend {
                 state.f32_decode_scratch = None;
                 if alloc_f32 > 0
                     && let Ok(total_usize) = usize::try_from(alloc_f32)
-                    && let Ok(buf) = DeviceBuf::alloc_on_stream(
-                        Arc::clone(&driver),
-                        device,
-                        total_usize,
-                        compute_stream,
-                    )
                 {
                     state.f32_decode_scratch = Some(F32DecodeScratch {
-                        buf,
+                        buf: scratch(total_usize, "prepare_cuda_f32_scratch")?,
                         res_bytes: alloc_res,
                         lin_bytes: alloc_lin,
                         attn_bytes: alloc_attn,
@@ -12534,6 +12501,11 @@ impl LiveExecBackend {
                 }
             }
         }
+        let weight_buf = |bytes: usize, what: &str| -> Result<Arc<DeviceBuf>, ExecError> {
+            DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, bytes, copy_stream)
+                .and_then(|buf| buf.record_stream(compute_stream).map(|()| Arc::new(buf)))
+                .map_err(|e| map_strassen_err(what, bytes as u64, e))
+        };
         let upload_t0 = Instant::now();
         let slab_pending = dma_ring.load(|dma_ring| {
             let mut out_entries = Vec::new();
@@ -12550,15 +12522,8 @@ impl LiveExecBackend {
                     detail: format!("slab size {total_data_u64} exceeds usize"),
                 })?;
                 let alloc_len = total_data.saturating_add(extra_tail).max(256);
-                let slab = Arc::new(
-                    DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
-                        .map_err(|e| {
-                            map_strassen_err("prepare_cuda_pinned_slab", alloc_len as u64, e)
-                        })?,
-                );
+                let slab = weight_buf(alloc_len, "prepare_cuda_pinned_slab")?;
                 stats.total_device_allocations = stats.total_device_allocations.saturating_add(1);
-                slab.record_stream(compute_stream)
-                    .map_err(|e| map_strassen_err("prepare_cuda_pinned_slab_stream", 0, e))?;
                 let mut off = 0usize;
                 let mut offsets = Vec::with_capacity(members.len());
                 for (key, expected_bytes) in members {
@@ -12624,21 +12589,9 @@ impl LiveExecBackend {
                             0
                         };
                         let alloc_len = data.len().saturating_add(extra_tail).max(256);
-                        let buf = Arc::new(
-                            DeviceBuf::alloc_on_stream(
-                                Arc::clone(&driver),
-                                device,
-                                alloc_len,
-                                copy_stream,
-                            )
-                            .map_err(|e| {
-                                map_strassen_err("prepare_cuda_pinned", alloc_len as u64, e)
-                            })?,
-                        );
+                        let buf = weight_buf(alloc_len, "prepare_cuda_pinned")?;
                         stats.total_device_allocations =
                             stats.total_device_allocations.saturating_add(1);
-                        buf.record_stream(compute_stream)
-                            .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
                         let mut bf16_norm = None;
                         let mut bf16_norm_zero_centered = false;
                         let mut f32_norm = None;
@@ -12656,18 +12609,8 @@ impl LiveExecBackend {
                                     data.try_exact_bf16_norm_bytes()
                             {
                                 let bf16_alloc = bf16_bytes.len().max(256);
-                                if bf16_alloc as u64 <= mirror_room
-                                    && let Ok(bf16_buf) = DeviceBuf::alloc_on_stream(
-                                        Arc::clone(&driver),
-                                        device,
-                                        bf16_alloc,
-                                        copy_stream,
-                                    )
-                                    .map(Arc::new)
-                                {
-                                    bf16_buf.record_stream(compute_stream).map_err(|e| {
-                                        map_strassen_err("prepare_cuda_norm_stream", 0, e)
-                                    })?;
+                                if bf16_alloc as u64 <= mirror_room {
+                                    let bf16_buf = weight_buf(bf16_alloc, "prepare_cuda_norm")?;
                                     let len = bf16_bytes.len();
                                     dma_ring.queue(
                                         &bf16_buf,
@@ -12698,18 +12641,8 @@ impl LiveExecBackend {
                                     f32_bytes.extend_from_slice(&v.to_le_bytes());
                                 }
                                 let f32_alloc = f32_bytes.len().max(256);
-                                if f32_alloc as u64 <= mirror_room
-                                    && let Ok(f32_buf) = DeviceBuf::alloc_on_stream(
-                                        Arc::clone(&driver),
-                                        device,
-                                        f32_alloc,
-                                        copy_stream,
-                                    )
-                                    .map(Arc::new)
-                                {
-                                    f32_buf.record_stream(compute_stream).map_err(|e| {
-                                        map_strassen_err("prepare_cuda_f32_norm_stream", 0, e)
-                                    })?;
+                                if f32_alloc as u64 <= mirror_room {
+                                    let f32_buf = weight_buf(f32_alloc, "prepare_cuda_f32_norm")?;
                                     let len = f32_bytes.len();
                                     dma_ring.queue(
                                         &f32_buf,
@@ -12739,18 +12672,8 @@ impl LiveExecBackend {
                                     f32_bytes.extend_from_slice(&v.to_le_bytes());
                                 }
                                 let f32_alloc = f32_bytes.len().max(256);
-                                if f32_alloc as u64 <= mirror_room
-                                    && let Ok(f32_buf) = DeviceBuf::alloc_on_stream(
-                                        Arc::clone(&driver),
-                                        device,
-                                        f32_alloc,
-                                        copy_stream,
-                                    )
-                                    .map(Arc::new)
-                                {
-                                    f32_buf.record_stream(compute_stream).map_err(|e| {
-                                        map_strassen_err("prepare_cuda_f32_conv_stream", 0, e)
-                                    })?;
+                                if f32_alloc as u64 <= mirror_room {
+                                    let f32_buf = weight_buf(f32_alloc, "prepare_cuda_f32_conv")?;
                                     let len = f32_bytes.len();
                                     dma_ring.queue(
                                         &f32_buf,
@@ -12803,18 +12726,8 @@ impl LiveExecBackend {
                                         a_log_bytes.extend_from_slice(&(-v).ln().to_le_bytes());
                                     }
                                     let a_alloc = a_log_bytes.len().max(256);
-                                    if a_alloc as u64 <= mirror_room
-                                        && let Ok(a_buf) = DeviceBuf::alloc_on_stream(
-                                            Arc::clone(&driver),
-                                            device,
-                                            a_alloc,
-                                            copy_stream,
-                                        )
-                                        .map(Arc::new)
-                                    {
-                                        a_buf.record_stream(compute_stream).map_err(|e| {
-                                            map_strassen_err("prepare_cuda_gdn_a_log_stream", 0, e)
-                                        })?;
+                                    if a_alloc as u64 <= mirror_room {
+                                        let a_buf = weight_buf(a_alloc, "prepare_cuda_gdn_a_log")?;
                                         let len = a_log_bytes.len();
                                         dma_ring.queue(
                                             &a_buf,
