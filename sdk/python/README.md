@@ -44,7 +44,7 @@ with client.models.flux_3_klein.image(
         },
     )
     if isinstance(verdict, dict) and verdict.get("passed"):
-        with client.models.upscale_models.upscale_image(
+        with client.models.seedvr2.upscale_image(
             {"image": draft, "resolution": "2160p"}
         ).artifact as final:
             final.download(dest="hero_shot.png")

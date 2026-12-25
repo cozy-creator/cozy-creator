@@ -97,7 +97,6 @@ ModelTarget: TypeAlias = Literal[
     "relayvsr/upscale",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
-    "upscale-models/upscale_image",
 ]
 
 BIREFNET_REMOVE_BACKGROUND: Final[Literal["birefnet/remove_background"]] = "birefnet/remove_background"
@@ -144,7 +143,6 @@ QWEN4_WRITE: Final[Literal["qwen4/write"]] = "qwen4/write"
 RELAYVSR_UPSCALE: Final[Literal["relayvsr/upscale"]] = "relayvsr/upscale"
 SEEDVR2_UPSCALE: Final[Literal["seedvr2/upscale"]] = "seedvr2/upscale"
 SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscale_image"
-UPSCALE_MODELS_UPSCALE_IMAGE: Final[Literal["upscale-models/upscale_image"]] = "upscale-models/upscale_image"
 
 ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     BIREFNET_REMOVE_BACKGROUND,
@@ -191,7 +189,6 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     RELAYVSR_UPSCALE,
     SEEDVR2_UPSCALE,
     SEEDVR2_UPSCALE_IMAGE,
-    UPSCALE_MODELS_UPSCALE_IMAGE,
 )
 
 MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
@@ -678,17 +675,6 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "image",
         "internal": False,
         "aliases": ("seedvr2-7b", "seed-vr2"),
-    },
-    UPSCALE_MODELS_UPSCALE_IMAGE: {
-        "target": UPSCALE_MODELS_UPSCALE_IMAGE,
-        "package": "upscale-models",
-        "function": "upscale_image",
-        "title": "Upscale Models",
-        "summary": "A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("upscale-dat2",),
     },
 }
 
@@ -1548,13 +1534,6 @@ class Seedvr2UpscaleImageRequest(TypedDict, total=False):
     color_correction: Literal["lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"]
     input_noise_scale: float
     latent_noise_scale: float
-
-
-class UpscaleModelsUpscaleImageRequest(TypedDict, total=False):
-    """Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it."""
-
-    image: MediaInput
-    resolution: Literal["1080p", "1440p", "2160p"]
 
 
 class BirefnetModels:
@@ -3107,46 +3086,6 @@ class Seedvr2Models:
         )
 
 
-class UpscaleModelsModels:
-    """Typed endpoint helpers for `_/upscale-models`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def upscale_image(
-        self,
-        request: UpscaleModelsUpscaleImageRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `upscale-models/upscale_image`."""
-        return self._client.run(
-            UPSCALE_MODELS_UPSCALE_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
 class CozyModels:
     """Typed endpoint helpers for every built-in Cozy model."""
 
@@ -3165,7 +3104,6 @@ class CozyModels:
         self.qwen4: Final[Qwen4Models] = Qwen4Models(client)
         self.relayvsr: Final[RelayvsrModels] = RelayvsrModels(client)
         self.seedvr2: Final[Seedvr2Models] = Seedvr2Models(client)
-        self.upscale_models: Final[UpscaleModelsModels] = UpscaleModelsModels(client)
 
 
 def create_models(client: CozyClient) -> CozyModels:
@@ -3325,8 +3263,5 @@ __all__: list[str] = [
     "Seedvr2Models",
     "Seedvr2UpscaleImageRequest",
     "Seedvr2UpscaleRequest",
-    "UPSCALE_MODELS_UPSCALE_IMAGE",
-    "UpscaleModelsModels",
-    "UpscaleModelsUpscaleImageRequest",
     "create_models",
 ]

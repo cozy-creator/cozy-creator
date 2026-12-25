@@ -62,8 +62,7 @@ use crate::author::sampler::{
 use crate::author::session::{AuthorSession, ReusableCachedOutputs, ReusableResultKey};
 use crate::author::text::{Encoded, EncodedHostOutput, TextEncode, TextEncoderRole, TokenKind};
 use crate::author::tile::{
-    Accum, Region, TilePlan, accumulate_nd_tile_f64, normalize_nd_tiles,
-    tile_inv_weight_sum_nd_f32, tile_window_nd_f32,
+    Region, TilePlan, tile_inv_weight_sum_nd_f32, tile_window_nd_f32,
 };
 use crate::exec::TapSink;
 use crate::exec::graph::{DType, Layout, OpGraph, OpKind, TensorDesc, ValId};
@@ -335,56 +334,6 @@ fn lineage_for_zeros(desc: &TensorDesc) -> [u8; 32] {
     }
     h.update(desc.dtype.as_str().as_bytes());
     h.update(&[desc.layout as u8]);
-    h.finish()
-}
-
-fn lineage_for_tile_map(
-    input_digest: [u8; 32],
-    plan: &TilePlan,
-    tile_digests: &[[u8; 32]],
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"strassen.lineage.tile_map/3:");
-    h.update(&input_digest);
-    h.update(&[plan.accum as u8]);
-    h.update(&(plan.tiles.len() as u64).to_le_bytes());
-    for t in &plan.tiles {
-        h.update(&[t.window as u8]);
-        match &t.ramp_edge {
-            None => h.update(&[0u8]),
-            Some(edges) => {
-                h.update(&[1u8]);
-                h.update(&(edges.len() as u64).to_le_bytes());
-                for &e in edges {
-                    h.update(&(e as u64).to_le_bytes());
-                }
-            }
-        }
-        for &v in &t.src.origin {
-            h.update(&(v as u64).to_le_bytes());
-        }
-        for &v in &t.src.extent {
-            h.update(&(v as u64).to_le_bytes());
-        }
-        for &v in &t.dst.origin {
-            h.update(&(v as u64).to_le_bytes());
-        }
-        for &v in &t.dst.extent {
-            h.update(&(v as u64).to_le_bytes());
-        }
-    }
-    h.update(&(tile_digests.len() as u64).to_le_bytes());
-    for d in tile_digests {
-        h.update(d);
-    }
-    h.finish()
-}
-
-fn mix_tile_map_accum(digest: [u8; 32], accum: Accum) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"strassen.lineage.tile_map_accum/1:");
-    h.update(&digest);
-    h.update(&[accum as u8]);
     h.finish()
 }
 
@@ -3383,13 +3332,10 @@ impl<'r> Request<'r> {
     }
 
     /// Execute a declared deterministic ND [`TilePlan`] over `x` with declared [`Window`] blending
-    /// and [`Accum::F32`] / [`Accum::F64`] accumulation (`API-REVISION.md` A12,
-    /// `review-5400-delta` A15).
+    /// (`API-REVISION.md` A12, `review-5400-delta` A15).
     ///
-    /// - `Accum::F32` runs 100% device-resident via `Ops` (`slice` + `expand` + `mul` + `add` +
-    ///   `write_slice`) for arbitrary 1D/2D/3D/ND spatial tiles with **0 B readback**!
-    /// - `Accum::F64` slices and executes tiles on device, then accumulates tile outputs in strict
-    ///   `f64` when requested (e.g. DAT2 `_tiles`).
+    /// - Runs 100% device-resident via `Ops` (`slice` + `expand` + `mul` + `add` + `write_slice`)
+    ///   for arbitrary 1D/2D/3D/ND spatial tiles with **0 B readback**.
     /// - Geometry is fixed per request and never altered silently by memory pressure.
     pub fn tile_map<F>(
         &mut self,
@@ -3426,252 +3372,157 @@ impl<'r> Request<'r> {
                 Ok(v)
             }
 
-            match plan.accum {
-                Accum::F32 => {
-                    // Execute tile 0 purely on device to infer output leading dims / dtype / layout.
-                    let tile0 = &plan.tiles[0];
-                    let tile0_out = block_on(self.compute(x, |ops, xv| {
-                        let tin = slice_nd_ops(ops, xv, in_leading_rank, &tile0.src)?;
-                        f(ops, tin)
-                    }))?;
-                    let t0_shape = tile0_out.shape().to_vec();
-                    if t0_shape.len() < spatial_rank
-                        || t0_shape[t0_shape.len() - spatial_rank..] != tile0.dst.extent[..]
-                    {
-                        return Err(AuthorError::InvalidShape {
-                            op: "Request::tile_map".into(),
-                            detail: format!(
-                                "tile[0] output shape {t0_shape:?} does not end with dst extent {:?}",
-                                tile0.dst.extent
-                            ),
-                        });
-                    }
-                    let out_leading_rank = t0_shape.len() - spatial_rank;
-                    let out_leading = t0_shape[..out_leading_rank].to_vec();
-                    let out_dtype = tile0_out.dtype();
-                    let out_layout = tile0_out.layout();
-                    let mut out_shape = out_leading.clone();
-                    out_shape.extend_from_slice(&out_spatial);
+            // Execute tile 0 purely on device to infer output leading dims / dtype / layout.
+            let tile0 = &plan.tiles[0];
+            let tile0_out = block_on(self.compute(x, |ops, xv| {
+                let tin = slice_nd_ops(ops, xv, in_leading_rank, &tile0.src)?;
+                f(ops, tin)
+            }))?;
+            let t0_shape = tile0_out.shape().to_vec();
+            if t0_shape.len() < spatial_rank
+                || t0_shape[t0_shape.len() - spatial_rank..] != tile0.dst.extent[..]
+            {
+                return Err(AuthorError::InvalidShape {
+                    op: "Request::tile_map".into(),
+                    detail: format!(
+                        "tile[0] output shape {t0_shape:?} does not end with dst extent {:?}",
+                        tile0.dst.extent
+                    ),
+                });
+            }
+            let out_leading_rank = t0_shape.len() - spatial_rank;
+            let out_leading = t0_shape[..out_leading_rank].to_vec();
+            let out_dtype = tile0_out.dtype();
+            let out_layout = tile0_out.layout();
+            let mut out_shape = out_leading.clone();
+            out_shape.extend_from_slice(&out_spatial);
 
-                    let mut acc = self.zeros(TensorDesc::new(
-                        out_shape.clone(),
-                        DType::F32,
-                        out_layout,
-                    ))?;
+            let mut acc = self.zeros(TensorDesc::new(
+                out_shape.clone(),
+                DType::F32,
+                out_layout,
+            ))?;
 
-                    // Accumulate tile 0 into device accumulator.
-                    let total_tiles = plan.tiles.len();
-                    let win0_f32 = tile_window_nd_f32(
-                        &tile0.dst,
-                        &out_spatial,
-                        tile0.window,
-                        tile0.ramp_edge.as_deref(),
-                    );
-                    let mut win0_shape = vec![1usize; out_leading_rank];
-                    win0_shape.extend_from_slice(&tile0.dst.extent);
-                    let win0_t = block_on(self.import(
-                        HostTensor::from_f32(&win0_f32, win0_shape)?.with_layout(out_layout),
-                    ))?;
-                    acc = block_on(self.compute(
-                        &(&acc, &tile0_out, &win0_t),
-                        |ops, (acc_v, to_v, w_v)| {
-                            let to_f32 = if out_dtype == DType::F32 {
-                                to_v
-                            } else {
-                                ops.cast(to_v, DType::F32)?
-                            };
-                            let w_exp = ops.expand(w_v, &t0_shape)?;
-                            let weighted = ops.mul(to_f32, w_exp)?;
-                            let cur_slice = slice_nd_ops(ops, acc_v, out_leading_rank, &tile0.dst)?;
-                            let updated = ops.add(cur_slice, weighted)?;
-                            let at: Vec<(usize, Index<'_>)> = tile0
-                                .dst
-                                .origin
-                                .iter()
-                                .enumerate()
-                                .map(|(a, &orig)| (out_leading_rank + a, Index::Const(orig)))
-                                .collect();
-                            ops.write_slice(acc_v, &at, updated)
-                        },
-                    ))?;
-                    drop(tile0_out);
-                    drop(win0_t);
-                    self.host.borrow_mut().reclaim_dropped_handles();
-                    self.host.borrow_mut().on_progress(1, total_tiles, "");
+            // Accumulate tile 0 into device accumulator.
+            let total_tiles = plan.tiles.len();
+            let win0_f32 = tile_window_nd_f32(
+                &tile0.dst,
+                &out_spatial,
+                tile0.window,
+            );
+            let mut win0_shape = vec![1usize; out_leading_rank];
+            win0_shape.extend_from_slice(&tile0.dst.extent);
+            let win0_t = block_on(self.import(
+                HostTensor::from_f32(&win0_f32, win0_shape)?.with_layout(out_layout),
+            ))?;
+            acc = block_on(self.compute(
+                &(&acc, &tile0_out, &win0_t),
+                |ops, (acc_v, to_v, w_v)| {
+                    let to_f32 = if out_dtype == DType::F32 {
+                        to_v
+                    } else {
+                        ops.cast(to_v, DType::F32)?
+                    };
+                    let w_exp = ops.expand(w_v, &t0_shape)?;
+                    let weighted = ops.mul(to_f32, w_exp)?;
+                    let cur_slice = slice_nd_ops(ops, acc_v, out_leading_rank, &tile0.dst)?;
+                    let updated = ops.add(cur_slice, weighted)?;
+                    let at: Vec<(usize, Index<'_>)> = tile0
+                        .dst
+                        .origin
+                        .iter()
+                        .enumerate()
+                        .map(|(a, &orig)| (out_leading_rank + a, Index::Const(orig)))
+                        .collect();
+                    ops.write_slice(acc_v, &at, updated)
+                },
+            ))?;
+            drop(tile0_out);
+            drop(win0_t);
+            self.host.borrow_mut().reclaim_dropped_handles();
+            self.host.borrow_mut().on_progress(1, total_tiles, "");
 
-                    // Stream remaining tiles purely on device: slice -> f -> window -> accumulate.
-                    for (idx, tile) in plan.tiles.iter().enumerate().skip(1) {
-                        self.check_cancelled()?;
-                        let win_f32 = tile_window_nd_f32(
-                            &tile.dst,
-                            &out_spatial,
-                            tile.window,
-                            tile.ramp_edge.as_deref(),
-                        );
-                        let mut win_shape = vec![1usize; out_leading_rank];
-                        win_shape.extend_from_slice(&tile.dst.extent);
-                        let win_t = block_on(self.import(
-                            HostTensor::from_f32(&win_f32, win_shape)?.with_layout(out_layout),
-                        ))?;
-                        acc = block_on(self.compute(
-                            &(x, &acc, &win_t),
-                            |ops, (xv, acc_v, w_v)| {
-                                let tin = slice_nd_ops(ops, xv, in_leading_rank, &tile.src)?;
-                                let to_v = f(ops, tin)?;
-                                let to_desc = ops.desc(to_v)?;
-                                if to_desc.shape.len() != out_leading_rank + spatial_rank
-                                    || to_desc.shape[..out_leading_rank] != out_leading[..]
-                                    || to_desc.shape[out_leading_rank..] != tile.dst.extent[..]
-                                {
-                                    return Err(AuthorError::InvalidShape {
-                                        op: "Request::tile_map".into(),
-                                        detail: format!(
-                                            "tile[{idx}] output shape {:?} does not match expected leading {:?} and dst extent {:?}",
-                                            to_desc.shape, out_leading, tile.dst.extent
-                                        ),
-                                    });
-                                }
-                                if to_desc.dtype != out_dtype {
-                                    return Err(AuthorError::InvalidOp {
-                                        op: "Request::tile_map".into(),
-                                        detail: format!(
-                                            "tile[{idx}] output dtype {} != tile[0] dtype {out_dtype}",
-                                            to_desc.dtype
-                                        ),
-                                    });
-                                }
-                                let to_f32 = if out_dtype == DType::F32 {
-                                    to_v
-                                } else {
-                                    ops.cast(to_v, DType::F32)?
-                                };
-                                let w_exp = ops.expand(w_v, &to_desc.shape)?;
-                                let weighted = ops.mul(to_f32, w_exp)?;
-                                let cur_slice =
-                                    slice_nd_ops(ops, acc_v, out_leading_rank, &tile.dst)?;
-                                let updated = ops.add(cur_slice, weighted)?;
-                                let at: Vec<(usize, Index<'_>)> = tile
-                                    .dst
-                                    .origin
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(a, &orig)| (out_leading_rank + a, Index::Const(orig)))
-                                    .collect();
-                                ops.write_slice(acc_v, &at, updated)
-                            },
-                        ))?;
-                        drop(win_t);
-                        self.host.borrow_mut().reclaim_dropped_handles();
-                        self.host.borrow_mut().on_progress(idx + 1, total_tiles, "");
-                    }
-
-                    // Normalize accumulated device tensor by inverse weight sum (0 B readback).
-                    let inv_f32 = tile_inv_weight_sum_nd_f32(&plan.tiles, &out_spatial);
-                    let mut inv_shape = vec![1usize; out_leading_rank];
-                    inv_shape.extend_from_slice(&out_spatial);
-                    let inv_t = block_on(self.import(
-                        HostTensor::from_f32(&inv_f32, inv_shape)?.with_layout(out_layout),
-                    ))?;
-                    let mut final_t = block_on(self.compute(&(&acc, &inv_t), |ops, (acc_v, iv)| {
-                        let inv_exp = ops.expand(iv, &out_shape)?;
-                        let norm = ops.mul(acc_v, inv_exp)?;
-                        if out_dtype == DType::F32 {
-                            Ok(norm)
-                        } else {
-                            ops.cast(norm, out_dtype)
-                        }
-                    }))?;
-                    final_t.lineage_digest = final_t
-                        .lineage_digest
-                        .map(|d| mix_tile_map_accum(d, plan.accum));
-                    Ok(final_t)
-                }
-                Accum::F64 => {
-                    let out_vol: usize = out_spatial.iter().product();
-                    let mut out_leading: Option<Vec<usize>> = None;
-                    let mut out_dtype = x.dtype();
-                    let mut out_layout = x.layout();
-                    let mut acc: Vec<f64> = Vec::new();
-                    let mut weight_sum = vec![0.0_f64; out_vol];
-                    let mut tile_digests: Option<Vec<[u8; 32]>> =
-                        Some(Vec::with_capacity(plan.tiles.len()));
-
-                    let total_tiles = plan.tiles.len();
-                    for (idx, tile) in plan.tiles.iter().enumerate() {
-                        self.check_cancelled()?;
-                        let tile_out = block_on(self.compute(x, |ops, xv| {
-                            let tin = slice_nd_ops(ops, xv, in_leading_rank, &tile.src)?;
-                            f(ops, tin)
-                        }))?;
-                        match (tile_out.lineage_digest(), tile_digests.as_mut()) {
-                            (Some(d), Some(vec)) => vec.push(d),
-                            (None, _) => tile_digests = None,
-                            (_, None) => {}
-                        }
-                        let tile_out_host = block_on(self.readback(&tile_out))?;
-                        drop(tile_out);
-                        self.host.borrow_mut().reclaim_dropped_handles();
-                        let t_shape = tile_out_host.shape();
-                        if t_shape.len() < spatial_rank
-                            || t_shape[t_shape.len() - spatial_rank..] != tile.dst.extent[..]
+            // Stream remaining tiles purely on device: slice -> f -> window -> accumulate.
+            for (idx, tile) in plan.tiles.iter().enumerate().skip(1) {
+                self.check_cancelled()?;
+                let win_f32 = tile_window_nd_f32(
+                    &tile.dst,
+                    &out_spatial,
+                    tile.window,
+                );
+                let mut win_shape = vec![1usize; out_leading_rank];
+                win_shape.extend_from_slice(&tile.dst.extent);
+                let win_t = block_on(self.import(
+                    HostTensor::from_f32(&win_f32, win_shape)?.with_layout(out_layout),
+                ))?;
+                acc = block_on(self.compute(
+                    &(x, &acc, &win_t),
+                    |ops, (xv, acc_v, w_v)| {
+                        let tin = slice_nd_ops(ops, xv, in_leading_rank, &tile.src)?;
+                        let to_v = f(ops, tin)?;
+                        let to_desc = ops.desc(to_v)?;
+                        if to_desc.shape.len() != out_leading_rank + spatial_rank
+                            || to_desc.shape[..out_leading_rank] != out_leading[..]
+                            || to_desc.shape[out_leading_rank..] != tile.dst.extent[..]
                         {
                             return Err(AuthorError::InvalidShape {
                                 op: "Request::tile_map".into(),
                                 detail: format!(
-                                    "tile[{idx}] output shape {t_shape:?} does not end with dst extent {:?}",
-                                    tile.dst.extent
+                                    "tile[{idx}] output shape {:?} does not match expected leading {:?} and dst extent {:?}",
+                                    to_desc.shape, out_leading, tile.dst.extent
                                 ),
                             });
                         }
-                        let leading = &t_shape[..t_shape.len() - spatial_rank];
-                        let leading_elems: usize = leading.iter().product();
-                        match &out_leading {
-                            None => {
-                                out_leading = Some(leading.to_vec());
-                                out_dtype = tile_out_host.dtype();
-                                out_layout = tile_out_host.layout();
-                                acc.resize(leading_elems * out_vol, 0.0_f64);
-                            }
-                            Some(prev) if prev.as_slice() != leading => {
-                                return Err(AuthorError::InvalidShape {
-                                    op: "Request::tile_map".into(),
-                                    detail: format!(
-                                        "tile[{idx}] output leading shape {leading:?} != earlier {prev:?}"
-                                    ),
-                                });
-                            }
-                            Some(_) => {}
+                        if to_desc.dtype != out_dtype {
+                            return Err(AuthorError::InvalidOp {
+                                op: "Request::tile_map".into(),
+                                detail: format!(
+                                    "tile[{idx}] output dtype {} != tile[0] dtype {out_dtype}",
+                                    to_desc.dtype
+                                ),
+                            });
                         }
-                        let tile_vals = tile_out_host.to_f32()?;
-                        accumulate_nd_tile_f64(
-                            &mut acc,
-                            &mut weight_sum,
-                            &tile_vals,
-                            leading_elems,
-                            &out_spatial,
-                            &tile.dst,
-                            tile.window,
-                            tile.ramp_edge.as_deref(),
-                        );
-                        self.host.borrow_mut().on_progress(idx + 1, total_tiles, "");
-                    }
-
-                    let leading = out_leading.unwrap_or_default();
-                    let leading_elems: usize = leading.iter().product();
-                    let final_f32 = normalize_nd_tiles(&acc, &weight_sum, leading_elems, out_vol);
-                    let mut final_shape = leading;
-                    final_shape.extend_from_slice(&out_spatial);
-                    let final_host =
-                        HostTensor::from_f32_as(&final_f32, final_shape, out_dtype)?
-                            .with_layout(out_layout);
-                    let rec = self.host.borrow_mut().import_host_tensor(final_host)?;
-                    let out_lin = x
-                        .lineage_digest()
-                        .zip(tile_digests)
-                        .map(|(d, tds)| lineage_for_tile_map(d, plan, &tds));
-                    Ok(self.wrap_tensor(rec, out_lin))
-                }
+                        let to_f32 = if out_dtype == DType::F32 {
+                            to_v
+                        } else {
+                            ops.cast(to_v, DType::F32)?
+                        };
+                        let w_exp = ops.expand(w_v, &to_desc.shape)?;
+                        let weighted = ops.mul(to_f32, w_exp)?;
+                        let cur_slice =
+                            slice_nd_ops(ops, acc_v, out_leading_rank, &tile.dst)?;
+                        let updated = ops.add(cur_slice, weighted)?;
+                        let at: Vec<(usize, Index<'_>)> = tile
+                            .dst
+                            .origin
+                            .iter()
+                            .enumerate()
+                            .map(|(a, &orig)| (out_leading_rank + a, Index::Const(orig)))
+                            .collect();
+                        ops.write_slice(acc_v, &at, updated)
+                    },
+                ))?;
+                drop(win_t);
+                self.host.borrow_mut().reclaim_dropped_handles();
+                self.host.borrow_mut().on_progress(idx + 1, total_tiles, "");
             }
+
+            // Normalize accumulated device tensor by inverse weight sum (0 B readback).
+            let inv_f32 = tile_inv_weight_sum_nd_f32(&plan.tiles, &out_spatial);
+            let mut inv_shape = vec![1usize; out_leading_rank];
+            inv_shape.extend_from_slice(&out_spatial);
+            let inv_t = block_on(self.import(
+                HostTensor::from_f32(&inv_f32, inv_shape)?.with_layout(out_layout),
+            ))?;
+            block_on(self.compute(&(&acc, &inv_t), |ops, (acc_v, iv)| {
+                let inv_exp = ops.expand(iv, &out_shape)?;
+                let norm = ops.mul(acc_v, inv_exp)?;
+                if out_dtype == DType::F32 {
+                    Ok(norm)
+                } else {
+                    ops.cast(norm, out_dtype)
+                }
+            }))
         })();
         Pending::ready(res)
     }

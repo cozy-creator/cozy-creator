@@ -247,7 +247,7 @@ pub use crate::author::text::{
     TextMeta, TokenKind,
 };
 pub use crate::author::tile::{
-    Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window, plan_tile_axis,
+    Blend, Region, Tile, TilePlan, TilePolicy, Window,
 };
 pub use crate::exec::graph::{
     DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq, Router, RouterScore,

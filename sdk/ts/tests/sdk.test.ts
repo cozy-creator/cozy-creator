@@ -236,11 +236,11 @@ test("CozyClient joinAll, memo, askJson, typed models, RAII release, and unified
   const asked = await client.run("qwen3.5/ask", { input: { prompt: "Grade it" } });
   assert.equal(asked.streamedText, ASKED);
 
-  // 5. Typed upscale_models consumes ScopedArtifact and disposes cleanly
-  assert.equal(MODEL_TARGETS.upscale_models.upscale_image, "upscale-models/upscale_image");
+  // 5. Typed seedvr2 consumes ScopedArtifact and disposes cleanly
+  assert.equal(MODEL_TARGETS.seedvr2.upscale_image, "seedvr2/upscale_image");
   {
     await using upscaled = (
-      await client.models.upscale_models.upscale_image({
+      await client.models.seedvr2.upscale_image({
         image: runs[0].artifact,
         resolution: "2160p",
       })

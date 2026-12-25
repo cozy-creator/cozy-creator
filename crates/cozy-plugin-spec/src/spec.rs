@@ -200,7 +200,7 @@ impl EntrypointCapabilities {
         backends: BACKENDS_CUDA,
     };
 
-    /// Default capabilities for non-VMM utility/vision models (`birefnet`, `upscale-dat2`,
+    /// Default capabilities for non-VMM utility/vision models (`birefnet`,
     /// `face-identity`) that drop cleanly to `Cold` on demotion instead of staging host-RAM snapshots.
     pub const UTILITY: Self = Self {
         supports_host_ram_demotion: false,

@@ -6495,8 +6495,6 @@ pub(crate) mod tests {
             "minimax-h3/generate",
             "orbit",
             "birefnet",
-            "upscale-models",
-            "upscale-dat2",
         ] {
             assert!(
                 official_pe_for_model(m).is_none(),
