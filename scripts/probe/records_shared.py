@@ -125,18 +125,19 @@ def records(p): return (p.view() if p.enc else p.dir) / ".vault-machine/objects.
 def up(p):
     p.h.start()
     if p.enc: o = p.unlock(); say("unlock:", o.code, o.err[-200:].strip())
+TAIL = []  # From each run's last word to its end.
 def ask(p, tag, bound, release=None, after=20):
     """One short answer: when its first word came, what its reader was told before, and how it ended. `release`d `after` s."""
-    t = time.time(); q = p.h.popen("run", TOOL, "prompt=SAY 20 5", "--json", cwd=p.dir); late = threading.Timer(bound, q.kill); late.start(); first, end, told, rid, let = None, None, [], None, []
+    t = time.time(); q = p.h.popen("run", TOOL, "prompt=SAY 20 5", "--json", cwd=p.dir); late = threading.Timer(bound, q.kill); late.start(); first, end, told, rid, let, last = None, None, [], None, [], None
     if release: threading.Timer(after, lambda: (let.append(time.time() - t), drop(release))).start()
     for l in q.stdout:
         v = json.loads(l); r = v.get("run")
         if isinstance(r, dict): rid = rid or r["id"]; end = r if r.get("status") in ("completed", "failed", "canceled") else end
-        if str(v.get("type")).endswith("output_text.delta"): first = first or time.time() - t
+        if str(v.get("type")).endswith("output_text.delta"): last = time.time() - t; first = first or last
         elif first is None:
             m = v.get("reason") or v.get("message") or (isinstance(v.get("log"), dict) and v["log"].get("text")) or (isinstance(r, dict) and r.get("waiting"))
             if m and (not told or told[-1][1] != m): told.append((round(time.time() - t, 1), m))
-    q.wait(); late.cancel(); say(f"{tag}: first word after {first and round(first * 1e3)} ms, let go at {let}, {(end or {}).get('status')} {(end or {}).get('reason')}, over at {time.time() - t:.1f} s"); [say("   told", *x) for x in told[:14]]; err = q.stderr.read().strip(); err and say("   stderr", err[-400:]); return first, end, told, let
+    q.wait(); late.cancel(); say(f"{tag}: first word after {first and round(first * 1e3)} ms, let go at {let}, {(end or {}).get('status')} {(end or {}).get('reason')}, over at {time.time() - t:.1f} s, {round(time.time() - t - last, 2) if last else None} s after its last word"); TAIL.append(round(time.time() - t - last, 2) if last else None); [say("   told", *x) for x in told[:14]]; err = q.stderr.read().strip(); err and say("   stderr", err[-400:]); return first, end, told, let
 def health(h, since):
     for f in h.dir.rglob("health.log*"):
         for l in open(f, errors="replace"):
@@ -212,9 +213,19 @@ while time.time() < go:
     n += 1; time.sleep(1); c.execute("ROLLBACK"); time.sleep(0.3)
 print(n)
 """
-q = subprocess.Popen([sys.executable, "-c", GREEDY, str(f), "60"], stdout=subprocess.PIPE, text=True); did = []
+q = subprocess.Popen([sys.executable, "-c", GREEDY, str(f), "60"], stdout=subprocess.PIPE, text=True); did = []; TAIL.clear()
 while q.poll() is None: a = ask(p, "beside one that writes whenever it can", 60); did.append((a[1] or {}).get("status"))
+say(f"{kind}, from the last word to the end beside it, s:", TAIL); check(f"{kind}, a program that writes whenever it can: each run ends within 2 s of its last word", all(x is not None and x < 2 for x in TAIL), TAIL)
 n = int(q.stdout.read()); check(f"{kind}, a program that writes whenever it can: every run completes, and it gets in too", n > 3 and len(did) > 3 and set(did) == {"completed"}, (n, did)); health(h, since)
+# Stopped just after its last word, beside the same program: the run ends at once, one way or the other, and the next one goes on.
+q = subprocess.Popen([sys.executable, "-c", GREEDY, str(f), "45"], stdout=subprocess.PIPE, text=True)
+for i in range(6):
+    r = h.popen("run", TOOL, "prompt=SAY 20 5", "--json", cwd=p.dir); rid, words = None, 0
+    for l in r.stdout:
+        v = json.loads(l); rid = rid or (v.get("run") or {}).get("id"); words += str(v.get("type")).endswith("output_text.delta")
+        if words >= 20: break
+    t = time.time(); o = p.cozy("run", "cancel", rid, "--json"); was = ended(p, rid); r.kill(); r.wait(); say(f"  stopped {i} just after its last word: cancel {o.code} in {o.ms:.0f} ms, then {was}"); check(f"{kind}, stopped just after its last word beside a writer, {i}: it ends within 3 s", was[2] is not None and was[2] < 3, (o, was))
+a = ask(p, "after those stops", 60); check(f"{kind}, after those stops the next run completes", (a[1] or {}).get("status") == "completed", a[1]); q.kill(); q.wait(); health(h, since)
 # Another program checks, repairs and empties the log of the records of an open project without a run.
 c = sqlite3.connect(f, isolation_level=None, timeout=5); did = [c.execute(x).fetchall() for x in ("PRAGMA integrity_check", "REINDEX", "VACUUM", "PRAGMA wal_checkpoint(TRUNCATE)")]; c.close(); a = ask(p, "after another program's repair", 60)
 check(f"{kind}, open and without a run: another program checks, repairs and packs the file, and the next run completes", did[0] == [("ok",)] and (a[1] or {}).get("status") == "completed", (did, a[1]))
@@ -223,7 +234,8 @@ for how in ("read", "write"):
     rid = sent(p, f"prompt=SAY {N2} {MS}"); time.sleep(4); q, said = hold(f, "read") if how == "read" else (None, None); h.kill()
     if how == "write": q, said = hold(f, "write"); say("after the kill:", said)
     up(p); beside = ask(q2, f"beside, after a kill, a {how} held", 60); check(f"{kind}, killed, a {how} held: another project's run goes on", (beside[1] or {}).get("status") == "completed" and beside[0] < 5, beside[:2])
-    if how == "write": time.sleep(8); drop(q)
+    if how == "write":
+        a = ask(p, "a new run after a kill, the file still held", 90, q, 10); check(f"{kind}, killed, a write still held: a new run waits, and completes after", (a[1] or {}).get("status") == "completed" and a[0] and a[3] and a[0] - a[3][0] < 12, a); check(f"{kind}, killed, a write still held: its reader is told which file", bool(told_of(a)), a[2]); drop(q)
     was = ended(p, rid, 90); say(f"{kind}, killed, a {how} held: the run", was); check(f"{kind}, killed, a {how} held: the interrupted run ends", was[2] is not None, was)
     if how == "read": drop(q)
     a = ask(p, f"after the kill, a {how}", 60); check(f"{kind}, killed, a {how} held: the next run completes", (a[1] or {}).get("status") == "completed", a[1]); free(p, f"killed, a {how} held"); health(h, since)
