@@ -3,13 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 
 use cozy_model_catalog::models::seedvr2::{SPEC as SEEDVR2_SPEC, UpscaleImageInput, UpscaleInput};
 use serde_json::{Value, json};
 use strassen::DenoiseGeometry;
 use strassen::adapter::ModelWorkload;
-use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen_media::aspect::{
     CanvasOrientation, ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio, picture_size,
@@ -24,14 +22,11 @@ use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::{
     BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
     ModelError, Result as ModelResult, SlotMountKind, TypedEntrypointPackage, TypedPrepareCtx,
-    WarmSessionKeySpec, WeightSlots, align_checkpoint_tensors_on_store, decode_staged_video_rgb8,
-    emit_mp4_video, resolve_work_dir,
+    WeightSlots, decode_staged_video_rgb8, emit_mp4_video, resolve_work_dir, slot_config_extractor,
 };
 use tensorfs::format::{
     COZY_ARCH_SEEDVR2_CONDITIONING, COZY_ARCH_SEEDVR2_DIT, COZY_ARCH_SEEDVR2_VAE,
-    Dtype as CozyDtype, V2_REQUIRED_ERROR,
 };
-use tensorfs::store::Checkpoint;
 
 use crate::config::{
     CONDITIONING_COMPONENT_NAME, DIT_COMPONENT_NAME, SeedVr2Config, SeedVr2DitConfig,
@@ -79,7 +74,10 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
             op: "seedvr2::upscale".into(),
             detail: "missing PreparedUpscaleVideo prepared state".into(),
         })?;
-    let cfg: SeedVr2Config = req.config(DIT_COMPONENT_NAME)?;
+    let cfg = SeedVr2Config {
+        dit: req.config(DIT_COMPONENT_NAME)?,
+        vae: req.config(VAE_COMPONENT_NAME)?,
+    };
     cfg.validate().map_err(AuthorError::Strassen)?;
 
     req.stage("decoding video");
@@ -178,7 +176,10 @@ async fn upscale_image(req: &mut Request<'_>, _input: UpscaleImageInput) -> Auth
             op: "seedvr2::upscale_image".into(),
             detail: "missing PreparedUpscaleImage prepared state".into(),
         })?;
-    let cfg: SeedVr2Config = req.config(DIT_COMPONENT_NAME)?;
+    let cfg = SeedVr2Config {
+        dit: req.config(DIT_COMPONENT_NAME)?,
+        vae: req.config(VAE_COMPONENT_NAME)?,
+    };
     cfg.validate().map_err(AuthorError::Strassen)?;
 
     req.stage("reading picture");
@@ -242,146 +243,8 @@ async fn upscale_image(req: &mut Request<'_>, _input: UpscaleImageInput) -> Auth
 }
 
 // ============================================================================
-// Pure-Rust Weight Mounting, Synthetic Weights & Declarative Package
+// Pure-Rust Typed Preparation & Declarative `TypedEntrypointPackage`
 // ============================================================================
-
-fn find_v2_component_by_arch(
-    primary: &Arc<Checkpoint>,
-    preferred_slot: Option<&Arc<Checkpoint>>,
-    all: &[Arc<Checkpoint>],
-    preferred_name: &str,
-    expected_arch: &str,
-) -> ModelResult<Option<(Arc<Checkpoint>, String)>> {
-    let check = |ck: &Arc<Checkpoint>| -> ModelResult<Option<String>> {
-        if !ck.header().is_v2() {
-            return Err(ModelError::Weights(V2_REQUIRED_ERROR.into()));
-        }
-        if let Some(c) = ck.header().component(preferred_name)
-            && ck.header().component_arch(&c.name) == Some(expected_arch)
-        {
-            return Ok(Some(c.name.clone()));
-        }
-        Ok(ck
-            .header()
-            .components()
-            .iter()
-            .find(|c| ck.header().component_arch(&c.name) == Some(expected_arch))
-            .map(|c| c.name.clone()))
-    };
-    if let Some(ck) = preferred_slot
-        && let Some(n) = check(ck)?
-    {
-        return Ok(Some((Arc::clone(ck), n)));
-    }
-    if let Some(n) = check(primary)? {
-        return Ok(Some((Arc::clone(primary), n)));
-    }
-    for ck in all {
-        if let Some(n) = check(ck)? {
-            return Ok(Some((Arc::clone(ck), n)));
-        }
-    }
-    Ok(None)
-}
-
-/// Mount `dit` (`F16`/`F32` -> `BF16`, preserving `int8.convrot` quantized weights untouched),
-/// `vae` (native `F16`, aligning any `F32`/`BF16` to `F16`), and `conditioning` (`BF16`) onto
-/// `store`.
-pub fn mount_seedvr2_checkpoints(
-    store: &CheckpointWeightStore,
-    slots: &WeightSlots,
-    slot_configs: &mut BTreeMap<String, Value>,
-) -> ModelResult<()> {
-    let primary = slots
-        .checkpoint("model")
-        .or_else(|| slots.checkpoint("dit"))
-        .or_else(|| slots.checkpoint("primary"))
-        .ok_or_else(|| ModelError::Weights("seedvr2 requires a bound `model` checkpoint".into()))?;
-    let all = slots.all_checkpoints();
-
-    let (dit_ck, dit_name) = find_v2_component_by_arch(
-        primary,
-        slots.checkpoint(DIT_COMPONENT_NAME),
-        &all,
-        DIT_COMPONENT_NAME,
-        COZY_ARCH_SEEDVR2_DIT,
-    )?
-    .ok_or_else(|| {
-        ModelError::Weights(format!(
-            "seedvr2 checkpoint missing `{COZY_ARCH_SEEDVR2_DIT}` component"
-        ))
-    })?;
-    let (vae_ck, vae_name) = find_v2_component_by_arch(
-        primary,
-        slots.checkpoint(VAE_COMPONENT_NAME),
-        &all,
-        VAE_COMPONENT_NAME,
-        COZY_ARCH_SEEDVR2_VAE,
-    )?
-    .ok_or_else(|| {
-        ModelError::Weights(format!(
-            "seedvr2 checkpoint missing `{COZY_ARCH_SEEDVR2_VAE}` component"
-        ))
-    })?;
-    let (cond_ck, cond_name) = find_v2_component_by_arch(
-        primary,
-        slots.checkpoint(CONDITIONING_COMPONENT_NAME),
-        &all,
-        CONDITIONING_COMPONENT_NAME,
-        COZY_ARCH_SEEDVR2_CONDITIONING,
-    )?
-    .ok_or_else(|| {
-        ModelError::Weights(format!(
-            "seedvr2 checkpoint missing `{COZY_ARCH_SEEDVR2_CONDITIONING}` component"
-        ))
-    })?;
-
-    let dit_comp = dit_ck
-        .component(&dit_name)
-        .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let vae_comp = vae_ck
-        .component(&vae_name)
-        .map_err(|e| ModelError::Weights(e.to_string()))?;
-
-    let dit_cfg = SeedVr2DitConfig::from_config(dit_comp)?;
-    let vae_cfg = SeedVr2VaeConfig::from_config(vae_comp)?;
-    let cfg = SeedVr2Config {
-        dit: dit_cfg,
-        vae: vae_cfg,
-    };
-    cfg.validate()?;
-
-    store
-        .mount_checkpoint(DIT_COMPONENT_NAME, Arc::clone(&dit_ck), &dit_name)
-        .map_err(|e| ModelError::Weights(format!("mount seedvr2 dit: {e}")))?;
-    align_checkpoint_tensors_on_store(store, DIT_COMPONENT_NAME, &dit_ck, &dit_name, |meta| {
-        matches!(meta.dtype, CozyDtype::F32 | CozyDtype::F16).then_some(CozyDtype::BF16)
-    })?;
-
-    store
-        .mount_checkpoint(VAE_COMPONENT_NAME, Arc::clone(&vae_ck), &vae_name)
-        .map_err(|e| ModelError::Weights(format!("mount seedvr2 vae: {e}")))?;
-    align_checkpoint_tensors_on_store(store, VAE_COMPONENT_NAME, &vae_ck, &vae_name, |meta| {
-        matches!(meta.dtype, CozyDtype::F32 | CozyDtype::BF16).then_some(CozyDtype::F16)
-    })?;
-
-    store
-        .mount_checkpoint(CONDITIONING_COMPONENT_NAME, Arc::clone(&cond_ck), &cond_name)
-        .map_err(|e| ModelError::Weights(format!("mount seedvr2 conditioning: {e}")))?;
-    align_checkpoint_tensors_on_store(
-        store,
-        CONDITIONING_COMPONENT_NAME,
-        &cond_ck,
-        &cond_name,
-        |meta| matches!(meta.dtype, CozyDtype::F32 | CozyDtype::F16).then_some(CozyDtype::BF16),
-    )?;
-
-    let cfg_json = serde_json::to_value(&cfg)
-        .map_err(|e| ModelError::Weights(format!("serialize SeedVr2Config: {e}")))?;
-    slot_configs.insert(DIT_COMPONENT_NAME.to_owned(), cfg_json.clone());
-    slot_configs.insert(VAE_COMPONENT_NAME.to_owned(), cfg_json);
-    Ok(())
-}
 
 fn prepare_upscale_video(
     input: &UpscaleInput,
@@ -509,67 +372,65 @@ fn prepare_upscale_image(
     Ok(hints)
 }
 
-fn seedvr2_mount_plan(weights: &WeightSlots) -> ModelResult<EntrypointMountPlan> {
-    let primary = weights
-        .checkpoint("model")
-        .or_else(|| weights.checkpoint("dit"))
-        .or_else(|| weights.checkpoint("primary"))
-        .ok_or_else(|| ModelError::Weights("seedvr2 requires a bound `model` checkpoint".into()))?;
-    let all = weights.all_checkpoints();
-    let dit_sha = find_v2_component_by_arch(
-        primary,
-        weights.checkpoint(DIT_COMPONENT_NAME),
-        &all,
-        DIT_COMPONENT_NAME,
-        COZY_ARCH_SEEDVR2_DIT,
-    )?
-    .map(|(ck, _)| ck.id().sha256.clone())
-    .unwrap_or_else(|| primary.id().sha256.clone());
-    let mut warm_key = WarmSessionKeySpec::new().with_primary_sha(dit_sha);
-    if let Some((vae_ck, vae_name)) = find_v2_component_by_arch(
-        primary,
-        weights.checkpoint(VAE_COMPONENT_NAME),
-        &all,
-        VAE_COMPONENT_NAME,
-        COZY_ARCH_SEEDVR2_VAE,
-    )? {
-        warm_key = warm_key.with_vae_tag(format!("{}:{vae_name}", vae_ck.id().sha256));
-    }
-    if let Some((cond_ck, cond_name)) = find_v2_component_by_arch(
-        primary,
-        weights.checkpoint(CONDITIONING_COMPONENT_NAME),
-        &all,
-        CONDITIONING_COMPONENT_NAME,
-        COZY_ARCH_SEEDVR2_CONDITIONING,
-    )? {
-        warm_key = warm_key.with_flag(
-            CONDITIONING_COMPONENT_NAME,
-            format!("{}:{cond_name}", cond_ck.id().sha256),
-        );
-    }
-
-    Ok(EntrypointMountPlan {
+fn seedvr2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
+    EntrypointMountPlan {
         default_slot: DIT_COMPONENT_NAME.into(),
-        slots: vec![EntrypointSlotMount {
-            slot_name: DIT_COMPONENT_NAME.into(),
-            weight_slot: "model".into(),
-            fallback_weight_slots: vec!["primary".into(), "dit".into()],
-            required: true,
-            kind: SlotMountKind::Custom {
-                mount: Arc::new(|_engine, store, slots, slot_configs, _resources| {
-                    mount_seedvr2_checkpoints(store, slots, slot_configs)
-                }),
+        slots: vec![
+            EntrypointSlotMount {
+                slot_name: DIT_COMPONENT_NAME.into(),
+                weight_slot: "model".into(),
+                fallback_weight_slots: vec!["primary".into(), DIT_COMPONENT_NAME.into()],
+                required: true,
+                kind: SlotMountKind::CheckpointComponent {
+                    preferred_components: vec![DIT_COMPONENT_NAME.into()],
+                    expected_arch: Some(COZY_ARCH_SEEDVR2_DIT),
+                    allow_fallback_component: false,
+                    align_dense_float_to: Some(|_| DType::Bf16),
+                    key_filter: None,
+                    validate_config_json: None,
+                    extract_slot_config: Some(slot_config_extractor(SeedVr2DitConfig::from_config)),
+                },
             },
-        }],
+            EntrypointSlotMount {
+                slot_name: VAE_COMPONENT_NAME.into(),
+                weight_slot: VAE_COMPONENT_NAME.into(),
+                fallback_weight_slots: vec!["model".into(), "primary".into()],
+                required: true,
+                kind: SlotMountKind::CheckpointComponent {
+                    preferred_components: vec![VAE_COMPONENT_NAME.into()],
+                    expected_arch: Some(COZY_ARCH_SEEDVR2_VAE),
+                    allow_fallback_component: false,
+                    align_dense_float_to: Some(|_| DType::Fp16),
+                    key_filter: None,
+                    validate_config_json: None,
+                    extract_slot_config: Some(slot_config_extractor(SeedVr2VaeConfig::from_config)),
+                },
+            },
+            EntrypointSlotMount {
+                slot_name: CONDITIONING_COMPONENT_NAME.into(),
+                weight_slot: CONDITIONING_COMPONENT_NAME.into(),
+                fallback_weight_slots: vec!["model".into(), "primary".into()],
+                required: true,
+                kind: SlotMountKind::CheckpointComponent {
+                    preferred_components: vec![CONDITIONING_COMPONENT_NAME.into()],
+                    expected_arch: Some(COZY_ARCH_SEEDVR2_CONDITIONING),
+                    allow_fallback_component: false,
+                    align_dense_float_to: Some(|_| DType::Bf16),
+                    key_filter: None,
+                    validate_config_json: None,
+                    extract_slot_config: None,
+                },
+            },
+        ],
         declared_roles: vec![
             DIT_COMPONENT_NAME.into(),
             VAE_COMPONENT_NAME.into(),
             CONDITIONING_COMPONENT_NAME.into(),
         ],
-        warm_key: Some(warm_key),
         primary_quant_slot: Some(("model".into(), Some(DIT_COMPONENT_NAME.into()))),
         ..EntrypointMountPlan::default()
-    })
+    }
+    .with_warm_key_from_slots(weights)
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering SeedVR2 7B's `#[entrypoint]`s
@@ -581,5 +442,5 @@ pub fn package() -> TypedEntrypointPackage {
         .with_workload(ModelWorkload::VideoDit)
         .with_wire_policy(BoundaryWirePolicy::strict())
         .with_resolve_alias(|_, ep, _| ep.trim().is_empty().then_some("upscale"))
-        .with_mount_plan(|weights, _| seedvr2_mount_plan(weights))
+        .with_mount_plan(|weights, _| Ok(seedvr2_mount_plan(weights)))
 }

@@ -224,9 +224,6 @@ pub struct RunRequest {
     /// Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
     /// Calcifer's own to say: its words are plain, and a `<title>` in them names no box of its project.
     #[serde(skip)]
     pub plain: bool,
@@ -1787,6 +1784,9 @@ pub struct MachineStatus {
     /// When a keepalive last restarted its idle clock, while the clock counts from it (cl-1193).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_alive_ms: Option<i64>,
+    /// Encrypted projects locked there: what they hold isn't counted anywhere here.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub locked_projects: u32,
 }
 
 /// A predicted request on a machine (cl-1123): its item's id there (`cozy:upcoming:<key>`, `cozy:prepare:<key>`), its run's state

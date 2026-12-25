@@ -3729,7 +3729,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         }
         if doc.tool(i).is_some() {
             said(&name, format!("{name} is made on this computer, for free"));
-            takes.push(Take { key: new_key(), asset: name.clone(), asked_as: asked_as(i), target: target.clone(), approve, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan, ..Take::default() });
+            takes.push(Take { key: new_key(), asset: name.clone(), asked_as: asked_as(i), target: target.clone(), approve, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, ..Take::default() });
             continue;
         }
         if asset.hollow {
@@ -3768,7 +3768,6 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             seed: asked.seeds.get(idx as usize).copied(),
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance || asked.character_look.is_some() || asked.video_span.is_some(),
-            verify_plan: asked.verify_plan,
             ..Take::default()
         };
         takes.extend((0..n).map(take));
@@ -3962,7 +3961,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -3973,7 +3972,7 @@ async fn retry(
         return Err(Refusal(Error::new(Kind::Usage, "retry_local_code", said).next(format!("cozy run {} …", row.target))));
     };
     // One that ended before its prompt was rewritten has that done now.
-    let prompt = api.calcifer.prompt(&row.id).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
+    let prompt = api.calcifer.prompt(&row).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
     let rewriter = prompt.unwritten.map(|unwritten| unwritten.rewriting.mode.to_string());
     // Its input as it was bound: what its words named is in it already.
     let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
@@ -7489,7 +7488,6 @@ impl Walk {
             payload: Some(v1::Json::parse(payload.to_string()).expect("a payload is JSON")),
             inputs,
             models,
-            verify_plan: pending.take.as_ref().is_some_and(|take| take.verify_plan),
             // Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
             priority: if pending.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited) { v1::RequestPriority::Interactive } else { v1::RequestPriority::default() },
             ..Default::default()

@@ -140,10 +140,6 @@ pub(crate) struct GpuConfig {
     /// Top-level `dev = true`: unhides dev-only options.
     #[serde(default)]
     pub dev: bool,
-    /// Dev-only flag (`dev = true` + `machine.cuda_graph_replay_audit = true`): sent in Start,
-    /// executors audit CUDA graph replays.
-    #[serde(default)]
-    pub cuda_graph_replay_audit: bool,
     /// Tests only: recorded GPU readings every call reads in place of its GPUs' own (`machine.gpu_samples`, cl-913).
     #[serde(default)]
     pub gpu_samples: Option<PathBuf>,
@@ -411,9 +407,9 @@ impl Plan {
     /// (`Runs::needs`).
     pub(crate) fn needs(&self, wants: &needs::Wants) -> crate::access::Needs {
         let own = format!("{}.models.", self.entrypoint);
-        let unresolved: Vec<&String> = wants.needed.iter().filter(|slot| slot.starts_with(&own) && self.selected(slot).is_none()).collect();
-        if !unresolved.is_empty() {
-            tracing::warn!("plan {}: no checkpoint here for {unresolved:?}, which its request needs", self.id);
+        let unresolved = wants.needed.iter().filter(|slot| slot.starts_with(&own) && self.selected(slot).is_none()).count();
+        if unresolved > 0 {
+            tracing::warn!("plan {}: no checkpoint here for {unresolved} models that its request needs", self.id);
         }
         crate::access::Needs::of(needs::resolved(wants, |slot| self.reads(slot)))
     }
@@ -645,7 +641,7 @@ pub(crate) struct KeptMember {
 }
 
 /// Why a member stays at `installed`: nothing of it loads on a GPU.
-const UNBOUND: &str = "its function binds no model on a GPU, or the store let its weights go";
+const UNBOUND: &str = "its function binds no model on a GPU, or its weights are gone or from before their conversion";
 /// What a member holds on a machine with no GPU: its code (a function that binds a model is
 /// refused there).
 pub(crate) fn without_gpus(asked: Level) -> (Level, &'static str) {
@@ -3426,9 +3422,10 @@ impl Pool {
         }
     }
 
-    /// Whether the store holds the structure of every model `plan` binds.
+    /// Whether the store holds the structure of every model `plan` binds, and none is from before its conversion.
     pub(crate) fn holds(&self, plan: &Plan) -> bool {
-        plan.selections().iter().all(|selected| crate::storage::held(&self.store, &selected.manifest).is_ok())
+        let read = |id: &str| crate::storage::structure(&self.store, id);
+        plan.selections().iter().all(|selected| read(&selected.manifest).is_ok_and(|(_, read)| !crate::published::old(&read)))
     }
     /// Every model `plan` binds, open: the store keeps each until these close (tfs-302). An error when one's structure is gone.
     pub(crate) fn hold(&self, plan: &Plan) -> io::Result<Vec<tensorfs::store::Checkpoint>> {
@@ -5155,7 +5152,6 @@ impl Pool {
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace_refs(&gpus),
-            dev: self.config.cuda_graph_replay_audit,
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
@@ -5300,7 +5296,6 @@ impl Pool {
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: record.invocation.verify_plan,
             resume_checkpoint: false,
         };
 
@@ -6122,7 +6117,6 @@ impl Pool {
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace(gpus),
-            dev: self.config.cuda_graph_replay_audit,
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
@@ -6474,7 +6468,6 @@ impl Pool {
             host_ram_credit_bytes: Some(host_credit),
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
-            verify_plan: record.invocation.verify_plan,
             resume_checkpoint: false,
         }));
         worker.executor.set_immediate_kill_on_cancel(uses_custom_gpu);
@@ -6625,7 +6618,6 @@ impl Pool {
                     }),
                     gpu_memory_limit: self.config.gpu_memory_limit,
                     shared: self.config.host.mode == HostMode::Shared,
-                    dev: self.config.cuda_graph_replay_audit,
                     ..Start::default()
                 },
                 load_template: Some(Load {
@@ -6683,7 +6675,6 @@ impl Pool {
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
-                    verify_plan: false,
                     resume_checkpoint: false,
                 },
                 slab_lease: None,
@@ -8132,15 +8123,6 @@ fn measured<S: Serialize, M: Serialize>(plan: &Plan, reply: &Frame, software: S,
         .collect();
     let mut out = serde_json::json!({"attribution": reply.attribution, "software": software, "execution": reply.execution,
         "observations": kernels, "memory": memory, "residency": reply.residency, "models": plan.models()});
-    if let Some(mismatches) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mismatches) {
-        out["plan_verification_mismatches"] = serde_json::json!(mismatches);
-    }
-    if let Some(checked_steps) = reply.metrics.as_ref().and_then(|m| m.plan_verification_checked_steps) {
-        out["plan_verification_checked_steps"] = serde_json::json!(checked_steps);
-    }
-    if let Some(mode) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mode.as_deref()) {
-        out["plan_verification_mode"] = serde_json::json!(mode);
-    }
     if let Some(planned) = reply.metrics.as_ref().map(|m| &m.planned_kernel_counts).filter(|m| !m.is_empty()) {
         out["planned_kernel_counts"] = serde_json::json!(planned);
     }
@@ -11515,6 +11497,66 @@ mod option_b_pool_tests {
         comes("the worker forgets the project", &|| *machine.forgot.lock().unwrap() == [storage.project_id.clone()]);
         let other = machine.asks("other", OneGpu::GENERATION);
         machine.comes_to(&other, State::Completed);
+    }
+
+    /// A project's warm set comes back as the machine first opens it after a start. Opened again later, it leaves the set that was sent last.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_project_opened_again_leaves_the_warm_set_as_it_is() {
+        const SCOPE: &str = "project:beta";
+        const KEY: [u8; 32] = [0x78; 32];
+        let runs_of = |machine: &OneGpu| {
+            let origin = crate::origin::Machine::new(crate::storage::open(&machine.dir.path().join("models")).unwrap(), None).unwrap();
+            Arc::new(crate::runs::Runs {
+                objects: Arc::new(crate::objects::Objects::new(machine.service.engine.clone())), publisher: crate::published::Publisher::new(origin), service: machine.service.clone(),
+                own_hub: None, contexts: Default::default(), projection: Default::default(), wasm_memo: Default::default(), need_fetches: Default::default(),
+            })
+        };
+        let opens = |machine: &OneGpu, runs: &Arc<crate::runs::Runs>| {
+            let vault = machine.service.engine.sealed_vault().unwrap();
+            assert!(vault.is_scope_locked(SCOPE));
+            runs.open_scope(vault, SCOPE, KEY, "u").unwrap();
+        };
+        let locks = |machine: &OneGpu, runs: &crate::runs::Runs| {
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            machine.service.engine.sealed_vault().unwrap().let_go(|_, _| true);
+            assert!(!runs.lock_unused(&lifecycle));
+        };
+        let levels = |machine: &OneGpu| machine.service.pool().unwrap().warm_set("u").iter().map(|member| member.level).collect::<Vec<_>>();
+
+        // A machine that kept a tool ready for the project, and what it has of it on its disk.
+        let before = OneGpu::rental(&[("most", 0)]);
+        let runs = runs_of(&before);
+        opens(&before, &runs);
+        let item = serde_json::to_vec(&api::machine::WarmItem { entrypoint: "most".into(), level: api::machine::WarmLevel::Imported, ..Default::default() }).unwrap();
+        let kept = KeptMember {
+            installation: "demo".into(), level: Level::Imported.name().into(), preparation: String::new(),
+            item: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, item),
+        };
+        crate::sealed_vault::within_scope(SCOPE.into(), || {
+            let engine = &before.service.engine;
+            engine.bind_installation(crate::journal::Installation {
+                actor: "u".into(), alias: "demo".into(), generation: OneGpu::GENERATION.into(), package: "_/demo".into(), release: "0.30.0".into(),
+                interface: b"{}".to_vec(), hub: String::new(), manifest: String::new(),
+            }).unwrap();
+            engine.with_journal(|journal| journal.replace_warm_set("u", &[serde_json::to_string(&kept).unwrap()])).unwrap();
+        });
+        locks(&before, &runs);
+
+        let machine = OneGpu::rental(&[("most", 0)]);
+        let scopes = |machine: &OneGpu| machine.service.engine.sealed_vault().unwrap().vault_root().to_path_buf();
+        let names = |machine: &OneGpu| fs::read_dir(scopes(machine)).unwrap().map(|entry| entry.unwrap().file_name()).collect::<BTreeSet<_>>();
+        let left: Vec<_> = names(&before).difference(&names(&machine)).cloned().collect();
+        assert_eq!(left.len(), 1);
+        assert!(std::process::Command::new("cp").arg("-R").arg(scopes(&before).join(&left[0])).arg(scopes(&machine)).status().unwrap().success());
+        let (runs, pool) = (runs_of(&machine), machine.service.pool().unwrap());
+        opens(&machine, &runs);
+        assert_eq!(levels(&machine), [Level::Imported]);
+
+        pool.set_members("u", vec![Member::new(machine.service.catalog.resolve(OneGpu::GENERATION).unwrap(), None, Level::Installed, None, None)]);
+        locks(&machine, &runs);
+        opens(&machine, &runs);
+        assert_eq!(levels(&machine), [Level::Installed]);
     }
 
     /// cl-1564: a run's end waits for what the run was told before it, also when there's room for the end alone.

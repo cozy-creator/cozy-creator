@@ -44,10 +44,10 @@ mod plugin_image_shared;
 pub mod plugin_p_h3;
 pub mod plugin_video_exec;
 pub mod plugin_video_req;
+pub mod prompt_format;
 pub mod ref2va;
-pub mod regenerate;
 pub mod runner;
-pub mod story;
+pub mod upscale;
 pub mod video_io;
 pub mod video_vae;
 
@@ -1097,10 +1097,10 @@ impl H3DualSchedule {
         }
     }
 
-    /// Build the exact Open-H3-Regenerate-2K refine schedule from a [`Regenerate2kPlan`]:
+    /// Build the exact Open-H3-Regenerate-2K refine schedule from an [`Upscale2kPlan`]:
     /// video walks `plan.sigmas` / `plan.video_timesteps`, while clean silent audio is held fixed
     /// at `t = 1.0` (`sigma = 0.0`, `dt = 0.0`).
-    pub fn regenerate_2k(plan: &crate::regenerate::Regenerate2kPlan) -> Result<Self> {
+    pub fn upscale_2k(plan: &crate::upscale::Upscale2kPlan) -> Result<Self> {
         let steps = plan.num_steps();
         let video = MinimaxH3Scheduler::from_explicit(
             plan.shift as f32,
@@ -1120,16 +1120,16 @@ impl H3DualSchedule {
         })
     }
 
-    /// Build a single-step Regenerate-2K refine schedule for step `step_idx` (used when refining
+    /// Build a single-step H3-2K upscale refine schedule for step `step_idx` (used when refining
     /// multi-window clips with temporal velocity blending between steps).
-    pub fn regenerate_2k_step(
-        plan: &crate::regenerate::Regenerate2kPlan,
+    pub fn upscale_2k_step(
+        plan: &crate::upscale::Upscale2kPlan,
         step_idx: usize,
     ) -> Result<Self> {
         let steps = plan.num_steps();
         if step_idx >= steps {
             return Err(MinimaxH3Error::Schedule(format!(
-                "regenerate_2k_step index {step_idx} out of bounds for {steps} steps"
+                "upscale_2k_step index {step_idx} out of bounds for {steps} steps"
             )));
         }
         let video = MinimaxH3Scheduler::from_explicit(
@@ -1232,7 +1232,7 @@ mod tests {
     use strassen::SmArch;
 
     use crate::pdd::Pdd8Schedule;
-    use crate::story::{
+    use crate::prompt_format::{
         encoder_prompt, fl2va_text, normalize_prompt_headers, starts_with_section_header,
     };
 
@@ -1392,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_wrapping_and_story_header_invariants() {
+    fn prompt_wrapping_and_header_invariants() {
         let wrapped = fl2va_text("A golden retriever running on a sunny beach.");
         assert!(wrapped.contains("integrated_multimodal_description:"));
         assert!(wrapped.contains("A golden retriever running on a sunny beach."));

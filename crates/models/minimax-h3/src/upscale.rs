@@ -16,18 +16,18 @@ use crate::{
 };
 
 pub const H3_LATENT_UPSCALER_DEFAULT_REF: &str = "lbh-123-ai/h3-latent-upscaler@0.1.2";
-pub const H3_REGENERATE_2K_DEFAULT_REF: &str = "efficient-large-model/open-h3-regenerate-2k@0.1.0";
+pub const H3_UPSCALE_2K_DEFAULT_REF: &str = "efficient-large-model/open-h3-regenerate-2k@0.1.0";
 pub const H3_LATENT_UPSCALER_PARAM_COUNT: u64 = 345_280_216;
 pub const H3_LATENT_UPSCALER_MAX_SCALE: f32 = 4.0;
-pub const H3_REGENERATE_LORA_RANK: usize = 576;
-pub const H3_REGENERATE_CURVE_RANK: usize = 64;
-pub const H3_REGENERATE_SHIFT: f64 = 6.0;
-pub const H3_REGENERATE_RELEASE_SIGMAS: [f64; 3] =
+pub const H3_UPSCALE_LORA_RANK: usize = 576;
+pub const H3_UPSCALE_CURVE_RANK: usize = 64;
+pub const H3_UPSCALE_SHIFT: f64 = 6.0;
+pub const H3_UPSCALE_RELEASE_SIGMAS: [f64; 3] =
     [0.909_375, 0.857_142_857_142_857_1, 0.666_666_666_666_666_6];
-pub const H3_REGENERATE_STARTS: [f64; 3] = [0.7, 0.8, 0.909_375];
-pub const H3_REGENERATE_WINDOW_ROWS: usize = 133_200;
-pub const H3_REGENERATE_OVERLAP: usize = 7;
-pub const H3_REGENERATE_ALIGN: usize = H3_LATENTS_PER_CHUNK as usize;
+pub const H3_UPSCALE_STARTS: [f64; 3] = [0.7, 0.8, 0.909_375];
+pub const H3_UPSCALE_WINDOW_ROWS: usize = 133_200;
+pub const H3_UPSCALE_OVERLAP: usize = 7;
+pub const H3_UPSCALE_ALIGN: usize = H3_LATENTS_PER_CHUNK as usize;
 
 /// Exact 24-channel MiniMax-H3 video VAE latent normalization mean (`latent_upscaler/config.json`).
 pub const H3_VIDEO_LATENT_MEAN: [f32; 24] = [
@@ -472,14 +472,14 @@ pub fn interpolate_trilinear_f32(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum RegenerateResolution {
+pub enum UpscaleResolution {
     R768p,
     R1080p,
     R1440p,
     R2160p,
 }
 
-impl RegenerateResolution {
+impl UpscaleResolution {
     #[inline]
     pub const fn canonical_16_9(self) -> (u32, u32, u32) {
         match self {
@@ -497,7 +497,7 @@ impl RegenerateResolution {
             "1440p" | "2k" => Ok(Self::R1440p),
             "2160p" | "4k" => Ok(Self::R2160p),
             other => Err(MinimaxH3Error::Config(format!(
-                "unknown Regenerate-2K resolution {other:?}; expected 768p|1080p|1440p|2160p"
+                "unknown H3 upscale resolution {other:?}; expected 768p|1080p|1440p|2160p"
             ))),
         }
     }
@@ -505,20 +505,20 @@ impl RegenerateResolution {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RegeneratePreset {
+pub enum UpscalePreset {
     Full,
     Standard,
     Draft,
 }
 
-impl RegeneratePreset {
+impl UpscalePreset {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "full" => Ok(Self::Full),
             "standard" | "" => Ok(Self::Standard),
             "draft" | "fast" => Ok(Self::Draft),
             other => Err(MinimaxH3Error::Config(format!(
-                "unknown Regenerate-2K preset {other:?}; expected full|standard|draft"
+                "unknown H3 upscale preset {other:?}; expected full|standard|draft"
             ))),
         }
     }
@@ -534,16 +534,16 @@ impl RegeneratePreset {
 }
 
 pub fn target_canvas(
-    resolution: RegenerateResolution,
+    resolution: UpscaleResolution,
     draft_hw: (u32, u32),
 ) -> Result<((u32, u32), (u32, u32))> {
     if draft_hw.0 == 0 || draft_hw.1 == 0 {
         return Err(MinimaxH3Error::Geometry(format!(
-            "Regenerate-2K draft canvas dimensions must be positive, got {draft_hw:?}"
+            "H3 upscale draft canvas dimensions must be positive, got {draft_hw:?}"
         )));
     }
     let (height, width, keep) = resolution.canonical_16_9();
-    if resolution == RegenerateResolution::R768p {
+    if resolution == UpscaleResolution::R768p {
         return Ok((draft_hw, draft_hw));
     }
     if draft_hw == (H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH) {
@@ -568,16 +568,16 @@ pub fn target_canvas(
 }
 
 pub fn upscale_passes(
-    resolution: RegenerateResolution,
+    resolution: UpscaleResolution,
     draft_hw: (u32, u32),
 ) -> Result<Vec<(usize, usize)>> {
     if draft_hw.0 == 0 || draft_hw.1 == 0 {
         return Err(MinimaxH3Error::Geometry("draft canvas dims must be positive".into()));
     }
-    if resolution == RegenerateResolution::R768p {
+    if resolution == UpscaleResolution::R768p {
         return Ok(Vec::new());
     }
-    let (ch, cw) = target_canvas(RegenerateResolution::R1440p, draft_hw)?.0;
+    let (ch, cw) = target_canvas(UpscaleResolution::R1440p, draft_hw)?.0;
     let (wh, ww) = target_canvas(resolution, draft_hw)?.0;
     let r = H3_VAE_SPATIAL_COMPRESSION as usize;
     let ceiling = ((ch as usize) / r, (cw as usize) / r);
@@ -623,10 +623,10 @@ pub fn upscale_passes(
     Ok(passes)
 }
 
-pub fn regenerate_shifted_grid(start: f64, steps: usize, shift: f64) -> Result<Vec<f64>> {
+pub fn upscale_shifted_grid(start: f64, steps: usize, shift: f64) -> Result<Vec<f64>> {
     if !start.is_finite() || start <= 0.0 || start >= 1.0 || steps == 0 || !shift.is_finite() || shift <= 0.0 {
         return Err(MinimaxH3Error::Schedule(format!(
-            "invalid Regenerate-2K schedule start={start} steps={steps} shift={shift}"
+            "invalid H3 upscale schedule start={start} steps={steps} shift={shift}"
         )));
     }
     let raw = start / (shift - (shift - 1.0) * start);
@@ -639,20 +639,20 @@ pub fn regenerate_shifted_grid(start: f64, steps: usize, shift: f64) -> Result<V
     Ok(sigmas)
 }
 
-pub fn regenerate_sigmas(start: f64) -> Result<Vec<f64>> {
-    if (start - H3_REGENERATE_RELEASE_SIGMAS[0]).abs() == 0.0 {
-        return Ok(H3_REGENERATE_RELEASE_SIGMAS.to_vec());
+pub fn upscale_sigmas(start: f64) -> Result<Vec<f64>> {
+    if (start - H3_UPSCALE_RELEASE_SIGMAS[0]).abs() == 0.0 {
+        return Ok(H3_UPSCALE_RELEASE_SIGMAS.to_vec());
     }
     if !start.is_finite() || start <= 0.0 || start >= 1.0 {
         return Err(MinimaxH3Error::Schedule(format!(
-            "Regenerate-2K start sigma must be in (0, 1), got {start}"
+            "H3 upscale start sigma must be in (0, 1), got {start}"
         )));
     }
-    let unshifted = |v: f64| v / (H3_REGENERATE_SHIFT - (H3_REGENERATE_SHIFT - 1.0) * v);
-    let steps = (3.0 * unshifted(start) / unshifted(H3_REGENERATE_RELEASE_SIGMAS[0]) - 1e-9)
+    let unshifted = |v: f64| v / (H3_UPSCALE_SHIFT - (H3_UPSCALE_SHIFT - 1.0) * v);
+    let steps = (3.0 * unshifted(start) / unshifted(H3_UPSCALE_RELEASE_SIGMAS[0]) - 1e-9)
         .ceil()
         .max(1.0) as usize;
-    regenerate_shifted_grid(start, steps, H3_REGENERATE_SHIFT)
+    upscale_shifted_grid(start, steps, H3_UPSCALE_SHIFT)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,7 +688,7 @@ pub fn plan_temporal_windows(
         || align == 0
         || window_rows == 0
     {
-        return Err(MinimaxH3Error::Geometry("invalid Regenerate-2K window geometry".into()));
+        return Err(MinimaxH3Error::Geometry("invalid H3 upscale window geometry".into()));
     }
     let rows_per_frame = (latent_height / ph) * (latent_width / pw);
     if latent_frames * rows_per_frame <= window_rows {
@@ -708,12 +708,12 @@ pub fn plan_temporal_windows(
     }
     if len <= overlap {
         return Err(MinimaxH3Error::Geometry(format!(
-            "Regenerate-2K window len={len} <= overlap={overlap}"
+            "H3 upscale window len={len} <= overlap={overlap}"
         )));
     }
     let max_stride = ((len - overlap) / align) * align;
     if max_stride == 0 {
-        return Err(MinimaxH3Error::Geometry("Regenerate-2K aligned stride is 0".into()));
+        return Err(MinimaxH3Error::Geometry("H3 upscale aligned stride is 0".into()));
     }
     let span_units = (latent_frames - len) / align;
     let max_stride_units = max_stride / align;
@@ -754,10 +754,10 @@ pub fn blend_temporal_windows(
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Regenerate2kPlan {
+pub struct Upscale2kPlan {
     pub trunk: MinimaxH3Variant,
     pub upscaler_ref: String,
-    pub regenerate_lora_ref: String,
+    pub upscale_lora_ref: String,
     pub lora_rank: usize,
     pub adaln_curve_rank: usize,
     pub shift: f64,
@@ -765,7 +765,7 @@ pub struct Regenerate2kPlan {
     pub sigmas: Vec<f32>,
     pub video_timesteps: Vec<f32>,
     pub audio_timesteps: Vec<f32>,
-    pub resolution: RegenerateResolution,
+    pub resolution: UpscaleResolution,
     pub computed_hw: (u32, u32),
     pub kept_hw: (u32, u32),
     pub upscale_passes_latent_hw: Vec<(usize, usize)>,
@@ -778,19 +778,19 @@ pub struct Regenerate2kPlan {
     pub adaln_layout: AdalnTableLayout,
 }
 
-impl Regenerate2kPlan {
+impl Upscale2kPlan {
     pub fn build(
         latent_frames: usize,
         draft_hw: (u32, u32),
-        resolution: RegenerateResolution,
+        resolution: UpscaleResolution,
         start_sigma: f64,
-        preset: RegeneratePreset,
+        preset: UpscalePreset,
     ) -> Result<Self> {
         let (computed_hw, kept_hw) = target_canvas(resolution, draft_hw)?;
         let passes = upscale_passes(resolution, draft_hw)?;
         let r = H3_VAE_SPATIAL_COMPRESSION as usize;
         let (target_lat_h, target_lat_w) = ((computed_hw.0 as usize) / r, (computed_hw.1 as usize) / r);
-        let active_sigmas = regenerate_sigmas(start_sigma)?;
+        let active_sigmas = upscale_sigmas(start_sigma)?;
         let mut sigmas: Vec<f32> = active_sigmas.iter().map(|&s| s as f32).collect();
         let video_timesteps: Vec<f32> = sigmas.iter().map(|&s| 1.0_f32 - s).collect();
         sigmas.push(0.0_f32);
@@ -799,9 +799,9 @@ impl Regenerate2kPlan {
             latent_frames,
             target_lat_h,
             target_lat_w,
-            H3_REGENERATE_WINDOW_ROWS,
-            H3_REGENERATE_OVERLAP,
-            H3_REGENERATE_ALIGN,
+            H3_UPSCALE_WINDOW_ROWS,
+            H3_UPSCALE_OVERLAP,
+            H3_UPSCALE_ALIGN,
         )?;
         let (dense_opt, sol_tau) = preset.dense_and_tau();
         let dense_steps = dense_opt.unwrap_or(video_timesteps.len());
@@ -810,10 +810,10 @@ impl Regenerate2kPlan {
         Ok(Self {
             trunk: MinimaxH3Variant::Fl2va,
             upscaler_ref: H3_LATENT_UPSCALER_DEFAULT_REF.to_owned(),
-            regenerate_lora_ref: H3_REGENERATE_2K_DEFAULT_REF.to_owned(),
-            lora_rank: H3_REGENERATE_LORA_RANK,
-            adaln_curve_rank: H3_REGENERATE_CURVE_RANK,
-            shift: H3_REGENERATE_SHIFT,
+            upscale_lora_ref: H3_UPSCALE_2K_DEFAULT_REF.to_owned(),
+            lora_rank: H3_UPSCALE_LORA_RANK,
+            adaln_curve_rank: H3_UPSCALE_CURVE_RANK,
+            shift: H3_UPSCALE_SHIFT,
             start_sigma,
             sigmas,
             video_timesteps,
@@ -822,9 +822,9 @@ impl Regenerate2kPlan {
             computed_hw,
             kept_hw,
             upscale_passes_latent_hw: passes,
-            window_rows_limit: H3_REGENERATE_WINDOW_ROWS,
-            overlap_frames: H3_REGENERATE_OVERLAP,
-            align_frames: H3_REGENERATE_ALIGN,
+            window_rows_limit: H3_UPSCALE_WINDOW_ROWS,
+            overlap_frames: H3_UPSCALE_OVERLAP,
+            align_frames: H3_UPSCALE_ALIGN,
             windows,
             dense_steps,
             sol_tau,

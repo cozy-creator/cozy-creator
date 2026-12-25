@@ -669,7 +669,7 @@ pub enum H3AdapterKind {
     Pdd8Turbo,
     Plate(PlateMode),
     Orb360,
-    Regenerate2k,
+    Upscale2k,
     User,
 }
 

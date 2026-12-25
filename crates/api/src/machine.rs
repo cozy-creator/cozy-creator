@@ -837,9 +837,6 @@ pub struct RunSpec {
     /// preserves full backward compatibility over wire and persisted state.
     #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
     pub priority: RequestPriority,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,

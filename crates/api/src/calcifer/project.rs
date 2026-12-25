@@ -1432,9 +1432,6 @@ pub struct Runs {
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
 }
 
 fn one() -> u32 {
@@ -1955,7 +1952,7 @@ pub struct HistoryStepped {
 pub struct VaultStatus {
     pub encrypted: bool,
     /// plain, unlocked, locking (`holding` says what it waits for), locked: nothing of it is open or mounted, or
-    /// storage_update_required: its last storage change isn't finished, which its next unlock does.
+    /// storage_update_required: its folder has an unfinished storage change, or readable files copied with it. Its next unlock sees to both.
     pub state: String,
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1975,7 +1972,7 @@ pub struct VaultStatus {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub held_by: String,
     /// A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
-    /// next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
+    /// next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
 }

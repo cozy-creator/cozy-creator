@@ -2240,6 +2240,7 @@ mod tests {
             ulysses_plan: None,
             schedule: Vec::new(),
             segment_opts: Vec::new(),
+            signs: Default::default(),
             verified: Default::default(),
         };
         let ladder = PlanLadder {

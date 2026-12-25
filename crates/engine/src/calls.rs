@@ -4239,7 +4239,7 @@ mod cl1495_fast_package_calls_tests {
         let scope_id = "project:cl1495-vault-lock";
         vault.unlock_scope(scope_id, [0x77u8; 32], "actor-v").unwrap();
 
-        let (vroot_id, vchild_id) = crate::sealed_vault::within_scope(scope_id.into(), || {
+        let vchild_id = crate::sealed_vault::within_scope(scope_id.into(), || {
             let vroot = vengine
                 .accept_runs(
                     "actor-v",
@@ -4299,23 +4299,18 @@ mod cl1495_fast_package_calls_tests {
                     }),
                 )
                 .unwrap();
-            (vroot.id, vchild.id)
+            vengine.end_observation(&vroot.id);
+            vchild.id
         });
-        let _ = vroot_id;
 
-        // Locking MUST refuse with `Busy` because ephemeral child in `RunTable` is still active!
-        assert!(matches!(
-            vault.lock_scope_for_actor(scope_id, "actor-v"),
-            Err(crate::sealed_vault::LockError::Busy)
-        ));
+        // Not locked while the ephemeral child in `RunTable` is still active!
+        assert!(!vault.lock_scope(scope_id).unwrap());
 
         // Cancel ephemeral child -> lock succeeds AND purges BOTH `RunTable` and `BlobStore`!
         crate::sealed_vault::within_scope(scope_id.into(), || {
             vengine.cancel(&vchild_id, "actor-v").unwrap();
         });
-        vault
-            .lock_scope_for_actor(scope_id, "actor-v")
-            .expect("lock succeeds once ephemeral child is terminal");
+        assert!(vault.lock_scope(scope_id).unwrap(), "lock succeeds once ephemeral child is terminal");
         assert_eq!(
             vengine.blobs().stats().live_blobs,
             0,

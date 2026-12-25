@@ -853,6 +853,7 @@ dependencies = [
  "api",
  "base64",
  "clap",
+ "cozy-model-catalog",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
