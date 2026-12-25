@@ -2589,7 +2589,7 @@ mod tests {
     /// says which run it waits for, and whether that one pauses for it.
     #[tokio::test]
     async fn only_the_owner_asks_for_interactive() {
-        use api::machine::{PeerTier, Priority::{Batch, Interactive, Normal}, capability::MlDsa65Keypair, pair::encode_public_key};
+        use api::machine::{LocalPrivateStorage, PeerTier, Priority::{Batch, Interactive, Normal}, capability::MlDsa65Keypair, pair::encode_public_key};
 
         let dir = tempfile::tempdir().unwrap();
         let [owner, laptop, guest] = [0x61u8, 0x62, 0x63].map(|seed| MlDsa65Keypair::from_seed(&[seed; 32]).unwrap());
@@ -2623,7 +2623,13 @@ mod tests {
         assert_eq!(waits("owner-2", render, true), "waiting for owner-1 to pause");
         assert_eq!(waits("owner-2", render, false), "waiting for owner-1 to finish");
         assert_eq!(waits("owner-1", render, true), "waiting for owner-1 to finish", "its equal doesn't pause for it");
+        // Nobody reads another's run's name, nor a project's outside it.
         assert_eq!(waits("owner-2", (&guest, "guest-1"), true), "waiting for another project's run to pause");
+        let mut private = kept(&owner, "owner-1");
+        private.invocation.local_private = Some(LocalPrivateStorage { project_id: "p".into(), generation: 1, view_root: "/p".into(), ordinary: false });
+        for (asks, held) in [((&guest, "guest-2"), kept(&owner, "owner-1")), ((&owner, "owner-1"), private)] {
+            assert_eq!(runs.service.gpu_wait(&None, &kept(asks.0, asks.1), &[(None, held, true)]), "waiting for another project's run to finish");
+        }
         assert_eq!(runs.service.gpu_wait(&None, &kept(&owner, "owner-2"), &[]), "waiting for a free GPU");
     }
 

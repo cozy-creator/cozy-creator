@@ -3364,7 +3364,7 @@ impl Runs {
             // The asked lane follows the main model into the package's own children (long_form's
             // segments); another package's model (qwen-image-2 for references) takes its default.
             lane: if installed_package == caller { context.lane.clone() } else { String::new() },
-            priority: parent.invocation.priority,
+            priority: parent_exec.invocation.priority,
             hub: context.hub,
             providers: context.providers,
             tensorfs: context.tensorfs,

@@ -10,7 +10,7 @@ use executor_api::{AttemptId, JobId, PhysicalGpuId, ResidencyTier, StagePhase};
 use serde::{Deserialize, Serialize};
 
 use super::allocate::{
-    AllocationContext, BATCH_STARVE_AGE_MS, GpuSlot, JobRunState, MAX_CONSECUTIVE_INTERACTIVE,
+    AllocationContext, GpuSlot, JobRunState,
     MIN_RUN_STEPS_BEFORE_REPAUSE, RunnableJob, YieldReason, has_topology_subset,
     plan_allocation,
 };
