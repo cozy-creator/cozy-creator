@@ -2280,10 +2280,24 @@ impl PinnedCounter {
         PinnedHostBuf::alloc_zeroed(driver, 4).map(Self)
     }
 
+    fn number(&self) -> &std::sync::atomic::AtomicU32 {
+        // SAFETY: four live bytes, aligned as every page-locked allocation is, which the host only reaches through here.
+        unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.ptr.cast()) }
+    }
+
     /// What it was when the stream was last waited for, or later.
     pub(crate) fn get(&self) -> u32 {
-        // SAFETY: four live bytes, aligned as every page-locked allocation is, and never written by the host again.
-        unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.ptr.cast()) }.load(std::sync::atomic::Ordering::Acquire)
+        self.number().load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether it wasn't 0, which it is then.
+    pub(crate) fn take(&self) -> bool {
+        self.number().swap(0, std::sync::atomic::Ordering::AcqRel) != 0
+    }
+
+    /// Lets the card set it once `stream` has done what is on it.
+    pub(crate) fn set_behind(&self, stream: StreamHandle) -> Result<()> {
+        self.0.driver.memset_d8_on_stream(self.0.on_card, 1, self.0.bytes, stream)
     }
 }
 
