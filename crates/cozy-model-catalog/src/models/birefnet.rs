@@ -1,16 +1,54 @@
 //! Built-in model specification for `_/birefnet`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec};
+use cozy_plugin_spec::{
+    EntrypointSpec, ImageFormat, ModelChoice, ModelInputs, ModelSpec, OutputKind, PromptingSpec,
+    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
+};
+
+/// Output rendering mode for `_/birefnet/remove_background`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
+pub enum RemoveBackgroundMode {
+    Rgba,
+    #[default]
+    White,
+    Mask,
+}
+
+/// Output image container format for `_/birefnet/remove_background`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
+pub enum RemoveBackgroundFormat {
+    #[default]
+    Webp,
+    Png,
+}
+
+impl RemoveBackgroundFormat {
+    /// Convert into the shared [`ImageFormat`] enum.
+    #[inline]
+    pub const fn into_image_format(self) -> ImageFormat {
+        match self {
+            Self::Webp => ImageFormat::Webp,
+            Self::Png => ImageFormat::Png,
+        }
+    }
+}
+
+impl From<RemoveBackgroundFormat> for ImageFormat {
+    #[inline]
+    fn from(fmt: RemoveBackgroundFormat) -> Self {
+        fmt.into_image_format()
+    }
+}
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "remove_background", summary = "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.")]
 pub struct RemoveBackgroundInput {
     #[cozy(staged_media(image), alias = "picture", alias = "input")]
     pub image: StagedMedia,
-    #[cozy(choices("rgba", "white", "mask"), default = "white", alias = "mode")]
-    pub output_mode: String,
-    #[cozy(choices("webp", "png"), default = "webp")]
-    pub output_format: String,
+    #[cozy(choice, default, alias = "mode")]
+    pub output_mode: RemoveBackgroundMode,
+    #[cozy(choice, default)]
+    pub output_format: RemoveBackgroundFormat,
 }
 
 const REMOVE_BACKGROUND_SLOTS: &[SlotSpec] = &[
