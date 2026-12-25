@@ -39,6 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           mv tools-521/cr521 "$RUNNER_TEMP/cr521"; rm -rf tools-521; mkdir -p "$RUNNER_TEMP/out"
+          if [ "$EXTRA" = full ]; then python3 -I "$RUNNER_TEMP/cr521/full.py" "$PWD"; fi
           if [ "$EXTRA" = probe ]; then python3 -I "$RUNNER_TEMP/cr521/probe.py" "$PWD"; fi
           if [ "$EXTRA" = dump ]; then python3 -I "$RUNNER_TEMP/cr521/dumppatch.py" "$PWD"; python3 -I "$RUNNER_TEMP/cr521/dumps.py" "$PWD"; fi
           bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
