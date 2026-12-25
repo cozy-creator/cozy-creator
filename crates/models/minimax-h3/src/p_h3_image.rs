@@ -17,16 +17,15 @@ use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
-use crate::image_h3::{build_h3_packed_image_layout, unpatchify_h3_image_rows};
+use crate::image_h3::build_h3_packed_image_layout;
 use crate::pdd::AdalnTableLayout;
-use crate::ref2va::{GaussianRng, StepTimestepPlan};
+use crate::ref2va::GaussianRng;
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
 use crate::video_vae::encoder::{H3VaeEncoderConfig, encode_h3_vae_condition_f32};
 use crate::video_vae::tiling::normalize_rgb8_frames_to_ncthw;
 use crate::{
     H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_KEYFRAME_NOISE_AUG, H3_PATCH_SIZE,
     H3_VIDEO_FLOW_SHIFT, MinimaxH3Config, MinimaxH3Error, MinimaxH3Model, Result,
-    patchify_video_latents,
 };
 
 pub const PH3_IMAGE_DEFAULT_REF: &str = "prunaai/p-h3-image@0.2.1";
@@ -588,29 +587,6 @@ pub fn build_ph3_image_packed_layout_with_offsets(
     })
 }
 
-pub fn ph3_image_step_timesteps(
-    layout: &PH3ImagePackedLayout,
-    step_idx: usize,
-) -> Result<StepTimestepPlan> {
-    if step_idx >= PH3_IMAGE_STEPS {
-        return Err(MinimaxH3Error::Schedule(format!("p-h3-image step_idx {step_idx} out of bounds")));
-    }
-    let t = ph3_image_timesteps()[step_idx];
-    let ref_t = t.max(PH3_IMAGE_NOISE_AUG);
-    let mut row_ts = vec![t; layout.total_tokens];
-    for slot in &mut row_ts[layout.condition_indices.clone()] { *slot = ref_t; }
-    let mut unique = Vec::new();
-    for &v in &row_ts {
-        if !unique.iter().any(|&u: &f32| u.to_bits() == v.to_bits()) { unique.push(v); }
-    }
-    unique.sort_by(|a, b| a.total_cmp(b));
-    let timestep_indices = row_ts
-        .iter()
-        .map(|&v| unique.iter().position(|&u| u.to_bits() == v.to_bits()).unwrap())
-        .collect();
-    Ok(StepTimestepPlan { unique_timesteps: unique, timestep_indices })
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct PH3ImageRngDraws {
     pub reference_noise: Vec<(u32, u32, Vec<f32>)>,
@@ -638,53 +614,6 @@ pub fn draw_ph3_image_rng<R: GaussianRng>(
     );
     let dummy_audio_noise = rng.draw_normal("dummy_audio", &[PH3_IMAGE_DUMMY_AUDIO_ROWS, PH3_IMAGE_AUDIO_DIM]);
     Ok(PH3ImageRngDraws { reference_noise, target_noise, dummy_audio_noise })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn pack_ph3_image_latents(
-    conditions: &[(u32, u32, &[f32])],
-    reference_noise: &[(u32, u32, &[f32])],
-    target_noise: &[f32],
-    upscale_start: Option<&[f32]>,
-    first_step: usize,
-    target_latent_h: u32,
-    target_latent_w: u32,
-) -> Result<(Vec<f32>, usize)> {
-    if conditions.len() != reference_noise.len() {
-        return Err(MinimaxH3Error::Geometry("p-h3-image conditions/noise len mismatch".into()));
-    }
-    let (level, inv) = (PH3_IMAGE_NOISE_AUG, 1.0f32 - PH3_IMAGE_NOISE_AUG);
-    let (mut rows, mut cond_rows) = (Vec::new(), 0usize);
-    for (&(rh, rw, c_vals), &(nh, nw, n_vals)) in conditions.iter().zip(reference_noise.iter()) {
-        if rh != nh || rw != nw || c_vals.len() != n_vals.len() {
-            return Err(MinimaxH3Error::Geometry("p-h3-image condition shape mismatch".into()));
-        }
-        let mixed: Vec<f32> = c_vals.iter().zip(n_vals.iter()).map(|(&l, &e)| level * l + inv * e).collect();
-        let patched = patchify_video_latents(&mixed, PH3_IMAGE_LATENT_CHANNELS, 1, rh as usize, rw as usize)?;
-        cond_rows += ((rh / 2) * (rw / 2)) as usize;
-        rows.extend_from_slice(&patched);
-    }
-    let target_init = match upscale_start {
-        Some(start) if first_step > 0 => ph3_upscale_noise_start(start, target_noise, first_step)?,
-        _ => target_noise.to_vec(),
-    };
-    let tgt = patchify_video_latents(&target_init, PH3_IMAGE_LATENT_CHANNELS, 1, target_latent_h as usize, target_latent_w as usize)?;
-    rows.extend_from_slice(&tgt);
-    Ok((rows, cond_rows))
-}
-
-pub fn finalize_ph3_image_latents(
-    video_rows: &[f32],
-    condition_rows: usize,
-    _discarded_dummy_audio: &[f32],
-    latent_h: u32,
-    latent_w: u32,
-) -> Result<Vec<f32>> {
-    let start = condition_rows * PH3_IMAGE_LATENT_CHANNELS * 4;
-    if start > video_rows.len() {
-        return Err(MinimaxH3Error::Geometry("condition_rows exceeds video_rows".into()));
-    }
-    unpatchify_h3_image_rows(&video_rows[start..], latent_h, latent_w)
 }
 
 // ============================================================================

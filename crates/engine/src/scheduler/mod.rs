@@ -7,6 +7,8 @@ pub mod core;
 pub mod event_log;
 pub mod host_budget;
 pub(crate) mod leases;
+#[cfg(test)]
+mod memory_tests;
 pub(crate) mod shell;
 pub mod types;
 

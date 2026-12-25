@@ -8,7 +8,7 @@ import { called } from "../panels/machines/words"
 import { useSignal } from "../ui/signal"
 import { ownFunctions } from "./chat"
 import { useCanvasStore } from "./context"
-import { NewRental } from "./RenderOnNew"
+import { type Card, NewRental } from "./RenderOnNew"
 import { valueIn } from "./shown"
 import type { NodeRecord } from "./state"
 
@@ -65,7 +65,7 @@ export function Asks({ name, answer, asks }: { name: string; answer: string; ask
   const text = renders.join("\n")
   const most = Math.max(1, ...Object.values(asks.takes ?? {}))
   // biome-ignore lint/correctness/useExhaustiveDependencies: the boxes, as text
-  const quote = useCallback((on: string) => client.renderQuote(store.projectId!, renders, on, { n: most }), [client, store, text, most])
+  const quote = useCallback(({ on, gpus }: Card) => client.renderQuote(store.projectId!, renders, on, { gpus, n: most }), [client, store, text, most])
   const say = async (said: WorkSay) => {
     setSaying(true)
     const now = await store.sayToChat(name, said)
@@ -73,7 +73,7 @@ export function Asks({ name, answer, asks }: { name: string; answer: string; ask
     // It would come to something else by now: nothing was done, and it asks again.
     setChanged(Boolean(now?.some((work) => work.answer === answer && work.asks?.call === asks.call)))
   }
-  const agree = (on: string[], agreed?: Agreed) => void say({ say: "agree", answer, asked: asks, on, ...(agreed && { agreed }) })
+  const agree = (card?: Card, agreed?: Agreed) => void say({ say: "agree", answer, asked: asks, on: card ? [card.on] : [], gpus: card?.gpus, agreed })
   const where = machines.map((machine) => {
     const held = data?.machines.find((other) => other.name === machine)
     const price = held?.rental ? ` (rented, ${usd(held.rental.usd_micros_per_hour)}/h)` : ""
@@ -87,8 +87,8 @@ export function Asks({ name, answer, asks }: { name: string; answer: string; ask
       {homeless && <p className="muted">No machine is up. You can rent one for it.</p>}
       <div className="chat-asks-say">
         {homeless
-          ? <NewRental quote={quote} onAgree={(on, agreed) => agree([on], agreed)} />
-          : <button type="button" className="tb primary canvas-control" disabled={saying} onClick={() => agree([])}>{renders.length ? "Render" : "Yes"}</button>}
+          ? <NewRental quote={quote} onAgree={agree} />
+          : <button type="button" className="tb primary canvas-control" disabled={saying} onClick={() => agree()}>{renders.length ? "Render" : "Yes"}</button>}
         <button type="button" className="tb canvas-control" disabled={saying} onClick={() => void say({ say: "refuse", answer, call: asks.call })}>Don't</button>
       </div>
     </div>

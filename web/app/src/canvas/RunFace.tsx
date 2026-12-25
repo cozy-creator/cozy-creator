@@ -13,7 +13,7 @@ import { useSignal } from "../ui/signal"
 import { isRenderAsked, isRenderCanceling, type NodeRecord } from "./CanvasStore"
 import { lookupTool } from "./autoRoute"
 import { useCanvasStore, useElement } from "./context"
-import { shownOf, watched } from "./shown"
+import { activeTakeOf, shownOf } from "./shown"
 
 /**
  * A render on its way, as Paul wrote it (11-12), two plain lines and nothing else:
@@ -292,10 +292,10 @@ export function RunFace({ view, name, number, above = false }: { view: NodeRecor
             className="face-cancel canvas-control"
             aria-label={`Cancel ${name}'s render`}
             onClick={(event) => {
-              // Its box isn't opened by it. The take looked at, by its id, when one is: its others go on (cl-945).
+              // Its box isn't opened by it. Resolve the single target take by id, so concurrent takes keep going (cl-945).
               event.stopPropagation()
-              const take = watched(view)
-              if (take) store.cancelTake(name, { id: take.id, run: take.run })
+              const target = activeTakeOf(view, number)
+              if (target) store.cancelTake(name, target)
               else store.cancelRender(name)
             }}
           >

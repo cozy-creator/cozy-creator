@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react"
+import { type CSSProperties, useState } from "react"
 import type { MainFile, Tool } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
@@ -11,9 +11,9 @@ import type { DraftTake } from "../draftTakes"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
-import { makingShape, shownOf, takingOf, toolName, viewedFailedVersion, watched } from "../shown"
-import { isRenderAsked, type NodeRecord } from "../state"
-import { canDraftNewTake, orderTakes, shouldShowTakesRail } from "../takeOrder"
+import { activeTakeOf, cutBox, makingShape, type Shown, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
+import type { NodeRecord } from "../state"
+import { canDraftNewTake, projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
 import { rowsIn, took } from "../text"
 
@@ -27,24 +27,27 @@ function taken(
   version: Version & { main: NonNullable<Version["main"]> },
 ): CarriedFile {
   const description = store.valueOf(name, "description")
+  const isCharacter = Boolean(asset.fields?.character)
   return {
     sha256: version.main.sha256,
     field: version.main.field,
     name: `${asset.name}_${version.number}`,
     description: typeof description === "string" ? description : undefined,
-    from: asset.name,
-    number: version.number,
+    ...(isCharacter ? {} : { from: asset.name, number: version.number }),
     ...(asset.kind === "image" ? { copy: true } : {}),
   }
 }
 
 /** A take on the row: a video's preview plays while the pointer rests on it; a version of words, its first ones. */
-function TakeThumb({ main, width, onShown }: { main: MainFile; width: number; onShown?: () => void }) {
+function TakeThumb({ main, width, onShown }: { main: Shown; width: number; onShown?: () => void }) {
   const { on, hover } = usePreview(main.field === "video")
+  // A crop being saved is drawn from the picture it cuts, which stays under its own thumbnail until that has faded in.
+  const [cropped, setCropped] = useState(main.cut && main)
   if (main.field === "text") return <span className="take-words">{main.text ?? ""}</span>
   return (
-    <span className="take-thumb" {...hover}>
-      <Thumb sha256={main.sha256} cardWidth={width} onShown={onShown} />
+    <span className="take-thumb" onAnimationEnd={() => !main.cut && setCropped(undefined)} {...hover}>
+      {cropped?.cut && <span style={{ position: "absolute", ...cutBox(cropped.cut.rect) }}><Thumb sha256={cropped.sha256} cardWidth={width} /></span>}
+      {!main.cut && <Thumb sha256={main.sha256} cardWidth={width} onShown={onShown} />}
       {on && <Preview sha256={main.sha256} />}
     </span>
   )
@@ -100,11 +103,21 @@ function draftPromptSummary(
   return truncatePromptPreview(rawMainPrompt || fallbackBeatPrompt, 54)
 }
 
+/** Collapse the rail without unmounting its queue, changing the selected take or moving a viewer. */
+function RailToggle() {
+  const [open, setOpen] = useState(true)
+  const label = open ? "Collapse takes" : "Expand takes"
+  return <button type="button" className="takes-toggle canvas-control" title={label} aria-label={label}
+    aria-expanded={open} onClick={() => setOpen(value => !value)}>
+    <Icon name={open ? "forward" : "back"} />
+  </button>
+}
+
 /** Each take or version beside the box in Focus (`cl-1406`): a `+ New Take` button at the top, followed by
  *  independent non-rendering draft take slots and then queued/making/rendered takes strictly newest-queued first.
  *  A click previews or switches to it; a double tap approves an image. A drag up or down scrolls the column; a drag
  *  any other way carries a rendered take out. */
-export function TakesRail({ view, name, width }: { view: NodeRecord; name: string; width: number }) {
+export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; name: string; width: number; newTake?: () => void }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const asset = view.asset!
@@ -113,24 +126,21 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
     lift(pressed) {
       const from = pressed.closest<HTMLElement>(".take[data-take]")
       const version = from && asset.prefixes?.find((held) => held.number === Number(from.dataset.take))
-      return from && version?.main ? { load: { take: taken(store, name, asset, { ...version, main: version.main }) }, from } : null
+      const main: Shown | null | undefined = version && version.main
+      // A crop being saved has no file of its own yet, only that of the picture it cuts.
+      return from && version && main && !main.cut ? { load: { take: taken(store, name, asset, { ...version, main }) }, from } : null
     },
   })
+  const { look } = takeScope(view)
   const onWords = view.ui.hereWords && !(asset.timeline && !asset.pinned)
   const watch = watched(view)
   // Rendered from its words, what's being made is what's looked at.
-  const shown = onWords || watch ? null : shownOf(view)
+  const shown = look ? (view.ui.characterDraft ? null : shownOf(view)) : onWords || watch ? null : shownOf(view)
   const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
-  // Each take on its way by its id, from the click to its version (cl-945); a run no take names, and what's asked with no take named
-  // (what a box reads, before Calcifer lists it), merged with completed versions in strict newest-queued order.
-  const pending = takingOf(view)
-  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-  const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
-  const minNumber = Math.max(view.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
   const { drafts, activeDraftId } = useDraftTakes(name)
-  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber, drafts })
-  const canDraft = canDraftNewTake(asset)
-  if (!shouldShowTakesRail(view, drafts.length)) return null
+  const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts, drafts.length)
+  const canDraft = newTake !== undefined || canDraftNewTake(asset)
+  if (!hasTakes) return null
   const isImage = asset.kind === "image"
   const isVideo = asset.kind === "video"
   const hasMediaRail = isImage || isVideo
@@ -169,7 +179,9 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
   }
   const rowEntryClass = `${hasMediaRail ? "media-version-entry" : ""} ${isImage ? "image-version-entry" : ""}`.trim()
   return (
-    <div ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
+    <>
+    <RailToggle />
+    <div aria-label="Takes" ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
       <div className="takes canvas-control">
         {canDraft && (
           <button
@@ -178,7 +190,7 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
             data-new-take-btn="true"
             aria-label="New Take"
             title="Create a new draft take copying the newest take"
-            onClick={() => void store.newDraftTake(name)}
+            onClick={() => newTake ? newTake() : void store.newDraftTake(name)}
           >
             <Icon name="plus" />
             <span>New Take</span>
@@ -258,7 +270,11 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
                 >
                   <TakeProgress view={view} />
                 </button>
-                <button type="button" className="take-off" aria-label="Cancel what's queued" title="Cancel what's queued" onClick={() => store.cancelRender(name)}>
+                <button type="button" className="take-off" aria-label="Cancel what's queued" title="Cancel what's queued" onClick={() => {
+                  const target = activeTakeOf(view)
+                  if (target) store.cancelTake(name, target)
+                  else store.cancelRender(name)
+                }}>
                   <Icon name="close" />
                 </button>
               </span>
@@ -350,17 +366,19 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
               </span>
             )
           }
+          const approved = look ? Boolean(version.id && version.id === look.approved) : asset.pinned && version.number === asset.approved
+          const main: Shown | null | undefined = version.main
           const versionRatio = version.main?.width && version.main.height ? version.main.width / version.main.height : defaultMediaRatio
           return (
             <span key={`version:${version.number}`} className={`take-at ${rowEntryClass}`}>
               {hasMediaRail && <span className="variant-number" aria-hidden="true">v{version.number}</span>}
               <button
                 type="button"
-                className={`take ${shown?.number === version.number ? "on" : ""} ${asset.pinned && version.number === asset.approved ? "approved" : ""} ${view.ui.slid === version.number ? "fresh" : ""}`}
+                className={`take ${shown?.number === version.number ? "on" : ""} ${approved ? "approved" : ""} ${view.ui.slid === version.number ? "fresh" : ""}`}
                 aria-label={`${asset.noun} ${version.number}`}
                 aria-pressed={shown?.number === version.number}
-                aria-current={asset.pinned && version.number === asset.approved ? "true" : undefined}
-                title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", version.number === asset.approved ? "approved" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
+                aria-current={approved ? "true" : undefined}
+                title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", approved ? "approved" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
                 data-take={version.number}
                 data-take-id={version.id || undefined}
                 data-portrait={hasMediaRail && isPortraitRatio(versionRatio) ? "true" : undefined}
@@ -374,8 +392,8 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
                   store.menu.set({ name, x: event.clientX, y: event.clientY, number: version.number })
                 }}
               >
-                {version.main && !version.main.absent ? (
-                  <TakeThumb main={version.main} width={width} />
+                {main && (!main.absent || main.cut) ? (
+                  <TakeThumb main={main} width={width} />
                 ) : null}
                 {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
               </button>
@@ -392,5 +410,6 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
         ))}
       </div>
     </div>
+    </>
   )
 }

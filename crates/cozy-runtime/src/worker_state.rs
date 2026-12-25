@@ -118,6 +118,17 @@ impl NcclCommTable {
             pg.clear_workspaces();
         }
     }
+    pub fn clear_all_workspaces(&self) {
+        let pgs: Vec<Arc<strassen::engine::ProcessGroup>> = {
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .filter_map(|e| e.process_group.as_ref().map(Arc::clone))
+                .collect()
+        };
+        for pg in pgs {
+            pg.clear_workspaces();
+        }
+    }
     pub fn abort_comm(&self, comm_id: u64, comm_generation: u64, reason: &str) -> bool {
         let key = Self::key(comm_id, comm_generation);
         let removed = {
@@ -612,6 +623,7 @@ impl WorkerState {
     pub fn process_group_for(&self, comm_id_or_gen: u64) -> Option<Arc<strassen::engine::ProcessGroup>> { self.nccl_comms.process_group_for(comm_id_or_gen) }
     pub fn nccl_version_for(&self, comm_id_or_gen: u64) -> Option<i32> { self.nccl_comms.nccl_version_for(comm_id_or_gen) }
     pub fn clear_nccl_workspaces(&self, comm_id_or_gen: u64) { self.nccl_comms.clear_workspaces(comm_id_or_gen); }
+    pub fn clear_all_nccl_workspaces(&self) { self.nccl_comms.clear_all_workspaces(); }
     pub fn abort_nccl_comm(&self, comm_generation: u64, reason: &str) -> bool { self.nccl_comms.abort_comm(0, comm_generation, reason) }
     pub fn abort_nccl_comm_by_id(&self, comm_id: u64, comm_generation: u64, reason: &str) -> bool { self.nccl_comms.abort_comm(comm_id, comm_generation, reason) }
     pub fn abort_all_nccl_comms(&self, reason: &str) -> usize { self.nccl_comms.abort_all(reason) }

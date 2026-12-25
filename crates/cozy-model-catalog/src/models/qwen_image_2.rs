@@ -331,9 +331,6 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/qwen-image-2",
     aliases: &["_/qwen-image2"],
-    release: "0.17.0",
-    revision: 2,
-    updated_at: "2026-12-18T11:00:00Z",
     title: "Qwen Image 2.1",
     summary: "Cozy image generation and reference editing with Qwen Image 2.1",
     runtime: RuntimeKind::Strassen,

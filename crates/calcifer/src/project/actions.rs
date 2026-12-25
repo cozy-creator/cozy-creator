@@ -150,6 +150,8 @@ fn same(a: &Take, b: &Take) -> bool {
         && rewriter(a) == rewriter(b)
         && a.no_enhance == b.no_enhance
         && a.verify_plan == b.verify_plan
+        && a.video_span == b.video_span
+        && a.character_look == b.character_look
 }
 
 /// Those of `going` that are what a take of `ask` asks for, by that take's key. Says too what each take of `ask` is to read (`Take::reads`):
@@ -268,9 +270,13 @@ mod tests {
         }
         let mut changed = shots(2);
         changed.takes[1].asked_as = "changed".into();
+        let mut span = shots(2);
+        span.takes[0].video_span = Some("span-a".into());
+        let mut look = shots(2);
+        look.takes[0].character_look = Some("winter".into());
         for sent in [false, true] {
             let walk = owed(current.clone(), sent);
-            for mut other in [shots(1), shots(3), changed.clone()] {
+            for mut other in [shots(1), shots(3), changed.clone(), span.clone(), look.clone()] {
                 let count = other.takes.len();
                 assert_eq!(bind(&mut other, &boxes(), &board, &walk, &mut vec![]).unwrap_err().code, "render_action_busy");
                 assert_eq!(other.takes.len(), count);
@@ -321,7 +327,7 @@ mod tests {
         assert_eq!(asks(&any, Some("valen"), on(&["aresh"]), same), alone);
         assert_eq!(asks(&on(&["aresh"]), None, on(&["aresh"]), same), joined);
         assert_eq!(asks(&any, None, on(&["aresh"]), same), alone);
-        assert_eq!(asks(&any, Some("aresh"), Target { on: vec![On::New(None)], ..Target::default() }, same), alone);
+        assert_eq!(asks(&any, Some("aresh"), Target { on: vec![On::New("rtx-4090".into())], ..Target::default() }, same), alone);
         assert_eq!(asks(&on(&["aresh"]), Some("aresh"), Target { on: vec![On::Any], ..Target::default() }, same), joined);
         assert_eq!(asks(&any, Some("aresh"), any.clone(), &|ask| ask.takes[0].rewriter = Some("no-such".into())), alone);
 

@@ -1,27 +1,11 @@
 import type { MainFile, Tool } from "../api/calcifer"
 import type { IconName } from "../ui/Icon"
 import { fieldsOf } from "./controls"
-import { faceOf, hexOf, makes, makingRun, shownOf, valuesOf, watched, type Shown } from "./shown"
+import { faceOf, hexOf, makes, makingRun, orbitOf, shownOf, valuesOf, watched, type Orbit, type Shown } from "./shown"
 import { clearWatchOverlay, glimpseOf, isOnItsWay, placingOf, type GlimpseFrame, type NodeRecord } from "./state"
 import { lineOf } from "./text"
 
-/** What a file's `orbit` metadata says: how far one pass turns, which way, and whether its last frame meets its first. */
-export interface OrbitMeta {
-  readonly degrees: number
-  readonly direction: "cw" | "ccw"
-  readonly loops: boolean
-}
-
-const DEFAULT_ORBIT: OrbitMeta = { degrees: 360, direction: "cw", loops: true }
-
-/** Pure parser mirroring `Orbit.tsx`'s `orbitOf` without pulling in React/DOM modules. */
-export function readOrbitMeta(shown: { metadata?: Record<string, unknown> } | null | undefined): OrbitMeta | null {
-  const said = shown?.metadata?.orbit
-  if (!said || typeof said !== "object") return null
-  const held = said as Record<string, unknown>
-  const degrees = typeof held.degrees === "number" && held.degrees > 0 ? held.degrees : DEFAULT_ORBIT.degrees
-  return { degrees, direction: held.direction === "ccw" ? "ccw" : "cw", loops: held.loops !== false }
-}
+export { orbitOf as readOrbitMeta, type Orbit as OrbitMeta }
 
 /** What a click plays: a file here over Range, or from the machine that has it or is still making it. */
 export type Source = { readonly path: string } | { readonly run: number; readonly output: string }
@@ -100,11 +84,13 @@ export type MediaPrimaryState =
       readonly imageBuffer?: BufferedImageData
     }
   | { readonly kind: "local_preview"; readonly url: string }
-  | { readonly kind: "orbit_video"; readonly path: string; readonly shown: Shown; readonly orbit: OrbitMeta }
+  | { readonly kind: "orbit_video"; readonly path: string; readonly shown: Shown; readonly orbit: Orbit }
   | ({ readonly kind: "active_player" } & ActivePlayerParams)
   | {
       readonly kind: "buffered_image"
       readonly drawn: Shown | null
+      /** The dropped file `drawn` is a cut of: its own bytes, until the project's file is drawn. */
+      readonly own?: string
       readonly near: Shown
       readonly neighbors: string[]
       readonly neighborPaths: Record<string, string>
@@ -188,13 +174,13 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
 
   // Drawn: only the take shown once its file is here; never another in its place (cl-942).
   const nearImage = isImage ? (shown ?? shownOf({ ...view, render: clearWatchOverlay(view.render) })) : null
-  const drawnImage = isImage && shown && !shown.absent ? shown : null
+  const drawnImage = isImage && shown && (!shown.absent || shown.cut) ? shown : null
   // A dropped picture shows its own bytes for as long as it shows that file.
-  const ownPreviewUrl =
-    preview && (!preview.sha256 || !nearImage || hexOf(nearImage.sha256) === preview.sha256) ? preview.url : undefined
+  const ownUrl = preview && (!preview.sha256 || !nearImage || hexOf(nearImage.sha256) === preview.sha256) ? preview.url : undefined
+  const ownPreviewUrl = shown?.cut ? undefined : ownUrl
   const field = shown?.field ?? placing?.media ?? asset?.kind
   const here = shown && !shown.absent ? shown : null
-  const isAbsentStored = Boolean(shown?.absent && arriving === undefined)
+  const isAbsentStored = Boolean(shown?.absent && !shown.cut && arriving === undefined)
 
   const source = sourceOf(view, shown)
   const making = asset?.standing === "making"
@@ -215,7 +201,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
       : undefined
 
   // A video whose file says `orbit` turns, not plays: open, a drag turns it from the file here.
-  const orbit = field === "video" ? readOrbitMeta(shown) : null
+  const orbit = field === "video" ? orbitOf(shown) : null
   const orbitVideo =
     open && orbit && here && source && "path" in source && projectId
       ? { path: formatFileUrl(projectId, source.path), shown: here, orbit }
@@ -294,7 +280,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
     if (playerParams) {
       primary = { kind: "active_player", ...playerParams }
     } else if (imageBuffer && !isAbsentStored) {
-      primary = { kind: "buffered_image", drawn: drawnImage, ...imageBuffer }
+      primary = { kind: "buffered_image", drawn: drawnImage, own: shown?.cut && ownUrl, ...imageBuffer }
     } else if (here && field !== "video" && field !== "image" && field !== "text") {
       primary = { kind: "frame_picture", shown: here, open: isFocused }
     } else if (field === "text" && asset?.tool && (isWriting ? !isFocused : Boolean(here))) {

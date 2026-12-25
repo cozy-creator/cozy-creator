@@ -1,8 +1,7 @@
 //! BiRefNet (`_/birefnet`) high-resolution dichotomous image segmentation / background removal
 //! package (`Swin-L` backbone + `ASPPDeformable` DCNv2 + `BiRefNet` decoder with `SimpleConvs`
 //! input patch injectors and `gdt_convs` gradient attention gates) authored purely on
-//! `strassen::prelude::*` `#[entrypoint]` + `TypedEntrypointPackage` with ZERO `ModelPlugin` /
-//! `ModelSession` boilerplate and ZERO raw request JSON parsing.
+//! `strassen::prelude::*` `#[entrypoint]` + `TypedEntrypointPackage` with ZERO raw request JSON parsing.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -28,9 +27,6 @@ pub use entrypoints::{
     package,
 };
 pub use model::{
-    AlphaMatte, BackgroundRemovalOutput, RgbImage, RgbaImage, birefnet_alpha_forward,
-    birefnet_logits_forward, composite_on_rgb, composite_on_white, composite_rgba_cutout,
-    image2patches_split, mount_birefnet_checkpoint, populate_synthetic_birefnet_weights,
-    predict_alpha_with_fn, preprocess_rgb_imagenet, remove_background_with_fn,
-    resize_bilinear_plane, resize_bilinear_rgb8,
+    birefnet_alpha_forward, birefnet_logits_forward, image2patches_split,
+    mount_birefnet_checkpoint, preprocess_rgb_imagenet,
 };

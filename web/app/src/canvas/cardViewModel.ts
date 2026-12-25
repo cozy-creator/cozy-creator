@@ -13,7 +13,6 @@ import {
   aspectOf,
   faceOf,
   madeHere,
-  makes,
   paints,
   ratioOf,
   shownOf,
@@ -23,7 +22,7 @@ import {
   type Shown,
 } from "./shown"
 import { landedOf, placingOf, type NodeRecord, type Placing } from "./state"
-import { canDraftNewTake, shouldShowTakesRail } from "./takeOrder"
+import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 
 /** How wide a picture is asked for while the canvas is drawn in on it. */
 export const HERE_THUMB = 960
@@ -125,6 +124,8 @@ export interface CardViewModel {
   readonly isWatching: boolean
   readonly plays: boolean
   readonly canCrop: boolean
+  /** The take shown is a crop not saved yet: it can be cropped again once it is. */
+  readonly savingCrop: boolean
   readonly isCropping: boolean
   readonly editMode: boolean
   readonly fitted: boolean
@@ -149,7 +150,6 @@ export interface CardViewModel {
   readonly showBar: boolean
   readonly showAssetEdit: boolean
   readonly showTakeName: boolean
-  readonly showWarnings: boolean
   readonly showStatus: boolean
   readonly hasRefs: boolean
   readonly hasTakes: boolean
@@ -200,7 +200,8 @@ export function resolveInspectedVersion(view: NodeRecord | undefined, cropping: 
   if (!view || !view.ui.here || placingOf(view) || view.ui.hereWords || view.asset?.timeline) return undefined
   if (cropping && canCropOwnImage(view)) return undefined
   const failedTake = viewedFailedVersion(view)
-  return failedTake?.number ?? shownOf(view)?.number
+  const shown = shownOf(view)
+  return failedTake?.number ?? shown?.cut?.of ?? shown?.number
 }
 
 /** Compact auto-from label: `<edit:image_1>` / `<plate:image_1>` -> `image_1`. */
@@ -243,8 +244,9 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
   const failedTake = here && !placing && !cut ? viewedFailedVersion(view) : null
   const editTargetImg = canResolveEditTarget(view) ? input.editTargetImg : null
   const canCropOwn = canCropOwnImage(view)
-  const canCrop = canCropOwn || Boolean(editTargetImg)
-  const isCropping = Boolean(input.cropping && canCrop)
+  const savingCrop = here && Boolean(shown?.cut)
+  const canCrop = canCropOwn || Boolean(editTargetImg) || savingCrop
+  const isCropping = Boolean(input.cropping && canCrop && !savingCrop)
   const canOutpaint = Boolean(asset?.tool)
   const savedEditFrame = parseEditFrame(valueIn(view, "edit_frame"))
   const savedFrameActive = Boolean(savedEditFrame && !isIdentityCrop(savedEditFrame))
@@ -266,7 +268,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
         : undefined
 
   const face = faceOf(view)
-  const canFlip = asset?.kind !== "image" && makes(view)
   // Belt-and-suspenders guard (Owner decision 2026-12-18): while watching a rendering/queued take,
   // prompts and draft parameter controls are NEVER editable.
   const editing =
@@ -304,10 +305,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
       : (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)) &&
     !looking
 
-  // An approved box says nothing but what's asked of it: what's wrong with its words is on its controls.
-  // Looking at a take, nothing of its tool: its warnings and state are the next take's too.
-  const warned = Boolean(view.ui.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking)
-  const hasTakes = shouldShowTakesRail(view, draftCount)
+  const hasTakes = projectNodeTakes(view, [], draftCount).hasTakes
   const showApproved = Boolean(
     here &&
       !isEditingWords &&
@@ -426,6 +424,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     isWatching,
     plays,
     canCrop,
+    savingCrop,
     isCropping,
     editMode: Boolean(editTargetImg),
     fitted: !failedTake && asset?.kind !== "text",
@@ -455,7 +454,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
         (canDraftNewTake(asset) ? editing : asset.kind !== "image" || editing),
     ),
     showTakeName: Boolean(asset && asset.kind !== "image" && !isEditingWords),
-    showWarnings: Boolean(view.ui.warned && warned),
     showStatus: !looking,
     hasRefs,
     hasTakes,

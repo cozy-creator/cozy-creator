@@ -1112,7 +1112,7 @@ fn put(api: &Arc<Api>, project: &Arc<Project>, id: &str, change: &Change, way: W
         }
         Change::Fields { name, fields } => {
             let set: Map<String, Value> = fields.iter().map(|(field, (before, after))| (field.clone(), wanted(way, before, after).clone())).collect();
-            folder.edit(|written| written.set(name, &set).map(drop)).map_err(Refusal)
+            folder.edit(|written| written.restore_fields(name, &set)).map_err(Refusal)
         }
         // Before its asset is back, as a put back writes it: a page that reads the name has somewhere to put it.
         Change::Card { name, before, after } => canvas::set(folder, id, BTreeMap::from([(name.clone(), wanted(way, before, after).clone())])).map(drop).map_err(Refusal),

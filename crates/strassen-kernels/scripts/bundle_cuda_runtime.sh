@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pack the pinned CUDA runtime, cuBLAS, NVRTC and cuDNN 9 libraries that kernel sidecars load at
 # run time (`[cuda_runtime.<platform>]` in TOOLCHAIN-PINS.toml) into one deterministic `.tar.gz`,
-# published as the platform's `cuda-runtime` KERNEL_PINS blob.
+# published as the platform's `cuda-runtime` KERNEL_PINS blob, each with the licence NVIDIA ships it under.
 #
 # Usage:
 #   crates/strassen-kernels/scripts/bundle_cuda_runtime.sh <linux-x86_64|linux-aarch64|windows-x86_64> <out.tar.gz>
@@ -21,16 +21,18 @@ case "$platform" in
         cudart=(libcudart.so.13)
         cublas=(libcublas.so.13 libcublasLt.so.13)
         nvrtc=(libnvrtc.so.13 libnvrtc-builtins.so.13.2)
+        # every part cuDNN opens on its own; only libcudnn_adv and libcudnn_ext are left out, whose functions no kernel calls
         cudnn=(libcudnn.so.9 libcudnn_ops.so.9 libcudnn_graph.so.9 libcudnn_cnn.so.9
-            libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9 libcudnn_heuristic.so.9)
-        command -v patchelf >/dev/null || { echo "error: patchelf is required" >&2; exit 1; }
+            libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9
+            libcudnn_engines_tensor_ir.so.9 libcudnn_heuristic.so.9)
         ;;
     windows-x86_64)
         cudart=(cudart64_13.dll)
         cublas=(cublas64_13.dll cublasLt64_13.dll)
         nvrtc=(nvrtc64_130_0.dll nvrtc-builtins64_132.dll)
         cudnn=(cudnn64_9.dll cudnn_ops64_9.dll cudnn_graph64_9.dll cudnn_cnn64_9.dll
-            cudnn_engines_precompiled64_9.dll cudnn_engines_runtime_compiled64_9.dll cudnn_heuristic64_9.dll)
+            cudnn_engines_precompiled64_9.dll cudnn_engines_runtime_compiled64_9.dll
+            cudnn_engines_tensor_ir64_9.dll cudnn_heuristic64_9.dll)
         ;;
     *)
         echo "error: unsupported platform '$platform'" >&2
@@ -51,11 +53,12 @@ stage="$work/stage"
 mkdir -p "$stage"
 
 # fetch <component> <library>...: download the pinned archive, verify its SHA-256, and stage the
-# named libraries (symlinks resolved; Linux RPATH set to `$ORIGIN` so siblings resolve each other).
+# named libraries. On Linux each is linked under its full version too, which cuDNN asks for first when it opens its parts:
+# without that name here, the loader takes a cuDNN installed on the system beside ours, and the process crashes (cr-538).
 fetch() {
     local component="$1"
     shift
-    local url sha pkg dir lib src
+    local url sha pkg dir lib src full
     local patterns=()
     url="$(pin "${component}_url")"
     sha="$(pin "${component}_sha256")"
@@ -71,11 +74,11 @@ fetch() {
     case "$pkg" in
         *.tar.xz)
             for lib in "$@"; do patterns+=("*/lib*/${lib}*"); done
-            tar -xJf "$pkg" -C "$dir" --wildcards "${patterns[@]}"
+            tar -xJf "$pkg" -C "$dir" --wildcards "${patterns[@]}" '*/LICENSE'
             ;;
         *.zip)
             for lib in "$@"; do patterns+=("*/bin/x64/${lib}"); done
-            unzip -q -o "$pkg" "${patterns[@]}" -d "$dir"
+            unzip -q -o "$pkg" "${patterns[@]}" '*/LICENSE' -d "$dir"
             ;;
         *) echo "error: unsupported archive $pkg" >&2; exit 1 ;;
     esac
@@ -85,9 +88,12 @@ fetch() {
         cp -L "$src" "$stage/$lib"
         chmod 0755 "$stage/$lib"
         if [[ "$platform" == linux-* ]]; then
-            patchelf --force-rpath --set-rpath '$ORIGIN' "$stage/$lib"
+            full="$(basename "$(readlink -f "$src")")"
+            [[ "$full" == "$lib".* ]] || { echo "error: $lib has no full version in $url" >&2; exit 1; }
+            ln -s "$lib" "$stage/$full"
         fi
     done
+    install -m 0644 "$(find "$dir" -name LICENSE -print -quit)" "$stage/LICENSE-${component}.txt"
     rm -rf "$pkg" "$dir"
 }
 
@@ -96,14 +102,22 @@ fetch cublas "${cublas[@]}"
 fetch nvrtc "${nvrtc[@]}"
 fetch cudnn "${cudnn[@]}"
 
-# Every bundled ELF resolves its CUDA siblings from the bundle and links nothing forbidden.
+# cuDNN opens its parts by the names in its own files, so a part missing from the list above would only show on a card.
+opened="$(cd "$stage" && LC_ALL=C grep -aohE 'libcudnn[a-z0-9_]*\.so|cudnn[a-z0-9_]*\.dll' "${cudnn[@]}" | sort -u || true)"
+[[ "$opened" == *cudnn_graph* ]] || { echo "error: cuDNN's files don't name their parts any more" >&2; exit 1; }
+for part in $opened; do
+    case "$part" in *cudnn_adv* | *cudnn_ext*) continue ;; esac
+    [[ " ${cudnn[*]} " == *" $part"[.\ ]* ]] || { echo "error: cuDNN opens $part, which isn't packed" >&2; exit 1; }
+done
+
 if [[ "$platform" == linux-* ]]; then
-    for f in "$stage"/*; do
+    # The files stay as NVIDIA made them: its licence allows passing them on only unmodified, and patchelf 0.18 misaligned
+    # two of them (cr-538).
+    "${crate_dir}/scripts/check_linux_floor.sh" "$stage"/*.so.*
+
+    # Every bundled ELF resolves its CUDA siblings from the bundle and links nothing forbidden.
+    for f in "$stage"/*.so.*; do
         dyn="$(readelf -d "$f")"
-        if ! grep -qE '\((RPATH|RUNPATH)\).*[$]ORIGIN' <<< "$dyn"; then
-            echo "error: ${f##*/} lacks an \$ORIGIN RPATH" >&2
-            exit 1
-        fi
         while IFS= read -r needed; do
             case "$needed" in
                 *python* | *torch*)
@@ -112,6 +126,7 @@ if [[ "$platform" == linux-* ]]; then
                     ;;
                 libcudart* | libcublas* | libnvrtc* | libcudnn*)
                     [[ -e "$stage/$needed" ]] || { echo "error: ${f##*/} needs unbundled $needed" >&2; exit 1; }
+                    grep -qE '\((RPATH|RUNPATH)\).*[$]ORIGIN' <<< "$dyn" || { echo "error: ${f##*/} lacks an \$ORIGIN RPATH" >&2; exit 1; }
                     ;;
             esac
         done < <(sed -nE 's/.*\(NEEDED\).*\[(.*)\]$/\1/p' <<< "$dyn")

@@ -1,12 +1,11 @@
 //! Whether this computer would render a tool poorly, said before a render on it alone (`POST /v1/projects/{id}/fit`): no GPU for a
-//! function that loads a model on one, a GPU its weights fill more than three quarters of (the Hub's rule for a card that holds them),
-//! a GPU that also draws the screen, which a render makes lag (cl-796), or its runs here far slower than on a rented card (cl-897). A
-//! tool's weights are what the Hub places a run of its release by; local code's, its models' releases; either with a checkpoint on its box
-//! in place of its model's. Its runs here and on rented cards say how long it takes each. Nothing is asked: a render here says it as it
-//! goes (cl-1066, Paul: render here; "Slow here" offers a rental).
+//! function that loads a model on one, a GPU that local code's weights fill more than three quarters of (its models' releases, with a
+//! checkpoint on its box in place of its model's; a published package's weights aren't known here: cl-1586), a GPU that also draws the
+//! screen, which a render makes lag (cl-796), or its runs here far slower than on a rented card (cl-897). Its runs here and on rented
+//! cards say how long it takes each. Nothing is asked: a render here says it as it goes (cl-1066, Paul: render here).
 //! Each box named also gets its typical inference time where a render of it would go now (cl-1004, Paul 11-15: "before the user pushes
-//! 'render' we should display to them some sort of estimated time"), by the estimator placement uses, and the tool's recommended GPU
-//! when renting it would be far faster.
+//! 'render' we should display to them some sort of estimated time"), by the estimator placement uses, and what a card for rent takes
+//! where it is far faster, by its release's benchmarks. The person picks the card they rent (cl-1548).
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path as FsPath,
@@ -19,14 +18,13 @@ use axum::{
     body::Bytes,
     extract::{Path, State, rejection::BytesRejection},
 };
-use ::api::hub::types::RentalPlacementRequest;
 use api::{
     calcifer::On,
     estimate::References,
     interface::{Interface, Slot},
     machine::{Basis, JobSize},
     model_ref::ModelRef,
-    calcifer::project::{BoxEstimate, Fit, FitAsk, Faster, RentFor, ToolFit},
+    calcifer::project::{BoxEstimate, Fit, FitAsk, Faster, ToolFit},
     calcifer::tool,
 };
 use serde_json::{Map, Value};
@@ -48,7 +46,7 @@ const LONGER_S: f64 = 60.0;
 /// A box's estimate waits this long for its package and its models' cards, from a Hub that may be late: else it has none.
 const ESTIMATED: Duration = Duration::from_secs(20);
 
-static PLACED: LazyLock<Mutex<HashMap<String, (Instant, Option<Placed>)>>> = LazyLock::new(Mutex::default);
+static OFFERS: LazyLock<Mutex<HashMap<String, (Instant, Vec<Offer>)>>> = LazyLock::new(Mutex::default);
 static SIZED: LazyLock<Mutex<HashMap<String, (Instant, Option<Lane>)>>> = LazyLock::new(Mutex::default);
 
 /// A checkpoint as a Hub card lists it in one lane.
@@ -65,30 +63,24 @@ struct Lane {
     header: Option<::api::hub::types::ObjectRef>,
 }
 
-/// What the Hub places a run of a release's function on, and each model it loads there, by its parameter.
-#[derive(Clone)]
-struct Placed {
-    slots: Vec<(String, String, u64)>,
-    pick: Option<RentFor>,
-    /// Each machine of one GPU the Hub rents that holds it, its card as `card` says it, with its price: what's recommended instead is
-    /// one of these (`recommended`).
-    offers: Vec<RentFor>,
-    /// Each card that holds it on one GPU, by its name as `RentFor::card` says it, and the Hub's speed for it there.
-    speeds: BTreeMap<String, f64>,
+/// A card for rent, by its name as `card` says it, and what one of it costs an hour.
+#[derive(Clone, Debug)]
+struct Offer {
+    card: String,
+    usd_micros_per_hour: i64,
 }
 
 /// What one tool asks of a machine.
 struct Need {
     tool: String,
     label: String,
+    /// Its weights'; 0: unknown.
     bytes: u64,
-    pick: Option<RentFor>,
     /// What it takes here, in seconds, by its runs here.
     took_s: Option<f64>,
     /// What it takes on a rented card, in seconds, and the card.
     away: Option<(String, f64)>,
 }
-
 
 /// `POST /v1/projects/{id}/fit`: what a render of `names` here would do poorly.
 pub(super) async fn fit(State(api): State<Arc<Api>>, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<Fit>, Refusal> {
@@ -140,18 +132,10 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     });
     let (needs, estimates) = futures_util::future::join(futures_util::future::join_all(judging), estimating).await;
     let mut fit = Fit { estimates, ..Fit::default() };
-    let mut picks = vec![];
     for (need, names) in needs.into_iter().flatten() {
         let Some(line) = said(&need, largest, display) else { continue };
-        picks.extend(need.pick.clone());
         fit.tools.push(ToolFit { tool: need.tool, label: need.label, names, line, bytes: need.bytes });
     }
-    // The GPU for all of them: the biggest of the Hub's picks.
-    let them = if fit.tools.len() == 1 { "it" } else { "them" };
-    fit.rent = picks.into_iter().reduce(|best, pick| if pick.vram_gb > best.vram_gb { pick } else { best }).map(|pick| RentFor {
-        line: format!("A rented {} runs {them} for ${:.2}/h.", pick.card, pick.usd_micros_per_hour as f64 / 1e6),
-        ..pick
-    });
     Ok(fit)
 }
 
@@ -188,7 +172,7 @@ async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec
     let chosen = match placement::soonest(offers, now_ms()) {
         Some(chosen) => chosen.clone(),
         // Nothing fits only because no machine has a GPU (`no_gpu`, cl-1279): the box is still answered, on the first of them, with no
-        // time, so its `faster` says what a rented card would do (Slow here, Render on a new rental).
+        // time, so its `faster` says what a rented card would do (Slow here).
         None if !offers.is_empty() && offers.iter().all(placement::Offer::no_gpu) => placement::Offer { basis: Basis::None, ..offers[0].clone() },
         None => return None,
     };
@@ -205,34 +189,32 @@ async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec
     Some(BoxEstimate { name, machine: chosen.machine.to_string(), card: card(&gpu), run_ms, basis: chosen.basis, faster })
 }
 
-/// The card to rent instead when `machine`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower than a rented
-/// one would (`recommended`), or has no GPU for a job that loads a model on one: its time there, both times and its cost a render in a
-/// line, and the rent. None: local code, which the Hub places on nothing, or no measured card qualifies.
+/// What a rented card takes (`compared`) when `machine`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower,
+/// or has no GPU for a job that loads a model on one: its time there, and both times and its cost a render in a line. None: a project's
+/// own code, or no measured card qualifies.
 async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
-    // A packages checkout's first-party package from source (`_/pkg/fn`) is placed as its newest release, and timed by its source's
-    // benchmarks; a project's own code (`local/pkg/fn`), which the Hub doesn't have, by nothing.
+    // A packages checkout's first-party package from source (`_/pkg/fn`) is timed by its source's benchmarks; a project's own code
+    // (`local/pkg/fn`), by nothing.
     let (path, release) = job.target.split_once('@').unwrap_or((&job.target, ""));
     if release.is_empty() && (job.source.is_none() || path.starts_with("local/")) {
         return None;
     }
-    let (package, function) = path.rsplit_once('/')?;
     let cpu = gpu.is_empty() && job.gpu;
     if !cpu && run_ms.is_none() {
         return None;
     }
-    let placed = placed(api, hub, package, release, function).await?;
+    let offers = offers(api, hub).await;
     let here = run_ms.map(|ms| ms as f64).filter(|_| !cpu);
     let references = crate::placement::references_for(api, [job], vec![]);
-    let (rent, away) = recommended(&references, &job.function, &job.size, api::estimate::runs_of(&job.models), &placed.offers, here)?;
-    let there = format!("a rented {}, {} and {} a render", rent.card, about(away / 1e3), per_render(rent.usd_micros_per_hour, away));
+    let (offer, away) = compared(&references, &job.function, &job.size, api::estimate::runs_of(&job.models), &offers, here)?;
+    let there = format!("a rented {}, {} and {} a render", offer.card, about(away / 1e3), per_render(offer.usd_micros_per_hour, away));
     let line = match (cpu, machine.is_local()) {
         (true, true) => format!("This computer has no GPU, so this would run on its CPU, slowly. On {there}."),
         (true, false) => format!("{machine} has no GPU, so this would run on its CPU, slowly. On {there}."),
         (false, true) => format!("On this computer's {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
         (false, false) => format!("On {machine}'s {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
     };
-    let rent = RentFor { line: format!("A rented {} runs it for ${:.2}/h.", rent.card, rent.usd_micros_per_hour as f64 / 1e6), ..rent };
-    Some(Faster { run_ms: away as u64, line, rent })
+    Some(Faster { run_ms: away as u64, line })
 }
 
 /// What a render of `asked` makes, as the render reads it. Nothing Calcifer makes itself needs a machine,
@@ -291,18 +273,17 @@ pub(crate) fn card(model: &str) -> String {
     model.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_owned()
 }
 
-/// What a rented card takes for `target` (`org/pkg/fn@release`, local code `pkg/fn`) like `made`, in seconds, and the card: the one
-/// `recommended` against `took_s` here (cl-1024); with no placement (local code), the fastest card it ran on away from here. None:
+/// What a rented card takes for `target` (`org/pkg/fn@release`, local code `pkg/fn`) like `made`, in seconds, and the card: the one of
+/// `offers` it is `compared` to against `took_s` here (cl-1024); for local code, the fastest card it ran on away from here. None:
 /// nothing qualifies.
-fn away(api: &Api, target: &str, made: &Map<String, Value>, placed: Option<&Placed>, took_s: Option<f64>) -> Option<(String, f64)> {
-    let Some(placed) = placed else {
-        let base = target.split('@').next().unwrap_or(target);
-        let ran = api.calcifer.away_ms(base, made).into_iter().map(|(gpu, ms)| (card(&gpu), ms / 1e3));
+fn away(api: &Api, target: &str, made: &Map<String, Value>, offers: &[Offer], took_s: Option<f64>) -> Option<(String, f64)> {
+    if !target.contains('@') {
+        let ran = api.calcifer.away_ms(target, made).into_iter().map(|(gpu, ms)| (card(&gpu), ms / 1e3));
         return ran.min_by(|a, b| a.1.total_cmp(&b.1));
-    };
+    }
     let references = crate::placement::references(&api.machines.hubs, &[target.to_owned()]);
-    let (rent, ms) = recommended(&references, target, &size_of(made), Default::default(), &placed.offers, took_s.map(|s| s * 1e3))?;
-    Some((rent.card, ms / 1e3))
+    let (offer, ms) = compared(&references, target, &size_of(made), Default::default(), offers, took_s.map(|s| s * 1e3))?;
+    Some((offer.card, ms / 1e3))
 }
 
 /// What this computer's GPU typically takes for `target` like `made`, in seconds, where it hasn't run it (cl-1004). None: no GPU, or
@@ -338,13 +319,10 @@ async fn need_of(api: &Arc<Api>, hub: &str, dir: &FsPath, target: &str, tool: &s
     let function = found.function.clone()?;
     let local_code = found.release_from.local();
     let weights = Weights::of(&found.interface, &function, made)?;
-    if !local_code {
-        placed(api, hub, &found.package, &found.release, &function).await;
-    }
-    for (written, lane) in weights.refs(placed_now(hub, &found.package, &found.release, &function).as_ref()) {
-        sized(api, hub, &written, lane.as_deref()).await;
-    }
-    let (bytes, pick) = weights.weighed(hub, &found.package, &found.release, &function, local_code);
+    let bytes = match local_code {
+        true => weights.weighed(api, hub).await,
+        false => 0,
+    };
     let interface = Interface::parse(&found.interface).ok()?;
     let label = tool::tools_of(&found.package, &found.release, &interface, &found.summary).into_iter().find(|tool| tool.function == function).map_or_else(|| function.clone(), |tool| tool.package_title);
     let measured = match local_code {
@@ -359,19 +337,13 @@ async fn need_of(api: &Arc<Api>, hub: &str, dir: &FsPath, target: &str, tool: &s
     let took_s = (api.calcifer.here_ms(base, made).map(|ms| ms / 1e3))
         .or_else(|| Host::new(api).last_took(&measured, "local"))
         .or_else(|| typical_here(api, &full, made));
-    let placed = (!local_code).then(|| placed_now(hub, &found.package, &found.release, &function)).flatten();
-    let away = away(api, &full, made, placed.as_ref(), took_s);
-    Some(Need { tool: tool.to_owned(), label, bytes, pick, took_s, away })
+    let away = away(api, &full, made, &offers(api, hub).await, took_s);
+    Some(Need { tool: tool.to_owned(), label, bytes, took_s, away })
 }
 
-/// Whether this computer would run `function` of `package` poorly, by what's known here without asking anyone: what the Hub and its
-/// model cards said lately (a render on it alone asks `fit` first), and what this computer's machine said it has.
-pub(super) fn poorly_now(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>) -> bool {
-    let Some(gpus) = gpus(api) else { return false };
-    let Some(weights) = Weights::of(package.document(), function, made) else { return false };
-    let (bytes, _) = weights.weighed(hub, &package.name, &package.release, function, false);
-    let largest = gpus.iter().map(|gpu| gpu.1).max();
-    largest.is_none_or(|largest| bytes > 0 && bytes * 4 > largest * 3)
+/// Whether this computer has no GPU for `function` of `package`, which loads a model on one, as its machine last said.
+pub(super) fn no_gpu_for(api: &Api, package: &super::Package, function: &str) -> bool {
+    gpus(api).is_some_and(|gpus| gpus.is_empty()) && Weights::of(package.document(), function, &Map::new()).is_some()
 }
 
 /// What a walk's job sent here alone says first, as `here_now`.
@@ -387,24 +359,19 @@ pub(super) fn told_here(api: &Api, hub: &str, package: &super::Package, function
 pub(crate) fn here_now(api: &Api, hub: &str, package: &str, release: Option<&str>, function: &str, interface: &Interface, summary: &str, made: &Map<String, Value>) -> Option<String> {
     let gpus = gpus(api).filter(|gpus| !gpus.is_empty())?;
     let weights = Weights::of_interface(interface, function, made)?;
-    let local_code = release.is_none();
-    let release = release.unwrap_or_default();
-    let (bytes, _) = weights.weighed(hub, package, release, function, local_code);
     let base = format!("{package}/{function}");
-    let full = match local_code {
-        true => base.clone(),
-        false => format!("{base}@{release}"),
+    let (bytes, full) = match release {
+        None => (weights.weighed_now(hub), base.clone()),
+        Some(release) => (0, format!("{base}@{release}")),
     };
-    let placed = (!local_code).then(|| placed_now(hub, package, release, function)).flatten();
-    let label = tool::tools_of(package, release, interface, summary).into_iter().find(|tool| tool.function == function).map_or_else(|| base.clone(), |tool| tool.package_title);
+    let label = tool::tools_of(package, release.unwrap_or_default(), interface, summary).into_iter().find(|tool| tool.function == function).map_or_else(|| base.clone(), |tool| tool.package_title);
     let took_s = api.calcifer.here_ms(&base, made).map(|ms| ms / 1e3).or_else(|| typical_here(api, &full, made));
     let need = Need {
         tool: base.clone(),
         label,
         bytes,
-        pick: placed.as_ref().and_then(|placed| placed.pick.clone()),
         took_s,
-        away: away(api, &full, made, placed.as_ref(), took_s),
+        away: away(api, &full, made, &offers_now(hub), took_s),
     };
     said(&need, gpus.iter().map(|gpu| gpu.1).max(), gpus.iter().any(|gpu| gpu.2))
 }
@@ -448,41 +415,30 @@ impl Weights {
         slot.path.rsplit(".models.").next().unwrap_or_default()
     }
 
-    /// Each checkpoint whose bytes it needs, and the lane it'd load: what's on the box, and with no placement its slots' own defaults.
-    fn refs(&self, placed: Option<&Placed>) -> Vec<(String, Option<String>)> {
-        let lane = |param: &str| placed.and_then(|placed| placed.slots.iter().find(|(held, ..)| held == param)).map(|(_, lane, _)| lane.clone());
-        (self.slots.iter())
-            .filter_map(|slot| {
-                let param = Self::param(slot);
-                let written = self.on_box.get(param).cloned().or_else(|| placed.is_none().then(|| slot.default.clone()).flatten())?;
-                Some((written, lane(param).or_else(|| slot.lane.clone())))
-            })
-            .collect()
+    /// What each slot loads: the checkpoint on its box in its place, else its own.
+    fn written<'a>(&'a self, slot: &'a Slot) -> Option<&'a String> {
+        self.on_box.get(Self::param(slot)).or(slot.default.as_ref())
     }
 
-    /// Its weights' bytes as what's kept here says (0: unknown), and the GPU the Hub would rent for it. A release is what the Hub places it
-    /// by; local code, its models' releases, an orchestrator as big as the biggest function it calls, as the Hub places one.
-    fn weighed(&self, hub: &str, package: &str, release: &str, function: &str, local_code: bool) -> (u64, Option<RentFor>) {
-        let on_box = |param: &str, lane: Option<&str>| self.on_box.get(param).and_then(|written| sized_now(hub, written, lane));
-        if !local_code {
-            let Some(placed) = placed_now(hub, package, release, function) else { return (0, None) };
-            let bytes = placed.slots.iter().map(|(param, lane, bytes)| on_box(param, Some(lane)).unwrap_or(*bytes)).sum();
-            return (bytes, placed.pick);
+    /// Local code's weights' bytes, by its models' cards, asked of the Hub where they aren't kept (0: unknown).
+    async fn weighed(&self, api: &Api, hub: &str) -> u64 {
+        for slot in &self.slots {
+            if let Some(written) = self.written(slot) {
+                checkpoint(api, hub, written, slot.lane.as_deref()).await;
+            }
         }
+        self.weighed_now(hub)
+    }
+
+    /// The same, as what's kept here says: an orchestrator is as big as the biggest function it calls.
+    fn weighed_now(&self, hub: &str) -> u64 {
         let mut groups: BTreeMap<&str, u64> = BTreeMap::new();
         for slot in &self.slots {
-            let param = Self::param(slot);
-            let written = self.on_box.get(param).or(slot.default.as_ref());
-            let bytes = written.and_then(|written| sized_now(hub, written, slot.lane.as_deref())).unwrap_or(0);
+            let bytes = self.written(slot).and_then(|written| sized_now(hub, written, slot.lane.as_deref())).unwrap_or(0);
             *groups.entry(slot.path.split(".models.").next().unwrap_or_default()).or_default() += bytes;
         }
-        (groups.into_values().max().unwrap_or(0), None)
+        groups.into_values().max().unwrap_or(0)
     }
-}
-
-/// What the Hub last said of where it places a run of `package@release`'s `function`, however long ago.
-fn placed_now(hub: &str, package: &str, release: &str, function: &str) -> Option<Placed> {
-    PLACED.lock().expect("placed lock").get(&format!("{hub}\n{package}@{release}/{function}")).and_then(|(_, held)| held.clone())
 }
 
 /// What a model card last said of a checkpoint's bytes, however long ago.
@@ -490,70 +446,32 @@ fn sized_now(hub: &str, written: &str, lane: Option<&str>) -> Option<u64> {
     SIZED.lock().expect("sized lock").get(&format!("{hub}\n{written}\n{}", lane.unwrap_or_default())).and_then(|(_, held)| held.as_ref().map(|lane| lane.bytes))
 }
 
-/// The Hub's last word on each card's speed for `target` (`org/pkg/fn@release`), however long ago: what `estimate::References` scales
-/// another card's time by (cl-1004). None: it hasn't said, or `target` is local code.
-pub(crate) fn speeds_now(hub: &str, target: &str) -> Option<BTreeMap<String, f64>> {
-    let (path, release) = target.split_once('@')?;
-    let (package, function) = path.rsplit_once('/')?;
-    placed_now(hub, package, release, function).map(|placed| placed.speeds).filter(|speeds| !speeds.is_empty())
-}
-
-/// The Hub's per-SKU speed of each card that holds a run of `package@release`'s `function` on one GPU, by its card's name as `card`
-/// says it: another card's time scaled by them is this one's (cl-897, cl-913). Empty: the Hub didn't say.
-pub(crate) async fn speeds(hubs: &crate::rentals::Hubs, hub: &str, package: &str, release: &str, function: &str) -> BTreeMap<String, f64> {
-    placed_by(hubs, hub, package, release, function).await.map(|placed| placed.speeds).unwrap_or_default()
-}
-
-/// What the Hub places a run of `package@release`'s `function` on, kept a while. None: it didn't say.
-async fn placed(api: &Api, hub: &str, package: &str, release: &str, function: &str) -> Option<Placed> {
-    placed_by(&api.machines.hubs, hub, package, release, function).await
-}
-
-async fn placed_by(hubs: &crate::rentals::Hubs, hub: &str, package: &str, release: &str, function: &str) -> Option<Placed> {
-    let key = format!("{hub}\n{package}@{release}/{function}");
-    if let Some((_, held)) = PLACED.lock().expect("placed lock").get(&key).filter(|(at, _)| at.elapsed() < KEPT) {
+/// The cards `hub` rents with one GPU and what each costs, as its public list says, kept a while; what it said last when it doesn't answer.
+async fn offers(api: &Api, hub: &str) -> Vec<Offer> {
+    if let Some((_, held)) = OFFERS.lock().expect("offers lock").get(hub).filter(|(at, _)| at.elapsed() < KEPT) {
         return held.clone();
     }
-    let release = (!release.is_empty()).then(|| release.into());
-    let request = RentalPlacementRequest { package: package.into(), release, function: function.into(), lane: None, gpus: None, sku: None };
-    let reader = hubs.reader(hub).ok()?;
-    let answer = tokio::time::timeout(HUB_LATE, reader.place_rental(&request)).await.ok()?;
-    let placed = answer.ok().map(|placement| Placed {
-        speeds: (placement.machines.iter())
-            .filter(|machine| machine.accelerator_count <= 1)
-            .filter_map(|machine| Some((card(&machine.accelerator_model), machine.speed?)))
-            .fold(BTreeMap::new(), |mut speeds, (card, speed)| {
-                speeds.entry(card).or_insert(speed);
-                speeds
-            }),
-        slots: (placement.weights.iter())
-            .map(|slot| (slot.slot.rsplit(".models.").next().unwrap_or_default().to_owned(), slot.lane.clone(), slot.bytes.max(0) as u64))
-            .collect(),
-        pick: placement.machines.first().map(rent_for),
-        offers: placement.machines.iter().filter(|machine| machine.accelerator_count <= 1).map(rent_for).collect(),
-    });
-    PLACED.lock().expect("placed lock").insert(key, (Instant::now(), placed.clone()));
-    placed
+    let Ok(Ok(listed)) = tokio::time::timeout(HUB_LATE, api.machines.rental_skus(hub)).await else { return offers_now(hub) };
+    let offers: Vec<Offer> = (listed.rental_skus.iter())
+        .filter_map(|sku| {
+            let one = sku.widths.iter().find(|width| width.accelerator_count == 1)?;
+            Some(Offer { card: card(&sku.accelerator_model), usd_micros_per_hour: one.price_usd_micros_per_hour })
+        })
+        .collect();
+    OFFERS.lock().expect("offers lock").insert(hub.to_owned(), (Instant::now(), offers.clone()));
+    offers
 }
 
-fn rent_for(machine: &::api::hub::types::RentalPlacementMachine) -> RentFor {
-    RentFor {
-        sku: machine.name.clone(),
-        gpus: machine.accelerator_count.max(1) as u32,
-        card: card(&machine.accelerator_model),
-        vram_gb: machine.vram_gb,
-        usd_micros_per_hour: machine.price_usd_micros_per_hour,
-        line: String::new(),
-    }
+/// What `hub`'s list last said, however long ago, asking no one.
+fn offers_now(hub: &str) -> Vec<Offer> {
+    OFFERS.lock().expect("offers lock").get(hub).map(|(_, held)| held.clone()).unwrap_or_default()
 }
 
-/// The card to rent for `function` (as a machine's estimate names it) instead (cl-1024, Paul 11-15: "the cheapest card whose benchmark
-/// is meaningfully faster"): of `offers`, the cards the Hub rents that hold it on one GPU, those its benchmarks (its release's, or its
-/// source's) measured (`References::measured`, never a speed-scaled guess) that run it in under a third of `here_ms` and a minute sooner
-/// (with no GPU here, `None`: any), the cheapest a render (its price times its time there); of those as cheap, the faster. And its time
-/// there, ms.
-fn recommended(references: &References, function: &str, size: &JobSize, runs: api::estimate::Runs, offers: &[RentFor], here_ms: Option<f64>) -> Option<(RentFor, f64)> {
-    let cost = |(offer, ms): &(&RentFor, f64)| offer.usd_micros_per_hour as f64 * ms;
+/// The card of `offers` that `function` (as a machine's estimate names it) is compared to: of those its benchmarks (its release's, or its
+/// source's) measured (`References::measured`, never a scaled guess) that run it in under a third of `here_ms` and a minute sooner (with
+/// no GPU here, `None`: any), the cheapest a render (its price times its time there); of those as cheap, the faster. And its time there, ms.
+fn compared(references: &References, function: &str, size: &JobSize, runs: api::estimate::Runs, offers: &[Offer], here_ms: Option<f64>) -> Option<(Offer, f64)> {
+    let cost = |(offer, ms): &(&Offer, f64)| offer.usd_micros_per_hour as f64 * ms;
     (offers.iter())
         .filter_map(|offer| Some((offer, references.measured(function, &offer.card, size, runs)?.0)))
         .filter(|(_, ms)| here_ms.is_none_or(|here| here > SLOWER * ms && here - ms > LONGER_S * 1e3))
@@ -569,11 +487,6 @@ fn per_render(usd_micros_per_hour: i64, ms: f64) -> String {
     }
 }
 
-/// A checkpoint's bytes in `lane`, else its least: a Hub model's release or checkpoint, by its card, kept a while. None: the Hub doesn't say.
-async fn sized(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> Option<u64> {
-    checkpoint(api, hub, written, lane).await.map(|lane| lane.bytes)
-}
-
 /// The repository (`org/name`) a slot's choice names, as a machine names what it downloads; empty for any other choice.
 fn repository(written: &str) -> String {
     match ModelRef::parse(written) {
@@ -582,7 +495,8 @@ fn repository(written: &str) -> String {
     }
 }
 
-/// The checkpoint, bytes and header of a checkpoint in `lane`, else its least, as `sized` reads them.
+/// The checkpoint, bytes and header of a checkpoint in `lane`, else its least: a Hub model's release or checkpoint, by its card, kept a
+/// while. None: the Hub doesn't say.
 async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> Option<Lane> {
     let key = format!("{hub}\n{written}\n{}", lane.unwrap_or_default());
     if let Some((_, held)) = SIZED.lock().expect("sized lock").get(&key).filter(|(at, _)| at.elapsed() < KEPT) {
@@ -681,21 +595,9 @@ fn loras_of(interface: &Interface, function: &str, made: &Map<String, Value>) ->
 
 async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, wanted: ::needs::Wants) -> Vec<api::machine::ModelRef> {
     let Ok(interface) = Interface::parse(package.document()) else { return vec![] };
-    let mut on_box: BTreeMap<String, String> = (made.get("models").and_then(Value::as_object).into_iter().flatten())
+    let on_box: BTreeMap<String, String> = (made.get("models").and_then(Value::as_object).into_iter().flatten())
         .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
         .collect();
-    if let Some(builtin) = package.builtin_override
-        && let Some(callable) = interface.callables.iter().find(|c| c.name == function)
-    {
-        let mut overrides = Vec::new();
-        crate::runs::apply_builtin_default_overrides(builtin, function, &callable.models, &mut overrides);
-        for choice in overrides {
-            if let Some(reference) = choice.reference {
-                on_box.entry(choice.slot).or_insert(reference);
-            }
-        }
-    }
-    let placed = placed(api, hub, &package.name, &package.release, function).await;
     // Every slot of the package, by its path: a function's own, and those of the functions it calls.
     let slots: HashMap<&str, &Slot> = (interface.callables.iter())
         .flat_map(|callable| callable.models.iter().chain(interface.call_slots(callable)))
@@ -709,10 +611,7 @@ async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, ma
         let param = Weights::param(slot);
         let Some(written) = on_box.get(param).or(slot.default.as_ref()) else { continue };
         let picked = slot.default.as_deref().map(repository) != Some(repository(written));
-        let lane = (placed.as_ref().and_then(|placed| placed.slots.iter().find(|(held, ..)| held == param)))
-            .map(|(_, lane, _)| lane.clone())
-            .or_else(|| slot.lane.clone());
-        asked.push((path.as_str(), *slot, written, lane, picked));
+        asked.push((path.as_str(), *slot, written, slot.lane.clone(), picked));
     }
     // Each LoRA the box puts on one of those slots, by its card too.
     let loras = loras_of(&interface, function, made);

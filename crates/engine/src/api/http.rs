@@ -2038,7 +2038,7 @@ async fn put_object(
     let said = private.is_none() && !m.runs.service.engine.is_zero_trace();
     let writer = tokio::task::spawn_blocking(move || crate::private_io::within(private, || crate::sealed_vault::within_optional_scope(vault_scope, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
         let mut at = start;
-        let mut writer = landing.writer()?;
+        let mut writer = landing.writer();
         let mut wrote = Ok(());
         while let Some(data) = receiver.blocking_recv() {
             if at + data.len() as u64 > end {
@@ -4836,8 +4836,6 @@ mod tests {
                 "packages": [{
                     "aliases": ["_/flux-3-klein"],
                     "application": "flux_3_klein:app",
-                    "revision": 1,
-                    "updated_at": "2026-12-23T00:00:00Z",
                     "interface": {
                         "format": "cozy.package/1",
                         "package": "_/flux.3-klein",

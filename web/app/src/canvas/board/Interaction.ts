@@ -8,14 +8,14 @@ import type { Box } from "../graph"
 import { aspectOf, bodyBox, bodyWidth, NARROWEST, watched, WIDEST } from "../shown"
 import type { Board } from "./Board"
 import type { Camera } from "./Camera"
+import type { Hit, Part } from "./CardView"
 import {
   activePointerId, INITIAL_GESTURE_STATE, isCameraHeld, PART_TAP_HANDLERS, readingOrder, stepGesture,
   type GestureCommand, type GestureEnv, type GestureEvent, type GestureState, type TapContext, type TapRecord,
 } from "./gestureFsm"
 import type { StageProps } from "./Stage"
 
-export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits" | "collapse" | "detach"
-export interface Hit { name: string; part: Part }
+export type { Hit, Part }
 
 export interface InteractionOptions {
   /** `.canvas-root`: keyboard focus. Keys are heard on window, as the page's other shortcuts are. */
@@ -90,9 +90,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
 
   const refit = () => {
     const owner = store.inPlace
-    if (!owner) return
-    owner.pulled = false
-    requestAnimationFrame(() => { if (store.inPlace === owner) store.ports.fitHere(true) })
+    if (owner) owner.pulled = false
   }
 
   const tapContextFor = (name: string, modified: boolean): TapContext => ({

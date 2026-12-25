@@ -821,8 +821,6 @@ dependencies = [
  "api",
  "base64",
  "clap",
- "face-detailer",
- "face-swap",
  "hex",
  "jiff",
  "platform",
@@ -1634,34 +1632,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
-]
-
-[[package]]
-name = "face-detailer"
-version = "0.30.0-dev"
-dependencies = [
- "serde",
- "strassen",
- "strassen-media",
- "tensorfs",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "face-swap"
-version = "0.30.0-dev"
-dependencies = [
- "cozy-model-catalog",
- "cozy-plugin-spec",
- "face-detailer",
- "serde",
- "serde_json",
- "strassen",
- "strassen-media",
- "strassen-model",
- "tempfile",
- "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3841,6 +3811,19 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "shot-planner"
+version = "0.30.0-dev"
+dependencies = [
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "strassen-media",
+ "tempfile",
+]
 
 [[package]]
 name = "signal-hook"

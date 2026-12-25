@@ -449,7 +449,7 @@ async fn on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, aga
 
 /// `Runs` of `names`, `n` takes each, on `on`, and nothing else said.
 pub(super) fn runs(names: Vec<String>, n: u32, on: Vec<On>) -> Runs {
-    Runs { names, n, on, hub: String::new(), approve: false, join: false, pickup: None, question: None, character_look: None, returned: vec![], seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false }
+    Runs { names, n, on, hub: String::new(), approve: false, join: false, pickup: None, question: None, character_look: None, video_span: None, returned: vec![], seeds: vec![], takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, verify_plan: false }
 }
 
 /// Answer `answer`'s work ends here: what's undone isn't done, as its model reads by `why`, and a person reads `said`.
@@ -530,7 +530,7 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
     let said: WorkSay = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
     match said {
-        WorkSay::Agree { answer, asked, on, agreed } => agree(&api, &project, &name, &answer, &asked, Goes { on, agreed, receipt: false }).await.map_err(Refusal)?,
+        WorkSay::Agree { answer, asked, on, gpus, agreed } => agree(&api, &project, &name, &answer, &asked, Goes { on, gpus, agreed, receipt: false }).await.map_err(Refusal)?,
         WorkSay::Refuse { answer, call } => {
             let (_, wants, _) = asking(&project, &name, &answer, &call).map_err(Refusal)?;
             let output = format!("The person said no to this: {}. Don't ask for it again unless they do.", wants.what);
@@ -589,6 +589,7 @@ async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str,
 
 /// A person lets chat `name` go on from answer `answer`, where its work had stopped.
 async fn again(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, on: Vec<On>) -> Result<(), Error> {
+    api::calcifer::machine_set(&on)?;
     let lock = project.folder.lock()?;
     let version = lock.asset(name).and_then(|held| held.by_id(answer)).ok_or_else(|| chat::deleted(name))?;
     let turn = version.turn.clone().filter(|turn| turn.own().next().is_some()).ok_or_else(gone)?;

@@ -131,7 +131,7 @@ impl Written {
 
     /// What `snapshot` kept.
     pub(crate) fn of_snapshot(json: &str) -> Result<Self, Error> {
-        serde_json::from_str(json).map_err(|e| Error::new(Kind::Internal, "snapshot_unreadable", format!("a render's snapshot of the project: {e}")))
+        serde_json::from_str(json).map_err(|e| Error::new(Kind::Internal, "snapshot_unreadable", format!("a render's snapshot of the project: {}", super::unparsed(&e))))
     }
 
     /// Box `name`'s fields set, a null cleared, and what was said doing so. Setting what it holds changes nothing. A text is kept with
@@ -345,6 +345,19 @@ impl Written {
     /// Box `name`'s fields what they were once, where it is.
     pub(crate) fn replaced(&mut self, name: &str, back: &Boxed) -> Result<(), Error> {
         self.get_mut(name)?.fields.clone_from(&back.fields);
+        Ok(())
+    }
+
+    /// Replay a previously committed history field diff verbatim on `name` (Undo / Redo).
+    /// Values in `Change::Fields` were already normalized and validated when originally written;
+    /// applying them directly preserves server-side transitions (such as atomic Character take
+    /// discard/restore) while still enforcing the structural tool-less image invariant for Characters.
+    pub(crate) fn restore_fields(&mut self, name: &str, fields: &Map<String, Value>) -> Result<(), Error> {
+        let held = self.get_mut(name)?;
+        super::character::check_shape(held, fields)?;
+        for (field, value) in fields {
+            held.set(field, value.clone());
+        }
         Ok(())
     }
 }

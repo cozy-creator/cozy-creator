@@ -2,7 +2,7 @@
 //!
 //! Owner decisions (`cr-362` & `cr-410` Wave 5): legacy `Pipeline`, `GenerateRequest`,
 //! `TaskKind`, `ReferenceRole`, `ReferenceMedia`, `LoraSpec`, and `GenerateOutput` were deleted
-//! in favour of strongly-typed per-model `ModelPlugin` / `#[derive(ModelInputs)]` contracts.
+//! in favour of strongly-typed per-model `#[derive(ModelInputs)]` contracts.
 
 #![forbid(unsafe_code)]
 

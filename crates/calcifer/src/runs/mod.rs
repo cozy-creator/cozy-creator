@@ -18,7 +18,7 @@ use api::{
     calcifer::{Kind as RunKind, MachineEstimate, MachineKind, MachineState, Note, NoteLevel, On, PrefetchRequest, Prefetched, ReleaseArtifactRequest, RunEstimate, RunQuote, RunRequest, StagedInput, SubmitRun, Submitted},
     code::LocalCode,
     error::{Error, Kind},
-    interface::{Callable, Interface, Slot},
+    interface::{Callable, Interface},
     machine::{self as v1, WarmLevel},
 };
 use serde::Deserialize;
@@ -35,7 +35,6 @@ pub(crate) mod target;
 
 use bind::Terms;
 use target::Resolved;
-use crate::rentals::Placing;
 
 /// `POST /v1/runs`: 202 with the run recorded, 200 when its key had recorded it.
 pub(crate) async fn submit(
@@ -87,8 +86,7 @@ pub(crate) async fn submit_project(
 ///
 /// Owner decision (2026-12-16, cl-1368): `model=auto` quotes NEVER run paid VLM inference; they
 /// take an optional `Idempotency-Key` and answer either for a plan already bound under that key, or
-/// for the `qwen4/ask` routing run plus a scoped ceiling across eligible candidate tools for the
-/// request's modality, inputs, and constraints.
+/// for the one rental its `qwen4/ask` routing run and the tool that picks both run on.
 pub(crate) async fn quote(
     State(api): State<Arc<Api>>,
     headers: axum::http::HeaderMap,
@@ -143,15 +141,13 @@ async fn priced_scoped(api: &Arc<Api>, key: Option<&str>, mut ask: RunRequest) -
             let _ = apply_auto_plan_to_request(&mut ask, &plan);
         } else {
             // Owner decision (2026-12-16, cl-1368): NEVER run paid VLM inference during quote.
-            // Quote `qwen4/ask` + scoped ceiling across eligible candidate tools for this request.
-            return Box::pin(quote_auto_ceiling(api, &ask)).await;
+            return Box::pin(quote_auto(api, &ask)).await;
         }
     }
     let bound = match prepare(api, "quote", &ask, For::Quote).await? {
         Prepared::Run { submit, .. } => submit,
         Prepared::Install(_) | Prepared::Cozy(..) => unreachable!("a published target installs nothing first"),
     };
-    // A `new` run that a machine up or on its way finishes sooner goes there, and rents nothing (cl-915).
     if !matches!(bound.on, On::New(_)) {
         return Ok(None);
     }
@@ -190,10 +186,7 @@ async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Cop
             ask = build_routing_ask(&ask, "", &parsed.original_prompt);
             auto_estimate_note = Some(Note {
                 level: NoteLevel::Info,
-                message: format!(
-                    "Tool will be chosen when routing runs (qwen4/ask + scoped {} ceiling).",
-                    parsed.node_kind
-                ),
+                message: format!("Qwen4 picks the {} tool when it runs. This is the time of picking it.", parsed.node_kind),
             });
         }
     }
@@ -276,6 +269,7 @@ async fn describe_asked(api: &Arc<Api>, asked: Asked) -> Result<Json<api::calcif
                 .collect()
         })
         .unwrap_or_default();
+    api::calcifer::machine_set(&named_list).map_err(Refusal)?;
     let pinned = if !named_list.is_empty() || asked.project.is_some() {
         crate::placement::candidates(
             api,
@@ -283,7 +277,6 @@ async fn describe_asked(api: &Arc<Api>, asked: Asked) -> Result<Json<api::calcif
                 project: asked.project.as_deref(),
                 named: &named_list,
                 fallback: false,
-                remote_only: false,
             },
         )
         .map_err(Refusal)?
@@ -743,7 +736,7 @@ async fn load_bound_auto_plan(
         return Err(crate::api::conflict(key));
     }
     let plan: crate::router::AutoRoutePlan = serde_json::from_slice(&answer.body)
-        .map_err(|e| Error::internal("auto_plan_decode", e.to_string()))?;
+        .map_err(|e| Error::internal("auto_plan_decode", crate::project::unparsed(&e)))?;
     Ok(Some(plan))
 }
 
@@ -801,9 +794,8 @@ fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
 }
 
 /// Quotes a `model=auto` run without running any paid VLM inference (Owner decision 2026-12-16,
-/// cl-1368): computes a single scoped ceiling covering the `qwen4/ask` routing run plus all
-/// eligible candidate tools for the request's modality, inputs, and constraints.
-async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<RunQuote>, Error> {
+/// cl-1368): the one rental its `qwen4/ask` routing run and the tool that picks both run on.
+async fn quote_auto(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<RunQuote>, Error> {
     if let Err(why) = ::api::builtins::servable("qwen4/ask") {
         return Err(Error::new(
             Kind::Validation,
@@ -821,23 +813,6 @@ async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<R
     let On::New(sku) = &on else {
         return Ok(None);
     };
-    let node_kind = parse_auto_request(ask)?.node_kind;
-    let resolved_hub = hub(api, &ask.hub);
-    let (jobs, tools) = auto_jobs(api, ask, &on).await?;
-    let mut quoted = api.machines.rental_quote(&resolved_hub, sku.as_deref(), &jobs).await?;
-    let scope_note = format!(
-        "Tool will be chosen when routing runs (qwen4/ask + scoped {node_kind} ceiling across {tools} eligible tools)."
-    );
-    quoted.why = Some(match quoted.why.take() {
-        Some(existing) if !existing.trim().is_empty() => format!("{scope_note} {existing}"),
-        _ => scope_note,
-    });
-    Ok(Some(quoted))
-}
-
-/// What the one rental of a `model=auto` request serves: its routing run and every tool the routing may choose, and how many
-/// tools those are. Its quote prices them, and its routing run rents for them (`Machines::rent_for`).
-async fn auto_jobs(api: &Arc<Api>, ask: &RunRequest, on: &On) -> Result<(Vec<Placing>, usize), Error> {
     let parsed = parse_auto_request(ask)?;
     let project_id = match ask.project.as_deref() {
         Some(project) => Some(api.projects.store(api, project).await?.project_id().to_owned()),
@@ -845,118 +820,12 @@ async fn auto_jobs(api: &Arc<Api>, ask: &RunRequest, on: &On) -> Result<(Vec<Pla
     };
     let resolved_hub = hub(api, &ask.hub);
     api.machines.hubs.client(&resolved_hub)?;
-
-    let scoped = crate::router::scoped_candidates_with_api(
-        api,
-        project_id.as_deref(),
-        &resolved_hub,
-        &parsed.node_kind,
-        &parsed.original_prompt,
-        &[],
-    )
-    .await?;
-
-    let mut targets: Vec<String> = vec!["qwen4/ask".to_owned()];
-    for tool in &scoped {
-        if !targets.iter().any(|t| t.eq_ignore_ascii_case(&tool.id)) {
-            targets.push(tool.id.clone());
-        }
-    }
-
-    let mut jobs: Vec<Placing> = Vec::new();
-    for target_id in &targets {
-        if let Ok(Resolved::Release { package, function, card, .. }) =
-            Box::pin(target::foreseen(api, &resolved_hub, target_id, None, on)).await
-        {
-            let func = function
-                .or_else(|| target::only_function(&card.interface).map(str::to_owned))
-                .unwrap_or_default();
-            if func.is_empty() {
-                continue;
-            }
-            let placing = Placing {
-                release: Some((package, card.release)),
-                function: func,
-                lane: ask.lane.clone().unwrap_or_default(),
-                gpus: ask.gpus.unwrap_or(0),
-            };
-            if !jobs.contains(&placing) {
-                jobs.push(placing);
-            }
-        }
-    }
-    if jobs.is_empty() {
-        jobs.push(Placing {
-            release: Some(("qwen4".to_owned(), String::new())),
-            function: "ask".to_owned(),
-            lane: ask.lane.clone().unwrap_or_default(),
-            gpus: ask.gpus.unwrap_or(0),
-        });
-    }
-    Ok((jobs, scoped.len()))
-}
-
-/// Keeps what the routing or enhancer run under `route_key` rents for, beside its plan, before
-/// that run is asked: `kept_auto_jobs` reads it.
-pub(crate) async fn keep_auto_jobs(
-    api: &Arc<Api>,
-    project: Option<&str>,
-    route_key: &str,
-    jobs: &[Placing],
-) -> Result<(), Error> {
-    let body = serde_json::to_vec(jobs).map_err(|e| Error::internal("auto_jobs_encode", e.to_string()))?;
-    let answer = crate::store::Answer { digest: String::new(), status: 200, content_type: "application/json".into(), body };
-    let key = auto_jobs_key(route_key);
-    match project {
-        Some(project) => api.projects.store(api, project).await?.keep_answer(&key, &answer).map_err(store),
-        None => api.calcifer.maintenance_store().keep_answer(&key, &answer).map_err(store),
-    }
-}
-
-/// The jobs a routing or direct-run enhancer rental serves, read from `runs`, where that run is;
-/// none for any other run.
-pub(crate) fn kept_auto_jobs(runs: &crate::store::RunStore<'_>, run: &str) -> crate::store::Result<Option<Vec<Placing>>> {
-    let Some(key) = runs
-        .key(run)?
-        .filter(|key| key.starts_with(AUTO_ROUTE) || key.starts_with("vlm-"))
-    else {
-        return Ok(None);
-    };
-    let kept = match runs {
-        crate::store::RunStore::Maintenance(store) => store.answer(&auto_jobs_key(&key))?,
-        crate::store::RunStore::Project(store) => store.answer(&auto_jobs_key(&key))?,
-    };
-    Ok(kept.and_then(|answer| serde_json::from_slice(&answer.body).ok()))
-}
-
-fn auto_jobs_key(route_key: &str) -> String {
-    format!("{route_key}:jobs")
-}
-
-/// Whether an internal `vlm-*` enhancer call under `key` already carries target-run rental specs
-/// (`keep_auto_jobs`) so `prepare_scoped` must NOT let weightless `instead_of_renting` divert an
-/// outer `--on new` / `--gpus N` run onto an unsuitable existing machine (`cl-1496`).
-async fn has_kept_vlm_jobs(api: &Arc<Api>, project: Option<&str>, key: &str) -> bool {
-    if !key.starts_with("vlm-") {
-        return false;
-    }
-    let jobs_key = auto_jobs_key(key);
-    match project {
-        Some(project) => api
-            .projects
-            .store(api, project)
-            .await
-            .ok()
-            .and_then(|store| store.answer(&jobs_key).ok().flatten())
-            .is_some(),
-        None => api
-            .calcifer
-            .maintenance_store()
-            .answer(&jobs_key)
-            .ok()
-            .flatten()
-            .is_some(),
-    }
+    let tools = crate::router::scoped_candidates_with_api(api, project_id.as_deref(), &resolved_hub, &parsed.node_kind, &parsed.original_prompt, &[])
+        .await?
+        .len();
+    let quoted = api.machines.rental_quote(&resolved_hub, sku, ask.gpus).await?;
+    let note = format!("Qwen4 picks one of {tools} {} tools there, and it runs on the same rental.", parsed.node_kind);
+    Ok(Some(RunQuote { note: Some(note), ..quoted }))
 }
 
 enum AutoStep {
@@ -978,7 +847,7 @@ struct AsNew {
 ///   runs), applies it without running routing again.
 /// - Otherwise submits the `qwen4/ask` routing run under a key derived from `key` (returning
 ///   `preparing: true` while it runs, and renting cleanly under the single `agreed` ceiling if
-///   `--on new` is requested), then validates and binds its plan on completion.
+///   `--on new:<card>` is requested), then validates and binds its plan on completion.
 async fn resolve_or_prepare_auto_run(
     api: &Arc<Api>,
     key: &str,
@@ -1033,10 +902,6 @@ async fn resolve_or_prepare_auto_run(
         Some(ref row) => api.calcifer.record(row).map_err(refused)?,
         None => {
             let route_ask = build_routing_ask(ask, &prepared.system, &prepared.user);
-            if let [on @ On::New(_)] = ask.on.as_slice() {
-                let (jobs, _) = auto_jobs(api, ask, on).await?;
-                keep_auto_jobs(api, ask.project.as_deref(), &route_key, &jobs).await?;
-            }
             let submitted = Box::pin(request(api, &route_key, route_ask)).await?;
             if submitted.preparing {
                 return Ok(AutoStep::Preparing(submitted));
@@ -1105,7 +970,7 @@ async fn onto_routing_machine(api: &Arc<Api>, key: &str, ask: &mut RunRequest) -
     let [On::New(_)] = ask.on.as_slice() else { return Ok(None) };
     let Some(run) = routing_run(api, ask.project.as_deref(), key).await? else { return Ok(None) };
     // One whose rental was lost went on wherever it finished soonest (`any`), on a machine nobody rented for this.
-    let rented = run.wants == "new" || run.wants.starts_with("new:");
+    let rented = run.wants.starts_with("new:");
     let Some(machine) = run.machine.filter(|name| rented && api.machines.gone(name).is_none()) else { return Ok(None) };
     let on = std::mem::replace(&mut ask.on, vec![On::Machine(machine)]);
     // It was rented with them, and a run on a machine takes all it can use.
@@ -1178,7 +1043,7 @@ async fn updating(api: &Arc<Api>, run: &api::calcifer::Run, _project: bool) -> O
                 format!("Updating {machine} to {} first.", run.target)
             }
         }
-        _ => format!("Updating {machine} to cozy {} first.", crate::update::this_release()),
+        _ => format!("Updating {machine} to cozy {} first.", ::api::RELEASE),
     };
     Some(Note { level: NoteLevel::Info, message })
 }
@@ -1253,16 +1118,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // Given something to run with, a package of one function runs it; given nothing, it is listed.
     let given = !ask.terms.is_empty() || ask.input.is_some() || ask.input_text.is_some() || !ask.files.is_empty() || ask.warm.is_some();
     // A run resolves on its machine; a quote or an estimate only reads, installing, starting, moving or updating nothing (cl-1115).
-    let mut resolved = match purpose {
+    let resolved = match purpose {
         For::Run => Box::pin(target::resolve(api, &hub, &ask.target, ask.code.as_ref(), &on, given)).await?,
         For::Quote | For::Estimate(_) => Box::pin(target::foreseen(api, &hub, &ask.target, ask.code.as_ref(), &on)).await?,
     };
-    {
-        let Resolved::Release { package, card, release, wasm, .. } = &mut resolved;
-        if let Some(builtin) = builtin_override_for_card(package, card, release.as_deref(), wasm.is_some()) {
-            merge_builtin_interface_fields(builtin, &mut card.interface);
-        }
-    }
     // cozy updates itself first for a release only a newer cozy's line runs (cl-978); a quote or an estimate says so.
     let cozy = match &resolved {
         Resolved::Release { cozy: Some(wanted), .. } if purpose == For::Run => {
@@ -1303,7 +1162,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let named = format!("{package}/{}", callable.name);
     // Refuse unservable non-`.wasm` packages (retired/unmigrated `_/*` Hub cards removed from
     // `cozy-model-catalog` and unimplemented native LLMs) BEFORE staging install cards, quoting,
-    // placement, or provisioning a `--on new` rental! Host-owned `quantize` recipes and valid
+    // placement, or provisioning a rental! Host-owned `quantize` recipes and valid
     // renamed native Strassen packages remain allowed.
     if ask.code.is_none() {
         check_native_servable(package, &named, card_doc, has_wasm, interface.runs_recipes(callable))?;
@@ -1312,22 +1171,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         Resolved::Release { wasm: Some(installed), .. } if purpose == For::Run => {
             Some(installed.stage_card()?)
         }
-        Resolved::Release { builtin_card: Some(builtin), .. } if purpose == For::Run => {
-            let (digest, input) = target::stage_builtin_card(builtin)?;
-            Some((digest, vec![input]))
-        }
-        Resolved::Release { package, card, .. }
-            if purpose == For::Run
-                && api::builtins::is_builtin(package)
-                && !card.has_wasm_artifact() =>
-        {
-            let (digest, input) = target::stage_release_card(card)?;
-            Some((digest, vec![input]))
-        }
         _ => None,
     };
     let code = {
-        let Resolved::Release { package, card, release: explicit_release, wasm, .. } = &resolved;
+        let Resolved::Release { package, card, .. } = &resolved;
         let card_ref = staged_card.as_ref().map(|(digest, _)| digest.as_str());
         let extra_files: &[StagedInput] = staged_card
             .as_ref()
@@ -1342,7 +1189,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 card.digest().unwrap_or_default(),
                 card_ref,
             ),
-            builtin_override: builtin_override_for_card(package, card, explicit_release.as_deref(), wasm.is_some()),
             files: extra_files,
             on: on.clone(),
         }
@@ -1356,7 +1202,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         .filter_map(|(_, resolved)| resolved.machine.clone())
         .collect();
     // The price its renter agreed to (`POST /v1/run-quotes`), which a `new` run is admitted on: dropped here since cl-716 B, so every
-    // `--on new` that would rent was refused `quote_unagreed` (cl-1066).
+    // new rental was refused `quote_unagreed` (cl-1066).
     submit.agreed = ask.agreed.clone();
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
@@ -1374,7 +1220,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     };
     let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     // Existing machines always schedule multi-GPU width automatically (`0`); `ask.gpus` only
-    // selects the rental size when provisioning with `--on new[:sku]`.
+    // selects the rental's size (`--on new:<card> --gpus N`).
     let gpus = 0;
     let (estimates, count) = match purpose {
         For::Estimate(count) => (true, count),
@@ -1384,12 +1230,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // A machine the run names that has no GPU, where nothing measured says it runs without one: it goes there, warned, as asked (the
     // release session, 11-18: fix, don't refuse); the refusal is placement's, for a run naming none.
     let mut named_gpuless = false;
-    // Placed among machines here rather than named: one of several, or a `new` run a machine up or on its way finishes sooner.
-    let mut placed = set.len() > 1;
+    // Placed among machines here rather than named: one of several.
+    let placed = set.len() > 1;
     // One machine is quoted too, for its disk's room (cl-1175): a run whose weights it has no room for never starts to download them.
     let one = purpose == For::Run && matches!(on, On::Machine(_));
-    let consider_instead_of_renting = should_consider_instead_of_renting(&on, ask.gpus)
-        && !has_kept_vlm_jobs(api, ask.project.as_deref(), key).await;
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
             let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates, &preferred_machines).await;
@@ -1405,7 +1249,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 && !estimates
                 && !named_gpuless
             {
-                return Err(e.clone().next(format!("cozy run {} … --on new", ask.target)));
+                return Err(e.clone().next(format!("cozy run {} … --on new:<card>", ask.target)).next("cozy machine rent"));
             }
             if set.len() > 1 {
                 on = match chosen {
@@ -1427,14 +1271,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 notes.extend(roomless.map(|short| Note { level: NoteLevel::Info, message: crate::placement::elsewhere_line(short, &on, "run") }));
             }
             offers = offered;
-        }
-        Resolved::Release { .. } if consider_instead_of_renting => {
-            let run = Weighed { project: ask.project.as_deref(), hub: &hub, read: resolved.package(), function: &callable.name, spec: &submit.spec, size, gpus, gpu: needs_gpu };
-            if let Some((machine, said, offered)) = instead_of_renting(api, run).await {
-                // Not what was asked: said as a warning, which every client shows.
-                notes.push(Note { level: NoteLevel::Warning, message: format!("{named}: {said}") });
-                (on, offers, placed) = (machine, offered, true);
-            }
         }
         _ => {}
     }
@@ -1474,21 +1310,15 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 hold_staged_prompt_images(api, submit.project.as_deref(), &canonical, &submit.inputs)
                     .await;
                 let made = direct_run_made_models(&submit.spec.models);
-                // When `--on new` is requested (and no existing machine beat renting above), pass
-                // `[submit.on]` + `submit.agreed` + `Placing::of(&submit.spec)` so Calcifer rents
-                // ONE pod sized for the target model, runs enhancement on it, and reuses that same
-                // pod for the target run instead of silently routing to an unintended machine.
+                // On a new rental, the enhancement rents the card, GPU count and price agreed to, and
+                // the target run goes to that same machine.
                 let enhance_on = match &submit.on {
                     On::Machine(_) | On::New(_) => vec![submit.on.clone()],
                     _ => ask.on.clone(),
                 };
-                let (enhance_agreed, rent_for_jobs) = if matches!(submit.on, On::New(_)) {
-                    (
-                        submit.agreed.clone(),
-                        vec![Placing::of(&submit.spec)],
-                    )
-                } else {
-                    (None, Vec::new())
+                let (enhance_agreed, enhance_gpus) = match submit.on {
+                    On::New(_) => (submit.agreed.clone(), ask.gpus),
+                    _ => (None, None),
                 };
                 let outcome = api
                     .enhancer
@@ -1507,7 +1337,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                             on: enhance_on,
                             hub: hub.clone(),
                             agreed: enhance_agreed,
-                            rent_for_jobs,
+                            gpus: enhance_gpus,
                             speculative: false,
                             force: false,
                             hard_fail: false,
@@ -1515,7 +1345,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                         },
                     )
                     .await?;
-                // Reuse a newly rented `--on new` pod on BOTH `Enhanced` and `Skipped` outcomes so
+                // Reuse the newly rented pod on BOTH `Enhanced` and `Skipped` outcomes so
                 // a failed/empty enhancement never causes `submit` to double-rent a second GPU pod,
                 // while `rented_new` guarantees we never divert onto an unrelated existing machine.
                 let (rented_machine, rented_new) = match &outcome {
@@ -1587,73 +1417,9 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     {
         return Ok(Prepared::Install(update));
     }
-    if let Resolved::Release { moved: Some(moved), .. } = &resolved {
-        notes.push(moved.clone());
-    }
+    notes.extend(resolved.moved(api, &submit.on));
     notes.extend(cozy);
     Ok(Prepared::Run { submit, notes, offers })
-}
-
-/// A published function's run asked `--on new`, as placement weighs it.
-struct Weighed<'a> {
-    project: Option<&'a str>,
-    hub: &'a str,
-    read: crate::project::Package,
-    function: &'a str,
-    spec: &'a v1::RunSpec,
-    size: v1::JobSize,
-    gpus: u32,
-    gpu: bool,
-}
-
-/// Where a `new` run goes instead of a rental (cl-915, Paul 11-12): the soonest finish of the
-/// eligible non-local machines from `placement::candidates` (which keeps peers out for encrypted
-/// projects, cl-1363), when it is sooner than a new rental's boot, preparation and run on the card
-/// its Hub would place it on; what it says of that, and the offers. None: it rents.
-async fn instead_of_renting(api: &Arc<Api>, run: Weighed<'_>) -> Option<(On, String, Vec<Vec<crate::placement::Offer>>)> {
-    let candidates = crate::placement::candidates(
-        api,
-        &crate::placement::Work::instead_of_renting(run.project),
-    )
-    .ok()?;
-    let set = candidates.machines;
-    if set.is_empty() {
-        return None;
-    }
-    let input: Option<serde_json::Value> = run.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
-    let (chosen, offers, _) = crate::project::run_on(api, &set, run.hub, &run.read, run.function, input.as_ref(), &run.spec.models, run.size.clone(), run.gpus, run.gpu, 1, false, &[]).await;
-    let (chosen, _) = chosen.ok()?;
-    let offer = offers.first()?.iter().find(|offer| offer.machine == chosen && offer.fits)?.clone();
-    let rental = api.machines.new_rental(run.hub, run.spec).await.ok()?;
-    let way = crate::rentals::OnItsWay { ready_at_ms: 0, card: rental.card.clone(), gpus: rental.gpus };
-    // Its time on that card: this computer's runs there, else its release's benchmarks (cl-1024). A machine whose finish is known wins
-    // over a rental whose time is unknown, and one whose finish is unknown never over a rental's known one (Paul, 11-19); with both
-    // unknown, what is up now goes before a new rental.
-    let target = run.read.estimated(run.function);
-    let one_ms = api.calcifer.typical_ms(&target, &way.card, &run.size).map(|(ms, _)| ms);
-    let prepare_ms = api::estimate::prepare_ms(false, rental.weight_bytes, api::estimate::LINK, 0.0);
-    let now = crate::store::now_ms();
-    let new_finish = one_ms.map(|one_ms| now + rental.boot_ms + (prepare_ms + one_ms) as i64);
-    let card = rental.card.to_uppercase();
-    let (finish, new_finish) = match (offer.finish_at_ms, new_finish) {
-        (Some(finish), Some(new_finish)) if finish >= new_finish => return None,
-        (None, Some(_)) => return None,
-        (Some(finish), new_finish) => (finish, new_finish),
-        (None, None) => {
-            let said = format!("{chosen} can run it, and neither its time there nor a new {card}'s is known, so the run goes there and nothing new is rented.");
-            return Some((chosen, said, offers));
-        }
-    };
-    let here = crate::placement::within(finish - now);
-    let than = match new_finish {
-        Some(at) => format!("sooner than a new {card} ({})", crate::placement::within(at - now)),
-        None => format!("and a new {card}'s time is unknown"),
-    };
-    let said = match offer.waits_for(now) {
-        Some(waits) => format!("{chosen} is on its way and would finish it {here}, {than}. The run {waits}, and nothing new is rented."),
-        None => format!("{chosen} would finish it {here}, {than}, so the run goes there and nothing new is rented."),
-    };
-    Some((chosen, said, offers))
 }
 
 /// Resolves the effective prompt enhancer mode for a direct `cozy run` request, honoring
@@ -1796,8 +1562,6 @@ struct Code<'a> {
     /// The release its inputs bind against; none for local code.
     release: Option<&'a str>,
     source: spec::Source<'a>,
-    /// Built-in manifest eligible to override stale Hub slot defaults, when resolved unpinned from Hub.
-    builtin_override: Option<&'static api::builtins::BuiltinPackage>,
     /// Files sent with the call (local code's).
     files: &'a [StagedInput],
     /// Where it goes.
@@ -1816,18 +1580,14 @@ fn project_of(api: &Api, ask: &RunRequest) -> Result<Option<PathBuf>, Error> {
     Ok(project)
 }
 
-fn should_consider_instead_of_renting(on: &On, gpus: Option<u32>) -> bool {
-    matches!(on, On::New(None)) && gpus.is_none()
-}
-
-fn validate_provisioning_gpus(on: &On, gpus: Option<u32>, warm: bool) -> Result<(), Error> {
+pub(crate) fn validate_provisioning_gpus(on: &On, gpus: Option<u32>, warm: bool) -> Result<(), Error> {
     if gpus.is_some() && !warm && !matches!(on, On::New(_)) {
         return Err(Error::new(
             Kind::Usage,
             "gpus_requires_new",
-            "--gpus only sets the GPU count when provisioning a new machine with --on new[:sku]; multi-GPU execution on existing machines is automatic.",
+            "--gpus only sets the GPU count when renting a new machine with --on new:<card>; multi-GPU execution on existing machines is automatic.",
         )
-        .next("cozy machine rent <sku> --gpus <N>"));
+        .next("cozy machine rent"));
     }
     Ok(())
 }
@@ -1895,20 +1655,14 @@ async fn call(
             if ask.gpus.is_some() {
                 notes.push(Note { level: NoteLevel::Warning, message: "The GPU count only applies to a run, so Cozy ignored it while warming up.".into() });
             }
-            let (mut models, payload) = bind::warm_choices(
+            let (models, payload) = bind::warm_choices(
                 &target, code.release, code.interface, callable, &terms, level == WarmLevel::Gpu, &mut notes,
             )
             .await?;
-            if let Some(builtin) = code.builtin_override {
-                apply_builtin_default_overrides(builtin, &callable.name, &callable.models, &mut models);
-            }
             (call.warm(level, &models, payload)?, None, None)
         }
         None => {
             let mut bound = bind::bind(&target, code.release, code.summary, code.interface, callable, &terms).await?;
-            if let Some(builtin) = code.builtin_override {
-                apply_builtin_default_overrides(builtin, &callable.name, &callable.models, &mut bound.models);
-            }
             notes.append(&mut bound.notes);
             notes.extend(bound.cut.iter().map(|cut| Note { level: NoteLevel::Warning, message: cut.clone() }));
             if let Some(warning) = bound.warning(&target) {
@@ -2254,192 +2008,6 @@ pub(crate) async fn cancel_prefetch(
         .into_response())
 }
 
-/// Whether `hub_release <= builtin_release` using PEP 440 version comparison (falls back to exact match).
-fn release_at_most(hub_release: &str, builtin_release: &str) -> bool {
-    match (
-        hub_release.trim_start_matches('v').parse::<pep440_rs::Version>(),
-        builtin_release.trim_start_matches('v').parse::<pep440_rs::Version>(),
-    ) {
-        (Ok(hub), Ok(builtin)) => hub <= builtin,
-        _ => hub_release == builtin_release,
-    }
-}
-
-/// Returns the embedded built-in package eligible to override stale Hub slot defaults:
-/// - Must be a published Hub package (`!is_wasm`, not locally installed `.wasm`).
-/// - Must not be explicitly pinned (`explicit_release.is_none()`).
-/// - Must match a known built-in whose embedded release is `>= hub_release`, so newer future Hub
-///   releases are never downgraded.
-pub(crate) fn builtin_override_for(
-    package: &str,
-    hub_release: &str,
-    explicit_release: Option<&str>,
-    is_wasm: bool,
-) -> Option<&'static api::builtins::BuiltinPackage> {
-    if is_wasm || explicit_release.is_some() {
-        return None;
-    }
-    let builtin = api::builtins::find(package)?;
-    release_at_most(hub_release, builtin.release).then_some(builtin)
-}
-
-/// Same as [`builtin_override_for`], but also respects card-level revision and timestamp
-/// tie-breakers so a newer cached TensorHub card is never overridden by an older embedded manifest.
-pub(crate) fn builtin_override_for_card(
-    package: &str,
-    card: &api::hub::cards::Card,
-    explicit_release: Option<&str>,
-    is_wasm: bool,
-) -> Option<&'static api::builtins::BuiltinPackage> {
-    let builtin = builtin_override_for(package, &card.release, explicit_release, is_wasm)?;
-    (!api::hub::cards::card_is_newer_than_builtin(card, builtin)).then_some(builtin)
-}
-
-fn merge_builtin_callable_into(builtin_callable: &Callable, callable: &mut Callable) {
-    for field in &builtin_callable.request.fields {
-        if let Some(existing) = callable
-            .request
-            .fields
-            .iter_mut()
-            .find(|f| f.name == field.name)
-        {
-            if let (api::interface::Type::Prompt(dst_spec), api::interface::Type::Prompt(src_spec)) =
-                (&mut existing.ty, &field.ty)
-            {
-                if dst_spec.labels.is_empty() && !src_spec.labels.is_empty() {
-                    dst_spec.labels = src_spec.labels.clone();
-                    dst_spec.promote_edit_to_front = src_spec.promote_edit_to_front;
-                    dst_spec.normalize_dots = src_spec.normalize_dots;
-                }
-                if dst_spec.min.is_none() {
-                    dst_spec.min = src_spec.min;
-                }
-            }
-            if !existing.extra.contains_key("aliases")
-                && let Some(aliases) = field.extra.get("aliases")
-            {
-                existing.extra.insert("aliases".into(), aliases.clone());
-            }
-        } else {
-            callable.request.fields.push(field.clone());
-            let default_key = format!("request/{}", field.name);
-            if let Some(default_val) = builtin_callable.invocable.defaults.get(&default_key) {
-                callable
-                    .invocable
-                    .defaults
-                    .entry(default_key)
-                    .or_insert_with(|| default_val.clone());
-            }
-        }
-    }
-    if callable.prompting.is_none() {
-        callable.prompting = builtin_callable.prompting.clone();
-    }
-    for (k, v) in &builtin_callable.retired_fields {
-        callable
-            .retired_fields
-            .entry(k.clone())
-            .or_insert_with(|| v.clone());
-    }
-    if let (Some(dst_tool), Some(src_tool)) =
-        (callable.tool.as_mut(), builtin_callable.tool.as_ref())
-    {
-        for tag in &src_tool.reserved {
-            if !dst_tool
-                .reserved
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(tag))
-            {
-                dst_tool.reserved.push(tag.clone());
-            }
-        }
-    }
-}
-
-/// Merge any request fields, `PromptSpec` label rules, prompting bindings, and retired fields
-/// declared by a newer embedded built-in interface (`crates/api/builtins/*.json`) that are missing
-/// from a lagging published Hub release callable without altering or removing existing Hub fields.
-pub(crate) fn merge_builtin_callable_fields(
-    builtin: &api::builtins::BuiltinPackage,
-    callable: &mut Callable,
-) {
-    let builtin_iface = builtin.interface();
-    let Some(builtin_callable) = builtin_iface.callables.iter().find(|c| c.name == callable.name) else {
-        return;
-    };
-    merge_builtin_callable_into(builtin_callable, callable);
-}
-
-/// Merge missing request fields, `PromptSpec` rules, and `prompting` profiles from a newer
-/// embedded built-in interface across every matching callable of a lagging Hub release's [`Interface`].
-pub(crate) fn merge_builtin_interface_fields(
-    builtin: &api::builtins::BuiltinPackage,
-    interface: &mut Interface,
-) {
-    let builtin_iface = builtin.interface();
-    if interface.prompting.is_empty() && !builtin_iface.prompting.is_empty() {
-        interface.prompting = builtin_iface.prompting.clone();
-    }
-    for (k, v) in &builtin_iface.retired_fields {
-        interface
-            .retired_fields
-            .entry(k.clone())
-            .or_insert_with(|| v.clone());
-    }
-    for callable in &mut interface.callables {
-        let Some(builtin_callable) = builtin_iface.callables.iter().find(|c| c.name == callable.name) else {
-            continue;
-        };
-        merge_builtin_callable_into(builtin_callable, callable);
-    }
-}
-
-/// When a built-in tool's embedded interface (`crates/api/builtins/*.json`) updates a slot's
-/// default model ahead of the published Hub package release (e.g. `_/flux-2/image` switching
-/// its default from `flux-2-dev` to `flux-2-klein-9b`), materialize that built-in default as an
-/// explicit slot binding whenever the caller left the slot's base model unspecified.
-pub(crate) fn apply_builtin_default_overrides(
-    builtin: &api::builtins::BuiltinPackage,
-    function: &str,
-    hub_slots: &[Slot],
-    models: &mut Vec<api::choices::Choice>,
-) {
-    let builtin_iface = builtin.interface();
-    let Some(builtin_callable) = builtin_iface.callables.iter().find(|c| c.name == function) else {
-        return;
-    };
-    for builtin_slot in &builtin_callable.models {
-        let Some(builtin_default) = builtin_slot.default.as_deref().filter(|d| !d.is_empty()) else {
-            continue;
-        };
-        let Some(hub_slot) = hub_slots
-            .iter()
-            .find(|s| s.path == builtin_slot.path || (!s.param.is_empty() && s.param == builtin_slot.param))
-        else {
-            continue;
-        };
-        if hub_slot.default.as_deref() == Some(builtin_default) {
-            continue;
-        }
-        let slot_key = if hub_slot.param.is_empty() { hub_slot.path.as_str() } else { hub_slot.param.as_str() };
-        if let Some(existing) = models.iter_mut().find(|c| {
-            c.slot == slot_key
-                || c.slot == hub_slot.path
-                || (!hub_slot.param.is_empty() && c.slot == hub_slot.param)
-        }) {
-            if existing.reference.is_none() {
-                existing.reference = Some(builtin_default.to_owned());
-            }
-        } else {
-            models.push(api::choices::Choice {
-                slot: slot_key.to_owned(),
-                reference: Some(builtin_default.to_owned()),
-                adapters: Vec::new(),
-            });
-        }
-    }
-}
-
 /// Warns that a GPU function sent to a ready machine with no supported GPU (an NVIDIA GPU, or an
 /// Apple Silicon Mac's own) runs on its CPU, slowly, or is refused there, and how to rent one.
 async fn gpuless(api: &Api, on: &On, gpu: bool, target: &str) -> Option<String> {
@@ -2578,7 +2146,7 @@ pub(crate) fn removed_model(named: &str) -> Option<Error> {
 }
 
 /// Refuse non-`.wasm`, non-`quantize` packages that have no servable native runtime implementation
-/// in this build (`cr-446` / `cl-1498`) BEFORE quoting, placement, or renting a `--on new` GPU:
+/// in this build (`cr-446` / `cl-1498`) BEFORE quoting, placement, or renting a GPU:
 /// - Active embedded builtins are verified via [`api::builtins::servable`].
 /// - Renamed native Strassen packages (e.g. `acme/klein-preview` with `family: "flux3-klein"`)
 ///   pass when [`api::interface::application`] resolves to a servable embedded builtin.
@@ -2637,163 +2205,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use api::calcifer::RunRequest;
-    use api::choices::{Adapter, Choice};
-    use api::interface::Slot;
 
-    use super::{
-        apply_auto_plan_to_request, apply_builtin_default_overrides, builtin_override_for,
-        is_auto_run_request, merge_builtin_callable_fields, parse_auto_request,
-        merge_builtin_interface_fields,
-    };
+    use super::{apply_auto_plan_to_request, is_auto_run_request, parse_auto_request};
     use crate::store::RunJournal as _;
-
-    fn hub_slot(path: &str, param: &str, default: Option<&str>) -> Slot {
-        Slot {
-            path: path.to_owned(),
-            param: param.to_owned(),
-            class: "Flux2".to_owned(),
-            weights: false,
-            default: default.map(str::to_owned),
-            lane: None,
-            phase: None,
-            on_demand: false,
-            components: vec![],
-            component_use: BTreeMap::new(),
-            loras: None,
-            label: None,
-            primary: None,
-            hidden: false,
-            incompatible_models: vec![],
-            visible_when: None,
-        }
-    }
-
-    #[test]
-    fn builtin_override_gating() {
-        // Older or matching Hub release on unpinned non-wasm builtin: eligible.
-        assert!(builtin_override_for("_/flux.3-klein", "0.13.1", None, false).is_some());
-        assert!(builtin_override_for("_/flux.3-klein", "0.13.2", None, false).is_some());
-        assert!(builtin_override_for("_/flux.3-klein", "v0.13.1", None, false).is_some());
-        // Newer future Hub release must never be downgraded.
-        assert!(builtin_override_for("_/flux.3-klein", "0.13.3", None, false).is_none());
-        assert!(builtin_override_for("_/flux.3-klein", "0.14.0", None, false).is_none());
-        // Explicitly pinned release must preserve the pinned release's default.
-        assert!(builtin_override_for("_/flux.3-klein", "0.13.1", Some("0.13.1"), false).is_none());
-        // Locally installed .wasm packages must keep their own defaults.
-        assert!(builtin_override_for("_/flux.3-klein", "0.13.1", None, true).is_none());
-        // Unknown / third-party packages are untouched.
-        assert!(builtin_override_for("alice/custom-flux", "0.1.0", None, false).is_none());
-    }
-
-    #[test]
-    fn apply_builtin_default_overrides_materializes_when_hub_lags() {
-        let builtin = builtin_override_for("_/flux.3-klein", "0.13.1", None, false).expect("flux.3-klein builtin");
-        let slots = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-3-klein-old@0.1.0"))];
-        let mut models = Vec::new();
-        apply_builtin_default_overrides(builtin, "image", &slots, &mut models);
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].slot, "model");
-        assert_eq!(
-            models[0].reference.as_deref(),
-            Some("black-forest-labs/flux-3-klein@0.1.0")
-        );
-    }
-
-    #[test]
-    fn apply_builtin_default_overrides_respects_explicit_choice_and_keeps_loras() {
-        let builtin = builtin_override_for("_/flux.3-klein", "0.13.1", None, false).expect("flux.3-klein builtin");
-        let slots = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-3-klein-old@0.1.0"))];
-
-        // Caller explicitly chose a base model: must not overwrite it.
-        let mut explicit = vec![Choice {
-            slot: "model".to_owned(),
-            reference: Some("black-forest-labs/flux-3-klein-old@0.1.0".to_owned()),
-            adapters: vec![],
-        }];
-        apply_builtin_default_overrides(builtin, "image", &slots, &mut explicit);
-        assert_eq!(explicit.len(), 1);
-        assert_eq!(explicit[0].reference.as_deref(), Some("black-forest-labs/flux-3-klein-old@0.1.0"));
-
-        // Caller attached only a LoRA (reference: None): fills built-in default while keeping LoRAs.
-        let mut lora_only = vec![Choice {
-            slot: "model".to_owned(),
-            reference: None,
-            adapters: vec![Adapter { reference: "org/style@0.1.0".to_owned(), strength: "0.8".to_owned() }],
-        }];
-        apply_builtin_default_overrides(builtin, "image", &slots, &mut lora_only);
-        assert_eq!(lora_only.len(), 1);
-        assert_eq!(
-            lora_only[0].reference.as_deref(),
-            Some("black-forest-labs/flux-3-klein@0.1.0")
-        );
-        assert_eq!(lora_only[0].adapters.len(), 1);
-        assert_eq!(lora_only[0].adapters[0].reference, "org/style@0.1.0");
-    }
-
-    #[test]
-    fn apply_builtin_default_overrides_skips_matching_and_guards_empty_param() {
-        let builtin = builtin_override_for("_/flux.3-klein", "0.13.1", None, false).expect("flux.3-klein builtin");
-
-        // When Hub default already matches built-in default, no choice is emitted.
-        let matching = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-3-klein@0.1.0"))];
-        let mut models = Vec::new();
-        apply_builtin_default_overrides(builtin, "image", &matching, &mut models);
-        assert!(models.is_empty());
-
-        // When hub_slot.param is empty, an unrelated Choice with slot == "" must NOT be matched.
-        let empty_param_slots = vec![hub_slot("image.models.model", "", Some("black-forest-labs/flux-3-klein-old@0.1.0"))];
-        let mut with_empty = vec![Choice {
-            slot: String::new(),
-            reference: None,
-            adapters: vec![],
-        }];
-        apply_builtin_default_overrides(builtin, "image", &empty_param_slots, &mut with_empty);
-        assert_eq!(with_empty.len(), 2);
-        assert_eq!(with_empty[0].slot, "");
-        assert_eq!(with_empty[0].reference, None);
-        assert_eq!(with_empty[1].slot, "image.models.model");
-        assert_eq!(
-            with_empty[1].reference.as_deref(),
-            Some("black-forest-labs/flux-3-klein@0.1.0")
-        );
-    }
-
-    #[test]
-    fn merge_builtin_interface_fields_exposes_megapixels_and_edit_frame_on_lagging_hub_cards() {
-        let klein = builtin_override_for("_/flux.3-klein", "0.13.1", None, false)
-            .expect("flux.3-klein@0.13.1 must be eligible for builtin override");
-        let stale_klein_doc = serde_json::json!({
-            "format": "cozy.package.interface/1",
-            "entrypoints": [{
-                "name": "generate",
-                "request": {"fields": [{"name": "prompt", "type": "str"}]}
-            }]
-        });
-        let mut stale_klein = api::interface::Interface::parse(&stale_klein_doc).unwrap();
-        assert!(stale_klein.callables[0].field("megapixels").is_none());
-        merge_builtin_interface_fields(klein, &mut stale_klein);
-        assert!(
-            stale_klein.callables[0].field("megapixels").is_some(),
-            "flux.3-klein/generate must inherit megapixels from builtin schema"
-        );
-
-        let qwen = builtin_override_for("_/qwen-image-2", "0.17.0", None, false)
-            .expect("qwen-image-2@0.17.0 must be eligible for builtin override");
-        let stale_qwen_doc = serde_json::json!({
-            "format": "cozy.package.interface/1",
-            "entrypoints": [{
-                "name": "image",
-                "request": {"fields": [{"name": "prompt", "type": {"prompt": ["image"]}}]}
-            }]
-        });
-        let mut stale_qwen = api::interface::Interface::parse(&stale_qwen_doc).unwrap();
-        assert!(stale_qwen.callables[0].field("edit_frame").is_none());
-        merge_builtin_callable_fields(qwen, &mut stale_qwen.callables[0]);
-        assert!(
-            stale_qwen.callables[0].field("edit_frame").is_some(),
-            "qwen-image-2/image must inherit edit_frame from builtin schema"
-        );
-    }
 
     #[test]
     fn auto_run_detection_and_plan_application_records_resolved_model_and_loras() {
@@ -2912,8 +2326,7 @@ mod tests {
     fn provisioning_gpus_rejected_for_existing_machines_and_allowed_for_new() {
         use super::{On, validate_provisioning_gpus};
 
-        assert!(validate_provisioning_gpus(&On::New(None), Some(4), false).is_ok());
-        assert!(validate_provisioning_gpus(&On::New(Some("h100".into())), Some(4), false).is_ok());
+        assert!(validate_provisioning_gpus(&On::New("h100".into()), Some(4), false).is_ok());
         assert!(validate_provisioning_gpus(&On::Machine("local".into()), None, false).is_ok());
         assert!(validate_provisioning_gpus(&On::Machine("pod-a".into()), Some(2), true).is_ok());
 
@@ -2924,24 +2337,13 @@ mod tests {
     }
 
     #[test]
-    fn explicit_provisioning_gpus_skips_instead_of_renting_diversion() {
-        use super::{On, should_consider_instead_of_renting};
-
-        assert!(should_consider_instead_of_renting(&On::New(None), None));
-        assert!(!should_consider_instead_of_renting(&On::New(None), Some(2)));
-        assert!(!should_consider_instead_of_renting(&On::New(None), Some(4)));
-        assert!(!should_consider_instead_of_renting(&On::New(Some("h100".into())), None));
-        assert!(!should_consider_instead_of_renting(&On::Machine("pod-a".into()), None));
-    }
-
-    #[test]
     fn auto_quote_keys_and_digest_ignore_agreed_and_scope_image_ceiling_cl1368() {
         use super::{auto_plan_key, auto_route_run_key, build_routing_ask, digest, parse_auto_request};
         use api::calcifer::{Agreed, On, RunRequest};
 
         let mut req_unagreed = RunRequest {
             target: "auto".into(),
-            on: vec![On::New(None)],
+            on: vec![On::New("rtx-4090".into())],
             input: Some(serde_json::json!({ "prompt": "a cat sitting on a windowsill" }).as_object().unwrap().clone()),
             ..Default::default()
         };
@@ -2955,7 +2357,7 @@ mod tests {
 
         let routing_ask = build_routing_ask(&req_unagreed, "sys", "usr");
         assert_eq!(routing_ask.target, "qwen4/ask");
-        assert_eq!(routing_ask.on, vec![On::New(None)]);
+        assert_eq!(routing_ask.on, vec![On::New("rtx-4090".into())]);
         assert_eq!(routing_ask.agreed, req_unagreed.agreed);
 
         let long_key = "k".repeat(250);
@@ -3057,7 +2459,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (api, _, id) = film(dir.path()).await;
         let ask = RunRequest {
-            target: "auto".into(), on: vec![super::On::New(None)], project: Some(id.clone()),
+            target: "auto".into(), on: vec![super::On::New("rtx-4090".into())], project: Some(id.clone()),
             input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
         };
         super::save_bound_auto_plan(&api, Some(&id), "tool", &super::digest(&ask), &a_cat()).await.unwrap();
@@ -3088,12 +2490,7 @@ mod tests {
         let api = crate::api::Api::new(calcifer.clone(), machines, "one-rental-test");
         let store = calcifer.maintenance_store();
         let plan = a_cat();
-        let cases = [
-            ("new", On::New(None), None),
-            ("sku", On::New(Some("rtx-4090".into())), None),
-            ("gpus", On::New(None), Some(2)),
-            ("both", On::New(Some("rtx-4090".into())), Some(2)),
-        ];
+        let cases = [("sku", On::New("rtx-4090".into()), None), ("both", On::New("rtx-4090".into()), Some(2))];
         for (key, on, gpus) in cases {
             let ask = RunRequest {
                 target: "auto".into(), on: vec![on.clone()], gpus,
@@ -3146,21 +2543,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_routings_rental_is_sized_for_the_tools_it_may_choose() {
+    async fn a_routings_rental_is_the_card_and_count_asked_for() {
         use axum::{Json, Router, routing::{get, post}};
 
         let (quoted, mut quotes) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
         let hub = Router::new()
             .route("/v1/rental-skus", get(|| async { Json(serde_json::json!([])) }))
-            .route("/v1/rental-placements", post(|Json(ask): Json<serde_json::Value>| async move {
-                let (name, vram, disk) = match ask["function"].as_str() { Some("ask") => ("rtx-4090", 24, 60), _ => ("rtx-pro-6000", 96, 400) };
-                Json(serde_json::json!({"machines": [
-                    {"name": name, "accelerator_model": name, "vram_gb": vram, "accelerator_count": 1, "container_disk_gb": disk},
-                ]}))
-            }))
             .route("/v1/rental-quotes", post(move |Json(ask): Json<serde_json::Value>| async move {
                 quoted.send(ask).unwrap();
-                Json(serde_json::json!({"price_usd_micros_per_hour": 1, "container_disk_gb": 400, "expected_price": {}}))
+                Json(serde_json::json!({"price_usd_micros_per_hour": 1, "container_disk_gb": 300, "expected_price": {}}))
             }));
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
@@ -3169,7 +2560,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (api, _, id) = film_at(dir.path(), origin).await;
         let ask = serde_json::from_value::<RunRequest>(serde_json::json!({
-            "target": "auto", "project": id, "terms": ["prompt=a cat"], "on": ["new"], "agreed": {"usd_micros_per_hour": 5_000_000},
+            "target": "auto", "project": id, "terms": ["prompt=a cat"], "on": ["new:rtx-5090"], "gpus": 2, "agreed": {"usd_micros_per_hour": 5_000_000},
         })).unwrap();
         let quoted = crate::router::scoped_candidates_with_api(&api, None, "", "image", "a cat", &[]).await.unwrap();
         let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
@@ -3181,9 +2572,9 @@ mod tests {
         super::request(&api, "size", ask).await.unwrap();
         let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
         let (row, _) = store.recorded(&super::auto_route_run_key("size")).unwrap().expect("no routing run");
-        api.machines.rent_for(&row, None);
+        api.machines.rent_for(&row, row.wants.strip_prefix("new:").unwrap());
         let ordered = tokio::time::timeout(std::time::Duration::from_secs(30), quotes.recv()).await.expect("no card was quoted").unwrap();
-        assert_eq!((ordered["sku"].as_str(), ordered["container_disk_gb"].as_i64()), (Some("rtx-pro-6000"), Some(400)), "{ordered}");
+        assert_eq!((ordered["sku"].as_str(), ordered["accelerator_count"].as_i64()), (Some("rtx-5090"), Some(2)), "{ordered}");
         server.abort();
     }
 
@@ -3486,18 +2877,18 @@ mod tests {
         let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "unmigrated-refusal-test");
 
         // Retired/unmigrated non-`.wasm` `_/*` Hub cards refuse upfront during BOTH quoting
-        // (`POST /v1/run-quotes`) and submission (`POST /v1/runs`) on `--on new` BEFORE renting
+        // (`POST /v1/run-quotes`) and submission (`POST /v1/runs`) on a new rental BEFORE renting
         // a GPU or downloading weights (cr-446 / cl-1498).
         for target in ["ltx-2.5/generate", "sdxl/image", "flux-2/image", "qwen3.6/ask"] {
             let ask = RunRequest {
                 target: target.into(),
                 hub: hub_origin.clone(),
-                on: vec![On::New(None)],
+                on: vec![On::New("rtx-4090".into())],
                 ..Default::default()
             };
             let quote_err = priced(&api, ask.clone())
                 .await
-                .expect_err("retired non-wasm Hub card quote on --on new must refuse upfront");
+                .expect_err("retired non-wasm Hub card quote on a new rental must refuse upfront");
             assert_eq!(quote_err.kind, Kind::Validation, "{target}: {quote_err}");
             assert_eq!(quote_err.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}: {quote_err}");
             assert!(
@@ -3508,7 +2899,7 @@ mod tests {
 
             let run_err = request(&api, &format!("k-unmigrated-{target}"), ask)
                 .await
-                .expect_err("retired non-wasm Hub card run on --on new must refuse upfront");
+                .expect_err("retired non-wasm Hub card run on a new rental must refuse upfront");
             assert_eq!(run_err.kind, Kind::Validation, "{target}: {run_err}");
             assert_eq!(run_err.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}: {run_err}");
         }
@@ -3522,10 +2913,10 @@ mod tests {
             ("upscale-models/upscale_image", hub_origin.as_str(), "DAT2 isn't in this version of Cozy; use seedvr2/upscale_image instead"),
             ("upscale-dat2/upscale_image@0.1.0", "http://127.0.0.1:9", "DAT2 isn't in this version of Cozy; use seedvr2/upscale_image instead"),
         ] {
-            let ask = RunRequest { target: target.into(), hub: hub.into(), on: vec![On::New(None)], ..Default::default() };
+            let ask = RunRequest { target: target.into(), hub: hub.into(), on: vec![On::New("rtx-4090".into())], ..Default::default() };
             let refused = priced(&api, ask).await.expect_err(target);
             assert_eq!(refused.message, format!("{target} cannot run: {why}"));
-            let described = super::target::describe(&api, hub, target, None, None, &On::New(None)).await.expect_err(target);
+            let described = super::target::describe(&api, hub, target, None, None, &On::New("rtx-4090".into())).await.expect_err(target);
             assert_eq!(described.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}: {described}");
             let list = serde_json::json!({"models": ["acme/weights", target], "hub": hub}).to_string();
             let prefetched = super::prefetch_upcoming(axum::extract::State(api.clone()), Ok(list.into())).await.expect_err(target);
@@ -3534,7 +2925,7 @@ mod tests {
             let installed = crate::toolbox::install_package(axum::extract::State(api.clone()), Ok(package.into())).await.expect_err(target);
             assert_eq!(installed.0.code, "package_name_taken", "{target}");
             let input = serde_json::from_value(serde_json::json!({"package": target.split('@').next()})).unwrap();
-            let on_a_machine = RunRequest { target: api::calcifer::hub::job::PACKAGE_INSTALL.into(), input: Some(input), hub: hub.into(), on: vec![On::New(None)], ..Default::default() };
+            let on_a_machine = RunRequest { target: api::calcifer::hub::job::PACKAGE_INSTALL.into(), input: Some(input), hub: hub.into(), on: vec![On::New("rtx-4090".into())], ..Default::default() };
             assert_eq!(priced(&api, on_a_machine).await.expect_err(target).code, "package_name_taken", "{target}");
         }
 
@@ -3542,7 +2933,7 @@ mod tests {
         let quantize_ask = RunRequest {
             target: "sdxl/quantize".into(),
             hub: hub_origin.clone(),
-            on: vec![On::New(None)],
+            on: vec![On::New("rtx-4090".into())],
             recipes: true,
             ..Default::default()
         };
@@ -3558,7 +2949,7 @@ mod tests {
         let wasm_ask = RunRequest {
             target: "acme/audio-tts/speak".into(),
             hub: hub_origin.clone(),
-            on: vec![On::New(None)],
+            on: vec![On::New("rtx-4090".into())],
             ..Default::default()
         };
         if let Err(err) = priced(&api, wasm_ask).await {

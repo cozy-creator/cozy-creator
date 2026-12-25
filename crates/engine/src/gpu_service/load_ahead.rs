@@ -200,7 +200,6 @@ impl Pool {
     /// Foreground calls are waiting: stop mismatched speculative staging and cancel mismatched
     /// background loads in `NodeScheduler`.
     pub(crate) fn yield_to(&self, waiting: &[String]) {
-        self.yield_queued_prewarm(waiting);
         for item in self.ahead.items.lock().unwrap().iter() {
             let staged = item.state.lock().unwrap().staged.clone();
             if let Some(stage) = staged.filter(|stage| !stage.ended() && !stage.stopped()) {
@@ -446,13 +445,16 @@ impl Pool {
         let job_id = self.host_budget.alloc_job_id();
         let (tx, rx) = mpsc::channel();
         let native = item.predicted.held.record.native_executor.as_ref();
+        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native);
         let spec = JobSpec {
             id: job_id,
             priority: JobPriority::Background,
             model_key: plan.construction.clone(),
             allowed_widths: vec![1],
             is_gang_capable: false,
-            per_rank_vram_bytes: self.plan_per_rank_vram_bytes(plan, native),
+            per_rank_vram_bytes,
+            // Nobody waits for it: with less it isn't worth loading.
+            needs_vram_bytes: Some(per_rank_vram_bytes),
             concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, native),
             per_rank_host_ram_bytes: self
                 .plan_strassen_host_ram_bytes(plan)

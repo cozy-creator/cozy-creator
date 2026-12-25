@@ -5,7 +5,7 @@ import { retireMedia } from "../app/media"
 import { percentOf } from "../panels/format"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
-import { BufferedImage } from "./BufferedImage"
+import { BufferedImage, cutStyle } from "./BufferedImage"
 import { useCanvasStore } from "./context"
 import { useFocusLayer } from "./FocusFrame"
 import { clearGlimpsedAt, Glimpse } from "./media/Glimpse"
@@ -30,7 +30,7 @@ import type { VideoPlayback } from "./timeline/Player"
 export { downloadable, sourceOf, type Source } from "./mediaViewModel"
 export { Answer, Ghosts, Spread, useWords, type SpreadPicture } from "./media/MakingBackdrop"
 export { Player } from "./media/MediaPlayer"
-export { Preview, Thumb, useHeldMedia, usePreview, WalkedFrames, type PreviewHover } from "./media/Thumb"
+export { Preview, Thumb, useHeldMedia, usePreview, WalkedFrames } from "./media/Thumb"
 
 /** A project's view closed (its vault locked): what this page drew of it is forgotten, and what it's still asking for is let go. */
 export function revokeProjectMedia(project: string) {
@@ -142,11 +142,15 @@ const MEDIA_RENDERERS: MediaRendererMap = {
       <BufferedImage
         sha256={state.drawn?.sha256 ?? null}
         originalPath={state.drawn?.path}
+        cut={state.drawn?.cut}
         neighborPaths={state.neighborPaths}
         neighbors={state.neighbors}
         onSize={ctx.setAspect}
         onShown={ctx.onShown}
       />
+    ),
+    pixelsNote: state.own && state.drawn?.cut && (
+      <img src={state.own} alt="" draggable={false} decoding="sync" style={cutStyle(state.drawn.cut)} />
     ),
   }),
   frame_picture: (state, ctx) => ({

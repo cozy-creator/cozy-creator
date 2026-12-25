@@ -152,12 +152,6 @@ pub struct BuiltinPackage {
     pub package: &'static str,
     /// Additional accepted package names / legacy spellings (`_/flux-3-klein`).
     pub aliases: &'static [&'static str],
-    /// Canonical release version of the `cozy.package/1` manifest.
-    pub release: &'static str,
-    /// Monotonic card revision within `release` used to break ties against equal-version Hub cards.
-    pub revision: u64,
-    /// RFC 3339 UTC timestamp when this manifest was last updated (tie-breaker after `revision`).
-    pub updated_at: &'static str,
     /// Application entrypoint (`module:app`) passed in `executor_api::Start.application`.
     pub application: &'static str,
     /// Human-readable one-line summary (also drives `tool::title`).
@@ -208,9 +202,6 @@ const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
     BuiltinPackage {
         package: spec.id,
         aliases: spec.aliases,
-        release: spec.release,
-        revision: spec.revision,
-        updated_at: spec.updated_at,
         application: spec.application,
         summary: spec.summary,
         runtime,
@@ -268,11 +259,12 @@ impl BuiltinPackage {
         tool::title(&self.shown(), self.summary)
     }
 
-    /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`],
-    /// stamping any verified runtime `OperationDescriptor::schema_hash` registered for this
+    /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`], its release
+    /// [`crate::RELEASE`], stamping any verified runtime `OperationDescriptor::schema_hash` registered for this
     /// built-in package's entrypoints (`GEMINI-NEXT-11` §4 #6).
     pub fn interface_value(&self) -> Value {
         let mut doc = self.spec.to_package_manifest_json();
+        doc["release"] = crate::RELEASE.into();
         stamp_interface_schema_hashes(&mut doc);
         doc
     }
@@ -313,7 +305,7 @@ impl BuiltinPackage {
     /// All canvas tools (`@app.tool` entrypoints producing media or text) declared by this package.
     pub fn tools(&self) -> Vec<Tool> {
         let interface = self.interface();
-        let mut tools = tool::tools_of(self.package, self.release, &interface, self.summary);
+        let mut tools = tool::tools_of(self.package, crate::RELEASE, &interface, self.summary);
         let title = self.title();
         for t in &mut tools {
             t.package_title = title.clone();
@@ -760,27 +752,6 @@ mod tests {
                 apps.insert(builtin.application),
                 "duplicate built-in application {}",
                 builtin.application
-            );
-            assert!(
-                builtin
-                    .release
-                    .trim_start_matches('v')
-                    .parse::<pep440_rs::Version>()
-                    .is_ok(),
-                "{} must declare a valid release version: {:?}",
-                builtin.package,
-                builtin.release
-            );
-            assert!(
-                builtin.revision >= 1,
-                "{} must declare revision >= 1",
-                builtin.package
-            );
-            assert!(
-                builtin.updated_at.parse::<jiff::Timestamp>().is_ok(),
-                "{} must declare a valid RFC 3339 updated_at timestamp: {:?}",
-                builtin.package,
-                builtin.updated_at
             );
             let value = builtin.interface_value();
             assert_eq!(
@@ -1427,7 +1398,7 @@ mod tests {
         );
 
         let klein = find("flux.3-klein").expect("flux.3-klein builtin");
-        let mut manifest = klein.spec.to_package_manifest_json();
+        let mut manifest = klein.interface_value();
         stamp_interface_schema_hashes_with(&mut manifest, |pkg, ep| {
             registry.schema_hash(pkg, ep).map(str::to_owned)
         });

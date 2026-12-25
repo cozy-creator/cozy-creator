@@ -83,9 +83,6 @@ const ENTRIES: &[EntrypointSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/character",
     aliases: &[],
-    release: "0.1.0",
-    revision: 1,
-    updated_at: "2026-12-24T00:00:00Z",
     title: "Character",
     summary: "Prepare character sheets and alternative Looks from still images.",
     runtime: RuntimeKind::Strassen,

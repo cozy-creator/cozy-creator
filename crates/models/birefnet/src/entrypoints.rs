@@ -1,6 +1,5 @@
 //! Pure typed `#[entrypoint]` + `TypedEntrypointPackage` implementation of BiRefNet
-//! (`_/birefnet/remove_background`): ZERO raw request JSON parsing, ZERO legacy
-//! `ModelPlugin`/`ModelSession`, and ONE immutable [`BiRefNetResolvedRequest`] shared by
+//! (`_/birefnet/remove_background`): ZERO raw request JSON parsing and ONE immutable [`BiRefNetResolvedRequest`] shared by
 //! preparation and execution (`cr-455`).
 
 #![forbid(unsafe_code)]
@@ -14,6 +13,11 @@ use cozy_plugin_spec::{ImageFormat, ModelInputs as _};
 use strassen::adapter::ModelWorkload;
 use strassen::author::encode_f32_slice;
 use strassen::prelude::*;
+use strassen_media::image::RgbImage;
+use strassen_media::mask::{
+    AlphaMatte, composite_on_rgb, composite_on_white, composite_rgba_cutout,
+};
+use strassen_media::resize::bilinear_interpolate_planes_f32;
 use strassen_model::{
     BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, ModelError,
     TypedEntrypointPackage, TypedPrepareCtx, WeightSlots, resolve_prepared_or,
@@ -23,11 +27,11 @@ use crate::config::{
     BiRefNetConfig, COMPONENT_NAME, infer_birefnet_config_from_component,
     looks_like_birefnet_component,
 };
-use crate::model::{
-    AlphaMatte, RgbImage, birefnet_alpha_forward, composite_on_rgb, composite_on_white,
-    composite_rgba_cutout, mount_birefnet_checkpoint, preprocess_rgb_imagenet,
-    resize_bilinear_plane,
-};
+use crate::model::{birefnet_alpha_forward, mount_birefnet_checkpoint, preprocess_rgb_imagenet};
+
+fn media_author_err(err: strassen_media::MediaError) -> AuthorError {
+    AuthorError::Strassen(strassen::Error::Config(err.to_string()))
+}
 
 const MODEL_SLOT: &str = "model";
 const INPUT_ARTIFACT_ID: &str = "birefnet_input";
@@ -155,7 +159,7 @@ async fn remove_background(
     let host_img = req.open_image(&img_handle).await?;
     let (iw, ih) = (host_img.width(), host_img.height());
     let rgb_img =
-        RgbImage::new(iw as usize, ih as usize, host_img.to_rgb8()?).map_err(AuthorError::Strassen)?;
+        RgbImage::new(iw as usize, ih as usize, host_img.to_rgb8()?).map_err(media_author_err)?;
 
     let s = cfg.input_size;
     let nchw = preprocess_rgb_imagenet(&rgb_img, s, cfg.imagenet_mean, cfg.imagenet_std)
@@ -190,10 +194,11 @@ async fn remove_background(
         });
     }
 
-    let resized_alpha = resize_bilinear_plane(&raw_alpha, s, s, iw as usize, ih as usize)
-        .map_err(AuthorError::Strassen)?;
-    let alpha = AlphaMatte::from_f32(iw as usize, ih as usize, resized_alpha)
-        .map_err(AuthorError::Strassen)?;
+    let resized_alpha =
+        bilinear_interpolate_planes_f32(&raw_alpha, 1, s, s, ih as usize, iw as usize, false)
+            .map_err(media_author_err)?;
+    let alpha =
+        AlphaMatte::from_f32(iw as usize, ih as usize, resized_alpha).map_err(media_author_err)?;
 
     if req.tap_enabled() {
         let alpha_f32: Vec<f32> = alpha.alpha_u8.iter().map(|&a| f32::from(a) / 255.0).collect();
@@ -204,17 +209,16 @@ async fn remove_background(
     let rgba_bytes = match plan.output_mode {
         BiRefNetOutputMode::RgbaCutout => {
             composite_rgba_cutout(&rgb_img, &alpha)
-                .map_err(AuthorError::Strassen)?
-                .0
+                .map_err(media_author_err)?
                 .data
         }
         BiRefNetOutputMode::WhiteBackground => {
-            let white = composite_on_white(&rgb_img, &alpha).map_err(AuthorError::Strassen)?;
-            strassen_media::image::rgb8_to_rgba8(&white.0.data)
+            let white = composite_on_white(&rgb_img, &alpha).map_err(media_author_err)?;
+            strassen_media::image::rgb8_to_rgba8(&white.data)
         }
         BiRefNetOutputMode::CustomRgb(bg) => {
-            let comp = composite_on_rgb(&rgb_img, &alpha, bg).map_err(AuthorError::Strassen)?;
-            strassen_media::image::rgb8_to_rgba8(&comp.0.data)
+            let comp = composite_on_rgb(&rgb_img, &alpha, bg).map_err(media_author_err)?;
+            strassen_media::image::rgb8_to_rgba8(&comp.data)
         }
         BiRefNetOutputMode::AlphaMask => alpha
             .alpha_u8
@@ -296,7 +300,7 @@ fn birefnet_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering BiRefNet's `#[entrypoint]`
-/// (`remove_background`) with ZERO raw request JSON parsing and ZERO `ModelPlugin`/`ModelSession`.
+/// (`remove_background`) with ZERO raw request JSON parsing.
 pub fn package() -> TypedEntrypointPackage {
     TypedEntrypointPackage::new(&BIREFNET_SPEC)
         .with_entrypoint(&REMOVE_BACKGROUND_REGISTRATION, prepare_remove_background)

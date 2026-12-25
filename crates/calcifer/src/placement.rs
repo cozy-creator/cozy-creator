@@ -6,7 +6,7 @@
 //! machine known, the one that starts soonest (cl-1279, 11-19). Only a machine on this cozy's minor is quoted (`Machines::current`). A
 //! quote reserves nothing: two clients that pick one machine are settled by its queue. This computer's `local`, which stops after 15 idle minutes, starts to be quoted, so its finish counts
 //! its start (cl-894). A rental on its way is quoted as it will picture itself once it serves (`coming`, cl-915): a job may wait for one
-//! that finishes it sooner than any machine up now. A `new` run weighs a rental against them (`runs::instead_of_renting`).
+//! that finishes it sooner than any machine up now.
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
@@ -23,20 +23,18 @@ use api::{
 use crate::{
     api::Api,
     store::now_ms,
-    update::{rc_version, same_minor, this_release},
+    update::{rc_version, same_minor},
 };
 
 /// Within this share of the soonest finish (or a second), two machines finish together.
 const TIE: f64 = 0.02;
 
 /// What is being placed by [`candidates`]: its project (if any), any explicitly named `--on`
-/// targets, and placement mode (`remote_only` for `instead_of_renting`, `fallback` for
-/// never-an-unnamed-peer fallback).
+/// targets, and whether it falls back from them (`fallback`: never an unnamed peer).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Work<'a> {
     pub project: Option<&'a str>,
     pub named: &'a [On],
-    pub remote_only: bool,
     pub fallback: bool,
 }
 
@@ -60,14 +58,6 @@ impl<'a> Work<'a> {
         Self {
             project,
             fallback: true,
-            ..Default::default()
-        }
-    }
-
-    pub(crate) fn instead_of_renting(project: Option<&'a str>) -> Self {
-        Self {
-            project,
-            remote_only: true,
             ..Default::default()
         }
     }
@@ -109,10 +99,11 @@ fn encrypted_peer_refusal(skipped: &[String]) -> Error {
         Kind::Forbidden,
         "encrypted_project_peer_forbidden",
         format!(
-            "{names} is someone else's computer, so this encrypted project's work stays on yours — no machine of yours is available right now; run it on a new rental with `--on new`."
+            "{names} is someone else's computer, so this encrypted project's work stays on yours — no machine of yours is available right now; run it on a new rental with `--on new:<card>`."
         ),
     )
-    .next("cozy run … --on new")
+    .next("cozy run … --on new:<card>")
+    .next("cozy machine rent")
 }
 
 /// Verifies that `machine` is allowed to run new work for the project at `project_root`, yielding
@@ -155,7 +146,7 @@ pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
 }
 
 /// The ONE producer of candidate machine sets for every placement path (runs, renders,
-/// `instead_of_renting`, fallback, queue, Responses, auto-BiRefNet, prefetch, VLM asks).
+/// fallback, queue, Responses, auto-BiRefNet, prefetch, VLM asks).
 ///
 /// Order:
 /// 1. Account's live machines (skipping migrated peers that still need pairing).
@@ -164,9 +155,8 @@ pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
 ///    Fails closed (returns an error) if `work.project` cannot be resolved.
 /// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines: if a peer is
 ///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
-///    falls back to the user's own machines (or refuses naming `--on new` when none can run).
+///    falls back to the user's own machines (or refuses, naming a new rental, when none can run).
 /// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
-/// 5. Remote-only (`work.remote_only`): excludes `local` (for `instead_of_renting`).
 pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error> {
     let encrypted = match work.project {
         Some(named) => {
@@ -195,7 +185,7 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
     let own_pool = api::calcifer::render_set(&own_rows);
     let usable_own_pool: Vec<On> = own_pool
         .iter()
-        .filter(|on| (!on.is_local() || here) && (!work.remote_only || !on.is_local()))
+        .filter(|on| !on.is_local() || here)
         .cloned()
         .collect();
     let full_pool = if encrypted || work.fallback {
@@ -238,7 +228,7 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
     };
 
     let mut warnings = Vec::new();
-    let mut machines = if requested.is_empty() {
+    let machines = if requested.is_empty() {
         full_pool
     } else if encrypted {
         let mut kept = Vec::with_capacity(requested.len());
@@ -259,23 +249,16 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
             }
         }
         if kept.is_empty() {
-            if work.remote_only && work.named.is_empty() {
-                usable_own_pool
-            } else if usable_own_pool.is_empty() {
+            if usable_own_pool.is_empty() {
                 return Err(encrypted_peer_refusal(&skipped));
-            } else {
-                usable_own_pool
             }
+            usable_own_pool
         } else {
             kept
         }
     } else {
         requested
     };
-
-    if work.remote_only {
-        machines.retain(|on| !on.is_local());
-    }
 
     Ok(Candidates {
         encrypted,
@@ -435,20 +418,17 @@ pub(crate) struct Picture {
 }
 
 /// The benchmarks a quote of `named` functions stands on (cl-1024): each one's release's (`org/pkg/fn@release`), as its kept card has
-/// them, else its package's newest kept release's (a root queued on a machine names no release); and, for each, the Hub's per-card
-/// speeds as its placement answer last said them. Read here, never asked: a card is kept when its release is first read.
+/// them, else its package's newest kept release's (a root queued on a machine names no release; a built-in's is Cozy's, which the Hub
+/// has no card of). Read here, never asked: a card is kept when its release is first read.
 pub(crate) fn references(hubs: &crate::rentals::Hubs, named: &[String]) -> References {
     let (root, hub) = (hubs.home().root(), hubs.default_origin());
     let mut references = References::default();
     for target in named.iter().filter(|target| !target.starts_with("sha256:")) {
         let (path, release) = target.split_once('@').map_or((target.as_str(), None), |(path, release)| (path, Some(release)));
         let Some((package, _)) = path.rsplit_once('/').filter(|(package, _)| package.contains('/')) else { continue };
-        let release = release.map(str::to_owned).or_else(|| tensorfs::format::newest_by(cards::kept_releases(root, &hub, package), |r| r));
+        let release = release.filter(|_| !api::builtins::is_builtin(package)).map(str::to_owned).or_else(|| tensorfs::format::newest_by(cards::kept_releases(root, &hub, package), |r| r));
         if let Some(card) = release.and_then(|release| cards::kept(root, &hub, package, &release)) {
             references.add(package, &card.benchmarks());
-        }
-        if let Some(speeds) = crate::project::fit::speeds_now(&hub, target) {
-            references.add_speeds(target, speeds);
         }
     }
     for (package, rows) in kept_benchmarks(root, &hub) {
@@ -966,7 +946,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
         return Err(format!("it isn't working ({})", broken.message));
     }
     // Any version takes work (cl-1069); one on an older minor this computer may move is updated first, and placed once it's done.
-    let own = this_release();
+    let own = api::RELEASE;
     if update
         && !same_minor(&frame.node.version, own)
         && !rc_version()
@@ -991,7 +971,7 @@ pub(crate) fn said(offer: &Offer, now: i64) -> String {
     let warm = if offer.warm { ", warm" } else { "" };
     let fetch = match offer.fetch_bytes {
         0 => String::new(),
-        bytes => format!(", {} to download", crate::bytes(bytes as f64)),
+        bytes => format!(", at least {} to download", crate::bytes(bytes as f64)),
     };
     let preparing = match offer.prepare_ms / 1000 {
         0 => String::new(),
@@ -1072,12 +1052,16 @@ pub(crate) fn unable_line(offer: &Offer, verb: &str) -> String {
 pub(crate) fn cant(offers: &[Offer]) -> Option<Error> {
     let offer = unable(offers)?;
     Some(if offer.no_gpu() {
-        Error::new(Kind::Unavailable, "machine_no_gpu", no_gpu_line(offer, "run")).remedy("Run it on a machine with a GPU, or a new rental with --on new.")
+        Error::new(Kind::Unavailable, "machine_no_gpu", no_gpu_line(offer, "run")).remedy("Run it on a machine with a GPU, or rent one with --on new:<card>.")
+            .next("cozy machine rent")
     } else if offer.insufficient_gpus() {
         Error::new(Kind::Unavailable, api::estimate::INSUFFICIENT_GPUS, insufficient_gpus_line(offer, "run"))
-            .remedy("Lower --gpus, pick a machine with more GPUs, or rent a multi-GPU machine with --on new.")
+            .remedy("Lower --gpus, pick a machine with more GPUs, or rent one with --on new:<card> --gpus N.")
+            .next("cozy machine rent")
     } else {
-        Error::new(Kind::Unavailable, "machine_disk_full", no_room_line(offer, "run")).remedy("Free up disk space, or run it on a new rental with --on new.")
+        Error::new(Kind::Unavailable, "machine_disk_full", no_room_line(offer, "run"))
+            .remedy("Free up disk space, or rent a machine with --on new:<card>.")
+            .next("cozy machine rent")
     })
 }
 
@@ -1290,51 +1274,25 @@ mod tests {
         std::fs::write(plain_dir.join("project.db"), b"").unwrap();
         let plain_str = plain_dir.to_string_lossy().to_string();
 
-        // 1. `instead_of_renting` (`remote_only: true`, unnamed): encrypted project MUST NEVER return peers.
-        let instead_enc = candidates(
-            &api,
-            &Work {
-                project: Some(&enc_str),
-                named: &[],
-                fallback: false,
-                remote_only: true,
-            },
-        )
-        .unwrap();
-        assert!(
-            instead_enc.machines.is_empty(),
-            "instead_of_renting must skip both compute and vault_peer for encrypted project, got: {:?}",
-            instead_enc.machines
-        );
-
-        // Unencrypted project DOES see the peers as remote candidates.
-        let instead_plain = candidates(
-            &api,
-            &Work {
-                project: Some(&plain_str),
-                named: &[],
-                fallback: false,
-                remote_only: true,
-            },
-        )
-        .unwrap();
-        assert!(instead_plain.machines.contains(&On::Machine("peer-compute".into())));
-        assert!(instead_plain.machines.contains(&On::Machine("peer-vault".into())));
+        // 1. Naming no machine, an encrypted project never gets a peer, and any other project does.
+        let peers = [On::Machine("peer-compute".into()), On::Machine("peer-vault".into())];
+        let unnamed = candidates(&api, &Work::for_project(Some(&enc_str))).unwrap().machines;
+        assert!(!unnamed.iter().any(|on| peers.contains(on)), "{unnamed:?}");
+        let unnamed = candidates(&api, &Work::for_project(Some(&plain_str))).unwrap().machines;
+        assert!(peers.iter().all(|peer| unnamed.contains(peer)), "{unnamed:?}");
 
         // 2. Named `--on peer-compute` and `--on peer-vault` on encrypted project:
-        //    skipped with exact warning and falls back to `local`.
+        //    skipped with exact warning and falls back to `local`, or refused where this computer can't render.
         for peer in ["peer-compute", "peer-vault"] {
             let named = [On::Machine(peer.into())];
-            let res = candidates(
-                &api,
-                &Work {
-                    project: Some(&enc_str),
-                    named: &named,
-                    fallback: false,
-                    remote_only: false,
-                },
-            )
-            .unwrap();
+            let res = candidates(&api, &Work::named(Some(&enc_str), &named));
+            if !platform::Os::CURRENT.local_inference() {
+                let err = res.unwrap_err();
+                assert_eq!(err.code, "encrypted_project_peer_forbidden");
+                assert!(err.message.contains("--on new:<card>"), "{}", err.message);
+                continue;
+            }
+            let res = res.unwrap();
             assert_eq!(
                 res.warnings,
                 vec![format!(
@@ -1345,27 +1303,7 @@ mod tests {
                 !res.machines.iter().any(|m| m == &On::Machine(peer.into())),
                 "peer {peer} must not remain in candidates"
             );
-            if platform::Os::CURRENT.local_inference() {
-                assert_eq!(res.machines, vec![On::Machine("local".into())]);
-            }
-
-            // With remote_only (no own remote machine available), refuses naming `--on new`.
-            let err = candidates(
-                &api,
-                &Work {
-                    project: Some(&enc_str),
-                    named: &named,
-                    fallback: false,
-                    remote_only: true,
-                },
-            )
-            .unwrap_err();
-            assert_eq!(err.code, "encrypted_project_peer_forbidden");
-            assert!(
-                err.message.contains("--on new"),
-                "refusal must name --on new: {}",
-                err.message
-            );
+            assert_eq!(res.machines, vec![On::Machine("local".into())]);
         }
 
         // 3. `verify_project_machine` refuses both peers for encrypted project, allows `local`.

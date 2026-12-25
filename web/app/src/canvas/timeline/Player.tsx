@@ -2,8 +2,9 @@
 // ruler with a playhead. An Edit's track holds its clips (VideoEditor); a take's, its segments (Segments).
 import { type CSSProperties, useEffect } from "react"
 import { Icon, type IconName } from "../../ui/Icon"
+import { isTextInput } from "../../ui/press"
 import { useSignal } from "../../ui/signal"
-import { typing, useFullScreen } from "../FullScreen"
+import { useFullScreen } from "../FullScreen"
 import { playerMuted, playerVolume, setPlayerVolume, togglePlayerMute } from "./audio"
 import { marks, rulerLabel, timecode } from "./model"
 import { type Playback, VideoPlayback } from "./playback"
@@ -28,7 +29,7 @@ export function Transport({ playback, frames, fps, remember, pictured }: { playb
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.repeat) return
-      if (typing(event.target)) return
+      if (isTextInput(event.target, { includeSelect: true })) return
       if (remember && !event.shiftKey && event.key.toLowerCase() === "b") {
         event.preventDefault()
         remember()

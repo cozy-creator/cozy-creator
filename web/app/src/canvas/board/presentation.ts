@@ -10,6 +10,8 @@ import {
   type GlimpseFrame,
   type NodeRecord,
 } from "../CanvasStore"
+import { compactAutoWords, shapeFallback } from "../cardViewModel"
+import type { CropRect } from "../cropMath"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
 import { lookupTool } from "../autoRoute"
@@ -17,10 +19,8 @@ import { ratioWords } from "../ratios"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
 import { settled } from "../../panels/runs/words"
-import { orbitOf } from "../Orbit"
 import { type NodeState, viewState } from "../StateDot"
-import { aspectOf, displayAspect, HEAD, hexOf, isPicture, makes, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
-import { stripRolePrefix } from "../ranges"
+import { aspectOf, displayAspect, HEAD, hexOf, isPicture, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
 
@@ -56,6 +56,7 @@ export interface ScenePicture {
   kind: string
   alpha?: boolean
   shape?: number
+  cut?: CropRect
   /** A landed image glimpse is read directly from the run's output endpoint. */
   glimpse?: GlimpseFrame
 }
@@ -126,10 +127,10 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   }
   const shown = shownOf(view)
   const own = view.ui.preview && (!view.ui.preview.sha256 || !shown || hexOf(shown.sha256) === view.ui.preview.sha256)
-  if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image" }
+  if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image", cut: shown?.cut?.rect }
   // A file kept on another computer has no thumbnail here: it says where it is instead (as the RC's canvas did; asking 404s).
-  if (shown && !shown.absent && ["image", "video", "audio"].includes(shown.field)) {
-    return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined }
+  if (shown && (!shown.absent || shown.cut) && ["image", "video", "audio"].includes(shown.field)) {
+    return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined, cut: shown.cut?.rect }
   }
   const glimpse = glimpseOf(view)
   // Once a single-image output lands locally (`item.url` truthy), `arriving` flips false before
@@ -142,25 +143,20 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   return undefined
 }
 
-/** Compact auto-from label for the narrow canvas card footer: `<edit:image_1>` / `<plate:image_1>` -> `image_1`. */
-export function compactAutoFrom(autoFrom: string): string {
-  return stripRolePrefix(autoFrom.replace(/^<|>$/g, ""))
-}
-
 function shapeOf(view: NodeRecord, tools: Map<string, Tool>): string {
   const asset = view.asset
   if (!asset || view.ui.shape) return view.ui.shape ? ratioWords(view.ui.shape) : ""
   const field = fieldsOf(asset, tools).find((held) => held.type === "shape")
   const value = field ? valueIn(view, field.field) : undefined
   if (typeof value === "string" && ratioOf(value)) return ratioWords(value)
-  const shown = shownOf(view)
+  const shown = shownOf(view, Boolean(asset.fields?.character))
   const asked = asset.prefixes?.find((version) => version.number === shown?.number)?.aspect_ratio
   if (asked && ratioOf(asked)) return ratioWords(asked)
   const measured = displayAspect(shown)
   if (measured) return ratioWords(measured)
   if (!field) return ""
-  if (field.auto) return view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` · ${compactAutoFrom(view.ui.autoFrom)}` : ""}` : "Auto"
-  return ratioWords(typeof field.default === "string" && ratioOf(field.default) ? field.default : String(field.ratios?.[0] ?? "1:1"))
+  if (field.auto) return compactAutoWords(view)
+  return ratioWords(shapeFallback(field))
 }
 
 function slotsOf(store: CanvasStore, links?: Record<string, string>): EntitySlot[] {
@@ -180,7 +176,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const { view, name } = node
   const asset = view.asset
   const tools = store.tools.get()
-  const shown = shownOf(view)
+  const shown = shownOf(view, Boolean(asset?.fields?.character))
   const placing = placingOf(view)
   const kind = view.entity?.kind ?? shown?.field ?? placing?.media ?? asset?.kind ?? "file"
   const values = valuesOf(view)
@@ -236,7 +232,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)
   const from = continued && continued.name !== name ? `from ${continued.name}` : ""
   let note = ""
-  if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
+  if (shown?.absent && !shown.cut && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
   else if (!output && asset?.fields?.character) {
     const count = characterOf(valueIn(view, "character"))?.rawPins.length

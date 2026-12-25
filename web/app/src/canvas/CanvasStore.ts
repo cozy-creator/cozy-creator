@@ -1,6 +1,7 @@
 import type { Board, CanvasNode } from "./board/Board"
+import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
-import { ApiError, type Client, type Write } from "../api/client"
+import { ApiError, type Client, type CropAssetResponse, type Write } from "../api/client"
 import { type Action, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
 import { newerRun } from "../api/queries"
@@ -21,7 +22,6 @@ import type {
   MainFile,
   NoGpu,
   NoRoom,
-  RentFor,
   Returned,
   Run,
   RunQuote,
@@ -69,8 +69,7 @@ import {
   splitRolePrefix,
   stripRolePrefix,
 } from "./ranges"
-import { orbitOf } from "./Orbit"
-import { addPhotos } from "./character/edit"
+import { addPhotos, editLook, update as updateCharacter } from "./character/edit"
 import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
 import {
@@ -84,13 +83,16 @@ import {
   madeHere,
   makes,
   NARROWEST,
+  orbitOf,
   paints,
   ratioOf,
   reshapes,
   selectedOf,
   sentShape,
+  type Cut,
   type Shown,
   shownOf,
+  takeScope,
   toolName,
   newTakeId,
   type Taking,
@@ -98,6 +100,7 @@ import {
   underOf,
   valueIn,
   valuesOf,
+  viewedFailedVersion,
   watched,
   widthFor,
 } from "./shown"
@@ -118,8 +121,8 @@ import {
   snapshotDraftFields,
   updateDraftTake,
 } from "./draftTakes"
-import { canDraftNewTake, orderTakes } from "./takeOrder"
-import { isEditPlate, mentionsIn, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
+import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
+import { indefiniteArticle, isEditPlate, mentionsIn, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
 import { clipOf, wire } from "./timeline/model"
 import { PageHistory, type Target } from "./history"
 import {
@@ -278,13 +281,12 @@ export interface CanvasPorts {
   forget: (names: string[]) => void
   forgotten: (names: string[]) => void
   askMachine: () => void
-  rent: (pick?: RentFor | null) => void
+  rent: () => void
   showWaited: (machine: string, on: string) => void
   leaveHere: () => void
   openHere: (name: string) => void
   duplicate: (names: string[]) => void
   placeFiles: (files: File[] | PendingImage, then: (name: string) => void, near?: string) => void
-  fitHere: (only?: boolean) => void
   hereRenamed: (name: string) => void
   machines: () => string[]
   onFirstRead?: (held: boolean) => void
@@ -305,7 +307,6 @@ const DEFAULT_PORTS: CanvasPorts = {
   openHere: () => {},
   duplicate: () => {},
   placeFiles: () => {},
-  fitHere: () => {},
   hereRenamed: () => {},
   machines: () => [],
 }
@@ -748,7 +749,17 @@ export class CanvasStore {
     this.viewport = null
     if (this.inPlace) {
       const id = this.byLocalName.get(this.inPlace.name)
-      if (id) this.patchUiById(id, { here: undefined, hereWords: undefined })
+      if (id) {
+        this.patchUiById(id, {
+          here: undefined,
+          hereWords: undefined,
+          timelineOpen: undefined,
+          characterLook: undefined,
+          characterDraft: undefined,
+          characterPreview: undefined,
+          characterSheet: undefined,
+        })
+      }
     }
     this.inPlace = null
     this.restZoom = null
@@ -1160,24 +1171,11 @@ export class CanvasStore {
   }
 
   private orderedRailFor(rec: NodeRecord) {
-    const asset = rec.asset
-    if (!asset) return []
-    const pending = takingOf(rec)
-    const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-    const waiting = !pending.length && !making.length && (rec.ui.queued || isRenderAsked(rec))
-    const minNumber = Math.max(rec.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
-    const drafts = this.draftTakes.get(rec.id)?.drafts ?? []
-    return orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber, drafts })
+    return projectNodeTakes(rec, this.draftTakes.get(rec.id)?.drafts ?? []).items
   }
 
   private highestTakeNumberOf(rec: NodeRecord): number {
-    const asset = rec.asset
-    if (!asset) return 0
-    let maxNum = Math.max(rec.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
-    for (const item of this.orderedRailFor(rec)) {
-      if (typeof item.number === "number" && item.number > maxNum) maxNum = item.number
-    }
-    return maxNum
+    return projectNodeTakes(rec, this.draftTakes.get(rec.id)?.drafts ?? []).highestNumber
   }
 
   private ensureDraftForId(id: NodeId, persistNow = true): DraftTake | null {
@@ -1218,31 +1216,6 @@ export class CanvasStore {
   snapshotActiveDraft(name: string) {
     const id = this.byLocalName.get(name)
     if (id) this.syncActiveDraftFromLive(id, true, false)
-  }
-
-  /**
-   * Commits field updates directly into a draft slot that is currently in the background
-   * (e.g., when a Prompt Enhancer stream finishes for Draft 1 while the user is editing Draft 2).
-   */
-  commitBackgroundDraftFields(
-    name: string,
-    draftId: string,
-    updater: (fields: Record<string, unknown>) => Record<string, unknown>,
-  ): boolean {
-    const rec = this.get(name)
-    if (!rec) return false
-    const id = rec.id
-    const cur = this.draftTakes.get(id)
-    if (!cur) return false
-    const target = cur.drafts.find((draft) => draft.id === draftId)
-    if (!target) return false
-    const nextFields = snapshotDraftFields(updater({ ...target.fields }))
-    const updated = updateDraftTake(cur, draftId, { tool: target.tool, fields: nextFields })
-    if (updated === cur) return true
-    this.draftTakes.set(id, updated)
-    this.persistDraftTakesNow()
-    this.notify(rec.localName)
-    return true
   }
 
   private fetchVersionInputs(
@@ -1288,7 +1261,7 @@ export class CanvasStore {
 
   /**
    * Syncs the live Calcifer box's tool and fields to match `target` without leaving stale
-   * overrides from the previous draft or touching box-level metadata (`node_kind`, `description`).
+   * overrides from the previous draft or touching box-level metadata (`BOX_LEVEL_FIELDS`).
    */
   private applyDraftSnapshot(id: NodeId, target: DraftSeed) {
     const rec = this.getById(id)
@@ -1421,7 +1394,7 @@ export class CanvasStore {
       this.updateRecord(id, (cur) => ({
         ...cur,
         render: clearWatchOverlay(cur.render),
-        ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
+        ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
       }))
       return created.draft
     }
@@ -1458,7 +1431,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
+      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
     }))
     return created.draft
   }
@@ -1476,6 +1449,7 @@ export class CanvasStore {
     if (!target) return
     const onDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     if (onDraft && curState.activeDraftId === draftId) {
+      if (rec.ui.timelineOpen) this.patchUiById(id, { timelineOpen: undefined })
       this.focusing = key
       return
     }
@@ -1493,7 +1467,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
+      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
     }))
   }
 
@@ -1531,7 +1505,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
+            ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
           }))
         } else {
           this.notify(key)
@@ -1551,7 +1525,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: undefined, viewed: undefined, continuing: undefined, continuingFps: undefined },
+            ui: { ...cur.ui, hereWords: undefined, timelineOpen: undefined, viewed: undefined, continuing: undefined, continuingFps: undefined },
           }))
         } else {
           this.notify(key)
@@ -1577,6 +1551,7 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: true,
+        timelineOpen: undefined,
         ...(alreadyOnDraft ? {} : { continuing: undefined, continuingFps: undefined }),
       },
     }))
@@ -2052,6 +2027,7 @@ export class CanvasStore {
       entityLinked,
       began: this.began,
       wholeBegan: this.wholeBegan,
+      beganOf: state.beganOf,
     }
   }
 
@@ -2291,7 +2267,8 @@ export class CanvasStore {
     let nextViewed = renderRes.viewedChange ? renderRes.viewedChange.value : cur.ui.viewed
     if (
       nextViewed !== undefined &&
-      (nextViewed === asset.version || !asset.prefixes?.some((held) => held.number === nextViewed))
+      ((!asset.fields?.character && nextViewed === asset.version) ||
+        !asset.prefixes?.some((held) => held.number === nextViewed))
     ) {
       nextViewed = undefined
     }
@@ -2322,7 +2299,8 @@ export class CanvasStore {
     const nextQueued = snapshot.queued.has(asset.name)
     const nextNoRoom = snapshot.noRoom.get(asset.name)
     const nextNoGpu = snapshot.noGpu.get(asset.name)
-    const nextSlid = renderRes.slid !== undefined ? renderRes.slid : cur.ui.slid
+    // A take this page showed before Calcifer had it (a crop) is there already.
+    const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
     const nextMaxVersion = nextMaxVersionSeen > 0 ? nextMaxVersionSeen : cur.ui.maxVersionSeen
     let nextTakeSlots = cur.ui.takeSlots
     if (cur.ui.takeSlots) {
@@ -2379,7 +2357,7 @@ export class CanvasStore {
             hereWords: nextHereWords,
             continuing: nextContinuing,
             continuingFps: nextContinuingFps,
-            ...(renderRes.slid !== undefined ? { slid: renderRes.slid } : {}),
+            slid: nextSlid,
             ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
             takeSlots: nextTakeSlots,
           }
@@ -2914,6 +2892,10 @@ export class CanvasStore {
         ...(clearDraftMode ? { hereWords: undefined, continuing: undefined, continuingFps: undefined } : {}),
       },
     }))
+    if (asset.fields?.character) {
+      this.patchUi(rec.localName, { viewed: number, characterDraft: false, characterPreview: undefined })
+      return
+    }
     this.view(rec.localName, number === asset.version ? undefined : number)
   }
 
@@ -2941,6 +2923,31 @@ export class CanvasStore {
     )
   }
 
+  /** What's inside `rect` of picture `number` (none: the one it shows), as the box's next take: on the screen at once, `size` large, and saved behind it. */
+  cropTake(name: string, number: number | undefined, rect: CropRect, size: { width: number; height: number }, saved?: () => void) {
+    const rec = this.get(name)
+    const asset = rec?.asset
+    if (!rec || !asset) return
+    const from = asset.prefixes?.find((held) => held.number === number)?.main ?? shownOf(rec)
+    if (!from) return
+    const versions = asset.prefixes?.length ? asset.prefixes : [{ number: 1, prefix: "", main: from }]
+    const key = rec.localName
+    const { viewed } = rec.ui
+    const next = Math.max(rec.ui.maxVersionSeen ?? 0, highestVersionIn(asset), 1) + 1
+    const cut: Cut = { of: number ?? shownOf(rec)?.number ?? 1, path: from.path, rect }
+    const main = { ...from, ...size, display_aspect: undefined, run: undefined, absent: true, cut }
+    const edit = this.step(`Cropped ${key}`, [key])
+    this.over<CropAssetResponse>(
+      key,
+      { prefixes: [...versions, { number: next, prefix: "", main }], versions: versions.length + 1, version: next, approved: next, pinned: true },
+      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(number === undefined ? {} : { version: number }), ...rect }, write),
+      "crop",
+      edit,
+      { adds: next, done: saved, refused: () => this.view(key, viewed) },
+    )
+    this.pickTake(key, next)
+  }
+
   beginImageEdit(name: string, number?: number) {
     const rec = this.get(name)
     if (!rec?.asset?.tool) return
@@ -2954,11 +2961,6 @@ export class CanvasStore {
       this.writeOnOpen = key
       this.ports.openHere(key)
     }
-  }
-
-  finishImageEdit(name: string) {
-    void this.save(name)
-    this.patchUi(name, { hereWords: undefined })
   }
 
   async beginVideoPickup(name: string, frame: number) {
@@ -2983,7 +2985,7 @@ export class CanvasStore {
         }
       }
       const fps = shown.fps ?? FPS
-      const cut = pickupAt(frame, framesIn(shown.duration_ms, fps), tool.pickup)
+      const cut = pickupAt(frame, framesIn(shown, fps), tool.pickup)
       this.ports.focusFit?.()
       this.updateRecord(id, (cur) => ({
         ...cur,
@@ -2991,6 +2993,7 @@ export class CanvasStore {
         ui: {
           ...cur.ui,
           hereWords: true,
+          timelineOpen: undefined,
           continuing: cut ? { take: `<${cur.localName}.${number}>`, out_frame: cut } : undefined,
           continuingFps: fps,
         },
@@ -3010,7 +3013,7 @@ export class CanvasStore {
     const snap = lookupTool(this.tools.get(), rec.asset?.tool, rec.asset?.kind)?.pickup
     if (!snap || file?.field !== "video") return
     const fps = file.fps ?? FPS
-    const last = framesIn(file.duration_ms, fps)
+    const last = framesIn(file, fps)
     const end = pickupAt(last, last, snap)
     if (end === null) return this.note(`Take ${number} of ${from} is too short for this tool to continue from`)
     this.updateRecord(rec.id, (cur) => ({
@@ -3019,6 +3022,7 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: true,
+        timelineOpen: undefined,
         continuing: { take: `<${mentionFrom(cur.localName, from, number)}>`, out_frame: end },
         continuingFps: fps,
       },
@@ -3063,7 +3067,13 @@ export class CanvasStore {
       ...cur,
       render: watchTakeOverlay(cur.render, take, runNumber),
       run: runNumber !== undefined && this.runs.has(runNumber) ? this.runs.get(runNumber) : cur.run,
-      ui: { ...cur.ui, hereWords: words || undefined, viewed: undefined },
+      ui: {
+        ...cur.ui,
+        hereWords: words || undefined,
+        timelineOpen: undefined,
+        viewed: undefined,
+        ...(asset.fields?.character ? { characterDraft: false } : {}),
+      },
     }))
   }
 
@@ -3208,17 +3218,18 @@ export class CanvasStore {
     if (!rec || !asset) return
     const key = rec.localName
     const id = rec.id
-    if (!also.take) this.sayLeftOut(key, asset)
-    if (!also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
-    const wasEditingDraft = Boolean(rec.ui.hereWords) && !watched(rec)
+    // A timeline render owns the selected interval, independently of a draft prompt or pickup.
+    if (!also.videoSpan && !also.take) this.sayLeftOut(key, asset)
+    if (!also.videoSpan && !also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
+    const wasEditingDraft = !also.videoSpan && Boolean(rec.ui.hereWords) && !watched(rec)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
     const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
 
     const take = also.take ?? newTakeId()
-    if (!also.take) this.aims.set(id, take)
+    if (!also.videoSpan && !also.take) this.aims.set(id, take)
     also = { ...also, take }
 
-    const local = madeHere(asset.tool)
+    const local = !also.videoSpan && madeHere(asset.tool)
     const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
     const saved = this.save(key)
     if (!on.length) {
@@ -3247,7 +3258,7 @@ export class CanvasStore {
 
     this.updateRecord(id, (cur) => ({
       ...cur,
-      render: addOptimisticTake(cur.render, take),
+      render: addOptimisticTake(cur.render, take, also.characterLook),
       ui:
         submittingSlotNumber !== undefined
           ? { ...cur.ui, takeSlots: { ...cur.ui.takeSlots, [take]: submittingSlotNumber } }
@@ -3256,18 +3267,19 @@ export class CanvasStore {
 
     const aimed = this.aims.get(id) === take
     if (aimed) this.aims.delete(id)
-    if (aimed || wasEditingDraft) {
+    if (aimed || wasEditingDraft || Boolean(also.characterLook)) {
       this.watchTake(key, take, false, true)
     }
     this.clearAssetLevelFailures(id)
     this.updateRecord(id, (cur) => ({
       ...cur,
-      render: startRenderOverlay(cur.render, { takeId: take }),
+      render: startRenderOverlay(cur.render, { takeId: take, characterLook: also.characterLook }),
       ui: {
         ...cur.ui,
         waiting: undefined,
         scrub: undefined,
         ...(wasEditingDraft ? { hereWords: undefined, continuing: undefined, continuingFps: undefined } : {}),
+        ...(also.characterLook ? { characterDraft: false, characterPreview: take, viewed: undefined } : {}),
       },
     }))
 
@@ -3290,6 +3302,8 @@ export class CanvasStore {
                 pickup: also.pickup,
                 takes: [take],
                 character_look: also.characterLook,
+                video_span: also.videoSpan,
+                gpus: also.gpus,
                 ...(also.agreed ? { agreed: also.agreed } : {}),
                 question: also.question,
                 returned: also.returned,
@@ -3310,10 +3324,10 @@ export class CanvasStore {
     })
   }
 
-  async renderQuote(name: string, on: string, also: Also = {}): Promise<RunQuote | null> {
+  async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.save(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { character_look: also.characterLook, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
@@ -3374,14 +3388,20 @@ export class CanvasStore {
       const failed = turnsOf(rec).filter((turn) => turn.failure && turn.asked).at(-1)
       return failed ? this.askAgain(name, failed) : undefined
     }
+    const also: Also = rec.asset.fields?.character
+      ? {
+          characterLook: viewedFailedVersion(rec)?.character_look ?? takeScope(rec).look?.id ?? "default",
+          take: newTakeId(),
+        }
+      : {}
     if (!this.ports.machines().length) {
-      this.patchUiById(rec.id, { waiting: {} })
+      this.patchUiById(rec.id, { waiting: also })
       this.note(`No machine is up to render ${name} on: rent one, and it renders there`, undefined, {
         action: { label: "Rent", run: () => this.ports.rent() },
       })
       return
     }
-    this.run(rec.localName)
+    this.run(rec.localName, also)
   }
 
   join(name: string) {
@@ -3445,7 +3465,7 @@ export class CanvasStore {
 
   // ─── Optimistic Row Patches (`over`) ──────────────────────────────────────
 
-  private overlayPatch(id: NodeId, row: Partial<Asset>): { patchId: number; ack(seq: MutationSeq, etag?: string): void; drop(): void } {
+  private overlayPatch(id: NodeId, row: Partial<Asset>, adds?: number): { patchId: number; ack(seq: MutationSeq, etag?: string): void; drop(): void } {
     const patchId = ++this.nextPatchId
     const rec = this.getById(id)
     if (rec) {
@@ -3453,6 +3473,7 @@ export class CanvasStore {
         type: "user_overlay_patch",
         patchId,
         row,
+        adds,
         baseRev: rec.serverAsset?.etag ?? null,
       })
     }
@@ -3475,12 +3496,12 @@ export class CanvasStore {
     send: (served: string, write: Write, show: (row: Partial<Asset>) => void) => Promise<T | null>,
     what: string,
     edit: string | undefined,
-    then?: { done?(answer: T): void; refused?(): void; gone?(): void },
+    then?: { adds?: number; done?(answer: T): void; refused?(): void; gone?(): void },
   ) {
     const rec = this.get(name)
     if (!rec?.asset) return
     const id = rec.id
-    let shown = row ? this.overlayPatch(id, row) : undefined
+    let shown = row ? this.overlayPatch(id, row, then?.adds) : undefined
     const show = (later: Partial<Asset>) => {
       if (!shown && this.getById(id)) shown = this.overlayPatch(id, later)
     }
@@ -3517,7 +3538,14 @@ export class CanvasStore {
     const key = rec.localName
     const targetVersion = asset.prefixes.find((held) => held.number === number)
     const succeededCount = asset.prefixes.filter((held) => !held.failure).length
-    if (!asset.tool && asset.kind !== "text" && !targetVersion?.failure && succeededCount === 1 && !asset.making?.length) {
+    if (
+      !asset.tool &&
+      !asset.fields?.character &&
+      asset.kind !== "text" &&
+      !targetVersion?.failure &&
+      succeededCount === 1 &&
+      !asset.making?.length
+    ) {
       const open = this.inPlace?.name === key
       this.remove([key])
       if (open) this.ports.leaveHere()
@@ -3526,7 +3554,16 @@ export class CanvasStore {
     const edit = this.step(`Discarded ${asset.noun} ${number} of ${key}`, [key])
     let note = 0
     this.dropTake(key, number, edit, () => dismiss(note))
-    const stands = asset.approved === number ? ` It was the approved one, so ${name} now shows its newest.` : ""
+    const charApproved = Boolean(
+      asset.fields?.character &&
+        targetVersion?.id &&
+        characterOf(valueIn(rec, "character"))?.looks.some((look) => look.approved === targetVersion.id),
+    )
+    const stands = charApproved
+      ? " It was the approved take for this Look; approve another take to use it downstream."
+      : asset.approved === number
+        ? ` It was the approved one, so ${name} now shows its newest.`
+        : ""
     const readers = (this.state?.assets ?? [])
       .filter((other) => other.name !== key && other.reads?.some((read) => read.name === key && read.version === number))
       .map((other) => other.name)
@@ -3539,22 +3576,47 @@ export class CanvasStore {
   private dropTake(key: string, number: number, edit: string, refused?: () => void) {
     const rec = this.get(key)
     const asset = rec?.asset
+    const targetVersion = asset?.prefixes?.find((held) => held.number === number)
     const left = asset?.prefixes?.filter((held) => held.number !== number)
     if (!rec || !asset || !left) return
     const approved = asset.approved === number
     const nextStanding = [...left].reverse().find((held) => !held.failure)?.number
+    let nextFields: Asset["fields"] | undefined
+    if (asset.fields?.character && targetVersion?.id) {
+      const currentChar = characterOf(valueIn(rec, "character"))
+      if (currentChar?.looks.some((look) => look.takes.some((take) => take.id === targetVersion.id))) {
+        nextFields = {
+          ...asset.fields,
+          character: {
+            ...currentChar,
+            looks: currentChar.looks.map((look) => {
+              if (!look.takes.some((take) => take.id === targetVersion.id)) return look
+              const takes = look.takes.filter((take) => take.id !== targetVersion.id)
+              if (look.approved === targetVersion.id) {
+                const { approved: _a, description: _d, ...rest } = look
+                return { ...rest, takes }
+              }
+              return { ...look, takes }
+            }),
+          } as unknown as NonNullable<Asset["fields"]>[string],
+        }
+      }
+    }
     const gone: Partial<Asset> = {
       prefixes: left,
       versions: left.length,
       version: asset.version === number ? nextStanding : asset.version,
       ...(approved ? { approved: undefined, pinned: false } : {}),
+      ...(nextFields ? { fields: nextFields } : {}),
     }
     const wasViewed = rec.ui.viewed === number
+    const wasPreview = Boolean(targetVersion?.id && rec.ui.characterPreview === targetVersion.id)
     const backToDraft = wasViewed && !nextStanding && !asset.sha256 && Boolean(asset.tool) && !asset.timeline
     const nextMaxVersionSeen = Math.max(rec.ui.maxVersionSeen ?? 0, highestVersionIn(asset), number)
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
-      ...(backToDraft ? { hereWords: true } : {}),
+      ...(wasPreview ? { characterPreview: undefined } : {}),
+      ...(backToDraft ? { hereWords: true, timelineOpen: undefined } : {}),
       ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
@@ -3754,13 +3816,17 @@ export class CanvasStore {
     const key = rec.localName
     if (asset.fields?.character) {
       const source = file.from && this.get(file.from)
-      const media = source && file.number && versionIn(source.asset, file.number)?.main
-      if (media && media.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${file.number}`])
+      const version = source
+        ? file.number
+          ? versionIn(source.asset, file.number)
+          : source.asset?.prefixes?.find((held) => !held.failure && held.main?.sha256 === file.sha256)
+        : undefined
+      if (version?.main && version.main.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${version.number}`])
       else this.note("Choose a saved photo.")
       return true
     }
     if (!asset.tool && asset.kind !== file.field) {
-      this.note(`${key} is ${an(asset.kind)} ${asset.kind} box, so it can't take ${an(file.field)} ${file.field}`)
+      this.note(`${key} is ${indefiniteArticle(asset.kind)} ${asset.kind} box, so it can't take ${indefiniteArticle(file.field)} ${file.field}`)
       return true
     }
     const own = file.from !== undefined && nameKey(file.from) === nameKey(key)
@@ -3862,7 +3928,7 @@ export class CanvasStore {
     const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
     const words = holdsPictures(rec.asset)
       ? "Its images stay."
-      : `It's still ${an(rec.asset.kind)} ${rec.asset.kind} box.`
+      : `It's still ${indefiniteArticle(rec.asset.kind)} ${rec.asset.kind} box.`
     this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}. ${words}`)
   }
 
@@ -3922,7 +3988,17 @@ export class CanvasStore {
 
   toggleApproved(name: string, number: number) {
     this.looked(name)
-    const asset = this.get(name)?.asset
+    const rec = this.get(name)
+    const asset = rec?.asset
+    if (rec && asset?.fields?.character) {
+      const { versions, look } = takeScope(rec)
+      const id = versions.find(v => v.number === number)?.id
+      if (id && look && look.approved !== id) {
+        void updateCharacter(this, rec.id, editLook(look.id, current =>
+          current.takes.some(t => t.id === id) ? { ...current, approved: id, description: undefined } : current))
+      }
+      return
+    }
     if (asset?.prefixes?.find((held) => held.number === number)?.failure) return
     if (asset?.pinned && asset.approved === number) {
       this.unpin(name)
@@ -4053,6 +4129,7 @@ export class CanvasStore {
         runNumber: run,
       }),
       ...(optimistic && cur.run?.number === run ? { run: optimistic } : {}),
+      ...(take.id && cur.ui.characterPreview === take.id ? { ui: { ...cur.ui, characterPreview: undefined } } : {}),
     }))
 
     const making = take.id ? {} : { making: asset.making?.filter((num) => num !== take.run) }
@@ -4109,6 +4186,9 @@ export class CanvasStore {
         (rec.run && !settled(rec.run)),
     )
     const asked = this.chatOf(name) ? turnsOf(rec).filter((turn) => turn.live).at(-1) : undefined
+    const canceledLook = rec.asset?.fields?.character
+      ? (takingOf(rec)[0]?.characterLook ?? takeScope(rec).look?.id ?? "default")
+      : undefined
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined
     const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
     if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
@@ -4142,7 +4222,15 @@ export class CanvasStore {
         }
         this.readAfter([id])
         const currentName = this.getById(id)?.localName ?? name
-        this.note(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => (asked ? this.askAgain(currentName, asked) : this.run(currentName)) } })
+        this.note(`Canceled ${name}'s render`, undefined, {
+          action: {
+            label: "Undo",
+            run: () =>
+              asked
+                ? this.askAgain(currentName, asked)
+                : this.run(currentName, canceledLook ? { characterLook: canceledLook, take: newTakeId() } : undefined),
+          },
+        })
       },
       refused: (error) => {
         const current = this.getById(id)
@@ -6724,8 +6812,4 @@ export class CanvasStore {
       },
     })
   }
-}
-
-function an(kind: string): string {
-  return /^[aeiou]/i.test(kind) ? "an" : "a"
 }

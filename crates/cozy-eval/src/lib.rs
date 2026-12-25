@@ -18,9 +18,9 @@
 
 pub mod arena;
 pub mod bench;
+mod calcifer;
 pub mod manifest;
 pub mod metrics;
-pub mod prompt_expander;
 pub mod protocols;
 mod render_cache;
 pub mod report;
@@ -80,12 +80,6 @@ pub enum EvalError {
     /// Pure-Rust media codec/resize error from `strassen-media`.
     #[error("media error: {0}")]
     Media(#[from] strassen_media::MediaError),
-    /// Face detector / matcher error from `face-detailer`.
-    #[error("face-detailer error: {0}")]
-    FaceDetailer(#[from] face_detailer::FaceDetailerError),
-    /// Face alignment / ArcFace embedder error from `face-swap`.
-    #[error("face-swap error: {0}")]
-    FaceSwap(#[from] face_swap::FaceSwapError),
 }
 
 /// Convenience result alias for `cozy-eval`.
@@ -166,41 +160,21 @@ pub use metrics::vlm_judge::{
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,
 };
-pub use prompt_expander::{
-    ArmOutcome, ArmRunStatus, ArmSummaryStats, BlindSlotMapping, CalciferRewriteHttpClient,
-    ItemComparisonRecord, ModelComparisonSummary, OfficialPeConfig,
-    OrderingVerdict, PROMPT_EXPANDER_SCHEMA_VERSION, PromptContractChecks, PromptExpanderArm,
-    PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderItem, PromptExpanderReport,
-    PromptExpanderScorers, TrackComparisonSummary, apply_item_shard, build_arm_request_payload,
-    build_calcifer_box_fields, build_prompt_expander_report, check_prompt_contracts,
-    detect_self_judge_warning, deterministic_blind_order, discover_calcifer_holder,
-    evaluate_ordering_verdict, extract_mention_tokens, find_live_calcifer_holder_in_paths,
-    infer_dry_run_profile_id, normalize_raw_prompt_for_model, official_pe_config_for,
-    official_pe_for_model, parse_shard_spec, percent_encode_path_segment,
-    profile_preserves_angle_mentions, render_blind_abc_strip, render_prompt_expander_html,
-    render_prompt_expander_markdown, resolve_hub_prompt_expander_corpus,
-    resolve_hub_prompt_expander_corpus_with_calcifer, resolve_prompt_field_for_box,
-    resolve_prompt_expander_models, resolve_token_for_calcifer_url, run_prompt_expander_benchmark,
-    run_prompt_expander_benchmark_with_scorers, save_prompt_expander_json,
-    scope_prompt_ref_mentions, scoped_box_name, scoped_item_hash, scoped_ref_asset_name,
-    select_best_arm_for_track, verify_calcifer_bound_call, verify_corpus_references,
-    verify_preserved_mentions,
-};
 pub use protocols::{
-    AbsenceCheckResult, AbsenceItemResult, DpgItemResult, DpgNodeResult, DpgProtocolSummary,
+    DpgItemResult, DpgNodeResult, DpgProtocolSummary,
     EvalProtocolMode, GEditCategoryScore, GEditProtocolSummary, GEDIT_OFFICIAL_CATEGORIES,
     GenEvalCategoryStats, GenEvalConstraintResult, GenEvalItemResult, GenEvalProtocolSummary,
     MAX_OCR_CHARS, MAX_OCR_WORDS, OcrItemResult, OcrProtocolSummary, OcrTargetScore,
     ProtocolReports, VBENCH2_PROXY_PROTOCOL_NOTE, VBench2ProtocolSummary, aggregate_dpg_protocol,
     aggregate_gedit_protocol,
     aggregate_geneval_protocol, aggregate_ocr_protocol, aggregate_vbench2_protocol,
-    build_absence_prompt, build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt,
+    build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt,
     compute_protocol_reports, dpg_expected_count, dpg_expected_yes, effective_expected_text,
-    evaluate_absence_results, evaluate_dpg_dependency_graph, evaluate_geneval_results,
-    extract_quoted_text, format_dpg_question_for_vqa, grade_absence_item, grade_dpg_item,
+    evaluate_dpg_dependency_graph, evaluate_geneval_results,
+    extract_quoted_text, format_dpg_question_for_vqa, grade_dpg_item,
     grade_geneval_item, grade_ocr_item, grade_ocr_with_targets, is_counting_dpg_question,
     levenshtein_distance, normalize_ocr_text, normalized_levenshtein_similarity,
-    parse_absence_response, parse_dpg_vqa_response, parse_expected_count, parse_geneval_response,
+    parse_dpg_vqa_response, parse_expected_count, parse_geneval_response,
     parse_ocr_response, parse_protocol_modes, resolve_dpg_questions, score_ocr_targets,
 };
 pub use report::{

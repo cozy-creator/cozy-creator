@@ -1,8 +1,6 @@
 //! Parameterized 4-for-1 MiniMax-H3 ViT Decoder (`Video3d` 36L, `Image2d` 24L, `PH3Image3d` 36L)
 //! on the unified Strassen Developer API (`Ops<'g>` + `Request<'r>`).
 
-use std::time::Instant;
-
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{InferenceProfile, QuantPolicy};
 use strassen::author::BiasMode;
@@ -10,21 +8,17 @@ use strassen::prelude::*;
 use strassen::SmArch;
 use tensorfs::format::Component;
 
-use strassen_media::tiling::{
-    LatentStats, TileGridPlan, concat_axis_f32, pad_temporal_latents_f32, slice_axis_f32,
-    stitch_tiles_f32,
-};
+use strassen_media::tiling::{LatentStats, TileGridPlan};
 pub use strassen_media::tiling::Rgb8FrameChunk;
-
-use crate::video_io::stitch_host_tiles;
-
-use crate::video_vae::distributed::{
-    H3FollowerSlicePayload, H3SliceFrameLayout, H3SliceStitchPipeline, H3TemporalWindowSlice,
-    H3WindowSliceAssembler,
+use strassen_model::tiled_vae::{
+    DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
+    SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan, decode_spatial_tiled_with_oom_retry,
+    probe_and_prepare_vram,
 };
+
 use crate::video_vae::tiling::{
-    CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD,
-    H3SpatialDecodePlan, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP,
+    CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD, MIN_OVERLAP,
+    PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP,
     TemporalDecodePlan, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
     denormalize_ncthw_to_rgb8_frames,
 };
@@ -385,36 +379,28 @@ pub fn resolve_h3_vae_tile_batch_size(
     } else {
         min_batch
     };
-    let tiles = tiles.max(1);
-    let max_batch = raw_batch.max(1).min(tiles);
-    // Balance multi-chunk splits evenly (e.g. `28` tiles with `max_batch = 16` -> `[14, 14]`
-    // instead of `[16, 12]`) so every chunk shares ONE graph shape, ONE `CompiledPlan`, and ONE
-    // captured CUDA Graph without increasing launch count or exceeding `max_batch`.
-    let chunks = tiles.div_ceil(max_batch);
-    tiles.div_ceil(chunks).min(max_batch).max(1)
+    TiledVaePlan::balanced_tile_batch(tiles, raw_batch)
 }
 
 pub fn estimate_h3_video_decode_working_set_bytes(
     cfg: &H3ViTDecoderConfig,
     pix_h: usize,
     pix_w: usize,
-    plan: H3SpatialDecodePlan,
     free_vram_bytes: u64,
 ) -> u64 {
     const MIB: u64 = 1024 * 1024;
     let ratio = cfg.patch_size_s.max(1);
     let (safe_h, safe_w) = (pix_h.max(ratio), pix_w.max(ratio));
-    let (num_tiles, max_th, max_tw) = match plan {
-        H3SpatialDecodePlan::Untiled => (1, safe_h, safe_w),
-        H3SpatialDecodePlan::Tiled { tile_size, min_overlap } => {
-            match TileGridPlan::build(safe_h, safe_w, tile_size, min_overlap, ratio) {
-                Ok(g) => (
-                    g.num_tiles().max(1),
-                    g.y.lengths.iter().copied().max().unwrap_or(safe_h),
-                    g.x.lengths.iter().copied().max().unwrap_or(safe_w),
-                ),
-                Err(_) => (1, safe_h, safe_w),
-            }
+    let (num_tiles, max_th, max_tw) = if safe_h <= cfg.tile_size && safe_w <= cfg.tile_size {
+        (1, safe_h, safe_w)
+    } else {
+        match TileGridPlan::build(safe_h, safe_w, cfg.tile_size, cfg.min_overlap, ratio) {
+            Ok(g) => (
+                g.num_tiles().max(1),
+                g.y.lengths.iter().copied().max().unwrap_or(safe_h),
+                g.x.lengths.iter().copied().max().unwrap_or(safe_w),
+            ),
+            Err(_) => (1, safe_h, safe_w),
         }
     };
     let seq_len = (cfg.temporal_window_latents().max(1) as u64)
@@ -431,22 +417,6 @@ pub fn estimate_h3_video_decode_working_set_bytes(
         * (cfg.out_channels.max(3) as u64)
         * 6;
     hidden_bytes.saturating_add(scratch_bytes).saturating_add(clip_bytes).saturating_mul(2).saturating_add(512 * MIB)
-}
-
-pub fn select_h3_video_decode_tiling(
-    cfg: &H3ViTDecoderConfig,
-    pix_h: usize,
-    pix_w: usize,
-    _free_vram_bytes: u64,
-) -> H3SpatialDecodePlan {
-    if pix_h <= cfg.tile_size && pix_w <= cfg.tile_size {
-        H3SpatialDecodePlan::Untiled
-    } else {
-        H3SpatialDecodePlan::Tiled {
-            tile_size: cfg.tile_size,
-            min_overlap: cfg.min_overlap,
-        }
-    }
 }
 
 /// Build exact partial SplitHalf RoPE `(cos, sin)` tables of shape `[seq_len, rotary_dim / 2]`
@@ -691,269 +661,82 @@ struct CachedVaeWindowConst<'r> {
     zero_cls_dev: Tensor<'r>,
 }
 
+/// Per-decode device constant cache for [`forward_h3_vit_decoder_tiles`] tile chunks.
 #[derive(Default)]
-struct H3DecodePhaseAcc {
-    /// CPU graph-record / cache-lookup / async GPU kernel enqueue time (`req.compute`).
-    gpu_submit_ms: f64,
-    /// Blocking GPU stream completion + D2H readback wait (`req.readback`, dominated on CUDA by
-    /// the asynchronous 36-layer ViT GPU compute kernels enqueued by `req.compute`).
-    gpu_exec_and_readback_ms: f64,
-    stitch_ms: f64,
-    rgb8_ms: f64,
-    windows: usize,
-    eff_batch: usize,
-    const_cache_hits: usize,
+pub struct H3VaeTileContext<'r> {
+    const_cache: Option<CachedVaeWindowConst<'r>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_decoder_tiles_batch_host<'r>(
-    req: &mut Request<'r>,
-    slot: &str,
-    cfg: &H3ViTDecoderConfig,
-    tiles_f32: &[f32],
-    tile_shape: &[usize],
-    act_dtype: DType,
-    free_vram_bytes: u64,
-    const_cache: &mut Option<CachedVaeWindowConst<'r>>,
-    acc: &mut H3DecodePhaseAcc,
-) -> Result<HostTensor> {
-    let (tiles, frames, height, width) = match cfg.mode {
-        H3DecoderMode::Image2d => (tile_shape[0], 1usize, tile_shape[2], tile_shape[3]),
-        H3DecoderMode::Video3d | H3DecoderMode::PH3Image3d => {
-            (tile_shape[0], tile_shape[2], tile_shape[3], tile_shape[4])
-        }
-    };
-    let seq_len = frames * height * width + cfg.num_suffix_tokens();
-    let eff_batch = resolve_h3_vae_tile_batch_size(cfg, seq_len, tiles, free_vram_bytes);
-    acc.eff_batch = eff_batch;
+impl<'r> H3VaeTileContext<'r> {
+    pub fn new() -> Self {
+        Self { const_cache: None }
+    }
 
-    let const_key = (frames, height, width, act_dtype);
-    let hit = const_cache.as_ref().is_some_and(|c| c.key == const_key);
-    if hit {
-        acc.const_cache_hits += 1;
-    } else {
-        let (cos_f32, sin_f32, half) = build_h3_vit_decoder_rope_tables(cfg, frames, height, width);
-        let cos_dev = req
-            .import(HostTensor::from_f32(&cos_f32, vec![seq_len, half])?)
-            .await?;
-        let sin_dev = req
-            .import(HostTensor::from_f32(&sin_f32, vec![seq_len, half])?)
-            .await?;
-        let zero_cls_dev = req
+    pub fn clear(&mut self) {
+        self.const_cache = None;
+    }
+
+    /// Execute one already-sized tile batch chunk (`[chunk_tiles, C, ...]`) on `req`.
+    pub async fn decode_tile_chunk(
+        &mut self,
+        req: &mut Request<'r>,
+        slot: &str,
+        cfg: &H3ViTDecoderConfig,
+        tiles_f32: &[f32],
+        tile_shape: &[usize],
+        act_dtype: DType,
+    ) -> AuthorResult<HostTensor> {
+        let (frames, height, width) = match cfg.mode {
+            H3DecoderMode::Image2d => (1usize, tile_shape[2], tile_shape[3]),
+            H3DecoderMode::Video3d | H3DecoderMode::PH3Image3d => {
+                (tile_shape[2], tile_shape[3], tile_shape[4])
+            }
+        };
+        let seq_len = frames * height * width + cfg.num_suffix_tokens();
+        let const_key = (frames, height, width, act_dtype);
+        if self.const_cache.as_ref().is_none_or(|c| c.key != const_key) {
+            let (cos_f32, sin_f32, half) =
+                build_h3_vit_decoder_rope_tables(cfg, frames, height, width);
+            let cos_dev = req
+                .import(HostTensor::from_f32(&cos_f32, vec![seq_len, half])?)
+                .await?;
+            let sin_dev = req
+                .import(HostTensor::from_f32(&sin_f32, vec![seq_len, half])?)
+                .await?;
+            let zero_cls_dev = req
+                .import(HostTensor::from_f32_as(
+                    &vec![0.0f32; cfg.dim()],
+                    vec![1, 1, cfg.dim()],
+                    act_dtype,
+                )?)
+                .await?;
+            self.const_cache = Some(CachedVaeWindowConst {
+                key: const_key,
+                cos_dev,
+                sin_dev,
+                zero_cls_dev,
+            });
+        }
+        let cached = self.const_cache.as_ref().expect("populated above");
+        let in_dev = req
             .import(HostTensor::from_f32_as(
-                &vec![0.0f32; cfg.dim()],
-                vec![1, 1, cfg.dim()],
+                tiles_f32,
+                tile_shape.to_vec(),
                 act_dtype,
             )?)
             .await?;
-        *const_cache = Some(CachedVaeWindowConst {
-            key: const_key,
-            cos_dev,
-            sin_dev,
-            zero_cls_dev,
-        });
-    }
-    let cached = const_cache.as_ref().expect("populated above");
-    let cos_dev = &cached.cos_dev;
-    let sin_dev = &cached.sin_dev;
-    let zero_cls_dev = &cached.zero_cls_dev;
-
-    let slot_owned = slot.to_owned();
-    if tiles <= eff_batch {
-        let in_dev = req
-            .import(HostTensor::from_f32_as(tiles_f32, tile_shape.to_vec(), act_dtype)?)
-            .await?;
-        let t_submit = Instant::now();
+        let slot_owned = slot.to_owned();
         let out_dev = req
-            .compute(&(&in_dev, cos_dev, sin_dev, zero_cls_dev), |ops, (x, c, s, cls)| {
-                let scoped = ops.slot(&slot_owned)?;
-                forward_h3_vit_decoder_tiles(&scoped, cfg, x, c, s, cls)
-            })
-            .await?;
-        acc.gpu_submit_ms += t_submit.elapsed().as_secs_f64() * 1000.0;
-        let t_rb = Instant::now();
-        let host = req.readback(&out_dev).await?;
-        acc.gpu_exec_and_readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
-        return Ok(host);
-    }
-
-    let mut raw16_concat: Vec<u8> = Vec::new();
-    let mut raw16_shape: Option<Vec<usize>> = None;
-    let mut raw16_dtype: Option<DType> = None;
-    let mut chunks: Vec<(Vec<f32>, Vec<usize>)> = Vec::new();
-    let mut all_16bit = true;
-    let mut start = 0usize;
-    while start < tiles {
-        let len = (tiles - start).min(eff_batch);
-        let (sub_buf, sub_sh) = slice_axis_f32(tiles_f32, tile_shape, 0, start, len)?;
-        let in_dev = req
-            .import(HostTensor::from_f32_as(&sub_buf, sub_sh, act_dtype)?)
-            .await?;
-        let t_submit = Instant::now();
-        let out_dev = req
-            .compute(&(&in_dev, cos_dev, sin_dev, zero_cls_dev), |ops, (x, c, s, cls)| {
-                let scoped = ops.slot(&slot_owned)?;
-                forward_h3_vit_decoder_tiles(&scoped, cfg, x, c, s, cls)
-            })
-            .await?;
-        acc.gpu_submit_ms += t_submit.elapsed().as_secs_f64() * 1000.0;
-        let t_rb = Instant::now();
-        let host = req.readback(&out_dev).await?;
-        acc.gpu_exec_and_readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
-        let hdt = host.dtype();
-        let matches_16bit = matches!(hdt, DType::Bf16 | DType::Fp16)
-            && raw16_dtype.is_none_or(|prev| prev == hdt);
-        if all_16bit && matches_16bit {
-            raw16_dtype = Some(hdt);
-            raw16_concat.extend_from_slice(host.bytes());
-            match &mut raw16_shape {
-                Some(sh) => sh[0] += host.shape()[0],
-                None => raw16_shape = Some(host.shape().to_vec()),
-            }
-        } else {
-            all_16bit = false;
-            let f32s = host.to_f32()?;
-            chunks.push((f32s, host.shape().to_vec()));
-        }
-        start += len;
-    }
-    if all_16bit
-        && let (Some(sh), Some(dt)) = (raw16_shape, raw16_dtype)
-    {
-        return Ok(HostTensor::from_raw(TensorDesc::contiguous(sh, dt), raw16_concat)?);
-    }
-    let refs: Vec<(&[f32], &[usize])> = chunks.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-    let (cat_f32, cat_sh) = concat_axis_f32(&refs, 0)?;
-    HostTensor::from_f32(&cat_f32, cat_sh).map_err(|e| MinimaxH3Error::Runtime(e.to_string()))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn decode_clip_f32<'r>(
-    req: &mut Request<'r>,
-    slot: &str,
-    cfg: &H3ViTDecoderConfig,
-    z_denorm: &[f32],
-    shape: &[usize],
-    act_dtype: DType,
-    plan: H3SpatialDecodePlan,
-    free_vram_bytes: u64,
-    const_cache: &mut Option<CachedVaeWindowConst<'r>>,
-    acc: &mut H3DecodePhaseAcc,
-) -> Result<(Vec<f32>, Vec<usize>)> {
-    let (tile_size, min_overlap) = match plan {
-        H3SpatialDecodePlan::Untiled => {
-            let h = run_decoder_tiles_batch_host(
-                req,
-                slot,
-                cfg,
-                z_denorm,
-                shape,
-                act_dtype,
-                free_vram_bytes,
-                const_cache,
-                acc,
+            .compute(
+                &(&in_dev, &cached.cos_dev, &cached.sin_dev, &cached.zero_cls_dev),
+                |ops, (x, c, s, cls)| {
+                    let scoped = ops.slot(&slot_owned)?;
+                    forward_h3_vit_decoder_tiles(&scoped, cfg, x, c, s, cls)
+                },
             )
             .await?;
-            return Ok((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
-        }
-        H3SpatialDecodePlan::Tiled { tile_size, min_overlap } => (tile_size, min_overlap),
-    };
-    let batch = shape[0];
-    let ratio = cfg.patch_size_s;
-    let pix_h = shape[shape.len() - 2] * ratio;
-    let pix_w = shape[shape.len() - 1] * ratio;
-    let grid = TileGridPlan::build(pix_h, pix_w, tile_size, min_overlap, ratio)?;
-    if grid.num_tiles() == 1 {
-        let h = run_decoder_tiles_batch_host(
-            req,
-            slot,
-            cfg,
-            z_denorm,
-            shape,
-            act_dtype,
-            free_vram_bytes,
-            const_cache,
-            acc,
-        )
-        .await?;
-        return Ok((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
+        req.readback(&out_dev).await
     }
-
-    let mut flat_tiles = Vec::with_capacity(grid.num_tiles());
-    for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
-        for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
-            let (yt, ysh) = slice_axis_f32(z_denorm, shape, -2, ys / ratio, yl / ratio)?;
-            flat_tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
-        }
-    }
-
-    if grid.all_tiles_same_size() {
-        let refs: Vec<(&[f32], &[usize])> = flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-        let (batched, bsh) = concat_axis_f32(&refs, 0)?;
-        let out_h = run_decoder_tiles_batch_host(
-            req,
-            slot,
-            cfg,
-            &batched,
-            &bsh,
-            act_dtype,
-            free_vram_bytes,
-            const_cache,
-            acc,
-        )
-        .await?;
-        let t_stitch = Instant::now();
-        let stitched = if batch == 1 {
-            stitch_host_tiles(
-                &out_h,
-                grid.num_rows(),
-                grid.num_cols(),
-                &grid.y.overlaps,
-                &grid.x.overlaps,
-            )?
-        } else {
-            let out_f32 = out_h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-            let out_sh = out_h.shape().to_vec();
-            let mut split = Vec::with_capacity(flat_tiles.len());
-            for i in 0..flat_tiles.len() {
-                split.push(slice_axis_f32(&out_f32, &out_sh, 0, i * batch, batch)?);
-            }
-            let num_cols = grid.num_cols();
-            let mut rows = Vec::with_capacity(grid.num_rows());
-            for r in 0..grid.num_rows() {
-                rows.push(split[r * num_cols..(r + 1) * num_cols].to_vec());
-            }
-            stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps)?
-        };
-        acc.stitch_ms += t_stitch.elapsed().as_secs_f64() * 1000.0;
-        return Ok(stitched);
-    }
-
-    let mut decoded_tiles = Vec::with_capacity(flat_tiles.len());
-    for (td, ts) in &flat_tiles {
-        let h = run_decoder_tiles_batch_host(
-            req,
-            slot,
-            cfg,
-            td,
-            ts,
-            act_dtype,
-            free_vram_bytes,
-            const_cache,
-            acc,
-        )
-        .await?;
-        decoded_tiles.push((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
-    }
-    let t_stitch = Instant::now();
-    let num_cols = grid.num_cols();
-    let mut rows = Vec::with_capacity(grid.num_rows());
-    for r in 0..grid.num_rows() {
-        rows.push(decoded_tiles[r * num_cols..(r + 1) * num_cols].to_vec());
-    }
-    let stitched = stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps)?;
-    acc.stitch_ms += t_stitch.elapsed().as_secs_f64() * 1000.0;
-    Ok(stitched)
 }
 
 /// Build the canonical [`TemporalDecodePlan`] for `cfg` and `num_latents`.
@@ -974,268 +757,85 @@ pub fn denormalize_h3_video_latents_f32(
     Ok(z_denorm)
 }
 
-struct H3DecodedSliceOutput {
-    emitted_rgb8_frames: usize,
-    head_f32: Option<(Vec<f32>, Vec<usize>)>,
-    tail_f32: Option<(Vec<f32>, Vec<usize>)>,
-    acc: H3DecodePhaseAcc,
+/// Size the OOM retry budget to cover the entire tile-batch halving ladder down to `1`
+/// (e.g., `60 -> 30 -> 15 -> 7 -> 3 -> 1` requires 5 halvings -> `max_retries = 6`).
+#[inline]
+fn h3_oom_max_retries(tile_batch_size: usize) -> usize {
+    (tile_batch_size.max(1).next_power_of_two().trailing_zeros() as usize).max(2)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn decode_h3_vit_video_slice_internal(
+/// Build a canonical MiniMax-H3 video [`TiledVaePlan`] and [`TiledVaeOomPolicy`], probing VRAM
+/// with `#5663` warm-graphlet retention to size `tile_batch_size` for the active GPU.
+pub fn prepare_h3_video_tiled_plan(
     req: &mut Request<'_>,
-    slot: &str,
     cfg: &H3ViTDecoderConfig,
-    z_denorm: &[f32],
-    shape: [usize; 5],
-    plan: &TemporalDecodePlan,
-    slice: H3TemporalWindowSlice,
-    act_dtype: DType,
-    spatial_plan: H3SpatialDecodePlan,
-    free_vram_bytes: u64,
-    mut on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
-) -> Result<H3DecodedSliceOutput> {
-    if cfg.mode != H3DecoderMode::Video3d || shape[0] != 1 {
-        return Err(MinimaxH3Error::Config(
-            "H3ViTDecoder video slice decode requires Video3d mode and batch == 1".into(),
-        ));
-    }
-    if slice.is_empty() {
-        return Ok(H3DecodedSliceOutput {
-            emitted_rgb8_frames: 0,
-            head_f32: None,
-            tail_f32: None,
-            acc: H3DecodePhaseAcc::default(),
-        });
-    }
-    if slice.window_end > plan.windows.len() {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "H3TemporalWindowSlice [{}..{}) exceeds plan window count {}",
-            slice.window_start,
-            slice.window_end,
-            plan.windows.len()
-        )));
-    }
-
-    let z_pad_owned = pad_temporal_latents_f32(
-        z_denorm,
-        &shape,
-        plan.windows[slice.window_end - 1].latent_end,
-    )?;
-    let (z_padded, z_pad_sh): (&[f32], &[usize]) = match z_pad_owned.as_ref() {
-        Some((buf, sh)) => (buf.as_slice(), sh.as_slice()),
-        None => (z_denorm, &shape),
+    latent_shape: [usize; 5],
+) -> AuthorResult<(TiledVaePlan, TiledVaeOomPolicy)> {
+    let ratio = cfg.patch_size_s.max(1);
+    let pix_h = latent_shape[3].saturating_mul(ratio);
+    let pix_w = latent_shape[4].saturating_mul(ratio);
+    let temporal = decode_h3_video_temporal_plan(cfg, latent_shape[2])
+        .map_err(|e| e.into_author_error("h3_vit_video_temporal_plan"))?;
+    let full_batch_needed_bytes =
+        estimate_h3_video_decode_working_set_bytes(cfg, pix_h, pix_w, u64::MAX);
+    let min_tiled_bytes = estimate_h3_video_decode_working_set_bytes(cfg, pix_h, pix_w, 0);
+    let mut oom = TiledVaeOomPolicy {
+        full_batch_working_set_bytes: full_batch_needed_bytes,
+        min_free_vram_bytes: min_tiled_bytes,
+        retain_ephemera_headroom_bytes: DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
+        gather_ephemera_headroom_bytes: DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES,
+        min_tile_batch: 1,
+        allow_tile_halving: false,
+        min_tile_px: cfg.tile_size,
+        max_retries: 2,
+        vram_already_prepared: false,
     };
-
-    let mut acc = H3DecodePhaseAcc::default();
-    let mut window_const_cache = None;
-
-    let pipelined_grid = match spatial_plan {
-        H3SpatialDecodePlan::Tiled { tile_size, min_overlap } => {
-            let ratio = cfg.patch_size_s;
-            TileGridPlan::build(z_pad_sh[3] * ratio, z_pad_sh[4] * ratio, tile_size, min_overlap, ratio)
-                .ok()
-                .filter(|g| g.num_tiles() > 1 && g.all_tiles_same_size())
-        }
-        H3SpatialDecodePlan::Untiled => None,
-    };
-
-    if let Some(grid) = pipelined_grid {
-        let ratio = cfg.patch_size_s;
-        let mut pipeline = H3SliceStitchPipeline::spawn(plan.clone(), slice, &grid);
-        for win in &plan.windows[slice.window_start..slice.window_end] {
-            req.check_cancelled()?;
-            pipeline.drain_ready(&mut on_frames)?;
-            acc.windows += 1;
-            let (z_win, z_win_sh) =
-                slice_axis_f32(z_padded, z_pad_sh, 2, win.latent_start, win.latent_len())?;
-            let mut flat_tiles = Vec::with_capacity(grid.num_tiles());
-            for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
-                for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
-                    let (yt, ysh) = slice_axis_f32(&z_win, &z_win_sh, -2, ys / ratio, yl / ratio)?;
-                    flat_tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
-                }
-            }
-            let refs: Vec<(&[f32], &[usize])> =
-                flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-            let (batched, bsh) = concat_axis_f32(&refs, 0)?;
-            let out_h = run_decoder_tiles_batch_host(
-                req,
-                slot,
-                cfg,
-                &batched,
-                &bsh,
-                act_dtype,
-                free_vram_bytes,
-                &mut window_const_cache,
-                &mut acc,
+    let free_vram = probe_and_prepare_vram(req, &oom);
+    let tile_size_px = (pix_h > cfg.tile_size || pix_w > cfg.tile_size).then_some(cfg.tile_size);
+    let (num_tiles, max_th, max_tw) = match tile_size_px {
+        Some(ts) => {
+            let g = TileGridPlan::build(pix_h, pix_w, ts, cfg.min_overlap, ratio)
+                .map_err(|e| MinimaxH3Error::from(e).into_author_error("h3_video_tile_grid"))?;
+            (
+                g.num_tiles().max(1),
+                g.y.lengths.iter().copied().max().unwrap_or(pix_h),
+                g.x.lengths.iter().copied().max().unwrap_or(pix_w),
             )
-            .await?;
-            pipeline.submit(out_h, &mut on_frames)?;
         }
-        let fin = pipeline.finish(&mut on_frames)?;
-        acc.stitch_ms += fin.stitch_ms;
-        acc.rgb8_ms += fin.rgb8_ms;
-        return Ok(H3DecodedSliceOutput {
-            emitted_rgb8_frames: fin.emitted_rgb8_frames,
-            head_f32: fin.head_f32,
-            tail_f32: fin.tail_f32,
-            acc,
-        });
-    }
-
-    let mut emitted_rgb8_frames = 0usize;
-    let mut assembler = H3WindowSliceAssembler::new(plan.clone(), slice);
-    for win in &plan.windows[slice.window_start..slice.window_end] {
-        req.check_cancelled()?;
-        acc.windows += 1;
-        let (z_win, z_win_sh) =
-            slice_axis_f32(z_padded, z_pad_sh, 2, win.latent_start, win.latent_len())?;
-        let (clip, clip_sh) = decode_clip_f32(
-            req,
-            slot,
-            cfg,
-            &z_win,
-            &z_win_sh,
-            act_dtype,
-            spatial_plan,
-            free_vram_bytes,
-            &mut window_const_cache,
-            &mut acc,
-        )
-        .await?;
-        let t_rgb = Instant::now();
-        let chunks = assembler.push_clip(clip, clip_sh)?;
-        acc.rgb8_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
-        for ch in chunks {
-            emitted_rgb8_frames += ch.num_frames;
-            on_frames(ch)?;
-        }
-    }
-    let t_rgb = Instant::now();
-    let finish = assembler.finish()?;
-    acc.rgb8_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
-    for ch in finish.tail_chunks {
-        emitted_rgb8_frames += ch.num_frames;
-        on_frames(ch)?;
-    }
-    Ok(H3DecodedSliceOutput {
-        emitted_rgb8_frames,
-        head_f32: finish.head_f32,
-        tail_f32: finish.tail_f32,
-        acc,
-    })
-}
-
-/// Decode a contiguous temporal window slice (single-GPU `H3TemporalWindowSlice::all` or multi-GPU
-/// rank 0) streaming RGB8 chunks directly into `on_frames` and returning `(emitted_frames, tail_overlap)`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn decode_h3_vit_video_slice_streaming_rgb8(
-    req: &mut Request<'_>,
-    slot: &str,
-    cfg: &H3ViTDecoderConfig,
-    z_denorm: &[f32],
-    shape: [usize; 5],
-    plan: &TemporalDecodePlan,
-    slice: H3TemporalWindowSlice,
-    act_dtype: DType,
-    spatial_plan: H3SpatialDecodePlan,
-    free_vram_bytes: u64,
-    on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
-) -> Result<(usize, Option<(Vec<f32>, Vec<usize>)>)> {
-    let t_start = Instant::now();
-    let out = decode_h3_vit_video_slice_internal(
-        req,
-        slot,
-        cfg,
-        z_denorm,
-        shape,
-        plan,
-        slice,
-        act_dtype,
-        spatial_plan,
-        free_vram_bytes,
-        on_frames,
-    )
-    .await?;
+        None => (1, pix_h, pix_w),
+    };
+    let seq_len = cfg.temporal_window_latents().max(1)
+        * max_th.div_ceil(ratio).max(1)
+        * max_tw.div_ceil(ratio).max(1)
+        + cfg.num_suffix_tokens();
+    let tile_batch_size = resolve_h3_vae_tile_batch_size(cfg, seq_len, num_tiles, free_vram);
+    oom.max_retries = h3_oom_max_retries(tile_batch_size);
+    oom.vram_already_prepared = true;
+    let needed_bytes = estimate_h3_video_decode_working_set_bytes(cfg, pix_h, pix_w, free_vram);
     tracing::info!(
-        rank = slice.rank,
-        windows = out.acc.windows,
-        emitted_frames = out.emitted_rgb8_frames,
-        eff_batch = out.acc.eff_batch,
-        const_cache_hits = out.acc.const_cache_hits,
-        gpu_submit_ms = format_args!("{:.2}", out.acc.gpu_submit_ms),
-        gpu_exec_and_readback_ms = format_args!("{:.2}", out.acc.gpu_exec_and_readback_ms),
-        stitch_ms = format_args!("{:.2}", out.acc.stitch_ms),
-        rgb8_ms = format_args!("{:.2}", out.acc.rgb8_ms),
-        total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
-        "H3ViTDecoder streaming RGB8 slice decode complete"
-    );
-    Ok((out.emitted_rgb8_frames, out.tail_f32))
-}
-
-/// Decode one follower rank's contiguous temporal slice into a validated [`H3FollowerSlicePayload`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn decode_h3_vit_video_follower_slice(
-    req: &mut Request<'_>,
-    slot: &str,
-    cfg: &H3ViTDecoderConfig,
-    z_denorm: &[f32],
-    shape: [usize; 5],
-    plan: &TemporalDecodePlan,
-    slice: H3TemporalWindowSlice,
-    act_dtype: DType,
-    spatial_plan: H3SpatialDecodePlan,
-    free_vram_bytes: u64,
-) -> Result<H3FollowerSlicePayload> {
-    if slice.is_empty() {
-        return Ok(H3FollowerSlicePayload::default());
-    }
-    let pix_h = shape[3].saturating_mul(cfg.patch_size_s.max(1));
-    let pix_w = shape[4].saturating_mul(cfg.patch_size_s.max(1));
-    let layout = H3SliceFrameLayout::compute(plan, pix_h, pix_w, cfg.out_channels, &slice)?;
-    let t_start = Instant::now();
-    let mut rgb8 = Vec::with_capacity(layout.rgb8_bytes);
-    let mut rgb8_frames = 0usize;
-    let out = decode_h3_vit_video_slice_internal(
-        req,
-        slot,
-        cfg,
-        z_denorm,
-        shape,
-        plan,
-        slice,
-        act_dtype,
-        spatial_plan,
-        free_vram_bytes,
-        |ch| {
-            rgb8_frames += ch.num_frames;
-            rgb8.extend_from_slice(&ch.data);
-            Ok(())
-        },
-    )
-    .await?;
-    let payload = H3FollowerSlicePayload::from_assembled(
-        plan,
-        &slice,
         pix_h,
         pix_w,
-        cfg.out_channels,
-        out.head_f32,
-        out.tail_f32,
-        rgb8,
-        rgb8_frames,
-    )?;
-    tracing::info!(
-        rank = slice.rank,
-        windows = out.acc.windows,
-        rgb8_frames = layout.rgb8_frames,
-        eff_batch = out.acc.eff_batch,
-        gpu_exec_and_readback_ms = format_args!("{:.2}", out.acc.gpu_exec_and_readback_ms),
-        total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
-        "H3ViTDecoder multi-GPU follower temporal slice complete"
+        free_mib = free_vram >> 20,
+        needed_mib = needed_bytes >> 20,
+        min_tiled_mib = min_tiled_bytes >> 20,
+        tile_size_px = ?tile_size_px,
+        tile_batch_size,
+        "H3ViTDecoder selected spatial video decode plan"
     );
-    Ok(payload)
+    let plan = TiledVaePlan {
+        pix_h,
+        pix_w,
+        out_channels: cfg.out_channels,
+        spatial_ratio: ratio,
+        tile_size_px,
+        min_overlap_px: cfg.min_overlap,
+        blend_mode: SpatialBlendMode::EndpointRamp,
+        tile_batch_size,
+        temporal: Some(temporal.0),
+        pixel_mean: PIXEL_MEAN,
+        pixel_std: PIXEL_STD,
+    };
+    Ok((plan, oom))
 }
 
 /// End-to-end image decode from **normalized** `[1, 24, H, W]` (`Image2d`) or `[1, 24, 1, H, W]`
@@ -1250,58 +850,102 @@ pub async fn decode_h3_vit_image_rgb8(
     act_dtype: DType,
     use_tiling: bool,
     free_vram_bytes: u64,
+    min_free_vram_bytes: u64,
 ) -> Result<Rgb8FrameChunk> {
-    if shape.is_empty() || shape[0] != 1 {
-        return Err(MinimaxH3Error::Geometry("decode_h3_vit_image_rgb8 expects batch == 1".into()));
+    if shape.len() < 4 || shape[0] != 1 {
+        return Err(MinimaxH3Error::Geometry(
+            "decode_h3_vit_image_rgb8 expects 4D/5D batch == 1".into(),
+        ));
     }
     let mut z_denorm = z_normalized.to_vec();
     cfg.latent_stats()?.denormalize_slice_in_place(&mut z_denorm, 1)?;
-    let plan = if use_tiling {
-        H3SpatialDecodePlan::Tiled { tile_size: cfg.tile_size, min_overlap: cfg.min_overlap }
-    } else {
-        H3SpatialDecodePlan::Untiled
-    };
-    let mut acc = H3DecodePhaseAcc::default();
-    let mut const_cache = None;
-    if matches!(plan, H3SpatialDecodePlan::Untiled) {
-        let host = run_decoder_tiles_batch_host(
-            req,
-            slot,
-            cfg,
-            &z_denorm,
-            shape,
-            act_dtype,
-            free_vram_bytes,
-            &mut const_cache,
-            &mut acc,
-        )
-        .await?;
+    let mut tile_ctx = H3VaeTileContext::new();
+    if !use_tiling {
+        let host = tile_ctx
+            .decode_tile_chunk(req, slot, cfg, &z_denorm, shape, act_dtype)
+            .await?;
         let sh = host.shape();
         let (h, w) = (sh[sh.len() - 2], sh[sh.len() - 1]);
         let rgb8 = if host.dtype() == DType::Bf16 {
             denormalize_bf16_ncthw_bytes_to_rgb8_frames(host.bytes(), 1, h, w)?
         } else {
-            let vals = host.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+            let vals = host.to_f32()?;
             denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?
         };
-        return Ok(Rgb8FrameChunk { num_frames: 1, height: h, width: w, data: rgb8 });
+        return Ok(Rgb8FrameChunk {
+            num_frames: 1,
+            height: h,
+            width: w,
+            data: rgb8,
+        });
     }
-    let (pix, pix_sh) = decode_clip_f32(
+    let ratio = cfg.patch_size_s.max(1);
+    let h_lat = shape[shape.len() - 2];
+    let w_lat = shape[shape.len() - 1];
+    let frames = if shape.len() == 5 { shape[2] } else { 1 };
+    let (pix_h, pix_w) = (h_lat * ratio, w_lat * ratio);
+    let tile_size_px = (pix_h > cfg.tile_size || pix_w > cfg.tile_size).then_some(cfg.tile_size);
+    let (num_tiles, max_th, max_tw) = match tile_size_px {
+        Some(ts) => {
+            let g = TileGridPlan::build(pix_h, pix_w, ts, cfg.min_overlap, ratio)?;
+            (
+                g.num_tiles().max(1),
+                g.y.lengths.iter().copied().max().unwrap_or(pix_h),
+                g.x.lengths.iter().copied().max().unwrap_or(pix_w),
+            )
+        }
+        None => (1, pix_h, pix_w),
+    };
+    let seq_len =
+        frames * max_th.div_ceil(ratio).max(1) * max_tw.div_ceil(ratio).max(1) + cfg.num_suffix_tokens();
+    let tile_batch_size = resolve_h3_vae_tile_batch_size(cfg, seq_len, num_tiles, free_vram_bytes);
+    let plan = TiledVaePlan {
+        pix_h,
+        pix_w,
+        out_channels: cfg.out_channels,
+        spatial_ratio: ratio,
+        tile_size_px,
+        min_overlap_px: cfg.min_overlap,
+        blend_mode: SpatialBlendMode::EndpointRamp,
+        tile_batch_size,
+        temporal: None,
+        pixel_mean: PIXEL_MEAN,
+        pixel_std: PIXEL_STD,
+    };
+    let oom = TiledVaeOomPolicy {
+        min_free_vram_bytes,
+        min_tile_batch: 1,
+        allow_tile_halving: false,
+        min_tile_px: cfg.tile_size,
+        max_retries: h3_oom_max_retries(tile_batch_size),
+        vram_already_prepared: true,
+        ..Default::default()
+    };
+    let (pix, pix_sh) = decode_spatial_tiled_with_oom_retry(
         req,
-        slot,
-        cfg,
+        &plan,
+        &oom,
         &z_denorm,
         shape,
-        act_dtype,
-        plan,
-        free_vram_bytes,
-        &mut const_cache,
-        &mut acc,
+        &mut tile_ctx,
+        |ctx| {
+            ctx.clear();
+            Ok(())
+        },
+        async |req, ctx, tiles, sh| {
+            ctx.decode_tile_chunk(req, slot, cfg, tiles, sh, act_dtype)
+                .await
+        },
     )
     .await?;
     let (h, w) = (pix_sh[pix_sh.len() - 2], pix_sh[pix_sh.len() - 1]);
     let rgb8 = denormalize_ncthw_to_rgb8_frames(&pix, 1, h, w)?;
-    Ok(Rgb8FrameChunk { num_frames: 1, height: h, width: w, data: rgb8 })
+    Ok(Rgb8FrameChunk {
+        num_frames: 1,
+        height: h,
+        width: w,
+        data: rgb8,
+    })
 }
 
 #[cfg(test)]

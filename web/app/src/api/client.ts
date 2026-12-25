@@ -668,20 +668,20 @@ export class Client {
   }
 
   /** A new version of each of `names`, on these machines; none: Calcifer's to say (cl-894). A `pickup` goes with this one render of one box.
-   *  On `new[:sku]`, `agreed` is the price agreed to (`renderQuote`): Calcifer orders that one rental and renders there (cl-1066). */
+   *  On `new:<card>`, `gpus` of it, `agreed` is the price agreed to (`renderQuote`): Calcifer orders that one rental and renders there (cl-1066). */
   render(
     id: string,
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "pickup" | "takes" | "agreed" | "question" | "returned"> = {},
+    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "returned"> = {},
     once?: AbortSignal,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
   }
 
-  /** What a render of `names` on `new[:sku]` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_span" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 
@@ -703,6 +703,11 @@ export class Client {
   /** How the page looks with this project open; null: as everywhere (cl-1097). */
   setProjectAppearance(id: string, appearance: Appearance | null): Promise<{ appearance: Appearance | null }> {
     return this.write("PUT", `${project(id)}/appearance`, { appearance })
+  }
+
+  /** A warning its person has seen, by its `id`. No file goes with it. */
+  dismissWarning(id: string, warning: string): Promise<unknown> {
+    return this.write("DELETE", `${project(id)}/warnings/${encodeURIComponent(warning)}`, {})
   }
 
   /** The project called `name`: its folder renamed where it is (cl-1097). */
@@ -797,15 +802,9 @@ export class Client {
     id: string,
     name: string,
     body: CropAssetRequest,
-    signal?: AbortSignal,
+    write: Write = {},
   ): Promise<CropAssetResponse> {
-    return this.write(
-      "POST",
-      `${project(id)}/assets/${encodeURIComponent(name)}/crop`,
-      body,
-      undefined,
-      { once: signal },
-    )
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/crop`, body, undefined, write)
   }
 
   /** The project's history, newest first. */

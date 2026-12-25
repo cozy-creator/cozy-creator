@@ -1,9 +1,9 @@
 import { createContext, type PointerEvent, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { isControl } from "../ui/press"
+import { isControl, isTextInput } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
 import { clampSizeToRoom, type FocusResizeStage } from "./focusResizeMath"
-import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull, typing } from "./FullScreen"
+import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull } from "./FullScreen"
 
 type Camera = { scale: number; x: number; y: number }
 export type { FocusResizeStage }
@@ -52,7 +52,7 @@ const MOST = 8
  *  of its own, its pixels are drawn as they are (`pixels`: its own size).
  *  `zooms` false: a player that's its own control (an Edit's cut, cl-957) is only fitted. `full`: it plays, and goes full screen (cl-1080),
  *  letterboxed on black at its own aspect, what's `under` it over its bottom. */
-export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: plays = !zooms, cropping = false, under, children }: { aspect: number; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; full?: boolean; cropping?: boolean; under?: ReactNode; children: ReactNode }) {
+export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, full: plays = !zooms, cropping = false, under, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; full?: boolean; cropping?: boolean; under?: ReactNode; children: ReactNode }) {
   const zoomable = fitted && zooms && !cropping
   const store = useCanvasStore()
   const element = useRef<HTMLDivElement>(null)
@@ -268,10 +268,12 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
     if (!resizingRef.current) setCamera((was) => { const next = bound(was); return was.x === next.x && was.y === next.y && was.scale === next.scale ? was : next })
   }, [width, height, room.width, room.height, bound])
   useLayoutEffect(() => {
+    // Multiple viewers have independent cameras. Only the active one owns keyboard zoom.
+    if (!active) return
     const by = (direction: number) => { if (zoomable) zoom(direction > 0 ? 1.25 : 0.8, true) }
     const to = (scale: number) => { if (zoomable) zoom(scale) }
     return store.bindPorts({ focusZoomBy: by, focusZoomTo: to, focusFit: reset })
-  }, [zoomable, store, zoom, reset])
+  }, [active, zoomable, store, zoom, reset])
   useLayoutEffect(() => {
     if (!zoomable || !element.current) return
     const held = element.current
@@ -299,7 +301,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
         if (fullNow() !== held && !justLeft()) return
         event.preventDefault()
         leaveFull()
-      } else if (event.key.toLowerCase() === "f" && !event.repeat && !typing(event.target)) {
+      } else if (event.key.toLowerCase() === "f" && !event.repeat && !isTextInput(event.target, { includeSelect: true })) {
         event.preventDefault()
         toggle()
       }

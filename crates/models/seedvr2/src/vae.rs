@@ -17,6 +17,10 @@
 use strassen::exec::graph::{AccumulationMask, PrecisionReq};
 use strassen::prelude::*;
 use strassen::toolkit::noise::Noise;
+use strassen_media::tiling::{compute_tile_ranges, slice_axis_f32, tile_feather_1d};
+use strassen_model::tiled_vae::{
+    SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan, decode_spatial_tiled_with_oom_retry,
+};
 
 use crate::config::{SeedVr2VaeConfig, VAE_COMPONENT_NAME};
 
@@ -90,49 +94,6 @@ fn shape_5d<'g>(ops: &Ops<'g>, v: Value<'g>, ctx: &str) -> AuthorResult<[usize; 
         });
     }
     Ok([sh[0], sh[1], sh[2], sh[3], sh[4]])
-}
-
-/// Plan 1D tile intervals `[start..end)` of size `tile` and overlap `overlap`, clamped to `len`.
-pub fn plan_1d_tiles(len: usize, tile: usize, overlap: usize) -> Vec<(usize, usize)> {
-    if len <= tile || tile == 0 {
-        return vec![(0, len)];
-    }
-    let stride = tile.saturating_sub(overlap).max(1);
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    while start < len {
-        let end = (start + tile).min(len);
-        let adj_start = end.saturating_sub(tile);
-        if out.last().copied() != Some((adj_start, end)) {
-            out.push((adj_start, end));
-        }
-        if end == len {
-            break;
-        }
-        start += stride;
-    }
-    out
-}
-
-/// 1D linear feather weight for tile index `idx` of `count` with `overlap` pixels at inner edges.
-fn feather_1d(len: usize, has_left: bool, has_right: bool, overlap: usize) -> Vec<f32> {
-    let mut w = vec![1.0_f32; len];
-    let ov = overlap.min(len / 2);
-    if ov == 0 {
-        return w;
-    }
-    if has_left {
-        for (i, slot) in w.iter_mut().take(ov).enumerate() {
-            *slot = (i as f32 + 0.5) / (ov as f32);
-        }
-    }
-    if has_right {
-        for i in 0..ov {
-            let f = (i as f32 + 0.5) / (ov as f32);
-            w[len - 1 - i] = w[len - 1 - i].min(f);
-        }
-    }
-    w
 }
 
 /// Per-frame `GroupNorm` (`causal_norm_wrapper`: `[1, C, T, H, W] -> [T, C, H, W] -> GN -> [1, C, T, H, W]`).
@@ -619,12 +580,12 @@ pub async fn vae_encode_video<'r>(
     };
     let use_tiling = h_lat * w_lat > tile_lat * tile_lat;
     let y_tiles = if use_tiling {
-        plan_1d_tiles(h_lat, tile_lat, VAE_OVERLAP_LATENT)
+        compute_tile_ranges(h_lat, tile_lat, VAE_OVERLAP_LATENT)
     } else {
         vec![(0, h_lat)]
     };
     let x_tiles = if use_tiling {
-        plan_1d_tiles(w_lat, tile_lat, VAE_OVERLAP_LATENT)
+        compute_tile_ranges(w_lat, tile_lat, VAE_OVERLAP_LATENT)
     } else {
         vec![(0, w_lat)]
     };
@@ -634,13 +595,13 @@ pub async fn vae_encode_video<'r>(
 
     for (yi, &(ly0, ly1)) in y_tiles.iter().enumerate() {
         let th_lat = ly1 - ly0;
-        let wy = feather_1d(th_lat, yi > 0, yi + 1 < y_tiles.len(), VAE_OVERLAP_LATENT);
+        let wy = tile_feather_1d(th_lat, yi > 0, yi + 1 < y_tiles.len(), VAE_OVERLAP_LATENT);
         let py0 = ly0 * vs;
         let ph = th_lat * vs;
 
         for (xi, &(lx0, lx1)) in x_tiles.iter().enumerate() {
             let tw_lat = lx1 - lx0;
-            let wx = feather_1d(tw_lat, xi > 0, xi + 1 < x_tiles.len(), VAE_OVERLAP_LATENT);
+            let wx = tile_feather_1d(tw_lat, xi > 0, xi + 1 < x_tiles.len(), VAE_OVERLAP_LATENT);
             let px0 = lx0 * vs;
             let pw = tw_lat * vs;
 
@@ -792,97 +753,82 @@ pub async fn vae_decode_video<'r>(
         VAE_TILE_LATENT
     };
     let use_tiling = h_lat * w_lat > tile_lat * tile_lat;
-    let y_tiles = if use_tiling {
-        plan_1d_tiles(h_lat, tile_lat, VAE_OVERLAP_LATENT)
-    } else {
-        vec![(0, h_lat)]
+    let mut z_ncthw = vec![0.0_f32; c_lat * t_lat * h_lat * w_lat];
+    for ch in 0..c_lat {
+        for ti in 0..t_lat {
+            for y in 0..h_lat {
+                for x in 0..w_lat {
+                    let src = ((ti * h_lat + y) * w_lat + x) * c_lat + ch;
+                    let dst = ((ch * t_lat + ti) * h_lat + y) * w_lat + x;
+                    z_ncthw[dst] = latent_thwc_f32[src] * inv_scale;
+                }
+            }
+        }
+    }
+
+    let plan = TiledVaePlan {
+        pix_h: h_out,
+        pix_w: w_out,
+        out_channels: 3,
+        spatial_ratio: vs,
+        tile_size_px: use_tiling.then_some(tile_lat * vs),
+        min_overlap_px: VAE_OVERLAP_LATENT * vs,
+        blend_mode: SpatialBlendMode::FeatherAccum,
+        tile_batch_size: 1,
+        temporal: None,
+        pixel_mean: [0.5; 3],
+        pixel_std: [0.5; 3],
     };
-    let x_tiles = if use_tiling {
-        plan_1d_tiles(w_lat, tile_lat, VAE_OVERLAP_LATENT)
-    } else {
-        vec![(0, w_lat)]
+    let oom = TiledVaeOomPolicy {
+        min_tile_batch: 1,
+        allow_tile_halving: true,
+        min_tile_px: 16 * vs,
+        max_retries: 3,
+        ..Default::default()
     };
 
-    let mut rgb_acc = vec![0.0_f32; 3 * t_out * h_out * w_out];
-    let mut weight_acc = vec![0.0_f32; h_out * w_out];
-    let ov_px = VAE_OVERLAP_LATENT * vs;
-
-    for (yi, &(ly0, ly1)) in y_tiles.iter().enumerate() {
-        let th_lat = ly1 - ly0;
-        let ph = th_lat * vs;
-        let py0 = ly0 * vs;
-        let wy = feather_1d(ph, yi > 0, yi + 1 < y_tiles.len(), ov_px);
-
-        for (xi, &(lx0, lx1)) in x_tiles.iter().enumerate() {
-            let tw_lat = lx1 - lx0;
-            let pw = tw_lat * vs;
-            let px0 = lx0 * vs;
-            let wx = feather_1d(pw, xi > 0, xi + 1 < x_tiles.len(), ov_px);
-
+    let (rgb_acc, _) = decode_spatial_tiled_with_oom_retry(
+        req,
+        &plan,
+        &oom,
+        &z_ncthw,
+        &[1, c_lat, t_lat, h_lat, w_lat],
+        &mut (),
+        |_| Ok(()),
+        async |req, _, tile_z, tile_sh| {
+            let (th_lat, tw_lat) = (tile_sh[3], tile_sh[4]);
+            let (ph, pw) = (th_lat * vs, tw_lat * vs);
+            let mut tile_rgb = vec![0.0_f32; 3 * t_out * ph * pw];
             let mut cache = CausalConvCache::default();
             let mut rgb_t_off = 0usize;
             for &(t0, t1, mstate) in &t_ranges {
                 req.check_cancelled()?;
-                let st_len = t1 - t0;
-                let mut z_buf = vec![0.0_f32; c_lat * st_len * th_lat * tw_lat];
-                for ch in 0..c_lat {
-                    for ti in 0..st_len {
-                        let src_t = t0 + ti;
-                        for dy in 0..th_lat {
-                            for dx in 0..tw_lat {
-                                let src = (((src_t * h_lat + (ly0 + dy)) * w_lat) + (lx0 + dx)) * c_lat + ch;
-                                let dst = ((ch * st_len + ti) * th_lat + dy) * tw_lat + dx;
-                                z_buf[dst] = latent_thwc_f32[src] * inv_scale;
-                            }
-                        }
-                    }
-                }
+                let (z_sub, z_sub_sh) = slice_axis_f32(tile_z, tile_sh, 2, t0, t1 - t0)
+                    .map_err(|e| AuthorError::InvalidShape {
+                        op: "vae_decode_video".into(),
+                        detail: e.to_string(),
+                    })?;
                 let z_dev = req
-                    .import(HostTensor::from_f32_as(
-                        &z_buf,
-                        [1, c_lat, st_len, th_lat, tw_lat],
-                        DType::Fp16,
-                    )?)
+                    .import(HostTensor::from_f32_as(&z_sub, z_sub_sh, DType::Fp16)?)
                     .await?;
                 let y_dev = decode_slice(req, cfg, &mut cache, z_dev, mstate).await?;
-                let y_sh = y_dev.shape();
-                let y_t = y_sh[2];
+                let y_t = y_dev.shape()[2];
                 let y_f32 = req.readback(&y_dev).await?.to_f32()?;
                 drop(y_dev);
-
+                let frame_hw = ph * pw;
                 for ch in 0..3 {
-                    for ti in 0..y_t {
-                        let dst_t = rgb_t_off + ti;
-                        for (dy, &wy_v) in wy.iter().enumerate().take(ph) {
-                            let src_row = ((ch * y_t + ti) * ph + dy) * pw;
-                            let dst_row = ((ch * t_out + dst_t) * h_out + (py0 + dy)) * w_out + px0;
-                            for (dx, &wx_v) in wx.iter().enumerate().take(pw) {
-                                rgb_acc[dst_row + dx] += y_f32[src_row + dx] * (wy_v * wx_v);
-                            }
-                        }
-                    }
+                    let src_off = ch * y_t * frame_hw;
+                    let dst_off = (ch * t_out + rgb_t_off) * frame_hw;
+                    tile_rgb[dst_off..dst_off + y_t * frame_hw]
+                        .copy_from_slice(&y_f32[src_off..src_off + y_t * frame_hw]);
                 }
                 rgb_t_off += y_t;
             }
             debug_assert_eq!(rgb_t_off, t_out);
-
-            for (dy, &wy_v) in wy.iter().enumerate().take(ph) {
-                let row = (py0 + dy) * w_out + px0;
-                for (dx, &wx_v) in wx.iter().enumerate().take(pw) {
-                    weight_acc[row + dx] += wy_v * wx_v;
-                }
-            }
-        }
-    }
-
-    for ch in 0..3 {
-        for ti in 0..t_out {
-            let base = (ch * t_out + ti) * h_out * w_out;
-            for px in 0..(h_out * w_out) {
-                rgb_acc[base + px] /= weight_acc[px].max(1e-8);
-            }
-        }
-    }
+            HostTensor::from_f32(&tile_rgb, [1, 3, t_out, ph, pw])
+        },
+    )
+    .await?;
 
     Ok((rgb_acc, t_out, h_out, w_out))
 }

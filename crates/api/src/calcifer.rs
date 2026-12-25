@@ -44,14 +44,15 @@ pub enum Kind {
     Here,
 }
 
-/// Where a run goes: `local`, a machine's name, `any`, or `new[:sku]`.
+/// Where a run goes: `local`, a machine's name, `any`, or `new:<sku>`, a new rental of that card.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(type = "string"))]
 #[serde(from = "String", into = "String")]
 pub enum On {
     Machine(String),
     Any,
-    New(Option<String>),
+    /// Empty when no card was named, which `machine_set` refuses: the person picks the card (cl-1548).
+    New(String),
 }
 
 /// `POST /v1/runs`, with an `Idempotency-Key` header: one key names one submission forever.
@@ -95,8 +96,7 @@ pub struct SubmitRun {
     pub placed: bool,
 }
 
-/// `POST /v1/run-quotes`: what a `new` run would rent, and its price; when the Hub placed it, why,
-/// and two other machines it would rent instead. `null` for a run that rents nothing: one Calcifer carries out itself.
+/// `POST /v1/run-quotes`: what a `new` run would rent, and its price. `null` for a run that rents nothing: one Calcifer carries out itself.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RunQuote {
@@ -104,26 +104,9 @@ pub struct RunQuote {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpus: Option<u32>,
     pub quote: Quote,
+    /// What is still open as it is priced: `model=auto` picks its tool once it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub alternatives: Vec<Alternative>,
-    /// What the Hub's placement wants its asker to know.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-/// Another machine a run could rent, against the pick: its time as a multiple of the pick's, and
-/// the Hub's one price an hour. `label` says which way it trades.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct Alternative {
-    pub sku: String,
-    pub gpus: u32,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub label: String,
-    pub time: f64,
-    pub usd_micros_per_hour: i64,
+    pub note: Option<String>,
 }
 
 /// Something noticed about a run that did not stop it: a stable code and a message.
@@ -172,7 +155,7 @@ pub struct RunRequest {
     /// Local code, sent by content (cl-819): Calcifer reads no client's folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<crate::code::LocalCode>,
-    /// `local`, a machine's name, several machines (the one of them that finishes it soonest), `any`, or `new[:sku]`. None,
+    /// `local`, a machine's name, several machines (the one of them that finishes it soonest), `any`, or `new:<sku>`. None,
     /// Calcifer's to say: a call goes to its project's machines (cl-873), else where it finishes soonest, and a job that makes
     /// something present on a machine to this computer's, else any rental it has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1039,7 +1022,7 @@ pub enum EtaBasis {
     Machine,
     /// Runs like it on other machines of this GPU, and its own steps.
     Gpu,
-    /// Runs like it on another card, scaled by the Hub's per-SKU speeds, and its own steps.
+    /// Another card's time for it, scaled to this one as their benchmarks compare (`Basis::Scaled`), and its own steps.
     Card,
     /// Its own steps alone: nothing like it ran anywhere this computer knows.
     Steps,
@@ -1563,7 +1546,7 @@ pub struct Machine {
     pub unreachable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_since_ms: Option<i64>,
-    /// A booting rental's phase, as its Hub says it.
+    /// A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
     /// A booting rental's acquisition attempt, as its Hub says it.
@@ -2930,7 +2913,7 @@ pub struct CalciferActivity {
     pub pages: u32,
     /// Runs not yet settled, Calcifer's own among them (`here`).
     pub runs: u32,
-    /// Calcifer's own runs not yet settled: an upload, a publish.
+    /// Runs not yet settled that a restart would cut off: Calcifer's own (an upload, a publish) and those on this computer.
     pub here: u32,
     /// Requests it is serving now, other than this one: an upload, a submission, a page's write.
     pub requests: u32,
@@ -3002,7 +2985,7 @@ pub fn local_usable(machine: &str) -> Result<(), crate::error::Error> {
     let message = format!("This computer can't run models on {os} yet.");
     Err(crate::error::Error::new(crate::error::Kind::Unavailable, "local_unavailable", message)
         .remedy("Rent a Linux GPU, or run it on a machine you already have.")
-        .next("cozy run … --on new")
+        .next("cozy run … --on new:<card>")
         .next("cozy machine rent"))
 }
 
@@ -3019,12 +3002,17 @@ pub fn on_set(text: &str) -> Result<Vec<On>, crate::error::Error> {
     Ok(set)
 }
 
-/// Several places are machines: `any` and `new` stand alone.
+/// A new rental names its card, and several places are machines: `any` and `new:<sku>` stand alone.
 pub fn machine_set(set: &[On]) -> Result<(), crate::error::Error> {
+    if set.iter().any(|on| matches!(on, On::New(sku) if sku.is_empty())) {
+        return Err(crate::error::Error::new(crate::error::Kind::Usage, "rental_card_unnamed", "Name the card to rent: `--on new:<card>`, for example `--on new:rtx-4090`.")
+            .remedy("`cozy machine rent` lists the cards and their prices.")
+            .next("cozy machine rent"));
+    }
     if set.len() < 2 || set.iter().all(|on| matches!(on, On::Machine(_))) {
         return Ok(());
     }
-    let said = format!("`{}` mixes machine names with `any` or `new`. List machines by name, or use `any` or `new` on its own.", set.iter().map(On::to_string).collect::<Vec<_>>().join(","));
+    let said = format!("`{}` mixes machine names with `any` or a new rental. List machines by name, or use `any` or `new:<card>` on its own.", set.iter().map(On::to_string).collect::<Vec<_>>().join(","));
     Err(crate::error::Error::new(crate::error::Kind::Usage, "on_set", said).next("cozy machine ls"))
 }
 
@@ -3041,9 +3029,9 @@ impl From<String> for On {
         let text = text.trim().to_ascii_lowercase();
         match text.as_str() {
             "any" => On::Any,
-            "new" => On::New(None),
+            "new" => On::New(String::new()),
             _ => match text.strip_prefix("new:") {
-                Some(sku) => On::New(Some(sku.to_owned())),
+                Some(sku) => On::New(sku.trim().to_owned()),
                 None => On::Machine(text),
             },
         }
@@ -3061,8 +3049,8 @@ impl fmt::Display for On {
         match self {
             On::Machine(name) => f.write_str(name),
             On::Any => f.write_str("any"),
-            On::New(None) => f.write_str("new"),
-            On::New(Some(sku)) => write!(f, "new:{sku}"),
+            On::New(sku) if sku.is_empty() => f.write_str("new"),
+            On::New(sku) => write!(f, "new:{sku}"),
         }
     }
 }

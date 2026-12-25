@@ -22,11 +22,6 @@ use crate::{
     store::{RunJournal, RunRow},
 };
 
-/// The release this cozy is, or a dev build was built from (`0.25.0`, the RC's `0.26.0-dev`): what a release can fetch.
-pub(crate) fn this_release() -> &'static str {
-    ::api::VERSION.split('+').next().unwrap_or(::api::VERSION)
-}
-
 /// Whether this cozy is a dev build (the RC's `0.26.0-dev+g…`, a release's `+dev.g…`): no release of it to fetch.
 pub(crate) fn dev_build() -> bool {
     ::api::prerelease::dev(::api::VERSION)
@@ -34,7 +29,7 @@ pub(crate) fn dev_build() -> bool {
 
 /// Whether this cozy is the open RC's dev version (`0.26.0-dev+g…`, cl-976): a minor no release or worker image is on yet.
 pub(crate) fn rc_version() -> bool {
-    this_release().contains('-')
+    ::api::RELEASE.contains('-')
 }
 
 /// This very `cozy`, held as a file an update stages (`--engine <path>`): what a machine of this computer's platform runs to be on
@@ -109,7 +104,7 @@ impl Machines {
                 link.status().await.map_err(|e| Error::new(Kind::Unavailable, "machine_unreachable", format!("Cozy couldn't reach {name}: {e}.")))?
             }
         };
-        let own = this_release();
+        let own = ::api::RELEASE;
         let held = self.held_by_hand(name).is_some();
         if !held && self.follows(name).is_some() && !crate::rc::on_rc(&frame.node.version) {
             return Ok(self.bootstrap_rc(name, &frame).await);
@@ -380,7 +375,8 @@ impl Machines {
                 reason.next = commands(&reason.message);
             }
             if reason.code == "does_not_fit" && reason.next.is_empty() {
-                reason.next.push(format!("cozy run {} … --on new", row.target));
+                reason.next.push(format!("cozy run {} … --on new:<card>", row.target));
+                reason.next.push("cozy machine rent".into());
             }
             for next in &mut reason.next {
                 *next = next.replace("<machine>", name);

@@ -21,8 +21,6 @@ members = [
     "crates/engine",
     "crates/executor-api",
     "crates/models/birefnet",
-    "crates/models/face-detailer",
-    "crates/models/face-swap",
     "crates/models/flux-3-klein",
     "crates/models/minimax-h3",
     "crates/models/prompt-enhancer",
@@ -44,9 +42,12 @@ members = [
     "crates/tensorfs-tools",
     "crates/varena",
     "examples/hero-shot-workflow",
+    "examples/shot-planner",
 ]
 
 [workspace.package]
+# The one version of the repository: every crate takes it, and so does every built-in package (`api::RELEASE`). Only
+# `strassen-kernels-codegen` keeps its own, as its files are part of the kernels' content address.
 # An RC branch carries the dev version of the minor it makes (cl-976; builds say `0.26.0-dev+g<sha8>`, crates/api/build.rs). A
 # freeze sets the RC's to the next minor's `-dev`; a release cut sets its plain X.Y.Z.
 version = "0.30.0-dev"

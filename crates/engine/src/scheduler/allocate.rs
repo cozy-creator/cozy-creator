@@ -44,6 +44,7 @@ pub struct GpuSlot {
     pub gpu: PhysicalGpuId,
     pub ordinal: u32,
     pub total_vram_bytes: u64,
+    /// A busy one's: what it had when the job on it was sent there.
     pub avail_vram_bytes: u64,
     pub step_yield: bool,
     pub warm_models: BTreeSet<String>,
@@ -95,6 +96,8 @@ pub struct RunnableJob {
     pub estimated_one_gpu_ms: Option<u64>,
     pub cold_load_ms: u64,
     pub per_rank_vram_bytes: u64,
+    /// What an idle GPU must have available for it now (`Core::asks`).
+    pub free_vram_bytes: u64,
     pub per_rank_host_ram_bytes: u64,
     pub shared_slab_key: Option<String>,
     pub shared_slab_bytes: u64,
@@ -985,7 +988,7 @@ fn feasible_widths(
         .filter(|g| {
             let s = gpu_by_id[*g];
             s.total_vram_bytes >= job.per_rank_vram_bytes
-                && (!s.idle || s.avail_vram_bytes >= job.per_rank_vram_bytes)
+                && s.avail_vram_bytes >= job.free_vram_bytes
         })
         .cloned()
         .collect();
@@ -1159,7 +1162,8 @@ fn choose_placement(
                 }
             }
             let s = gpu_by_id[*g];
-            if s.total_vram_bytes < job.per_rank_vram_bytes {
+            // A job is paused only for one that its GPU then has room for.
+            if s.total_vram_bytes < job.per_rank_vram_bytes || s.avail_vram_bytes < job.free_vram_bytes {
                 return false;
             }
             match running_owner.get(*g) {
@@ -1170,7 +1174,7 @@ fn choose_placement(
                             ReclaimPolicy::AllowUpTo(min_victim_prio) => yprio >= min_victim_prio,
                         }
                     } else {
-                        s.idle && s.avail_vram_bytes >= job.per_rank_vram_bytes
+                        s.idle
                     }
                 }
                 Some(&(_, vprio, _, _)) => match reclaim {
@@ -1466,7 +1470,7 @@ fn find_drain_target(
         .filter(|g| {
             let s = gpu_by_id[*g];
             s.total_vram_bytes >= job.per_rank_vram_bytes
-                && (!s.idle || s.avail_vram_bytes >= job.per_rank_vram_bytes)
+                && s.avail_vram_bytes >= job.free_vram_bytes
         })
         .cloned()
         .collect();
@@ -1618,6 +1622,7 @@ mod tests {
             estimated_one_gpu_ms: Some(120_000),
             cold_load_ms: 4_000,
             per_rank_vram_bytes: 16 * GIB,
+            free_vram_bytes: 16 * GIB,
             per_rank_host_ram_bytes: 4 * GIB,
             shared_slab_key: None,
             shared_slab_bytes: 0,

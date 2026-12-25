@@ -247,11 +247,6 @@
 .here-side .take.take-draft.on::before {
   display: none;
 }
-.here-side .take.take-draft.rewriting {
-  border-style: solid;
-  border-color: var(--ember);
-  animation: take-draft-pulse 1.6s ease-in-out infinite;
-}
 .take-draft-head {
   display: flex;
   align-items: center;
@@ -277,8 +272,7 @@
   color: var(--mute);
   font: 500 var(--tiny) / 1.2 var(--sans);
 }
-.here-side .take.take-draft.on .take-draft-title,
-.here-side .take.take-draft.rewriting .take-draft-title {
+.here-side .take.take-draft.on .take-draft-title {
   color: var(--ember);
 }
 .take-draft-summary {
@@ -295,63 +289,6 @@
 .take-draft-empty {
   color: var(--faint);
   font: italic var(--tiny) / 1.3 var(--sans);
-}
-.take-draft-status {
-  display: inline-flex;
-  align-items: center;
-  align-self: flex-start;
-  justify-content: center;
-  gap: 5px;
-  max-width: 100%;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font: 600 var(--tiny) / 1.2 var(--sans);
-  white-space: nowrap;
-}
-.take-draft-status.rewriting {
-  border: 1px solid color-mix(in srgb, var(--ember) 45%, var(--line));
-  background: color-mix(in srgb, var(--ember) 14%, var(--float));
-  color: var(--ember);
-}
-.take-draft-status.pending-render {
-  border: 1px solid color-mix(in srgb, var(--ember) 65%, var(--line));
-  background: color-mix(in srgb, var(--ember) 22%, var(--float));
-  color: var(--ember);
-}
-.focus-actions .run.pending-render {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  border: 1px solid var(--ember);
-  background: color-mix(in srgb, var(--ember) 18%, var(--float));
-  color: var(--ink);
-  font-size: 16px;
-}
-.focus-actions .run.pending-render:hover {
-  border-color: var(--bad);
-  background: color-mix(in srgb, var(--bad) 16%, var(--float));
-}
-.focus-actions .run.pending-render .take-draft-spinner {
-  width: 14px;
-  height: 14px;
-  border-width: 2px;
-}
-.focus-actions .run.pending-render .icon {
-  width: 15px;
-  height: 15px;
-  color: var(--mute);
-}
-.focus-actions .run.pending-render:hover .icon {
-  color: var(--bad);
-}
-.take-draft-spinner {
-  width: 10px;
-  height: 10px;
-  flex: none;
-  border: 1.8px solid color-mix(in srgb, var(--ember) 30%, transparent);
-  border-top-color: var(--ember);
-  border-radius: 50%;
-  animation: take-draft-spin 0.85s linear infinite;
 }
 .here-side .take-draft-entry > .take-draft-close {
   opacity: 0;
@@ -375,19 +312,9 @@
   width: 28px;
   height: 1px;
 }
-@keyframes take-draft-spin {
-  to { transform: rotate(360deg); }
-}
-@keyframes take-draft-pulse {
-  0%, 100% { background: color-mix(in srgb, var(--ember) 6%, var(--card)); }
-  50% { background: color-mix(in srgb, var(--ember) 14%, var(--card)); }
-}
 @media (prefers-reduced-motion: reduce) {
   .here-side .take-new-btn,
-  .here-side .take.take-draft,
-  .here-side .take.take-draft.rewriting,
-  .take-draft-spinner {
-    animation: none;
+  .here-side .take.take-draft {
     transition: none;
   }
 }
@@ -616,3 +543,36 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
+
+/* The disclosure stays in the same grid cell while both viewers and the footer resize. */
+.takes-toggle {
+  display: none;
+}
+.focus-viewport .focus-card > .takes-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  grid-column: -2 / -1;
+  grid-row: 1 / -1;
+  align-self: center;
+  justify-self: start;
+  z-index: 6;
+  padding: 0;
+  width: 20px;
+  height: 44px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  color: var(--mute);
+  cursor: pointer;
+}
+.focus-card > .takes-toggle[aria-expanded=true] { margin-inline-start: -11px; }
+@media (max-width: 760px) {
+  .focus-viewport .focus-card > .takes-toggle { width: 18px; }
+  .focus-card > .takes-toggle[aria-expanded=true] { margin-inline-start: -6px; }
+}
+.focus-card > .takes-toggle:hover { color: var(--ink); }
+.focus-viewport .card.focus-card:has(> .takes-toggle[aria-expanded=false]) {
+  --takes-rail-w: 22px;
+}
+.focus-card > .takes-toggle[aria-expanded=false] + .here-side { display: none; }
