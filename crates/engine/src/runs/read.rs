@@ -2005,6 +2005,57 @@ pub(super) mod lease_tests {
         exec
     }
 
+    fn image(output: &str) -> Vec<u8> {
+        crate::products::encode(&stored::RunProduct {
+            output: output.into(),
+            op: stored::RunProductOp::Set as i32,
+            content: Some(stored::Ref { digest: vec![7; 32], length: 3 }),
+            media_type: "image/png".into(),
+            ..Default::default()
+        })
+    }
+
+    /// The machine loses its power, and with it the end of a run's history, which its follower has read. The follower still gets all that
+    /// comes after, the run's end too: its number is past every one the follower may have read (`REOPENED`).
+    #[tokio::test]
+    async fn a_follower_goes_on_where_its_place_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let actor = VerifiedActor { public_key: [0x44u8; 32], owner: true, owns_machine: true };
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let engine = runs.service.engine.clone();
+        let journal = engine.root.join("executions.sqlite3");
+        let run = accept_claimed(&runs, &actor_id(actor), "req-place", 1, "", 0).id;
+        let write = |output: &str| engine.append_product(&run, |_| Ok(Some(image(output)))).unwrap();
+        engine.with_journal(|journal| journal.register_process(&run, platform::process::Birth::own()?)).unwrap();
+        engine.with_journal(|journal| journal.running(&run, None)).unwrap();
+        let kept = write("kept");
+        let on_disk = dir.path().join("on-disk.sqlite3");
+        rusqlite::Connection::open(&journal).unwrap().execute("VACUUM INTO ?1", [on_disk.to_str().unwrap()]).unwrap();
+        write("lost");
+        let lost = write("lost too");
+        drop((engine, runs, pool));
+        for file in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{file}", journal.display()));
+        }
+        std::fs::rename(on_disk, &journal).unwrap();
+
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        runs.service.engine.reconcile().unwrap();
+        for (place, unread) in [(0, vec!["kept"]), (kept, vec![]), (lost, vec![])] {
+            let mut events = crate::api::machine_runs::follow(runs.clone(), actor, "req-place".into(), place, None).await.unwrap();
+            let (mut outputs, mut end) = (vec![], None);
+            while let Some(event) = events.recv().await {
+                match event.unwrap().event {
+                    v1::Event::Product(product) => outputs.push(product.output),
+                    v1::Event::Outcome(outcome) => end = Some(outcome.outputs.into_iter().map(|output| output.output).collect::<Vec<_>>()),
+                    _ => {}
+                }
+            }
+            assert_eq!((outputs, end), (unread.into_iter().map(str::to_owned).collect(), Some(vec!["kept".to_owned()])), "after {place}");
+        }
+    }
+
     /// A run starts, makes an output and says a line while a page of its history is being read, between its outputs and its lines.
     #[test]
     fn what_a_run_writes_while_its_history_is_read_reaches_its_follower() {
@@ -2014,17 +2065,10 @@ pub(super) mod lease_tests {
         let actor = VerifiedActor { public_key: [0x33u8; 32], owner: true, owns_machine: true };
         let run = accept_claimed(&runs, &actor_id(actor), "req-image", 1, "", 0).id;
         engine.with_journal(|journal| journal.register_process(&run, platform::process::Birth::own()?)).unwrap();
-        let image = stored::RunProduct {
-            output: "image".into(),
-            op: stored::RunProductOp::Set as i32,
-            content: Some(stored::Ref { digest: vec![7; 32], length: 3 }),
-            media_type: "image/png".into(),
-            ..Default::default()
-        };
         let written = run.clone();
         engine.as_it_reads("run_logs", move |journal| {
             journal.running(&written, None)?;
-            journal.append_product(&written, None, &crate::products::encode(&image))?;
+            journal.append_product(&written, None, &image("image"))?;
             journal.append_log(&written, None, 0, br#"{"level":"info","text":"returned"}"#).map(drop)
         });
 
