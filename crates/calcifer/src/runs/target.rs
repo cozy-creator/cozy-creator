@@ -349,7 +349,14 @@ pub(crate) fn only_function(interface: &Interface) -> Option<&str> {
 /// account x's package y (one read when it is the root's; an older Hub answers the root's absent). A
 /// machine holding account x's package y and not root package x asks the Hub nothing.
 pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<&On>, wake: bool) -> Result<Resolved, Error> {
-    let Published { package, function, release, owned } = Published::parse(text.trim())?;
+    let Published { package, function, release, mut owned } = Published::parse(text.trim())?;
+    // A removed model's name stays its own: `sdxl/image` is refused, also when account sdxl's package `image` is meant.
+    if let Some(refused) = super::removed_model(display_package(text.trim())) {
+        if function.as_deref() != Some(api::interface::RECIPES) {
+            return Err(refused);
+        }
+        owned = None;
+    }
     // Prefer locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/` (works 100% offline).
     let local_wasm = api
         .packages

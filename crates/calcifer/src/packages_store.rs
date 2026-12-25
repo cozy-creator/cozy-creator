@@ -388,6 +388,7 @@ impl PackagesStore {
                 ),
             ));
         }
+        refuse_removed(&package)?;
 
         let version = normalize_version(&input.version)?;
         let sha256 = validate_wasm_bytes(&input.wasm_bytes, input.expected_sha256.as_deref())?;
@@ -1033,6 +1034,13 @@ pub(crate) fn is_valid_sha256(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Refuses a package under the name of a model that left the catalog.
+pub(crate) fn refuse_removed(package: &str) -> Result<(), Error> {
+    let Some(model) = builtins::removed(package) else { return Ok(()) };
+    Err(Error::conflict("package_name_taken", format!("{} is the name of {}, a model Cozy had built in.", shown(package), model.title))
+        .remedy("Install it under another name."))
+}
+
 /// Validate a package name (`org/name` or bare `name` normalized to `_/name`).
 pub(crate) fn validate_package_name(raw: &str) -> Result<String, Error> {
     let trimmed = raw.trim();
@@ -1453,21 +1461,22 @@ mod tests {
         assert_eq!(err.kind, Kind::Conflict);
         assert_eq!(err.code, "builtin_package_cannot_uninstall");
 
-        let err = store
-            .install(InstallInput {
-                package: "_/flux.3-klein".into(),
-                version: "1.0.0".into(),
-                summary: "Spoof".into(),
-                wasm_bytes: sample_wasm(),
-                expected_sha256: None,
-                interface_doc: sample_interface(),
-                wit_version: None,
-                signature: None,
-                origin: None,
-            })
-            .unwrap_err();
-        assert_eq!(err.kind, Kind::Conflict);
-        assert_eq!(err.code, "builtin_package_cannot_overwrite");
+        for (package, code) in [("_/flux.3-klein", "builtin_package_cannot_overwrite"), ("sdxl", "package_name_taken")] {
+            let err = store
+                .install(InstallInput {
+                    package: package.into(),
+                    version: "1.0.0".into(),
+                    summary: "Spoof".into(),
+                    wasm_bytes: sample_wasm(),
+                    expected_sha256: None,
+                    interface_doc: sample_interface(),
+                    wit_version: None,
+                    signature: None,
+                    origin: None,
+                })
+                .unwrap_err();
+            assert_eq!((err.kind, err.code.as_str()), (Kind::Conflict, code));
+        }
     }
 
     #[test]

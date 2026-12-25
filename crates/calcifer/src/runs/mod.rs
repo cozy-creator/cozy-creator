@@ -1790,6 +1790,10 @@ pub(crate) async fn prefetch_upcoming(
             "Specify at least one model or target to prefetch.",
         )));
     }
+    // Below, what's no target is taken for a checkpoint's name.
+    if let Some(refused) = ask.models.iter().find_map(|item| removed_model(api::target::display_package(item.trim()))) {
+        return Err(Refusal(refused));
+    }
     let machine_name = match ask.on.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
             api::calcifer::local_usable(name).map_err(Refusal)?;
@@ -2275,7 +2279,7 @@ pub(crate) fn unservable_builtin_error(
 ) -> Error {
     let err = Error::new(Kind::Validation, why.code(), format!("{named} cannot run: {why}"));
     match why {
-        ::api::builtins::BuiltinUnavailable::Unmigrated { .. } => {
+        ::api::builtins::BuiltinUnavailable::Unmigrated { .. } | ::api::builtins::BuiltinUnavailable::Removed(_) => {
             let enabled: Vec<String> = ::api::builtins::SERVABLE_STRASSEN_PACKAGES
                 .iter()
                 .chain(::api::builtins::SERVABLE_LLM_PACKAGES)
@@ -2288,6 +2292,11 @@ pub(crate) fn unservable_builtin_error(
         }
         ::api::builtins::BuiltinUnavailable::Llm(_) => err,
     }
+}
+
+/// Why `named` can't run, if its model left the catalog.
+pub(crate) fn removed_model(named: &str) -> Option<Error> {
+    ::api::builtins::removed(named).map(|model| unservable_builtin_error(named, ::api::builtins::BuiltinUnavailable::Removed(model)))
 }
 
 /// Refuse non-`.wasm`, non-`quantize` packages that have no servable native runtime implementation
@@ -3010,6 +3019,8 @@ mod tests {
         // renamed native Strassen package.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hub_origin = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let asked_of_hub = asked.clone();
         let routes = Router::new()
             .route(
                 "/v1/packages/{org}/{name}",
@@ -3017,7 +3028,7 @@ mod tests {
                     let pkg = format!("{org}/{name}");
                     let known = matches!(
                         pkg.as_str(),
-                        "_/ltx-2.5" | "_/sdxl" | "_/flux-2" | "_/qwen3.6" | "acme/audio-tts" | "acme/klein-preview"
+                        "_/ltx-2.5" | "_/sdxl" | "_/flux-2" | "_/qwen3.6" | "acme/audio-tts" | "sdxl/image" | "acme/klein-preview"
                     );
                     if !known {
                         return (
@@ -3128,7 +3139,7 @@ mod tests {
                             "files": [],
                             "benchmark_rows": []
                         }),
-                        "acme/audio-tts" => serde_json::json!({
+                        "acme/audio-tts" | "sdxl/image" => serde_json::json!({
                             "release": { "release": release, "digest": "sha256:ee", "created_at": "2026-12-24T00:00:00Z" },
                             "summary": "Wasm Audio TTS",
                             "wasm": { "sha256": "0000000000000000000000000000000000000000000000000000000000000001", "size": 128 },
@@ -3167,7 +3178,17 @@ mod tests {
                     };
                     (StatusCode::OK, Json(card))
                 }),
-            );
+            )
+            .route(
+                "/v1/models/{org}/{name}",
+                get(|AxumPath((org, name)): AxumPath<(String, String)>| async move {
+                    Json(serde_json::json!({"model": {"org": org, "name": name, "latest_release": "0.14.0"}, "releases": [{"release": "0.14.0"}]}))
+                }),
+            )
+            .layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
+                asked_of_hub.lock().unwrap().push(request.uri().path().to_owned());
+                next.run(request)
+            }));
         tokio::spawn(async move {
             axum::serve(listener, routes).await.unwrap();
         });
@@ -3214,6 +3235,29 @@ mod tests {
             assert_eq!(run_err.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}: {run_err}");
         }
 
+        // A removed model's name is its own, whatever the Hub has under it: absent, an account's package, or no Hub at all.
+        for (target, hub, why) in [
+            ("kandinsky-6/generate", hub_origin.as_str(), "Kandinsky 6.0 isn't in this version of Cozy"),
+            ("sdxl/image", hub_origin.as_str(), "SDXL isn't in this version of Cozy"),
+            ("SDXL/image@1.0.0", hub_origin.as_str(), "SDXL isn't in this version of Cozy"),
+            ("flux-2/image", "http://127.0.0.1:9", "FLUX.2 Klein isn't in this version of Cozy; use flux.3-klein/image instead"),
+        ] {
+            let ask = RunRequest { target: target.into(), hub: hub.into(), on: vec![On::New(None)], ..Default::default() };
+            let refused = priced(&api, ask).await.expect_err(target);
+            assert_eq!(refused.message, format!("{target} cannot run: {why}"));
+            let described = super::target::describe(&api, hub, target, None, None, &On::New(None)).await.expect_err(target);
+            assert_eq!(described.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}: {described}");
+            let list = serde_json::json!({"models": ["acme/weights", target], "hub": hub}).to_string();
+            let prefetched = super::prefetch_upcoming(axum::extract::State(api.clone()), Ok(list.into())).await.expect_err(target);
+            assert_eq!(prefetched.0.message, refused.message);
+            let package = serde_json::json!({"package": target.split('@').next(), "hub": hub}).to_string();
+            let installed = crate::toolbox::install_package(axum::extract::State(api.clone()), Ok(package.into())).await.expect_err(target);
+            assert_eq!(installed.0.code, "package_name_taken", "{target}");
+            let input = serde_json::from_value(serde_json::json!({"package": target.split('@').next()})).unwrap();
+            let on_a_machine = RunRequest { target: api::calcifer::hub::job::PACKAGE_INSTALL.into(), input: Some(input), hub: hub.into(), on: vec![On::New(None)], ..Default::default() };
+            assert_eq!(priced(&api, on_a_machine).await.expect_err(target).code, "package_name_taken", "{target}");
+        }
+
         // Host-owned `quantize` recipes remain unblocked by `model_unmigrated`.
         let quantize_ask = RunRequest {
             target: "sdxl/quantize".into(),
@@ -3251,6 +3295,8 @@ mod tests {
             check_native_servable("acme/klein-preview", "acme/klein-preview/image", &renamed_klein, false, false).is_ok(),
             "renamed active native Strassen package must stay servable"
         );
+        let asked = asked.lock().unwrap().join(" ");
+        assert!(asked.contains("/acme/audio-tts") && !asked.contains("/sdxl/image"), "{asked}");
 
         machines.close();
         calcifer.close();
