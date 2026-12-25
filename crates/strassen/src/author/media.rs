@@ -26,6 +26,8 @@ use crate::author::facade::{SharedHost, Tensor};
 use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pending::Pending;
+use crate::ShortAt;
+use crate::exec::executor::ExecError;
 use crate::exec::graph::{DType, Layout, TensorDesc};
 
 type Brand<'r> = PhantomData<fn(&'r ()) -> &'r ()>;
@@ -2102,11 +2104,7 @@ impl<'r> VideoReader<'r> {
             })?;
             let window_bytes = self.spool.window_byte_len(range.clone())?;
             let _resv = self.host_budget.try_reserve(window_bytes).ok_or_else(|| {
-                AuthorError::ResourceExhausted(format!(
-                    "VideoReader::frames({range:?}) requires {window_bytes} B host RAM, exceeding remaining PinnedHostBudget ({} B / {} B)",
-                    self.host_budget.remaining_bytes(),
-                    self.host_budget.limit_bytes(),
-                ))
+                ExecError::out_of_ram(ShortAt::Frames, format!("VideoReader::frames({range:?})"), window_bytes, &self.host_budget)
             })?;
             let stacked = self.spool.read_window_stacked(range)?;
             let lin = crate::author::facade::lineage_for_host_tensor(
@@ -2221,7 +2219,7 @@ impl VideoWriterInner {
 /// `review-5400-delta` A13).
 ///
 /// Charges buffered frame bytes against `varena::PinnedHostBudget`, flushes bounded chunks to a
-/// disk-backed [`VideoSpool`] (rejecting with [`AuthorError::ResourceExhausted`] if the budget is
+/// disk-backed [`VideoSpool`] (rejecting with [`ExecError::OutOfMemory`] if the budget is
 /// exceeded), and borrows NO `&mut Request<'r>` so callers can call `writer.append(&frame)?`
 /// between `req.compute` stages.
 pub struct VideoWriter<'r> {
@@ -2341,11 +2339,7 @@ impl<'r> VideoWriter<'r> {
                     g.flush_chunk()?;
                 }
                 g.host_budget.try_reserve(frame_bytes).ok_or_else(|| {
-                    AuthorError::ResourceExhausted(format!(
-                        "VideoWriter frame ({frame_bytes} B) exceeds remaining PinnedHostBudget ({} B / {} B)",
-                        g.host_budget.remaining_bytes(),
-                        g.host_budget.limit_bytes(),
-                    ))
+                    ExecError::out_of_ram(ShortAt::Frames, "VideoWriter::append_host", frame_bytes, &g.host_budget)
                 })?
             }
         };
@@ -3995,6 +3989,7 @@ fn encode_host_image(host: &HostImage, enc: &ImageEncode) -> AuthorResult<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Memory;
     use crate::author::pending::block_on;
 
     #[test]
@@ -4119,16 +4114,15 @@ mod tests {
         ));
         let spec = VideoSpec::mp4(2, 2, RationalFps::new(24, 1));
 
-        // 1. A single frame exceeding the budget (1024 B > 256 B) is rejected with ResourceExhausted.
+        // 1. A single frame exceeding the budget (1024 B > 256 B) is out of RAM.
         let mut w_oom = VideoWriter::new(1, spec.clone(), Arc::clone(&store), None);
         let huge = HostTensor::from_f32(&vec![1.0_f32; 256], [1, 4, 8, 8]).unwrap();
         let err = w_oom
             .append_host(huge)
-            .expect_err("frame exceeding PinnedHostBudget must fail with ResourceExhausted");
-        assert!(
-            matches!(err, AuthorError::ResourceExhausted(_)),
-            "expected ResourceExhausted, got {err:?}"
-        );
+            .expect_err("a frame past the budget");
+        let short = err.out_of_memory().unwrap().short;
+        assert_eq!((short.memory, short.at, short.asked, short.limit), (Memory::Ram, ShortAt::Frames, Some(1024), Some(256)));
+        assert!(err.is_oom());
         drop(w_oom);
         assert_eq!(budget.used_bytes(), 0);
 

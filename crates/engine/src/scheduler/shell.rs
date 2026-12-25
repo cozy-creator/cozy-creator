@@ -3364,6 +3364,9 @@ fn run_gang_ranks(
                         .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
                         .unwrap_or(0);
                     let res = run_single_rank(r, payload, paused_ref, gang_progress_ref, inbox, leases, stderr_end_out);
+                    if let Ok(Frame { short: Some(short), .. }) = &res {
+                        crate::private_io::out_of_memory(&payload.request_id, short);
+                    }
                     let failed = match &res {
                         Err(e) => Some(e.to_string()),
                         Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(

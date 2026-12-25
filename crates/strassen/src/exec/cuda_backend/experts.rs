@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 use crate::cuda_ffi::{InitProof, PinnedCounter, RamToLock, StreamHandle, UninitByteSlice};
-use crate::exec::{cancel, dma_stage::READERS};
+use crate::ShortAt;
+use crate::exec::{cancel, dma_stage::READERS, executor::short_of_ram};
 
 /// Blocks the copy kernel runs on, as in SGLang.
 pub(super) const COPY_BLOCKS: i32 = 256;
@@ -118,13 +119,8 @@ pub(super) fn room_in_ram(bytes: usize) -> Result<(), ExecError> {
 }
 
 fn no_ram(bytes: usize) -> ExecError {
-    let budget = varena::global_pinned_host_budget();
-    ExecError::OutOfPinnedRam {
-        context: "a mixture's experts".into(),
-        requested_bytes: bytes,
-        used_bytes: budget.used_bytes(),
-        limit_bytes: budget.limit_bytes(),
-    }
+    let short = short_of_ram(ShortAt::Experts, bytes, varena::global_pinned_host_budget());
+    ExecError::OutOfPinnedRam { context: "a mixture's experts".into(), short }
 }
 
 /// Page-locked RAM for all experts of a layer, with `parts` in it, or zeros if there are none. It is filled before it is

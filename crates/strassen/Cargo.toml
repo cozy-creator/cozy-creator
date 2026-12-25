@@ -44,6 +44,7 @@ required-features = ["test-hooks"]
 cozy-inputs-derive.workspace = true
 cozy-plugin-spec.workspace = true
 cozytensors.workspace = true
+executor-api.workspace = true
 hashbrown.workspace = true
 platform = { workspace = true, features = ["seams-core"] }
 serde.workspace = true
@@ -58,7 +59,6 @@ varena = { workspace = true }
 libloading = { workspace = true, optional = true }
 
 [dev-dependencies]
-executor-api.workspace = true
 tempfile.workspace = true
 
 [lints]

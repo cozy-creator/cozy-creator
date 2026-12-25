@@ -4495,8 +4495,11 @@ impl Pool {
             // more than a run usually asks can come back.
             Some(needs) => Some(needs.saturating_add(beside).max(last.saturating_add(MORE)))
                 .filter(|&needs| needs <= usual || gpus().all(|gpu| gpu.others_told)),
-            // It ran on less than a run usually asks, and that was too little: once more, with that.
-            None if last < usual && reply.outcome.as_ref().is_some_and(|outcome| outcome.code == "device_out_of_memory") => {
+            // It ran on less than a run usually asks, and that was too little, or what the GPU had no room for was too much for the
+            // RAM: once more, with that.
+            None if last < usual
+                && reply.outcome.as_ref().is_some_and(|outcome| matches!(outcome.code.as_str(), "device_out_of_memory" | "host_out_of_memory")) =>
+            {
                 let has = gpus().filter(|gpu| gpu.telemetry_reported).map(|gpu| gpu.nvml_free_bytes.saturating_add(gpu.varena_reclaimable_bytes)).min();
                 has.filter(|&has| has < usual).map(|_| usual)
             }
@@ -4841,7 +4844,7 @@ impl Pool {
                             } else if reason.contains("no live GPU") {
                                 "gpu_lost"
                             } else if reason.contains("insufficient host RAM") {
-                                "insufficient_host_ram"
+                                "host_out_of_memory"
                             } else if reason.contains("insufficient GPU memory") {
                                 "device_out_of_memory"
                             } else {
@@ -6488,6 +6491,9 @@ impl Pool {
         drop(stoppable);
         engine.watch_previews(id, None);
         let reply = reply?;
+        if let Some(short) = &reply.short {
+            crate::private_io::out_of_memory(id, short);
+        }
         dispatched.record(&reply, &self.config.inventory);
         if let Some(snapshot) = reply.resident_models.as_deref() {
             if degree > 0 {
@@ -10604,6 +10610,7 @@ mod option_b_pool_tests {
         };
         let run = after("little", 2 * GIB);
         assert_eq!(ends(&run, "device_out_of_memory"), Some(8 * GIB));
+        assert_eq!(ends(&run, "host_out_of_memory"), Some(8 * GIB), "what the GPU has no room for goes to RAM");
         assert_eq!(ends(&run, "execution_failed"), None, "it ended for another reason");
         let run = after("enough", 4 * GIB);
         assert_eq!(ends(&run, "device_out_of_memory"), None, "it had what runs usually ask");

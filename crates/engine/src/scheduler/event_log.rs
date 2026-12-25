@@ -63,7 +63,7 @@ fn redact_reason_code(raw: &str, default_code: &'static str) -> String {
         "foreground_demand"
     } else if lower.contains("cancel") {
         "canceled"
-    } else if lower.contains("host_out_of_memory") || lower.contains("host oom") {
+    } else if lower.contains("host_out_of_memory") || lower.contains("out of ram") {
         "host_out_of_memory"
     } else if lower.contains("out_of_memory") || lower.contains("out of memory") || lower.contains("oom") {
         "out_of_memory"
