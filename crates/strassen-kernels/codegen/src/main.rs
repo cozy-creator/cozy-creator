@@ -80,12 +80,14 @@ fn parse_add_pin_spec(
     })
 }
 
-/// A file, or every `.cu` and `.cuh` below a directory.
+/// A file, or every C++ and CUDA source below a directory.
 fn read_sources(path: &Path, texts: &mut Vec<(String, String)>) -> std::io::Result<()> {
     if path.is_dir() {
         for entry in std::fs::read_dir(path)? {
             let path = entry?.path();
-            if path.is_dir() || path.extension().is_some_and(|e| e == "cu" || e == "cuh") {
+            let source =
+                |e: &std::ffi::OsStr| ["cu", "cuh", "h", "hpp", "cpp"].iter().any(|s| e == *s);
+            if path.is_dir() || path.extension().is_some_and(source) {
                 read_sources(&path, texts)?;
             }
         }

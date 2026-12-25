@@ -128,6 +128,13 @@ fn kernel_name(symbol: &str) -> &str {
 /// kernels [`check_sass`] reads, and the launch of CUTLASS's products ([`check_products`]).
 const ATTRIBUTE_SET_IN: &[&str] = &["launch.cuh", "common.cuh", "launch_product.cuh"];
 
+/// CUTLASS's own launch functions can give the attribute too. Its products go through `strassen::launch_product`.
+const NOT_LAUNCHED_WITH: &[&str] = &[
+    "launch_with_pdl",
+    "ClusterLauncher",
+    "cutlass::kernel_launch",
+];
+
 /// CUTLASS's entry function: every product is a variant of it.
 pub const PRODUCT_KERNEL: &str = "device_kernel";
 
@@ -347,6 +354,11 @@ pub fn check_launches(
                 "{file} gives a launch the attribute itself: use `strassen::launch`, or name the file and the reason in ATTRIBUTE_SET_IN"
             ));
         }
+        for word in NOT_LAUNCHED_WITH.iter().filter(|w| text.contains(**w)) {
+            wrong.push(format!(
+                "{file} launches with CUTLASS's `{word}`: use `strassen::launch_product`"
+            ));
+        }
         for (at, launcher) in LAUNCHERS.iter().flat_map(|l| text.match_indices(l)) {
             if text[..at].ends_with("void ") {
                 continue; // the launcher itself
@@ -557,6 +569,15 @@ mod tests {
                 .unwrap_err()
                 .contains("ATTRIBUTE_SET_IN")
         );
+        for call in [
+            "bool launch_with_pdl = true;",
+            "cutlass::ClusterLauncher::launch(c);",
+        ] {
+            assert!(
+                check(call).unwrap_err().contains("launch_product"),
+                "{call}"
+            );
+        }
         assert!(check("").unwrap_err().contains("no early launch"));
     }
 }
