@@ -1116,13 +1116,6 @@ impl SmallInputs {
     }
 }
 
-/// Maximum secondary activation arenas parked alongside `CudaExecState::arena` when VRAM
-/// headroom comfortably allows (`cr-469`), so alternating multi-stage plans with different arena
-/// sizes (e.g. DiT Dense/Sparse `~1.4 GiB` vs Video VAE `~2.36 GiB`) swap arenas in O(1) without
-/// retiring captured CUDA graphlets or reallocating `varena` slabs.
-#[cfg(any(feature = "cuda", test))]
-const MAX_RETAINED_ARENAS: usize = 2;
-
 /// Compute the `FullResident` arena allocation size with bounded growth headroom (`+25%`, capped
 /// at `+512 MiB`, rounded to 2 MiB VMM granularity) when VRAM budget allows (`cr-469`).
 ///
@@ -1159,9 +1152,6 @@ struct CudaExecState {
     // Declared first so pinned staging ring drains & frees before CUDA events/buffers (#5369).
     dma_ring: Option<PinnedDmaRing>,
     arena: Option<DeviceBuf>,
-    /// Secondary live activation arenas parked across stage transitions (e.g. DiT vs Video VAE)
-    /// while VRAM headroom comfortably allows, preserving captured CUDA graphlets on each VA.
-    retained_arenas: Vec<DeviceBuf>,
     prepared_outputs: BTreeMap<ValId, (DeviceBuf, u64)>,
     alloc_witness: Option<StreamAllocWitness>,
     pinned: PinnedWeightCache<PinnedWeightBuf>,
@@ -1257,9 +1247,6 @@ impl CudaExecState {
         ].into_iter().flatten() {
             bytes = bytes.saturating_add(buf.bytes());
         }
-        for buf in &self.retained_arenas {
-            bytes = bytes.saturating_add(buf.bytes());
-        }
         for s in self.staged.values() {
             bytes = bytes.saturating_add(s.buf.bytes());
         }
@@ -1267,13 +1254,6 @@ impl CudaExecState {
             bytes = bytes.saturating_add(buf.bytes());
         }
         bytes.saturating_add(self.merge_work.as_ref().map_or(0, MergeWork::bytes))
-    }
-
-    #[inline]
-    fn retained_arenas_bytes(&self) -> usize {
-        self.retained_arenas
-            .iter()
-            .fold(0usize, |acc, b| acc.saturating_add(b.bytes()))
     }
 
     // Graphs and stream dependencies must already be retired. These sizes only
@@ -1287,11 +1267,6 @@ impl CudaExecState {
         self.staged.retain(|_, s| {
             if need == 0 { return true; }
             need = need.saturating_sub(s.buf.bytes());
-            false
-        });
-        self.retained_arenas.retain(|buf| {
-            if need == 0 { return true; }
-            need = need.saturating_sub(buf.bytes());
             false
         });
         for slot in [
@@ -1321,7 +1296,6 @@ impl CudaExecState {
         Self {
             dma_ring: None,
             arena: None,
-            retained_arenas: Vec::new(),
             prepared_outputs: BTreeMap::new(),
             alloc_witness: None,
             pinned: PinnedWeightCache::new(),
@@ -1371,18 +1345,6 @@ fn retire_graphs(engine: &Engine, state: &mut CudaExecState, include_whole_plan:
         state.warm_graph_fast_paths.clear();
         state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
     }
-    if !leases.is_empty() {
-        engine.destroy_graph_slots(&leases);
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn retire_graphs_for_arena_va(engine: &Engine, state: &mut CudaExecState, arena_va: u64) {
-    let mut leases = state.graphlets.invalidate_arena_va(arena_va);
-    leases.extend(state.captured_plans.retire_arena_va(arena_va));
-    state
-        .warm_graph_fast_paths
-        .retain(|_, entry| entry.arena_va != arena_va);
     if !leases.is_empty() {
         engine.destroy_graph_slots(&leases);
     }
@@ -12112,80 +12074,11 @@ impl LiveExecBackend {
             .or_else(|| self.engine.mem_info().map(|(_, total)| total))
             .unwrap_or(0);
         let pinned_plus_missing = state.pinned.total_bytes().saturating_add(missing_bytes);
-        // Trim secondary parked arenas first (oldest non-preferred first) whenever keeping them
-        // alongside this plan's active arena + pinned weights would exceed budget — pinned weights
-        // always win, and an arena already parked in `retained_arenas` that fits `required_arena_bytes`
-        // is not double-counted against `required_arena_bytes`.
-        if !state.retained_arenas.is_empty() {
-            let preferred_va_pre_evict = state
-                .graphlets
-                .preferred_arena_va(plan.graph_fingerprint, |l| self.engine.is_graph_slot_live(l))
-                .or_else(|| {
-                    state
-                        .captured_plans
-                        .preferred_arena_va(plan.graph_fingerprint, |l| {
-                            self.engine.is_graph_slot_live(l)
-                        })
-                });
-            let mut synced_retained = false;
-            while !state.retained_arenas.is_empty() {
-                let active_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
-                let has_fitting_arena = active_bytes >= required_arena_bytes
-                    || state
-                        .retained_arenas
-                        .iter()
-                        .any(|a| a.bytes() >= required_arena_bytes);
-                let arenas_total = if has_fitting_arena {
-                    (active_bytes as u64).saturating_add(state.retained_arenas_bytes() as u64)
-                } else {
-                    (active_bytes.max(required_arena_bytes) as u64)
-                        .saturating_add(state.retained_arenas_bytes() as u64)
-                };
-                let total_with_retained = pinned_plus_missing
-                    .saturating_add(arenas_total)
-                    .saturating_add(ring_slots_bytes)
-                    .saturating_add(cur_scratch_bytes)
-                    .saturating_add(CROSS_PLAN_HEADROOM_BYTES);
-                if self.retain_pinned_within_budget
-                    && usable_budget_bytes > 0
-                    && total_with_retained <= usable_budget_bytes
-                {
-                    break;
-                }
-                if !synced_retained {
-                    cuda.sync_compute_stream()
-                        .map_err(|e| map_strassen_err("prepare_cuda_retained_arena_sync", 0, e))?;
-                    synced_retained = true;
-                }
-                let victim_idx = state
-                    .retained_arenas
-                    .iter()
-                    .position(|a| Some(a.ptr()) != preferred_va_pre_evict)
-                    .unwrap_or(0);
-                let victim = state.retained_arenas.remove(victim_idx);
-                let victim_va = victim.ptr();
-                retire_graphs_for_arena_va(&self.engine, state, victim_va);
-                drop(victim);
-                self.stats.captured_graph_count = state.captured_plans.len() as u64;
-            }
-        }
-
         let cur_arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
-        let cur_retained_bytes = state.retained_arenas_bytes() as u64;
-        let has_fitting_arena = cur_arena_bytes >= required_arena_bytes
-            || state
-                .retained_arenas
-                .iter()
-                .any(|a| a.bytes() >= required_arena_bytes);
-        let retained_arena_bytes = if has_fitting_arena {
-            (cur_arena_bytes as u64).saturating_add(cur_retained_bytes)
-        } else {
-            (cur_arena_bytes.max(required_arena_bytes) as u64).saturating_add(cur_retained_bytes)
-        };
+        let retained_arena_bytes = cur_arena_bytes.max(required_arena_bytes) as u64;
         // 2-level cross-plan retention (`cr-445` / `AUDIT.md` #3 unified host):
-        // - Level 1: keep BOTH pinned weights AND the larger/parked arena(s) (so CUDA Graphs &
-        //   streaming graphlets survive stage transitions, e.g. DiT -> Video VAE -> DiT when
-        //   everything fits comfortably).
+        // - Level 1: keep BOTH pinned weights AND the larger arena (so CUDA Graphs survive stage
+        //   transitions, e.g. DiT -> Refiner -> DiT when everything fits comfortably).
         // - Level 2: keep ALL pinned weights (e.g. 18.4 GiB DiT) while shrinking the activation
         //   arena down to `required_arena_bytes` (e.g. 10.5 GiB -> 0.3 GiB for Audio VAE / Refiner)
         //   instead of unnecessarily evicting 18.4 GiB of DiT weights!
@@ -12232,93 +12125,16 @@ impl LiveExecBackend {
             self.stats.captured_graph_count = state.captured_plans.len() as u64;
         }
 
-        // 2. Back the plan's ActivationArena reservation (`cr-469`):
-        //    - First prefer the exact resident arena VA bound to this fingerprint's live cached
-        //      graphlets / captured plan (O(1) swap from `retained_arenas`, zero alloc/retire).
-        //    - Otherwise reuse an existing resident arena >= `required_arena_bytes` when Level-1
-        //      cross-plan retention fits.
-        //    - Otherwise allocate a new arena (with bounded FullResident growth headroom when
-        //      budget allows) and park the previous arena in `retained_arenas` whenever VRAM
-        //      comfortably fits so captured graphs on the prior arena survive stage transitions.
-        let preferred_va = state
-            .graphlets
-            .preferred_arena_va(plan.graph_fingerprint, |l| self.engine.is_graph_slot_live(l))
-            .or_else(|| {
-                state
-                    .captured_plans
-                    .preferred_arena_va(plan.graph_fingerprint, |l| self.engine.is_graph_slot_live(l))
-            });
-        let swapped_preferred = if let Some(va) = preferred_va
-            && state
-                .arena
-                .as_ref()
-                .is_none_or(|a| a.ptr() != va || a.bytes() < required_arena_bytes)
-            && let Some(idx) = state
-                .retained_arenas
-                .iter()
-                .position(|a| a.ptr() == va && a.bytes() >= required_arena_bytes)
-        {
-            let target = state.retained_arenas.remove(idx);
-            if let Some(prev) = state.arena.replace(target) {
-                state.retained_arenas.push(prev);
-            }
-            true
-        } else {
-            false
-        };
-        let swapped_fitting = if !swapped_preferred
-            && can_retain_pinned_and_arena
-            && state
-                .arena
-                .as_ref()
-                .is_none_or(|a| a.bytes() < required_arena_bytes)
-            && let Some((idx, _)) = state
-                .retained_arenas
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| a.bytes() >= required_arena_bytes)
-                .min_by_key(|(_, a)| a.bytes())
-        {
-            let target = state.retained_arenas.remove(idx);
-            if let Some(prev) = state.arena.replace(target) {
-                state.retained_arenas.push(prev);
-            }
-            true
-        } else {
-            false
-        };
-        let cur_arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
-        let cur_retained_bytes = state.retained_arenas_bytes() as u64;
-        let keep_existing_arena = swapped_preferred
-            || swapped_fitting
-            || (can_retain_pinned_and_arena && cur_arena_bytes >= required_arena_bytes);
+        // 2. Back the plan's ActivationArena reservation; keep an existing larger arena when
+        //    Level-1 cross-plan retention fits so captured CUDA Graphs survive stage transitions.
+        let keep_existing_arena =
+            can_retain_pinned_and_arena && cur_arena_bytes >= required_arena_bytes;
         let resize_arena = !keep_existing_arena && cur_arena_bytes != required_arena_bytes;
-        let can_park_old_arena = resize_arena
-            && can_retain_pinned_and_arena
-            && required_arena_bytes > 0
-            && cur_arena_bytes > 0
-            && (!state.graphlets.is_empty() || !state.captured_plans.is_empty())
-            && state
-                .pinned
-                .total_bytes()
-                .saturating_add(missing_bytes)
-                .saturating_add(cur_retained_bytes)
-                .saturating_add(cur_arena_bytes as u64)
-                .saturating_add(required_arena_bytes as u64)
-                .saturating_add(ring_slots_bytes)
-                .saturating_add(cur_scratch_bytes)
-                .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
-                <= usable_budget_bytes;
         let alloc_arena_bytes = if resize_arena && required_arena_bytes > 0 {
             let base_other = state
                 .pinned
                 .total_bytes()
                 .saturating_add(missing_bytes)
-                .saturating_add(if can_park_old_arena {
-                    cur_retained_bytes.saturating_add(cur_arena_bytes as u64)
-                } else {
-                    0
-                })
                 .saturating_add(required_arena_bytes as u64)
                 .saturating_add(ring_slots_bytes)
                 .saturating_add(cur_scratch_bytes)
@@ -12333,13 +12149,9 @@ impl LiveExecBackend {
             required_arena_bytes
         };
         let post_arena_bytes = if resize_arena {
-            (alloc_arena_bytes as u64).saturating_add(if can_park_old_arena {
-                cur_retained_bytes.saturating_add(cur_arena_bytes as u64)
-            } else {
-                0
-            })
+            alloc_arena_bytes as u64
         } else {
-            (cur_arena_bytes as u64).saturating_add(cur_retained_bytes)
+            cur_arena_bytes as u64
         };
 
         // 2b. Pre-allocate persistent pinned host staging for scalar H2D & small D2H readback so
@@ -12483,109 +12295,54 @@ impl LiveExecBackend {
             }
             cur_quant_scratch == target_quant_scratch
         };
-        // Retire both old bindings before growing either buffer — EXCEPT when we can cleanly park
-        // the prior arena in `state.retained_arenas` while keeping `quant_act_scratch` unchanged
-        // (`cr-469`), preserving all captured graphlets on the prior arena VA with zero churn.
-        let non_destructive_arena_park = resize_arena && can_park_old_arena && keep_quant;
-        if non_destructive_arena_park {
-            let mut synced_for_evict = false;
-            while state.retained_arenas.len() >= MAX_RETAINED_ARENAS {
-                if !synced_for_evict {
-                    cuda.sync_compute_stream()
-                        .map_err(|e| map_strassen_err("prepare_cuda_arena_park_sync", 0, e))?;
-                    synced_for_evict = true;
-                }
-                let victim = state.retained_arenas.remove(0);
-                let victim_va = victim.ptr();
-                retire_graphs_for_arena_va(&self.engine, state, victim_va);
-                drop(victim);
+        // Retire both old bindings before growing either buffer. Otherwise an
+        // arena expansion can OOM against scratch that the new plan cannot keep.
+        if resize_arena || !keep_quant {
+            cuda.sync_compute_stream()
+                .map_err(|e| map_strassen_err("prepare_cuda_layout_sync", 0, e))?;
+            retire_graphs(&self.engine, state, true);
+            exec_layout_changed = true;
+            self.stats.captured_graph_count = 0;
+            if !keep_quant {
+                state.quant_act_scratch = None;
             }
-            match DeviceBuf::alloc_on_stream(
-                Arc::clone(&driver),
-                device,
-                alloc_arena_bytes,
-                compute_stream,
-            ) {
-                Ok(buf) => {
-                    if let Some(prev) = state.arena.replace(buf) {
-                        state.retained_arenas.push(prev);
-                    }
-                    self.stats.total_device_allocations =
-                        self.stats.total_device_allocations.saturating_add(1);
-                }
-                Err(_) => {
-                    // Fallback under unexpected external VRAM pressure: release parked arenas and
-                    // allocate exact `required_arena_bytes`.
-                    cuda.sync_compute_stream()
-                        .map_err(|e| map_strassen_err("prepare_cuda_layout_sync", 0, e))?;
-                    retire_graphs(&self.engine, state, true);
-                    state.retained_arenas.clear();
-                    state.arena = None;
-                    exec_layout_changed = true;
-                    self.stats.captured_graph_count = 0;
-                    let buf = DeviceBuf::alloc_on_stream(
-                        Arc::clone(&driver),
-                        device,
-                        required_arena_bytes,
-                        compute_stream,
-                    )
-                    .map_err(|e| {
-                        map_strassen_err("prepare_cuda_arena", required_arena_bytes as u64, e)
-                    })?;
-                    state.arena = Some(buf);
-                    self.stats.total_device_allocations =
-                        self.stats.total_device_allocations.saturating_add(1);
-                }
-            }
-        } else {
-            if resize_arena || !keep_quant {
-                cuda.sync_compute_stream()
-                    .map_err(|e| map_strassen_err("prepare_cuda_layout_sync", 0, e))?;
-                retire_graphs(&self.engine, state, true);
-                state.retained_arenas.clear();
-                exec_layout_changed = true;
-                self.stats.captured_graph_count = 0;
-                if !keep_quant {
-                    state.quant_act_scratch = None;
-                }
-            }
-            if resize_arena {
-                state.arena = None;
-                if required_arena_bytes > 0 {
-                    let buf = match DeviceBuf::alloc_on_stream(
-                        Arc::clone(&driver),
-                        device,
-                        alloc_arena_bytes,
-                        compute_stream,
-                    ) {
-                        Ok(buf) => buf,
-                        Err(_) if alloc_arena_bytes > required_arena_bytes => {
-                            DeviceBuf::alloc_on_stream(
-                                Arc::clone(&driver),
-                                device,
-                                required_arena_bytes,
-                                compute_stream,
-                            )
-                            .map_err(|e| {
-                                map_strassen_err(
-                                    "prepare_cuda_arena",
-                                    required_arena_bytes as u64,
-                                    e,
-                                )
-                            })?
-                        }
-                        Err(e) => {
-                            return Err(map_strassen_err(
+        }
+        if resize_arena {
+            state.arena = None;
+            if required_arena_bytes > 0 {
+                let buf = match DeviceBuf::alloc_on_stream(
+                    Arc::clone(&driver),
+                    device,
+                    alloc_arena_bytes,
+                    compute_stream,
+                ) {
+                    Ok(buf) => buf,
+                    Err(_) if alloc_arena_bytes > required_arena_bytes => {
+                        DeviceBuf::alloc_on_stream(
+                            Arc::clone(&driver),
+                            device,
+                            required_arena_bytes,
+                            compute_stream,
+                        )
+                        .map_err(|e| {
+                            map_strassen_err(
                                 "prepare_cuda_arena",
-                                alloc_arena_bytes as u64,
+                                required_arena_bytes as u64,
                                 e,
-                            ));
-                        }
-                    };
-                    state.arena = Some(buf);
-                    self.stats.total_device_allocations =
-                        self.stats.total_device_allocations.saturating_add(1);
-                }
+                            )
+                        })?
+                    }
+                    Err(e) => {
+                        return Err(map_strassen_err(
+                            "prepare_cuda_arena",
+                            alloc_arena_bytes as u64,
+                            e,
+                        ));
+                    }
+                };
+                state.arena = Some(buf);
+                self.stats.total_device_allocations =
+                    self.stats.total_device_allocations.saturating_add(1);
             }
         }
 
@@ -12624,7 +12381,6 @@ impl LiveExecBackend {
                 cuda.sync_compute_stream()
                     .map_err(|e| map_strassen_err("prepare_cuda_fused_scratch_sync", 0, e))?;
                 retire_graphs(&self.engine, state, true);
-                state.retained_arenas.clear();
                 exec_layout_changed = true;
                 self.stats.captured_graph_count = 0;
                 state.fused_out_scratch = None;
@@ -12654,7 +12410,6 @@ impl LiveExecBackend {
                 cuda.sync_compute_stream()
                     .map_err(|e| map_strassen_err("prepare_cuda_kv_meta_scratch_sync", 0, e))?;
                 retire_graphs(&self.engine, state, true);
-                state.retained_arenas.clear();
                 exec_layout_changed = true;
                 self.stats.captured_graph_count = 0;
                 state.kv_meta_scratch = None;
@@ -12712,7 +12467,6 @@ impl LiveExecBackend {
                 cuda.sync_compute_stream()
                     .map_err(|e| map_strassen_err("prepare_cuda_f32_scratch_sync", 0, e))?;
                 retire_graphs(&self.engine, state, true);
-                state.retained_arenas.clear();
                 exec_layout_changed = true;
                 self.stats.captured_graph_count = 0;
                 state.f32_decode_scratch = None;
