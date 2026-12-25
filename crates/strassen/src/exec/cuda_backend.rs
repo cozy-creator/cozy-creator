@@ -260,7 +260,7 @@ impl LoadedWeightBytes {
                         } => {
                             // Not by the file's position: the ring's readers use the same handle.
                             let part = &mut buf[dst_off..dst_off + *length];
-                            crate::raw_weights::read_exact_at_file_ref(file, *offset, part).ok()?;
+                            cozytensors::direct::read_file_exact_at(file, part, *offset).ok()?;
                             dst_off += *length;
                         }
                         WeightSpan::Inline(v) => {

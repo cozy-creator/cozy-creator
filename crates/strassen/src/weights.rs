@@ -334,48 +334,6 @@ fn pack_region(
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn read_exact_at_file_ref(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
-}
-
-#[cfg(any(windows, test))]
-fn read_exact_at_loop(
-    mut offset: u64,
-    mut buf: &mut [u8],
-    mut read_at: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
-) -> std::io::Result<()> {
-    while !buf.is_empty() {
-        match read_at(buf, offset) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "failed to fill whole buffer",
-                ));
-            }
-            Ok(n) => {
-                buf = &mut buf[n..];
-                offset = offset.checked_add(n as u64).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "file read offset overflow",
-                    )
-                })?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(crate) fn read_exact_at_file_ref(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    read_exact_at_loop(offset, buf, |chunk, off| file.seek_read(chunk, off))
-}
-
 /// Asset filename placed by Cozy's composed adapter view (`engine::adapter::compose`) on adapted
 /// checkpoint components where base `<path>.weight`/`.bias` tensors were renamed to
 /// `<path>.base_layer.weight`/`.bias`.
@@ -532,38 +490,6 @@ mod tests {
     use super::*;
 
     use crate::models::{BlockGroupSpec, ExpectedTensor};
-
-    #[test]
-    fn windows_seek_read_exact_loop_handles_short_reads_interrupts_and_eof() {
-        let backing: Vec<u8> = (0u8..32).collect();
-        let mut out = [0u8; 10];
-        let mut calls = 0usize;
-        read_exact_at_loop(5, &mut out, |chunk, off| {
-            calls += 1;
-            if calls == 2 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "retry",
-                ));
-            }
-            let start = off as usize;
-            let take = chunk.len().min(3).min(backing.len().saturating_sub(start));
-            chunk[..take].copy_from_slice(&backing[start..start + take]);
-            Ok(take)
-        })
-        .expect("short-read + Interrupted sequence must complete");
-        assert_eq!(&out, &backing[5..15]);
-
-        let mut short_out = [0u8; 10];
-        let err = read_exact_at_loop(28, &mut short_out, |chunk, off| {
-            let start = off as usize;
-            let take = chunk.len().min(backing.len().saturating_sub(start));
-            chunk[..take].copy_from_slice(&backing[start..start + take]);
-            Ok(take)
-        })
-        .expect_err("truncated read must return UnexpectedEof");
-        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
-    }
 
     struct TestDitArch {
         blocks: usize,

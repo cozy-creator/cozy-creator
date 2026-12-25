@@ -30,7 +30,7 @@ fn read_file(file: &File, mut offset: u64, mut dst: UninitByteSlice<'_>, bounce:
     while !dst.is_empty() {
         let n = dst.len().min(bounce.len());
         let (now, rest) = dst.split_at(n);
-        crate::raw_weights::read_exact_at_file_ref(file, offset, &mut bounce[..n])?;
+        cozytensors::direct::read_file_exact_at(file, &mut bounce[..n], offset)?;
         (dst, offset, done) = (rest, offset + n as u64, done.combine(now.copy_from(&bounce[..n])));
     }
     Ok(done)
