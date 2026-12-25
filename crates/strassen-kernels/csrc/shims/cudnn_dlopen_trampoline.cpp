@@ -24,6 +24,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <glob.h>
 #include <unistd.h>
 #endif
 
@@ -165,6 +166,14 @@ struct LoaderState {
                 try_open((b + "/libcudnn_ops.so.9").c_str());
                 try_open((b + "/libcudnn_graph.so.9").c_str());
                 try_open((b + "/libcudnn_cnn.so.9").c_str());
+                // NVRTC opens its builtins by name alone and has no search path of its own; one already open is found.
+                glob_t builtins{};
+                if (glob((b + "/libnvrtc-builtins.so.*").c_str(), 0, nullptr, &builtins) == 0) {
+                    for (size_t i = 0; i < builtins.gl_pathc && num_aux_libs < 4; ++i) {
+                        if (void* h = dlopen(builtins.gl_pathv[i], RTLD_LAZY | RTLD_LOCAL)) aux_libs[num_aux_libs++] = h;
+                    }
+                }
+                globfree(&builtins);
             }
         };
         Dl_info info{};
@@ -172,8 +181,8 @@ struct LoaderState {
             info.dli_fname && info.dli_fname[0]) {
             std::string p(info.dli_fname);
             // `abi.rs` opens Linux sidecars via `/proc/self/fd/<fd>` (zero-TOCTOU); resolve the
-            // real on-disk sidecar path so sibling cuDNN + `$ORIGIN` NVRTC libraries are found
-            // on driver-only hosts even when `LD_LIBRARY_PATH` is unset.
+            // real on-disk sidecar path so sibling cuDNN and NVRTC libraries are found on
+            // driver-only hosts even when `LD_LIBRARY_PATH` is unset.
             if (p.rfind("/proc/self/fd/", 0) == 0) {
                 char resolved[4096];
                 const ssize_t n = readlink(p.c_str(), resolved, sizeof(resolved) - 1);

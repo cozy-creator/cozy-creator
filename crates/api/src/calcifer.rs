@@ -1546,7 +1546,7 @@ pub struct Machine {
     pub unreachable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_since_ms: Option<i64>,
-    /// A booting rental's phase, as its Hub says it.
+    /// A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
     /// A booting rental's acquisition attempt, as its Hub says it.

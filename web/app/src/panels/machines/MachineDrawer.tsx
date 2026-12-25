@@ -222,7 +222,7 @@ export function MachineDrawer() {
         </div>
       </div>
       {ended && <p className="muted">Ended. It costs nothing more, and results already downloaded stay on this computer.</p>}
-      {machine.state === "booting" && (
+      {machine.state === "booting" && machine.kind === "rental" && (
         <p className="muted">
           Starting up{machine.attempt ? ` (attempt ${machine.attempt.number})` : ""}. You pay only once it's ready, and it keeps going if you close this page.
           {machine.attempt?.replaced && ` The last attempt failed: ${machine.attempt.replaced.failure}.`}
