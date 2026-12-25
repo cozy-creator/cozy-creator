@@ -4580,21 +4580,12 @@ impl Pool {
         } else {
             ep_caps.concurrency
         };
-        let root_record = (!record.invocation.root.is_empty())
-            .then(|| engine.get(&record.invocation.root).ok())
-            .flatten();
-        let priority_src = root_record.as_ref().unwrap_or(record);
         // Children inherit their root run's priority; head-of-line scheduling is granted by
         // `Core::next_candidate` ONLY while an ancestor is parked holding a GPU (`GEMINI-NEXT-11` §4 #4).
-        let priority = if record.invocation.background
-            || priority_src.invocation.background
-            || priority_src.invocation.priority == api::machine::RequestPriority::Speculative
-        {
-            JobPriority::Background
-        } else if priority_src.invocation.priority == api::machine::RequestPriority::Interactive {
-            JobPriority::Interactive
-        } else {
-            JobPriority::Normal
+        let priority = match engine.priority(record) {
+            api::machine::RequestPriority::Speculative => JobPriority::Background,
+            api::machine::RequestPriority::Background => JobPriority::Normal,
+            api::machine::RequestPriority::Interactive => JobPriority::Interactive,
         };
         let estimated_one_gpu_ms = crate::estimate::whole_ms(engine, record, self.memory_limit_bytes())
             .ok()

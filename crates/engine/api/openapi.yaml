@@ -1447,6 +1447,10 @@ components:
             identity). Empty from a machine that predates it.
         memoized: {type: boolean, description: 'Answered from a result this machine held: nothing ran.'}
         outputs: {type: array, items: {$ref: '#/components/schemas/Product'}}
+        priority:
+          type: string
+          enum: [speculative, background, interactive]
+          description: 'The priority it was scheduled at, whatever it asked for; absent: background.'
         reason: {oneOf: [{$ref: '#/components/schemas/Reason'}, {type: 'null'}]}
         result:
           description: The result, canonical JSON, assets as digests.

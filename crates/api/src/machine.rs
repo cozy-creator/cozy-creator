@@ -1352,6 +1352,9 @@ pub struct Outcome {
     /// Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); none when CPU-only or unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_width: Option<u32>,
+    /// The priority it was scheduled at, whatever it asked for.
+    #[serde(skip_serializing_if = "RequestPriority::is_default")]
+    pub priority: RequestPriority,
 }
 
 /// One request field served other than as sent.

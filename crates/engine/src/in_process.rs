@@ -3493,7 +3493,9 @@ mod tests {
         let (project, token, other) = project(dir.path());
         let mut held = None;
         let mut host = host;
-        for (id, ahead) in [("running", ""), ("compiling", &*slow_to_compile)] {
+        use v1::RequestPriority::{Background, Interactive, Speculative};
+        // Only Cozy's own functions run as interactive.
+        for (id, ahead, asked, ran_at) in [("running", "", Speculative, Speculative), ("compiling", &*slow_to_compile, Interactive, Background)] {
             drop(held.take());
             let machine = host.machine().with_private(project.clone(), token.clone());
             let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
@@ -3506,6 +3508,7 @@ mod tests {
                 source: Some(v1::Source::Release(v1::Release { package: format!("acme/{id}"), release: "0.1.0".into(), card: card_digest, ..Default::default() })),
                 entrypoint: "run".into(),
                 payload: Some(v1::Json::parse("{}").unwrap()),
+                priority: asked,
                 ..Default::default()
             };
             machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap();
@@ -3543,7 +3546,7 @@ mod tests {
                     break ended;
                 }
             };
-            assert_eq!(ended.reason.unwrap().code, "machine_stopped", "{id} went on until its fuel was gone");
+            assert_eq!((ended.reason.unwrap().code.as_str(), ended.priority), ("machine_stopped", ran_at), "{id} went on until its fuel was gone");
         }
         host.shutdown();
     }
