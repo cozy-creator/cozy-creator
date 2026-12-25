@@ -7835,7 +7835,7 @@ fn materialize_tree(
         let relative = Path::new(path);
         let target = root.join(relative);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            platform::durable::create_dir_below(root, parent)?;
         }
         copy_held(engine, id, &format!("sha256:{sha}"), length, &target)?;
     }

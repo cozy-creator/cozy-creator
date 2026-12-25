@@ -710,6 +710,7 @@ mod tests {
     fn enhance_strips_markdown_caps_images_to_1024_preserves_labels_and_rejects_tool_calls() {
         let dir = tempfile::tempdir().expect("tempdir");
         let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
 
         // Create a 2048x1024 lossless WebP staged reference image (zero GPU / zero ffmpeg).
         let big_rgba = vec![200u8; 2048 * 1024 * 4];

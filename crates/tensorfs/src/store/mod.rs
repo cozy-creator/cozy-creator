@@ -993,7 +993,7 @@ impl Store {
             let dir = path.parent().expect("a record has a directory");
             let created = !dir.is_dir();
             if created {
-                fs::create_dir_all(dir).map_err(fail("create", dir))?;
+                create_dir_below(&self.root, dir).map_err(fail("create", dir))?;
             }
             fs::rename(&temp, path).map_err(fail("rename into", path))?;
             if flush {

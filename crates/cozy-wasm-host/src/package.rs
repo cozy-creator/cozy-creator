@@ -429,8 +429,6 @@ fn write_spool_output_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("spool file {} has no non-empty parent directory", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create spool dir {}: {e}", parent.display()))?;
     if let Ok(meta) = fs::symlink_metadata(parent)
         && meta.file_type().is_symlink()
     {

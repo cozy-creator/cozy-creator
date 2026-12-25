@@ -1275,7 +1275,7 @@ pub struct Mp4StreamWriter {
 
 #[cfg(feature = "ffmpeg")]
 impl Mp4StreamWriter {
-    /// Start a streaming MP4 encode session.
+    /// Start a streaming MP4 encode session. The output's folder has to be there: one that has gone meanwhile stays gone.
     pub fn start(config: Mp4StreamWriterConfig) -> Result<Self> {
         config.validate()?;
         validate_local_path_no_nul(&config.output_path)?;
@@ -1294,7 +1294,6 @@ impl Mp4StreamWriter {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
 
         let has_audio = config.audio.is_some();
         let (video_target, tmp_work_dir, tmp_video_path, tmp_audio_path, audio_spool) = if has_audio
@@ -2570,6 +2569,15 @@ fn parse_rate_pair(raw: &str) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_writer_does_not_bring_back_a_folder_that_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("project");
+        let started = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(gone.join("run/clip.mp4"), 64, 64));
+        assert!(matches!(started, Err(MediaError::Io(e)) if e.kind() == ErrorKind::NotFound));
+        assert!(!gone.exists());
+    }
 
     #[test]
     fn parse_ffmpeg_version_and_fps_mode_floor() {

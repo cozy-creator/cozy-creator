@@ -241,7 +241,7 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 /// Creates the folder `path` and the ones between it and `root`, never `root` itself: once that's gone, `NotFound`.
 pub fn create_dir_below(root: &Path, path: &Path) -> io::Result<()> {
     let create = || match fs::create_dir(path) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(_) if path.is_dir() => Ok(()),
         created => created,
     };
     match create() {
