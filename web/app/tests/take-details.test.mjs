@@ -108,10 +108,10 @@ describe("a take on its way says what it's doing (cr-586)", () => {
   const now = (stage, completed, total, unit) =>
     takeNow({ status: "running", machine: "local", progress: { stage, completed, total, unit, bytes_done: 0, bytes_total: 0 } })
 
-  it("shows an enlargement's stages by their own names, each with its own share", () => {
+  it("names a stage that counts something else than steps, with its own share", () => {
     assert.deepEqual(now("seedvr2 vae encode", 248, 992, "slices"), { phase: "Reading the video", share: 0.25 })
     assert.deepEqual(now("seedvr2 denoise", 0, 0), { phase: "Restoring the video", share: undefined })
-    assert.deepEqual(now("matching colors", 31, 124, "frames"), { phase: "Matching the colors", share: 0.25 })
+    assert.deepEqual(now("upscaling frames", 31, 124), { phase: "Upscaling the frames", share: 0.25 })
   })
 
   it("shows a loop's steps as rendering", () => {

@@ -161,7 +161,6 @@ pub async fn restore_window<'r>(
 
     // Crop, colour-correct against resized source, and quantize to RGB8 (truncating toward zero
     // like `torchvision`'s `to(torch.uint8)`).
-    req.stage("matching colors");
     let hw = width * height;
     let mut out_frames = Vec::with_capacity(orig_count);
     for (ti, src_rgb) in resized_src_rgb.iter().enumerate() {
@@ -199,7 +198,6 @@ pub async fn restore_window<'r>(
             height,
             data: out_rgb,
         });
-        req.count(ti + 1, orig_count, "frames");
     }
 
     Ok(out_frames)

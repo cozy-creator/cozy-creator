@@ -42,8 +42,8 @@ export function takeNow(run: Run | undefined, on: Operation | undefined, machine
   if (phase === "saving" || phase === "result") return { phase: "Saving", share: bytes ?? counted }
   if (phase === "queued") return { phase: "Queued" }
   if (phase && phase !== "working") return { phase: "Preparing", share: counted ?? stage }
-  // A count of anything but steps is this stage's alone: under one name for all of them it would fill several times over.
-  if (counts === "share" || (progress.unit && counts !== "token")) return { phase: stageName(progress.stage), share: counted }
+  // A count of anything but steps is its stage's alone: under one name for all of them it would fill several times over.
+  if (counts === "share" || counts === "frame" || (progress.unit && counts !== "token")) return { phase: stageName(progress.stage), share: counted }
   return { phase: "Rendering", share: counted ?? stage ?? progress.fraction ?? progress.done_fraction ?? undefined }
 }
 
