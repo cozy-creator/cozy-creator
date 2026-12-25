@@ -11,9 +11,9 @@ use strassen::prelude::*;
 use strassen_media::tiling::{
     Rgb8FrameChunk, TileGridPlan, blend_f32, slice_axis_f32,
 };
-use strassen_model::{
-    BinaryPacketReader, BinaryPacketWriter, ModelError, Result as ModelResult, stitch_host_tiles,
-};
+use strassen_model::{BinaryPacketReader, BinaryPacketWriter, ModelError, Result as ModelResult};
+
+use crate::video_io::stitch_host_tiles;
 
 use crate::video_vae::tiling::{
     H3SpatialDecodePlan, TemporalDecodePlan, denormalize_ncthw_to_rgb8_frames,
@@ -679,7 +679,7 @@ fn gather_chunk_from_peer(
     req.check_cancelled()?;
     let mut counts = vec![0usize; world_size];
     counts[peer] = chunk_bytes;
-    req.ulysses_gather_bytes_ragged(local_bytes, &counts)
+    req.distributed().gather_bytes_ragged(local_bytes, &counts)
 }
 
 fn send_f32_chunks(
@@ -752,7 +752,7 @@ pub(crate) fn send_h3_video_follower_slice(
     out_channels: usize,
     payload: &H3FollowerSlicePayload,
 ) -> AuthorResult<()> {
-    let rank_cfg = req.ulysses_rank();
+    let rank_cfg = req.distributed().rank();
     if !rank_cfg.is_distributed() || rank_cfg.rank == 0 {
         return Ok(());
     }
@@ -808,7 +808,7 @@ pub(crate) fn gather_and_emit_h3_video_follower_slices(
     mut prev_overlap: Option<(Vec<f32>, Vec<usize>)>,
     mut on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
 ) -> AuthorResult<usize> {
-    let rank_cfg = req.ulysses_rank();
+    let rank_cfg = req.distributed().rank();
     if !rank_cfg.is_distributed() || rank_cfg.rank != 0 {
         return Err(h3_invalid_op(
             "gather_h3_video_slices",

@@ -2154,29 +2154,41 @@ impl DeviceBuf {
         len: usize,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.download_at_to_pinned_async(byte_offset, dst, len, stream)?;
+        // SAFETY: `stream` was checked by the call above.
+        unsafe { self.driver.stream_synchronize(stream.raw()) }
+    }
+
+    /// Download `len` bytes from `self[byte_offset..]` into `dst` on `stream` without waiting.
+    /// The caller must wait for `stream` to pass this point before reading or dropping `dst`.
+    pub fn download_at_to_pinned_async(
+        &self,
+        byte_offset: usize,
+        dst: &mut PinnedHostBuf,
+        len: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
         if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes)
             || len > dst.len()
             || stream.raw().is_null()
         {
             return Err(Error::Kernel(
-                "DeviceBuf::download_at_to_pinned_sync invalid bounds or stream".into(),
+                "DeviceBuf::download_at_to_pinned_async invalid bounds or stream".into(),
             ));
         }
         if len == 0 {
             return Ok(());
         }
         // SAFETY: Bounds and non-null stream verified above; `dst` is page-locked host memory
-        // (`CU_MEMHOSTALLOC_PORTABLE`) and `stream_synchronize` completes before returning.
+        // (`CU_MEMHOSTALLOC_PORTABLE`) that the caller keeps until `stream` completes.
         unsafe {
             self.driver.memcpy_dtoh_async(
                 dst.as_mut_slice().as_mut_ptr().cast(),
                 self.ptr + byte_offset as u64,
                 len,
                 stream.raw(),
-            )?;
-            self.driver.stream_synchronize(stream.raw())?;
+            )
         }
-        Ok(())
     }
 
     /// Asynchronously zero-fill the buffer on `stream`.
@@ -2394,6 +2406,21 @@ pub struct PinnedHostBuf {
     owner_device: Option<CuDevice>,
     owner_context: CuContext,
     budget_reservation: Option<crate::raw_weights::PinnedHostReservation>,
+}
+
+/// A number in page-locked memory that kernels raise and the host reads.
+pub(crate) struct PinnedCounter(PinnedHostBuf);
+
+impl PinnedCounter {
+    pub(crate) fn new(driver: Arc<CudaDriver>) -> Result<Self> {
+        PinnedHostBuf::alloc_zeroed(driver, 4).map(Self)
+    }
+
+    /// What it was when the stream was last waited for, or later.
+    pub(crate) fn get(&self) -> u32 {
+        // SAFETY: four live bytes, aligned as every page-locked allocation is, and never written by the host again.
+        unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.ptr.cast()) }.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 // SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
@@ -5877,6 +5904,11 @@ fn check_cudnn_launch(op: &'static str, outcome: CudnnLaunchResult) -> Result<()
     }
 }
 
+/// Scratch of [`StrassenKernelOps::ggml_top_k_f32`]: for each row 128 bytes and up to 64 histograms of 1 KiB.
+pub(crate) fn ggml_top_k_scratch_bytes(ncols: usize, nrows: usize) -> usize {
+    (nrows * 128).next_multiple_of(256) + nrows * ncols.div_ceil(1024).min(64) * 1024
+}
+
 pub(crate) fn classify_cudnn_plan_ws_status(op: &'static str, rc: CuResult, ws_bytes: usize) -> Result<Option<u64>> { Ok(classify_cudnn_try_outcome(op, CudnnLaunchResult::Status(rc))?.then_some(ws_bytes as u64)) }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_cudnn_sdpa_plan_desc(is_f16: bool, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32, strides: [i64; 8], causal: bool, bias: Option<CudnnSdpaBiasKey>) -> Result<StrassenCudnnSdpaDesc> {
@@ -6034,24 +6066,6 @@ impl StrassenKernelOps {
             Some(avail_fn) => unsafe { avail_fn() != 0 },
             None => false,
         }
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_fp8_rowwise`.
-    #[inline]
-    pub fn has_lora_bake_fp8_rowwise(&self) -> bool {
-        self.sidecar.has_lora_bake_fp8_rowwise()
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_int8_hadamard`.
-    #[inline]
-    pub fn has_lora_bake_int8_convrot(&self) -> bool {
-        self.sidecar.has_lora_bake_int8_convrot()
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_nvfp4`.
-    #[inline]
-    pub fn has_lora_bake_nvfp4(&self) -> bool {
-        self.sidecar.has_lora_bake_nvfp4()
     }
 
     /// Whether the loaded sidecar exports `lokr_expand_chunk`.
@@ -9769,6 +9783,29 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })
+    }
+
+    /// Gives the experts in `ids` (rows of `top_k`, `ids_stride` apart) slots in `table`, and writes the slots in their
+    /// place. If there are too few, adds one to `without_slot`, and the ids are no use. That buffer must outlive the
+    /// launch, and every replay if it is captured.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_expert_assign(&self, ids: CuDevicePtr, table: CuDevicePtr, without_slot: &PinnedCounter, tokens: i32, top_k: i32, ids_stride: i32, experts: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_assign.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_assign".into()))?;
+        // SAFETY: Caller supplies live device buffers of `tokens * ids_stride` ids and one slot table for `experts`; the
+        // counter is page-locked and the host only reads it, atomically.
+        check_cu("strassen_moe_expert_assign", unsafe { func(ids as _, table as _, without_slot.0.ptr.cast(), tokens, top_k, ids_stride, experts, stream.raw()) })
+    }
+
+    /// Copies the experts `table` lacks from `host`, where every expert lies `slot_bytes` after the one before it, into
+    /// their slots. `host` must outlive the launch, and every replay if it is captured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_expert_fill(&self, host: &PinnedHostBuf, slots: CuDevicePtr, table: CuDevicePtr, slot_bytes: u64, experts: i32, blocks: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_fill.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_fill".into()))?;
+        if (host.len() as u64) < slot_bytes * experts as u64 {
+            return Err(Error::Kernel("moe_expert_fill: the experts' RAM is too small".into()));
+        }
+        // SAFETY: `host` is page-locked and long enough; the caller supplies the live slots and table that go with it.
+        check_cu("strassen_moe_expert_fill", unsafe { func(host.as_ptr().cast(), slots as _, table as _, slot_bytes as i64, experts, blocks, stream.raw()) })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14694,6 +14731,20 @@ impl StrassenKernelOps {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_pre_gated(&self, x: CuDevicePtr, gate: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, scale: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, hc, n_embd]` (x, gate) and `[n_tokens, n_embd]` (dst).
+        check_cu("strassen_ggml_hc_pre_gated", unsafe { (g.hc_pre_gated)(x as _, gate as _, dst as _, dtype, n_embd, hc, n_tokens, scale, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_post_add(&self, block_out: CuDevicePtr, residual: CuDevicePtr, raw_inject: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, gate_scale_out: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, n_embd]`, `[n_tokens, hc, n_embd]`, `[n_tokens, hc]`; `dst` may be `residual`.
+        check_cu("strassen_ggml_hc_post_add", unsafe { (g.hc_post_add)(block_out as _, residual as _, raw_inject as _, dst as _, dtype, n_embd, hc, n_tokens, gate_scale_out, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn ggml_qsa_scatter_and_pool_norm(&self, k_raw: CuDevicePtr, d_pos: CuDevicePtr, k_norm_w: Option<CuDevicePtr>, k_norm_dtype: i32, eps: f32, add_one: bool, key_cache: CuDevicePtr, new_pool_scratch: CuDevicePtr, new_pool_ids_out: CuDevicePtr, new_pool_pos4_out: CuDevicePtr, m: i32, idx_dim: i32, kpool: i32, kv_capacity: i32, stream: StreamHandle) -> Result<()> {
         let g = self.require_ggml()?;
         // SAFETY: Caller supplies valid F32/I32 device buffers matching `[m, idx_dim]`, `[kv_capacity, idx_dim]`, `[4, m]`.
@@ -14854,25 +14905,30 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Launch per-row bitonic FP32 argsort (`argsort`).
-    pub fn ggml_argsort_f32(
+    /// The columns of the `k` largest values of each row, in no order. Of equal values the first ones win.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_top_k_f32(
         &self,
         x: CuDevicePtr,
-        dst: CuDevicePtr,
-        ncols: i32,
-        nrows: i32,
-        descending: bool,
+        ids: CuDevicePtr,
+        ncols: usize,
+        nrows: usize,
+        k: usize,
+        scratch: CuDevicePtr,
         stream: StreamHandle,
     ) -> Result<()> {
         let g = self.require_ggml()?;
-        // SAFETY: Caller supplies valid `[nrows, ncols]` FP32 `x` and I32 `dst` device buffers.
-        check_cu("strassen_ggml_argsort_f32", unsafe {
-            (g.argsort_f32)(
+        // SAFETY: Caller supplies valid `[nrows, ncols]` FP32 `x`, `[nrows, k]` I32 `ids` and
+        // `ggml_top_k_scratch_bytes(ncols, nrows)` of 256-aligned scratch.
+        check_cu("strassen_ggml_top_k_f32", unsafe {
+            (g.top_k_f32)(
                 x as *const f32,
-                dst as *mut i32,
-                ncols,
-                nrows,
-                i32::from(descending),
+                ids as *mut i32,
+                ncols as i32,
+                nrows as i32,
+                k as i32,
+                scratch as *mut c_void,
+                ggml_top_k_scratch_bytes(ncols, nrows),
                 stream.raw(),
             )
         })

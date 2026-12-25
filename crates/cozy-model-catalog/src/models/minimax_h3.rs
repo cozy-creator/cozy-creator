@@ -1,11 +1,12 @@
 //! Built-in model specification for `_/minimax-h3`.
 
+pub mod subjects;
+
 use cozy_plugin_spec::{
     AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, InputFieldSchema, MediaKind, ModelInputs,
-    ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec,
-    QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec,
-    RuntimeKind, SchemaError, SlotKind, SlotSpec, StagedInputs, StagedMedia, WeightsOutputSpec,
-    entrypoint_spec,
+    ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
+    RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SchemaError, SlotKind, SlotSpec,
+    StagedInputs, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -768,6 +769,7 @@ const fn h3_base_slot(
         lora_target: Some(lora_target),
         loras: Some(loras),
         encoded_leaves: Some("accept"),
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -800,6 +802,8 @@ const fn h3_turbo_lora_slot(components: &'static [&'static str]) -> SlotSpec {
         ],
         loras: Some(&[]),
         encoded_leaves: Some("accept"),
+        label: Some("Speed-up LoRA"),
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -911,8 +915,9 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(false, &[])
         .with_accelerator(false)
         .with_step_yieldable(true)
-        .with_prompting("video")
         .with_tool_reserved("MiniMax H3 Edit", "edit", H3_RESERVED_TAGS)
+        .with_role(ToolRole::Edit)
+        .with_supports_edit(true)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(EDIT_CALLS),
     entrypoint_spec::<Fl2vaSegmentInput>(OutputKind::Video)
@@ -921,7 +926,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &[])
         .with_internal(true)
         .with_step_yieldable(true)
-        .with_prompting("video")
         .with_result_json(H3_SEGMENT_RESULT_JSON),
     entrypoint_spec::<GenerateInput>(OutputKind::Video)
         .with_slots(&[])
@@ -929,8 +933,8 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(false, &[])
         .with_accelerator(false)
         .with_step_yieldable(true)
-        .with_prompting("video")
         .with_tool_reserved("Shot", "shot", H3_RESERVED_TAGS)
+        .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)
         .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s)"), ("steps", "request.steps != null ? double(request.steps) : (request.turbo ? 8.0 : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
@@ -941,7 +945,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &[])
         .with_internal(true)
         .with_step_yieldable(true)
-        .with_prompting("video")
         .with_result_json(H3_SEGMENT_RESULT_JSON)
         .with_assets_json("{\"kinds\":[{\"kind\":\"audio\",\"max_count\":3,\"max_decoded_bytes\":67108864,\"media_types\":[\"audio/wav\",\"audio/ogg\",\"audio/flac\",\"audio/mpeg\",\"audio/m4a\",\"audio/aac\",\"audio/opus\",\"audio/x-aiff\",\"audio/amr\",\"audio/x-ape\"],\"prepare\":{\"excess\":\"truncate\",\"max_seconds\":15,\"profile\":\"audio-trim/1\"}},{\"kind\":\"image\",\"max_count\":9,\"max_decoded_bytes\":67108864,\"media_types\":[\"image/png\",\"image/jpeg\",\"image/gif\",\"image/bmp\",\"image/tiff\",\"image/webp\",\"image/avif\",\"image/jp2\",\"image/vnd.adobe.photoshop\",\"image/vnd.microsoft.icon\"],\"prepare\":{\"max_edge\":8192,\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},{\"kind\":\"video\",\"max_count\":3,\"max_decoded_bytes\":17179869184,\"media_types\":[\"video/mp4\",\"video/webm\",\"video/quicktime\",\"video/x-matroska\",\"video/x-msvideo\",\"video/x-m4v\",\"video/mpeg\",\"video/x-flv\",\"video/x-ms-wmv\"]}],\"parameter\":\"assets\"}"),
     entrypoint_spec::<RegenerateShotInput>(OutputKind::Video)
@@ -949,7 +952,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(true, &[])
         .with_internal(true)
-        .with_prompting("video")
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}}]}"),
     entrypoint_spec::<RetakeInput>(OutputKind::Video)
         .with_slots(&[])
@@ -957,8 +959,8 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(false, &[])
         .with_accelerator(false)
         .with_step_yieldable(true)
-        .with_prompting("video")
         .with_tool_reserved("Retake", "retake", H3_RESERVED_TAGS)
+        .with_role(ToolRole::PostProcess)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(RETAKE_CALLS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Video)
@@ -966,54 +968,10 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(false, &[])
         .with_accelerator(false)
-        .with_prompting("video")
         .with_tool_reserved("Upscale", "upscale", H3_RESERVED_TAGS)
+        .with_role(ToolRole::Upscale)
         .with_result_json(VIDEO_WARNINGS_OPT_RESULT_JSON)
         .with_calls(UPSCALE_CALLS),
-];
-
-const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
-    PromptProfileSetSpec {
-        set: "video",
-        dialects: &[
-            PromptDialectSpec {
-                key: "default",
-                id: "minimax-h3",
-                label: "MiniMax-H3 Video",
-                edit_id: Some("minimax-h3-edit"),
-                edit_label: Some("MiniMax-H3 Video Edit"),
-                dialect: "six_section",
-                summary: Some("Cinematic synchronized video and audio generation, reference-to-video, and video plate editing with MiniMax H3."),
-                capabilities: &["t2v", "i2v", "ref2v", "edit"],
-                styles: &["cinematic", "realistic", "anime", "commercial"],
-                rules: "You are an expert video prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE.\nWrite vivid, physically grounded cinema prose describing concrete subject actions, expressions, lighting, materials, environment, camera framing, camera movement (motion type + amplitude + speed, e.g. 'slow medium dolly in', 'gentle pan right'), pacing, and synchronized audio/soundscape cues.\nNever invent vague cinematic filler ('masterpiece', '8k', 'award-winning'). Avoid markdown code fences or commentary.",
-                edit_rules: Some("You are an expert video editing prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE_ref_en.md.\nClearly specify what changes on the edited subject/plate and what remains preserved (camera framing, timing, untouched subjects, background continuity). Use explicit timestamped continuity cues (`At MM:SS.mmm, ...`) when describing sequential edits over a clip, with concrete camera motion type + amplitude + speed, lighting integration, and synchronized audio/soundscape cues.\nAvoid markdown code fences or commentary."),
-                ref_template: Some("Because `<asset>` references are present, emit the official 6-section MiniMax-H3 Ref2VA template (`MiniMaxAI/MiniMax-H3` `docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md`) verbatim using these exact colon-terminated section headers:\n1. `subject_definitions:` — visually compare all attached reference images FIRST; if multiple `<asset>` tokens show the SAME person, character, or object from different angles, poses, lighting, or outfits, define them together as ONE single subject (still preserving every token verbatim) rather than splitting them into separate people; otherwise map each distinct `<asset>` token to its role and concise visual appearance (using provided descriptions/images).\n2. `summary:` — one concise overview line prefixed with `[reference generation]` (or `[video editing]` when editing a plate/`<edit:...>`).\n3. `retention_analysis:` — state `fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` for each subject/`<asset>` (grouping multiple tokens of the same subject together and NEVER fabricating `attribute_transfer` between photos of the same subject) so MiniMax-H3 extracts subject identity into motion instead of freezing or copying the reference frame.\n4. `detailed_description:` — shot-by-shot visual prose starting with `[Shot 1] ...`, `[Shot 2] At 00:05.000, ...` with concrete action, camera motion type + amplitude + speed, lighting, and pacing.\n5. `overall_soundscape:` — grounded diegetic ambient & foley sound cues across the clip (use `N/A` only when the user explicitly requests complete silence).\n6. `non_diegetic_music:` — background music instrumentation, tempo, and dynamics, or `N/A` when there is no non-diegetic score."),
-                t2v_template: Some("Because no `<asset>` references are present (pure T2VA/I2VA/FL2VA/L2VA), emit the official MiniMax-H3 base template (`MiniMaxAI/MiniMax-H3` `docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md`) using these exact colon-terminated fields:\n- `integrated_multimodal_description:` — shot-by-shot visual and diegetic-audio prose starting with `[Shot 1] ...` (and `[Shot 2] At 00:05.000, ...` if multi-shot) detailing concrete action, camera motion type + amplitude + speed, lighting, dialogue, and pacing.\n- `overall_soundscape:` — grounded diegetic ambient & foley sound cues across the clip (use `N/A` only when the user explicitly requests complete silence).\n- `non_diegetic_music:` — background music instrumentation, tempo, and dynamics, or `N/A` when there is no non-diegetic score."),
-                output: "text",
-                json_schema_hint: None,
-                supports_negative_prompt: false,
-                default_negative_prompt: None,
-                avoid: &["vague cinematic filler such as masterpiece, 8k, or award-winning", "omitting camera motion speed/amplitude or audio cues", "freezing a referenced <asset> instead of stating retention_analysis for motion"],
-                rewriter: RewriterSamplingSpec {
-                    temperature: 0.45,
-                    edit_temperature: Some(0.35),
-                    max_tokens: 1024,
-                    edit_max_tokens: Some(1024),
-                    top_p: Some(0.9),
-                    top_k: Some(40),
-                    thinking: Some(false),
-                },
-                recommended: Some(RecommendedDefaultsSpec {
-                    cfg: None,
-                    steps: Some(30),
-                    megapixels: None,
-                    aspect_ratios: &["16:9", "9:16", "1:1", "4:3", "2.39:1"],
-                }),
-                ..PromptDialectSpec::DEFAULTS
-            },
-        ],
-    },
 ];
 
 const H3_RECIPE_COMPONENT_USE: &[(&str, &[&str])] = &[
@@ -1106,10 +1064,17 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "six_section",
         edit_first: true,
-        native_rewriter: None,
+        capabilities: &["t2v", "i2v", "ref2v", "edit"],
+        styles: &["cinematic", "realistic", "anime", "commercial"],
         supports_negative: false,
+        recommended: Some(RecommendedDefaultsSpec {
+            cfg: None,
+            steps: Some(30),
+            megapixels: None,
+            aspect_ratios: &["16:9", "9:16", "1:1", "4:3", "2.39:1"],
+        }),
+        native_rewriter: None,
     },
-    prompting_profiles: PROMPTING_PROFILES,
     prompt_guide: Some(include_str!("../../../models/minimax-h3/PROMPT_GUIDE.md")),
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,

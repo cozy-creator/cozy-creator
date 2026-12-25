@@ -259,6 +259,8 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     }
     if let Some(id) = &view.tool {
         node.insert(id.clone(), Value::Object(block(&view.fields, tool)));
+    } else if view.kind == "image" && let Some(value) = view.fields.get("character") {
+        node.insert("character".to_owned(), value.clone());
     }
     if let Some(rewriter) = &view.rewriter {
         node.insert(REWRITER.to_owned(), json!(rewriter));
@@ -677,7 +679,7 @@ mod tests {
         let hash = api::ids::Digest::of(b"auto-img").to_string();
         let files = folder::Files::from([("image".to_owned(), hash)]);
         let routed = api::calcifer::project::AutoRouteProvenance {
-            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into()),
             tool: "sdxl/image".into(),
             checkpoint: Some("crody/nova-anime-xl".into()),
             loras: vec![api::calcifer::project::AutoRouteLora {

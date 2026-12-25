@@ -42,6 +42,10 @@ pub(crate) mod key;
 pub(crate) use db::BusyTimeoutGuard;
 pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
+mod media_refs;
+mod character;
+#[cfg(test)]
+mod character_tests;
 mod view;
 pub(crate) mod model;
 mod migrate;
@@ -2717,6 +2721,7 @@ fn orphans(doc: &Doc, folder: &Folder, lock: &Lock) -> Vec<Orphan> {
 fn kept_files(doc: &Doc, lock: &Lock) -> BTreeSet<String> {
     let mut kept: BTreeSet<String> = lock.named(|key| doc.find(key).is_some()).into_iter().map(str::to_owned).collect();
     kept.extend(doc.assets.iter().filter_map(|asset| asset.pin.clone()));
+    media_refs::retain(doc, lock, &mut kept);
     let clips = lock.assets.iter().filter(|(key, _)| doc.find(key).is_some()).flat_map(|(_, held)| &held.versions).flat_map(|version| &version.clips);
     kept.extend(clips.filter_map(|clip| clip.sha256.clone()));
     for (key, numbers) in doc.versions_named() {
@@ -3447,8 +3452,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     // What this render uses: the project as it is now, its snapshot kept by digest until the render ends.
     let mut written = project.folder.written().map_err(Refusal)?;
     let (stood, snapshot) = written.snapshot();
-    let (digest, snapshot, asks) = match asked.question.as_deref().or((!asked.returned.is_empty() || how.goes_on.is_some()).then_some("")) {
-        Some(question) => {
+    let question = asked.question.as_deref().or((!asked.returned.is_empty() || how.goes_on.is_some()).then_some(""));
+    let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
+        (Some(_), Some(_)) => return Err(Refusal(Error::new(Kind::Usage, "character_look", "A Character render cannot continue a chat."))),
+        (Some(question), None) => {
             if question.trim().is_empty() && asked.returned.is_empty() && how.goes_on.is_none() {
                 return Err(Refusal(Error::new(Kind::Validation, "chat_empty", "Write a message first.")));
             }
@@ -3456,7 +3463,12 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             let (digest, snapshot) = written.snapshot();
             (digest, snapshot, Some(field))
         }
-        None => (stood.clone(), snapshot, None),
+        (None, Some(look)) => {
+            character::snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, look).map_err(Refusal)?;
+            let (digest, snapshot) = written.snapshot();
+            (digest, snapshot, None)
+        }
+        (None, None) => (stood.clone(), snapshot, None),
     };
     let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
     let target = Target { on, hub, any };
@@ -3575,9 +3587,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             approve,
             pickup: pickup.clone(),
             chat: chat.clone(),
+            character_look: asked.character_look.clone(),
             seed: asked.seeds.get(idx as usize).copied(),
             rewriter: asked.rewriter.clone(),
-            no_enhance: asked.no_enhance,
+            no_enhance: asked.no_enhance || asked.character_look.is_some(),
             verify_plan: asked.verify_plan,
             ..Take::default()
         };
@@ -3758,7 +3771,8 @@ async fn retry(
         let (question, returned) = version.and_then(chat::asked).map(|asked| (asked.text, asked.returned)).unzip();
         // One that went on by itself is asked as it was.
         let goes_on = turn.filter(|turn| turn.after.is_some() && turn.returned.is_empty() && !turn.asks()).map(|turn| turn.again);
-        let asked = Runs { names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        let character_look = version.and_then(|v| v.fields.as_ref()?.get("character_look")?.as_str()).map(str::to_owned);
+        let asked = Runs { character_look, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -6632,7 +6646,7 @@ impl Walk {
                     stand,
                     &original_prompt,
                     true,
-                );
+                )?;
                 let images = vlm_routes::load_vlm_images(&backend, image_targets).await?;
                 let user_params = vlm_routes::user_params_of(&raw_inputs);
                 let route_input = crate::router::RouteInput {
@@ -6710,11 +6724,13 @@ impl Walk {
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             };
             let maker_named = format!("{}/{}", package.name, maker.function);
-            if !package.is_wasm
-                && let Err(why) = ::api::builtins::servable(&maker_named)
-            {
-                return Err(crate::runs::unservable_builtin_error(&maker_named, why));
-            }
+            crate::runs::check_native_servable(
+                &package.name,
+                &maker_named,
+                package.document(),
+                package.is_wasm || package.has_wasm_artifact,
+                false,
+            )?;
             let now = self.folder().lock()?;
             let explicit_seed = next.take.as_ref().and_then(|take| take.seed);
             let pickup = next.take.as_ref().and_then(|take| take.pickup.clone());
@@ -6765,7 +6781,7 @@ impl Walk {
             let mut enhance_note: Option<String> = None;
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
-                && !crate::enhance::is_llm_package(&package.name)
+                && callable.allows_prompt_enhancement()
             {
                 let iface = package.interface();
                 let eligible = ::api::builtins::find(&package.name).is_some()
@@ -6973,6 +6989,10 @@ impl Walk {
                 None => (None, None),
             };
             let mut version_fields = doc.authoring_fields(i);
+            if let Some(look) = next.take.as_ref().and_then(|take| take.character_look.as_deref()) {
+                // For Retry. This belongs to the project's version, never the model request.
+                version_fields.insert("character_look".into(), json!(look));
+            }
             if let Some(ref ep) = active_enhanced
                 && !model_key.is_empty()
             {
@@ -7662,6 +7682,11 @@ impl Walk {
         version.files.extend(saved.clone());
         metadata.retain(|file, _| saved.contains_key(file));
         version.metadata.extend(metadata);
+        if pending.take.as_ref().and_then(|take| take.character_look.as_deref()) == Some("default")
+            && let Some(description) = run.result.as_ref().and_then(|v| v.get("description")?.as_str())
+        {
+            version.metadata.entry("body".into()).or_default().insert("description".into(), json!(description));
+        }
         // On its way, its version is listed: a restart follows it from here.
         let (id, take) = (version.id.clone(), version.files.contains_key("video"));
         let on_its_way = |number| coming.then(|| Coming { name: name.clone(), id: id.clone(), number, take });
@@ -8066,8 +8091,10 @@ impl Walk {
             if key.map_or_else(|| Ok(self.gone(name)), |key| self.gone_since(key, name))? {
                 return Ok(false);
             }
+            let mut character_look = None;
             self.folder().update_lock(|lock| {
                 let sent = key.and_then(|key| lock.pending.remove(key));
+                character_look = sent.as_ref().and_then(|p| p.take.as_ref()?.character_look.clone());
                 let given = if version.number == 0 { lock.number(name, kind) } else { lock.number_for(name, &version) };
                 let mut listed = version.clone();
                 listed.number = given;
@@ -8080,7 +8107,9 @@ impl Walk {
                 held.tried = None;
                 held.failed = None;
             })?;
-            if approve && let Some(sha256) = version.main() {
+            if let Some(look) = character_look {
+                self.folder().edit(|written| character::attach(written, name, &look, &version))?;
+            } else if approve && let Some(sha256) = version.main() {
                 self.folder().edit(|written| written.selected_version(name, number.get(), version_id.borrow().as_deref(), sha256))?;
             }
             Ok(true)

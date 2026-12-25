@@ -12,8 +12,8 @@ pub use crate::custom_kernels::{
     WasmTrustTier,
 };
 pub use crate::package_manifest::{
-    LabelRule, ModuleArtifact, PackageKind, PackageManifest, PromptDialectProfile, PromptOutput,
-    PromptProfileSet, PromptSpec, RewriterSampling,
+    LabelRule, ModuleArtifact, PackageKind, PackageManifest, PromptProfile, PromptProfileSet,
+    PromptSpec,
 };
 
 /// The member that lists the entrypoints/functions, for a reader that rewrites the document.
@@ -441,6 +441,55 @@ pub fn cpu(entry: &Value) -> bool {
     entry["accelerator"].as_bool() == Some(false)
 }
 
+/// Declarative functional role of a callable / canvas tool in `cozy.package/1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRole {
+    /// Primary generative model / creator (default when omitted).
+    #[default]
+    Generate,
+    /// In-place editor / plate editor tool.
+    Edit,
+    /// Resolution upscaler / super-resolution post-processor.
+    Upscale,
+    /// Background removal / alpha matting post-processor.
+    RemoveBackground,
+    /// Face extraction / refinement / identity-swap utility.
+    Face,
+    /// Specialized 360-degree orbit / turntable post-processor.
+    Orbit,
+    /// General post-processor excluded from Auto unless requested.
+    PostProcess,
+    /// Quantization, thinking, or non-generative helper utility.
+    Utility,
+    /// Language / vision-language model (never recursively prompt-enhanced).
+    Llm,
+}
+
+impl ToolRole {
+    /// Whether this role is the default (`Generate`), for `skip_serializing_if`.
+    pub fn is_default(&self) -> bool {
+        *self == Self::Generate
+    }
+}
+
+impl From<cozy_plugin_spec::ToolRole> for ToolRole {
+    fn from(role: cozy_plugin_spec::ToolRole) -> Self {
+        match role {
+            cozy_plugin_spec::ToolRole::Generate => Self::Generate,
+            cozy_plugin_spec::ToolRole::Edit => Self::Edit,
+            cozy_plugin_spec::ToolRole::Upscale => Self::Upscale,
+            cozy_plugin_spec::ToolRole::RemoveBackground => Self::RemoveBackground,
+            cozy_plugin_spec::ToolRole::Face => Self::Face,
+            cozy_plugin_spec::ToolRole::Orbit => Self::Orbit,
+            cozy_plugin_spec::ToolRole::PostProcess => Self::PostProcess,
+            cozy_plugin_spec::ToolRole::Utility => Self::Utility,
+            cozy_plugin_spec::ToolRole::Llm => Self::Llm,
+        }
+    }
+}
+
 /// One declared model slot: `<callable>.models.<param>`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Slot {
@@ -475,6 +524,21 @@ pub struct Slot {
     /// no slot binds. Empty: it takes none. Absent: an interface written before the field.
     #[serde(default)]
     pub loras: Option<Vec<String>>,
+    /// Optional human-readable label for Canvas `ModelPicker`.
+    #[serde(default, deserialize_with = "or_default")]
+    pub label: Option<String>,
+    /// Optional primary-slot hint for Canvas `ModelPicker` and Auto routing.
+    #[serde(default, deserialize_with = "or_default")]
+    pub primary: Option<bool>,
+    /// Hide this slot from the Canvas `ModelPicker` UI.
+    #[serde(default, deserialize_with = "or_default")]
+    pub hidden: bool,
+    /// Checkpoint / LoRA identities (`org/name`) incompatible with this slot in Canvas UI.
+    #[serde(default, deserialize_with = "or_default")]
+    pub incompatible_models: Vec<String>,
+    /// Declarative visibility predicate for Canvas `ModelPicker` (e.g. `"has_image_refs"`, `"!has_image_refs"`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub visible_when: Option<String>,
 }
 
 impl Slot {
@@ -654,6 +718,18 @@ pub struct Callable {
     /// Named prompting profile set in [`Interface::prompting`] (`xs-251`).
     #[serde(default, deserialize_with = "or_default")]
     pub prompting: Option<String>,
+    /// Declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub role: Option<ToolRole>,
+    /// Explicitly disable automatic prompt enhancement for this callable.
+    #[serde(default, deserialize_with = "or_default")]
+    pub no_enhance: bool,
+    /// Mark this callable as ephemeral (e.g. lightweight router/enhancer LLM calls).
+    #[serde(default, deserialize_with = "or_default")]
+    pub ephemeral: bool,
+    /// Optional explicit declaration of whether this callable supports instruction-based `<edit:...>` editing.
+    #[serde(default, deserialize_with = "or_default")]
+    pub supports_edit: Option<bool>,
 }
 
 /// `@app.tool`: what a box of it is, beyond its types.
@@ -668,6 +744,15 @@ pub struct ToolDecl {
     /// The model's own tags in a text: never mentions.
     #[serde(default, deserialize_with = "or_default")]
     pub reserved: Vec<String>,
+    /// Optional explicit Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `chat`, `llm`, `timeline`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub category: Option<String>,
+    /// Omit this tool from the Canvas palette and node switcher.
+    #[serde(default, deserialize_with = "or_default")]
+    pub hidden_in_palette: bool,
+    /// Relative deterministic fallback priority for `cozy/auto` routing (higher wins ties).
+    #[serde(default, deserialize_with = "or_default")]
+    pub router_priority: i32,
 }
 
 /// One function a tool calls, each its own unit of placement.
@@ -1071,6 +1156,52 @@ impl Callable {
 
     pub fn field(&self, name: &str) -> Option<&Field> {
         self.request.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Whether this callable declares a request field named `name`.
+    pub fn has_field(&self, name: &str) -> bool {
+        self.field(name).is_some()
+    }
+
+    /// Effective declarative role of this callable (`Generate` by default; `Utility` for conversion
+    /// callables that omit an explicit role).
+    pub fn effective_role(&self) -> ToolRole {
+        self.role.unwrap_or_else(|| {
+            if self.is_conversion() || !self.weights_outputs.is_empty() {
+                ToolRole::Utility
+            } else {
+                ToolRole::Generate
+            }
+        })
+    }
+
+    /// Whether this callable is eligible for automatic prompt enhancement, driven solely by
+    /// declarative manifest capability flags (`no_enhance`, `role`, `internal`, and prompt field).
+    pub fn allows_prompt_enhancement(&self) -> bool {
+        if self.no_enhance || self.internal {
+            return false;
+        }
+        if !matches!(self.effective_role(), ToolRole::Generate | ToolRole::Edit) {
+            return false;
+        }
+        self.request.fields.iter().any(|f| {
+            f.name != "negative_prompt"
+                && (matches!(f.ty.plain(), Type::Prompt(_)) || f.name == "prompt")
+        })
+    }
+
+    /// Whether this callable supports instruction-based `<edit:name>` / `role: "edit"` editing,
+    /// driven solely by declarative manifest flags (`Callable.supports_edit`, `PromptSpec.supports_edit`).
+    pub fn supports_instruction_edit(&self) -> bool {
+        if let Some(explicit) = self.supports_edit {
+            return explicit;
+        }
+        for field in &self.request.fields {
+            if let Type::Prompt(spec) = field.ty.plain() {
+                return spec.supports_edit;
+            }
+        }
+        true
     }
 
     /// Whether `field` is the declared Assets collection.

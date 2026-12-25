@@ -312,13 +312,24 @@ async fn bind_resolves_artifact_digest_and_run_output_handles_without_local_file
 
 #[test]
 fn sdxl_validate_refuses_array_and_object_edit_roles_while_allowing_references() {
-    let sdxl_builtin = api::builtins::find("sdxl").expect("sdxl builtin");
-    let sdxl_interface = sdxl_builtin.interface();
-    let sdxl_callable = sdxl_interface
-        .callables
-        .iter()
-        .find(|c| c.name == "image")
-        .expect("sdxl/image callable");
+    let sdxl_interface = Interface::parse(&json!({
+        "format": "cozy.package/1",
+        "package": "_/sdxl",
+        "release": "0.1.0",
+        "functions": [{
+            "name": "image",
+            "supports_edit": false,
+            "request": {
+                "fields": [
+                    {"name": "prompt", "type": {"prompt": {"kinds": ["image"], "labels": [{"as": "{description}"}]}}},
+                    {"name": "references", "type": "json", "wire": "optional"}
+                ]
+            },
+            "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
+        }]
+    }))
+    .expect("synthetic sdxl interface");
+    let sdxl_callable = &sdxl_interface.callables[0];
     let file_digest = format!("sha256:{}", "a".repeat(64));
 
     // 1. Array-form `references` with `role: "edit"` inside prompt object is refused.
@@ -555,19 +566,24 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     assert!(err_disallowed.message.contains("prompt.references.0.path"));
 
     // 5. Text-only `Type::Str` prompts (cl-944) are never falsely rejected by `validate_staged_files`.
-    let anima = api::builtins::find("anima").expect("anima builtin");
-    let anima_iface = anima.interface();
-    let anima_callable = anima_iface
-        .callables
-        .iter()
-        .find(|c| c.name == "image")
-        .expect("anima/image callable");
+    let str_iface = Interface::parse(&json!({
+        "format": "cozy.package/1",
+        "package": "acme/text-prompt",
+        "release": "0.1.0",
+        "functions": [{
+            "name": "image",
+            "request": {"fields": [{"name": "prompt", "type": "str"}]},
+            "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
+        }]
+    }))
+    .unwrap();
+    let str_callable = &str_iface.callables[0];
     let bound_str = bind(
-        "_/anima/image",
+        "acme/text-prompt/image",
         None,
         "",
-        &anima_iface,
-        anima_callable,
+        &str_iface,
+        str_callable,
         &mk_terms(
             vec![r#"prompt:={"text":"a cat in snow","references":[{"key":"a1","type":"image","file":"ignored.png"}]}"#.into()],
             vec![],
@@ -577,9 +593,21 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     .unwrap();
     assert!(bound_str.files.is_empty());
 
-    // 6. `orbit/orbit` requires >= 1 image reference (`PromptSpec.min = 1`) at bind time.
+    // 6. Orbit can use exactly one picture. Refuse a pair before it can lose its second sheet.
     let orbit_iface = api::builtins::find("orbit").expect("orbit builtin").interface();
     let orbit_callable = orbit_iface.callables.iter().find(|c| c.name == "orbit").unwrap();
+    let picture = |key: &str| json!({"key": key, "type": "image", "file": digest.to_string()});
+    let mut single = Map::from_iter([("prompt".into(), json!({
+        "text": "Turn around <person>", "references": [picture("person")]
+    }))]);
+    validate("_/orbit/orbit", None, orbit_callable, &mut single).unwrap();
+    let mut pair = Map::from_iter([("prompt".into(), json!({
+        "text": "Turn around <person>", "references": [picture("face"), picture("body")]
+    }))]);
+    let err = validate("_/orbit/orbit", None, orbit_callable, &mut pair).unwrap_err();
+    assert_eq!(err.code, "request_payload_invalid");
+    assert!(err.message.contains("at most 1"), "{}", err.message);
+
     for bad in [
         vec![],
         vec!["prompt=smooth 360 degree turn".into()],
@@ -696,20 +724,40 @@ async fn unbound_file_parameter_and_json_prompt_scalar_fail_loudly() {
         project: None, artifacts: ArtifactResolver::Mock(vec![resolved.clone()]),
     };
 
-    // 1. `extract_faces` / `refine_faces`: reject unbound `--file image=...` and missing `references`.
-    let face_iface = api::builtins::find("face-identity").unwrap().interface();
-    let extract_fn = face_iface.callables.iter().find(|c| c.name == "extract_faces").unwrap();
-    let refine_fn = face_iface.callables.iter().find(|c| c.name == "refine_faces").unwrap();
+    // 1. Required file-list callables reject unbound `--file image=...` and missing `references`.
+    let list_iface = Interface::parse(&json!({
+        "format": "cozy.package/1",
+        "package": "acme/multi-ref",
+        "release": "0.1.0",
+        "functions": [
+            {
+                "name": "extract",
+                "request": {"fields": [{"name": "references", "type": {"list": {"asset": "image"}}}]},
+                "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
+            },
+            {
+                "name": "refine",
+                "request": {"fields": [
+                    {"name": "image", "type": {"asset": "image"}},
+                    {"name": "references", "type": {"list": {"asset": "image"}}}
+                ]},
+                "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
+            }
+        ]
+    }))
+    .unwrap();
+    let extract_fn = list_iface.callables.iter().find(|c| c.name == "extract").unwrap();
+    let refine_fn = list_iface.callables.iter().find(|c| c.name == "refine").unwrap();
     for (uri, callable, assets, code, needle) in [
-        ("_/face-identity/extract_faces", extract_fn, vec![FileTerm { name: Some("image".into()), file: handle.clone() }], "file_field_unknown", "image"),
-        ("_/face-identity/extract_faces", extract_fn, vec![], "request_payload_invalid", "references"),
-        ("_/face-identity/refine_faces", refine_fn, vec![FileTerm { name: Some("image".into()), file: handle.clone() }], "request_payload_invalid", "references"),
+        ("acme/multi-ref/extract", extract_fn, vec![FileTerm { name: Some("image".into()), file: handle.clone() }], "file_field_unknown", "image"),
+        ("acme/multi-ref/extract", extract_fn, vec![], "request_payload_invalid", "references"),
+        ("acme/multi-ref/refine", refine_fn, vec![FileTerm { name: Some("image".into()), file: handle.clone() }], "request_payload_invalid", "references"),
     ] {
-        let err = bind(uri, None, "", &face_iface, callable, &mk_terms(vec![], assets)).await.unwrap_err();
+        let err = bind(uri, None, "", &list_iface, callable, &mk_terms(vec![], assets)).await.unwrap_err();
         assert_eq!(err.code, code, "{uri}: {err:?}");
         assert!(err.message.contains(needle), "{uri}: {err:?}");
     }
-    let bound_ref = bind("_/face-identity/extract_faces", None, "", &face_iface, extract_fn,
+    let bound_ref = bind("acme/multi-ref/extract", None, "", &list_iface, extract_fn,
         &mk_terms(vec![], vec![FileTerm { name: Some("references".into()), file: handle.clone() }])).await.unwrap();
     assert_eq!(bound_ref.payload["references"], json!([digest.to_string()]));
     assert_eq!(bound_ref.files.len(), 1);

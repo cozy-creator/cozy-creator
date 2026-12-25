@@ -48,9 +48,10 @@ export function formatMegapixelsValue(value: number): string {
   return String(Math.round(value * 100) / 100)
 }
 
-/** Whether a tool field is a non-hidden `megapixels` control eligible for promotion into the Focus model bar. */
+/** Whether a tool field is a non-hidden promoted resolution control eligible for the Focus model bar. */
 export function isPromotedMegapixelsField(field: ToolField): boolean {
-  if (field.field !== "megapixels" || field.hidden) return false
+  if (field.hidden) return false
+  if (!field.promoted && field.role !== "resolution" && field.field !== "megapixels") return false
   if (field.type === "choice") return !field.descriptions && (field.options?.length ?? 0) > 0
   return field.type === "number"
 }

@@ -19,7 +19,7 @@
 //!     depthwise `Conv1d` + `SiLU`.
 //! - **Hybrid Attention Trunk**:
 //!   - 30 GDN recurrent layers reusing `qwen3_5::gdn_body_with_gate(..., use_sigmoid_gate = true)`.
-//!   - 10 QSA sparse attention layers (`indexer.{q,k}_proj`, `indexer.{q,k}_norm`, `Kv::qsa_mask`,
+//!   - 10 QSA sparse attention layers (`indexer.{q,k}_proj`, `indexer.{q,k}_norm`, `qsa_mask`,
 //!     and `qwen3_5::gated_full_attn_with_bias` with fast cuDNN dense shortcut for `sk <= (top_k_blocks + 1) * kpool - 1`).
 //! - **MoE + Sigmoid-Gated Shared Expert** on every layer (`packed_experts` 3D `[E, out, in]` or
 //!   per-expert fallback, `Q4_K` gate/up + `Q6_K` down, normalized softmax routing, plus separate
@@ -39,7 +39,7 @@ use crate::common::{
     opt_u64_vec, opt_usize, opt_usize_vec, parse_hf_json_root, parse_max_position_embeddings,
     parse_mrope_sections, parse_mtp_draft_flag, parse_partial_rotary_dim, parse_rope_theta,
     parse_tie_word_embeddings, post_attn_norm_key, req_usize, resolve_lm_head_key, rms_norm_qwen,
-    rope_is_interleaved, swiglu_named,
+    rope_is_interleaved, says_gguf_values, swiglu_named,
 };
 use crate::qwen3_5::{Qwen35Config, gdn_body_with_gate, gated_full_attn_with_bias};
 
@@ -83,18 +83,20 @@ impl Qwen4PleConfig {
         self.ngram_size.saturating_sub(1) * self.heads_per_ngram
     }
 
-    pub fn to_embed_spec(&self, dtype: DType) -> PleEmbedSpec {
-        PleEmbedSpec {
-            table: "per_layer_token_embd.weight".to_owned(),
-            scale_key: Some("per_layer_token_embd.scale".to_owned()),
-            ngram_size: self.ngram_size,
-            heads_per_ngram: self.heads_per_ngram,
-            embd_dim: self.embd_dim,
-            eos_token_id: self.eos_token_id,
-            layer_multipliers: self.layer_multipliers.clone(),
-            head_offsets: self.head_offsets.clone(),
-            head_vocab_sizes: self.head_vocab_sizes.clone(),
+    #[inline]
+    pub fn concat_dim(&self) -> usize {
+        self.num_heads() * self.embd_dim
+    }
+
+    pub fn to_host_table_spec(self: &std::sync::Arc<Self>, dtype: DType) -> HostTableSpec {
+        let payload: std::sync::Arc<dyn std::any::Any + Send + Sync> =
+            std::sync::Arc::<Self>::clone(self);
+        HostTableSpec {
+            tag: "qwen4_ple".to_owned(),
+            cols: self.concat_dim(),
             dtype,
+            gather: gather_qwen4_ple_bytes,
+            payload: Some(payload),
         }
     }
 
@@ -267,7 +269,7 @@ impl Qwen4Config {
             })
             .unwrap_or_default();
 
-        let is_gguf_synthesized = opt_bool(root_obj, "cozy_gguf_canonical").unwrap_or(false);
+        let gguf_values = says_gguf_values(root_obj);
         let delta_net_k_heads = opt_usize(text_obj, "linear_num_key_heads")
             .or_else(|| opt_usize(text_obj, "delta_net_k_heads"))
             .unwrap_or(heads);
@@ -385,10 +387,8 @@ impl Qwen4Config {
             mrope_sections: parse_mrope_sections(text_obj, default_mrope_11_11_10()),
             rope_theta: parse_rope_theta(text_obj, root_obj, 10_000_000.0),
             rms_norm_eps: opt_f32(text_obj, "rms_norm_eps").unwrap_or(1e-6),
-            zero_centered_rmsnorm: opt_bool(text_obj, "zero_centered_rmsnorm")
-                .unwrap_or(!is_gguf_synthesized),
-            gdn_repeat_interleave: opt_bool(text_obj, "gdn_repeat_interleave")
-                .unwrap_or(!is_gguf_synthesized),
+            zero_centered_rmsnorm: !gguf_values,
+            gdn_repeat_interleave: !gguf_values,
             conv_kernel: opt_usize(text_obj, "linear_conv_kernel_dim")
                 .or_else(|| opt_usize(text_obj, "conv_kernel"))
                 .unwrap_or(4),
@@ -620,9 +620,8 @@ fn hc_mix_core<'g>(
     };
     let gate_2d = o.linear(&format!("{prefix}_up"), o.silu(lo)?, hc_dim)?;
     let gate = o.reshape(gate_2d, [seq_len, hc, d])?;
-    let weighted = o.mul(xn, o.sigmoid(gate)?)?;
-    let mixed = hc_stream_mean(o, weighted, seq_len, hc, d)?;
-    Ok((mixed, raw_inject))
+    let mixed = o.gated_stream_sum(xn, gate, inv_hc)?;
+    Ok((o.reshape(mixed, [1, seq_len, d])?, raw_inject))
 }
 
 /// Low-rank gated Hyper-Connection pre-block mixer returning `(mixed: [1, T, d], raw_inject: [T, hc])`.
@@ -646,13 +645,10 @@ fn hc_combine<'g>(
     block_out_1td: Value<'g>,
     raw_inject: Value<'g>,
     seq_len: usize,
-    hc: usize,
     d: usize,
 ) -> AuthorResult<Value<'g>> {
-    let gate = o.scale(o.sigmoid(raw_inject)?, 2.0_f32)?;
-    let gate_exp = o.expand(o.reshape(gate, [seq_len, hc, 1])?, &[seq_len, hc, d])?;
-    let blk_exp = o.expand(o.reshape(block_out_1td, [seq_len, 1, d])?, &[seq_len, hc, d])?;
-    o.add(res_hc, o.mul(blk_exp, gate_exp)?)
+    let block_out = o.reshape(block_out_1td, [seq_len, d])?;
+    o.gated_stream_add(res_hc, block_out, raw_inject, 2.0_f32)
 }
 
 /// Final Hyper-Connection head mixer (`output_hc_{norm,down,up}`, no `inject`).
@@ -667,8 +663,252 @@ fn hc_head_mix<'g>(
     Ok(hc_mix_core(o, prefix, res_hc, seq_len, hc, c, false)?.0)
 }
 
+/// Exact 64-bit unsigned prime-multiplier n-gram hash matching upstream `llama.cpp`
+/// `qwen4exp.cpp:1465-1492`: current EOS does NOT erase own context, while any earlier EOS
+/// or missing predecessor cuts all older slots to `eos_token_id`.
+pub fn ple_ngram_hash_exact_u64(
+    window: &[u32],
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    eos_token_id: u32,
+    layer_multipliers: &[u64],
+    head_offsets: &[u64],
+    head_vocab_sizes: &[u64],
+) -> Vec<usize> {
+    let n_heads = ngram_size.saturating_sub(1) * heads_per_ngram;
+    if n_heads == 0
+        || window.is_empty()
+        || layer_multipliers.len() < ngram_size
+        || head_offsets.len() < n_heads
+        || head_vocab_sizes.len() < n_heads
+    {
+        return vec![0; n_heads];
+    }
+    let mut ctx = vec![eos_token_id; ngram_size];
+    ctx[0] = *window.last().expect("window non-empty");
+    let mut cut = false;
+    for s in 1..ngram_size {
+        if !cut {
+            if s >= window.len() {
+                cut = true;
+            } else {
+                let t = window[window.len() - 1 - s];
+                if t == eos_token_id {
+                    cut = true;
+                } else {
+                    ctx[s] = t;
+                }
+            }
+        }
+        if cut {
+            ctx[s] = eos_token_id;
+        }
+    }
+    let mut out = vec![0usize; n_heads];
+    for n in 2..=ngram_size {
+        let mut mixed = u64::from(ctx[0]).wrapping_mul(layer_multipliers[0]);
+        for j in 1..n {
+            mixed ^= u64::from(ctx[j]).wrapping_mul(layer_multipliers[j]);
+        }
+        let base = (n - 2) * heads_per_ngram;
+        for g in 0..heads_per_ngram {
+            let h_i = base + g;
+            let vocab = head_vocab_sizes[h_i].max(1);
+            out[h_i] = (mixed % vocab + head_offsets[h_i]) as usize;
+        }
+    }
+    out
+}
+
+/// Host-resident Qwen4 PLE n-gram table gather (0 B GPU VRAM): computes exact 64-bit prime n-gram
+/// row indices over `history_ids[..cursor] ++ token_ids`, gathers only the needed rows via
+/// `WeightResolver::load_weight_rows_f32`, applies optional scalar scale, and encodes into
+/// `[seq_len, n_heads * embd_dim]` bytes of `ctx.dtype` (compatible with `FastGraphInput::Host`
+/// CUDA-graph replay).
+fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
+    let owned_ple;
+    let ple: &Qwen4PleConfig = if let Some(p) = ctx
+        .payload
+        .and_then(|p| p.downcast_ref::<Qwen4PleConfig>())
+    {
+        p
+    } else {
+        let ple_val = ctx
+            .slot_config
+            .and_then(|v| v.get("ple"))
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "qwen4::gather_ple_bytes".into(),
+                detail: format!("slot '{}' config missing 'ple' section", ctx.role),
+            })?;
+        owned_ple = Qwen4PleConfig::deserialize(ple_val).map_err(|e| AuthorError::InvalidOp {
+            op: "qwen4::gather_ple_bytes".into(),
+            detail: format!("invalid Qwen4PleConfig in slot '{}': {e}", ctx.role),
+        })?;
+        &owned_ple
+    };
+    let seq_len = ctx.token_ids.len();
+    let n_heads = ple.num_heads();
+    let concat_dim = ple.concat_dim();
+    let tail_keep = ple.ngram_size.saturating_sub(1);
+    let prefix_len = ctx.cursor.min(ctx.history_ids.len());
+    let tail_start = prefix_len.saturating_sub(tail_keep);
+    let mut scratch = ctx.history_ids[tail_start..prefix_len].to_vec();
+    let mut flat_rows: Vec<usize> = Vec::with_capacity(seq_len * n_heads);
+    for (idx, &tok) in ctx.token_ids.iter().enumerate() {
+        let eff_tok = if idx < ctx.valid_rows {
+            tok
+        } else {
+            ple.eos_token_id
+        };
+        scratch.push(eff_tok);
+        let rows = ple_ngram_hash_exact_u64(
+            &scratch,
+            ple.ngram_size,
+            ple.heads_per_ngram,
+            ple.eos_token_id,
+            &ple.layer_multipliers,
+            &ple.head_offsets,
+            &ple.head_vocab_sizes,
+        );
+        flat_rows.extend_from_slice(&rows);
+    }
+    let mut vals = ctx.resolver.load_weight_rows_f32(
+        ctx.role,
+        "per_layer_token_embd.weight",
+        &flat_rows,
+        ple.embd_dim,
+    )?;
+    if vals.len() != seq_len * concat_dim {
+        return Err(AuthorError::InvalidShape {
+            op: "qwen4::gather_ple_bytes".into(),
+            detail: format!(
+                "PLE table 'per_layer_token_embd.weight' returned {} elems for seq_len={seq_len}, concat_dim={concat_dim}",
+                vals.len()
+            ),
+        });
+    }
+    if let Some(scale) = ctx
+        .resolver
+        .load_weight_scalar_f32(ctx.role, "per_layer_token_embd.scale")?
+        && (scale - 1.0_f32).abs() > 1e-7
+    {
+        for v in &mut vals {
+            *v *= scale;
+        }
+    }
+    if ctx.valid_rows < seq_len {
+        vals[ctx.valid_rows * concat_dim..].fill(0.0);
+    }
+    strassen::author::encode_f32_slice(&vals, ctx.dtype)
+}
+
+/// Input operands and geometry for Qwen4Exp QSA sparse lightning-indexer mask builder.
+#[derive(Debug, Clone, Copy)]
+struct QsaSpec<'g> {
+    idx_q: Value<'g>,
+    idx_k_raw: Value<'g>,
+    pos_ids: Value<'g>,
+    k_norm_weight: &'g str,
+    n_idx_heads: usize,
+    idx_dim: usize,
+    kpool: usize,
+    top_k_blocks: usize,
+    rope_dim: usize,
+    rope_interleaved: bool,
+    rope_theta: f32,
+    mrope_sections: [i32; 4],
+    eps: f32,
+    zero_centered_k_norm: bool,
+    mask_dtype: DType,
+}
+
+/// Qwen4Exp QSA sparse lightning-indexer cache update + additive top-k mask wrapper built on
+/// Strassen's generic [`Kv::declare_in_place_rows`] and [`Kv::step_cursor`] primitives.
+fn qsa_mask<'g>(
+    ops: &Ops<'g>,
+    kv: &mut Kv<'g>,
+    layer: usize,
+    spec: &QsaSpec<'g>,
+) -> AuthorResult<Value<'g>> {
+    if spec.kpool == 0 || spec.idx_dim == 0 || spec.n_idx_heads == 0 || spec.top_k_blocks == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "qwen4::qsa_mask".into(),
+            detail: format!(
+                "layer {layer} invalid QSA dims heads={}, idx_dim={}, kpool={}, top_k_blocks={}",
+                spec.n_idx_heads, spec.idx_dim, spec.kpool, spec.top_k_blocks
+            ),
+        });
+    }
+    let cursor = kv.step_cursor();
+    if cursor.stateless {
+        let (mask, _) = ops.qsa_index_mask(
+            "qsa_mask",
+            spec.idx_q,
+            spec.idx_k_raw,
+            spec.pos_ids,
+            None,
+            cursor.valid_q_len,
+            None,
+            None,
+            None,
+            spec.k_norm_weight,
+            spec.n_idx_heads,
+            spec.idx_dim,
+            spec.kpool,
+            spec.top_k_blocks,
+            spec.rope_dim,
+            spec.rope_interleaved,
+            spec.rope_theta,
+            spec.mrope_sections,
+            spec.eps,
+            spec.zero_centered_k_norm,
+            false,
+            spec.mask_dtype,
+        )?;
+        Ok(mask)
+    } else {
+        let max_pools = (cursor.kv_cap / spec.kpool).max(1);
+        let rows = |n| TensorDesc::contiguous(vec![n, spec.idx_dim], DType::F32);
+        let kc_in = kv.declare_in_place_rows(layer, "qsa_keys", rows(cursor.kv_cap))?;
+        let pk_in = kv.declare_in_place_rows(layer, "qsa_pools", rows(max_pools))?;
+        let pl = cursor.prefix_len.ok_or_else(|| AuthorError::InvalidOp {
+            op: "qwen4::qsa_mask".into(),
+            detail: "stateful recording has no prefix_len scalar".into(),
+        })?;
+        let (mask, updated) = ops.qsa_index_mask(
+            "qsa_mask",
+            spec.idx_q,
+            spec.idx_k_raw,
+            spec.pos_ids,
+            Some(pl),
+            cursor.valid_q_len,
+            Some(kc_in),
+            Some(pk_in),
+            cursor.scatter_pos,
+            spec.k_norm_weight,
+            spec.n_idx_heads,
+            spec.idx_dim,
+            spec.kpool,
+            spec.top_k_blocks,
+            spec.rope_dim,
+            spec.rope_interleaved,
+            spec.rope_theta,
+            spec.mrope_sections,
+            spec.eps,
+            spec.zero_centered_k_norm,
+            cursor.scatter_into_prefix,
+            spec.mask_dtype,
+        )?;
+        if let Some((keys, pools)) = updated.filter(|_| !cursor.scatter_into_prefix) {
+            kv.commit_in_place_rows(ops, layer, "qsa_keys", keys)?;
+            kv.commit_in_place_rows(ops, layer, "qsa_pools", pools)?;
+        }
+        Ok(mask)
+    }
+}
+
 /// Faithful Qwen4Exp PLE block (`qwen4exp.cpp:1505-1647`), running BEFORE `hc_attn`:
-/// 1. Host-resident n-gram lookup `t.ple_embed(&spec)` (`[T, 2048]`, 0 B VRAM).
+/// 1. Host-resident n-gram lookup `t.host_table(&spec)` (`[T, 2048]`, 0 B VRAM).
 /// 2. `ple_key` -> grouped `ple_norm_key`, grouped `ple_norm_query` on `res_hc`, `ple_value`.
 /// 3. `ple_gate_value(key, query, value)` -> `gated [T, hc, d]`.
 /// 4. Grouped `ple_norm_conv` -> `kv.history(layer, "ple", keep)` -> dilated depthwise `Conv1d` + `SiLU`.
@@ -682,14 +922,14 @@ fn ple_block<'g>(
     res_hc: Value<'g>,
     seq_len: usize,
     c: &Qwen4Config,
-    ple: &Qwen4PleConfig,
+    ple: &std::sync::Arc<Qwen4PleConfig>,
 ) -> AuthorResult<Value<'g>> {
     let hc = c.hc_count.max(1);
     let d = c.hidden_size;
     let hc_dim = hc * d;
     let dt = b.dtype(res_hc)?;
 
-    let ple_emb = t.ple_embed(&ple.to_embed_spec(dt))?;
+    let ple_emb = t.host_table(&ple.to_host_table_spec(dt))?;
     let key_raw = b.reshape(b.linear("ple_key", ple_emb, hc_dim)?, [seq_len, hc, d])?;
     let value = b.linear("ple_value", ple_emb, d)?;
 
@@ -734,7 +974,7 @@ fn ple_block<'g>(
 }
 
 /// Qwen4Exp QSA sparse attention body (`qwen4exp.cpp:895-1214`): computes indexer Q/K + sparse
-/// top-k additive mask via `Kv::qsa_mask`, then runs output-gated full attention via
+/// top-k additive mask via [`qsa_mask`], then runs output-gated full attention via
 /// `qwen3_5::gated_full_attn_with_bias` (using cuDNN dense causal fast-path when
 /// `sk <= (top_k_blocks + 1) * kpool - 1`).
 #[allow(clippy::too_many_arguments)]
@@ -793,8 +1033,9 @@ fn qsa_attn<'g>(
     } else {
         DType::F32
     };
-    let mask_bias = kv.qsa_mask(
+    let mask_bias = qsa_mask(
         b,
+        kv,
         kv_layer,
         &QsaSpec {
             idx_q: iq_rot,
@@ -864,7 +1105,7 @@ fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, c: &Qwen4Config) -> AuthorResult<Value
     )?;
 
     if c.shared_expert_intermediate_size > 0 && b.has_weight("ffn_up_shexp.weight") {
-        let mut sh_out = swiglu_named(
+        let shared = swiglu_named(
             b,
             x,
             "ffn_gate_shexp",
@@ -873,12 +1114,15 @@ fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, c: &Qwen4Config) -> AuthorResult<Value
             c.shared_expert_intermediate_size,
             c.hidden_size,
         )?;
-        if b.has_weight("ffn_gate_inp_shexp.weight") {
-            let sh_scale = b.sigmoid(b.linear("ffn_gate_inp_shexp", x, 1)?)?;
-            let sh_scale_exp = b.expand(sh_scale, &x_shape)?;
-            sh_out = b.mul(sh_out, sh_scale_exp)?;
+        if !b.has_weight("ffn_gate_inp_shexp.weight") {
+            return b.add(routed, shared);
         }
-        b.add(routed, sh_out)
+        // One stream, added to under a gate per token.
+        let (d, gate) = (c.hidden_size, b.linear("ffn_gate_inp_shexp", x, 1)?);
+        let n = x_shape.iter().product::<usize>() / d;
+        let (routed, shared) = (b.reshape(routed, [n, 1, d])?, b.reshape(shared, [n, d])?);
+        let out = b.gated_stream_add(routed, shared, b.reshape(gate, [n, 1])?, 1.0)?;
+        b.reshape(out, x_shape)
     } else {
         Ok(routed)
     }
@@ -938,11 +1182,12 @@ pub fn forward<'g>(
         let hc = c.hc_count;
         let d = c.hidden_size;
         let mut res_hc = hc_init_streams(o, x0, seq_len, hc, d)?;
+        let ple_arc = c.ple.as_ref().map(|p| std::sync::Arc::new(p.clone()));
 
         for i in 0..c.trunk_layers {
             res_hc = o.block(i, "blk", |b| {
                 let mut cur = res_hc;
-                if let Some(ref ple) = c.ple
+                if let Some(ref ple) = ple_arc
                     && c.has_ple_at(i)
                     && b.has_weight("ple_key.weight")
                 {
@@ -954,11 +1199,11 @@ pub fn forward<'g>(
                 } else {
                     qsa_attn(b, i, attn_in, p, kv, &c, &attn_cfg)?
                 };
-                cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, hc, d)?;
+                cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, d)?;
 
                 let (ffn_in, ffn_inj) = hc_mix(b, "hc_ffn", cur, seq_len, hc, &c)?;
                 let ffn_out = moe_ffn(b, ffn_in, &c)?;
-                hc_combine(b, cur, ffn_out, ffn_inj, seq_len, hc, d)
+                hc_combine(b, cur, ffn_out, ffn_inj, seq_len, d)
             })?;
 
             if !p.needs_logits() {
@@ -1054,11 +1299,11 @@ pub fn draft_forward<'g>(
 
         let (attn_in, attn_inj) = hc_mix(b, "hc_attn", cur, seq_len, hc, &c)?;
         let attn_out = qsa_attn(b, 0, attn_in, p, kv, &c, &attn_cfg)?;
-        cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, hc, d)?;
+        cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, d)?;
 
         let (ffn_in, ffn_inj) = hc_mix(b, "hc_ffn", cur, seq_len, hc, &c)?;
         let ffn_out = moe_ffn(b, ffn_in, &c)?;
-        cur = hc_combine(b, cur, ffn_out, ffn_inj, seq_len, hc, d)?;
+        cur = hc_combine(b, cur, ffn_out, ffn_inj, seq_len, d)?;
         let own_head = b
             .has_weight("nextn.hc_head_norm.weight")
             .then(|| hc_head_mix(b, "nextn.hc_head", cur, seq_len, hc, &c))
@@ -1081,11 +1326,13 @@ pub const MODEL: Lm = Lm {
     media: Some(MediaModel {
         layout: crate::qwen3_vl::vl_layout,
         encode: crate::qwen3_vl::vision_tower,
+        positions: Some(crate::qwen3_vl::build_tower_positions_4d),
     }),
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
     }),
+    chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };
 
 // ============================================================================

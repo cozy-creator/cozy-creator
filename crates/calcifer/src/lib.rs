@@ -16,6 +16,7 @@ mod artifacts;
 mod coming;
 mod compute_machine;
 mod cozy;
+mod display_label;
 mod enhance;
 mod eta;
 mod events;
@@ -1589,10 +1590,19 @@ impl Calcifer {
         let _ = link.cancel(&row.sent_id()).await;
     }
 
+    /// Access the locally installed `.wasm` package store when the HTTP API layer is attached.
+    pub(crate) fn packages(&self) -> Option<Arc<packages_store::PackagesStore>> {
+        self.api
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|api| Arc::clone(&api.packages))
+    }
+
     /// The run as the API answers it, with what it is doing now.
     pub(crate) fn record(&self, row: &RunRow) -> Result<Run, Error> {
         let journal=self.row_store(row)?;
         let mut run=journal.record(row)?;
+        run.display_label = display_label::for_run(run.kind, &run.target, self.packages().as_deref());
         if let Some(machine) = &run.machine { run.machine = Some(self.machine_name_now(machine)); }
         let owned=match &journal {store::RunStore::Project(store)=>row.owner==store.project_id(),store::RunStore::Maintenance(_)=>true};
         if let Some((id, name)) = project_of(row) {

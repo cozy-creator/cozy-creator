@@ -678,7 +678,7 @@ impl StageMemoIpcTransport {
                 return None;
             }
             match rx.recv_timeout(IPC_POLL_INTERVAL) {
-                Ok(ans) => return Some(ans),
+                Ok(ans) => return Some(ans.into_answer()),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             }

@@ -20,7 +20,7 @@ import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
-const OWN = ".focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
+const OWN = ".character-focus, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
 /** A workspace for one item. The Wander camera stays behind it, unchanged. */
@@ -145,7 +145,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             </button>
           )}
           {/* Which take it is, a picture's or a video's: being written, unified `vN · Draft` matching the rail (Owner decision 2026-12-18). */}
-          {(view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
+          {!view.asset?.fields?.character && (view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
             const activeDraft = writing && draftState.activeDraftId
               ? draftState.drafts.find((draft) => draft.id === draftState.activeDraftId) ?? null
               : null

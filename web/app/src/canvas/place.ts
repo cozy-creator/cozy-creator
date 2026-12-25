@@ -18,7 +18,8 @@ import {
 } from "./CanvasStore"
 import { NOT_YET, QUIET_RENDER } from "./state"
 import { clampCardBox, clampWorldPoint } from "./board/Camera"
-import { startingFields, TEXT_TOOL } from "./controls"
+import { initialCharacter } from "./character/model"
+import { CHARACTER_TOOL, startingFields, TEXT_TOOL } from "./controls"
 import { type CopiedBox, copyOf } from "./copy"
 import { tile } from "./homes"
 import { asName, nameKey, stemName } from "./names"
@@ -155,6 +156,9 @@ export class Placer {
   addTool(tool: Tool, point: { x: number; y: number }, fields?: Record<string, unknown>): string {
     const bounded = clampCardBox({ x: Math.round(point.x - CARD_WIDTH / 2), y: Math.round(point.y - 16), w: CARD_WIDTH })
     const at = { x: bounded.x, y: bounded.y }
+    if (tool.id === CHARACTER_TOOL.id) {
+      return this.box("Character", { kind: "image", fields: { node_kind: "image", asset_type: "character", character: initialCharacter() } }, at, "Couldn’t place Character")
+    }
     const text = tool.id === TEXT_TOOL.id
     const timeline = tool.fields.some((field) => field.type === "timeline") ? { fps: 24, tracks: [{ clips: [] }] } : undefined
     const initial = startingFields(tool)

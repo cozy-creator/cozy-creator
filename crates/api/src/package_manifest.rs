@@ -184,6 +184,10 @@ pub struct PromptSpec {
     /// Promote `<edit:...>` (`role == "edit"`) to slot 0 before numbering and `max` truncation.
     #[serde(default = "default_true")]
     pub promote_edit_to_front: bool,
+    /// Whether this prompt field supports instruction-based `<edit:...>` in-place editing (`true` by default;
+    /// models like base SDXL set `false` to refuse `<edit:name>` loudly).
+    #[serde(default = "default_true")]
+    pub supports_edit: bool,
     /// Default `.` -> ` ` dot-to-space normalization for `{name}` when a rule doesn't override it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub normalize_dots: bool,
@@ -200,6 +204,7 @@ impl Default for PromptSpec {
             min: None,
             max: None,
             promote_edit_to_front: true,
+            supports_edit: true,
             normalize_dots: false,
             labels: Vec::new(),
         }
@@ -327,58 +332,6 @@ pub fn ordinal_word(idx: usize) -> Option<&'static str> {
     }
 }
 
-/// Rewriter output format for a prompting profile (`xs-251`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PromptOutput {
-    #[default]
-    Text,
-    Json,
-}
-
-/// Sampling & thinking parameters for the prompt rewriter (`xs-251`, preserving `top_p`, `top_k`, `thinking`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RewriterSampling {
-    #[serde(default = "default_temperature")]
-    pub temperature: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edit_temperature: Option<f32>,
-    #[serde(default = "default_max_tokens")]
-    pub max_tokens: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edit_max_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<bool>,
-}
-
-fn default_temperature() -> f32 {
-    0.45
-}
-
-// Owner decision (2026-12-18): Keep `thinking=false` (`max_tokens=1024`) as the default for
-// Qwen-4 prompt enhancement.
-fn default_max_tokens() -> u32 {
-    1024
-}
-
-impl Default for RewriterSampling {
-    fn default() -> Self {
-        Self {
-            temperature: default_temperature(),
-            edit_temperature: None,
-            max_tokens: default_max_tokens(),
-            edit_max_tokens: None,
-            top_p: None,
-            top_k: None,
-            thinking: None,
-        }
-    }
-}
-
 /// Optional recommended inference defaults projected into `GET /v1/guides` (`LineageGuide`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecommendedDefaults {
@@ -390,65 +343,6 @@ pub struct RecommendedDefaults {
     pub megapixels: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aspect_ratios: Vec<String>,
-}
-
-/// Owned `cozy.package/1` counterpart of [`cozy_plugin_spec::JsonRequiredFieldSpec`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JsonRequiredField {
-    pub field: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remove_alias: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fallback_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback_array_object: Option<(String, String)>,
-}
-
-impl From<&cozy_plugin_spec::JsonRequiredFieldSpec> for JsonRequiredField {
-    fn from(spec: &cozy_plugin_spec::JsonRequiredFieldSpec) -> Self {
-        Self {
-            field: spec.field.to_owned(),
-            remove_alias: spec.remove_alias.map(str::to_owned),
-            fallback_keys: spec.fallback_keys.iter().map(|s| (*s).to_owned()).collect(),
-            fallback_array_object: spec
-                .fallback_array_object
-                .map(|(a, b)| (a.to_owned(), b.to_owned())),
-        }
-    }
-}
-
-/// Owned `cozy.package/1` counterpart of [`cozy_plugin_spec::JsonPromptSchemaSpec`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JsonPromptSchema {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub key_order: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub drop_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub children: BTreeMap<String, JsonPromptSchema>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wrap_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wrap_trigger_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub required_field: Option<JsonRequiredField>,
-}
-
-impl From<&cozy_plugin_spec::JsonPromptSchemaSpec> for JsonPromptSchema {
-    fn from(spec: &cozy_plugin_spec::JsonPromptSchemaSpec) -> Self {
-        Self {
-            key_order: spec.key_order.iter().map(|s| (*s).to_owned()).collect(),
-            drop_keys: spec.drop_keys.iter().map(|s| (*s).to_owned()).collect(),
-            children: spec
-                .children
-                .iter()
-                .map(|&(k, child)| (k.to_owned(), Self::from(child)))
-                .collect(),
-            wrap_key: spec.wrap_key.map(str::to_owned),
-            wrap_trigger_key: spec.wrap_trigger_key.map(str::to_owned),
-            required_field: spec.required_field.as_ref().map(JsonRequiredField::from),
-        }
-    }
 }
 
 /// Owned `cozy.package/1` user-turn formatting rule for a native prompt rewriter.
@@ -469,12 +363,6 @@ pub enum NativeUserFormatConfig {
     },
     MediaHeaderPrefix {
         item_template: String,
-    },
-    ReferenceAspectRatiosPrefix {
-        header: String,
-        item_template: String,
-        separator: String,
-        body_template: String,
     },
 }
 
@@ -501,17 +389,6 @@ impl From<cozy_plugin_spec::NativeUserFormat> for NativeUserFormatConfig {
                     item_template: item_template.to_owned(),
                 }
             }
-            cozy_plugin_spec::NativeUserFormat::ReferenceAspectRatiosPrefix {
-                header,
-                item_template,
-                separator,
-                body_template,
-            } => Self::ReferenceAspectRatiosPrefix {
-                header: header.to_owned(),
-                item_template: item_template.to_owned(),
-                separator: separator.to_owned(),
-                body_template: body_template.to_owned(),
-            },
         }
     }
 }
@@ -524,10 +401,6 @@ pub enum NativeOutputUnwrapConfig {
     None,
     JsonField {
         keys: Vec<String>,
-    },
-    StripTagPairs {
-        open: String,
-        close: String,
     },
     LastJsonObject {
         prompt_keys: Vec<String>,
@@ -545,12 +418,6 @@ impl From<cozy_plugin_spec::NativeOutputUnwrapSpec> for NativeOutputUnwrapConfig
             cozy_plugin_spec::NativeOutputUnwrapSpec::JsonField(keys) => Self::JsonField {
                 keys: keys.iter().map(|s| (*s).to_owned()).collect(),
             },
-            cozy_plugin_spec::NativeOutputUnwrapSpec::StripTagPairs { open, close } => {
-                Self::StripTagPairs {
-                    open: open.to_owned(),
-                    close: close.to_owned(),
-                }
-            }
             cozy_plugin_spec::NativeOutputUnwrapSpec::LastJsonObject {
                 prompt_keys,
                 aspect_key,
@@ -568,6 +435,14 @@ fn default_native_target() -> String {
     "qwen3.5/ask".to_owned()
 }
 
+fn default_temperature() -> f32 {
+    0.45
+}
+
+fn default_max_tokens() -> u32 {
+    1024
+}
+
 /// Owned `cozy.package/1` counterpart of [`cozy_plugin_spec::NativeRewriterSpec`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NativeRewriterConfig {
@@ -581,14 +456,8 @@ pub struct NativeRewriterConfig {
     pub t2i_slots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub i2i_slots: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lora_slot: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_entrypoints: Vec<String>,
-    #[serde(default)]
-    pub mention_style: cozy_plugin_spec::NativeMentionStyle,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub t2i_brief_system: Option<String>,
     /// `None` inherits the compiled default system prompt; `Some("")` uses the checkpoint's embedded prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_t2i: Option<String>,
@@ -620,8 +489,6 @@ pub struct NativeRewriterConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop: Vec<String>,
     #[serde(default)]
-    pub supports_negative: bool,
-    #[serde(default)]
     pub unwrap: NativeOutputUnwrapConfig,
 }
 
@@ -643,14 +510,13 @@ impl NativeRewriterConfig {
         }
     }
 
-    /// Deduplicated candidate slots (`lora_slot` first, then `t2i_slots`, then `i2i_slots`).
+    /// Deduplicated candidate slots (`t2i_slots`, then `i2i_slots`).
     pub fn candidate_slots(&self) -> Vec<&str> {
         let mut out = Vec::new();
         for slot in self
-            .lora_slot
-            .as_deref()
-            .into_iter()
-            .chain(self.t2i_slots.iter().map(String::as_str))
+            .t2i_slots
+            .iter()
+            .map(String::as_str)
             .chain(self.i2i_slots.iter().map(String::as_str))
         {
             if !out.contains(&slot) {
@@ -662,14 +528,10 @@ impl NativeRewriterConfig {
 
     /// Whether a callable exposing slots satisfying `has_slot` qualifies for this native rewriter.
     pub fn matches_slots<F: Fn(&str) -> bool>(&self, has_slot: F) -> bool {
-        if let Some(lora) = self.lora_slot.as_deref() {
-            has_slot(lora)
-        } else {
-            self.t2i_slots
-                .iter()
-                .chain(self.i2i_slots.iter())
-                .any(|slot| has_slot(slot))
-        }
+        self.t2i_slots
+            .iter()
+            .chain(self.i2i_slots.iter())
+            .any(|slot| has_slot(slot))
     }
 }
 
@@ -685,14 +547,11 @@ impl From<&cozy_plugin_spec::NativeRewriterSpec> for NativeRewriterConfig {
             },
             t2i_slots: spec.t2i_slots.iter().map(|s| (*s).to_owned()).collect(),
             i2i_slots: spec.i2i_slots.iter().map(|s| (*s).to_owned()).collect(),
-            lora_slot: spec.lora_slot.map(str::to_owned),
             excluded_entrypoints: spec
                 .excluded_entrypoints
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
-            mention_style: spec.mention_style,
-            t2i_brief_system: spec.t2i_brief_system.map(str::to_owned),
             system_t2i: match spec.system_t2i {
                 cozy_plugin_spec::NativeSystemPrompt::Default => None,
                 cozy_plugin_spec::NativeSystemPrompt::Static(s) => Some(s.to_owned()),
@@ -713,100 +572,37 @@ impl From<&cozy_plugin_spec::NativeRewriterSpec> for NativeRewriterConfig {
             edit_presence_penalty: spec.edit_presence_penalty,
             thinking: spec.thinking,
             stop: spec.stop.iter().map(|s| (*s).to_owned()).collect(),
-            supports_negative: spec.supports_negative,
             unwrap: NativeOutputUnwrapConfig::from(spec.unwrap),
         }
     }
 }
 
-/// One dialect prompting profile inside a package manifest (`xs-251`).
+/// Minimal prompting discovery metadata & optional native prompt enhancer inside a
+/// `cozy.package/1` manifest (`prompting.<set>.default`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PromptDialectProfile {
-    /// Stable profile / lineage identifier (e.g. `"flux-2"`, `"sdxl:pony-v6"`, `"minimax-h3"`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub id: String,
-    /// Human-readable UI badge label (e.g. `"Qwen-Image 2.1 (Reference)"`, `"SDXL (Pony v6)"`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub label: String,
-    /// Optional stable profile id used when `<edit:...>` edit mode is active (e.g. `"qwen-image-2-edit"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edit_id: Option<String>,
-    /// Optional human-readable UI badge label used when `<edit:...>` edit mode is active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edit_label: Option<String>,
-    /// Canonical prompt dialect (`"natural"`, `"json"`, `"danbooru"`, `"pony"`, `"six_section"`, `"cinematic"`).
+pub struct PromptProfile {
+    /// Canonical prompt dialect (`"natural"`, `"six_section"`, ...).
     #[serde(default = "default_dialect")]
     pub dialect: String,
     /// Concise summary for `GET /v1/guides` & `cozy explain --guide`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Capabilities advertised by this lineage (`t2i`, `edit`, `ref`, `typography`, `t2v`, `i2v`, `ref2v`).
+    /// Capabilities advertised by this package (`t2i`, `edit`, `ref`, `typography`, `t2v`, `i2v`, `ref2v`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     /// Style affinities read by the router (`realistic`, `anime`, `illustration`, `cinematic`, ...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub styles: Vec<String>,
-    /// Verbatim upstream prompting rules for generation / default mode.
+    /// Prompting guide prose (populated from `PROMPT_GUIDE.md` or legacy Hub `rules`).
     #[serde(default)]
     pub rules: String,
-    /// Optional verbatim upstream prompting rules for in-place editing (`<edit:...>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edit_rules: Option<String>,
-    /// Optional reference template appended when `<asset>` mentions are present (e.g. MiniMax-H3 6-section Ref2VA).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ref_template: Option<String>,
-    /// Optional pure T2V template appended when no `<asset>` mentions are present (e.g. MiniMax-H3 T2VA).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub t2v_template: Option<String>,
-    /// Output format (`text` or `json`).
-    #[serde(default)]
-    pub output: PromptOutput,
-    /// Optional compact structured JSON schema hint for `GET /v1/guides`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub json_schema_hint: Option<String>,
-    /// Whether this dialect accepts a separate `negative_prompt` input.
+    /// Whether this package accepts a separate `negative_prompt` input.
     #[serde(default)]
     pub supports_negative_prompt: bool,
-    /// Recommended baseline negative prompt when `supports_negative_prompt` is true.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_negative_prompt: Option<String>,
-    /// Common anti-patterns to avoid for this dialect.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub avoid: Vec<String>,
-    /// Rewriter sampling settings (`temperature`, `max_tokens`, `top_p`, `top_k`, `thinking`).
-    #[serde(default)]
-    pub rewriter: RewriterSampling,
     /// Optional recommended inference defaults for `GET /v1/guides`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended: Option<RecommendedDefaults>,
-    /// Optional in-runtime prompt upsampler system prompts keyed by mode (`t2i`, `i2i`, `t2v`, `i2v`, ...).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub upsampler: BTreeMap<String, String>,
-    /// Whether references expand to visual traits/tags with no `<...>` labels (single-block output).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub visual_traits_only: bool,
-    /// Whether attaching any image reference switches from T2I to the edit profile.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub edit_mode_on_image_refs: bool,
-    /// Whether auto-aspect-ratio suggestion is embedded as a top-level JSON `"aspect_ratio"` field.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub suggest_aspect_ratio_in_json: bool,
-    /// Optional checkpoint-variant guidance appended when a photorealistic checkpoint is active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub photoreal_variant_note: Option<String>,
-    /// Optional checkpoint-variant guidance appended when a stylized checkpoint is active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stylized_variant_note: Option<String>,
-    /// Extra dialect-specific mandatory hard rules appended to the compiled system prompt.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_hard_rules: Vec<String>,
-    /// Declarative canonical JSON output post-processing schema for generation mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub json_schema: Option<JsonPromptSchema>,
-    /// Declarative canonical JSON output post-processing schema for edit mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edit_json_schema: Option<JsonPromptSchema>,
-    /// Optional declarative native prompt rewriter specification (`cr-405` Wave 3).
+    /// Optional declarative native prompt rewriter specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_rewriter: Option<NativeRewriterConfig>,
 }
@@ -816,7 +612,7 @@ fn default_dialect() -> String {
 }
 
 /// Named set of prompting profiles keyed by dialect (must contain `"default"`).
-pub type PromptProfileSet = BTreeMap<String, PromptDialectProfile>;
+pub type PromptProfileSet = BTreeMap<String, PromptProfile>;
 
 /// Canonical `cozy.package/1` manifest document.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -975,16 +771,15 @@ impl PackageManifest {
                 ));
             }
             for (dialect_name, profile) in dialects {
-                if profile.rules.trim().is_empty() {
-                    errors.push(format!(
-                        "prompting.{set_name}.{dialect_name}.rules must not be empty"
-                    ));
-                }
-                if let Some(top_p) = profile.rewriter.top_p
-                    && !(0.0 < top_p && top_p <= 1.0)
+                if profile.rules.trim().is_empty()
+                    && self
+                        .prompt_guide
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
                 {
                     errors.push(format!(
-                        "prompting.{set_name}.{dialect_name}.rewriter.top_p ({top_p}) must be in (0, 1]"
+                        "prompting.{set_name}.{dialect_name}.rules must not be empty"
                     ));
                 }
             }
@@ -1376,53 +1171,6 @@ pub fn check_cozy_compat(req_str: &str, current_version: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Resolve a dialect name from Hub checkpoint tags (explicit `dialect:<name>` / `dialect-<name>`,
-/// `lineage:<pkg>:<dialect>`, or canonical Hub dialect tags `"illustrious"` / `"pony"` / `"noobai"`
-/// ONLY — zero checkpoint slug heuristics, `xs-251`).
-pub fn dialect_from_tags(tags: &[String]) -> Option<String> {
-    for tag in tags {
-        let lower = tag.trim().to_ascii_lowercase();
-        if let Some(rest) = lower
-            .strip_prefix("dialect:")
-            .or_else(|| lower.strip_prefix("dialect-"))
-        {
-            let cleaned = rest.trim();
-            if !cleaned.is_empty() {
-                return Some(cleaned.to_owned());
-            }
-        }
-    }
-    for tag in tags {
-        let lower = tag.trim().to_ascii_lowercase();
-        if let Some(rest) = lower
-            .strip_prefix("lineage:")
-            .or_else(|| lower.strip_prefix("lineage-"))
-        {
-            if let Some((_, sub)) = rest.split_once(':') {
-                let cleaned = sub.trim();
-                if !cleaned.is_empty() {
-                    return Some(cleaned.to_owned());
-                }
-            }
-        }
-    }
-    for tag in tags {
-        match tag.trim().to_ascii_lowercase().as_str() {
-            "illustrious" | "illustriousxl" | "illustrious-xl" => {
-                return Some("illustrious".to_owned());
-            }
-            "noobai" | "noobai-xl" => {
-                return Some("noobai".to_owned());
-            }
-            "pony" | "pony-xl" => {
-                return Some("pony".to_owned());
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,11 +1180,11 @@ mod tests {
     fn manifest_round_trip_and_static_checks() {
         let doc = json!({
             "format": "cozy.package/1",
-            "package": "_/flux-2",
+            "package": "_/flux.3-klein",
             "release": "0.14.0",
             "cozy": ">=0.29.0",
-            "family": "flux2",
-            "summary": "FLUX.2 Klein text-to-image and reference editing",
+            "family": "flux3-klein",
+            "summary": "FLUX.3 Klein text-to-image and reference editing",
             "functions": [{
                 "name": "generate",
                 "fields": [
@@ -1454,24 +1202,16 @@ mod tests {
                 "retired_fields": {
                     "keep_unchanged": "Use <edit:name> in your prompt instead of keep_unchanged."
                 },
-                "prompting": "image"
+                "prompting": "default"
             }],
             "prompting": {
-                "image": {
+                "default": {
                     "default": {
-                        "id": "flux-2",
-                        "label": "Natural Visual",
                         "dialect": "natural",
+                        "capabilities": ["t2i", "edit"],
+                        "styles": ["realistic"],
                         "rules": "Write crisp prose.",
-                        "edit_rules": "Write direct edit prose.",
-                        "output": "text",
-                        "rewriter": {
-                            "temperature": 0.45,
-                            "max_tokens": 768,
-                            "top_p": 0.9,
-                            "top_k": 40,
-                            "thinking": false
-                        }
+                        "supports_negative_prompt": true
                     }
                 }
             }
@@ -1482,10 +1222,10 @@ mod tests {
         assert_eq!(parsed.release, "0.14.0");
         assert!(parsed.validate_static().is_ok());
 
-        let rewriter = &parsed.prompting["image"]["default"].rewriter;
-        assert_eq!(rewriter.top_p, Some(0.9));
-        assert_eq!(rewriter.top_k, Some(40));
-        assert_eq!(rewriter.thinking, Some(false));
+        let profile = &parsed.prompting["default"]["default"];
+        assert_eq!(profile.dialect, "natural");
+        assert_eq!(profile.capabilities, vec!["t2i", "edit"]);
+        assert!(profile.supports_negative_prompt);
 
         // Deterministic canonical JSON output
         let a = canonical_json(&doc);
@@ -1541,6 +1281,7 @@ mod tests {
             min: None,
             max: Some(4),
             promote_edit_to_front: true,
+            supports_edit: true,
             normalize_dots: false,
             labels: vec![
                 LabelRule {
@@ -1562,7 +1303,7 @@ mod tests {
     // `cr-405` Wave 3 (Owner decision 2026-12-18: hard-cut `cozy.package.interface/1` projection).
     #[test]
     fn builtin_manifests_emit_canonical_package_v1_with_declarative_prompting() {
-        for pkg in ["_/flux-2", "_/qwen-image-2", "_/fibo-2", "_/hunyuan-image-3", "_/ideogram-4-6"] {
+        for pkg in ["_/flux.3-klein", "_/qwen-image-2", "_/minimax-h3", "_/minimax-h3-image", "_/p-h3-image"] {
             let builtin = crate::builtins::find(pkg).expect(pkg);
             let native = builtin.interface_value();
             assert_eq!(native["format"], FORMAT);
@@ -1573,6 +1314,29 @@ mod tests {
             let iface = crate::interface::Interface::parse(&native)
                 .expect("cozy.package/1 manifest parses into Interface");
             assert!(!iface.callables.is_empty(), "{pkg}: callables must be non-empty");
+            // Non-prompt entrypoints (`quantize`, `upscale`) and internal segment entrypoints
+            // must not advertise `"prompting"`.
+            for func in native["functions"].as_array().unwrap() {
+                let name = func["name"].as_str().unwrap();
+                let internal = func.get("internal").and_then(Value::as_bool).unwrap_or(false);
+                let has_prompt = func["request"]["fields"]
+                    .as_array()
+                    .is_some_and(|fs| fs.iter().any(|f| f["name"] == "prompt"));
+                if internal || !has_prompt {
+                    assert!(
+                        func.get("prompting").is_none(),
+                        "{pkg}/{name} must not emit `prompting` (internal={internal}, has_prompt={has_prompt})"
+                    );
+                }
+            }
+            // Concise catalog `rules` must stay single-line and never duplicate `prompt_guide`.
+            let rules = native["prompting"]["default"]["default"]["rules"]
+                .as_str()
+                .expect("default prompting rules");
+            assert!(!rules.contains('\n'), "{pkg} prompting rules must stay single-line");
+            if let Some(guide) = native.get("prompt_guide").and_then(Value::as_str) {
+                assert_ne!(rules, guide.trim(), "{pkg} prompting rules must not duplicate prompt_guide");
+            }
         }
     }
 

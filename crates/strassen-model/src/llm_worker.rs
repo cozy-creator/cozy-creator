@@ -4,9 +4,10 @@
 //! - **ZERO request-wide `Mutex<AuthorSession>`**: callers submit typed [`LlmWorkerJob`]s over a
 //!   non-blocking channel and stream committed [`TextDelta`] events while the worker interleaves
 //!   concurrent generations step-for-step!
-//! - **ONE shared pinned weight set, ONE shared VRAM budget, ONE `Engine` / `varena` authority,
-//!   and ONE project-scoped `LlmPrefixCache`**: multiple concurrent chats share weights without
-//!   duplicating GiB of VRAM and contend fairly under one memory cap.
+//! - **ONE shared [`ExecHostCore`]** (ONE pinned weight set, ONE shared VRAM budget, ONE `Engine`
+//!   / `varena` authority, ONE project-scoped `LlmPrefixCache`, and ONE atomic LoRA/reclaim engine)
+//!   plus O(1) per-lane isolation via [`LaneState`] + `RequestHost::swap_lane` (zero per-token
+//!   clones).
 //! - **Instant cooperative cancellation & zero orphans**: cancelling one active chat drops its
 //!   `Session<'r>` on the next step boundary, releasing its KV buffers back to `varena` right away
 //!   so surviving or newly arriving chats can immediately grow into the freed capacity.
@@ -19,42 +20,39 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 
 use serde_json::Value;
 use strassen::Engine;
 use strassen::adapter::LoraSet;
-use strassen::author::facade::{RequestPool, SessionRequestHost, with_request_pool};
+use strassen::author::facade::{LaneState, RequestPool, with_request_pool};
 use strassen::author::{
-    AdapterOverlay, ArtifactStore, AuthorResult, AuthorSession, CancelToken,
-    CheckpointWeightStore, DispatchToken, LlmRuntimeStats, OperationId, OperationRegistry,
-    RequestSpec, WeightSlot,
+    ArtifactStore, AuthorResult, CancelToken, CheckpointWeightStore, DispatchToken,
+    LlmRuntimeStats, OperationRegistry, WeightSlot,
 };
 use strassen::engine::WarmCacheReclaimGuard;
-use strassen::exec::{
-    BakedWeightCache, HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedDmaConfig,
-    compute_lora_set_digest,
-};
+use strassen::exec::{BakedWeightCache, compute_lora_set_digest};
 use strassen::prelude::TextDelta;
 use strassen::tokenizer::Tokenizer;
 
-use crate::author_host::{
-    canonicalize_llm_lora_set, map_author_error, mount_native_llm_checkpoint_slot,
-    stage_entrypoint_media_into_store,
-};
 use crate::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPrepareHints, SlotMountKind, StagedMediaRegistration,
     StagedVideoRegistration,
 };
 use crate::error::{ModelError, Result};
-use crate::native_llm::{DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, MountedNativeLlm};
+use crate::exec_core::{
+    ExecHostCore, IdleReclaimReport, ResidencyAtomics, build_engine_budget, initial_request_spec,
+    map_author_error, mount_native_llm_checkpoint_slot, stage_entrypoint_media_into_store,
+};
+use crate::native_llm::{LLM_RUNTIME_RESOURCE_KEY, MountedNativeLlm};
 use crate::weights::{VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots};
 
 const WORKER_LORA_ADAPTER_NAME: &str = "__worker_llm_loras__";
-const UNMEASURED_PCIE_H2D_GBPS: f64 = 16.0;
-const UNMEASURED_BLOCK_COMPUTE_MS: f64 = 1.0;
+
+/// Exact GPU memory reclamation breakdown returned by [`WorkerLlmHost::try_reclaim_idle`].
+pub type WorkerReclaimReport = IdleReclaimReport;
 
 struct NoopWake;
 
@@ -131,39 +129,6 @@ pub struct LlmWorkerOutcome {
     pub resident_pinned_bytes: u64,
     pub cuda_graph_captures_delta: u64,
     pub cuda_graph_replays_delta: u64,
-}
-
-/// Exact GPU memory reclamation breakdown returned by [`WorkerLlmHost::try_reclaim_idle`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct WorkerReclaimReport {
-    /// Pinned weight bytes retired from `LiveExecBackend` (`before - after`).
-    pub retired_pinned_bytes: usize,
-    /// Activation arena bytes retired from `LiveExecBackend` (`before - after`).
-    pub retired_arena_bytes: usize,
-    /// Cached LLM prefix / device tensor bytes released from `DeviceTensorStore` (`before - after`).
-    pub retired_tensor_bytes: usize,
-    /// VMM weight bytes unmapped synchronously via `Engine::reclaim_own_vmm_weights*`.
-    pub reclaimed_vmm_bytes: usize,
-}
-
-impl WorkerReclaimReport {
-    /// Total bytes released across backend pinned/arena/tensor storage and VMM weight regions.
-    #[inline]
-    pub const fn total_released_bytes(&self) -> usize {
-        self.retired_pinned_bytes
-            .saturating_add(self.retired_arena_bytes)
-            .saturating_add(self.retired_tensor_bytes)
-            .saturating_add(self.reclaimed_vmm_bytes)
-    }
-
-    /// Bytes already physically unmapped outside `varena::PersistentPool` for direct crediting by
-    /// `varena::GpuMemoryManager` inside a `HookPriority::WarmCache` callback (`DeviceBuf` drops
-    /// enqueue stream-fenced `PersistentPool` retirements polled and credited by `varena` right
-    /// after the hook returns, matching `HostAuthorSession` and `var-050` proportional reclaim).
-    #[inline]
-    pub const fn direct_varena_freed_bytes(&self) -> usize {
-        self.reclaimed_vmm_bytes
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,11 +239,35 @@ impl WorkerReclaimGate {
     }
 }
 
-struct WorkerGateCloseGuard(Arc<WorkerReclaimGate>);
+struct WorkerGateCloseGuard {
+    gate: Arc<WorkerReclaimGate>,
+    active_count: Arc<AtomicUsize>,
+}
 
 impl Drop for WorkerGateCloseGuard {
     fn drop(&mut self) {
-        self.0.close();
+        self.active_count.store(0, Ordering::Release);
+        self.gate.close();
+    }
+}
+
+/// RAII guard activating a task's [`LaneState`] on `pool` for the duration of a single `poll()`
+/// and unconditionally restoring the idle host lane on normal return OR panic unwind.
+struct LaneSwapGuard<'a, 'r> {
+    pool: &'a RequestPool<'r>,
+    lane: &'a mut LaneState,
+}
+
+impl<'a, 'r> LaneSwapGuard<'a, 'r> {
+    fn activate(pool: &'a RequestPool<'r>, lane: &'a mut LaneState) -> Self {
+        pool.with_host_mut(|h| h.swap_lane(lane));
+        Self { pool, lane }
+    }
+}
+
+impl Drop for LaneSwapGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.pool.with_host_mut(|h| h.swap_lane(self.lane));
     }
 }
 
@@ -307,9 +296,9 @@ enum WorkerCmd {
 
 /// Cooperative single-worker multi-request LLM execution host (`DESIGN.md` / `LLM-REVIEW.md`).
 ///
-/// Shares ONE `Engine`, ONE `LiveExecBackend` (ONE resident pinned weight set), ONE `oom_limit_bytes`
-/// budget, and ONE project-scoped `LlmPrefixCache` across arbitrary concurrent `#[entrypoint]`
-/// calls without holding any request-wide mutex across generation.
+/// Shares ONE [`ExecHostCore`] (ONE `Engine`, ONE `LiveExecBackend` / resident pinned weight set,
+/// ONE `oom_limit_bytes` budget, and ONE project-scoped `LlmPrefixCache`) across arbitrary
+/// concurrent `#[entrypoint]` calls without holding any request-wide mutex across generation.
 pub struct WorkerLlmHost {
     // Drop order is safety-critical: `_reclaim_guard` unregisters BEFORE `cmd_tx`/`worker_thread`
     // shuts down so the `varena` WarmCache callback never observes a half-torn-down worker.
@@ -318,16 +307,14 @@ pub struct WorkerLlmHost {
     cmd_tx: mpsc::Sender<WorkerCmd>,
     reclaim_gate: Arc<WorkerReclaimGate>,
     active_count: Arc<AtomicUsize>,
-    resident_pinned_bytes: Arc<AtomicU64>,
-    allocated_arena_bytes: Arc<AtomicU64>,
-    resident_tensor_bytes: Arc<AtomicU64>,
-    host_ram_in_use: Arc<AtomicBool>,
+    residency: Arc<ResidencyAtomics>,
+    store: Arc<CheckpointWeightStore>,
     baked_cache: Arc<BakedWeightCache>,
     worker_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl WorkerLlmHost {
-    /// Spawn a dedicated cooperative worker thread owning one mounted native LLM [`AuthorSession`].
+    /// Spawn a dedicated cooperative worker thread owning one mounted native LLM [`ExecHostCore`].
     pub fn open_for_plan(
         engine: Arc<Engine>,
         weights: &WeightSlots,
@@ -339,8 +326,6 @@ impl WorkerLlmHost {
             .filter(|&b| b > 0);
         let store = Arc::new(CheckpointWeightStore::new());
         store.clear_adapters();
-        let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
 
         let mut default_slot = if plan.default_slot.is_empty() {
             WeightSlot::DEFAULT.to_owned()
@@ -372,12 +357,8 @@ impl WorkerLlmHost {
                         }
                         continue;
                     };
-                    let (mounted, runtime) = mount_native_llm_checkpoint_slot(
-                        &store,
-                        &slot.slot_name,
-                        ckpt,
-                        comp,
-                    )?;
+                    let (mounted, runtime) =
+                        mount_native_llm_checkpoint_slot(&store, &slot.slot_name, ckpt, comp)?;
                     default_slot = slot.slot_name.clone();
                     declared_roles.insert(slot.slot_name.clone());
                     slot_configs.insert(slot.slot_name.clone(), mounted.config_json.clone());
@@ -409,7 +390,6 @@ impl WorkerLlmHost {
             engine,
             cap,
             store,
-            baked_cache,
             default_slot,
             slot_configs,
             session_resources,
@@ -431,19 +411,19 @@ impl WorkerLlmHost {
         tokenizers: BTreeMap<String, Tokenizer>,
         native_llm_slot: Option<(String, MountedNativeLlm)>,
     ) -> Result<Self> {
-        let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
         let mut declared_roles: BTreeSet<String> = slot_configs.keys().cloned().collect();
         declared_roles.extend(tokenizers.keys().cloned());
         let mut session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();
         if let Some((slot, mounted)) = &native_llm_slot {
-            session_resources.insert(LLM_RUNTIME_RESOURCE_KEY.to_owned(), Arc::new(mounted.runtime(slot, None, None)));
+            session_resources.insert(
+                LLM_RUNTIME_RESOURCE_KEY.to_owned(),
+                Arc::new(mounted.runtime(slot, None, None)),
+            );
         }
         Self::spawn_worker(
             engine,
             vram_cap_bytes,
             store,
-            baked_cache,
             default_slot.into(),
             slot_configs,
             session_resources,
@@ -458,7 +438,6 @@ impl WorkerLlmHost {
         engine: Arc<Engine>,
         vram_cap_bytes: Option<u64>,
         store: Arc<CheckpointWeightStore>,
-        baked_cache: Arc<BakedWeightCache>,
         default_slot: String,
         slot_configs: BTreeMap<String, Value>,
         session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
@@ -470,79 +449,58 @@ impl WorkerLlmHost {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
         let active_count = Arc::new(AtomicUsize::new(0));
-        let resident_pinned_bytes = Arc::new(AtomicU64::new(0));
-        let allocated_arena_bytes = Arc::new(AtomicU64::new(0));
-        let resident_tensor_bytes = Arc::new(AtomicU64::new(0));
-        let host_ram_in_use = Arc::new(AtomicBool::new(false));
+        let residency = Arc::new(ResidencyAtomics::default());
         let reclaim_gate = Arc::new(WorkerReclaimGate::new());
+        let baked_cache = Arc::new(BakedWeightCache::default());
+        store.attach_baked_cache(Arc::clone(&baked_cache));
 
         let w_engine = Arc::clone(&engine);
         let w_active = Arc::clone(&active_count);
-        let w_pinned = Arc::clone(&resident_pinned_bytes);
-        let w_arena = Arc::clone(&allocated_arena_bytes);
-        let w_tensors = Arc::clone(&resident_tensor_bytes);
-        let w_host_ram = Arc::clone(&host_ram_in_use);
+        let w_residency = Arc::clone(&residency);
         let w_gate = Arc::clone(&reclaim_gate);
+        let w_store = Arc::clone(&store);
         let w_baked = Arc::clone(&baked_cache);
 
         let handle = std::thread::Builder::new()
             .name("cozy-llm-worker".into())
             .spawn(move || {
-                let init_backend = (|| -> Result<AuthorSession> {
+                let init_core = (|| -> Result<ExecHostCore> {
                     if w_engine.is_cuda() {
                         let _ = w_engine.bind_current_thread_context();
                     }
-                    let config = LiveBackendConfig {
-                        enable_cuda_graphs: w_engine.is_cuda(),
-                        oom_limit_bytes: cap,
-                    };
-                    let mut backend = if w_engine.is_cuda() {
-                        LiveExecBackend::with_config_cuda(Arc::clone(&w_engine), config)
-                            .map_err(|e| ModelError::Execution(e.to_string()))?
-                    } else {
-                        LiveExecBackend::with_config(Arc::clone(&w_engine), config)
-                    };
-                    backend.set_pinned_dma_config(PinnedDmaConfig::default());
-                    backend.set_retain_pinned_within_budget(true);
-
-                    let raw_usable = Some(w_engine.vram_budget_bytes())
-                        .filter(|&b| b > 0)
-                        .or_else(|| {
-                            w_engine
-                                .mem_info()
-                                .map(|(used, total)| total.saturating_sub(used))
-                                .filter(|&b| b > 0)
-                        })
-                        .or(cap)
-                        .unwrap_or(64 * 1024 * 1024);
-                    let usable_vram_bytes = match cap {
-                        Some(limit) => raw_usable.min(limit),
-                        None => raw_usable,
-                    };
-                    let budget = HardwareBudget {
-                        usable_vram_bytes,
-                        vram_cap_bytes: cap,
-                        pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
-                        steps: 1,
-                        block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
-                    };
-                    let spec = RequestSpec::new(
-                        1,
-                        OperationId::new("strassen-llm", "worker"),
-                        budget,
-                    );
-                    let mut session = AuthorSession::with_backend(backend, spec);
-                    session.rebind_weights(Arc::clone(&store));
-                    Ok(session)
+                    let budget = build_engine_budget(&w_engine, cap, 1)?;
+                    let spec = initial_request_spec("strassen-llm", "worker", budget);
+                    let mut core = ExecHostCore::open_with_store(
+                        Arc::clone(&w_engine),
+                        w_engine.is_cuda(),
+                        cap,
+                        w_engine.is_cuda(),
+                        None,
+                        spec,
+                        w_store,
+                        Some(w_baked),
+                        true,
+                        Some(w_residency),
+                    )?;
+                    core.default_slot = default_slot;
+                    core.slot_configs = slot_configs;
+                    core.session_resources = session_resources;
+                    core.tokenizers = tokenizers;
+                    core.declared_roles = declared_roles;
+                    core.native_llm_slot = native_llm_slot;
+                    Ok(core)
                 })();
 
-                let _close_guard = WorkerGateCloseGuard(Arc::clone(&w_gate));
-                let mut session = match init_backend {
-                    Ok(s) => {
+                let _close_guard = WorkerGateCloseGuard {
+                    gate: Arc::clone(&w_gate),
+                    active_count: Arc::clone(&w_active),
+                };
+                let core = match init_core {
+                    Ok(c) => {
                         w_gate.bind_worker_thread();
                         w_gate.enter_idle();
                         let _ = init_tx.send(Ok(()));
-                        s
+                        c
                     }
                     Err(e) => {
                         w_gate.close();
@@ -552,24 +510,11 @@ impl WorkerLlmHost {
                 };
 
                 let state = WorkerLoopState {
-                    engine: w_engine,
-                    store,
-                    baked_cache: w_baked,
-                    default_slot,
-                    slot_configs,
-                    session_resources,
-                    tokenizers,
-                    declared_roles,
-                    native_llm_slot,
-                    active_lora_fp: Some([0u8; 32]),
+                    core,
                     reclaim_gate: w_gate,
                     active_count: w_active,
-                    resident_pinned_bytes: w_pinned,
-                    allocated_arena_bytes: w_arena,
-                    resident_tensor_bytes: w_tensors,
-                    host_ram_in_use: w_host_ram,
                 };
-                run_worker_loop(&mut session, state, cmd_rx);
+                run_worker_loop(state, cmd_rx);
             })
             .map_err(|e| ModelError::Execution(format!("spawn cozy-llm-worker thread: {e}")))?;
 
@@ -589,9 +534,7 @@ impl WorkerLlmHost {
 
         let dev = engine.device_ordinal();
         let est_gate = Arc::clone(&reclaim_gate);
-        let est_pinned = Arc::clone(&resident_pinned_bytes);
-        let est_arena = Arc::clone(&allocated_arena_bytes);
-        let est_tensors = Arc::clone(&resident_tensor_bytes);
+        let est_residency = Arc::clone(&residency);
         let est_engine = Arc::downgrade(&engine);
         let hook_gate = Arc::clone(&reclaim_gate);
         let hook_tx = cmd_tx.clone();
@@ -604,11 +547,7 @@ impl WorkerLlmHost {
                 let vmm = est_engine
                     .upgrade()
                     .map_or(0, |e| e.vmm_weight_vram_bytes());
-                est_pinned
-                    .load(Ordering::Acquire)
-                    .saturating_add(est_arena.load(Ordering::Acquire))
-                    .saturating_add(est_tensors.load(Ordering::Acquire))
-                    .saturating_add(vmm) as usize
+                est_residency.total_gpu_bytes().saturating_add(vmm) as usize
             },
             move |target_bytes| {
                 hook_gate
@@ -623,10 +562,8 @@ impl WorkerLlmHost {
             cmd_tx,
             reclaim_gate,
             active_count,
-            resident_pinned_bytes,
-            allocated_arena_bytes,
-            resident_tensor_bytes,
-            host_ram_in_use,
+            residency,
+            store,
             baked_cache,
             worker_thread: Mutex::new(Some(handle)),
         })
@@ -653,12 +590,14 @@ impl WorkerLlmHost {
     /// Live resident pinned GPU weight bytes tracked by this worker's `LiveExecBackend`.
     #[inline]
     pub fn resident_pinned_bytes(&self) -> u64 {
-        self.resident_pinned_bytes.load(Ordering::Acquire)
+        self.residency.pinned_bytes()
     }
 
     /// As [`HostAuthorSession::keeps_host_ram`](crate::author_host::HostAuthorSession::keeps_host_ram).
     pub fn keeps_host_ram(&self) -> bool {
-        self.host_ram_in_use.load(Ordering::Acquire) || self.baked_cache.stats().current_bytes > 0
+        self.residency.host_ram_tier_in_use()
+            || !self.store.adapter_names().is_empty()
+            || self.baked_cache.stats().current_bytes > 0
     }
 
     /// Whether this worker supports host-RAM demotion (releasing GPU pinned weights & arena
@@ -670,10 +609,7 @@ impl WorkerLlmHost {
 
     /// Whether this worker currently holds mapped GPU weights or arena allocations.
     pub fn has_mapped_gpu_weights(&self) -> bool {
-        self.resident_pinned_bytes.load(Ordering::Acquire) > 0
-            || self.allocated_arena_bytes.load(Ordering::Acquire) > 0
-            || self.resident_tensor_bytes.load(Ordering::Acquire) > 0
-            || self.engine.vmm_weight_vram_bytes() > 0
+        self.residency.total_gpu_bytes() > 0 || self.engine.vmm_weight_vram_bytes() > 0
     }
 
     /// Deterministically reclaim idle pinned weights, arena buffers, cached prefix tensors, and
@@ -764,96 +700,15 @@ impl Drop for WorkerLlmHost {
 }
 
 struct WorkerLoopState {
-    engine: Arc<Engine>,
-    store: Arc<CheckpointWeightStore>,
-    baked_cache: Arc<BakedWeightCache>,
-    default_slot: String,
-    slot_configs: BTreeMap<String, Value>,
-    session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
-    tokenizers: BTreeMap<String, Tokenizer>,
-    declared_roles: BTreeSet<String>,
-    native_llm_slot: Option<(String, MountedNativeLlm)>,
-    active_lora_fp: Option<[u8; 32]>,
+    core: ExecHostCore,
     reclaim_gate: Arc<WorkerReclaimGate>,
     active_count: Arc<AtomicUsize>,
-    resident_pinned_bytes: Arc<AtomicU64>,
-    allocated_arena_bytes: Arc<AtomicU64>,
-    resident_tensor_bytes: Arc<AtomicU64>,
-    host_ram_in_use: Arc<AtomicBool>,
-}
-
-impl WorkerLoopState {
-    fn refresh_residency(&self, session: &AuthorSession) {
-        self.resident_pinned_bytes
-            .store(session.backend().resident_pinned_bytes(), Ordering::Release);
-        self.allocated_arena_bytes.store(
-            session.backend().allocated_arena_bytes() as u64,
-            Ordering::Release,
-        );
-        self.resident_tensor_bytes.store(
-            session.tensor_store().resident_tensor_bytes(),
-            Ordering::Release,
-        );
-        self.host_ram_in_use.store(
-            session.tensor_store().host_ram_tier_bytes() > 0
-                || !self.store.adapter_names().is_empty(),
-            Ordering::Release,
-        );
-    }
-
-    fn default_vision_fps(&self) -> f64 {
-        self.native_llm_slot.as_ref()
-            .map(|(_, mounted)| mounted.effective_video_sample_fps())
-            .unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS)
-    }
-
-    fn sync_loras(&mut self, session: &mut AuthorSession, loras: &Arc<LoraSet>) -> Result<()> {
-        let incoming_fp = compute_lora_set_digest(loras);
-        let is_empty = loras.is_empty() || incoming_fp == [0u8; 32];
-        if self.active_lora_fp == Some(incoming_fp) {
-            return Ok(());
-        }
-        if is_empty {
-            self.store.clear_adapters();
-            session.rebind_weights(Arc::clone(&self.store));
-            self.active_lora_fp = Some(incoming_fp);
-            return Ok(());
-        }
-        let effective: Arc<LoraSet> = if let Some((ref llm_slot, ref mounted)) = self.native_llm_slot
-        {
-            Arc::new(canonicalize_llm_lora_set(
-                &self.store,
-                llm_slot,
-                mounted,
-                loras,
-            )?)
-        } else {
-            Arc::clone(loras)
-        };
-        self.store
-            .set_adapter_stack(vec![(
-                WORKER_LORA_ADAPTER_NAME.to_owned(),
-                AdapterOverlay::from_lora_set(effective),
-            )])
-            .map_err(map_author_error)?;
-        session.rebind_weights(Arc::clone(&self.store));
-        self.active_lora_fp = Some(incoming_fp);
-        Ok(())
-    }
 }
 
 struct ActiveTask<'r> {
-    request_id: u64,
-    authority_scope: Option<String>,
     cancel: Arc<AtomicBool>,
-    cancel_token: CancelToken,
-    delta_tx: mpsc::Sender<TextDelta>,
+    lane: LaneState,
     reply_tx: mpsc::Sender<Result<LlmWorkerOutcome>>,
-    artifacts: Arc<Mutex<ArtifactStore>>,
-    resolved_slot_configs: BTreeMap<String, Value>,
-    prepared_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
-    output_meta: BTreeMap<String, Value>,
-    active_stream_item: usize,
     peak_vram_bytes: u64,
     llm_stats: LlmRuntimeStats,
     pinned_uploaded_start: u64,
@@ -866,11 +721,15 @@ struct ActiveTask<'r> {
 fn accumulate_llm_stats(dst: &mut LlmRuntimeStats, delta: LlmRuntimeStats) {
     dst.graph_recordings = dst.graph_recordings.saturating_add(delta.graph_recordings);
     dst.graph_reuses = dst.graph_reuses.saturating_add(delta.graph_reuses);
-    dst.in_place_kv_writes = dst.in_place_kv_writes.saturating_add(delta.in_place_kv_writes);
+    dst.in_place_kv_writes = dst
+        .in_place_kv_writes
+        .saturating_add(delta.in_place_kv_writes);
     dst.cow_kv_writes = dst.cow_kv_writes.saturating_add(delta.cow_kv_writes);
     dst.kv_grows = dst.kv_grows.saturating_add(delta.kv_grows);
     dst.prefix_cache_hits = dst.prefix_cache_hits.saturating_add(delta.prefix_cache_hits);
-    dst.prefix_cache_misses = dst.prefix_cache_misses.saturating_add(delta.prefix_cache_misses);
+    dst.prefix_cache_misses = dst
+        .prefix_cache_misses
+        .saturating_add(delta.prefix_cache_misses);
     dst.last_prefill_us = dst.last_prefill_us.saturating_add(delta.last_prefill_us);
     if dst.last_ttft_us == 0 && delta.last_ttft_us > 0 {
         dst.last_ttft_us = delta.last_ttft_us;
@@ -887,9 +746,12 @@ fn accumulate_llm_stats(dst: &mut LlmRuntimeStats, delta: LlmRuntimeStats) {
 
 fn handle_idle_cmd(
     cmd: WorkerCmd,
-    session: &mut AuthorSession,
     state: &mut WorkerLoopState,
-) -> Option<(LlmWorkerJob, mpsc::Sender<TextDelta>, mpsc::Sender<Result<LlmWorkerOutcome>>)> {
+) -> Option<(
+    LlmWorkerJob,
+    mpsc::Sender<TextDelta>,
+    mpsc::Sender<Result<LlmWorkerOutcome>>,
+)> {
     match cmd {
         WorkerCmd::Submit {
             job,
@@ -897,22 +759,17 @@ fn handle_idle_cmd(
             reply_tx,
         } => Some((job, delta_tx, reply_tx)),
         WorkerCmd::ForgetProject { project, reply_tx } => {
-            let dropped = session.forget_llm_prefix_scope(&project);
-            state.refresh_residency(session);
+            let dropped = state.core.forget_project(&project);
             let _ = reply_tx.send(dropped);
             None
         }
         WorkerCmd::ReleaseScratch { reply_tx } => {
-            session.drain_ephemeral_keep_pinned();
-            state.refresh_residency(session);
+            state.core.release_scratch();
             let _ = reply_tx.send(());
             None
         }
         WorkerCmd::Demote { reply_tx } => {
-            session.drain_ephemeral();
-            state.baked_cache.invalidate_source(state.store.source_id());
-            let _ = state.engine.reclaim_own_vmm_weights();
-            state.refresh_residency(session);
+            state.core.demote();
             let _ = reply_tx.send(());
             None
         }
@@ -920,42 +777,7 @@ fn handle_idle_cmd(
             target_bytes,
             reply_tx,
         } => {
-            let report = if target_bytes == 0 {
-                WorkerReclaimReport::default()
-            } else {
-                let pinned_before = session.backend().resident_pinned_bytes() as usize;
-                let arena_before = session.backend().allocated_arena_bytes();
-                let tensors_before = session.tensor_store().resident_tensor_bytes() as usize;
-                let vmm_before = state.engine.vmm_weight_vram_bytes() as usize;
-                if pinned_before > 0 || arena_before > 0 || tensors_before > 0 {
-                    session.drain_ephemeral();
-                }
-                let pinned_after = session.backend().resident_pinned_bytes() as usize;
-                let arena_after = session.backend().allocated_arena_bytes();
-                let tensors_after = session.tensor_store().resident_tensor_bytes() as usize;
-                let retired_pinned_bytes = pinned_before.saturating_sub(pinned_after);
-                let retired_arena_bytes = arena_before.saturating_sub(arena_after);
-                let retired_tensor_bytes = tensors_before.saturating_sub(tensors_after);
-                let backend_retired = retired_pinned_bytes
-                    .saturating_add(retired_arena_bytes)
-                    .saturating_add(retired_tensor_bytes);
-                let reclaimed_vmm_bytes = if vmm_before == 0 {
-                    0
-                } else if target_bytes == usize::MAX {
-                    state.engine.reclaim_own_vmm_weights()
-                } else {
-                    state
-                        .engine
-                        .reclaim_own_vmm_weights_up_to(target_bytes.saturating_sub(backend_retired))
-                };
-                state.refresh_residency(session);
-                WorkerReclaimReport {
-                    retired_pinned_bytes,
-                    retired_arena_bytes,
-                    retired_tensor_bytes,
-                    reclaimed_vmm_bytes,
-                }
-            };
+            let report = state.core.reclaim_idle_with_vmm(target_bytes);
             state.reclaim_gate.finish_reclaim();
             let _ = reply_tx.send(report);
             None
@@ -1020,18 +842,19 @@ fn admit_job<'r>(
         }
     });
     let start_vram = engine_ref.mem_info().map_or(0, |(used, _)| used);
-    Some(ActiveTask {
-        request_id: req_id,
-        authority_scope: job.authority_scope,
-        cancel: job.cancel,
-        cancel_token,
-        delta_tx,
-        reply_tx,
+    let lane = LaneState {
+        request_id: Some(req_id),
+        authority_scope: LaneState::normalize_authority_scope(job.authority_scope),
         artifacts,
-        resolved_slot_configs: job.resolved_slot_configs,
-        prepared_resources: job.prepared_resources,
-        output_meta: BTreeMap::new(),
-        active_stream_item: 0,
+        text_delta_tx: Some(delta_tx),
+        slot_config_overrides: job.resolved_slot_configs,
+        host_resource_overrides: job.prepared_resources,
+        ..LaneState::new(cancel_token)
+    };
+    Some(ActiveTask {
+        cancel: job.cancel,
+        lane,
+        reply_tx,
         peak_vram_bytes: start_vram,
         llm_stats: LlmRuntimeStats::default(),
         pinned_uploaded_start: p_up,
@@ -1059,11 +882,7 @@ fn drain_pending_reclaim_before_work(
     }
 }
 
-fn run_worker_loop(
-    session: &mut AuthorSession,
-    mut state: WorkerLoopState,
-    cmd_rx: mpsc::Receiver<WorkerCmd>,
-) {
+fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>) {
     let waker = Waker::from(Arc::new(NoopWake));
     let mut deferred_submits: VecDeque<(
         LlmWorkerJob,
@@ -1079,7 +898,7 @@ fn run_worker_loop(
                 shutdown_requested = true;
                 break;
             }
-            if let Some(sub) = handle_idle_cmd(cmd, session, &mut state) {
+            if let Some(sub) = handle_idle_cmd(cmd, &mut state) {
                 deferred_submits.push_back(sub);
             }
         }
@@ -1103,7 +922,7 @@ fn run_worker_loop(
                 Ok(WorkerCmd::Shutdown) | Err(_) => break,
                 Ok(cmd) => {
                     let is_reclaim = matches!(cmd, WorkerCmd::TryReclaimIdle { .. });
-                    match handle_idle_cmd(cmd, session, &mut state) {
+                    match handle_idle_cmd(cmd, &mut state) {
                         Some(sub) => {
                             if pending_reclaim && !is_reclaim {
                                 drain_pending_reclaim_before_work(
@@ -1122,10 +941,12 @@ fn run_worker_loop(
 
         // Synchronize the initial job's LoRA stack before entering the cooperative pool.
         let batch_lora_fp = compute_lora_set_digest(&first_submit.0.loras);
-        if let Err(err) = state.sync_loras(session, &first_submit.0.loras) {
+        if let Err(err) = state
+            .core
+            .sync_loras(&first_submit.0.loras, WORKER_LORA_ADAPTER_NAME)
+        {
             let (_, delta_tx, reply_tx) = first_submit;
             drop(delta_tx);
-            state.refresh_residency(session);
             if deferred_cmds.is_empty() && deferred_submits.is_empty() {
                 state.reclaim_gate.enter_idle();
             }
@@ -1133,10 +954,9 @@ fn run_worker_loop(
             continue;
         }
 
-        let dispatch_token = Arc::new(session.dispatch_token());
         let mut active_had_error = false;
-        let engine_ref = Arc::clone(&state.engine);
-        let default_vision_fps = state.default_vision_fps();
+        let engine_ref = Arc::clone(state.core.engine());
+        let default_vision_fps = state.core.default_vision_fps();
         let active_counter = Arc::clone(&state.active_count);
         let gate_ref = Arc::clone(&state.reclaim_gate);
         let mut final_reply: Option<(
@@ -1145,20 +965,9 @@ fn run_worker_loop(
         )> = None;
 
         {
-            let mut host = SessionRequestHost::new(session)
-                .with_default_slot(state.default_slot.clone());
-            for (k, v) in &state.slot_configs {
-                host = host.with_slot_config_json(k, v.clone());
-            }
-            for (k, res) in &state.session_resources {
-                host = host.with_host_resource_any(k.clone(), Arc::clone(res));
-            }
-            for (k, t) in &state.tokenizers {
-                host = host.with_tokenizer(k, t.clone());
-            }
-            for r in &state.declared_roles {
-                host = host.with_declared_role(r);
-            }
+            let mut sess_guard = state.core.session.lock().unwrap_or_else(|e| e.into_inner());
+            let dispatch_token = Arc::new(sess_guard.dispatch_token());
+            let mut host = state.core.build_base_request_host(&mut sess_guard);
 
             with_request_pool(&mut host, |pool| {
                 let mut active: VecDeque<ActiveTask<'_>> = VecDeque::new();
@@ -1220,9 +1029,9 @@ fn run_worker_loop(
                     if task.cancel.load(Ordering::Acquire) {
                         let reply_tx = task.reply_tx;
                         drop(task.fut);
-                        drop(task.delta_tx);
+                        task.lane.text_delta_tx = None;
                         pool.with_host_mut(|h| h.reclaim_dropped_handles());
-                        drop(task.artifacts);
+                        drop(task.lane);
                         active_counter.store(active.len(), Ordering::Release);
                         if active.is_empty() {
                             final_reply = Some((reply_tx, Err(ModelError::Cancelled)));
@@ -1232,67 +1041,34 @@ fn run_worker_loop(
                         continue;
                     }
 
-                    // Activate this lane's per-request hooks, typed prepared resources, & slot configs.
-                    let mut saved_cfgs: Vec<(String, Option<Value>)> =
-                        Vec::with_capacity(task.resolved_slot_configs.len());
-                    let mut saved_resources: Vec<(String, Option<Arc<dyn Any + Send + Sync>>)> =
-                        Vec::with_capacity(task.prepared_resources.len());
-                    pool.with_host_mut(|h| {
-                        h.swap_lane_artifacts(&mut task.artifacts);
-                        h.set_lane_request_id(Some(task.request_id));
-                        h.set_lane_cancel_token(task.cancel_token.clone());
-                        h.set_lane_authority_scope(task.authority_scope.clone());
-                        h.set_active_stream_item(task.active_stream_item);
-                        let _ = h.swap_lane_text_delta_tx(Some(task.delta_tx.clone()));
-                        let prev_meta =
-                            h.swap_lane_output_meta(std::mem::take(&mut task.output_meta));
-                        let _ = prev_meta;
-                        let _ = h.take_lane_llm_stats();
-                        for (k, v) in &task.resolved_slot_configs {
-                            let prev = h.swap_lane_slot_config(k, Some(v.clone()));
-                            saved_cfgs.push((k.clone(), prev));
-                        }
-                        for (k, v) in &task.prepared_resources {
-                            let prev = h.swap_lane_host_resource(k, Some(Arc::clone(v)));
-                            saved_resources.push((k.clone(), prev));
-                        }
-                    });
-
-                    let mut cx = Context::from_waker(&waker);
-                    let poll_res = strassen::exec::with_request_cancellation(
-                        Arc::clone(&task.cancel),
-                        || task.fut.as_mut().poll(&mut cx),
-                    );
+                    // Activate this lane in O(1) via a single swap (zero per-token clones);
+                    // RAII guard unconditionally swaps the idle lane back even on unwind.
+                    let poll_res = {
+                        let _lane_guard = LaneSwapGuard::activate(pool, &mut task.lane);
+                        let mut cx = Context::from_waker(&waker);
+                        strassen::exec::with_request_cancellation(
+                            Arc::clone(&task.cancel),
+                            || task.fut.as_mut().poll(&mut cx),
+                        )
+                    };
 
                     if let Some((used, _)) = engine_ref.mem_info() {
                         task.peak_vram_bytes = task.peak_vram_bytes.max(used);
                     }
 
-                    // Restore per-lane hooks & accumulate stats.
-                    let step_stats = pool.with_host_mut(|h| {
-                        for (k, prev) in saved_resources.into_iter().rev() {
-                            let _ = h.swap_lane_host_resource(&k, prev);
-                        }
-                        for (k, prev) in saved_cfgs.into_iter().rev() {
-                            let _ = h.swap_lane_slot_config(&k, prev);
-                        }
-                        let _ = h.swap_lane_text_delta_tx(None);
-                        task.output_meta = h.swap_lane_output_meta(BTreeMap::new());
-                        task.active_stream_item = h.active_stream_item();
-                        h.set_lane_request_id(None);
-                        h.swap_lane_artifacts(&mut task.artifacts);
-                        h.take_lane_llm_stats()
-                    });
-                    accumulate_llm_stats(&mut task.llm_stats, step_stats);
+                    accumulate_llm_stats(
+                        &mut task.llm_stats,
+                        std::mem::take(&mut task.lane.llm_stats),
+                    );
 
                     match poll_res {
                         Poll::Pending => {
                             if task.cancel.load(Ordering::Acquire) {
                                 let reply_tx = task.reply_tx;
                                 drop(task.fut);
-                                drop(task.delta_tx);
+                                task.lane.text_delta_tx = None;
                                 pool.with_host_mut(|h| h.reclaim_dropped_handles());
-                                drop(task.artifacts);
+                                drop(task.lane);
                                 active_counter.store(active.len(), Ordering::Release);
                                 if active.is_empty() {
                                     final_reply = Some((reply_tx, Err(ModelError::Cancelled)));
@@ -1306,7 +1082,7 @@ fn run_worker_loop(
                         }
                         Poll::Ready(res) => {
                             let reply_tx = task.reply_tx;
-                            let output_meta = std::mem::take(&mut task.output_meta);
+                            let output_meta = std::mem::take(&mut task.lane.output_meta);
                             let llm_stats = task.llm_stats;
                             let peak_vram_bytes = task.peak_vram_bytes;
                             let p_up = task.pinned_uploaded_start;
@@ -1316,13 +1092,13 @@ fn run_worker_loop(
                             // Drop task future & delta sender FIRST so KV tensors return to the
                             // drop queue immediately AND the caller's `delta_rx` exits cleanly.
                             drop(task.fut);
-                            drop(task.delta_tx);
+                            task.lane.text_delta_tx = None;
                             let (p_up_end, p_ev_end, resident_end, g_cap_end, g_rep_end) =
                                 pool.with_host_mut(|h| {
                                     h.reclaim_dropped_handles();
                                     h.backend_residency_counters()
                                 });
-                            drop(task.artifacts);
+                            drop(task.lane);
                             let mapped = match res {
                                 Ok(raw_output) => Ok(LlmWorkerOutcome {
                                     raw_output,
@@ -1351,14 +1127,15 @@ fn run_worker_loop(
                 }
             });
             drop(host);
+
+            if active_had_error {
+                sess_guard.drain_ephemeral_keep_pinned();
+            } else {
+                sess_guard.settle_request_keep_warm();
+            }
+            state.core.sync_residency_locked(&sess_guard);
         }
 
-        if active_had_error {
-            session.drain_ephemeral_keep_pinned();
-        } else {
-            session.settle_request_keep_warm();
-        }
-        state.refresh_residency(session);
         state.active_count.store(0, Ordering::Release);
         if deferred_cmds.is_empty() && deferred_submits.is_empty() {
             state.reclaim_gate.enter_idle();
@@ -1368,21 +1145,22 @@ fn run_worker_loop(
         }
     }
 
-    session.drain_ephemeral();
-    state.baked_cache.invalidate_source(state.store.source_id());
-    let _ = state.engine.reclaim_own_vmm_weights();
-    state.refresh_residency(session);
+    state.core.demote();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use cozy_plugin_spec::ModelInputs;
+    use serde::{Deserialize, Serialize};
     use strassen::SmArch;
     use strassen::prelude::{HostTensor, Request, entrypoint};
 
     #[derive(ModelInputs)]
-    #[cozy(entrypoint = "coop_step", summary = "Synthetic multi-step cooperative worker test")]
+    #[cozy(
+        entrypoint = "coop_step",
+        summary = "Synthetic multi-step cooperative worker test"
+    )]
     struct CoopInputs {
         tag: String,
         #[cozy(default = 8, range(1..=128))]
@@ -1413,6 +1191,331 @@ mod tests {
             YieldOnce(false).await;
         }
         Ok(serde_json::json!({ "text": format!("{tag}:{steps}") }))
+    }
+
+    #[derive(Debug, Clone, Deserialize, Serialize)]
+    struct LaneCfg {
+        label: String,
+    }
+
+    #[derive(Debug)]
+    struct LaneSecret(String);
+
+    #[derive(ModelInputs)]
+    #[cozy(
+        entrypoint = "lane_iso",
+        summary = "Verifies O(1) LaneState isolation across concurrently interleaved tasks"
+    )]
+    struct LaneIsoInputs {
+        expected_label: String,
+        expected_width: u32,
+        expected_stream_item: u32,
+        #[cozy(default = 6, range(1..=64))]
+        steps: u32,
+    }
+
+    #[entrypoint(package = "_/test-lane-iso")]
+    async fn lane_iso(req: &mut Request<'_>, args: LaneIsoInputs) -> AuthorResult<Value> {
+        let LaneIsoInputsFields {
+            expected_label,
+            expected_width,
+            expected_stream_item,
+            steps,
+        } = args.into_fields();
+        req.set_stream_item(expected_stream_item as usize);
+        req.set_output_meta("owner", serde_json::json!(expected_label));
+        for step in 0..steps {
+            req.check_cancelled()?;
+            // 1. Per-lane slot config override MUST shadow session-shared config without leaking.
+            let cfg: LaneCfg = req.config("override_slot")?;
+            assert_eq!(cfg.label, expected_label, "slot_config_overrides leaked");
+            // 2. Session-shared slot config remains visible underneath lane overrides.
+            let shared: LaneCfg = req.config("shared_slot")?;
+            assert_eq!(shared.label, "shared_base");
+            // 3. Per-lane host resource override MUST remain isolated per lane.
+            let secret = req
+                .host_resource::<LaneSecret>("lane_secret")
+                .expect("lane host_resource override must be visible");
+            assert_eq!(secret.0, expected_label, "host_resource_overrides leaked");
+            // 4. Per-lane ArtifactStore isolates identically-named staged image `"img0"`.
+            let img = req.staged_image("img0")?;
+            assert_eq!(
+                img.width(),
+                expected_width,
+                "staged artifact leaked across lanes"
+            );
+            req.set_output_meta("step", serde_json::json!(step + 1));
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            YieldOnce(false).await;
+        }
+        Ok(serde_json::json!({
+            "label": expected_label,
+            "width": expected_width,
+            "stream_item": expected_stream_item,
+        }))
+    }
+
+    #[test]
+    fn worker_llm_host_isolates_concurrent_lane_states_across_interleaved_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_a_path = dir.path().join("a.png");
+        let img_b_path = dir.path().join("b.png");
+        std::fs::write(
+            &img_a_path,
+            strassen_media::image::encode_png_rgb(&vec![10u8; 4 * 4 * 3], 4, 4).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &img_b_path,
+            strassen_media::image::encode_png_rgb(&vec![200u8; 6 * 4 * 3], 6, 4).unwrap(),
+        )
+        .unwrap();
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut base_cfgs = BTreeMap::new();
+        base_cfgs.insert(
+            "shared_slot".to_owned(),
+            serde_json::json!({ "label": "shared_base" }),
+        );
+        base_cfgs.insert(
+            "override_slot".to_owned(),
+            serde_json::json!({ "label": "session_default" }),
+        );
+        let host = Arc::new(
+            WorkerLlmHost::open_mounted(
+                engine,
+                None,
+                store,
+                "model",
+                base_cfgs,
+                BTreeMap::new(),
+                None,
+            )
+            .expect("open CPU WorkerLlmHost"),
+        );
+
+        let mut reg = OperationRegistry::new();
+        reg.register(&LANE_ISO_REGISTRATION).unwrap();
+        let reg = Arc::new(reg);
+
+        let make_iso_job =
+            |req_id: u64, label: &str, width: u32, item: u32, img_path: std::path::PathBuf| {
+                let mut slot_cfgs = BTreeMap::new();
+                slot_cfgs.insert(
+                    "override_slot".to_owned(),
+                    serde_json::json!({ "label": label }),
+                );
+                let mut res: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();
+                res.insert(
+                    "lane_secret".to_owned(),
+                    Arc::new(LaneSecret(label.to_owned())),
+                );
+                LlmWorkerJob {
+                    request_id: req_id,
+                    package: "_/test-lane-iso".into(),
+                    entrypoint: "lane_iso".into(),
+                    expected_schema_hash: Some(LANE_ISO_REGISTRATION.schema_hash()),
+                    payload: serde_json::json!({
+                        "expected_label": label,
+                        "expected_width": width,
+                        "expected_stream_item": item,
+                        "steps": 12,
+                    }),
+                    decoded_input: None,
+                    registry: Arc::clone(&reg),
+                    authority_scope: Some(format!("scope-{label}")),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    loras: LoraSet::empty_arc(),
+                    staged_media: vec![StagedMediaRegistration {
+                        artifact_id: "img0".into(),
+                        path: img_path,
+                        media_type: "image/png".into(),
+                    }],
+                    staged_media_digests: BTreeMap::new(),
+                    staged_image_max_edge: None,
+                    staged_videos: Vec::new(),
+                    resolved_slot_configs: slot_cfgs,
+                    prepared_resources: res,
+                }
+            };
+
+        let h_a = Arc::clone(&host);
+        let job_a = make_iso_job(10, "lane-A", 4, 1, img_a_path);
+        let th_a = std::thread::spawn(move || h_a.submit_and_stream(job_a, |_| {}));
+
+        let h_b = Arc::clone(&host);
+        let job_b = make_iso_job(20, "lane-B", 6, 2, img_b_path);
+        let th_b = std::thread::spawn(move || h_b.submit_and_stream(job_b, |_| {}));
+
+        let out_a = th_a.join().unwrap().expect("lane A must succeed");
+        let out_b = th_b.join().unwrap().expect("lane B must succeed");
+        assert_eq!(out_a.raw_output["label"], "lane-A");
+        assert_eq!(out_a.output_meta["owner"], "lane-A");
+        assert_eq!(out_a.output_meta["step"], 12);
+        assert_eq!(out_b.raw_output["label"], "lane-B");
+        assert_eq!(out_b.output_meta["owner"], "lane-B");
+        assert_eq!(out_b.output_meta["step"], 12);
+    }
+
+    #[test]
+    fn worker_llm_host_isolates_text_deltas_stream_items_and_authority_scoped_prefix_cache() {
+        use strassen::prelude::{
+            Attn, Cache, Causal, GenerateOptions, Kv, Lm, LmOut, Ops, Pos, Stream, Tokens, Toks,
+        };
+
+        fn tiny_stream_lm<'g>(
+            o: &Ops<'g>,
+            t: &Toks<'g>,
+            p: &Pos<'g>,
+            kv: &mut Kv<'g>,
+        ) -> AuthorResult<LmOut<'g>> {
+            let emb = t.embed(o, "token_embd", 1.0)?;
+            let seq_len = o.shape(emb)?[0];
+            let x = o.reshape(emb, [1, seq_len, 4])?;
+            let q = o.reshape(x, [1, seq_len, 1, 4])?;
+            let k = o.reshape(x, [1, seq_len, 1, 4])?;
+            let v = o.reshape(x, [1, seq_len, 1, 4])?;
+            let mut attn = Attn::new(1, 1, 4);
+            attn.causal = Causal::BottomRight;
+            let y = kv.attend(o, 0, Cache::Full, q, Some((k, v)), &attn)?;
+            let y_flat = o.reshape(y, [1, seq_len, 4])?;
+            let logits = if p.needs_logits() {
+                let selected = o.gather_rows(y_flat, p.outputs(), 1)?;
+                Some(o.linear("output", selected, 8)?)
+            } else {
+                None
+            };
+            Ok(LmOut {
+                logits,
+                hidden: None,
+            })
+        }
+
+        const STREAM_LM: Lm = Lm {
+            forward: tiny_stream_lm,
+            media: None,
+            draft: None,
+            chat_dialect: None,
+        };
+
+        #[derive(ModelInputs)]
+        #[cozy(
+            entrypoint = "stream_gen",
+            summary = "Streams tokens on a reusable session under a specific stream_item"
+        )]
+        struct StreamGenInputs {
+            stream_item: u32,
+            #[cozy(default = 3, range(1..=16))]
+            max_tokens: u32,
+        }
+
+        #[entrypoint(package = "_/test-stream-iso")]
+        async fn stream_gen(req: &mut Request<'_>, args: StreamGenInputs) -> AuthorResult<Value> {
+            let StreamGenInputsFields {
+                stream_item,
+                max_tokens,
+            } = args.into_fields();
+            req.set_stream_item(stream_item as usize);
+            let mut s = req.session("model").reusable();
+            let prompt = Tokens::from_ids(&[0, 1, 2, 3]);
+            let opts = GenerateOptions {
+                max_tokens,
+                stream: Stream::Parts,
+                ..Default::default()
+            };
+            let generated = req.generate(&mut s, &prompt, &STREAM_LM, &opts).await?;
+            Ok(serde_json::json!({
+                "text": generated.text,
+                "cached": generated.usage.cached,
+                "generated": generated.usage.generated,
+            }))
+        }
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_f32("model", "token_embd.weight", [8, 4], &[0.25_f32; 32])
+            .unwrap();
+        store
+            .insert_f32("model", "output.weight", [8, 4], &[0.5_f32; 32])
+            .unwrap();
+        let mut cfgs = BTreeMap::new();
+        cfgs.insert("model".to_owned(), serde_json::json!({}));
+        let mut toks = BTreeMap::new();
+        toks.insert(
+            "model".to_owned(),
+            Tokenizer::from_whitespace_vocab(&["a", "b", "c", "d", "e", "f", "g", "h"]),
+        );
+        let host = Arc::new(
+            WorkerLlmHost::open_mounted(engine, None, store, "model", cfgs, toks, None)
+                .expect("open streaming WorkerLlmHost"),
+        );
+
+        let mut reg = OperationRegistry::new();
+        reg.register(&STREAM_GEN_REGISTRATION).unwrap();
+        let reg = Arc::new(reg);
+
+        let make_stream_job = |req_id: u64, scope: &str, item: u32| LlmWorkerJob {
+            request_id: req_id,
+            package: "_/test-stream-iso".into(),
+            entrypoint: "stream_gen".into(),
+            expected_schema_hash: Some(STREAM_GEN_REGISTRATION.schema_hash()),
+            payload: serde_json::json!({ "stream_item": item, "max_tokens": 3 }),
+            decoded_input: None,
+            registry: Arc::clone(&reg),
+            authority_scope: Some(scope.to_owned()),
+            cancel: Arc::new(AtomicBool::new(false)),
+            loras: LoraSet::empty_arc(),
+            staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
+            staged_image_max_edge: None,
+            staged_videos: Vec::new(),
+            resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::new(),
+        };
+
+        // Run A (proj-A, item=1) and B (proj-B, item=2) concurrently on ONE WorkerLlmHost.
+        let h_a = Arc::clone(&host);
+        let job_a = make_stream_job(1, "proj-A", 1);
+        let th_a = std::thread::spawn(move || {
+            let mut items = Vec::new();
+            let out = h_a.submit_and_stream(job_a, |d| items.push(d.item));
+            (out, items)
+        });
+        let h_b = Arc::clone(&host);
+        let job_b = make_stream_job(2, "proj-B", 2);
+        let th_b = std::thread::spawn(move || {
+            let mut items = Vec::new();
+            let out = h_b.submit_and_stream(job_b, |d| items.push(d.item));
+            (out, items)
+        });
+
+        let (res_a, items_a) = th_a.join().unwrap();
+        let (res_b, items_b) = th_b.join().unwrap();
+        let out_a = res_a.expect("stream A succeeds");
+        let out_b = res_b.expect("stream B succeeds");
+        assert!(!items_a.is_empty() && items_a.iter().all(|&i| i == 1));
+        assert!(!items_b.is_empty() && items_b.iter().all(|&i| i == 2));
+        assert_eq!(out_a.llm_stats.last_decode_steps, 2);
+        assert_eq!(out_b.llm_stats.last_decode_steps, 2);
+
+        // Forgetting proj-A evicts ONLY proj-A's prefix cache; proj-B still hits!
+        assert!(host.forget_project("proj-A") > 0);
+        let follow_a = host
+            .submit_and_stream(make_stream_job(3, "proj-A", 1), |_| {})
+            .unwrap();
+        let follow_b = host
+            .submit_and_stream(make_stream_job(4, "proj-B", 2), |_| {})
+            .unwrap();
+        assert_eq!(
+            follow_a.raw_output["cached"], 0,
+            "proj-A prefix must miss after forget_project(\"proj-A\")"
+        );
+        assert!(
+            follow_b.raw_output["cached"].as_u64().unwrap_or(0) > 0,
+            "proj-B prefix must remain isolated and hit after forgetting proj-A"
+        );
     }
 
     #[test]
@@ -1458,7 +1561,6 @@ mod tests {
             prepared_resources: BTreeMap::new(),
         };
 
-        // Launch A (long, will be cancelled mid-flight) and B (survivor) simultaneously!
         let h_a = Arc::clone(&host);
         let job_a = make_job(1, "A", 40, Arc::clone(&cancel_a));
         let th_a = std::thread::spawn(move || h_a.submit_and_stream(job_a, |_| {}));
@@ -1467,7 +1569,6 @@ mod tests {
         let job_b = make_job(2, "B", 12, Arc::clone(&cancel_b));
         let th_b = std::thread::spawn(move || h_b.submit_and_stream(job_b, |_| {}));
 
-        // Wait briefly until both tasks are concurrently active on the single worker thread.
         let mut saw_both_active = false;
         for _ in 0..80 {
             if host.active_requests() >= 2 {
@@ -1481,7 +1582,6 @@ mod tests {
             "expected both concurrent tasks interleaved on ONE WorkerLlmHost"
         );
 
-        // Cancel Task A mid-flight while Task B continues undisturbed.
         cancel_a.store(true, Ordering::Release);
 
         let res_a = th_a.join().unwrap();
@@ -1492,9 +1592,11 @@ mod tests {
         let out_b = th_b.join().unwrap().expect("survivor task B must succeed");
         assert_eq!(out_b.raw_output["text"], "B:12");
 
-        // Serve Task C immediately after cancel + survivor completion (zero orphans).
         let out_c = host
-            .submit_and_stream(make_job(3, "C", 4, Arc::new(AtomicBool::new(false))), |_| {})
+            .submit_and_stream(
+                make_job(3, "C", 4, Arc::new(AtomicBool::new(false))),
+                |_| {},
+            )
             .expect("3rd task C must succeed cleanly");
         assert_eq!(out_c.raw_output["text"], "C:4");
         assert_eq!(host.active_requests(), 0);
@@ -1577,7 +1679,6 @@ mod tests {
             prepared_resources: BTreeMap::new(),
         };
 
-        // 1. Execute one linear forward so the worker pins `proj.weight` (256 B).
         let out = host
             .submit_and_stream(linear_job(1, 1, Arc::new(AtomicBool::new(false))), |_| {})
             .expect("reclaim_linear should succeed");
@@ -1586,29 +1687,23 @@ mod tests {
         assert_eq!(host.resident_pinned_bytes(), expected_pinned_bytes as u64);
         assert!(host.has_mapped_gpu_weights());
 
-        // 2. Idle reclaim completes deterministically (zero sleep / zero timeout) and reports
-        //    the exact freed bytes.
         let rep = host.try_reclaim_idle(usize::MAX);
         assert_eq!(rep.retired_pinned_bytes, expected_pinned_bytes);
         assert!(rep.total_released_bytes() >= expected_pinned_bytes);
         assert_eq!(host.resident_pinned_bytes(), 0);
         assert!(!host.has_mapped_gpu_weights());
 
-        // 3. Repeat reclaim on an already-empty worker reports 0 immediately.
         assert_eq!(
             host.try_reclaim_idle(usize::MAX),
             WorkerReclaimReport::default()
         );
 
-        // 4. Re-pin weights, verify target_bytes == 0 is a no-op.
         host.submit_and_stream(linear_job(2, 1, Arc::new(AtomicBool::new(false))), |_| {})
             .expect("second reclaim_linear should succeed");
         assert_eq!(host.resident_pinned_bytes(), expected_pinned_bytes as u64);
         assert_eq!(host.try_reclaim_idle(0), WorkerReclaimReport::default());
         assert_eq!(host.resident_pinned_bytes(), expected_pinned_bytes as u64);
 
-        // 5. While an active task is executing, reclaim skips immediately (returns 0 without
-        //    blocking or evicting pinned weights), then succeeds immediately after cancellation.
         let cancel_busy = Arc::new(AtomicBool::new(false));
         let busy_job = LlmWorkerJob {
             request_id: 3,
@@ -1650,7 +1745,6 @@ mod tests {
         assert_eq!(after_cancel.retired_pinned_bytes, expected_pinned_bytes);
         assert_eq!(host.resident_pinned_bytes(), 0);
 
-        // 6. Self-thread and disconnected-worker guards never deadlock.
         let self_gate = WorkerReclaimGate::new();
         let (tx, _rx) = mpsc::channel();
         self_gate.bind_worker_thread();

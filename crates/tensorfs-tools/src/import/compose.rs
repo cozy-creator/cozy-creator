@@ -5,7 +5,8 @@
 //! - [`compose`] (`cozy model upload <source> --base`, a converted source): a base header whose
 //!   components are replaced, or added, by other headers' components. Every entry it keeps is the
 //!   base's verbatim (class, config, assets, tensors, the same chunk objects); a replaced component
-//!   takes the supplier's tensors under the base's class, config and assets.
+//!   takes the supplier's tensors under the base's class, config and assets. If those would say another
+//!   form of its values ([`Component::gguf_values`]), its config says the right one.
 //! - [`inherit`] (`cozy model upload <org/name@…> --base`, a Hub checkpoint): a checkpoint made
 //!   complete from its base: whole components it lacks, and the files of components both have.
 //!   Its own data always wins.
@@ -15,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::format::{invalid, Body, Component, Header, Metadata, ObjectRef, Result, Value};
+use crate::format::{invalid, Body, Component, Header, Metadata, ObjectRef, Result, Value, GGUF_VALUES};
 use crate::family::{self, Record};
 
 /// `component` of `header` becomes the composition's `name`.
@@ -52,6 +53,10 @@ fn assemble(sources: &[&Header], taken: Vec<Taken<'_>>) -> (Vec<ObjectRef>, Vec<
         .into_iter()
         .map(|Taken { declared, source, from }| {
             let mut component = Component { tensors: from.tensors.clone(), ..declared };
+            // The rest may be another file's: which form these values have is the tensors' own.
+            if component.gguf_values() != from.gguf_values() {
+                component.config.insert(GGUF_VALUES.into(), from.gguf_values().into());
+            }
             // An empty range touches no chunk; it keeps any index.
             let moved = |chunk: u64| index[source].get(&chunk).copied().unwrap_or_default();
             for tensor in &mut component.tensors {

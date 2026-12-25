@@ -3245,7 +3245,7 @@ fn read_exact_at_via_pageable_bounce_mut(
 }
 
 #[cfg(all(feature = "cuda", any(unix, windows)))]
-fn read_exact_at_uninit_via_pageable_bounce(
+pub(crate) fn read_exact_at_uninit_via_pageable_bounce(
     file: &std::fs::File,
     mut offset: u64,
     mut dst: crate::cuda_ffi::UninitByteSlice<'_>,
@@ -3273,7 +3273,7 @@ fn read_exact_at_uninit_via_pageable_bounce(
 }
 
 #[cfg(all(feature = "cuda", not(any(unix, windows))))]
-fn read_exact_at_uninit_via_pageable_bounce(
+pub(crate) fn read_exact_at_uninit_via_pageable_bounce(
     file: &std::fs::File,
     offset: u64,
     dst: crate::cuda_ffi::UninitByteSlice<'_>,

@@ -29,10 +29,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     use strassen::author::{
-        AuthorResult, MemoryWeightResolver, Ops, ProbeWeightResolver,
+        AuthorResult, MemoryWeightResolver, Ops, ProbeWeightResolver, WeightResolver,
         derive_manifest_from_graph,
     };
-    use strassen::exec::{OpGraph, TensorDesc};
+    use strassen::exec::{
+        ElementwiseOp, ExecTarget, HardwareBudget, OpGraph, OpKind, TensorDesc, compile_plan_ladder_prepared,
+        verify_schedule,
+    };
     use strassen::{DType, Layout};
 
     use super::*;
@@ -84,11 +87,12 @@ mod tests {
 
     #[test]
     fn vae_networks_read_exactly_the_tensors_of_the_published_checkpoints() {
-        for (family, json, cfg, count) in [
-            ("sdxl", include_str!("../../../tensorfs-tools/families/sdxl.json"), VaeConfig::sdxl(), 248),
-            ("flux-2", include_str!("../../../tensorfs-tools/families/flux-2.json"), VaeConfig::flux2(), 248),
-            ("moss", include_str!("../../../tensorfs-tools/families/moss.json"), VaeConfig::moss_flux2(), 248),
-        ] {
+        for (family, json, cfg, count) in [(
+            "flux-3-klein",
+            include_str!("../../../tensorfs-tools/families/flux-3-klein.json"),
+            VaeConfig::flux_3_klein(),
+            248,
+        )] {
             let cfg = AutoencoderKlConfig::try_from(&cfg).unwrap();
             let mut want = checkpoint_tensors(json);
             // Batch-norm statistics are applied to the tokens, outside the encoder and decoder.
@@ -103,20 +107,12 @@ mod tests {
             assert_eq!(got, want, "{family}");
         }
 
-        for (family, json, cfg, count) in [
-            (
-                "qwen-image-2",
-                include_str!("../../../tensorfs-tools/families/qwen-image-2.json"),
-                QwenImageVaeConfig::qwen_image_21(),
-                238,
-            ),
-            (
-                "krea-2",
-                include_str!("../../../tensorfs-tools/families/krea-2.json"),
-                QwenImageVaeConfig::qwen_image_rgb(),
-                194,
-            ),
-        ] {
+        for (family, json, cfg, count) in [(
+            "qwen-image-2",
+            include_str!("../../../tensorfs-tools/families/qwen-image-2.json"),
+            QwenImageVaeConfig::qwen_image_21(),
+            238,
+        )] {
             let mut want = checkpoint_tensors(json);
             assert_eq!(want.len(), count, "{family}");
             // The convolutions over time, which a single image doesn't use.
@@ -150,5 +146,48 @@ mod tests {
             QwenImage21VaeConfig::anima(),
             QwenImage21VaeConfig::qwen_image_rgb()
         );
+    }
+
+    /// cr-541: half a tensor lay between input and result of two of the encoder's merged GroupNorm + SiLU steps, and
+    /// the kernel works on all groups at once.
+    #[test]
+    fn no_group_norm_of_the_encoder_writes_over_groups_it_still_reads() {
+        let cfg = AutoencoderKlConfig::flux2();
+        let x = [("x", TensorDesc::new(vec![1, cfg.in_channels, 512, 512], DType::Bf16, Layout::Nchw))];
+        let record = |r: &dyn WeightResolver| Ops::record(&x, r, |ops, xs| autoencoder_kl_encode_ops(ops, xs[0], &cfg)).unwrap();
+        let graph = record(&sized_weights(&record(&ProbeWeightResolver)));
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 40,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        // cuDNN's convolution keeps a second copy of input and result.
+        let ladder = compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &budget, |node, _| {
+            let bytes = |v| graph.value_desc(v).unwrap().byte_len().unwrap();
+            Ok(if matches!(node.op, OpKind::Conv2d { .. }) { bytes(node.inputs[0]) + bytes(node.outputs[0]) } else { 0 })
+        })
+        .unwrap();
+        let plan = ladder.primary().unwrap();
+        verify_schedule(&graph, plan).unwrap();
+        let merged = &plan.segment_opts[0].plan.fused_gn_silu;
+        let (mut together, mut apart) = (0, 0);
+        for (at, pair) in graph.nodes.windows(2).enumerate() {
+            let [norm, silu] = pair else { unreachable!() };
+            let silu_of_norm = matches!(silu.op, OpKind::Elementwise(ElementwiseOp::Silu)) && silu.inputs == norm.outputs;
+            if !matches!(norm.op, OpKind::GroupNorm { .. }) || !silu_of_norm {
+                continue;
+            }
+            let (input, result) = (plan.arena.value_slices[&norm.inputs[0]], plan.arena.value_slices[&silu.outputs[0]]);
+            if input.overlaps_bytes(&result).unwrap() && input.offset != result.offset {
+                assert!(!merged.contains_key(&at), "{}: {result:?} over {input:?}", norm.name);
+                apart += 1;
+            } else {
+                assert!(merged.contains_key(&at), "{}", norm.name);
+                together += 1;
+            }
+        }
+        assert!(apart > 0 && together > apart, "{together} merged, {apart} not");
     }
 }

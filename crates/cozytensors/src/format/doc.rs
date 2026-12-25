@@ -287,6 +287,23 @@ impl Component {
         T::deserialize(ConfigDeserializer(&self.config))
             .map_err(|e| Error::Invalid(format!("component {:?}: config: {e}", self.name)))
     }
+
+    /// Whether the tensors hold the values llama.cpp's converter wrote, whatever their names. For Qwen3.5 and later
+    /// those aren't Hugging Face's: norms are `1 + w`, the delta net's value heads go round the key heads, and the decay
+    /// is `-exp(A_log)`. The config says so (`cozytensors/2`, or a GGUF's own metadata), else the record an import keeps.
+    pub fn gguf_values(&self) -> bool {
+        self.config.get(GGUF_VALUES).and_then(serde_json::Value::as_bool).unwrap_or_else(|| {
+            self.config.contains_key("general.architecture") || self.assets.keys().any(|name| is_gguf_record(name))
+        })
+    }
+}
+
+/// The config's key for [`Component::gguf_values`].
+pub const GGUF_VALUES: &str = "cozy_gguf_canonical";
+
+/// Whether an asset is the record of the GGUF its component was imported from: its metadata and tensor table.
+pub fn is_gguf_record(asset: &str) -> bool {
+    asset.to_ascii_lowercase().ends_with(".gguf.json")
 }
 
 /// Borrowing deserializer over a component's [`Config`] map with full JSON-object semantics

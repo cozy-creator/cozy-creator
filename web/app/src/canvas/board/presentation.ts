@@ -1,3 +1,4 @@
+import { characterOf } from "../character/model"
 import type { Machine, Operation, Run, Tool, ToolField } from "../../api/calcifer"
 import { COLLAPSED_BODY_HEIGHT, isPlainTextNode } from "../attach"
 import {
@@ -11,6 +12,7 @@ import {
 } from "../CanvasStore"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
+import { lookupTool } from "../autoRoute"
 import { ratioWords } from "../ratios"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
@@ -115,6 +117,13 @@ export function pictureBox(node: SceneNode): Box {
 }
 
 function pictureOf(view: NodeRecord): ScenePicture | undefined {
+  // Rendering a later Look must never change the Character's cover on the board.
+  const character = characterOf(valueIn(view, "character"))
+  if (character) {
+    const look = character.looks[0]
+    const take = look.takes.find((item) => item.id === look.approved)
+    return take && { sha256: take.face, kind: "image" }
+  }
   const shown = shownOf(view)
   const own = view.ui.preview && (!view.ui.preview.sha256 || !shown || hexOf(shown.sha256) === view.ui.preview.sha256)
   if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image" }
@@ -179,7 +188,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   let words = line?.words ?? "", at = line?.at
   // A box of words a tool wrote shows what it wrote, as a picture shows its picture (xs-204).
   if (shown?.field === "text" && asset?.tool) { words = shown.text ?? ""; at = undefined }
-  const tool = asset?.tool ? tools.get(asset.tool) : undefined
+  const tool = asset?.tool ? lookupTool(tools, asset.tool, asset.kind) : undefined
   const run = node.runContext?.run ?? view.run
   const arriving = Boolean(shown?.absent && run?.status === "completed" && run.output.some((item) => !item.stays && !item.checkpoint && !item.url))
   const output = pictureOf(view)
@@ -229,6 +238,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   let note = ""
   if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
+  else if (!output && asset?.fields?.character) note = "Character"
   else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : store.chatOf(name) ? "Double-click to chat" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)
   const struck = literalWords ? [] : mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)

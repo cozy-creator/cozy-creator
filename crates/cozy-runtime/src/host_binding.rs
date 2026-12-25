@@ -411,7 +411,7 @@ impl<'a> RunCtx<'a> {
     pub fn with_wait_permit(mut self, p: Arc<dyn ChildWaitPermit>) -> Self { self.wait_permit = Some(p); self }
 
     pub fn with_scratch_base(mut self, base: &'a Path) -> Self {
-        self.scratch_base = Some(base);
+        self.scratch_base = (!base.as_os_str().is_empty()).then_some(base);
         self
     }
 
@@ -468,6 +468,17 @@ impl<'a> RunCtx<'a> {
     #[inline] pub fn wait_permit(&self) -> Option<&Arc<dyn ChildWaitPermit>> { self.wait_permit.as_ref() }
     #[inline] pub fn resume_checkpoint(&self) -> Option<&Arc<[u8]>> { self.resume_checkpoint.as_ref() }
     #[inline] pub fn pause_checkpoint_path(&self) -> Option<&Path> { self.pause_checkpoint_path.as_deref() }
+
+    /// Allocate an exclusively-owned, non-predictable RAII working directory under the invoke's
+    /// scratch/spool root (automatically removed on drop), returning `Ok(None)` in `inline_only`
+    /// zero-spool mode when no scratch/spool directory was configured (`cl-1495`).
+    pub fn create_optional_work_dir(&self) -> Result<Option<ScopedWorkDir>> {
+        let Some(base) = self.scratch_base.filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(None);
+        };
+        let dir = crate::server::create_unique_work_dir_pub(base).map_err(Error::Io)?;
+        Ok(Some(ScopedWorkDir(dir)))
+    }
 
     /// Allocate an exclusively-owned, non-predictable RAII working directory under the invoke's
     /// scratch/spool root (automatically removed on drop).
@@ -546,6 +557,12 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
+    /// A typed output record with top-level image fields and ordinary JSON metadata.
+    NamedImages {
+        images: Vec<(String, strassen_model::EmittedImage)>,
+        document: Value,
+        peak_vram_bytes: u64,
+    },
     /// Zero or more image artifacts with per-image metadata and extra top-level result document
     /// fields.
     ImageCollection {
@@ -611,6 +628,7 @@ impl AppOutputs {
             | Self::Paused { peak_vram_bytes, .. }
             | Self::FollowerCompleted { peak_vram_bytes }
             | Self::SingleImage { peak_vram_bytes, .. }
+            | Self::NamedImages { peak_vram_bytes, .. }
             | Self::ImageCollection { peak_vram_bytes, .. }
             | Self::GeneratedImages { peak_vram_bytes, .. }
             | Self::Video { peak_vram_bytes, .. }

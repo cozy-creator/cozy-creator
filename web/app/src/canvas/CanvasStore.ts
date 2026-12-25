@@ -41,7 +41,7 @@ import { dismiss, say, type SayOffer } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
-import { autoToolForKind, isAutoTool, type PinSetupPatch } from "./autoRoute"
+import { isAutoTool, lookupTool, type PinSetupPatch } from "./autoRoute"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -71,6 +71,7 @@ import {
   stripRolePrefix,
 } from "./ranges"
 import { orbitOf } from "./Orbit"
+import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
 import {
   bodyBox,
@@ -982,7 +983,7 @@ export class CanvasStore {
     const control = fields.find((held) => held.type === "shape")
     if (!asset || !control) return {}
     if (!control.auto) return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
-    const kind = tools.get(asset.tool ?? "")?.makes ?? asset.kind
+    const kind = lookupTool(tools, asset.tool, asset.kind)?.makes ?? asset.kind
     const shapeOf = (mention: string, media: string[]) => {
       const read = this.mentionOf(mention, rec.localName)
       const of = read ? this.get(read.name) : undefined
@@ -1612,7 +1613,7 @@ export class CanvasStore {
     this.syncActiveDraftFromLive(rec.id, true, false)
   }
 
-  private mentionsOf(rec: NodeRecord): string[] {
+  mentionsOf(rec: NodeRecord): string[] {
     if (!rec.asset?.tool) return []
     const fields = fieldsOf(rec.asset, this.tools.get())
     // Enhanced may contain model labels that happen to be real asset names.
@@ -1648,9 +1649,7 @@ export class CanvasStore {
   toolFieldsOf(name: string): BoxField[] {
     const asset = this.get(name)?.asset
     if (!asset?.tool) return []
-    return isAutoTool(asset.tool)
-      ? autoToolForKind(asset.kind).fields
-      : (this.tools.get().get(asset.tool)?.fields ?? [])
+    return lookupTool(this.tools.get(), asset.tool, asset.kind)?.fields ?? []
   }
 
   slotTargetsOf(name: string): Map<string, string> {
@@ -1672,14 +1671,14 @@ export class CanvasStore {
     return bound
   }
 
-  private promptOf(tool: string): string {
-    return mainText(this.tools.get().get(tool)?.fields ?? [])?.field ?? "prompt"
+  private promptOf(tool: string, kind?: string): string {
+    return mainText(lookupTool(this.tools.get(), tool, kind)?.fields ?? [])?.field ?? "prompt"
   }
 
   private selfOf(asset: Asset): { field: string; slot: boolean } {
-    const tool = this.tools.get().get(asset.tool ?? "")
+    const tool = lookupTool(this.tools.get(), asset.tool, asset.kind)
     const read = tool ? readsFrom(tool, asset.kind) : undefined
-    return read?.type === "slot" ? { field: read.field, slot: true } : { field: this.promptOf(asset.tool ?? ""), slot: false }
+    return read?.type === "slot" ? { field: read.field, slot: true } : { field: this.promptOf(asset.tool ?? "", asset.kind), slot: false }
   }
 
   private readersOf(localName: string): NodeId[] {
@@ -2960,7 +2959,7 @@ export class CanvasStore {
   async beginVideoPickup(name: string, frame: number) {
     const rec = this.get(name)
     const shown = rec && shownOf(rec)
-    const tool = this.tools.get().get(rec?.asset?.tool ?? "")
+    const tool = lookupTool(this.tools.get(), rec?.asset?.tool, rec?.asset?.kind)
     if (!rec?.asset || shown?.field !== "video" || shown.number === undefined || !tool?.pickup || !this.projectId) return
     const id = rec.id
     const number = shown.number
@@ -3003,7 +3002,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec) return
     const file = this.fileOf(`${from}.${number}`, rec.localName)
-    const snap = this.tools.get().get(rec.asset?.tool ?? "")?.pickup
+    const snap = lookupTool(this.tools.get(), rec.asset?.tool, rec.asset?.kind)?.pickup
     if (!snap || file?.field !== "video") return
     const fps = file.fps ?? FPS
     const last = framesIn(file.duration_ms, fps)
@@ -3083,7 +3082,8 @@ export class CanvasStore {
 
   /** The question field of a box that holds a conversation. */
   chatOf(name: string): BoxField | undefined {
-    return chatField(this.tools.get().get(this.get(name)?.asset?.tool ?? ""))
+    const asset = this.get(name)?.asset
+    return chatField(lookupTool(this.tools.get(), asset?.tool, asset?.kind))
   }
 
   thoughtOf(turn: string): string | undefined {
@@ -3284,6 +3284,7 @@ export class CanvasStore {
               {
                 pickup: also.pickup,
                 takes: [take],
+                character_look: also.characterLook,
                 ...(also.agreed ? { agreed: also.agreed } : {}),
                 question: also.question,
                 returned: also.returned,
@@ -3307,7 +3308,7 @@ export class CanvasStore {
   async renderQuote(name: string, on: string, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.save(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { character_look: also.characterLook, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
@@ -3610,7 +3611,7 @@ export class CanvasStore {
 
   joins(name: string): boolean {
     const asset = this.get(name)?.asset
-    return Boolean(asset && !asset.tool && !asset.timeline && ["image", "video", "audio"].includes(asset.kind))
+    return Boolean(asset && !asset.tool && !asset.timeline && !asset.fields?.character && ["image", "video", "audio"].includes(asset.kind))
   }
 
   joining(name: string): () => void {
@@ -3751,7 +3752,7 @@ export class CanvasStore {
       return true
     }
     const own = file.from !== undefined && nameKey(file.from) === nameKey(key)
-    if (!own && file.from && file.number && file.field === "video" && this.tools.get().get(asset.tool ?? "")?.pickup) {
+    if (!own && file.from && file.number && file.field === "video" && lookupTool(this.tools.get(), asset.tool, asset.kind)?.pickup) {
       this.continueFrom(key, file.from, file.number)
       return true
     }
@@ -3774,7 +3775,7 @@ export class CanvasStore {
     if (wont) return void this.note(wont)
     if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
     void this.save(key)
-    const step = goingOn(rec.asset, valuesOf(rec), this.tools.get().get(rec.asset.tool ?? ""), tool, rec.ui.viewed)
+    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed)
     this.retool(
       rec.id,
       key,
@@ -3845,7 +3846,7 @@ export class CanvasStore {
     this.persistDraftTakesNow()
     void this.save(key)
     const before = rec.asset.tool ?? ""
-    const known = isAutoTool(before) ? autoToolForKind(rec.asset.kind) : this.tools.get().get(before)
+    const known = lookupTool(this.tools.get(), before, rec.asset.kind)
     const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
     const words = holdsPictures(rec.asset)
       ? "Its images stay."
@@ -4680,10 +4681,8 @@ export class CanvasStore {
     const key = rec.localName
     if (rec.asset.tool === tool || (isAutoTool(tool) && isAutoTool(rec.asset.tool))) return
     void this.save(key)
-    const fromTool = isAutoTool(rec.asset.tool)
-      ? autoToolForKind(rec.asset.kind)
-      : this.tools.get().get(rec.asset.tool ?? "")
-    const toTool = isAutoTool(tool) ? autoToolForKind(rec.asset.kind) : this.tools.get().get(tool)
+    const fromTool = lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)
+    const toTool = lookupTool(this.tools.get(), tool, rec.asset.kind)
     const label = toTool ? toolName(toTool) : isAutoTool(tool) ? "Auto" : tool.split(/[/\\]/).at(-1)
     const edit = this.step(`Switched ${key} to ${label}`, [key])
     const currentFields: Record<string, unknown> = valuesOf(rec)
@@ -4736,10 +4735,8 @@ export class CanvasStore {
     if (!rec?.asset || !patch.tool) return
     const key = rec.localName
     void this.save(key)
-    const fromTool = isAutoTool(rec.asset.tool)
-      ? autoToolForKind(rec.asset.kind)
-      : this.tools.get().get(rec.asset.tool ?? "")
-    const toTool = this.tools.get().get(patch.tool)
+    const fromTool = lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)
+    const toTool = lookupTool(this.tools.get(), patch.tool, rec.asset.kind)
     const label = toTool ? toolName(toTool) : patch.tool.split(/[/\\]/).at(-1) ?? patch.tool
     const edit = this.step(`Pinned ${key} to ${label}`, [key])
     const currentFields: Record<string, unknown> = valuesOf(rec)
@@ -4826,6 +4823,16 @@ export class CanvasStore {
           .map((deg) => `${deg}deg`)
           .filter((suffix) => suffix.startsWith(suffixPrefix))
           .map((suffix) => `${prefix}${base}:${suffix}`)
+      }
+    }
+    // Dotted look selectors share the prompt editor with ordinary file versions.
+    const selector = /^([^.]+)\.([^.]*)$/.exec(query)
+    if (selector && !prefix) {
+      const base = this.nameOf(selector[1])
+      const character = base && characterOf(this.valueOf(base, "character"))
+      if (character) {
+        return character.looks.filter((look) => look.approved && nameKey(look.name).startsWith(nameKey(selector[2])))
+          .map((look) => base + "." + look.name)
       }
     }
     const version = /^(.+)\.(\d*)$/.exec(query)
@@ -4924,7 +4931,7 @@ export class CanvasStore {
     return null
   }
 
-  mentionOf(said: string, asset: string): { name: string; number?: number; gone?: boolean } | null {
+  mentionOf(said: string, asset: string): { name: string; number?: number; gone?: boolean; look?: string } | null {
     const mention = baseOf(said)
     const name = this.nameOf(mention)
     if (name) return { name }
@@ -4932,7 +4939,14 @@ export class CanvasStore {
     const of = version && (this.nameOf(version.name) ?? (isSelf(version.name) ? asset : null))
     if (of && version) return { name: of, number: version.number, gone: !numbersOf(this.get(of)?.asset).includes(version.number) }
     const dotted = mention.includes(".") ? this.nameOf(asName(mention)) : null
-    return dotted ? { name: dotted } : null
+    const selector = /^([^.]+)\.([^.]+)$/.exec(mention)
+    const base = selector && this.nameOf(selector[1])
+    const character = base && characterOf(this.valueOf(base, "character"))
+    // A literal name was checked first. An underscore-normalized filename
+    // must not steal a Look from an explicitly named Character.
+    if (!character || !selector || !base) return dotted ? { name: dotted } : null
+    const look = resolveLook(character, selector[2])
+    return { name: base, look: selector[2], gone: !look?.approved }
   }
 
   fileOf(mention: string, asset: string): Shown | null {

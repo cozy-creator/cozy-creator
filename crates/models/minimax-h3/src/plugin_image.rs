@@ -12,8 +12,7 @@ use std::sync::Arc;
 
 use cozy_model_catalog::models::minimax_h3_image::SPEC as MINIMAX_H3_IMAGE_SPEC;
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
-use cozy_plugin_spec::{ImageFormat, ModelInputs as _, PromptInput};
-use strassen::adapter::ModelWorkload;
+use cozy_plugin_spec::{ImageFormat, ModelInputs as _, PromptInput, StagedMedia};
 use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
@@ -22,17 +21,18 @@ use strassen_media::edit_frame::{
     outpaint_paste_allowed, prepare_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_model::entrypoint_pkg::{
-    EntrypointMountPlan, EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
+    EntrypointPrepareHints, ImageDitPrepareSummary, TypedEntrypointPackage, WarmSessionKeySpec,
 };
 use strassen_model::geometry::validated_edit_frame;
 use strassen_model::{
-    BoundaryWirePolicy, ModelError, Result as ModelResult, TextEncodeRequest, TypedPrepareCtx,
-    WeightSlots, detect_component_quant_lane, prefetch_checkpoint_needs, resolve_prepared_or,
+    BoundaryWirePolicy, ModelError, ResolvedImageRef, Result as ModelResult, TextEncodeRequest,
+    TypedPrepareCtx, WeightSlots, detect_component_quant_lane, estimate_reference_tokens,
+    image_dit_package, prefetch_checkpoint_needs, resolve_prepared_or, stage_image_references,
 };
 use tensorfs::store::Checkpoint;
 
 use crate::checkpoints::{
-    h3_trunk_need_set, load_side_file_adaln_tables, mount_h3_dit_on_store, mount_h3_vae_on_store,
+    align_h3_dit_on_store, h3_trunk_need_set, load_side_file_adaln_tables, mount_h3_vae_on_store,
 };
 use crate::image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_LATENT_CHANNELS, H3_IMAGE_MAX_PICTURES,
@@ -42,14 +42,11 @@ use crate::image_h3::{
     h3_image_sigmas_f32, h3_image_timesteps, pack_h3_image_latents, reference_latent_grid,
 };
 use crate::plugin_image_shared::{
-    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageHintSpec, H3ImageResumeExpect,
-    H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams,
-    PreparedImageReference, ResolvedStagedImageRef, TE_SLOT, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
-    apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_hints,
-    build_h3_image_mount_plan, decode_and_finish_h3_image, encode_qwen3_vl_prompt, invalid_op,
-    open_staged_references, pack_h3_image_step_checkpoint, parse_megapixels_and_aspect,
-    parse_prompt_references, push_text_tag_segments, resolve_adaln_source,
-    resolve_image_attn_and_seed, sample_h3_image_dit, stage_prepared_image_refs,
+    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageResumeExpect, H3ImageSampleInput,
+    H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams, VAE_DECODER_SLOT,
+    VAE_ENCODER_SLOT, apply_h3_edit_frame, build_edit_preserve_source, decode_and_finish_h3_image,
+    encode_qwen3_vl_prompt, invalid_op, open_staged_references, pack_h3_image_step_checkpoint,
+    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
     unpack_h3_image_step_checkpoint, unpatchify_h3_target_rows, validate_even_latent_grid,
     validate_h3_image_resume_checkpoint,
 };
@@ -86,7 +83,7 @@ pub use cozy_model_catalog::models::minimax_h3_image::GenerateInput as MinimaxH3
 #[derive(Debug, Clone)]
 struct ResolvedH3ImageLayout {
     req: NormalizedMinimaxH3ImageRequest,
-    references: Vec<ResolvedStagedImageRef>,
+    references: Vec<ResolvedImageRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +94,7 @@ pub struct NormalizedMinimaxH3ImageRequest {
     pub explicit_dimensions: bool,
     pub megapixels: f64,
     pub aspect_ratio: Option<String>,
-    pub(crate) references: Vec<PreparedImageReference>,
+    pub(crate) references: Vec<StagedMedia>,
     pub has_edit_target: bool,
     pub edit_frame: Option<EditFrame>,
     pub seed: u64,
@@ -119,13 +116,19 @@ fn build_normalized_h3_image(
     edit_frame_opt: Option<CatalogEditFrame>,
 ) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
     let canonical = MinimaxH3ImageConfig::canonical();
-    let (megapixels, aspect_ratio, (aw, ah)) = parse_megapixels_and_aspect(
-        megapixels_opt, H3_IMAGE_DEFAULT_MEGAPIXELS, canonical.min_megapixels,
-        canonical.max_megapixels, "minimax-h3-image", aspect_ratio_opt,
-    )?;
-    let (width, height) = canonical.snap_canvas(aw, ah, megapixels).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let (prompt_text, references, has_edit_target) =
-        parse_prompt_references(prompt, H3_IMAGE_MAX_PICTURES, "minimax-h3-image")?;
+    let megapixels = megapixels_opt.unwrap_or(H3_IMAGE_DEFAULT_MEGAPIXELS);
+    let aspect_ratio = aspect_ratio_opt
+        .as_ref()
+        .map(|ar| ar.as_str().trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let (aw, ah) = aspect_ratio_opt
+        .as_ref()
+        .map_or((1.0, 1.0), |ar| (ar.width_part(), ar.height_part()));
+    let (width, height) = canonical
+        .snap_canvas(aw, ah, megapixels)
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let (prompt_text, references, edit) =
+        strassen_model::media::take_edit_references(prompt, "minimax-h3-image", H3_IMAGE_MAX_PICTURES)?;
     Ok(NormalizedMinimaxH3ImageRequest {
         prompt: prompt_text,
         width,
@@ -134,7 +137,7 @@ fn build_normalized_h3_image(
         megapixels,
         aspect_ratio,
         references,
-        has_edit_target,
+        has_edit_target: edit.is_some(),
         edit_frame: validated_edit_frame(edit_frame_opt.map(|f| f.to_rect()))?,
         seed: seed_opt.unwrap_or(42),
         num_images: 1,
@@ -252,7 +255,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let layout = resolve_prepared_or(req, "minimax_h3_image::generate", || {
         let f = input.into_fields();
         let mut norm = build_normalized_h3_image(f.prompt, f.aspect_ratio, f.megapixels, f.seed, f.edit_frame)?;
-        let staged = stage_prepared_image_refs("h3_image_ref", &norm.references, false)?;
+        let staged = stage_image_references("h3_image_ref", &norm.references, norm.has_edit_target, false)?;
         norm.references.clear();
         Ok(ResolvedH3ImageLayout { req: norm, references: staged.resolved })
     })?;
@@ -396,7 +399,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         for &(w, h, ref rgb) in &ref_decoded {
             let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VISION_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
             let resized = resize_identity_if_needed(rgb, w, h, vw, vh)?;
-            media_items.push(Media::Image(req.register_image_rgb8(vw, vh, resized)?));
+            media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
         }
         let formatted_prompt = format_minimax_h3_image_preformatted_prompt(&norm.prompt, media_items.len());
         let text_dim = cfg.dit.text_dim as usize;
@@ -629,30 +632,41 @@ fn prepare_h3_image_generate(
     let mut req = build_normalized_h3_image(
         input.prompt.clone(), input.aspect_ratio.clone(), input.megapixels, input.seed, input.edit_frame.clone(),
     )?;
-    let staged = stage_prepared_image_refs("h3_image_ref", &req.references, ctx.is_staged)?;
+    let staged = stage_image_references("h3_image_ref", &req.references, req.has_edit_target, ctx.is_staged)?;
     let ref_count = req.references.len();
-    let aspect_ratio = req.aspect_ratio.clone();
-    let spec = H3ImageHintSpec {
+    let megapixels = req.megapixels;
+    let summary = ImageDitPrepareSummary {
         prompt: req.prompt.clone(),
         width: req.width,
         height: req.height,
         steps: H3_IMAGE_STEPS,
-        megapixels: req.megapixels,
-        upscale: None,
-        denoise: None,
         seed: req.seed,
-        num_images: req.num_images,
+        turbo: false,
+        text_tokens: 128,
+        reference_tokens: estimate_reference_tokens(req.width, req.height, 32, ref_count as u32),
         reference_count: ref_count,
+        aspect_ratio: req.aspect_ratio.clone(),
+        guidance_scale: None,
+        prompt_drafting: None,
+        upscale_denoise: None,
         edit_preserve: req.edit_frame.as_ref().is_some_and(EditFrame::has_outpaint),
-        output_format: req.output_format,
-        aspect_ratio: aspect_ratio.as_deref(),
+        transparent: false,
+        adjustments: Vec::new(),
+        staged_media: staged.staged_media,
+        staged_media_digests: staged.staged_media_digests,
+        bound_references: staged.bound_references,
     };
-    let resolved = staged.resolved.clone();
     req.references.clear();
-    Ok(build_h3_image_hints(ctx, ResolvedH3ImageLayout { req, references: resolved }, staged, spec))
+    let mut hints = EntrypointPrepareHints::from_image_dit_summary(
+        ctx,
+        summary,
+        ResolvedH3ImageLayout { req, references: staged.resolved },
+    );
+    hints.set_feature("megapixels", megapixels);
+    Ok(hints)
 }
 
-fn mount_h3_image_slots(
+fn mount_h3_image_vae_and_meta(
     _engine: &Arc<strassen::Engine>,
     store: &CheckpointWeightStore,
     weights: &WeightSlots,
@@ -675,7 +689,7 @@ fn mount_h3_image_slots(
     cfg.vae_decoder = H3ViTDecoderConfig::from_component(dec_comp, H3DecoderMode::Image2d)
         .map_err(|e| ModelError::InvalidInput(format!("minimax-h3-image VAE 2D decoder config: {e}")))?;
 
-    mount_h3_dit_on_store(store, "model", Arc::clone(primary_ck), "transformer")?;
+    align_h3_dit_on_store(store, "model", primary_ck, "transformer")?;
     let vae_decoder_dtype = mount_h3_vae_on_store(store, VAE_DECODER_SLOT, dec_ck, &dec_comp_name)
         .map_err(|e| ModelError::Weights(format!("mount 2D vae_decoder: {e}")))?;
     let vae_encoder_dtype = match encoder {
@@ -727,45 +741,65 @@ fn mount_h3_image_slots(
     Ok(())
 }
 
-fn h3_image_mount_plan(
-    weights: &WeightSlots,
-    _hints: &EntrypointPrepareHints,
-) -> ModelResult<EntrypointMountPlan> {
-    let warm_key = weights.checkpoint("transformer").map(|primary_ck| {
-        match resolve_h3_image_vae_components(primary_ck, weights.checkpoint("vae"), weights.checkpoint_by_leaf("vae_encoder")) {
-            Ok(ResolvedH3ImageVae { encoder, decoder_checkpoint, decoder_component }) => WarmSessionKeySpec::new()
-                .with_primary_sha(primary_ck.id().sha256.clone())
-                .with_vae_tag(decoder_checkpoint.id().sha256.clone())
-                .with_flag("vae_encoder", encoder.as_ref().map_or("none", |(ck, _)| ck.id().sha256.as_str()))
-                .with_flag("vae_encoder_comp", encoder.as_ref().map_or("none", |(_, n)| n.as_str()))
-                .with_flag("vae_decoder_comp", decoder_component),
+fn h3_image_text_encode_template() -> TextEncodeRequest {
+    TextEncodeRequest::new("", 0)
+        .with_layer_indices(vec![H3_IMAGE_QWEN3_VL_LAYER_OUT])
+        .with_max_layer(H3_IMAGE_QWEN3_VL_MAX_LAYER)
+        .with_hf_hidden_state_index(false)
+        .with_concat_layers(true)
+        .with_chat_template_tokens(false, true)
+}
+
+fn h3_image_warm_key(weights: &WeightSlots) -> Option<WarmSessionKeySpec> {
+    weights.checkpoint("transformer").map(|primary_ck| {
+        match resolve_h3_image_vae_components(
+            primary_ck,
+            weights.checkpoint("vae"),
+            weights.checkpoint_by_leaf("vae_encoder"),
+        ) {
+            Ok(ResolvedH3ImageVae { encoder, decoder_checkpoint, decoder_component }) => {
+                WarmSessionKeySpec::new()
+                    .with_primary_sha(primary_ck.id().sha256.clone())
+                    .with_vae_tag(decoder_checkpoint.id().sha256.clone())
+                    .with_flag("vae_encoder", encoder.as_ref().map_or("none", |(ck, _)| ck.id().sha256.as_str()))
+                    .with_flag("vae_encoder_comp", encoder.as_ref().map_or("none", |(_, n)| n.as_str()))
+                    .with_flag("vae_decoder_comp", decoder_component)
+            }
             Err(_) => WarmSessionKeySpec::new()
                 .with_primary_sha(primary_ck.id().sha256.clone())
                 .with_vae_tag(primary_ck.id().sha256.clone())
                 .with_flag("vae_decoder_comp", "missing"),
         }
-    });
-    Ok(build_h3_image_mount_plan(
-        Arc::new(|engine, store, w, _slot_cfgs, resources| mount_h3_image_slots(engine, store, w, resources)),
-        vec!["model".into(), VAE_DECODER_SLOT.into(), VAE_ENCODER_SLOT.into(), TE_SLOT.into()],
-        warm_key,
-        TextEncodeRequest::new("", 0)
-            .with_layer_indices(vec![H3_IMAGE_QWEN3_VL_LAYER_OUT])
-            .with_max_layer(H3_IMAGE_QWEN3_VL_MAX_LAYER)
-            .with_hf_hidden_state_index(false)
-            .with_concat_layers(true)
-            .with_chat_template_tokens(false, true),
-    ))
+    })
 }
 
 /// Declarative pure typed `#[entrypoint]` package for **MiniMax-H3-Image** (`_/minimax-h3-image`).
 pub fn image_package() -> TypedEntrypointPackage {
-    TypedEntrypointPackage::new(&MINIMAX_H3_IMAGE_SPEC)
-        .with_entrypoint(&GENERATE_REGISTRATION, prepare_h3_image_generate)
-        .with_workload(ModelWorkload::ImageDit)
-        .with_wire_policy(BoundaryWirePolicy::strict())
-        .with_resolve_alias(|_, ep, _| ep.trim().eq_ignore_ascii_case("image").then_some("generate"))
-        .with_mount_plan(h3_image_mount_plan)
+    image_dit_package(
+        &MINIMAX_H3_IMAGE_SPEC,
+        BoundaryWirePolicy::strict(),
+        Arc::new(|engine, store, w, _slot_cfgs, resources| {
+            mount_h3_image_vae_and_meta(engine, store, w, resources)
+        }),
+        MinimaxH3ImageConfig::from_component,
+        None,
+        None,
+        false,
+    )
+    .with_entrypoint(&GENERATE_REGISTRATION, prepare_h3_image_generate)
+    .with_resolve_alias(|_, ep, _| ep.trim().eq_ignore_ascii_case("image").then_some("generate"))
+    .map_mount_plan(|weights, _, plan| {
+        let mut plan = plan.with_host_text_encoder_template(h3_image_text_encode_template());
+        for slot in &mut plan.slots {
+            if slot.slot_name == "vae" {
+                slot.slot_name = VAE_DECODER_SLOT.into();
+            }
+        }
+        plan.declared_roles.retain(|r| r != "vae");
+        plan.declared_roles.extend([VAE_DECODER_SLOT.into(), VAE_ENCODER_SLOT.into()]);
+        plan.warm_key = h3_image_warm_key(weights);
+        Ok(plan)
+    })
 }
 
 #[cfg(test)]
@@ -835,9 +869,12 @@ mod tests {
         assert_eq!(enc_ck.id().sha256, primary_ck.id().sha256);
         assert_eq!(enc_comp, "vae_encoder");
 
+        let pkg = image_package();
+        let build_plan = |w: &WeightSlots| pkg.build_mount_plan(w, &hints).unwrap().unwrap();
+
         let mut primary_weights = WeightSlots::new();
         primary_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
-        let primary_plan = h3_image_mount_plan(&primary_weights, &hints).unwrap();
+        let primary_plan = build_plan(&primary_weights);
         let primary_key = primary_plan.warm_key.unwrap();
         assert_eq!(primary_key.primary_sha.as_deref(), Some(primary_ck.id().sha256.as_str()));
         assert_eq!(primary_key.vae_tag.as_deref(), Some(primary_ck.id().sha256.as_str()));
@@ -858,7 +895,7 @@ mod tests {
         let mut comp_dec_weights = WeightSlots::new();
         comp_dec_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
         comp_dec_weights.insert_checkpoint("vae", Arc::clone(&companion_dec_ck), None);
-        let comp_dec_key = h3_image_mount_plan(&comp_dec_weights, &hints).unwrap().warm_key.unwrap();
+        let comp_dec_key = build_plan(&comp_dec_weights).warm_key.unwrap();
         assert_ne!(comp_dec_key, primary_key);
         assert_eq!(comp_dec_key.vae_tag.as_deref(), Some(companion_dec_ck.id().sha256.as_str()));
         assert_eq!(comp_dec_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae_decoder"));
@@ -876,7 +913,7 @@ mod tests {
         let mut comp_vae_weights = WeightSlots::new();
         comp_vae_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
         comp_vae_weights.insert_checkpoint("vae", Arc::clone(&companion_vae_ck), None);
-        let comp_vae_key = h3_image_mount_plan(&comp_vae_weights, &hints).unwrap().warm_key.unwrap();
+        let comp_vae_key = build_plan(&comp_vae_weights).warm_key.unwrap();
         assert_ne!(comp_vae_key, primary_key);
         assert_eq!(comp_vae_key.vae_tag.as_deref(), Some(companion_vae_ck.id().sha256.as_str()));
         assert_eq!(comp_vae_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae"));
@@ -895,7 +932,7 @@ mod tests {
         let mut enc_only_weights = WeightSlots::new();
         enc_only_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
         enc_only_weights.insert_checkpoint("generate.models.vae_encoder", Arc::clone(&companion_enc_ck), None);
-        let enc_only_key = h3_image_mount_plan(&enc_only_weights, &hints).unwrap().warm_key.unwrap();
+        let enc_only_key = build_plan(&enc_only_weights).warm_key.unwrap();
         assert_ne!(enc_only_key, primary_key);
         assert_eq!(enc_only_key.vae_tag.as_deref(), Some(primary_ck.id().sha256.as_str()));
         assert_eq!(enc_only_key.extra_flags.get("vae_encoder").map(String::as_str), Some(companion_enc_ck.id().sha256.as_str()));
@@ -919,7 +956,7 @@ mod tests {
         both_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
         both_weights.insert_checkpoint("vae", Arc::clone(&companion_vae_ck), None);
         both_weights.insert_checkpoint("generate.models.vae_encoder", Arc::clone(&companion_enc_ck), None);
-        let both_key = h3_image_mount_plan(&both_weights, &hints).unwrap().warm_key.unwrap();
+        let both_key = build_plan(&both_weights).warm_key.unwrap();
         assert_ne!(both_key, comp_vae_key);
         assert_eq!(both_key.vae_tag.as_deref(), Some(companion_vae_ck.id().sha256.as_str()));
         assert_eq!(both_key.extra_flags.get("vae_encoder").map(String::as_str), Some(companion_enc_ck.id().sha256.as_str()));

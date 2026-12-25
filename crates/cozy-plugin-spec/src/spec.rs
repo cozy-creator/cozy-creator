@@ -384,6 +384,51 @@ pub struct CanvasPolicy {
     pub default_mp: f64,
 }
 
+/// Declarative functional role of a callable / canvas tool in `cozy.package/1`.
+///
+/// Drives Auto routing exclusions, prompt-enhancement eligibility, and Canvas palette grouping
+/// without hardcoded package-name or function-name switchboards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRole {
+    /// Primary generative model / creator (default when omitted).
+    #[default]
+    Generate,
+    /// In-place editor / plate editor tool.
+    Edit,
+    /// Resolution upscaler / super-resolution post-processor.
+    Upscale,
+    /// Background removal / alpha matting post-processor.
+    RemoveBackground,
+    /// Face extraction / refinement / identity-swap utility.
+    Face,
+    /// Specialized 360-degree orbit / turntable post-processor.
+    Orbit,
+    /// General post-processor (e.g. video retake) excluded from Auto unless requested.
+    PostProcess,
+    /// Quantization, thinking, or non-generative internal/helper utility.
+    Utility,
+    /// Language / vision-language model (never recursively prompt-enhanced).
+    Llm,
+}
+
+impl ToolRole {
+    /// Canonical lowercase `snake_case` role name emitted into `cozy.package/1`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generate => "generate",
+            Self::Edit => "edit",
+            Self::Upscale => "upscale",
+            Self::RemoveBackground => "remove_background",
+            Self::Face => "face",
+            Self::Orbit => "orbit",
+            Self::PostProcess => "post_process",
+            Self::Utility => "utility",
+            Self::Llm => "llm",
+        }
+    }
+}
+
 /// Role of a declared model weight slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -449,6 +494,17 @@ pub struct SlotSpec {
     pub encoded_leaves: Option<&'static str>,
     /// Optional placeable component list (`["text_encoder"]`).
     pub placeable: &'static [&'static str],
+    /// Optional human-readable slot label for Canvas `ModelPicker` (e.g. `"Speed-up LoRA"`).
+    pub label: Option<&'static str>,
+    /// Optional primary-slot hint for Canvas `ModelPicker` and Auto routing (`Some(true)` promotes
+    /// out of "More components"; `None` falls back to main-model detection).
+    pub primary: Option<bool>,
+    /// Hide this slot from the Canvas `ModelPicker` UI (e.g. internal detector/embedder slots).
+    pub hidden: bool,
+    /// Checkpoint / LoRA model identities (`org/name`) incompatible with this slot in Canvas UI.
+    pub incompatible_models: &'static [&'static str],
+    /// Declarative visibility predicate for Canvas `ModelPicker` (e.g. `"has_image_refs"`, `"!has_image_refs"`).
+    pub visible_when: Option<&'static str>,
 }
 
 impl SlotSpec {
@@ -485,19 +541,12 @@ impl SlotSpec {
         min_bits: None,
         encoded_leaves: None,
         placeable: &[],
+        label: None,
+        primary: None,
+        hidden: false,
+        incompatible_models: &[],
+        visible_when: None,
     };
-}
-
-/// Mention translation convention expected by a native prompt rewriter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeMentionStyle {
-    /// Uniform model-agnostic Layer-1 mention translation (`Image 1`, `Image 2`, ...,
-    /// with `Edit Image 1: ...` framing when `<edit:...>` is present).
-    #[default]
-    Uniform,
-    /// Native positional angle-bracket image tags (`<image1>`, `<image2>`, ...).
-    AngleImageTag,
 }
 
 /// System prompt selection for a native prompt rewriter.
@@ -530,30 +579,16 @@ pub enum NativeUserFormat {
     },
     /// Prepend one `item_template` (`{n}` = 1..=image_count) per attached image before `{draft}`.
     MediaHeaderPrefix { item_template: &'static str },
-    /// When reference image dimensions are known, prepend `header` + joined `item_template`
-    /// (`{n}`, `{ratio}` reduced to lowest terms clamped to `[1:6, 6:1]`) + `separator` before
-    /// `body_template` (`{draft}`); otherwise emit `body_template`.
-    ReferenceAspectRatiosPrefix {
-        header: &'static str,
-        item_template: &'static str,
-        separator: &'static str,
-        body_template: &'static str,
-    },
 }
 
 /// Post-processing strategy to unwrap structured envelope responses emitted by a native rewriter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NativeOutputUnwrapSpec {
-    /// Pass output straight through to split/JSON parsing (still extracts optional JSON aspect ratio).
+    /// Pass output straight through cleanly.
     #[default]
     None,
     /// Unwrap the first non-empty JSON string field matching any key in `keys`.
     JsonField(&'static [&'static str]),
-    /// Strip balanced tag-delimited reasoning blocks (`open`..`close`).
-    StripTagPairs {
-        open: &'static str,
-        close: &'static str,
-    },
     /// Scan balanced JSON objects in reverse (lenient trailing commas), extracting the first
     /// matching prompt key plus `aspect_key` taking precedence over `ratio_follow_key`.
     LastJsonObject {
@@ -570,22 +605,14 @@ pub struct NativeRewriterSpec {
     pub label: &'static str,
     /// One-line description surfaced in tool metadata.
     pub description: &'static str,
-    /// Built-in callable target invoked to execute this rewriter (`"qwen3.5/ask"`, `"hunyuan-image-3/think"`).
+    /// Built-in callable target invoked to execute this rewriter (`"qwen3.5/ask"`).
     pub target: &'static str,
     /// Ordered candidate slot leaf names for T2I/T2V checkpoint resolution (first match wins).
     pub t2i_slots: &'static [&'static str],
     /// Ordered candidate slot leaf names for I2I/I2V checkpoint resolution (falls back to `t2i_slots` when empty).
     pub i2i_slots: &'static [&'static str],
-    /// Optional LoRA slot leaf name attached via `RunRequest.loras` (`model=<ref>`).
-    /// When `Some`, presence of this slot gates native rewriter advertisement on the callable.
-    pub lora_slot: Option<&'static str>,
-    /// Entrypoint names excluded from advertising/running this native rewriter (e.g. `"retake"`, `"upscale"`).
+    /// Entrypoint names excluded from advertising/running this native rewriter (e.g. `"upscale"`).
     pub excluded_entrypoints: &'static [&'static str],
-    /// Mention translation style used before applying `user_t2i` / `user_i2i`.
-    pub mention_style: NativeMentionStyle,
-    /// Optional stage-1 T2I brief-expansion system prompt (e.g. Ideogram 4.6 Magic Prompt's
-    /// `text_to_image_brief` pass whose JSON brief feeds stage 2's `system_t2i` caption pass).
-    pub t2i_brief_system: Option<&'static str>,
     /// System prompt for text-only (no attached images) calls.
     pub system_t2i: NativeSystemPrompt,
     /// System prompt for image-conditioned calls.
@@ -614,8 +641,6 @@ pub struct NativeRewriterSpec {
     pub thinking: Option<bool>,
     /// Optional extra stop tokens.
     pub stop: &'static [&'static str],
-    /// Whether the native rewriter emits `POSITIVE:` / `NEGATIVE:` split output.
-    pub supports_negative: bool,
     /// Response unwrapper applied on completion.
     pub unwrap: NativeOutputUnwrapSpec,
 }
@@ -628,10 +653,7 @@ impl NativeRewriterSpec {
         target: "qwen3.5/ask",
         t2i_slots: &["expander"],
         i2i_slots: &[],
-        lora_slot: None,
         excluded_entrypoints: &[],
-        mention_style: NativeMentionStyle::Uniform,
-        t2i_brief_system: None,
         system_t2i: NativeSystemPrompt::Default,
         system_i2i: NativeSystemPrompt::Default,
         user_t2i: NativeUserFormat::Default,
@@ -646,7 +668,6 @@ impl NativeRewriterSpec {
         edit_presence_penalty: None,
         thinking: Some(false),
         stop: &[],
-        supports_negative: false,
         unwrap: NativeOutputUnwrapSpec::None,
     };
 
@@ -667,14 +688,13 @@ impl NativeRewriterSpec {
         }
     }
 
-    /// Deduplicated list of all slot leaf names involved in this native rewriter (`lora_slot` first,
-    /// then `t2i_slots`, then `i2i_slots`).
+    /// Deduplicated list of all slot leaf names involved in this native rewriter (`t2i_slots`, then `i2i_slots`).
     pub fn candidate_slots(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         for slot in self
-            .lora_slot
-            .into_iter()
-            .chain(self.t2i_slots.iter().copied())
+            .t2i_slots
+            .iter()
+            .copied()
             .chain(self.i2i_slots.iter().copied())
         {
             if !out.contains(&slot) {
@@ -686,14 +706,10 @@ impl NativeRewriterSpec {
 
     /// Whether a callable exposing slots satisfying `has_slot` qualifies for this native rewriter.
     pub fn matches_slots<F: Fn(&str) -> bool>(&self, has_slot: F) -> bool {
-        if let Some(lora) = self.lora_slot {
-            has_slot(lora)
-        } else {
-            self.t2i_slots
-                .iter()
-                .chain(self.i2i_slots.iter())
-                .any(|slot| has_slot(slot))
-        }
+        self.t2i_slots
+            .iter()
+            .chain(self.i2i_slots.iter())
+            .any(|slot| has_slot(slot))
     }
 
     /// Serialize this native rewriter spec into its canonical JSON representation for `cozy.package/1`.
@@ -717,20 +733,11 @@ impl NativeRewriterSpec {
         if !self.i2i_slots.is_empty() {
             rw.insert("i2i_slots".into(), json!(self.i2i_slots));
         }
-        if let Some(lora) = self.lora_slot {
-            rw.insert("lora_slot".into(), Value::String(lora.to_owned()));
-        }
         if !self.excluded_entrypoints.is_empty() {
             rw.insert(
                 "excluded_entrypoints".into(),
                 json!(self.excluded_entrypoints),
             );
-        }
-        if self.mention_style != NativeMentionStyle::Uniform {
-            rw.insert("mention_style".into(), json!(self.mention_style));
-        }
-        if let Some(s) = self.t2i_brief_system {
-            rw.insert("t2i_brief_system".into(), Value::String(s.to_owned()));
         }
         if let NativeSystemPrompt::Static(s) = self.system_t2i {
             rw.insert("system_t2i".into(), Value::String(s.to_owned()));
@@ -770,9 +777,6 @@ impl NativeRewriterSpec {
         if !self.stop.is_empty() {
             rw.insert("stop".into(), json!(self.stop));
         }
-        if self.supports_negative {
-            rw.insert("supports_negative".into(), Value::Bool(true));
-        }
         if let Some(unwrap) = emit_native_unwrap_json(self.unwrap) {
             rw.insert("unwrap".into(), unwrap);
         }
@@ -805,18 +809,6 @@ fn emit_native_user_format_json(fmt: NativeUserFormat) -> Option<Value> {
             "kind": "media_header_prefix",
             "item_template": item_template,
         })),
-        NativeUserFormat::ReferenceAspectRatiosPrefix {
-            header,
-            item_template,
-            separator,
-            body_template,
-        } => Some(json!({
-            "kind": "reference_aspect_ratios_prefix",
-            "header": header,
-            "item_template": item_template,
-            "separator": separator,
-            "body_template": body_template,
-        })),
     }
 }
 
@@ -826,11 +818,6 @@ fn emit_native_unwrap_json(unwrap: NativeOutputUnwrapSpec) -> Option<Value> {
         NativeOutputUnwrapSpec::JsonField(keys) => Some(json!({
             "kind": "json_field",
             "keys": keys,
-        })),
-        NativeOutputUnwrapSpec::StripTagPairs { open, close } => Some(json!({
-            "kind": "strip_tag_pairs",
-            "open": open,
-            "close": close,
         })),
         NativeOutputUnwrapSpec::LastJsonObject {
             prompt_keys,
@@ -851,108 +838,6 @@ fn emit_native_unwrap_json(unwrap: NativeOutputUnwrapSpec) -> Option<Value> {
     }
 }
 
-/// Fallback rule ensuring a required JSON string field is present on a structured prompt object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JsonRequiredFieldSpec {
-    pub field: &'static str,
-    pub remove_alias: Option<&'static str>,
-    pub fallback_keys: &'static [&'static str],
-    pub fallback_array_object: Option<(&'static str, &'static str)>,
-}
-
-/// Recursive canonical key ordering, dropped keys, and optional envelope wrapping for JSON prompts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JsonPromptSchemaSpec {
-    pub key_order: &'static [&'static str],
-    pub drop_keys: &'static [&'static str],
-    pub children: &'static [(&'static str, &'static JsonPromptSchemaSpec)],
-    pub wrap_key: Option<&'static str>,
-    pub wrap_trigger_key: Option<&'static str>,
-    pub required_field: Option<JsonRequiredFieldSpec>,
-}
-
-impl JsonPromptSchemaSpec {
-    /// Empty schema template for struct-update syntax.
-    pub const EMPTY: Self = Self {
-        key_order: &[],
-        drop_keys: &[],
-        children: &[],
-        wrap_key: None,
-        wrap_trigger_key: None,
-        required_field: None,
-    };
-
-    /// Serialize this JSON prompt canonicalization schema for `cozy.package/1`.
-    pub fn to_json(&self) -> Value {
-        let mut m = Map::new();
-        if !self.key_order.is_empty() {
-            m.insert("key_order".into(), json!(self.key_order));
-        }
-        if !self.drop_keys.is_empty() {
-            m.insert("drop_keys".into(), json!(self.drop_keys));
-        }
-        if !self.children.is_empty() {
-            let mut ch = Map::new();
-            for &(k, child) in self.children {
-                ch.insert(k.to_owned(), child.to_json());
-            }
-            m.insert("children".into(), Value::Object(ch));
-        }
-        if let Some(wk) = self.wrap_key {
-            m.insert("wrap_key".into(), Value::String(wk.to_owned()));
-        }
-        if let Some(wtk) = self.wrap_trigger_key {
-            m.insert("wrap_trigger_key".into(), Value::String(wtk.to_owned()));
-        }
-        if let Some(req) = self.required_field {
-            let mut rm = Map::new();
-            rm.insert("field".into(), Value::String(req.field.to_owned()));
-            if let Some(alias) = req.remove_alias {
-                rm.insert("remove_alias".into(), Value::String(alias.to_owned()));
-            }
-            if !req.fallback_keys.is_empty() {
-                rm.insert("fallback_keys".into(), json!(req.fallback_keys));
-            }
-            if let Some((arr, key)) = req.fallback_array_object {
-                rm.insert("fallback_array_object".into(), json!([arr, key]));
-            }
-            m.insert("required_field".into(), Value::Object(rm));
-        }
-        Value::Object(m)
-    }
-}
-
-/// Prompting contract declared by a model plugin.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PromptingSpec {
-    pub dialect: &'static str,
-    pub edit_first: bool,
-    pub native_rewriter: Option<NativeRewriterSpec>,
-    pub supports_negative: bool,
-}
-
-impl PromptingSpec {
-    /// Empty prompting spec for non-prompted utility/vision/LLM packages.
-    pub const NONE: Self = Self {
-        dialect: "",
-        edit_first: true,
-        native_rewriter: None,
-        supports_negative: false,
-    };
-}
-
-/// Sampling & thinking parameters for a prompt dialect profile.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RewriterSamplingSpec {
-    pub temperature: f32,
-    pub edit_temperature: Option<f32>,
-    pub max_tokens: u32,
-    pub edit_max_tokens: Option<u32>,
-    pub top_p: Option<f32>,
-    pub top_k: Option<u32>,
-    pub thinking: Option<bool>,
-}
-
 /// Recommended inference defaults projected into `GET /v1/guides`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecommendedDefaultsSpec {
@@ -962,94 +847,29 @@ pub struct RecommendedDefaultsSpec {
     pub aspect_ratios: &'static [&'static str],
 }
 
-/// One full dialect prompting profile emitted into `prompting.<set>.<key>`.
+/// Prompting discovery metadata and optional native prompt enhancer declared by a model plugin.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PromptDialectSpec {
-    pub key: &'static str,
-    pub id: &'static str,
-    pub label: &'static str,
-    pub edit_id: Option<&'static str>,
-    pub edit_label: Option<&'static str>,
+pub struct PromptingSpec {
     pub dialect: &'static str,
-    pub summary: Option<&'static str>,
+    pub edit_first: bool,
     pub capabilities: &'static [&'static str],
     pub styles: &'static [&'static str],
-    pub rules: &'static str,
-    pub edit_rules: Option<&'static str>,
-    pub ref_template: Option<&'static str>,
-    pub t2v_template: Option<&'static str>,
-    pub output: &'static str,
-    pub json_schema_hint: Option<&'static str>,
-    pub supports_negative_prompt: bool,
-    pub default_negative_prompt: Option<&'static str>,
-    pub avoid: &'static [&'static str],
-    pub rewriter: RewriterSamplingSpec,
+    pub supports_negative: bool,
     pub recommended: Option<RecommendedDefaultsSpec>,
-    /// Whether references are expanded into visual traits/tags with no `<...>` tokens (and output clipped to one block).
-    pub visual_traits_only: bool,
-    /// Whether attaching any image reference automatically switches from T2I to the edit profile.
-    pub edit_mode_on_image_refs: bool,
-    /// Whether auto-aspect-ratio suggestion is embedded as a top-level JSON `"aspect_ratio"` field.
-    pub suggest_aspect_ratio_in_json: bool,
-    /// Optional checkpoint-variant guidance appended when a photorealistic checkpoint is active.
-    pub photoreal_variant_note: Option<&'static str>,
-    /// Optional checkpoint-variant guidance appended when a non-photorealistic/stylized checkpoint is active.
-    pub stylized_variant_note: Option<&'static str>,
-    /// Extra dialect-specific mandatory hard rules appended to the compiled system prompt.
-    pub extra_hard_rules: &'static [&'static str],
-    /// Canonical JSON output post-processing schema for generation mode.
-    pub json_schema: Option<&'static JsonPromptSchemaSpec>,
-    /// Canonical JSON output post-processing schema for edit mode.
-    pub edit_json_schema: Option<&'static JsonPromptSchemaSpec>,
+    pub native_rewriter: Option<NativeRewriterSpec>,
 }
 
-impl PromptDialectSpec {
-    /// Default values for optional dialect behavior fields (used with struct-update syntax `..PromptDialectSpec::DEFAULTS`).
-    pub const DEFAULTS: Self = Self {
-        key: "default",
-        id: "",
-        label: "",
-        edit_id: None,
-        edit_label: None,
-        dialect: "natural",
-        summary: None,
+impl PromptingSpec {
+    /// Empty prompting spec for non-prompted utility/vision/LLM packages.
+    pub const NONE: Self = Self {
+        dialect: "",
+        edit_first: true,
         capabilities: &[],
         styles: &[],
-        rules: "",
-        edit_rules: None,
-        ref_template: None,
-        t2v_template: None,
-        output: "text",
-        json_schema_hint: None,
-        supports_negative_prompt: false,
-        default_negative_prompt: None,
-        avoid: &[],
-        rewriter: RewriterSamplingSpec {
-            temperature: 0.45,
-            edit_temperature: None,
-            max_tokens: 1024,
-            edit_max_tokens: None,
-            top_p: None,
-            top_k: None,
-            thinking: Some(false),
-        },
+        supports_negative: false,
         recommended: None,
-        visual_traits_only: false,
-        edit_mode_on_image_refs: false,
-        suggest_aspect_ratio_in_json: false,
-        photoreal_variant_note: None,
-        stylized_variant_note: None,
-        extra_hard_rules: &[],
-        json_schema: None,
-        edit_json_schema: None,
+        native_rewriter: None,
     };
-}
-
-/// One named set of prompting profiles (e.g. `"image"` or `"video"`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PromptProfileSetSpec {
-    pub set: &'static str,
-    pub dialects: &'static [PromptDialectSpec],
 }
 
 /// Quantization plan declared on a [`RecipeSpec`].
@@ -1084,6 +904,13 @@ pub struct ToolDeclSpec {
     pub label: &'static str,
     pub named: &'static str,
     pub reserved: &'static [&'static str],
+    /// Optional explicit Canvas palette category (`"image"`, `"upscale_image"`, `"video"`,
+    /// `"upscale_video"`, `"audio"`, `"chat"`, `"llm"`, `"timeline"`).
+    pub category: Option<&'static str>,
+    /// When `true`, omit this tool from the Canvas palette and node switcher (e.g. workflow utilities).
+    pub hidden_in_palette: bool,
+    /// Relative deterministic fallback priority for `cozy/auto` routing (higher wins ties).
+    pub router_priority: i32,
 }
 
 /// Weights output declared by a `quantize` entrypoint.
@@ -1264,8 +1091,6 @@ pub struct EntrypointSpec {
     pub slots: Option<&'static [SlotSpec]>,
     /// Canvas tool declaration (`@app.tool`); `None` for CLI/programmatic-only or internal functions.
     pub tool: Option<ToolDeclSpec>,
-    /// Named prompting profile set in `ModelSpec::prompting_profiles` (e.g. `"image"`, `"video"`).
-    pub prompting_set: Option<&'static str>,
     /// Whether this function is internal (callable only by the package's own code).
     pub internal: bool,
     /// Optional accelerator declaration (`Some(false)` for CPU-only orchestrators and `quantize`).
@@ -1292,6 +1117,14 @@ pub struct EntrypointSpec {
     pub emit_empty_weights_outputs: bool,
     /// Optional per-entrypoint capability overrides merged over [`ModelSpec::capabilities`].
     pub capabilities: EntrypointCapabilityOverrides,
+    /// Optional declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
+    pub role: Option<ToolRole>,
+    /// Explicitly disable automatic prompt enhancement for this entrypoint.
+    pub no_enhance: bool,
+    /// Mark this entrypoint as ephemeral / lightweight (e.g. prompt-enhancer/router LLM calls).
+    pub ephemeral: bool,
+    /// Optional explicit declaration of whether this entrypoint supports instruction-based `<edit:...>` editing.
+    pub supports_edit: Option<bool>,
 }
 
 impl EntrypointSpec {
@@ -1307,6 +1140,9 @@ impl EntrypointSpec {
             label,
             named,
             reserved: &[],
+            category: None,
+            hidden_in_palette: false,
+            router_priority: 0,
         });
         self
     }
@@ -1322,13 +1158,61 @@ impl EntrypointSpec {
             label,
             named,
             reserved,
+            category: None,
+            hidden_in_palette: false,
+            router_priority: 0,
         });
         self
     }
 
-    /// Bind this entrypoint to a named prompting profile set (`"image"`, `"video"`, ...).
-    pub const fn with_prompting(mut self, set: &'static str) -> Self {
-        self.prompting_set = Some(set);
+    /// Declare the functional role of this entrypoint (`upscale`, `remove_background`, `edit`, etc.).
+    pub const fn with_role(mut self, role: ToolRole) -> Self {
+        self.role = Some(role);
+        self
+    }
+
+    /// Disable automatic prompt enhancement for this entrypoint.
+    pub const fn with_no_enhance(mut self, no_enhance: bool) -> Self {
+        self.no_enhance = no_enhance;
+        self
+    }
+
+    /// Mark this entrypoint as ephemeral.
+    pub const fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
+        self
+    }
+
+    /// Explicitly declare whether this entrypoint supports instruction-based `<edit:...>` editing.
+    pub const fn with_supports_edit(mut self, supports_edit: bool) -> Self {
+        self.supports_edit = Some(supports_edit);
+        self
+    }
+
+    /// Hide this tool from the Canvas palette and node switcher.
+    pub const fn with_hidden_in_palette(mut self, hidden: bool) -> Self {
+        if let Some(mut tool) = self.tool {
+            tool.hidden_in_palette = hidden;
+            self.tool = Some(tool);
+        }
+        self
+    }
+
+    /// Set an explicit Canvas palette category on this tool.
+    pub const fn with_tool_category(mut self, category: &'static str) -> Self {
+        if let Some(mut tool) = self.tool {
+            tool.category = Some(category);
+            self.tool = Some(tool);
+        }
+        self
+    }
+
+    /// Set deterministic `cozy/auto` fallback priority on this tool (higher wins ties).
+    pub const fn with_router_priority(mut self, priority: i32) -> Self {
+        if let Some(mut tool) = self.tool {
+            tool.router_priority = priority;
+            self.tool = Some(tool);
+        }
         self
     }
 
@@ -1443,7 +1327,6 @@ pub const fn entrypoint_spec<T: ModelInputs>(output: OutputKind) -> EntrypointSp
         canvas: T::CANVAS,
         slots: None,
         tool: None,
-        prompting_set: None,
         internal: false,
         accelerator: None,
         module: None,
@@ -1457,6 +1340,10 @@ pub const fn entrypoint_spec<T: ModelInputs>(output: OutputKind) -> EntrypointSp
         weights_outputs: &[],
         emit_empty_weights_outputs: false,
         capabilities: EntrypointCapabilityOverrides::NONE,
+        role: None,
+        no_enhance: false,
+        ephemeral: false,
+        supports_edit: None,
     }
 }
 
@@ -1481,8 +1368,6 @@ pub struct ModelSpec {
     pub parallel_degrees: &'static [usize],
     pub canvas: Option<CanvasPolicy>,
     pub prompting: PromptingSpec,
-    /// Rich multi-dialect prompting profile sets emitted verbatim into `cozy.package/1` JSON.
-    pub prompting_profiles: &'static [PromptProfileSetSpec],
     /// Plain-text Markdown prompting style guide (`PROMPT_GUIDE.md`) emitted into `cozy.package/1`
     /// JSON (`prompt_guide`) for Qwen-4 prompt enhancement (`cl-1454`).
     pub prompt_guide: Option<&'static str>,
@@ -1682,6 +1567,38 @@ impl ModelSpec {
             func.insert("memo_requires".into(), json!(ep.memo_requires));
         }
 
+        let is_quantize = !ep.weights_outputs.is_empty() || ep.emit_empty_weights_outputs;
+        let effective_role = ep
+            .role
+            .or_else(|| is_quantize.then_some(ToolRole::Utility))
+            .or_else(|| (self.runtime == RuntimeKind::NativeLlm).then_some(ToolRole::Llm));
+        if let Some(role) = effective_role {
+            func.insert("role".into(), Value::String(role.as_str().to_owned()));
+        }
+        let no_enhance = ep.no_enhance
+            || self.runtime == RuntimeKind::NativeLlm
+            || matches!(
+                effective_role,
+                Some(
+                    ToolRole::Llm
+                        | ToolRole::Utility
+                        | ToolRole::Upscale
+                        | ToolRole::RemoveBackground
+                        | ToolRole::Face
+                        | ToolRole::Orbit
+                        | ToolRole::PostProcess
+                )
+            );
+        if no_enhance {
+            func.insert("no_enhance".into(), Value::Bool(true));
+        }
+        if ep.ephemeral {
+            func.insert("ephemeral".into(), Value::Bool(true));
+        }
+        if let Some(supports_edit) = ep.supports_edit {
+            func.insert("supports_edit".into(), Value::Bool(supports_edit));
+        }
+
         let slots = ep.slots.unwrap_or(self.slots);
         let models: Vec<Value> = slots
             .iter()
@@ -1689,9 +1606,16 @@ impl ModelSpec {
             .collect();
         func.insert("models".into(), Value::Array(models));
 
-        if let Some(set_name) = ep.prompting_set {
-            func.insert("prompting".into(), Value::String(set_name.to_owned()));
-        } else if self.prompting_profiles.is_empty() && !self.prompting.dialect.is_empty() {
+        let has_prompt_field = ep
+            .fields
+            .iter()
+            .any(|f| matches!(f.ty, FieldType::Prompt { .. }) || f.name == "prompt");
+        if !ep.internal
+            && has_prompt_field
+            && (!self.prompting.dialect.is_empty()
+                || self.prompting.native_rewriter.is_some()
+                || !self.prompting.capabilities.is_empty())
+        {
             func.insert("prompting".into(), Value::String("default".to_owned()));
         }
 
@@ -1742,6 +1666,15 @@ impl ModelSpec {
             t.insert("named".into(), Value::String(tool.named.to_owned()));
             if !tool.reserved.is_empty() {
                 t.insert("reserved".into(), json!(tool.reserved));
+            }
+            if let Some(category) = tool.category {
+                t.insert("category".into(), Value::String(category.to_owned()));
+            }
+            if tool.hidden_in_palette {
+                t.insert("hidden_in_palette".into(), Value::Bool(true));
+            }
+            if tool.router_priority != 0 {
+                t.insert("router_priority".into(), json!(tool.router_priority));
             }
             func.insert("tool".into(), Value::Object(t));
         }
@@ -1907,66 +1840,62 @@ impl ModelSpec {
     }
 
     fn emit_prompting_json(&self) -> Option<Value> {
-        if !self.prompting_profiles.is_empty() {
-            let mut root = Map::new();
-            let native_json = self.prompting.native_rewriter.map(|nr| nr.to_json());
-            for set in self.prompting_profiles {
-                let mut dialects = Map::new();
-                for d in set.dialects {
-                    let mut val = emit_prompt_dialect_json(d);
-                    if d.key == "default"
-                        && let Some(ref nr) = native_json
-                        && let Some(obj) = val.as_object_mut()
-                    {
-                        obj.insert("native_rewriter".into(), nr.clone());
-                    }
-                    dialects.insert(d.key.to_owned(), val);
-                }
-                root.insert(set.set.to_owned(), Value::Object(dialects));
-            }
-            return Some(Value::Object(root));
-        }
-
-        if self.prompting.dialect.is_empty() {
+        if self.prompting.dialect.is_empty()
+            && self.prompting.native_rewriter.is_none()
+            && self.prompting.capabilities.is_empty()
+        {
             return None;
         }
 
-        let rules = if !self.summary.trim().is_empty() {
-            self.summary.to_owned()
+        let dialect = if self.prompting.dialect.is_empty() {
+            "natural"
         } else {
-            format!(
-                "Follow the {} prompting dialect for {}.",
-                self.prompting.dialect, self.title
-            )
+            self.prompting.dialect
+        };
+        // Keep `rules` as a concise single-line summary for catalog/discovery listings (`cozy explain
+        // --catalog`); the full Markdown prompting guide lives solely in top-level `prompt_guide`
+        // (`PROMPT_GUIDE.md`) without duplicating 4–5 KiB per package manifest.
+        let rules = if !self.summary.trim().is_empty() {
+            self.summary.trim().to_owned()
+        } else {
+            format!("Follow the {dialect} prompting dialect for {}.", self.title)
         };
 
         let mut profile = Map::new();
-        profile.insert("id".into(), Value::String(self.family_name().to_owned()));
-        profile.insert("label".into(), Value::String(self.title.to_owned()));
-        profile.insert(
-            "dialect".into(),
-            Value::String(self.prompting.dialect.to_owned()),
-        );
+        profile.insert("dialect".into(), Value::String(dialect.to_owned()));
+        if !self.summary.trim().is_empty() {
+            profile.insert("summary".into(), Value::String(self.summary.to_owned()));
+        }
+        if !self.prompting.capabilities.is_empty() {
+            profile.insert("capabilities".into(), json!(self.prompting.capabilities));
+        }
+        if !self.prompting.styles.is_empty() {
+            profile.insert("styles".into(), json!(self.prompting.styles));
+        }
         profile.insert("rules".into(), Value::String(rules));
         profile.insert(
             "supports_negative_prompt".into(),
             Value::Bool(self.prompting.supports_negative),
         );
 
+        if let Some(rec) = self.prompting.recommended {
+            let mut r = Map::new();
+            if let Some(cfg) = rec.cfg {
+                r.insert("cfg".into(), json!(cfg));
+            }
+            if let Some(steps) = rec.steps {
+                r.insert("steps".into(), json!(steps));
+            }
+            if let Some(mp) = rec.megapixels {
+                r.insert("megapixels".into(), json!(mp));
+            }
+            if !rec.aspect_ratios.is_empty() {
+                r.insert("aspect_ratios".into(), json!(rec.aspect_ratios));
+            }
+            profile.insert("recommended".into(), Value::Object(r));
+        }
+
         if let Some(rewriter) = self.prompting.native_rewriter {
-            let mut rw = Map::new();
-            rw.insert("temperature".into(), json!(rewriter.temperature));
-            rw.insert("max_tokens".into(), json!(rewriter.max_tokens));
-            if let Some(top_p) = rewriter.top_p {
-                rw.insert("top_p".into(), json!(top_p));
-            }
-            if let Some(top_k) = rewriter.top_k {
-                rw.insert("top_k".into(), json!(top_k));
-            }
-            if let Some(thinking) = rewriter.thinking {
-                rw.insert("thinking".into(), json!(thinking));
-            }
-            profile.insert("rewriter".into(), Value::Object(rw));
             profile.insert("native_rewriter".into(), rewriter.to_json());
         }
 
@@ -2036,6 +1965,27 @@ fn emit_slot_json(fn_name: &str, slot: &SlotSpec) -> Value {
     if !slot.placeable.is_empty() {
         m.insert("placeable".into(), json!(slot.placeable));
     }
+    if let Some(label) = slot.label {
+        m.insert("label".into(), Value::String(label.to_owned()));
+    }
+    if let Some(primary) = slot.primary {
+        m.insert("primary".into(), Value::Bool(primary));
+    }
+    if slot.hidden {
+        m.insert("hidden".into(), Value::Bool(true));
+    }
+    if !slot.incompatible_models.is_empty() {
+        m.insert(
+            "incompatible_models".into(),
+            json!(slot.incompatible_models),
+        );
+    }
+    if let Some(visible_when) = slot.visible_when {
+        m.insert(
+            "visible_when".into(),
+            Value::String(visible_when.to_owned()),
+        );
+    }
     Value::Object(m)
 }
 
@@ -2059,128 +2009,6 @@ fn emit_call_json(call: &CallSpec) -> Value {
             .map(|slot| emit_slot_json(call.function, slot))
             .collect();
         m.insert("models".into(), Value::Array(models));
-    }
-    Value::Object(m)
-}
-
-fn emit_prompt_dialect_json(d: &PromptDialectSpec) -> Value {
-    let mut m = Map::new();
-    if !d.id.is_empty() {
-        m.insert("id".into(), Value::String(d.id.to_owned()));
-    }
-    if !d.label.is_empty() {
-        m.insert("label".into(), Value::String(d.label.to_owned()));
-    }
-    if let Some(edit_id) = d.edit_id {
-        m.insert("edit_id".into(), Value::String(edit_id.to_owned()));
-    }
-    if let Some(edit_label) = d.edit_label {
-        m.insert("edit_label".into(), Value::String(edit_label.to_owned()));
-    }
-    m.insert("dialect".into(), Value::String(d.dialect.to_owned()));
-    if let Some(summary) = d.summary {
-        m.insert("summary".into(), Value::String(summary.to_owned()));
-    }
-    if !d.capabilities.is_empty() {
-        m.insert("capabilities".into(), json!(d.capabilities));
-    }
-    if !d.styles.is_empty() {
-        m.insert("styles".into(), json!(d.styles));
-    }
-    m.insert("rules".into(), Value::String(d.rules.to_owned()));
-    if let Some(edit_rules) = d.edit_rules {
-        m.insert("edit_rules".into(), Value::String(edit_rules.to_owned()));
-    }
-    if let Some(ref_template) = d.ref_template {
-        m.insert(
-            "ref_template".into(),
-            Value::String(ref_template.to_owned()),
-        );
-    }
-    if let Some(t2v_template) = d.t2v_template {
-        m.insert(
-            "t2v_template".into(),
-            Value::String(t2v_template.to_owned()),
-        );
-    }
-    if !d.output.is_empty() {
-        m.insert("output".into(), Value::String(d.output.to_owned()));
-    }
-    if let Some(hint) = d.json_schema_hint {
-        m.insert("json_schema_hint".into(), Value::String(hint.to_owned()));
-    }
-    m.insert(
-        "supports_negative_prompt".into(),
-        Value::Bool(d.supports_negative_prompt),
-    );
-    if let Some(neg) = d.default_negative_prompt {
-        m.insert(
-            "default_negative_prompt".into(),
-            Value::String(neg.to_owned()),
-        );
-    }
-    if !d.avoid.is_empty() {
-        m.insert("avoid".into(), json!(d.avoid));
-    }
-    let mut rw = Map::new();
-    rw.insert("temperature".into(), json!(d.rewriter.temperature));
-    if let Some(et) = d.rewriter.edit_temperature {
-        rw.insert("edit_temperature".into(), json!(et));
-    }
-    rw.insert("max_tokens".into(), json!(d.rewriter.max_tokens));
-    if let Some(emt) = d.rewriter.edit_max_tokens {
-        rw.insert("edit_max_tokens".into(), json!(emt));
-    }
-    if let Some(top_p) = d.rewriter.top_p {
-        rw.insert("top_p".into(), json!(top_p));
-    }
-    if let Some(top_k) = d.rewriter.top_k {
-        rw.insert("top_k".into(), json!(top_k));
-    }
-    if let Some(thinking) = d.rewriter.thinking {
-        rw.insert("thinking".into(), json!(thinking));
-    }
-    m.insert("rewriter".into(), Value::Object(rw));
-
-    if let Some(rec) = d.recommended {
-        let mut r = Map::new();
-        if let Some(cfg) = rec.cfg {
-            r.insert("cfg".into(), json!(cfg));
-        }
-        if let Some(steps) = rec.steps {
-            r.insert("steps".into(), json!(steps));
-        }
-        if let Some(mp) = rec.megapixels {
-            r.insert("megapixels".into(), json!(mp));
-        }
-        if !rec.aspect_ratios.is_empty() {
-            r.insert("aspect_ratios".into(), json!(rec.aspect_ratios));
-        }
-        m.insert("recommended".into(), Value::Object(r));
-    }
-    if d.visual_traits_only {
-        m.insert("visual_traits_only".into(), Value::Bool(true));
-    }
-    if d.edit_mode_on_image_refs {
-        m.insert("edit_mode_on_image_refs".into(), Value::Bool(true));
-    }
-    if d.suggest_aspect_ratio_in_json {
-        m.insert("suggest_aspect_ratio_in_json".into(), Value::Bool(true));
-    }
-    if let Some(note) = d.photoreal_variant_note {
-        m.insert("photoreal_variant_note".into(), Value::String(note.to_owned()));
-    }
-    if let Some(note) = d.stylized_variant_note {
-        m.insert("stylized_variant_note".into(), Value::String(note.to_owned()));
-    }
-    if !d.extra_hard_rules.is_empty() {
-        m.insert("extra_hard_rules".into(), json!(d.extra_hard_rules));
-    }
-    if let Some(schema) = d.json_schema {
-        m.insert("json_schema".into(), schema.to_json());
-    }
-    if let Some(edit_schema) = d.edit_json_schema {
-        m.insert("edit_json_schema".into(), edit_schema.to_json());
     }
     Value::Object(m)
 }

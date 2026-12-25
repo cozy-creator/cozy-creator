@@ -133,15 +133,6 @@ impl CacheState {
     }
 }
 
-/// Built-in LLM packages that should never recursively enhance their own prompts.
-pub(crate) fn is_llm_package(package: &str) -> bool {
-    let short = package
-        .trim()
-        .strip_prefix("_/")
-        .unwrap_or(package.trim());
-    matches!(short, "qwen4" | "qwen3" | "qwen3.5" | "qwen3.6")
-}
-
 /// Memoized, in-flight coalesced prompt enhancement service owned by [`Api`].
 #[derive(Default)]
 pub(crate) struct EnhancerService {
@@ -315,7 +306,7 @@ impl EnhancerService {
     ) -> Result<EnhanceOutcome, Error> {
         if req.mode == EnhancerMode::Off
             || req.canonical.prompt.trim().is_empty()
-            || is_llm_package(req.package)
+            || !req.callable.allows_prompt_enhancement()
         {
             return Ok(EnhanceOutcome::Off);
         }
@@ -431,7 +422,6 @@ impl EnhancerService {
                     return Ok(EnhanceOutcome::Skipped { note: msg });
                 };
 
-                let loras = resolve_official_loras(&cfg, req.callable, req.made);
                 let (system, user) = format_official_prompts(&cfg, req.canonical, has_images);
                 let official_sig = guide_sha256(&format!("{}|{checkpoint}|{system}", cfg.target));
                 let cache_key = req.canonical.cache_key(req.model_target, req.mode, &official_sig);
@@ -447,7 +437,7 @@ impl EnhancerService {
                     req.hub,
                     req.agreed,
                 ) {
-                    Ok(backend) => backend.with_override(cfg.target.clone(), checkpoint.clone(), loras),
+                    Ok(backend) => backend.with_override(cfg.target.clone(), checkpoint.clone(), Vec::new()),
                     Err(err) => {
                         if req.hard_fail {
                             return Err(err);
@@ -797,28 +787,6 @@ fn resolve_official_checkpoint(
     None
 }
 
-fn resolve_official_loras(
-    cfg: &NativeRewriterConfig,
-    callable: &Callable,
-    made: &Map<String, Value>,
-) -> Vec<String> {
-    let Some(lora_slot) = cfg.lora_slot.as_deref() else {
-        return Vec::new();
-    };
-    if let Some(overridden) = slot_override_ref(made, lora_slot) {
-        return vec![overridden];
-    }
-    callable
-        .models
-        .iter()
-        .find(|s| ::api::model_ref::slot_leaf(&s.param).eq_ignore_ascii_case(lora_slot))
-        .and_then(|s| s.default.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| vec![s.to_owned()])
-        .unwrap_or_default()
-}
-
 fn format_official_prompts(
     cfg: &NativeRewriterConfig,
     canonical: &CanonicalPrompt,
@@ -864,31 +832,6 @@ fn format_official_prompts(
             lines.push(draft.to_owned());
             lines.join("\n")
         }
-        NativeUserFormatConfig::ReferenceAspectRatiosPrefix {
-            header,
-            item_template,
-            separator,
-            body_template,
-        } => {
-            let body = body_template.replace("{draft}", draft);
-            let count = canonical
-                .media
-                .iter()
-                .filter(|m| m.kind.eq_ignore_ascii_case("image"))
-                .count();
-            if count == 0 {
-                body
-            } else {
-                let items: Vec<String> = (1..=count)
-                    .map(|n| {
-                        item_template
-                            .replace("{n}", &n.to_string())
-                            .replace("{ratio}", canonical.aspect_ratio.as_deref().unwrap_or("1:1"))
-                    })
-                    .collect();
-                format!("{header}\n{}{separator}{body}", items.join("\n"))
-            }
-        }
     };
     (system, user)
 }
@@ -899,15 +842,6 @@ pub(crate) fn unwrap_native_output(cfg: &NativeOutputUnwrapConfig, raw: &str) ->
     let trimmed = cleaned.trim();
     match cfg {
         NativeOutputUnwrapConfig::None => trimmed.to_owned(),
-        NativeOutputUnwrapConfig::StripTagPairs { open, close } => {
-            if let Some(start) = trimmed.find(open.as_str()) {
-                let after = &trimmed[start + open.len()..];
-                if let Some(end) = after.find(close.as_str()) {
-                    return after[..end].trim().to_owned();
-                }
-            }
-            trimmed.to_owned()
-        }
         NativeOutputUnwrapConfig::JsonField { keys } => {
             extract_json_string_field(trimmed, keys).unwrap_or_else(|| trimmed.to_owned())
         }
@@ -1011,7 +945,7 @@ mod tests {
                 c,
                 mode,
                 mode.label().to_owned(),
-                "openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into(),
+                "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into(),
                 false,
                 false,
                 || async move {

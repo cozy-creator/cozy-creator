@@ -472,6 +472,9 @@ pub(crate) struct Asset {
     /// The file its box showed of its own when it was deleted, which no version holds: an imported picture's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// Media held for Undo by a composite box, independent of the source boxes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub held_media: BTreeSet<String>,
 }
 
 /// What stopped the last try at it, on `inputs`: kept until a version lands or it's tried again, so a reader who wasn't watching hears it too.
@@ -526,7 +529,7 @@ impl Asset {
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
     pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
-        self.on_record().flat_map(Version::kept).chain(&self.held)
+        self.on_record().flat_map(Version::kept).chain(&self.held).chain(&self.held_media)
     }
 
     /// A delete set it aside and its undo window ended by `now`: nothing brings it back.
@@ -877,6 +880,9 @@ pub(crate) struct Take {
     /// A chat's: how it was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<super::chat::Next>,
+    /// The destination of a generated Character take, independent of later edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -1071,7 +1077,7 @@ impl Lock {
     /// Every sha256 a version or a run has on record here, of any asset, discarded too: all `reclaim` may delete, once nothing uses it.
     pub(crate) fn recorded(&self) -> BTreeSet<String> {
         let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
-        let held = self.assets.values().filter_map(|row| row.held.as_deref());
+        let held = self.assets.values().flat_map(|row| row.held.iter().chain(&row.held_media)).map(String::as_str);
         self.named(|_| true).into_iter().chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
 
@@ -1098,6 +1104,7 @@ impl Lock {
         let at = latest(!id.is_empty()).or_else(|| latest(false));
         let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
         (held.deleted_ms, held.held) = (None, None);
+        held.held_media.clear();
         if held.on_record().next().is_some() {
             self.assets.insert(key, held);
         }
@@ -1105,13 +1112,14 @@ impl Lock {
     }
 
     /// Box `name` deleted now: its row and `pin`, the file it showed of its own, set aside for Undo under `id`, its box's.
-    pub(crate) fn set_aside(&mut self, name: &str, id: &str, pin: Option<String>) {
+    pub(crate) fn set_aside(&mut self, name: &str, id: &str, pin: Option<String>, media: BTreeSet<String>) {
         let key = self.row_of(name);
-        if pin.is_some() || self.assets.contains_key(&key) {
+        if pin.is_some() || !media.is_empty() || self.assets.contains_key(&key) {
             let row = self.asset_mut(name, "");
             if row.id.is_empty() {
                 id.clone_into(&mut row.id);
             }
+            row.held_media = media;
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
         self.bury(&key);
@@ -3392,7 +3400,10 @@ impl Folder {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
         let paths: Vec<(String, PathBuf)> = self.act(|| {
             let lock = self.lock()?;
-            let named = lock.recorded();
+            let mut named = lock.recorded();
+            if sha256s.iter().any(|digest| !named.contains(digest)) {
+                super::media_refs::retain(&super::Doc::load(self)?, &lock, &mut named);
+            }
             let unused: Vec<String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).cloned().collect();
             if unused.is_empty() {
                 return Ok(vec![]);
@@ -3977,7 +3988,7 @@ mod audit_tests {
         assert!(plain_json.get("routed").is_none());
 
         let routed = api::calcifer::project::AutoRouteProvenance {
-            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into()),
             tool: "sdxl/image".into(),
             checkpoint: Some("crody/nova-anime-xl".into()),
             loras: vec![api::calcifer::project::AutoRouteLora {

@@ -1186,8 +1186,32 @@ impl<'g> Ops<'g> {
         self.net.ple_gate_value(key, query, value)
     }
 
+    /// `scale * sum_s(x[t, s] * sigmoid(gate[t, s]))`: `S` parallel streams `[T, S, D]` into `[T, D]`,
+    /// under a gate per element (`[T, S, D]`, its values before the sigmoid). The read side of gated hyper-connections.
+    pub fn gated_stream_sum(
+        &self,
+        x: Value<'g>,
+        gate: Value<'g>,
+        scale: f32,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.gated_stream_sum(x, gate, scale)
+    }
+
+    /// `x[t, s] + scale * sigmoid(gate[t, s]) * y[t]`: `y: [T, D]` into each stream of `x: [T, S, D]`,
+    /// under a gate per stream (`[T, S]`, its values before the sigmoid). The write side of gated hyper-connections.
+    pub fn gated_stream_add(
+        &self,
+        x: Value<'g>,
+        y: Value<'g>,
+        gate: Value<'g>,
+        scale: f32,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.gated_stream_add(x, y, gate, scale)
+    }
+
+    /// QSA sparse lightning-indexer cache update + additive top-k attention mask builder.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn qsa_index_mask(
+    pub fn qsa_index_mask(
         &self,
         name: &str,
         idx_q: Value<'g>,

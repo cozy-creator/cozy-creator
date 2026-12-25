@@ -12,6 +12,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exec::expert_slots::ExpertSlots;
 use crate::exec::ulysses::UlyssesRankConfig;
 pub use crate::DType;
 pub use crate::shape::Layout;
@@ -1365,6 +1366,8 @@ pub enum OpTag {
     DeltaNet,
     GdnDecayGate,
     PleGateValue,
+    GatedStreamSum,
+    GatedStreamAdd,
     QsaIndexMask,
     TimestepEmbedding,
     Tap,
@@ -1435,6 +1438,8 @@ impl OpTag {
         Self::DeltaNet,
         Self::GdnDecayGate,
         Self::PleGateValue,
+        Self::GatedStreamSum,
+        Self::GatedStreamAdd,
         Self::QsaIndexMask,
         Self::TimestepEmbedding,
         Self::Tap,
@@ -1505,6 +1510,8 @@ impl OpTag {
             Self::DeltaNet => "delta_net",
             Self::GdnDecayGate => "gdn_decay_gate",
             Self::PleGateValue => "ple_gate_value",
+            Self::GatedStreamSum => "gated_stream_sum",
+            Self::GatedStreamAdd => "gated_stream_add",
             Self::QsaIndexMask => "qsa_index_mask",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
@@ -1837,6 +1844,9 @@ pub enum OpKind {
         /// Optional packed 3D `[experts, out, in]` routed expert weights (GGUF MoE layout).
         #[serde(default)]
         packed_experts: Option<MoeExpertWeights>,
+        /// Set when only some of the packed experts are on the card ([`OpGraph::with_expert_slots`]).
+        #[serde(default)]
+        expert_slots: Option<ExpertSlots>,
         shared_weights: Vec<MoeExpertWeights>,
     },
     /// Logical token embedding row gather from a named checkpoint table (`cr-445`).
@@ -1909,6 +1919,16 @@ pub enum OpKind {
     /// `s = dot(key[t,h], query[t,h]) / sqrt(d)`, `gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`,
     /// `out[t,h,c] = value[t,c] * gate` (`inputs = [key, query, value]`, `outputs = [out]`).
     PleGateValue,
+    /// `out[t] = scale * sum_s(x[t, s] * sigmoid(gate[t, s]))` over `inputs = [x, gate]`, both
+    /// `[T, S, D]`; summed in F32 and rounded once.
+    GatedStreamSum {
+        scale: CanonicalF32,
+    },
+    /// `out[t, s] = x[t, s] + scale * sigmoid(gate[t, s]) * y[t]` over `inputs = [x: [T, S, D],
+    /// y: [T, D], gate: [T, S]]`; added in F32 and rounded once.
+    GatedStreamAdd {
+        scale: CanonicalF32,
+    },
     /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
     QsaIndexMask {
         n_idx_heads: usize,
@@ -2044,6 +2064,8 @@ impl OpKind {
             Self::DeltaNet { .. } => OpTag::DeltaNet,
             Self::GdnDecayGate { .. } => OpTag::GdnDecayGate,
             Self::PleGateValue => OpTag::PleGateValue,
+            Self::GatedStreamSum { .. } => OpTag::GatedStreamSum,
+            Self::GatedStreamAdd { .. } => OpTag::GatedStreamAdd,
             Self::QsaIndexMask { .. } => OpTag::QsaIndexMask,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
@@ -2131,6 +2153,8 @@ impl OpKind {
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
             | Self::PleGateValue
+            | Self::GatedStreamSum { .. }
+            | Self::GatedStreamAdd { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => None,
         }
@@ -2228,6 +2252,7 @@ impl OpKind {
                 router_bias,
                 expert_weights,
                 packed_experts,
+                expert_slots,
                 shared_weights,
                 ..
             } => {
@@ -2235,8 +2260,12 @@ impl OpKind {
                 if let Some(b) = router_bias {
                     out.push(b);
                 }
+                if let Some(slots) = expert_slots {
+                    out.push(&slots.room);
+                }
                 for ew in packed_experts
                     .iter()
+                    .filter(|_| expert_slots.is_none())
                     .chain(expert_weights.iter())
                     .chain(shared_weights.iter())
                 {
@@ -2289,6 +2318,8 @@ impl OpKind {
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
             | Self::PleGateValue
+            | Self::GatedStreamSum { .. }
+            | Self::GatedStreamAdd { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => {}
         }
@@ -2365,6 +2396,8 @@ impl OpKind {
             | Self::DeltaNet { .. }
             | Self::GdnDecayGate { .. }
             | Self::PleGateValue
+            | Self::GatedStreamSum { .. }
+            | Self::GatedStreamAdd { .. }
             | Self::QsaIndexMask { .. }
             | Self::Conv1d { .. }
             | Self::ConvTranspose1d { .. }
@@ -3109,6 +3142,7 @@ impl CanonicalHasher {
                 router_bias,
                 expert_weights,
                 packed_experts,
+                expert_slots,
                 shared_weights,
             } => {
                 self.write_usize(*experts);
@@ -3144,6 +3178,11 @@ impl CanonicalHasher {
                     self.write_opt_weight(pe.gate_proj.as_ref());
                     self.write_weight_ref(&pe.up_proj);
                     self.write_weight_ref(&pe.down_proj);
+                }
+                if let Some(slots) = expert_slots {
+                    self.write_u8(2);
+                    self.write_usize(slots.count);
+                    self.write_weight_ref(&slots.room);
                 }
                 self.write_usize(shared_weights.len());
                 for ew in shared_weights {
@@ -3274,6 +3313,9 @@ impl CanonicalHasher {
                 self.write_weight_ref(dt_bias);
             }
             OpKind::PleGateValue => {}
+            OpKind::GatedStreamSum { scale } | OpKind::GatedStreamAdd { scale } => {
+                self.write_u32(scale.to_bits());
+            }
             OpKind::QsaIndexMask {
                 n_idx_heads,
                 idx_dim,
@@ -3419,6 +3461,10 @@ impl CanonicalHasher {
 pub struct OpGraph {
     pub values: Vec<ValueInfo>,
     pub inputs: Vec<ValId>,
+    /// The inputs that kernels read and write where their owner holds them (`ExecInput::DeviceDirect`).
+    /// A plan gives them no room.
+    #[serde(default)]
+    pub in_place: BTreeSet<ValId>,
     pub outputs: Vec<ValId>,
     pub states: Vec<StateDecl>,
     pub nodes: Vec<OpNode>,
@@ -3449,6 +3495,13 @@ impl OpGraph {
         cloned.ulysses_rank = rank_cfg;
         cloned.fingerprint = cloned.compute_fingerprint();
         Ok(cloned)
+    }
+
+    /// This graph with `inputs` read and written in place.
+    pub fn with_in_place(mut self, inputs: BTreeSet<ValId>) -> Self {
+        self.in_place = inputs;
+        self.fingerprint = self.compute_fingerprint();
+        self
     }
 
     /// Returns `true` when any attention node opts into Ulysses sequence parallelism.
@@ -3493,6 +3546,51 @@ impl OpGraph {
         self.nodes.get(id.index())
     }
 
+    /// Keeps `count` experts of every mixture on the card and the others in page-locked RAM. A mixture of no more than
+    /// `count` stays whole.
+    pub fn with_expert_slots(mut self, count: usize) -> Result<Self, GraphError> {
+        let mut rooms = BTreeMap::new();
+        for node in &mut self.nodes {
+            let OpKind::Moe { experts, top_k, hidden, act, packed_experts, expert_slots, .. } = &mut node.op else {
+                continue;
+            };
+            if count >= *experts {
+                continue;
+            }
+            let slots = ExpertSlots::new(count, *experts, *top_k, *hidden, *act, packed_experts.as_ref())
+                .map_err(|reason| GraphError::InvalidTensor { context: node.name.clone(), reason })?;
+            for w in packed_experts.iter().flat_map(|w| [w.gate_proj.as_ref(), Some(&w.up_proj), Some(&w.down_proj)]) {
+                rooms.extend(w.map(|w| (w.scoped_cache_key(), slots.room.clone())));
+            }
+            *expert_slots = Some(slots);
+        }
+        let swap = |weights: &mut Vec<WeightRef>| {
+            let swapped = std::mem::take(weights).into_iter().map(|w| {
+                let w = rooms.get(&w.scoped_cache_key()).cloned().unwrap_or(w);
+                (w.scoped_cache_key(), w)
+            });
+            *weights = swapped.collect::<BTreeMap<_, _>>().into_values().collect();
+            weights.iter().fold(0u64, |sum, w| sum.saturating_add(w.bytes))
+        };
+        self.pinned_weight_bytes = swap(&mut self.pinned_weights);
+        for block in &mut self.blocks {
+            block.weight_bytes = swap(&mut block.weights);
+        }
+        self.fingerprint = self.compute_fingerprint();
+        Ok(self)
+    }
+
+    /// The mixtures that keep only some experts on the card, by the key of their room there: slots, weights, experts.
+    pub(crate) fn expert_rooms(&self) -> BTreeMap<(String, String), (&ExpertSlots, &MoeExpertWeights, usize)> {
+        let rooms = self.nodes.iter().filter_map(|node| match &node.op {
+            OpKind::Moe { experts, packed_experts: Some(w), expert_slots: Some(slots), .. } => {
+                Some((slots.room.scoped_cache_key(), (slots, w, *experts)))
+            }
+            _ => None,
+        });
+        rooms.collect()
+    }
+
     /// Total deduplicated weight bytes across all blocks.
     pub fn total_block_weight_bytes(&self) -> u64 {
         self.blocks
@@ -3515,6 +3613,11 @@ impl OpGraph {
 
         h.write_usize(self.inputs.len());
         for &inp in &self.inputs {
+            h.write_u32(inp.0);
+        }
+
+        h.write_usize(self.in_place.len());
+        for &inp in &self.in_place {
             h.write_u32(inp.0);
         }
 
@@ -4240,6 +4343,7 @@ impl GraphBuilder {
         let mut graph = OpGraph {
             values: self.values,
             inputs: self.inputs,
+            in_place: BTreeSet::new(),
             outputs: self.outputs,
             states: self.states,
             nodes: self.nodes,

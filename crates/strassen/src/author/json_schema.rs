@@ -33,12 +33,13 @@ const MAX_DEPTH: usize = 256;
 static ANYTHING: LazyLock<Value> = LazyLock::new(|| Value::Object(Map::new()));
 
 /// Why a schema can't be followed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refused {
     Unsupported(String),
     Invalid(String),
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct JsonSchema(Value);
 
 impl JsonSchema {

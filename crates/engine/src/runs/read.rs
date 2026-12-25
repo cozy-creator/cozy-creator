@@ -1737,9 +1737,7 @@ impl Runs {
             let Some(mut event) = log.event(event) else { continue };
             if let v1::Event::Outcome(outcome) = &mut event.event {
                 let record = self.record(actor, id)?;
-                let measured = (self.service.engine)
-                    .read_journal(|journal| journal.measurements(&record.id))
-                    .map_err(problem)?;
+                let measured = self.service.engine.measurements(&record.id).map_err(problem)?;
                 outcome.gpu_width = (record.width > 0).then_some(record.width).or_else(|| {
                     let v: Value = serde_json::from_slice(measured.as_deref()?).ok()?;
                     v.pointer("/execution/degree").and_then(Value::as_u64)

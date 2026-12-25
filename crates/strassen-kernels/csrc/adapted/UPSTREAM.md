@@ -5,6 +5,7 @@
   - `Comfy-Org/comfy-kitchen` `v0.2.37` (`cutlass_gemm_int8.cu`, Apache-2.0) + `v0.2.44` (`ab8e3cb3656344814806ef58622389ffbe0dbedf`, Apache-2.0)
   - `vLLM` TMA INT8/FP8 tile dispatch (`scaled_mm_sm90_int8_dispatch.cuh`, `scaled_mm_sm120_fp8_dispatch.cuh`, Apache-2.0)
   - `NVIDIA/cutlass` `v4.9.0` (BSD-3-Clause)
+  - `sgl-project/sglang` commit `e5af336a` (`paged_experts.cuh`, Apache-2.0)
   - `mit-han-lab/nunchaku` commit `302e0e9` (`gemm_w4a4.cuh`, Apache-2.0)
 - **Licenses:** Consolidated in `crates/strassen-kernels/{LICENSE,LICENSE-cutlass,NOTICE}`.
 - **Imported base digests (SHA-256 at `b0aa48046191e42d6f70b10334f1e1b95dc15e3c`):**

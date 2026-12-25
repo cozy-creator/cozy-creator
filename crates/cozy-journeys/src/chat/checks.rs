@@ -1273,8 +1273,8 @@ impl Suite {
         Ok(())
     }
 
-    /// 12. Answers under a schema fit it and aren't drafted, on their own and halfway through a conversation, which then
-    /// goes on in words, drafted again if such answers were before.
+    /// 12. Answers under a schema fit it, on their own and halfway through a conversation, which then goes on in words.
+    /// They are drafted if plain answers are.
     fn schemas(&mut self, check: &mut Check) -> Done {
         let project = self.target.project("schemas")?;
         let form = |messages: &[Message], id: &str, wants: &[&str], schema: &Value, seed: u64| {
@@ -1295,12 +1295,6 @@ impl Suite {
                         Err(error) => vec![format!("it isn't JSON: {error}")],
                     });
             }
-            if answer.reply.drafted_tokens > 0 {
-                answer.flags.push(format!(
-                    "{} tokens were drafted under a schema",
-                    answer.reply.drafted_tokens
-                ));
-            }
             answer
         };
         let how = How {
@@ -1318,15 +1312,17 @@ impl Suite {
             &Expected::default(),
             ask,
         ));
+        let mut drafted = 0;
         for case in cases() {
             for seed in 1..=3 {
                 let id = format!("{} {seed}", case.id);
                 let messages = [Message::user(case.ask)];
-                check
-                    .answers
-                    .push(form(&messages, &id, case.wants, &case.schema, seed));
+                let answer = form(&messages, &id, case.wants, &case.schema, seed);
+                drafted += answer.reply.drafted_tokens;
+                check.answers.push(answer);
             }
         }
+        check.number("drafted tokens under a schema", drafted);
         let ask = "I'm cooking dinner for six on Saturday. Suggest one main course.";
         let mut messages = vec![Message::user(ask)];
         let first = self.ask(&project, &messages, how);
@@ -1351,11 +1347,15 @@ impl Suite {
         check.number("drafted tokens after the form", after.drafted_tokens);
         if drafts {
             check.require(
+                drafted > 0,
+                "a plain answer was drafted, and none under a schema",
+            );
+            check.require(
                 after.drafted_tokens > 0,
                 "a plain answer was drafted before the forms, and none after them",
             );
         } else {
-            check.note("no plain answer was drafted here, so drafting after a form wasn't checked");
+            check.note("no plain answer was drafted here, so drafting under a schema and after a form wasn't checked");
         }
         let mut after = judged("after the form", ask, after, &Expected::default(), ask);
         if after.reply.text.trim_start().starts_with('{') {

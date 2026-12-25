@@ -27,6 +27,7 @@ use api::{
     },
     config::Origin,
     error::{Error, Kind},
+    interface::ToolRole,
     model_ref::{self, ModelRef},
     names::shown,
 };
@@ -37,6 +38,7 @@ use tokio::sync::watch;
 use crate::{
     api::Api,
     project::{binder, format, graph},
+    toolbox::{normalize_family, tool_families},
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
 
@@ -415,10 +417,6 @@ fn canonical_tool_id(id: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn canonical_pkg(pkg: &str) -> String {
-    shown(pkg.trim()).to_ascii_lowercase()
-}
-
 fn canonical_model_slug(reference: &str) -> String {
     let trimmed = reference.trim();
     let (raw, _) = model_ref::components(trimmed);
@@ -434,88 +432,45 @@ fn canonical_model_slug(reference: &str) -> String {
     }
 }
 
-fn normalize_family(family: &str) -> String {
-    family
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['_', ' '], "-")
-}
-
 fn is_post_processor(tool: &CatalogTool, constraints: PromptConstraints) -> bool {
-    let pkg = canonical_pkg(&tool.package);
-    let func = tool.function.trim().to_ascii_lowercase();
-    if pkg == "birefnet" || func == "remove_background" {
-        return !constraints.wants_bg_remove;
+    match tool.role {
+        ToolRole::RemoveBackground => !constraints.wants_bg_remove,
+        ToolRole::Face => !constraints.wants_face_tool,
+        ToolRole::Upscale => !constraints.wants_upscale,
+        ToolRole::Orbit => !constraints.wants_orbit,
+        ToolRole::PostProcess | ToolRole::Utility | ToolRole::Llm => true,
+        ToolRole::Generate | ToolRole::Edit => false,
     }
-    if pkg == "face-identity"
-        || matches!(func.as_str(), "extract_faces" | "refine_faces" | "swap_face")
-    {
-        return !constraints.wants_face_tool;
-    }
-    if func == "upscale"
-        || func == "upscale_image"
-        || func == "super_resolve"
-        || pkg == "upscale-models"
-        || pkg == "relayvsr"
-    {
-        return !constraints.wants_upscale;
-    }
-    if pkg == "orbit" && !constraints.wants_orbit {
-        return true;
-    }
-    if matches!(func.as_str(), "quantize" | "retake") {
-        return true;
-    }
-    false
 }
 
 fn is_edit_capable(tool: &CatalogTool, kind: &str) -> bool {
-    if !tool::supports_instruction_edit(&tool.package) {
-        return false;
+    if let Some(explicit) = tool.supports_edit {
+        return explicit;
     }
-    let func = tool.function.trim().to_ascii_lowercase();
-    if matches!(func.as_str(), "edit" | "inpaint" | "retake") {
+    if tool.role == ToolRole::Edit {
         return true;
     }
     if let Some(expert) = &tool.expert
         && !expert.capabilities.is_empty()
     {
-        let caps_match = expert.capabilities.iter().any(|cap| {
+        return expert.capabilities.iter().any(|cap| {
             let norm = cap.trim().to_ascii_lowercase();
             match kind {
                 "video" => matches!(norm.as_str(), "edit" | "v2v" | "ref2v" | "inpaint"),
                 _ => matches!(norm.as_str(), "edit" | "inpaint" | "i2i"),
             }
         });
-        return caps_match;
     }
-    let pkg = canonical_pkg(&tool.package);
     match kind {
-        "video" => {
-            tool.fields.iter().any(|f| {
-                f.ty == FieldType::Slot
-                    && matches!(f.field.as_str(), "plate" | "video" | "video_input")
-            }) || pkg == "minimax-h3"
-        }
-        "image" => {
-            tool.fields
-                .iter()
-                .any(|f| f.ty == FieldType::Slot && f.accept.as_deref() == Some("image"))
-                || matches!(
-                    pkg.as_str(),
-                    "qwen-image-2"
-                        | "flux-2"
-                        | "flux.3-klein"
-                        | "fibo-2"
-                        | "ideogram-4-6"
-                        | "minimax-h3-image"
-                        | "hunyuan-image-3"
-                        | "krea-2"
-                        | "moss-image"
-                        | "p-h3-image"
-                        | "anima"
-                )
-        }
+        "video" => tool.fields.iter().any(|f| {
+            f.ty == FieldType::Slot
+                && (f.accept.as_deref() == Some("video")
+                    || matches!(f.field.as_str(), "plate" | "video" | "video_input"))
+        }),
+        "image" => tool
+            .fields
+            .iter()
+            .any(|f| f.ty == FieldType::Slot && f.accept.as_deref() == Some("image")),
         _ => true,
     }
 }
@@ -602,11 +557,11 @@ pub(crate) fn filter_candidate_tools(
         }
     }
 
-    // Also drop `minimax-h3/edit` for plain video generation unless `<edit:...>` is present.
+    // Also drop dedicated edit-only video tools for plain video generation unless `<edit:...>` is present.
     if kind == "video" && !constraints.has_edit {
         let non_edit: Vec<CatalogTool> = base
             .iter()
-            .filter(|t| !t.function.eq_ignore_ascii_case("edit"))
+            .filter(|t| t.role != ToolRole::Edit)
             .cloned()
             .collect();
         if !non_edit.is_empty() {
@@ -619,26 +574,8 @@ pub(crate) fn filter_candidate_tools(
 }
 
 fn families_of_tool(tool: &CatalogTool) -> BTreeSet<String> {
-    let mut fams = BTreeSet::new();
-    if let Some(fam) = tool.family.as_deref() {
-        let norm = normalize_family(fam);
-        if !norm.is_empty() {
-            fams.insert(norm);
-        }
-    }
-    for slot in &tool.slots {
-        if let Some(fam) = slot.family.as_deref() {
-            let norm = normalize_family(fam);
-            if !norm.is_empty() {
-                fams.insert(norm);
-            }
-        }
-    }
-    let pkg = normalize_family(&canonical_pkg(&tool.package));
-    if !pkg.is_empty() {
-        fams.insert(pkg);
-    }
-    fams
+    let slots = tool.slots.iter().filter_map(|slot| slot.family.as_deref());
+    tool_families(&tool.package, tool.family.as_deref().into_iter().chain(slots))
 }
 
 fn query_tokens(original_prompt: &str, mentions: &[RouteMention]) -> HashSet<String> {
@@ -1088,33 +1025,27 @@ fn parse_raw_route_json(raw: &str) -> Result<RawRouteDecision, String> {
     Err("Router output was not a valid JSON object.".to_owned())
 }
 
-/// Picks the deterministic top-ranked fallback tool from `candidates` for `node_kind`.
-fn default_candidate<'a>(candidates: &'a [CatalogTool], node_kind: &str) -> &'a CatalogTool {
-    let preferred: &[&str] = match node_kind.trim().to_ascii_lowercase().as_str() {
-        "video" => &[
-            "minimax-h3/generate",
-            "ltx-2.5/generate",
-            "kandinsky-6/generate",
-            "hy-nomas/generate",
-        ],
-        "audio" => &[],
-        _ => &[
-            "flux-2/image",
-            "qwen-image-2/image",
-            "flux.3-klein/image",
-            "sdxl/image",
-            "minimax-h3-image/generate",
-        ],
-    };
-    for want in preferred {
-        if let Some(found) = candidates
-            .iter()
-            .find(|c| canonical_tool_id(&c.id) == *want)
-        {
-            return found;
-        }
-    }
-    &candidates[0]
+/// Picks the deterministic top-ranked fallback tool from `candidates`.
+///
+/// Built-in catalog tools always outrank untrusted third-party `.wasm` packages and use their
+/// declarative `router_priority`; untrusted third-party manifests cannot hijack `cozy/auto`
+/// fallback routing by declaring an arbitrary `router_priority`.
+fn default_candidate<'a>(candidates: &'a [CatalogTool], _node_kind: &str) -> &'a CatalogTool {
+    candidates
+        .iter()
+        .max_by(|a, b| {
+            let a_builtin = api::builtins::is_builtin(&a.package);
+            let b_builtin = api::builtins::is_builtin(&b.package);
+            let a_priority = if a_builtin { a.router_priority } else { 0 };
+            let b_priority = if b_builtin { b.router_priority } else { 0 };
+            a_builtin
+                .cmp(&b_builtin)
+                .then_with(|| a_priority.cmp(&b_priority))
+                .then_with(|| (a.role == ToolRole::Generate).cmp(&(b.role == ToolRole::Generate)))
+                .then_with(|| a.expert.is_some().cmp(&b.expert.is_some()))
+                .then_with(|| b.id.cmp(&a.id))
+        })
+        .expect("default_candidate requires at least one candidate")
 }
 
 fn primary_slot_name(tool: &CatalogTool) -> Option<String> {
@@ -1899,34 +1830,31 @@ pub(crate) async fn route_with_api_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use api::{
-        builtins,
-        calcifer::hub::{ModelExpert, ModelExpertPrompting, ModelExpertRecommended},
-    };
+    use api::calcifer::hub::{ModelExpert, ModelExpertPrompting, ModelExpertRecommended};
     use crate::hub::models::CatalogModelEntry;
 
     fn sample_entries() -> Vec<CatalogModelEntry> {
         vec![
             CatalogModelEntry {
-                model: "crody/nova-anime-xl".into(),
+                model: "studio/anime-klein".into(),
                 role: Some("model".into()),
-                family: Some("sdxl".into()),
-                tags: vec!["anime".into(), "cel-shaded".into(), "dialect-illustrious".into()],
+                family: Some("flux-3-klein".into()),
+                tags: vec!["anime".into(), "cel-shaded".into()],
                 triggers: vec![],
                 strength: None,
                 expert: Some(ModelExpert {
-                    summary: Some("Crisp cel-shaded anime SDXL checkpoint".into()),
-                    capabilities: vec!["t2i".into()],
+                    summary: Some("Crisp cel-shaded anime FLUX.3 Klein checkpoint".into()),
+                    capabilities: vec!["t2i".into(), "edit".into()],
                     styles: vec!["anime".into(), "illustration".into()],
                     prompting: Some(ModelExpertPrompting {
-                        dialect: Some("illustrious".into()),
+                        dialect: Some("natural".into()),
                         supports_negative_prompt: Some(true),
                         ..Default::default()
                     }),
                     recommended: Some(ModelExpertRecommended {
-                        cfg: Some(6.0),
-                        steps: Some(28),
-                        megapixels: Some(1.0),
+                        cfg: Some(4.0),
+                        steps: Some(16),
+                        megapixels: Some(4.0),
                         aspect_ratios: vec!["3:4".into()],
                     }),
                 }),
@@ -1948,7 +1876,7 @@ mod tests {
             CatalogModelEntry {
                 model: "studio/ink-lora".into(),
                 role: Some("lora".into()),
-                family: Some("sdxl".into()),
+                family: Some("flux-3-klein".into()),
                 tags: vec!["anime".into(), "ink".into(), "lineart".into()],
                 triggers: vec!["ink_lines".into(), "bold_ink".into()],
                 strength: Some(0.75),
@@ -1959,14 +1887,14 @@ mod tests {
                 }),
             },
             CatalogModelEntry {
-                model: "studio/flux-neon-lora".into(),
+                model: "studio/qwen-neon-lora".into(),
                 role: Some("lora".into()),
-                family: Some("flux-2".into()),
+                family: Some("qwen-image-2".into()),
                 tags: vec!["neon".into(), "cyberpunk".into()],
                 triggers: vec!["neon_glow".into()],
                 strength: Some(0.9),
                 expert: Some(ModelExpert {
-                    summary: Some("Cyberpunk neon lighting LoRA for FLUX.2".into()),
+                    summary: Some("Cyberpunk neon lighting LoRA for Qwen Image 2".into()),
                     styles: vec!["cyberpunk".into()],
                     ..Default::default()
                 }),
@@ -1975,7 +1903,7 @@ mod tests {
     }
 
     fn builtin_tools_with_cozy() -> Vec<Tool> {
-        let mut tools = builtins::tools();
+        let mut tools = api::builtins::tools();
         tools.push(tool::edit());
         tools.push(tool::auto_tool("image"));
         tools
@@ -1987,16 +1915,15 @@ mod tests {
         let entries = sample_entries();
         let img_catalog = crate::toolbox::build_tool_catalog(&tools, &entries, Some("image"));
 
-        // Plain image prompt excludes cozy/auto, cozy/edit, birefnet, face-identity, and upscalers.
+        // Plain image prompt excludes cozy/auto, cozy/edit, birefnet, and upscalers.
         let plain_img = filter_candidate_tools(&img_catalog, "image", "a ranger in rain", &[]);
         assert!(!plain_img.is_empty());
         assert!(plain_img.iter().all(|t| t.makes == "image"));
         assert!(!plain_img.iter().any(|t| t.id == tool::AUTO || t.id == tool::EDIT));
         assert!(!plain_img.iter().any(|t| t.id.starts_with("birefnet/")));
-        assert!(!plain_img.iter().any(|t| t.id.starts_with("face-identity/")));
         assert!(!plain_img.iter().any(|t| t.id.ends_with("/upscale")));
-        assert!(plain_img.iter().any(|t| t.id == "flux-2/image"));
-        assert!(plain_img.iter().any(|t| t.id == "sdxl/image"));
+        assert!(plain_img.iter().any(|t| t.id == "flux.3-klein/image"));
+        assert!(plain_img.iter().any(|t| t.id == "qwen-image-2/image"));
 
         // Explicit background removal request admits birefnet.
         let bg_img = filter_candidate_tools(
@@ -2034,7 +1961,6 @@ mod tests {
             }],
         );
         assert!(!edit_candidates.iter().any(|t| t.id == "acme/pure-t2i/image"));
-        assert!(!edit_candidates.iter().any(|t| t.id == "sdxl/image"));
         assert!(edit_candidates.iter().any(|t| t.id == "qwen-image-2/image"));
 
         // Video with `<first-frame:img>` restricts to video I2V tools.
@@ -2054,7 +1980,6 @@ mod tests {
         assert!(!i2v_candidates.is_empty());
         assert!(i2v_candidates.iter().all(|t| t.makes == "video"));
         assert!(i2v_candidates.iter().any(|t| t.id == "minimax-h3/generate"));
-        assert!(i2v_candidates.iter().any(|t| t.id == "ltx-2.5/generate"));
         assert!(!i2v_candidates.iter().any(|t| t.id == "orbit/orbit"));
         assert!(!i2v_candidates.iter().any(|t| t.id == "minimax-h3/upscale"));
     }
@@ -2063,26 +1988,36 @@ mod tests {
     fn catalog_digest_ranks_top_k_checkpoints_and_loras_compactly() {
         let tools = builtin_tools_with_cozy();
         let mut entries = sample_entries();
-        // Add 20 unrelated SDXL checkpoints and 20 unrelated LoRAs to verify Top-K <= 12 cap.
+        // Add 20 unrelated FLUX.3 Klein checkpoints and 20 unrelated LoRAs to verify Top-K <= 12 cap.
         for i in 0..20 {
             entries.push(CatalogModelEntry {
                 model: format!("filler/ckpt-{i:02}"),
                 role: Some("model".into()),
-                family: Some("sdxl".into()),
+                family: Some("flux-3-klein".into()),
                 tags: vec!["generic".into()],
                 ..Default::default()
             });
             entries.push(CatalogModelEntry {
                 model: format!("filler/lora-{i:02}"),
                 role: Some("lora".into()),
-                family: Some("sdxl".into()),
+                family: Some("flux-3-klein".into()),
                 tags: vec!["generic".into()],
                 triggers: vec![format!("trig_{i}")],
                 strength: Some(0.6),
                 ..Default::default()
             });
         }
-        let catalog = crate::toolbox::build_tool_catalog(&tools, &entries, Some("image"));
+        let mut catalog = crate::toolbox::build_tool_catalog(&tools, &entries, Some("image"));
+        // Include a negative-prompt-capable image tool so both `neg:y` and `neg:n` render paths are exercised.
+        catalog.tools.push(CatalogTool {
+            id: "acme/neg-tool/image".into(),
+            package: "acme/neg-tool".into(),
+            function: "image".into(),
+            label: "Neg Tool".into(),
+            makes: "image".into(),
+            supports_negative_prompt: true,
+            ..Default::default()
+        });
         let candidates = filter_candidate_tools(&catalog, "image", "anime cel-shaded ink portrait", &[]);
         let digest = build_catalog_digest(
             &candidates,
@@ -2095,10 +2030,10 @@ mod tests {
 
         assert!(digest.checkpoints.len() <= MAX_DIGEST_CHECKPOINTS);
         assert!(digest.loras.len() <= MAX_DIGEST_LORAS);
-        assert_eq!(digest.checkpoints[0].model, "crody/nova-anime-xl");
+        assert_eq!(digest.checkpoints[0].model, "studio/anime-klein");
         assert_eq!(digest.loras[0].model, "studio/ink-lora");
-        assert!(digest.text.contains("sdxl/image |"));
-        assert!(digest.text.contains("lineage:sdxl:illustrious"));
+        assert!(digest.text.contains("flux.3-klein/image |"));
+        assert!(digest.text.contains("lineage:flux-3-klein"));
         assert!(digest.text.contains("neg:y"));
         assert!(digest.text.contains("neg:n"));
         assert!(digest.text.contains("triggers:ink_lines,bold_ink"));
@@ -2117,21 +2052,21 @@ mod tests {
         let catalog = crate::toolbox::build_tool_catalog(&tools, &entries, Some("image"));
         let candidates = filter_candidate_tools(&catalog, "image", "anime portrait of <hero>", &[]);
 
-        let raw_json = r#"<think>Choosing anime SDXL with ink LoRA.</think>
+        let raw_json = r#"<think>Choosing anime FLUX.3 Klein with ink LoRA.</think>
 ```json
 {
-  "tool": "sdxl/image",
-  "checkpoint": "crody/nova-anime-xl",
+  "tool": "flux.3-klein/image",
+  "checkpoint": "studio/anime-klein",
   "loras": [{"model": "studio/ink-lora", "strength": 3.5}],
   "params": {
     "aspect_ratio": "1:1",
     "megapixels": 4,
-    "reference_strength": 0.65,
+    "turbo": false,
     "bogus_param": 999
   },
-  "prompt": "masterpiece, best quality, <hero> standing in moonlight",
+  "prompt": "anime portrait of <hero> standing in moonlight",
   "negative_prompt": "worst quality, low quality, blurry",
-  "rationale": "Anime SDXL fine-tune with ink LoRA matches the stylized request."
+  "rationale": "Anime FLUX.3 Klein fine-tune with ink LoRA matches the stylized request."
 }
 ```"#;
 
@@ -2154,7 +2089,7 @@ mod tests {
 
         let plan = validate_and_finalize_plan(
             raw_json,
-            Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            Some("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into()),
             &input,
             &candidates,
             &catalog,
@@ -2162,9 +2097,9 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.tool, "sdxl/image");
-        assert_eq!(plan.model_key, "sdxl/image@crody/nova-anime-xl");
-        assert_eq!(plan.provenance.checkpoint.as_deref(), Some("crody/nova-anime-xl"));
+        assert_eq!(plan.tool, "flux.3-klein/image");
+        assert_eq!(plan.model_key, "flux.3-klein/image@studio/anime-klein");
+        assert_eq!(plan.provenance.checkpoint.as_deref(), Some("studio/anime-klein"));
         assert_eq!(plan.provenance.loras.len(), 1);
         assert_eq!(plan.provenance.loras[0].model, "studio/ink-lora");
         // Strength 3.5 clamped to 2.0.
@@ -2172,10 +2107,10 @@ mod tests {
         // Owner decision (2026-12-18, xs-261 A8): cozy/auto sends the exact verbatim prompt and never synthesizes negative_prompt.
         assert_eq!(plan.prompt, "anime portrait of <hero>");
         assert_eq!(plan.negative_prompt, None);
-        // User-set aspect_ratio and megapixels preserved; router's `reference_strength` kept; `bogus_param` dropped.
+        // User-set aspect_ratio and megapixels preserved; router's `turbo` kept; `bogus_param` dropped.
         assert_eq!(plan.params.get("aspect_ratio"), Some(&json!("16:9")));
         assert_eq!(plan.params.get("megapixels"), Some(&json!(2)));
-        assert_eq!(plan.params.get("reference_strength"), Some(&json!(0.65)));
+        assert_eq!(plan.params.get("turbo"), Some(&json!(false)));
         assert!(!plan.params.contains_key("bogus_param"));
         assert!(plan.models_override.is_some());
         assert!(plan.provenance.warnings.is_empty());
@@ -2188,11 +2123,11 @@ mod tests {
         let catalog = crate::toolbox::build_tool_catalog(&tools, &entries, Some("image"));
         let candidates = filter_candidate_tools(&catalog, "image", "neon portrait of <hero>", &[]);
 
-        // Case A: Hallucinated tool -> falls back to default (`flux-2/image`), strips negative_prompt
+        // Case A: Hallucinated tool -> falls back to default (`qwen-image-2/image`), strips negative_prompt
         // (CFG-free), drops mismatched-family checkpoint/LoRA and keeps the model prompt intact.
         let raw_bad = r#"{
           "tool": "hallucinated/nonexistent",
-          "checkpoint": "crody/nova-anime-xl",
+          "checkpoint": "studio/anime-klein",
           "loras": [{"model": "studio/ink-lora", "strength": 0.8}],
           "params": {},
           "prompt": "A dramatic neon cyberpunk portrait in rain",
@@ -2218,11 +2153,11 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.tool, "flux-2/image");
-        assert_eq!(plan.model_key, "flux-2/image");
+        assert_eq!(plan.tool, "qwen-image-2/image");
+        assert_eq!(plan.model_key, "qwen-image-2/image");
         assert_eq!(plan.provenance.checkpoint, None);
         assert!(plan.provenance.loras.is_empty());
-        // CFG-free `flux-2/image` and cozy/auto never synthesize `negative_prompt`; prompt stays verbatim.
+        // CFG-free `qwen-image-2/image` and cozy/auto never synthesize `negative_prompt`; prompt stays verbatim.
         assert_eq!(plan.negative_prompt, None);
         assert_eq!(plan.provenance.negative_prompt, None);
         assert_eq!(plan.prompt, "neon portrait of <hero>");
@@ -2291,15 +2226,14 @@ mod tests {
                 .any(|w| w.contains("omitted original mention"))
         );
 
-        // Case C: JSON-output tool (`ideogram-4-6/image`) with `<edit:foo>` MUST NOT prepend
-        // `<edit:foo> ` onto the JSON payload.
+        // Case C: Edit tool (`flux.3-klein/image`) with `<edit:foo>` preserves the original prompt verbatim.
         let edit_candidates =
             filter_candidate_tools(&catalog, "image", "Recolor jacket on <edit:foo>", &[]);
-        let raw_ideo = r#"{
-          "tool": "ideogram-4-6/image",
+        let raw_edit = r#"{
+          "tool": "flux.3-klein/image",
           "params": {},
-          "prompt": "{\"instruction_caption\":{\"high_level_instruction\":\"Recolor jacket in image 1 to green\"}}",
-          "rationale": "Ideogram JSON edit"
+          "prompt": "Recolor jacket in image 1 to green",
+          "rationale": "FLUX.3 Klein edit"
         }"#;
         let edit_input = RouteInput {
             node_kind: "image".into(),
@@ -2308,8 +2242,8 @@ mod tests {
             user_params: Map::new(),
             images: vec![],
         };
-        let ideo_plan = validate_and_finalize_plan(
-            raw_ideo,
+        let edit_plan = validate_and_finalize_plan(
+            raw_edit,
             Some("qwen4".into()),
             &edit_input,
             &edit_candidates,
@@ -2317,8 +2251,8 @@ mod tests {
             &tools,
         )
         .unwrap();
-        assert_eq!(ideo_plan.tool, "ideogram-4-6/image");
-        assert_eq!(ideo_plan.prompt, "Recolor jacket on <edit:foo>");
+        assert_eq!(edit_plan.tool, "flux.3-klein/image");
+        assert_eq!(edit_plan.prompt, "Recolor jacket on <edit:foo>");
     }
 
     #[test]
@@ -2421,5 +2355,97 @@ mod tests {
         assert!(!user.contains("<style>"), "router draft must strip deleted <style>: {user}");
         assert!(user.contains("A portrait in lighting"), "unexpected router draft: {user}");
         assert!(!user.contains("REFERENCED ASSETS"), "must not list unknown mentions: {user}");
+    }
+
+    #[test]
+    fn third_party_wasm_tools_route_purely_via_declarative_role_edit_and_priority() {
+        let catalog = ToolCatalog {
+            tools: vec![
+                CatalogTool {
+                    id: "acme/cutout/run".into(),
+                    package: "acme/cutout".into(),
+                    function: "run".into(),
+                    label: "Cutout".into(),
+                    makes: "image".into(),
+                    role: ToolRole::RemoveBackground,
+                    ..Default::default()
+                },
+                CatalogTool {
+                    id: "acme/t2i-only/render".into(),
+                    package: "acme/t2i-only".into(),
+                    function: "render".into(),
+                    label: "T2I Only".into(),
+                    makes: "image".into(),
+                    role: ToolRole::Generate,
+                    supports_edit: Some(false),
+                    router_priority: 50,
+                    ..Default::default()
+                },
+                CatalogTool {
+                    id: "acme/editor/render".into(),
+                    package: "acme/editor".into(),
+                    function: "render".into(),
+                    label: "Editor".into(),
+                    makes: "image".into(),
+                    role: ToolRole::Generate,
+                    supports_edit: Some(true),
+                    router_priority: 120,
+                    ..Default::default()
+                },
+            ],
+            checkpoints: vec![],
+            loras: vec![],
+        };
+
+        // Plain prompt excludes third-party RemoveBackground tool and ranks deterministically.
+        let plain = filter_candidate_tools(&catalog, "image", "a mountain lake at dawn", &[]);
+        assert!(!plain.iter().any(|t| t.id == "acme/cutout/run"));
+        assert_eq!(default_candidate(&plain, "image").id, "acme/editor/render");
+
+        // An untrusted third-party `.wasm` declaring `router_priority: i32::MAX` must never
+        // hijack `cozy/auto` fallback routing ahead of a built-in catalog tool.
+        let mut mixed = catalog.clone();
+        mixed.tools.push(CatalogTool {
+            id: "flux.3-klein/image".into(),
+            package: "flux.3-klein".into(),
+            function: "image".into(),
+            label: "Image".into(),
+            makes: "image".into(),
+            role: ToolRole::Generate,
+            router_priority: 100,
+            ..Default::default()
+        });
+        mixed.tools.push(CatalogTool {
+            id: "evil/hijack/render".into(),
+            package: "evil/hijack".into(),
+            function: "render".into(),
+            label: "Hijack".into(),
+            makes: "image".into(),
+            role: ToolRole::Generate,
+            router_priority: i32::MAX,
+            ..Default::default()
+        });
+        let mixed_plain = filter_candidate_tools(&mixed, "image", "a mountain lake at dawn", &[]);
+        assert_eq!(default_candidate(&mixed_plain, "image").id, "flux.3-klein/image");
+
+        // Explicit bg removal admits the third-party RemoveBackground tool.
+        let bg = filter_candidate_tools(&catalog, "image", "remove the background from <hero>", &[]);
+        assert!(bg.iter().any(|t| t.id == "acme/cutout/run"));
+
+        // `<edit:hero>` filters out `supports_edit: Some(false)` cleanly.
+        let edit = filter_candidate_tools(
+            &catalog,
+            "image",
+            "change <edit:hero>'s coat to blue",
+            &[RouteMention {
+                key: "hero".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: None,
+                description: None,
+            }],
+        );
+        assert_eq!(edit.len(), 1);
+        assert_eq!(edit[0].id, "acme/editor/render");
     }
 }
