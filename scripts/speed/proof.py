@@ -1,6 +1,6 @@
 # What must hold of a dropped file, by real mouse and keyboard, in a plain and an encrypted project. KIND=plain|sealed.
 from lib import *
-import signal
+import re, signal
 h = Home(); kind = os.environ["KIND"]; proj = W/"projects"/("plainp" if kind == "plain" else "sealed"); d = W/"media"; names = "window.__i().names()"; profile = W/f"profile-{kind}"
 FAILS = []
 def check(what, ok, *more):
@@ -91,8 +91,15 @@ with sync_playwright() as pw:
     def onto_prompt():
         hold(); n = len(g.reqs); g.drop(g.at("draft_0"), fresh("drop1k.png", "f"), fresh("drop1k2.png", "f")); g.wait(1500); g.shot(f"{kind}-4-references"); dbl("draft_0"); g.shot(f"{kind}-4-references-open"); g.p.locator("button[aria-label=Render]").first.click(); g.wait(1200); check("a render that uses the files waits for them", not any("drop1k" in w[2] or "render" in w[1] for w in writes(n)), writes(n))
         let_go(); g.wait(6000); w = [x[1].rsplit("/", 1)[-1] for x in writes(n)]; print("order", w); f = json.dumps(asset("draft_0")["fields"]); check("Calcifer has both files as its references", f.count("drop1k") >= 2, f[:300]); g.shot(f"{kind}-4-saved")
+    def busy():
+        """What the computer does meanwhile, every five seconds."""
+        def written(): return sum(int(l.split()[9]) for l in open("/proc/diskstats") if re.search(r" (sd[a-z]|nvme\d+n\d+|dm-\d+) ", l)) // 2048
+        was = written()
+        while True:
+            time.sleep(5); now = written(); out = subprocess.run("ps -eo pcpu,rss,etimes,args --sort=-pcpu | head -5 | tail -4 | cut -c1-110; ls -t " + str(W) + "/home | head -5 | tr '\\n' ' '; du -sm " + str(W) + "/home | cut -f1", shell=True, capture_output=True, text=True).stdout; print("BUSY", round(os.getloadavg()[0], 1), "written", now - was, "MB |", " | ".join(out.split("\n")), flush=True); was = now
     def while_going():
         """A big file on its way: everything else goes on."""
+        if os.environ.get("BUSY"): import threading; threading.Thread(target=busy, daemon=True).start()
         hold(); at = g.spot(); g.drop(at, fresh("long.mp4", "g")); g.wait(1500); g.shot(f"{kind}-5-video"); g.p.keyboard.press("Enter"); g.wait(400); n = len(g.reqs)
         dbl("draft_1"); box = g.p.locator(".focus-viewport .focus-body [contenteditable]:not([contenteditable=false]), .focus-viewport .focus-body textarea").first; box.click(); g.p.keyboard.press("Control+End"); g.p.keyboard.type(" at dusk"); g.wait(900); esc()
         at = g.at("note"); g.p.mouse.move(at["x"], at["y"]); g.p.mouse.down(); g.p.mouse.move(at["x"] + 40, at["y"] + 160, steps=8); g.p.mouse.up(); g.wait(900); g.p.mouse.click(*[g.at("draft_2")[k] for k in ("x", "y")]); g.wait(300); g.p.keyboard.press("Delete"); g.wait(1200); check("a deleted card goes", "draft_2" not in ns()); g.p.keyboard.press("Control+z"); g.wait(1500); check("Undo brings it back, not the video away", "draft_2" in ns() and any("long" in x for x in ns()), ns())
