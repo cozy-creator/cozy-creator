@@ -1732,6 +1732,10 @@ others?: Array<ClientRun>,
  */
 kept_alive_ms?: number | null,
 /**
+ * Encrypted projects locked there: what they hold isn't counted anywhere here.
+ */
+locked_projects?: number,
+/**
  * Shared status protocol version ([`NODE_PROTOCOL_VERSION`]); 0 from older nodes.
  */
 protocol_version?: number, worker_id: string,

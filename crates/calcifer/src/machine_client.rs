@@ -50,6 +50,19 @@ const PROBES: u32 = 3;
 /// its last picture stands, never a wait with no end (xs-199: a walk's quote waited on one forever).
 const STATUS_WAIT: Duration = Duration::from_secs(15);
 
+/// How often one request opens a project a machine had closed.
+pub(crate) const OPENINGS: usize = 3;
+
+/// The refusal in `result`, when it's that the machine has the request's project closed.
+fn closed(result: &Result<Response, Error>) -> Option<&api::error::Error> {
+    match result {
+        Err(Error::Refused { status: 423, error }) => {
+            matches!(error.code.as_str(), "vault_locked" | "project_locked" | "http_423").then_some(error)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub(crate) enum Error {
     /// The machine refused: its HTTP status and envelope.
@@ -65,6 +78,9 @@ pub(crate) enum Error {
     /// A connection was made and broke, or the request failed on it.
     #[error("{0}")]
     Transport(String),
+    /// The project had been closed there and is open again: it took nothing of this request, which can be sent anew.
+    #[error("{0}")]
+    Opened(String),
     /// It answered what this API does not say: another service on its port, a proxy's error page.
     #[error("{0}")]
     Answer(String),
@@ -516,7 +532,7 @@ impl Machine {
     /// - Retries once on `401 capability_expired` with a freshly minted capability.
     /// - On `423 vault_locked` (or bodyless `HEAD` `423`), derives the SPKI-bound
     ///   `(scope_id_W, K_scope_worker_W)` in RAM when an unlockable scope binder is active,
-    ///   calls `POST /v1/vault-scopes/{scope_id_W}/unlock`, and retries once seamlessly.
+    ///   calls `POST /v1/vault-scopes/{scope_id_W}/unlock`, and retries, up to `OPENINGS` times.
     /// - Never auto-unlocks a `HeaderOnly` / locked project scope.
     async fn send(&self, build: impl Fn() -> RequestBuilder) -> Result<Response, Error> {
         self.send_inner(true, build).await
@@ -538,27 +554,20 @@ impl Machine {
         if need_spki && self.active_scope_needs_spki() && self.cached_spki_id().is_none() {
             self.ensure_spki_id().await?;
         }
-        let first = match self.answer(build()).await {
+        let mut result = match self.answer(build()).await {
             Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
                 self.answer(build()).await
             }
             other => other,
         };
-        let result = match first {
-            Err(Error::Refused { status: 423, error })
-                if matches!(
-                    error.code.as_str(),
-                    "vault_locked" | "project_locked" | "http_423"
-                ) =>
-            {
-                if self.try_auto_unlock_scope(&error).await? {
-                    self.answer(build()).await
-                } else {
-                    Err(Error::Refused { status: 423, error })
-                }
+        // Opened, it can be closed again before the request is there: a new Status stream closes what this key had open.
+        for _ in 0..OPENINGS {
+            let Some(error) = closed(&result) else { break };
+            if !self.try_auto_unlock_scope(error).await? {
+                break;
             }
-            other => other,
-        };
+            result = self.answer(build()).await;
+        }
         if result.is_ok()
             && let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope
             && let Some(spki) = self.cached_spki_id()
@@ -609,9 +618,13 @@ impl Machine {
         let body = VaultUnlockRequest {
             key_b64: STANDARD.encode(key.as_bytes()),
         };
+        let open_here = || match &self.project_scope {
+            Some(RemoteProjectScope::Unlocked(binder)) => crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id),
+            _ => true,
+        };
         // Recorded before it's sent.
-        if let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope {
-            crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id);
+        if !open_here() {
+            return Ok(false);
         }
         let first = self.answer(
             self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
@@ -629,6 +642,11 @@ impl Machine {
             other => {
                 other?;
             }
+        }
+        // Locked here meanwhile, it was maybe locked there before this opened it.
+        if !open_here() {
+            self.answer(self.request(Method::POST, path::VAULT_SCOPE_LOCK, &[&scope_id])).await?;
+            return Ok(false);
         }
         Ok(true)
     }
@@ -1326,15 +1344,22 @@ pub(crate) struct Bulk {
 }
 
 impl Bulk {
-    async fn handle_bulk_locked(&self, error: &api::error::Error) -> Result<bool, Error> {
-        if matches!(
-            error.code.as_str(),
-            "vault_locked" | "project_locked" | "http_423"
-        ) {
-            self.machine.try_auto_unlock_scope(error).await
-        } else {
-            Ok(false)
+    /// Sends `body` as `build` asks for it, opening the project a machine had closed. A body that is read as it goes can't go again: the
+    /// caller sends it anew (`Error::Opened`).
+    async fn land(&self, body: reqwest::Body, build: impl Fn(reqwest::Body) -> RequestBuilder) -> Result<Response, Error> {
+        let whole = body.as_bytes().map(Bytes::copy_from_slice);
+        let mut result = self.machine.answer(build(body)).await;
+        for _ in 0..OPENINGS {
+            let Some(error) = closed(&result) else { break };
+            if !self.machine.try_auto_unlock_scope(error).await? {
+                break;
+            }
+            let Some(body) = &whole else {
+                return Err(Error::Opened("the project was closed there and is open again".into()));
+            };
+            result = self.machine.answer(build(body.clone().into())).await;
         }
+        result
     }
 
     /// Lands many whole objects in one request (`PUT /v1/objects`, cl-1123): `body`, `length` bytes of `OBJECTS_TYPE`. Answers
@@ -1350,8 +1375,6 @@ impl Bulk {
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }
-        let body: reqwest::Body = body.into();
-        let retry_body = body.as_bytes().map(|b| reqwest::Body::from(b.to_vec()));
         let build = |b: reqwest::Body| {
             let mut request = self
                 .request(Method::PUT, path::OBJECTS, &[])
@@ -1362,18 +1385,7 @@ impl Bulk {
             }
             request.body(b)
         };
-        let resp = match self.machine.answer(build(body)).await {
-            Err(Error::Refused { status: 423, error }) if self.handle_bulk_locked(&error).await? => {
-                if let Some(b) = retry_body {
-                    self.machine.answer(build(b)).await?
-                } else {
-                    return Err(Error::Transport(
-                        "remote vault scope unlocked; retrying upload".into(),
-                    ));
-                }
-            }
-            other => other?,
-        };
+        let resp = self.land(body.into(), build).await?;
         let answer: HeldAnswer = json(resp).await?;
         Ok(answer.held)
     }
@@ -1392,8 +1404,6 @@ impl Bulk {
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }
-        let body: reqwest::Body = body.into();
-        let retry_body = body.as_bytes().map(|b| reqwest::Body::from(b.to_vec()));
         let build = |b: reqwest::Body| {
             let mut request = self.request(Method::PUT, path::OBJECT, &[digest]);
             if total > 0 {
@@ -1411,18 +1421,7 @@ impl Bulk {
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .body(b)
         };
-        let resp = match self.machine.answer(build(body)).await {
-            Err(Error::Refused { status: 423, error }) if self.handle_bulk_locked(&error).await? => {
-                if let Some(b) = retry_body {
-                    self.machine.answer(build(b)).await?
-                } else {
-                    return Err(Error::Transport(
-                        "remote vault scope unlocked; retrying upload".into(),
-                    ));
-                }
-            }
-            other => other?,
-        };
+        let resp = self.land(body.into(), build).await?;
         held(&resp)
     }
 

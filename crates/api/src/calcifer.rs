@@ -1784,6 +1784,9 @@ pub struct MachineStatus {
     /// When a keepalive last restarted its idle clock, while the clock counts from it (cl-1193).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_alive_ms: Option<i64>,
+    /// Encrypted projects locked there: what they hold isn't counted anywhere here.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub locked_projects: u32,
 }
 
 /// A predicted request on a machine (cl-1123): its item's id there (`cozy:upcoming:<key>`, `cozy:prepare:<key>`), its run's state

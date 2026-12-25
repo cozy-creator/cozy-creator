@@ -576,11 +576,13 @@ paths:
     parameters:
       - {name: scope, in: path, required: true, description: '`project:<opaque_id>` or `scratch:<opaque_id>`', schema: {type: string}}
     post:
-      summary: Locks an encrypted worker vault scope, flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
+      summary: >-
+        The caller has an encrypted worker vault scope open no more. With nobody else who uses it, it's locked, now or when what
+        goes on in it is over: flushes `journal.czvb1`, drops SQLite and zeroizes RAM keys.
       operationId: lock_vault_scope
       responses:
         '200':
-          description: Vault scope locked
+          description: Left; `locked` says whether the scope is locked now
           content: {application/json: {schema: {type: object}}}
         '400':
           description: '`invalid_project_scope`'
@@ -589,7 +591,7 @@ paths:
           description: '`vault_scope_not_found`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '409':
-          description: '`vault_not_sealed` or `vault_scope_busy`'
+          description: '`vault_not_sealed`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/runs/{id}/events:
     get:

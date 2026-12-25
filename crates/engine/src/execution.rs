@@ -540,7 +540,9 @@ impl Engine {
                 has_active_in_memory: Box::new(move |scope_id| {
                     weak_active
                         .upgrade()
-                        .is_some_and(|e| e.run_table.has_nonterminal_in_scope(Some(scope_id)))
+                        .is_some_and(|e| e.run_table.has_nonterminal_in_scope(Some(scope_id))
+                            // Ended, a run's thread still puts away what it used.
+                            || e.owned.shown().iter().any(|key| key.scope.as_deref() == Some(scope_id)))
                 }),
                 after_lock_purge: Box::new(move |scope_id| {
                     if let Some(e) = weak_purge.upgrade() {
@@ -4325,7 +4327,11 @@ impl Engine {
         let executor = self.get(id).ok().and_then(|record| record.executor);
         let ephemeral = self.is_ephemeral_child(id);
         let result = if self.zero_trace || ephemeral {
-            crate::triage::build(facts, executor.as_ref()).and_then(|(triage_ref, bytes)| {
+            crate::triage::build(facts, executor.as_ref()).and_then(|(mut triage_ref, bytes)| {
+                // The bundle is in memory only: what travels with the run is kept with it, encrypted as its results are.
+                if self.backend.sealed_vault.is_some() && !ephemeral {
+                    triage_ref.detail = crate::triage::detail(&bytes).unwrap_or_default();
+                }
                 self.triage_memory
                     .lock()
                     .unwrap()
@@ -4376,6 +4382,18 @@ impl Engine {
         let bytes = crate::triage::read(&self.custody_root(id)?, &triage)?;
         Ok(Some((triage, bytes)))
     }
+
+    /// What travels with failed run `id` (`triage::detail`).
+    pub(crate) fn failure_detail(&self, id: &str) -> io::Result<Option<String>> {
+        if let Some((_, bundle)) = self.triage(id)? {
+            return Ok(crate::triage::detail(&bundle));
+        }
+        if self.is_ephemeral_child(id) {
+            return Ok(None);
+        }
+        Ok(self.read_journal(|j| j.triage(id))?.map(|kept| kept.detail).filter(|detail| !detail.is_empty()))
+    }
+
     pub(crate) fn staging(&self, id: &str) -> io::Result<PathBuf> {
         let custody = self.custody_root(id)?;
         let root = custody.join("staging").join(id);
@@ -6416,7 +6434,71 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn root_in_flight_stays_true_while_owned_thread_tears_down_after_scope_lock() {
+    fn a_project_whose_runs_have_ended_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open_with_zero_trace(&dir.path().join("exec"), store, true, false).unwrap();
+        let vault = engine.sealed_vault().unwrap().clone();
+        let scope = "project:alpha";
+        let begin = |name: &str| {
+            let accepting = crate::journal::Accepting { id: name, digest: name, invocation: Invocation::default(), objects: &[], spec: b"{}" };
+            let id = engine.accept_runs("actor", vec![accepting], false).unwrap().remove(0).unwrap().0.id;
+            let invocation = Invocation { package: "maker".into(), ..Default::default() };
+            engine.bind_prepared(&id, invocation, "bound", CallMemo::default(), None).map(drop).unwrap();
+            assert!(engine.claim_for_test(&id).unwrap());
+            engine.with_journal_coalesced(|j| j.register_process(&id, Birth::of(std::process::id()).unwrap())).map(drop).unwrap();
+            assert!(engine.authorize_managed(&id, None).unwrap());
+            id
+        };
+        for told in [false, true] {
+            vault.unlock_scope(scope, [0x77; 32], "actor").unwrap();
+            let name = format!("run-{told}");
+            let made = format!("the film of {name}").into_bytes();
+            let object = tensorfs::format::ObjectRef { sha256: tensorfs::sha256::hex_digest(&made), length: made.len() as u64 };
+            let traceback = format!("Traceback\n  why {name} failed");
+            let (id, failed) = crate::sealed_vault::within_scope(scope.into(), || {
+                let id = begin(&name);
+                let spool = engine.staging(&id).unwrap();
+                fs::write(spool.join("film.mp4"), &made).unwrap();
+                crate::products::retain(&engine, "actor", &id, &name, &mut &made[..], &object).map(drop).unwrap();
+                engine.append_product(&id, |_| Ok(Some(b"product".to_vec()))).map(drop).unwrap();
+                assert!(!vault.lock_scope(scope).unwrap(), "a run goes");
+                let result = engine.custody(&id, &spool, json!({ "said": "done" }), vec!["film.mp4".into()]).unwrap();
+                engine.finish(&id, Outcome::Completed(result)).map(drop).unwrap();
+                if told {
+                    engine.commit_public_terminal(&id, b"events".to_vec()).map(drop).unwrap();
+                }
+                let failed = begin(&format!("{name}-failed"));
+                engine.record_triage(&failed, &crate::triage::Facts {
+                    request_id: "failed", attempt: 1, terminal: "failed", origin: "runtime", code: "broke", message: "it broke",
+                    traceback: &traceback, executor_pid: 1, stderr_tail: "", fault: "",
+                });
+                engine.finish(&failed, Outcome::Failed(crate::journal::Failure::custody("it broke"))).map(drop).unwrap();
+                assert_eq!(engine.failure_detail(&failed).unwrap().as_deref(), Some(traceback.as_str()));
+                (id, failed)
+            });
+
+            assert!(vault.lock_scope(scope).unwrap() && !vault.run_root(scope).unwrap().exists());
+            assert!(crate::sealed_vault::within_scope(scope.into(), || engine.get(&id)).is_err(), "locked");
+            vault.unlock_scope(scope, [0x77; 32], "another key").unwrap();
+
+            crate::sealed_vault::within_scope(scope.into(), || {
+                engine.reconcile().unwrap();
+                crate::objects::Objects::new(engine.clone()).sweep().unwrap();
+                assert_eq!(engine.get(&id).unwrap().state, State::Completed);
+                assert_eq!(engine.history(&id, 0).unwrap()[0].len(), 1);
+                let read = |mut part: crate::ephemeral::Part| { let mut kept = vec![]; part.read_to_end(&mut kept).unwrap(); kept };
+                assert_eq!(read(engine.open_run_part(Some(&id), &object).unwrap()), made, "its output");
+                if !told {
+                    assert_eq!(read(engine.open_result(&id, 0).unwrap()), made, "its result file");
+                }
+                assert_eq!(engine.failure_detail(&failed).unwrap().as_deref(), Some(traceback.as_str()));
+            });
+        }
+    }
+
+    #[test]
+    fn no_project_is_locked_while_a_run_is_going() {
         let dir = tempfile::tempdir().unwrap();
         let engine_dir = dir.path().join("engine");
         let store_dir = dir.path().join("store");
@@ -6465,16 +6547,12 @@ pub(crate) mod tests {
         engine.owned.lock().insert(run_key.clone());
         assert!(engine.root_in_flight(&root_key));
 
-        // Lock the scope while the execution thread is still tearing down (still in `owned`).
-        vault.lock_scope(scope).unwrap();
-        assert!(
-            engine.root_in_flight(&root_key),
-            "owned thread in a locked scope must conservatively remain in flight during teardown"
-        );
+        assert!(!vault.lock_scope(scope).unwrap(), "its thread still puts away what it used");
+        assert!(engine.root_in_flight(&root_key));
 
-        // Once the execution thread drops its RunKey from `owned`, it is no longer in flight.
         engine.owned.lock().remove(&run_key);
         assert!(!engine.root_in_flight(&root_key));
+        assert!(vault.lock_if_unused(scope).unwrap());
     }
 
     #[test]
@@ -6591,9 +6669,9 @@ pub(crate) mod tests {
         assert_eq!(catalog.directory(&identity).unwrap(), own.join(&identity));
 
         // A lock takes what is left of the project's own files, not what all share.
-        crate::sealed_vault::within_scope("project:alpha".into(), || engine.cancel("1", "actor-a")).unwrap();
+        crate::sealed_vault::within_scope("project:alpha".into(), || engine.cancel("1", "actor-a").map(|_| engine.end_observation("1"))).unwrap();
         for folder in [&folders[0].0, &folders[0].1] { fs::create_dir_all(folder).unwrap() }
-        engine.sealed_vault().unwrap().lock_scope("project:alpha").unwrap();
+        assert!(engine.sealed_vault().unwrap().lock_scope("project:alpha").unwrap());
         assert_eq!(folders.each_ref().map(|(spool, scratch)| (spool.exists(), scratch.exists())), [(false, false), (true, true), (true, true)]);
         assert!(own.join(&identity).exists());
 

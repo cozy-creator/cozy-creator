@@ -5417,7 +5417,7 @@ mod tests {
 
         // 4. Fail-closed on locked scope: if a scope locks before `"name-refresh"` commits, the
         //    refresh fails cleanly without panicking, bypassing the lock, or mutating other scopes.
-        vault.lock_scope(scope_b).unwrap();
+        assert!(vault.lock_scope(scope_b).unwrap());
         set_hub_ref(&third_tree);
         crate::sealed_vault::within_scope(scope_b.into(), || {
             publisher.refresh(&service, &source, &named, name.clone(), hardware.clone());

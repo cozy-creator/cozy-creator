@@ -11445,6 +11445,66 @@ mod option_b_pool_tests {
         drop(answer);
     }
 
+    /// A project's warm set comes back as the machine first opens it after a start. Opened again later, it leaves the set that was sent last.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_project_opened_again_leaves_the_warm_set_as_it_is() {
+        const SCOPE: &str = "project:beta";
+        const KEY: [u8; 32] = [0x78; 32];
+        let runs_of = |machine: &OneGpu| {
+            let origin = crate::origin::Machine::new(crate::storage::open(&machine.dir.path().join("models")).unwrap(), None).unwrap();
+            Arc::new(crate::runs::Runs {
+                objects: Arc::new(crate::objects::Objects::new(machine.service.engine.clone())), publisher: crate::published::Publisher::new(origin), service: machine.service.clone(),
+                own_hub: None, contexts: Default::default(), projection: Default::default(), wasm_memo: Default::default(), need_fetches: Default::default(),
+            })
+        };
+        let opens = |machine: &OneGpu, runs: &Arc<crate::runs::Runs>| {
+            let vault = machine.service.engine.sealed_vault().unwrap();
+            assert!(vault.is_scope_locked(SCOPE));
+            runs.open_scope(vault, SCOPE, KEY, "u").unwrap();
+        };
+        let locks = |machine: &OneGpu, runs: &crate::runs::Runs| {
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            machine.service.engine.sealed_vault().unwrap().let_go(|_, _| true);
+            assert!(!runs.lock_unused(&lifecycle));
+        };
+        let levels = |machine: &OneGpu| machine.service.pool().unwrap().warm_set("u").iter().map(|member| member.level).collect::<Vec<_>>();
+
+        // A machine that kept a tool ready for the project, and what it has of it on its disk.
+        let before = OneGpu::rental(&[("most", 0)]);
+        let runs = runs_of(&before);
+        opens(&before, &runs);
+        let item = serde_json::to_vec(&api::machine::WarmItem { entrypoint: "most".into(), level: api::machine::WarmLevel::Imported, ..Default::default() }).unwrap();
+        let kept = KeptMember {
+            installation: "demo".into(), level: Level::Imported.name().into(), preparation: String::new(),
+            item: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, item),
+        };
+        crate::sealed_vault::within_scope(SCOPE.into(), || {
+            let engine = &before.service.engine;
+            engine.bind_installation(crate::journal::Installation {
+                actor: "u".into(), alias: "demo".into(), generation: OneGpu::GENERATION.into(), package: "_/demo".into(), release: "0.30.0".into(),
+                interface: b"{}".to_vec(), hub: String::new(), manifest: String::new(),
+            }).unwrap();
+            engine.with_journal(|journal| journal.replace_warm_set("u", &[serde_json::to_string(&kept).unwrap()])).unwrap();
+        });
+        locks(&before, &runs);
+
+        let machine = OneGpu::rental(&[("most", 0)]);
+        let scopes = |machine: &OneGpu| machine.service.engine.sealed_vault().unwrap().vault_root().to_path_buf();
+        let names = |machine: &OneGpu| fs::read_dir(scopes(machine)).unwrap().map(|entry| entry.unwrap().file_name()).collect::<BTreeSet<_>>();
+        let left: Vec<_> = names(&before).difference(&names(&machine)).cloned().collect();
+        assert_eq!(left.len(), 1);
+        assert!(std::process::Command::new("cp").arg("-R").arg(scopes(&before).join(&left[0])).arg(scopes(&machine)).status().unwrap().success());
+        let (runs, pool) = (runs_of(&machine), machine.service.pool().unwrap());
+        opens(&machine, &runs);
+        assert_eq!(levels(&machine), [Level::Imported]);
+
+        pool.set_members("u", vec![Member::new(machine.service.catalog.resolve(OneGpu::GENERATION).unwrap(), None, Level::Installed, None, None)]);
+        locks(&machine, &runs);
+        opens(&machine, &runs);
+        assert_eq!(levels(&machine), [Level::Installed]);
+    }
+
     /// cl-1564: a run's end waits for what the run was told before it, also when there's room for the end alone.
     #[cfg(unix)]
     #[test]

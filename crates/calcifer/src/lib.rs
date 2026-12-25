@@ -4348,6 +4348,8 @@ impl Calcifer {
         if !merges || lock(&self.warm).contains_key(&key) {
             return Ok(());
         }
+        // The machine tells of the set once something was asked where it is.
+        link.held_many(&[]).await?;
         let items=link.status().await?.warm;
         let items=if run.project_root.is_some() {items} else {self.maintenance_warm(machine,items)};
         lock(&self.warm).insert(key,items);
