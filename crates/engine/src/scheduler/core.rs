@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
 
 use api::estimate::{Scaling, sanitize_ulysses_degrees};
 use executor_api::{AttemptId, JobId, PhysicalGpuId, ResidencyTier, StagePhase};
@@ -26,6 +25,8 @@ pub const MAX_STARVE_SKIPS: usize = 4;
 pub const MAX_STARVE_AGE_MS: u64 = 60_000;
 /// Maximum simultaneously live NCCL communicators cached per physical GPU (`strassen/nccl_ffi.rs`).
 pub const MAX_LIVE_COMMS_PER_GPU: usize = 2;
+/// Computer RAM that must be free for a job's first pause; from then on its state's own size is known (`PausedJob::state_bytes`).
+const PAUSED_STATE_ROOM_BYTES: u64 = 512 << 20;
 const DEFAULT_YIELD_ETA_MS: u64 = 1_500;
 
 #[derive(Clone, Debug, Default, Hash, Serialize, Deserialize)]
@@ -130,6 +131,9 @@ pub(super) struct RunningJob {
     pub(super) resumed_awaiting_progress: bool,
     #[serde(default)]
     pub(super) yielding_expand_target: Option<Vec<PhysicalGpuId>>,
+    /// What its state took when it was last paused.
+    #[serde(default)]
+    pub(super) state_bytes: Option<u64>,
     #[serde(default)]
     last_step_at: Option<Tick>,
     #[serde(default)]
@@ -149,7 +153,7 @@ struct Join {
 }
 
 struct PausedResume {
-    checkpoint_path: Option<PathBuf>,
+    state_bytes: u64,
     next_step: u32,
     total_steps: u32,
     yield_count: u32,
@@ -370,7 +374,7 @@ impl Core {
             (
                 p.spec,
                 Some(PausedResume {
-                    checkpoint_path: p.checkpoint_path,
+                    state_bytes: p.state_bytes,
                     next_step: p.next_step,
                     total_steps: p.total_steps,
                     yield_count: p.yield_count,
@@ -436,6 +440,11 @@ impl Core {
         for (jid, &bytes) in &self.host_ram_by_job {
             if !self.running.contains_key(jid) && Some(*jid) != exclude_job {
                 total = total.saturating_add(bytes);
+            }
+        }
+        for (jid, paused) in &self.paused {
+            if Some(*jid) != exclude_job {
+                total = total.saturating_add(paused.state_bytes);
             }
         }
         for (g, r) in &self.gpus {
@@ -797,7 +806,7 @@ impl Core {
                     self.pump(at, &mut cmds);
                 }
             }
-            Event::JobPaused { job_id, checkpoint_path, next_step, total_steps } => {
+            Event::JobPaused { job_id, state_bytes, next_step, total_steps } => {
                 if let Some(run) = self.running.remove(&job_id) {
                     let last_step_ms = run
                         .gang_gpus
@@ -848,11 +857,6 @@ impl Core {
                     }
                     if let Some(cancel_reason) = run.canceling {
                         cmds.push(Command::FailJob { job_id, reason: cancel_reason });
-                    } else if next_step > 0 && checkpoint_path.is_none() {
-                        cmds.push(Command::FailJob {
-                            job_id,
-                            reason: "job paused without checkpoint".into(),
-                        });
                     } else {
                         let mut spec = run.spec;
                         if total_steps > 0 {
@@ -864,7 +868,7 @@ impl Core {
                             job_id,
                             PausedJob {
                                 spec,
-                                checkpoint_path,
+                                state_bytes,
                                 next_step,
                                 total_steps,
                                 paused_at: at,
@@ -877,6 +881,9 @@ impl Core {
                     }
                     self.prune_fairness_state();
                     self.pump_all(at, &mut cmds);
+                } else {
+                    // Its worker's end was heard first and ended the job: whoever waits for it to go on is told, and its state goes.
+                    cmds.push(Command::FailJob { job_id, reason: "its GPU worker ended as it paused".into() });
                 }
             }
             Event::JobFinished { job_id, ok, detail } => {
@@ -1692,6 +1699,14 @@ impl Core {
         .collect()
     }
 
+    /// The jobs that wait only for the computer's RAM: a GPU would have them.
+    pub(super) fn short_of_ram(&self, at: Tick) -> BTreeSet<JobId> {
+        if self.queued.is_empty() && self.paused.is_empty() {
+            return BTreeSet::new();
+        }
+        self.build_and_plan(at).short_of_ram
+    }
+
     pub(super) fn has_gang_subset_in(&self, width: usize, capable: &BTreeSet<PhysicalGpuId>) -> bool {
         has_topology_subset(&self.topology, width, capable)
     }
@@ -2011,6 +2026,7 @@ impl Core {
             }
         }
         let scaling = Scaling::for_interconnect(self.topology.to_interconnect_class());
+        let state_bytes = resume.as_ref().map(|res| res.state_bytes);
         // Measured only when it goes on at once: opening a connection or waiting for a GPU isn't part of every join.
         let join = resume.as_ref().filter(|r| r.paused_at == at).and_then(|r| r.grows_from.as_ref()).and_then(|(end, had)| {
             let mut joining = gang_gpus.iter().filter(|g| !had.contains(g)).peekable();
@@ -2018,7 +2034,7 @@ impl Core {
             let cold = joining.any(|g| !self.gpus[g].warm_models.contains(&spec.model_key));
             Some(Join { last_step_at: *end, cold, first_step_at: None })
         });
-        let (rem, init_step_ms, completed_steps, yield_count, resumed_awaiting_progress, rank0_ckpt) =
+        let (rem, init_step_ms, completed_steps, yield_count, resumed) =
             match resume {
                 Some(res) => {
                     let rem_steps = res.total_steps.saturating_sub(res.next_step);
@@ -2032,13 +2048,13 @@ impl Core {
                             spec.estimated_one_gpu_ms
                                 .map(|m| (m as f64 * scaling.at(world_size)).round() as u64)
                         });
-                    (rem_ms, scaled_step, res.next_step, res.yield_count, true, res.checkpoint_path)
+                    (rem_ms, scaled_step, res.next_step, res.yield_count, true)
                 }
                 None => {
                     let rem_ms = spec
                         .estimated_one_gpu_ms
                         .map(|m| (m as f64 * scaling.at(world_size)).round() as u64);
-                    (rem_ms, None, 0, 0, false, None)
+                    (rem_ms, None, 0, 0, false)
                 }
             };
         for (rank, gpu) in gang_gpus.iter().enumerate() {
@@ -2075,7 +2091,7 @@ impl Core {
                 comm_generation: comm.map(|(_, g)| g),
                 host_ram_credit_bytes,
                 vram_budget_bytes: spec.per_rank_vram_bytes,
-                resume_checkpoint: if rank == 0 { rank0_ckpt.clone() } else { None },
+                resume_checkpoint: resumed && rank == 0,
             });
         }
         let coresident_on = match mode {
@@ -2100,8 +2116,9 @@ impl Core {
                 completed_steps,
                 steps_in_current_attempt: 0,
                 yield_count,
-                resumed_awaiting_progress,
+                resumed_awaiting_progress: resumed,
                 yielding_expand_target: None,
+                state_bytes,
                 last_step_at: None,
                 join,
                 kept_by_cost: false,
@@ -2476,6 +2493,7 @@ impl Core {
             per_rank_vram_bytes: run.spec.per_rank_vram_bytes,
             free_vram_bytes: run.spec.per_rank_vram_bytes,
             per_rank_host_ram_bytes: run.spec.per_rank_host_ram_bytes,
+            paused_state_bytes: if yieldable { run.state_bytes.unwrap_or(PAUSED_STATE_ROOM_BYTES) } else { 0 },
             shared_slab_key: slab_key_for(&run.spec),
             shared_slab_bytes: run.spec.shared_slab_bytes,
             preferred_gpus: run.spec.preferred_gpus.clone(),
@@ -2618,6 +2636,7 @@ impl Core {
                 per_rank_vram_bytes: p.spec.per_rank_vram_bytes,
                 free_vram_bytes: self.asks(&p.spec),
                 per_rank_host_ram_bytes: p.spec.per_rank_host_ram_bytes,
+                paused_state_bytes: p.state_bytes,
                 shared_slab_key: slab_key_for(&p.spec),
                 shared_slab_bytes: p.spec.shared_slab_bytes,
                 preferred_gpus: p.spec.preferred_gpus.clone(),
@@ -2651,6 +2670,7 @@ impl Core {
                 per_rank_vram_bytes: e.spec.per_rank_vram_bytes,
                 free_vram_bytes: self.asks(&e.spec),
                 per_rank_host_ram_bytes: e.spec.per_rank_host_ram_bytes,
+                paused_state_bytes: 0,
                 shared_slab_key: slab_key_for(&e.spec),
                 shared_slab_bytes: e.spec.shared_slab_bytes,
                 preferred_gpus: e.spec.preferred_gpus.clone(),
@@ -2986,12 +3006,11 @@ mod tests {
         assert!(dispatched(&ycmds).is_empty());
 
         // Job 1 finishes current step and pauses -> Job 2 IMMEDIATELY dispatches on GPU-0!
-        let ckpt = PathBuf::from("/spool/job-1-step-3.bin");
         let pcmds = c.apply(
             Tick(13),
             Event::JobPaused {
                 job_id: JobId(1),
-                checkpoint_path: Some(ckpt.clone()),
+                state_bytes: 20 << 20,
                 next_step: 3,
                 total_steps: 20,
             },
@@ -2999,14 +3018,36 @@ mod tests {
         assert!(c.is_job_paused(JobId(1)));
         assert_eq!(dispatched(&pcmds), vec![JobId(2)]);
 
-        // Job 2 finishes -> Job 1 resumes seamlessly with `resume_checkpoint: Some(ckpt)` and a strictly newer `attempt_id`!
+        // Job 2 finishes -> Job 1 resumes seamlessly from its state with a strictly newer `attempt_id`!
         let rcmds = c.apply(Tick(20), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
         assert!(rcmds.iter().any(|x| matches!(
             x,
-            Command::DispatchGangRank { job_id: JobId(1), attempt_id, rank: 0, resume_checkpoint: Some(p), .. }
-                if *attempt_id > init_attempt && p == &ckpt
+            Command::DispatchGangRank { job_id: JobId(1), attempt_id, rank: 0, resume_checkpoint: true, .. }
+                if *attempt_id > init_attempt
         )));
         assert!(!c.is_job_paused(JobId(1)));
+    }
+
+    #[test]
+    fn a_job_whose_state_took_more_than_there_was_room_for_goes_on_and_isnt_paused_again() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 8);
+        let mut reg = job(1, JobPriority::Normal, "minimax-h3", vec![1]);
+        (reg.total_steps, reg.per_rank_host_ram_bytes) = (Some(20), GIB);
+        let _ = c.apply(Tick(10), Event::SubmitJob(reg));
+        let step = |at: u64| (Tick(at), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(1_500), remaining_ms: Some(27_000) });
+        let (at, event) = step(11);
+        let _ = c.apply(at, event);
+        let mut chat = job(2, JobPriority::Interactive, "qwen35", vec![1]);
+        chat.per_rank_host_ram_bytes = 7 * GIB;
+        assert!(c.apply(Tick(12), Event::SubmitJob(chat)).iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(1), .. })));
+        assert!(c.short_of_ram(Tick(12)).is_empty());
+
+        let paused = c.apply(Tick(13), Event::JobPaused { job_id: JobId(1), state_bytes: 2 * GIB, next_step: 3, total_steps: 20 });
+        assert_eq!(dispatched(&paused), vec![JobId(1)]);
+        let (at, event) = step(10_000);
+        assert!(!c.apply(at, event).iter().any(|x| matches!(x, Command::YieldWorkerJob { .. })));
+        assert_eq!(c.short_of_ram(Tick(10_000)), BTreeSet::from([JobId(2)]));
+        assert_eq!(dispatched(&c.apply(Tick(20_000), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() })), vec![JobId(2)]);
     }
 
     #[test]
@@ -3039,12 +3080,11 @@ mod tests {
         );
 
         // Regular pauses at step 4 -> High gets [2, 3], Regular resumes on [0, 1] (keeping rank 0)!
-        let ckpt = PathBuf::from("/spool/job-1-step-4.bin");
         let pcmds = c.apply(
             Tick(25),
             Event::JobPaused {
                 job_id: JobId(1),
-                checkpoint_path: Some(ckpt.clone()),
+                state_bytes: 20 << 20,
                 next_step: 4,
                 total_steps: 20,
             },
@@ -3059,12 +3099,12 @@ mod tests {
         let (_, _, after_reg2) = finish_comm(&mut c, 28, &m_reg2);
         assert!(after_reg2.iter().any(|x| matches!(
             x,
-            Command::DispatchGangRank { job_id: JobId(1), rank: 0, gang_gpus, resume_checkpoint: Some(p), .. }
-                if *gang_gpus == vec![gpu(0), gpu(1)] && p == &ckpt
+            Command::DispatchGangRank { job_id: JobId(1), rank: 0, gang_gpus, resume_checkpoint: true, .. }
+                if *gang_gpus == vec![gpu(0), gpu(1)]
         )));
         assert!(after_reg2.iter().any(|x| matches!(
             x,
-            Command::DispatchGangRank { job_id: JobId(1), rank: 1, resume_checkpoint: None, .. }
+            Command::DispatchGangRank { job_id: JobId(1), rank: 1, resume_checkpoint: false, .. }
         )));
 
         // Regular completes 1 step on [0, 1] (satisfies MIN_RUN_STEPS_BEFORE_REPAUSE), then High finishes!
@@ -3082,19 +3122,18 @@ mod tests {
         assert!(exp_cmds.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(1), reason, .. } if reason == "expand_into_idle_gpus")));
 
         // Regular pauses at step 6 -> comm [0, 1, 2, 3] is ALREADY Ready -> dispatches IMMEDIATELY on 4 GPUs!
-        let ckpt2 = PathBuf::from("/spool/job-1-step-6.bin");
         let reexp = c.apply(
             Tick(45),
             Event::JobPaused {
                 job_id: JobId(1),
-                checkpoint_path: Some(ckpt2.clone()),
+                state_bytes: 20 << 20,
                 next_step: 6,
                 total_steps: 20,
             },
         );
         assert!(reexp.iter().any(|x| matches!(
             x,
-            Command::DispatchGangRank { job_id: JobId(1), rank: 0, world_size: 4, resume_checkpoint: Some(p), .. } if p == &ckpt2
+            Command::DispatchGangRank { job_id: JobId(1), rank: 0, world_size: 4, resume_checkpoint: true, .. }
         )));
     }
 
@@ -3118,10 +3157,9 @@ mod tests {
         // 4-GPU High pauses entire 4-GPU Regular gang (`[0,1,2,3] -> []`).
         let y = c.apply(Tick(20), Event::SubmitJob(job(2, JobPriority::Interactive, "high4", vec![4])));
         assert!(y.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(1), reason, .. } if reason == "pause_for_higher_priority")));
-        let ckpt = PathBuf::from("/spool/job-1-step-4.bin");
         let p = c.apply(
             Tick(25),
-            Event::JobPaused { job_id: JobId(1), checkpoint_path: Some(ckpt.clone()), next_step: 4, total_steps: 20 },
+            Event::JobPaused { job_id: JobId(1), state_bytes: 20 << 20, next_step: 4, total_steps: 20 },
         );
         // Comm [0,1,2,3] is already cached Ready -> High 4-GPU dispatches immediately!
         assert!(p.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(2), rank: 0, world_size: 4, .. })));
@@ -3130,7 +3168,7 @@ mod tests {
         let r = c.apply(Tick(40), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
         assert!(r.iter().any(|x| matches!(
             x,
-            Command::DispatchGangRank { job_id: JobId(1), rank: 0, world_size: 4, resume_checkpoint: Some(p), .. } if p == &ckpt
+            Command::DispatchGangRank { job_id: JobId(1), rank: 0, world_size: 4, resume_checkpoint: true, .. }
         )));
     }
 
@@ -3153,12 +3191,11 @@ mod tests {
         let fin1 = c.apply(Tick(15), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
         assert!(fin1.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(2), gpu: g, reason, .. } if *g == gpu(1) && reason == "expand_into_idle_gpus")));
         assert_eq!(c.gpu_state(&gpu(0)), Some(&GpuState::DrainingForGang { target_job: JobId(2) }));
-        let ckpt = PathBuf::from("/spool/h3-step-2.bin");
-        let p = c.apply(Tick(18), Event::JobPaused { job_id: JobId(2), checkpoint_path: Some(ckpt.clone()), next_step: 2, total_steps: 20 });
+        let p = c.apply(Tick(18), Event::JobPaused { job_id: JobId(2), state_bytes: 20 << 20, next_step: 2, total_steps: 20 });
         let (_, _, exp_d) = finish_comm(&mut c, 19, &p);
         assert!(exp_d.iter().any(|x| matches!(
             x,
-            Command::DispatchGangRank { job_id: JobId(2), rank: 0, world_size: 2, resume_checkpoint: Some(p), .. } if p == &ckpt
+            Command::DispatchGangRank { job_id: JobId(2), rank: 0, world_size: 2, resume_checkpoint: true, .. }
         )));
 
         // 2. Flex yields immediately for Regular, and Regular never shrinks for peer Regular!
@@ -3196,7 +3233,7 @@ mod tests {
     /// The render of [`gpu_0_becomes_idle`] goes on with both GPUs, whose first step ends `first` ms after its last one
     /// alone, and is done.
     fn joins(c: &mut Core, at: u64, id: u64, first: u64) {
-        let paused = Event::JobPaused { job_id: JobId(id + 1), checkpoint_path: Some("/spool/h3.bin".into()), next_step: 2, total_steps: 20 };
+        let paused = Event::JobPaused { job_id: JobId(id + 1), state_bytes: 20 << 20, next_step: 2, total_steps: 20 };
         let cmds = c.apply(Tick(at + 6_100), paused);
         if dispatched(&cmds).is_empty() {
             let _ = finish_comm(c, at + 6_200, &cmds);
@@ -3290,7 +3327,7 @@ mod tests {
         let _ = c.apply(Tick(10), Event::SubmitJob(reg));
         let _ = c.apply(Tick(11), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(2_000), remaining_ms: Some(36_000) });
         let _ = c.apply(Tick(12), Event::SubmitJob(job(2, JobPriority::Interactive, "q", vec![1])));
-        let _ = c.apply(Tick(13), Event::JobPaused { job_id: JobId(1), checkpoint_path: Some(PathBuf::from("/spool/p1.bin")), next_step: 2, total_steps: 20 });
+        let _ = c.apply(Tick(13), Event::JobPaused { job_id: JobId(1), state_bytes: 20 << 20, next_step: 2, total_steps: 20 });
         assert!(c.is_job_paused(JobId(1)));
         let cancel_cmds = c.apply(Tick(14), Event::CancelJob { job_id: JobId(1), reason: "user_cancel".into() });
         assert_eq!(cancel_cmds, vec![Command::FailJob { job_id: JobId(1), reason: "user_cancel".into() }]);
@@ -3306,16 +3343,15 @@ mod tests {
         let _ = finish_comm(&mut f, 11, &m);
         let _ = f.apply(Tick(12), Event::JobProgress { job_id: JobId(10), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(2_000), remaining_ms: Some(36_000) });
         let _ = f.apply(Tick(15), Event::SubmitJob(job(11, JobPriority::Interactive, "h2", vec![2])));
-        let ckpt = PathBuf::from("/spool/reg2.bin");
-        let _ = f.apply(Tick(18), Event::JobPaused { job_id: JobId(10), checkpoint_path: Some(ckpt.clone()), next_step: 4, total_steps: 20 });
+        let _ = f.apply(Tick(18), Event::JobPaused { job_id: JobId(10), state_bytes: 20 << 20, next_step: 4, total_steps: 20 });
         assert!(f.is_job_paused(JobId(10)));
         let fault_cmds = f.apply(Tick(20), Event::GpuFault { gpu: gpu(1), reason: "xid_79".into() });
         assert!(fault_cmds.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(11), .. })));
         assert!(!fault_cmds.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(10), .. })), "paused job must survive GPU-1 fault");
         assert!(fault_cmds.iter().any(|x| matches!(
             x,
-            Command::DispatchGangRank { job_id: JobId(10), gpu: g, world_size: 1, resume_checkpoint: Some(p), .. }
-                if *g == gpu(0) && p == &ckpt
+            Command::DispatchGangRank { job_id: JobId(10), gpu: g, world_size: 1, resume_checkpoint: true, .. }
+                if *g == gpu(0)
         )), "paused job must resume on surviving GPU 0: {fault_cmds:?}");
     }
 
@@ -3502,7 +3538,7 @@ mod tests {
             (Tick(2), Event::SubmitJob(job(1, JobPriority::Normal, "m", vec![1]))),
             (Tick(3), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(1_500), remaining_ms: Some(18_000) }),
             (Tick(4), Event::SubmitJob(job(2, JobPriority::Interactive, "q", vec![1]))),
-            (Tick(5), Event::JobPaused { job_id: JobId(1), checkpoint_path: Some(PathBuf::from("/spool/p.bin")), next_step: 2, total_steps: 14 }),
+            (Tick(5), Event::JobPaused { job_id: JobId(1), state_bytes: 20 << 20, next_step: 2, total_steps: 14 }),
             (Tick(6), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() }),
             (Tick(7), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() }),
         ];

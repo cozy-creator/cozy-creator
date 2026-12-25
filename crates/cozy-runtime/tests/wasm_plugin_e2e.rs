@@ -321,7 +321,7 @@ fn make_invoke(request_id: &str, construction: &str, spool: std::path::PathBuf, 
         nccl_bootstrap: None,
         store_leases: Vec::new(),
         verify_plan: false,
-        resume_checkpoint: None,
+        resume_checkpoint: false,
     }
 }
 
@@ -1022,7 +1022,7 @@ fn wasm_to_wasm_child_call_dispatches_via_ipc_child_dispatcher_with_schema_hash(
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         })),
     )
     .unwrap();

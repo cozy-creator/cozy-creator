@@ -1068,7 +1068,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         })));
         assert!(invoke.ok && invoke.quiescent);
 
@@ -1371,7 +1371,7 @@ mod tests {
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
                     verify_plan: false,
-                    resume_checkpoint: None,
+                    resume_checkpoint: false,
                 })),
                 &mut Baseline,
             )

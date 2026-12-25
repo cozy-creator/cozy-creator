@@ -1459,8 +1459,6 @@ mod tests {
         let mut host = HostAuthorSession::open_cpu(strassen::engine::Engine::cpu(strassen::SmArch::Sm89), store)
             .unwrap()
             .with_default_slot("model");
-        let tmp = tempfile::tempdir().unwrap();
-        let ckpt_path = tmp.path().join("h3_img_step.bin");
 
         // --- Case 1: MiniMax-H3-Image (6-step PddSingle + per-step PDD heads + LatentEarly outpaint) ---
         let h3_ts = h3_image_timesteps();
@@ -1498,7 +1496,6 @@ mod tests {
                 harness.yield_gate = Some(Arc::clone(&gate));
             }
             let mut env = harness.env().with_invoke_meta(InvokeMeta {
-                pause_checkpoint_path: Some(ckpt_path.clone()),
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
             });
@@ -1603,8 +1600,8 @@ mod tests {
             match res {
                 Ok(v) => Ok(v),
                 Err(ModelError::Paused {
-                    checkpoint_path: Some(p), next_step, total_steps,
-                }) => Err((next_step, total_steps, std::fs::read(p).unwrap())),
+                    state: Some(state), next_step, total_steps,
+                }) => Err((next_step, total_steps, state.bytes().to_vec())),
                 Err(other) => panic!("unexpected h3-image error: {other:?}"),
             }
         };
@@ -1657,7 +1654,6 @@ mod tests {
                 harness.yield_gate = Some(Arc::clone(&gate));
             }
             let mut env = harness.env().with_invoke_meta(InvokeMeta {
-                pause_checkpoint_path: Some(ckpt_path.clone()),
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
             });
@@ -1762,8 +1758,8 @@ mod tests {
             match res {
                 Ok(v) => Ok(v),
                 Err(ModelError::Paused {
-                    checkpoint_path: Some(p), next_step, total_steps,
-                }) => Err((next_step, total_steps, std::fs::read(p).unwrap())),
+                    state: Some(state), next_step, total_steps,
+                }) => Err((next_step, total_steps, state.bytes().to_vec())),
                 Err(other) => panic!("unexpected p-h3-image error: {other:?}"),
             }
         };

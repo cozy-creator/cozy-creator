@@ -4072,13 +4072,17 @@ fn receipt_path(root: &FsPath) -> PathBuf {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct VerifiedSnapshot { files: Files }
 
+/// What a snapshot leaves out: itself, and what macOS keeps of its own on each volume.
+fn unlisted(path: &FsPath) -> bool {
+    matches!(path.components().next().and_then(|part| part.as_os_str().to_str()), Some(TRANSITION_VERIFY | ".fseventsd" | ".Spotlight-V100"))
+}
+
 fn snapshot_files(root: &FsPath, at: &FsPath, files: &mut Files) -> Result<(), Error> {
     for entry in fs::read_dir(at).map_err(io)? {
         let entry = entry.map_err(io)?;
         let path = entry.path();
         let relative = path.strip_prefix(root).map_err(|_| error("vault_verify", "a snapshot path escaped its project"))?;
-        if relative == FsPath::new(TRANSITION_VERIFY) { continue; }
-        if relative.components().count() == 1 && matches!(entry.file_name().to_str(), Some(".fseventsd" | ".Spotlight-V100")) { continue; }
+        if unlisted(relative) { continue; }
         let kind = entry.file_type().map_err(io)?;
         if kind.is_dir() { snapshot_files(root, &path, files)?; }
         else if kind.is_file() { files.push((relative.to_owned(), hash(&path)?)); }
@@ -4105,10 +4109,11 @@ fn unencrypted_files(source: &FsPath, found: &Progress) -> Result<Files, Error> 
     Ok(files)
 }
 
-fn save_snapshot(view: &FsPath) -> Result<(), Error> {
-    let mut files = Vec::new();
-    snapshot_files(view, view, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+/// Beside the copy at `view`, what it must hold for its original to go: what was `read` there. A list made of the copy would
+/// have in it what the disk lost of it.
+fn save_snapshot(view: &FsPath, read: &Files) -> Result<(), Error> {
+    let mut files: Files = read.iter().filter(|(path, _)| !unlisted(path)).cloned().collect();
+    files.sort();
     let bytes = serde_json::to_vec(&VerifiedSnapshot { files }).map_err(|why| error("vault_verify", why))?;
     platform::durable::replace(&view.join(TRANSITION_VERIFY), &bytes, 0o600).map_err(provider)
 }
@@ -5177,7 +5182,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
         progress.phase("copying");
         walk_tree(source.view(), Some(&staged), FsPath::new(""), true, !cfg!(windows), progress)?;
         progress.phase("verifying");
-        save_snapshot(&staged)?;
+        save_snapshot(&staged, &progress.read)?;
         sync_tree(&staged)?;
         if !plain_target(&record, &staged)? { return Err(error("vault_identity", "the plaintext snapshot did not retain the project identity")); }
         if !snapshot_holds(&staged, true)? { return Err(unverified(root)); }
@@ -5301,7 +5306,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     progress.phase("copying");
     walk_tree(&source, Some(target.view()), FsPath::new(""), managed, source_mount.is_some() && !cfg!(windows), progress)?;
     progress.phase("verifying");
-    save_snapshot(target.view())?;
+    save_snapshot(target.view(), &progress.read)?;
     finish_written(&mut target, &staged.join(BACKING))?;
     retire_runtime(&runtime)?;
     receipt.target_files = encrypted_files(&staged)?;
@@ -5447,7 +5452,8 @@ fn walk_tree(source: &FsPath, target: Option<&FsPath>, relative: &FsPath, manage
             if entry.file_name() == "project.db" {
                 if frozen {
                     if fs::metadata(from.with_file_name("project.db-wal")).is_ok_and(|meta| meta.len() > 0) { return Err(error("vault_database", "read-only project snapshot was not fully checkpointed")); }
-                    copy_file(&from, &to, progress)?;
+                    // SQLite changes the copy next, so its line in the snapshot is made of the copy: of what the disk has taken.
+                    copy_file(&from, &to, progress)?.sync_all().map_err(io)?;
                     if hash(&from)? != hash(&to)? { return Err(error("vault_database", "frozen project database copy did not verify")); }
                 } else {
                     let conn = rusqlite::Connection::open_with_flags(&from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| error("vault_database", format!("open source snapshot: {e}")))?;
@@ -5471,9 +5477,12 @@ fn walk_tree(source: &FsPath, target: Option<&FsPath>, relative: &FsPath, manage
                 let copied = rusqlite::Connection::open_with_flags(uri.as_str(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI).map_err(|e| error("vault_database", format!("open copied snapshot for verification: {e}")))?;
                 let okay: String = copied.query_row("PRAGMA quick_check", [], |row| row.get(0)).map_err(|e| error("vault_database", e))?;
                 if okay != "ok" { return Err(error("vault_database", "the copied project database did not verify")); }
+                progress.read.push((relative, hash(&to)?));
             } else {
                 copy_file(&from, &to, progress)?;
-                if hash(&from)? != hash(&to)? { return Err(error("vault_copy_mismatch", "a copied project file changed or did not verify")); }
+                let read = hash(&from)?;
+                if read != hash(&to)? { return Err(error("vault_copy_mismatch", "a copied project file changed or did not verify")); }
+                progress.read.push((relative, read));
             }
             progress.file_done();
         } else { return Err(Error::new(Kind::Usage, "vault_file_type", "storage conversion accepts ordinary files and directories only")); }
@@ -5487,7 +5496,7 @@ fn readable(path: &FsPath) -> Result<Box<dyn std::io::Read>, Error> {
     Ok(Box::new(fs::File::open(path).map_err(io)?))
 }
 
-fn copy_file(from: &FsPath, to: &FsPath, progress: &mut Progress) -> Result<(), Error> {
+fn copy_file(from: &FsPath, to: &FsPath, progress: &mut Progress) -> Result<fs::File, Error> {
     use std::io::Write as _;
     let mut source = readable(from)?;
     let mut destination = fs::File::create(to).map_err(io)?;
@@ -5498,7 +5507,8 @@ fn copy_file(from: &FsPath, to: &FsPath, progress: &mut Progress) -> Result<(), 
         destination.write_all(&buffer[..count]).map_err(io)?;
         progress.copied(count as u64);
     }
-    fs::set_permissions(to, fs::metadata(from).map_err(io)?.permissions()).map_err(io)
+    fs::set_permissions(to, fs::metadata(from).map_err(io)?.permissions()).map_err(io)?;
+    Ok(destination)
 }
 
 fn hash(path: &FsPath) -> Result<[u8;32], Error> {
