@@ -4390,7 +4390,6 @@ mod tests {
                 kernels: PathBuf::from("/tmp/mock-kernels"),
                 kernel_hold: None,
                 ephemeral_tmp: None,
-                generation: "mock".into(),
             };
             seal.multi_gpu = multi_gpu;
             let imposed = seal.imposed();

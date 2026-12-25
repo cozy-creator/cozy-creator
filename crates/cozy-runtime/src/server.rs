@@ -3033,6 +3033,7 @@ impl ExecutorSession {
                     weights_fingerprint: text_encoder_weights_fingerprint,
                     model_name: text_encoder_model_name,
                     stage_memo: crate::stage_memo::StageMemoHandle(None),
+                    folder: None,
                 })
                 .unwrap_or_default();
             let bound: Vec<(&str, &Arc<Checkpoint>)> =
@@ -6255,6 +6256,7 @@ impl ExecutorSession {
                 )
                 .with_project_scope(invoke_project_scope.clone()),
             ))),
+            folder: Some(invoke.scratch.as_deref().unwrap_or(&invoke.spool).to_path_buf()).filter(|dir| !dir.as_os_str().is_empty()),
             ..te.binding.clone()
         });
         let (plugin_call, adjustments, active_variant_override) = (
@@ -12699,6 +12701,7 @@ mod tests {
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
             prepared_resources: BTreeMap::new(),
+            folder: None,
         };
         let mut rows = prepared.adjustments;
         rows.extend(worker.submit_and_stream(job, |_| {}).unwrap().warnings);
