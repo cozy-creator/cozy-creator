@@ -1,49 +1,43 @@
 import { useLayoutEffect, useRef, useState } from "react"
-import { useAskedImage } from "../../app/media"
-import { useConnection } from "../../app/Connection"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
-import type { NodeRecord } from "../CanvasStore"
+import { isRenderAsked, isRenderCanceling, type NodeRecord } from "../CanvasStore"
+import { Status } from "../card/FocusFooter"
 import { useCanvasStore } from "../context"
 import { FocusReferences } from "../FocusReferences"
 import { Thumb } from "../Media"
 import { projectMediaCandidates } from "../mediaPicker"
 import { nameKey } from "../names"
-import { collectFocusReferences } from "../referenceColumn"
-import { hexOf, valueIn } from "../shown"
-import { addRaw, appendTake, editLook, generate, importRaws, jobKey, pending, removeRaw, update } from "./edit"
+import type { FocusReferenceItem } from "../referenceColumn"
+import { newTakeId, takingOf, valueIn } from "../shown"
+import { addRaw, editLook, importRaws, removeRaw, update } from "./edit"
 import { rawPin } from "./references"
 import { canName, characterOf, type Character, type Look } from "./model"
 import "./CharacterFocus.css"
 
 type Props = { name: string; view: NodeRecord }
 
-// Match the binder's description grammar. Look instructions can include markup,
-// but the reusable appearance text is plain prose.
-const reservedText = /[<>\[\]]|(?:subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music):/i
-const descriptionHelp = "Remove brackets and model section headings from the description."
-
 export function CharacterFocus(props: Props) {
   const character = characterOf(valueIn(props.view, "character"))
-  if (!character) return <p role="alert">This character could not be read. Its references have been left unchanged.</p>
+  if (!character) return <p role="alert">This Character could not be read. Its references have been left unchanged.</p>
   return <Focus {...props} character={character} />
 }
 
-/** The list is shared across Looks. The selected take is pinned at import, even if the source later changes. */
+/** Source media belongs to the Character even if the original file node is deleted. */
 function References({ name, view, character }: Props & { character: Character }) {
   const store = useCanvasStore()
   const pick = useRef<HTMLInputElement>(null)
   useSignal(store.names)
-  const tools = useSignal(store.tools)
-  const refs = collectFocusReferences(store, name, view, tools, { fields: { raws: character.raws } }).map((item) => {
-    if (item.kind !== "image" && !item.missing) {
-      return { ...item, unused: "Images only. Remove this reference.", roleLabel: "Images only", clickable: false, sha256: undefined }
+  const refs = character.raws.map((raw, i): FocusReferenceItem => {
+    const pin = character.rawPins[i]
+    const mention = raw.slice(1, -1)
+    const target = store.mentionOf(mention, name)
+    return {
+      key: pin.sha256, mention, displayName: mention, targetName: target?.name ?? mention,
+      sha256: pin.sha256, kind: "image", kindLabel: "Image", role: "reference",
+      missing: false, making: false, clickable: Boolean(rawPin(store, name, raw, pin)),
     }
-    const raw = `<${item.mention}>`
-    const pin = character.rawPins?.[character.raws.indexOf(raw)]
-    if (!pin || rawPin(store, name, raw, pin)) return item
-    return { ...item, missing: true, clickable: false, sha256: undefined }
   })
   const sources = projectMediaCandidates({
     names: store.namesLike("", name),
@@ -77,80 +71,75 @@ function References({ name, view, character }: Props & { character: Character })
   )
 }
 
-function Sheet({ label, sha, original, identity }: { label: string; sha: string; original?: string; identity?: string }) {
-  const [showCrop, setShowCrop] = useState(false)
-  if (identity && showCrop) {
-    label = "Identity reference"
-    sha = identity
-    original = undefined
-  }
-  const store = useCanvasStore()
-  const { client } = useConnection()
+function Sheet({ label, sha }: { label: string; sha: string }) {
   const [zoomed, setZoomed] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
-  const project = store.projectId
-  // Generated sheets use the native 2048px preview. For larger imported sheets
-  // upgrade to the original on zoom, keeping the preview until it arrives.
-  const path = zoomed && project && original ? client.file(project, original) : undefined
-  const full = useAskedImage(project, sha, path, () => store.active && store.projectId === project)
-  const [ready, setReady] = useState<string>()
-  const center = () => {
+  useLayoutEffect(() => {
     const el = button.current
     const viewport = el?.closest(".character-sheets")
-    if (!el || !viewport) return
+    if (!zoomed || !el || !viewport) return
     viewport.scrollLeft = (el.clientWidth - viewport.clientWidth) / 2
     viewport.scrollTop = (el.clientHeight - viewport.clientHeight) / 2
-  }
-  useLayoutEffect(() => { if (zoomed) center() }, [zoomed, ready])
+  }, [zoomed])
   return (
     <section className="character-sheet">
-      <h3>{label}{identity && !zoomed && (
-        <button type="button" className="tb" onClick={() => setShowCrop(!showCrop)}>
-          {showCrop ? "Show expressions" : "Show identity reference"}
-        </button>
-      )}</h3>
+      <h3>{label}</h3>
       <button ref={button} type="button" aria-label={`Zoom ${label}`} aria-pressed={zoomed} onClick={() => setZoomed(!zoomed)}>
         <Thumb key={sha} exact sha256={sha} cardWidth={2048} />
-        {full.src && !full.failed && (
-          <img className="sheet-original" hidden={ready !== full.src} src={full.src} alt="" draggable={false}
-            onLoad={() => { full.onLoad(); setReady(full.src) }} onError={full.onError} />
-        )}
       </button>
     </section>
   )
 }
 
 function Focus({ name, view, character }: Props & { character: Character }) {
-  const connection = useConnection()
   const store = useCanvasStore()
   const [active, setActive] = useState("default")
   const [renaming, setRenaming] = useState<string>()
   const [viewed, setViewed] = useState<Record<string, string>>({})
-  const [manual, setManual] = useState(false)
+  const [draft, setDraft] = useState(false)
   const look = character.looks.find((l) => l.id === active) ?? character.looks[0]
   const source = character.looks.find((l) => l.id === (look.sourceLookId ?? "default"))
   const hasSource = source?.takes.some((t) => t.id === (look.fromTakeId ?? source.approved))
-  const picked = viewed[look.id] ?? look.approved
-  const take = picked === "" ? undefined : look.takes.find((t) => t.id === picked) ?? look.takes.at(-1)
-  const job = useSignal(pending(store)).get(jobKey(view, look))
+  const selected = look.takes.find((t) => t.id === look.approved)
+  const take = look.takes.find((t) => t.id === viewed[look.id]) ?? selected ?? look.takes.at(-1)
+  const current = take && selected === take
+  const caption = (current && look.description !== undefined ? look.description : take?.description) ?? ""
+  const invalidCaption = /[<>\[\]]/.test(caption)
+  const pending = takingOf(view)[0]
+  const busy = Boolean(pending || isRenderAsked(view) || view.ui.queued || view.asset?.making?.length || view.asset?.standing === "making")
+  const waiting = !!view.ui.waiting
   const isBase = look.id === "default"
   const save = () => void store.save(name)
   const change = (mutate: (current: Look) => Look, typing = false) =>
     update(store, view.id, editLook(look.id, mutate), typing)
-  const preview = (id: string) => setViewed((v) => ({ ...v, [look.id]: id }))
+  const preview = (id: string) => {
+    setViewed((v) => ({ ...v, [look.id]: id }))
+    setDraft(false)
+  }
   const approve = (id: string) => {
     preview(id)
-    if (reservedText.test(look.takes.find((t) => t.id === id)?.description ?? "")) return void say(descriptionHelp)
-    void change((current) => current.takes.some((t) => t.id === id && !reservedText.test(t.description)) ? { ...current, approved: id } : current)
+    void change((l) => l.approved !== id && l.takes.some((t) => t.id === id)
+      ? { ...l, approved: id, description: undefined }
+      : l)
+  }
+
+  function prepare() {
+    if (busy || waiting) return
+    // Calcifer attaches the result to the project even after this page is gone.
+    // Only the preview of a newly requested take is local to the page.
+    const id = newTakeId()
+    preview(id)
+    store.run(name, { characterLook: look.id, take: id })
   }
 
   function addLook() {
+    if (!selected) return
     let index = 1
     while (!canName(character.looks, "Look" + index, "")) index++
-    const next: Look = { id: crypto.randomUUID(), name: "Look" + index, prompt: "", takes: [], sourceLookId: look.id, fromTakeId: look.approved }
+    const next: Look = { id: crypto.randomUUID(), name: "Look" + index, prompt: "", takes: [], sourceLookId: look.id, fromTakeId: selected.id }
     void update(store, view.id, (c) => ({ ...c, looks: [...c.looks, next] }))
     setActive(next.id)
-    setManual(false)
+    setDraft(false)
     setRenaming(next.id)
   }
 
@@ -167,20 +156,16 @@ function Focus({ name, view, character }: Props & { character: Character }) {
     })
   }
 
-  async function prepare() {
-    const id = await generate(store, view, character, look, connection)
-    // Completing in another tab must not change what is being previewed.
-    if (id) setViewed((v) => v[look.id] && v[look.id] !== picked ? v : { ...v, [look.id]: id })
-  }
-
-  const images = character.raws.flatMap((ref, i) => {
-    if (!rawPin(store, name, ref, character.rawPins?.[i])) return []
-    const file = store.fileOf(ref.slice(1, -1), name)
-    return file?.field === "image" && !file.absent ? [{ label: ref.slice(1, -1), sha: "sha256:" + hexOf(file.sha256), path: (file.width ?? Infinity) > 2048 ? file.path : undefined }] : []
-  })
+  const progress = busy ? (
+    <div className="character-progress">
+      <span role="status">{isRenderCanceling(view) ? "Canceling…" : view.run?.progress?.stage || "Preparing…"}</span>
+      <button type="button" className="tb" disabled={isRenderCanceling(view)}
+        onClick={() => pending ? store.cancelTake(name, pending) : store.cancelRender(name)}>Cancel</button>
+    </div>
+  ) : waiting || view.asset?.failure ? <Status name={name} view={view} /> : null
 
   return (
-    <div className="card here focus-card has-refs character-focus" data-asset={name} data-kind="character"
+    <div className={`card here focus-card has-refs character-focus${look.takes.length < 2 ? " has-no-takes" : ""}`} data-asset={name} data-kind="character"
       onDragEnter={(e) => e.stopPropagation()}
       onDragOver={(e) => { e.preventDefault(); e.stopPropagation() }}
       onDrop={(e) => {
@@ -202,110 +187,81 @@ function Focus({ name, view, character }: Props & { character: Character }) {
               }} />
           ) : (
             <button type="button" key={item.id} className="tb" role="tab" aria-selected={look === item}
-              onClick={() => { setActive(item.id); setManual(false) }}
+              onClick={() => { setActive(item.id); setDraft(false) }}
               onDoubleClick={() => { if (item.id !== "default") setRenaming(item.id) }}>
               {item.name}
             </button>
           ))}
           {!isBase && <button type="button" className="iconb" aria-label="Rename Look" title="Rename Look"
             onClick={() => setRenaming(look.id)}><Icon name="edit" /></button>}
-          <button type="button" className="iconb" aria-label="Create Look" title="Create Look"
-            onClick={addLook}><Icon name="plus" /></button>
+          <button type="button" className="iconb" aria-label="Create Look" disabled={!selected}
+            title={selected ? "Create Look" : "Prepare the Character first"} onClick={addLook}><Icon name="plus" /></button>
         </div>
 
-        {take ? (
+        {take && !draft ? (
           <>
             <div className="character-sheets" key={take.id}>
-              <Sheet label="Character sheet" sha={take.body} original={images.find((i) => i.sha === take.body)?.path} />
-              <Sheet label="Facial expression sheet" sha={take.face} identity={take.identity} original={images.find((i) => i.sha === take.face)?.path} />
+              <Sheet label="Character sheet" sha={take.body} />
+              <Sheet label="Facial expression sheet" sha={take.face} />
             </div>
             <div className="character-caption">
               <label htmlFor="look-description">Description</label>
-              <button type="button" className="tb" disabled={take.id === look.approved} onClick={() => approve(take.id)}>
-                {take.id === look.approved ? "Approved" : "Approve take"}
-              </button>
-              {reservedText.test(take.description) && <span role="alert" style={{ gridColumn: "1 / -1" }}>{descriptionHelp}</span>}
-              <textarea id="look-description" aria-invalid={reservedText.test(take.description)} key={take.id} value={take.description} rows={3} onBlur={save}
-                onChange={(event) => {
+              {current ? (
+                <button type="button" className="tb" aria-label="New Take" disabled={busy || waiting}
+                  onClick={() => setDraft(true)}>New take</button>
+              ) : (
+                <button type="button" className="tb" onClick={() => approve(take.id)}>Use these sheets</button>
+              )}
+              {invalidCaption && <span role="alert">Use plain text without brackets.</span>}
+              <textarea id="look-description" aria-invalid={invalidCaption} key={take.id} value={caption} rows={3}
+                readOnly={!current} onBlur={save} onChange={(event) => {
                   const description = event.target.value
-                  void change((l) => ({ ...l, takes: l.takes.map((t) => t.id === take.id ? { ...t, description } : t) }), true)
+                  void change((l) => l.approved === take.id ? { ...l, description } : l, true)
                 }} />
+              {progress}
             </div>
           </>
         ) : (
           <div className="character-draft">
             <h2>{isBase ? "Prepare Character" : look.name}</h2>
-            {job ? (
-              <>
-                <p role="status">{job.status}</p>
-                <button type="button" className="tb" onClick={() => job.abort.abort()}>Cancel</button>
-              </>
-            ) : (
-              <>
-                {isBase && <p>{images.length < character.raws.length
-                  ? "Remove unavailable or non-image references before preparing. Use one clear foreground person per photo."
-                  : "Drop photos here to create both sheets. Use one clear foreground person per photo."}</p>}
-                {!isBase &&
-                  <textarea key={look.id} aria-label="Look instructions" rows={3}
-                    placeholder="Describe the new Look…"
-                    value={look.prompt} onBlur={save}
-                    onChange={(e) => {
-                      const prompt = e.target.value
-                      void change((l) => ({ ...l, prompt }), true)
-                    }} />}
-                {!isBase && !hasSource && <p>Approve a source take in {source?.name ?? "the starting Look"} before generating.</p>}
-                <button type="button" className="tb primary"
-                  disabled={isBase ? !images.length || images.length !== character.raws.length : !hasSource || !look.prompt.trim()}
-                  onClick={() => void prepare()}>{isBase ? "Prepare Character" : "Generate"}</button>
-                {!!images.length && <details open={manual} onToggle={(e) => setManual(e.currentTarget.open)}>
-                  <summary>Use existing sheets</summary>
-                  <form key={look.id} onSubmit={async (e) => {
-                    e.preventDefault()
-                    const data = new FormData(e.currentTarget)
-                    if (["body", "face"].some((key) => !images.some((image) => image.sha === data.get(key)) || !character.raws.some((r, i) =>
-                      rawPin(store, name, r, character.rawPins?.[i])?.sha256 === data.get(key)))) {
-                      return say("A reference changed. Choose the sheets again.")
-                    }
-                    const id = crypto.randomUUID()
-                    if (await appendTake(store, view, look.id, {
-                      id, body: String(data.get("body")), face: String(data.get("face")), prompt: look.prompt, description: "",
-                    })) preview(id)
-                  }}>
-                    {["body", "face"].map((sheet) => (
-                      <label key={sheet}>{sheet === "body" ? "Character sheet" : "Facial expression sheet"}
-                        <select required name={sheet} defaultValue="">
-                          <option value="" disabled>Choose image…</option>
-                          {images.map(({ label, sha }) => <option key={label} value={sha}>{label}</option>)}
-                        </select>
-                      </label>
-                    ))}
-                    <button className="tb" type="submit">Use sheets</button>
-                  </form>
-                </details>}
-              </>
+            {isBase ? <p>Drop photos here to create both sheets. Use one clear foreground person per photo.</p> : (
+              <textarea key={look.id} aria-label="Look instructions" rows={3}
+                placeholder="Describe the new Look…" value={look.prompt} onBlur={save}
+                onChange={(e) => {
+                  const prompt = e.target.value
+                  void change((l) => ({ ...l, prompt }), true)
+                }} />
             )}
+            {!isBase && !hasSource && <p>Select a take in {source?.name ?? "the starting Look"} first.</p>}
+            {progress}
+            {!busy && !waiting && (
+              <button type="button" className="tb primary"
+                disabled={isBase ? !character.rawPins.length : !hasSource || !look.prompt.trim()}
+                onClick={prepare}>{isBase ? "Prepare Character" : "Generate"}</button>
+            )}
+            {take && <button className="tb" type="button" onClick={() => setDraft(false)}>Back to sheets</button>}
           </div>
         )}
       </main>
 
-      <div className="here-side image-history media-history canvas-control" aria-label="Takes">
-        <div className="takes canvas-control">
-          <button type="button" className="take-new-btn canvas-control" aria-label="New Take"
-            onClick={() => preview("")}><Icon name="plus" />{job ? "Preparing…" : "New take"}</button>
-          {look.takes.map((t, i) => (
-            <span key={t.id} className="take-at media-version-entry">
-              <span className="variant-number" aria-hidden="true">v{i + 1}</span>
-              <button type="button" data-take={i + 1} aria-label={`Take ${i + 1}`}
-                aria-pressed={take?.id === t.id} aria-current={look.approved === t.id}
-                title={`Take ${i + 1} · Double-click to approve`}
-                className={`take ${take?.id === t.id ? "on" : ""} ${look.approved === t.id ? "approved" : ""}`}
-                onClick={() => preview(t.id)} onDoubleClick={() => approve(t.id)}>
-                <span className="take-thumb"><Thumb sha256={t.body} cardWidth={192} /></span>
-              </button>
-            </span>
-          )).reverse()}
+      {look.takes.length > 1 && (
+        <div className="here-side image-history media-history canvas-control" aria-label="Takes">
+          <div className="takes canvas-control">
+            {look.takes.map((t, i) => (
+              <span key={t.id} className="take-at media-version-entry">
+                <span className="variant-number" aria-hidden="true">v{i + 1}</span>
+                <button type="button" data-take={i + 1} aria-label={`Take ${i + 1}`}
+                  aria-pressed={!draft && take?.id === t.id} aria-current={look.approved === t.id}
+                  title={look.approved === t.id ? "In use" : "Preview this take"}
+                  className={`take ${!draft && take?.id === t.id ? "on" : ""} ${look.approved === t.id ? "approved" : ""}`}
+                  onClick={() => preview(t.id)}>
+                  <span className="take-thumb"><Thumb sha256={t.body} cardWidth={192} /></span>
+                </button>
+              </span>
+            )).reverse()}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   )
 }

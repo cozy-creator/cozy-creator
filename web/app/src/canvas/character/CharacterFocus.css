@@ -105,17 +105,8 @@
 .character-draft h2, .character-draft p {
   margin: 0;
 }
-.character-draft p, .character-draft summary {
+.character-draft p {
   color: var(--mute);
-}
-.character-draft summary {
-  cursor: pointer;
-}
-.character-draft form, .character-draft label {
-  display: grid;
-  gap: 8px;
-  margin-top: 8px;
-  min-width: 0;
 }
 .character-draft .tb {
   justify-self: start;
@@ -145,7 +136,11 @@
   max-height: 25vh;
   width: 100%;
 }
-.character-sheet > button img[hidden],
-.character-sheet > button:has(.sheet-original:not([hidden])) img:not(.sheet-original) {
-  display: none;
+.character-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.character-caption > :is(.character-progress, [role=alert], .status) {
+  grid-column: 1 / -1;
 }

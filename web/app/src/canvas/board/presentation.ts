@@ -117,6 +117,13 @@ export function pictureBox(node: SceneNode): Box {
 }
 
 function pictureOf(view: NodeRecord): ScenePicture | undefined {
+  // Rendering a later Look must never change the Character's cover on the board.
+  const character = characterOf(valueIn(view, "character"))
+  if (character) {
+    const look = character.looks[0]
+    const take = look.takes.find((item) => item.id === look.approved)
+    return take && { sha256: take.face, kind: "image" }
+  }
   const shown = shownOf(view)
   const own = view.ui.preview && (!view.ui.preview.sha256 || !shown || hexOf(shown.sha256) === view.ui.preview.sha256)
   if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image" }
@@ -130,9 +137,6 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   if (glimpse?.media === "image" && view.ui.viewed === undefined && (!shown || (shown.absent && shown.run !== undefined && glimpse.number === shown.run))) {
     return { kind: "image", glimpse }
   }
-  const look = characterOf(valueIn(view, "character"))?.looks[0]
-  const take = look?.takes.find((item) => item.id === look.approved)
-  if (take) return { sha256: take.identity ?? take.face, kind: "image" }
   const first = view.asset?.timeline?.tracks[0]?.clips.find((clip) => clip.sha256 && !clip.missing)
   if (!shown && first?.sha256) return { sha256: first.sha256, kind: "video" }
   return undefined

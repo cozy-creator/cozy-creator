@@ -268,7 +268,7 @@ export function collectFocusReferences(
       ...(isEdit ? { isEditTarget: true } : {}),
       roleLabel,
       kindLabel: KIND_LABELS[kind],
-      sha256: character ? take?.identity ?? take?.face : file && !file.absent ? file.sha256 : undefined,
+      sha256: character ? take?.face : file && !file.absent ? file.sha256 : undefined,
       aspect,
       snippet,
       making,
