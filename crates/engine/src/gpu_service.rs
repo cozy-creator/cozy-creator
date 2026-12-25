@@ -7499,7 +7499,7 @@ fn stalled_failure(error: &io::Error) -> Option<Failure> {
 /// them: it called nothing and published nothing.
 fn began_nothing(engine: &Engine, id: &str, loads: bool) -> io::Result<bool> {
     let record = engine.get(id)?;
-    let loading = || Ok::<_, io::Error>(loads && record.process.is_some() && engine.children(id)?.is_empty() && engine.products(id)?.is_empty());
+    let loading = || Ok::<_, io::Error>(loads && record.process.is_some() && engine.children(id)?.is_empty() && engine.history(id, 0)?[0].is_empty());
     let gone = record.process.as_ref().map_or(Ok(true), Birth::ended)?;
     Ok(gone && (record.state == State::Starting || loading()?))
 }
