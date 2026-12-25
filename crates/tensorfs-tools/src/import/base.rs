@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::err::{refuse, Code, Refusal, Result};
 use crate::family::{self, Record, Stored};
-use super::compose::{compose, cut, Supply};
+use super::compose::{compose, cut, cut_v2, Supply};
 pub use super::compose::{inherit, with_assets, Inherited, ADDED, INHERITED};
 use crate::format::{Header, ObjectRef, Provenance, Value};
 use crate::store::Store;
@@ -155,7 +155,7 @@ pub fn only(header: &Header, names: &[String]) -> Result<Header> {
     if !kept.iter().any(|(_, from)| weighted.contains(from)) {
         return refuse(Code::MISSING_FIELD, format!("{} holds no weights", names.join(", ")));
     }
-    let (chunks, components) = cut(header, &kept).or_else(|e| refuse(Code::UNKNOWN_FORMAT, e.to_string()))?;
+    let invalid = |e: crate::format::Error| Refusal { code: Code::UNKNOWN_FORMAT, detail: e.to_string() };
     let mut metadata = header.metadata.clone();
     for key in [FILE_METADATA, family::ADAPTER] {
         if let Some(Value::Map(map)) = metadata.remove(key) {
@@ -179,7 +179,26 @@ pub fn only(header: &Header, names: &[String]) -> Result<Header> {
     }
     metadata.remove(COMPOSED);
     metadata.remove(INHERITED);
-    let invalid = |e: crate::format::Error| Refusal { code: Code::UNKNOWN_FORMAT, detail: e.to_string() };
+    if header.is_v2() {
+        metadata.remove("native_quantization");
+        let (chunks, components_v2) = cut_v2(header, &kept).or_else(|e| refuse(Code::UNKNOWN_FORMAT, e.to_string()))?;
+        let plain: Vec<_> = components_v2.iter().map(|c| c.component.clone()).collect();
+        match Record::read(&metadata) {
+            Some(mut record) => {
+                record.components = kept.iter().map(|(name, from)| (name.clone(), record.component(from).to_owned())).collect();
+                metadata.insert(family::FAMILY.into(), record.value());
+                family::reverify(&mut metadata, &plain);
+            }
+            None => {
+                let unverified = Header::new_v2(chunks.clone(), None, components_v2.clone(), metadata.clone()).map_err(invalid)?;
+                if let Some(record) = Record::of(&unverified) {
+                    metadata.insert(family::FAMILY.into(), record.value());
+                }
+            }
+        }
+        return Header::new_v2(chunks, None, components_v2, metadata).map_err(invalid);
+    }
+    let (chunks, components) = cut(header, &kept).or_else(|e| refuse(Code::UNKNOWN_FORMAT, e.to_string()))?;
     match Record::read(&metadata) {
         Some(mut record) => {
             record.components = kept.iter().map(|(name, from)| (name.clone(), record.component(from).to_owned())).collect();

@@ -352,7 +352,23 @@ pub fn with_adapters(header: &Header, adapters: &BTreeMap<String, Adapter>) -> c
     all.extend(adapters.iter().map(|(c, a)| (c.clone(), a.clone())));
     let mut metadata = header.metadata.clone();
     metadata.insert(ADAPTER.into(), Adapter::value_all(&all));
-    Header::new(header.chunks.clone(), header.pipeline().cloned(), header.components().to_vec(), metadata)
+    if header.is_v2() {
+        let components_v2 = header
+            .components()
+            .iter()
+            .map(|c| {
+                header.component_v2(&c.name).ok_or_else(|| {
+                    crate::format::Error::Invalid(format!(
+                        "component {:?}: missing cozytensors/2 metadata",
+                        c.name
+                    ))
+                })
+            })
+            .collect::<crate::format::Result<Vec<_>>>()?;
+        Header::new_v2(header.chunks.clone(), header.pipeline().cloned(), components_v2, metadata)
+    } else {
+        Header::new(header.chunks.clone(), header.pipeline().cloned(), header.components().to_vec(), metadata)
+    }
 }
 
 /// Every family component all of `targets` fit: an adapter with no record of its family is one when that's a single one.

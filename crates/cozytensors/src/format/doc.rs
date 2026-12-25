@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    cbor, invalid, Config, Dtype, Error, Result, Value, ALIGN, GROUP_PINNED_SHARED,
-    GROUP_STAGE_ONLY_BASE, HEADER_FORMAT, HEADER_FORMAT_V2, SLAB_ALIGN,
+    cbor, invalid, Config, Dtype, Error, Result, Value, ALIGN, GROUP_ADAPTER_STAGE_BASE,
+    GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE, HEADER_FORMAT, HEADER_FORMAT_V2, SLAB_ALIGN,
 };
 
 /// Free-form metadata, and a scheme's params.
@@ -805,6 +805,15 @@ impl Header {
                     "component {name:?}: cozytensors/2 requires groups metadata"
                 ));
             };
+            // By-reference runtime LoRA adapter views (`adapter::compose`) graft adapter tensors
+            // into an adapted base component carrying `model_adapters.json` under dedicated
+            // `GroupKind::StageOnly` groups with `gid >= GROUP_ADAPTER_STAGE_BASE`. Base groups
+            // (`PinnedShared`, `StreamedBlock`, and base `StageOnly` `< GROUP_ADAPTER_STAGE_BASE`)
+            // still satisfy the full packed-slab contract; grafted adapter overlay groups may
+            // start at a 256B intra-slab offset (when a non-grafted `.alpha` or skipped tensor sat
+            // at offset 0 of an immutable v2 LoRA chunk) and may reference legacy v1 LoRA chunks
+            // whose unpadded tail length rounds up to `SLAB_ALIGN`.
+            let is_composed_adapter_view = component.assets.contains_key("model_adapters.json");
             for (&gid, meta) in groups {
                 if !meta.kind.matches_group_id(gid) {
                     return invalid(format!(
@@ -834,12 +843,15 @@ impl Header {
                         tensor.key
                     ));
                 };
-                if !groups.contains_key(&gid) {
+                let Some(group_meta) = groups.get(&gid) else {
                     return invalid(format!(
                         "{name}/{}: group_id {gid} is not declared in component groups",
                         tensor.key
                     ));
-                }
+                };
+                let is_adapter_stage_only = is_composed_adapter_view
+                    && group_meta.kind == GroupKind::StageOnly
+                    && gid >= GROUP_ADAPTER_STAGE_BASE;
 
                 let layout = crate::exec_layout::ExecLayout::validate_canonical_v2(tensor)?;
                 let ggml_tail = if matches!(layout, crate::exec_layout::ExecLayout::Ggml(_)) {
@@ -866,7 +878,7 @@ impl Header {
                         ));
                     }
                     if track.first_non_empty {
-                        if !loc.offset.is_multiple_of(ALIGN) {
+                        if !is_adapter_stage_only && !loc.offset.is_multiple_of(ALIGN) {
                             return invalid(format!(
                                 "{name}/{}: first location of group {gid} at offset {} is not 4 KiB aligned",
                                 tensor.key, loc.offset
@@ -967,9 +979,21 @@ impl Header {
                             "component {name:?}: group {gid} chunk byte sum overflows"
                         ))
                     })?;
-                if meta.aligned_bytes != owned_bytes {
+                let expected_aligned = if is_composed_adapter_view
+                    && meta.kind == GroupKind::StageOnly
+                    && gid >= GROUP_ADAPTER_STAGE_BASE
+                {
+                    owned_bytes.checked_next_multiple_of(SLAB_ALIGN).ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "component {name:?}: group {gid} aligned_bytes overflows"
+                        ))
+                    })?
+                } else {
+                    owned_bytes
+                };
+                if meta.aligned_bytes != expected_aligned {
                     return invalid(format!(
-                        "component {name:?}: group {gid} aligned_bytes {} != owned chunk bytes {owned_bytes}",
+                        "component {name:?}: group {gid} aligned_bytes {} != owned chunk bytes {expected_aligned}",
                         meta.aligned_bytes
                     ));
                 }
@@ -1010,6 +1034,27 @@ impl Header {
     pub fn component_groups(&self, component: &str) -> Option<&BTreeMap<u32, GroupMeta>> {
         let (ci, _) = self.index.get(component)?;
         self.component_groups.get(ci)
+    }
+
+    /// Extract a full [`ComponentV2`] snapshot for `component` when this header is `cozytensors/2`.
+    pub fn component_v2(&self, component: &str) -> Option<ComponentV2> {
+        if !self.is_v2() {
+            return None;
+        }
+        let (ci, _) = self.index.get(component)?;
+        let comp = self.components[*ci].clone();
+        let arch = self.component_arches.get(ci)?.clone();
+        let groups = self.component_groups.get(ci)?.clone();
+        let mut tensor_groups = Vec::with_capacity(comp.tensors.len());
+        for ti in 0..comp.tensors.len() {
+            tensor_groups.push(*self.tensor_groups.get(&(*ci, ti))?);
+        }
+        Some(ComponentV2 {
+            component: comp,
+            arch,
+            groups,
+            tensor_groups,
+        })
     }
 
     pub(super) fn component_groups_at(
@@ -1203,8 +1248,16 @@ impl Header {
             entry.0.push(tensor.key.clone());
             for (_, loc) in tensor.locations() {
                 entry.2 = entry.2.saturating_add(loc.length);
-                for span in self.spans(&loc) {
+            }
+            if let Ok(spans) = self.tensor_reserved_spans(tensor) {
+                for span in spans {
                     entry.1.insert(span.chunk);
+                }
+            } else {
+                for (_, loc) in tensor.locations() {
+                    for span in self.spans(&loc) {
+                        entry.1.insert(span.chunk);
+                    }
                 }
             }
         }
@@ -1241,6 +1294,66 @@ impl Header {
             (chunk, start, left) = (chunk + 1, 0, left - length);
         }
         out
+    }
+
+    /// All per-chunk spans reserved by `tensor` in this header, including any mandatory
+    /// `cozytensors/2` GGML 512-element zeroed row tail (`zeroed_tail_bytes`) immediately
+    /// following a `ggml.*` `"blocks"` part (which may spill into the next contiguous chunk).
+    pub fn tensor_reserved_spans(&self, tensor: &Tensor) -> Result<Vec<Span>> {
+        let ggml_tail = if self.is_v2()
+            && matches!(
+                crate::exec_layout::ExecLayout::validate_canonical_v2(tensor),
+                Ok(crate::exec_layout::ExecLayout::Ggml(_))
+            )
+        {
+            crate::exec_layout::ExecLayout::ggml_placement(tensor)?.zeroed_tail_bytes
+        } else {
+            0
+        };
+        let mut out = Vec::new();
+        for (role, loc) in tensor.locations() {
+            if loc.length == 0 {
+                continue;
+            }
+            let tail = if role == "blocks" { ggml_tail } else { 0 };
+            let mut left = loc.length.checked_add(tail).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "{}: length + ggml row tail overflows u64",
+                    tensor.key
+                ))
+            })?;
+            let mut chunk = loc.chunk as usize;
+            let mut start = loc.offset;
+            while left > 0 {
+                let clen = self
+                    .chunks
+                    .get(chunk)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "{}: reserved span chunk {chunk} out of range ({})",
+                            tensor.key,
+                            self.chunks.len()
+                        ))
+                    })?
+                    .length;
+                if start >= clen {
+                    return invalid(format!(
+                        "{}: reserved span offset {start} >= chunk {chunk} length {clen}",
+                        tensor.key
+                    ));
+                }
+                let take = left.min(clen - start);
+                out.push(Span {
+                    chunk,
+                    start,
+                    length: take,
+                });
+                chunk += 1;
+                start = 0;
+                left -= take;
+            }
+        }
+        Ok(out)
     }
 
     /// Sizes known dtypes; an unknown dtype's `length` stands as written. `rooms[i]` is the
@@ -1687,5 +1800,113 @@ mod tests {
         };
         let chunk_1024 = ObjectRef { sha256: "e".repeat(64), length: 1024 };
         assert!(Header::new_v2(vec![chunk_1024], None, vec![ggml_with_tail], Metadata::new()).is_ok());
+    }
+
+    #[test]
+    fn header_v2_adapter_view_relaxation_fails_closed_outside_adapter_stage_range() {
+        let chunk_4k = ObjectRef { sha256: "a".repeat(64), length: 4096 };
+        // Unpadded v1-style chunk length (384 + 128 = 512 -> 384 is not 256B aligned).
+        let chunk_unpadded = ObjectRef { sha256: "b".repeat(64), length: 384 };
+        let graph_asset = BTreeMap::from([(
+            "model_adapters.json".to_owned(),
+            ObjectRef { sha256: "c".repeat(64), length: 2 },
+        )]);
+        let mk_tensor = |key: &str, offset: u64| Tensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![8],
+            body: Body::Data(Location { chunk: 0, offset, length: 16 }),
+        };
+
+        // 1. Non-adapter component (no model_adapters.json) with gid >= GROUP_ADAPTER_STAGE_BASE:
+        //    both non-4KiB first offset AND unpadded chunk length MUST be rejected.
+        let non_adapter_256 = ComponentV2 {
+            component: Component {
+                name: "dit".into(),
+                tensors: vec![mk_tensor("w", SLAB_ALIGN)],
+                ..Default::default()
+            },
+            arch: "cozy.minimax_h3.dit/1".into(),
+            groups: BTreeMap::from([(
+                GROUP_ADAPTER_STAGE_BASE,
+                GroupMeta { kind: GroupKind::StageOnly, aligned_bytes: 4096 },
+            )]),
+            tensor_groups: vec![GROUP_ADAPTER_STAGE_BASE],
+        };
+        assert!(Header::new_v2(vec![chunk_4k.clone()], None, vec![non_adapter_256], Metadata::new()).is_err());
+
+        let non_adapter_unpadded = ComponentV2 {
+            component: Component {
+                name: "dit".into(),
+                tensors: vec![mk_tensor("w", 0)],
+                ..Default::default()
+            },
+            arch: "cozy.minimax_h3.dit/1".into(),
+            groups: BTreeMap::from([(
+                GROUP_ADAPTER_STAGE_BASE,
+                GroupMeta { kind: GroupKind::StageOnly, aligned_bytes: 512 },
+            )]),
+            tensor_groups: vec![GROUP_ADAPTER_STAGE_BASE],
+        };
+        assert!(Header::new_v2(vec![chunk_unpadded.clone()], None, vec![non_adapter_unpadded], Metadata::new()).is_err());
+
+        // 2. Composed adapter component (model_adapters.json present) MUST still fail closed on
+        //    PinnedShared (0), StreamedBlock (1), and base StageOnly (< GROUP_ADAPTER_STAGE_BASE).
+        for (gid, kind) in [
+            (GROUP_PINNED_SHARED, GroupKind::PinnedShared),
+            (1, GroupKind::StreamedBlock { index: 0 }),
+            (GROUP_STAGE_ONLY_BASE, GroupKind::StageOnly),
+            (GROUP_ADAPTER_STAGE_BASE - 1, GroupKind::StageOnly),
+        ] {
+            let bad_off = ComponentV2 {
+                component: Component {
+                    name: "dit".into(),
+                    tensors: vec![mk_tensor("w", SLAB_ALIGN)],
+                    assets: graph_asset.clone(),
+                    ..Default::default()
+                },
+                arch: "cozy.minimax_h3.dit/1".into(),
+                groups: BTreeMap::from([(gid, GroupMeta { kind, aligned_bytes: 4096 })]),
+                tensor_groups: vec![gid],
+            };
+            assert!(
+                Header::new_v2(vec![chunk_4k.clone()], None, vec![bad_off], Metadata::new()).is_err(),
+                "gid {gid:#x} ({kind:?}) must reject 256B first offset"
+            );
+
+            let bad_unpadded = ComponentV2 {
+                component: Component {
+                    name: "dit".into(),
+                    tensors: vec![mk_tensor("w", 0)],
+                    assets: graph_asset.clone(),
+                    ..Default::default()
+                },
+                arch: "cozy.minimax_h3.dit/1".into(),
+                groups: BTreeMap::from([(gid, GroupMeta { kind, aligned_bytes: 512 })]),
+                tensor_groups: vec![gid],
+            };
+            assert!(
+                Header::new_v2(vec![chunk_unpadded.clone()], None, vec![bad_unpadded], Metadata::new()).is_err(),
+                "gid {gid:#x} ({kind:?}) must reject unpadded chunk length"
+            );
+        }
+
+        // 3. Composed adapter component with StageOnly gid >= GROUP_ADAPTER_STAGE_BASE accepts
+        //    256B first offset and rounded aligned_bytes == owned_bytes.next_multiple_of(256).
+        let ok_adapter_stage = ComponentV2 {
+            component: Component {
+                name: "dit".into(),
+                tensors: vec![mk_tensor("img_in.lora_A.adapter_0.weight", SLAB_ALIGN)],
+                assets: graph_asset,
+                ..Default::default()
+            },
+            arch: "cozy.minimax_h3.dit/1".into(),
+            groups: BTreeMap::from([(
+                GROUP_ADAPTER_STAGE_BASE,
+                GroupMeta { kind: GroupKind::StageOnly, aligned_bytes: 512 },
+            )]),
+            tensor_groups: vec![GROUP_ADAPTER_STAGE_BASE],
+        };
+        assert!(Header::new_v2(vec![chunk_unpadded], None, vec![ok_adapter_stage], Metadata::new()).is_ok());
     }
 }
