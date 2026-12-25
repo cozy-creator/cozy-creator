@@ -88,8 +88,13 @@ class Project:
                 done = v.get("response") or done
         n = (done.get("usage") or {}).get("output_tokens") or len(d); gaps = [y - x for x, y in zip(d, d[1:])] or [0]
         return {"first_ms": (d[0] - t) * 1e3 if d else None, "tokens": n, "tok_s": (n - 1) / (d[-1] - d[0]) if len(d) > 1 else None, "longest_ms": max(gaps) * 1e3, "tail_ms": (time.time() - d[-1]) * 1e3 if d else None, "status": done.get("status"), "said": said}
-    def text(s, rid):
-        v = cozy("run", "show", rid, "--json", "--full", cwd=s.dir).json or {}; v = v.get("run", v); return v.get("status"), v.get("reason"), (v.get("result") or {}).get("text") or ""
+    def shown(s, rid): v = cozy("run", "show", rid, "--json", "--full", cwd=s.dir).json or {}; return v.get("run", v)
+    def text(s, rid): v = s.shown(rid); return v.get("status"), v.get("reason"), (v.get("result") or {}).get("text") or ""
+    def settled(s, rid, bound=90):
+        """A run's status and reason once it's over, or those it has after `bound` seconds."""
+        t = time.time(); v = s.text(rid)
+        while v[0] not in ("completed", "failed", "canceled") and time.time() - t < bound: time.sleep(0.5); v = s.text(rid)
+        return v[0], (v[1] or {}).get("code") if isinstance(v[1], dict) else v[1]
     def gone(s): cozy("lock", "--json", cwd=s.dir) if s.enc else None; shutil.rmtree(s.dir, ignore_errors=True)
 N = [time.time_ns() % 800]
 def short(): N[0] += 1; return f"SAY 20 5 {N[0]}" if A.stand_in else f"Name five rivers, one line each. {100 + N[0]}"
@@ -154,20 +159,24 @@ def beside(b):
     build(b); say(f"== {b}, beside a program that writes whenever it can")
     for kind in A.kinds.split():
         p = project(b, kind); p.run(short(), 60); f = str(p.view / ".vault-machine/objects.sqlite3"); go = lambda s: subprocess.Popen([sys.executable, "-c", GREEDY, f, str(s)], stdout=subprocess.PIPE, text=True)
-        q = go(600); time.sleep(1.5); got = [p.run(short(), 60, bound=60) for _ in range(6)]; stops, ask = [], short(); n = p.run(ask, 60, bound=60)["pieces"]
+        q = go(600); time.sleep(1.5); got = [p.run(short(), 60, bound=60) for _ in range(6)]; stops, ask = [], short(); whole = p.run(ask, 60, bound=60); n, has = whole["pieces"], {k for k, x in p.shown(whole["run"]).items() if x}
         for _ in range(4):
             # The same question gives as many pieces again, so the stop comes just after the last one.
-            at = []; r = p.run(ask, 60, n, lambda: (at.append(time.time()), cozy("run", "cancel", p.rid, "--json", cwd=p.dir)), bound=60); stops.append((r["status"], round(r["t"] + r["took"] - at[0], 2) if at else "not reached"))
+            at = []; r = p.run(ask, 60, n, lambda: (at.append(time.time()), cozy("run", "cancel", p.rid, "--json", cwd=p.dir)), bound=60); v = p.shown(r["run"]); stops.append((r["status"], round(r["t"] + r["took"] - at[0], 2) if at else "not reached", "lacks " + ", ".join(sorted(has - {k for k, x in v.items() if x})) if has - {k for k, x in v.items() if x} else "nothing lacking", flat((v.get("result") or {}).get("text") or "") == flat(r["said"])))
         q.kill(); q.wait()
-        v = {"build": b, "kind": kind, "how": "beside a program that writes whenever it can", "statuses": [x["status"] for x in got], "first_s": [x["first"] and round(x["first"], 2) for x in got], "last_word_to_end_s": [x["tail"] and round(x["tail"], 2) for x in got], "stopped_just_after_the_last_word_then_ended_after_s": stops}; BESIDE.append(v); keep("beside", **v); say(v)
+        v = {"build": b, "kind": kind, "how": "beside a program that writes whenever it can", "statuses": [x["status"] for x in got], "first_s": [x["first"] and round(x["first"], 2) for x in got], "last_word_to_end_s": [x["tail"] and round(x["tail"], 2) for x in got], "stopped_just_after_the_last_word": "status, s to its end, what `run show` lacks beside one not stopped, whether its text is what was read", "stops": stops}; BESIDE.append(v); keep("beside", **v); say(v)
         if b == "records": check(f"{b}, {kind}: beside a program that writes whenever it can, each answer completes and ends within 2 s of its last word", all(x["status"] == "completed" and x["tail"] is not None and x["tail"] < 2 for x in got), v)
         r = p.run(short(), 60); check(f"{b}, {kind}: after those stops the next run answers", r["status"] == "completed", r)
-        q = []; back = lambda: (stop(signal.SIGKILL), q.append(hold(p)))
-        p.run(long(), 400, 60, back, bound=30) if not p.enc else (stop(signal.SIGKILL), p.up(), q.append(hold(p)))
+        q, more = [], []; others = [threading.Thread(target=lambda a=long(): more.append(p.run(a, 400, bound=30))) for _ in range(6)]
+        back = lambda: ([x.start() for x in others], time.sleep(0.5), stop(signal.SIGKILL), q.append(hold(p)))
+        cut = p.run(long(), 400, 60, back, bound=30) if not p.enc else (stop(signal.SIGKILL), p.up(), q.append(hold(p)))
         if not p.enc: p.up()
         let = []; t = time.time(); threading.Timer(12, lambda: (let.append(time.time() - t), drop(q[0][0]))).start(); r = p.run(short(), 60, bound=120); let or time.sleep(12)
         v = {"build": b, "kind": kind, "how": "a new run after a kill, the file held for 12 s", "other_program": q[0][1], "told": r["told"], "first_after_release_s": round(r["first"] - let[0], 1) if r["first"] and let else None, "status": r["status"], "reason": r["reason"]}; BESIDE.append(v); keep("beside", **v); say(v)
         if b == "records": check(f"{b}, {kind}: a new run after a kill waits for the file, and answers", r["status"] == "completed", v)
+        if p.enc: continue
+        [x.join() for x in others]; ends = [p.settled(x["run"]) if x["run"] else ("not sent", None) for x in [cut, *more]]; v = {"build": b, "kind": kind, "how": "seven runs of the project cut by that kill", "ended": ends}; BESIDE.append(v); keep("beside", **v); say(v)
+        if b == "records": check(f"{b}, {kind}: each run that the kill cut ends, none refused its project", all(x in ("completed", "failed", "canceled", "not sent") and "scope" not in str(why) and "private" not in str(why) for x, why in ends), v)
 def table(rows, head): return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(map(str, r)) + " |" for r in rows)])
 def told():
     md = ["The RC, #5660 (`records`) and cl-1541 on it (`apart`), medians; each turn on its own line.\n"]; rows = []

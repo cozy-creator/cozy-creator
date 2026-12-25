@@ -15,7 +15,9 @@ end() { pkill -TERM -u $who || true; for _ in $(seq 60); do pgrep -u $who >/dev/
 was=$(stat -c %a /var/lib/cozy 2>/dev/null || true); [ -z "$was" ] || chmod 700 /var/lib/cozy
 trap end EXIT; trap 'exit 1' TERM INT HUP
 # The model as it is here: its store is only read, and copied on this disk, which takes seconds. Downloaded only if there's none or no room.
-store=$(timeout 60 find / -maxdepth 9 \( -path /proc -o -path /sys -o -path /dev \) -prune -o -path "*/tensorfs/refs/$model.json" -print 2>/dev/null | head -1 || true); store=${store%/refs/"$model".json}
+store=""; for top in /root /home /var/lib /srv /workspace /data /mnt /opt /; do
+  [ -d $top ] && [ -z "$store" ] && store=$(timeout 60 find $top -maxdepth 9 \( -path /proc -o -path /sys -o -path /dev \) -prune -o -path "*/tensorfs/refs/$model.json" -print -quit 2>/dev/null || true)
+done; store=${store%/refs/"$model".json}
 if [ -n "$store" ]; then
   needs=$(du -sm "$store" | cut -f1) room=$(df -m --output=avail "$home" | tail -1)
   say "the model is in $store: $needs MB, $room MB free"; install -d -o $who -g $who "$home/.cache"
@@ -25,7 +27,7 @@ if [ -n "$store" ]; then
   else say "no room for a copy; it's downloaded"; fi
 else say "the model isn't in a store here; it's downloaded"; fi
 install -d -o $who -g $who -m700 "$home/.cozy"; printf 'dev = true\n' > "$home/.cozy/config.toml"; chown $who: "$home/.cozy/config.toml"; chmod 600 "$home/.cozy/config.toml"
-# The kernels made for these builds (`kernel-blobs-9445b27f382f`), where a build looks first: the machine's own are of another commit. The NVIDIA libraries are the machine's.
+# The kernels made for these builds (`kernel-blobs-eb9b3e605218`), where a build looks first: the machine's own are of another commit. The NVIDIA libraries are the machine's.
 kernels="$home/.cozy/sidecars/v0.30.0-dev"; install -d -o $who -g $who -m700 "$home/.cozy/sidecars" "$kernels"; cp "$here"/kernels/*.so "$kernels/"
 for f in /usr/local/lib/cozy/strassen/*; do [ ! -e "$f" ] || [ -e "$kernels/${f##*/}" ] || ln -s "$f" "$kernels/"; done; chown -hR $who: "$home/.cozy/sidecars"; say "its kernels: $(ls "$kernels" | wc -l) files, $(find "$kernels" -type f | wc -l) of them for these builds"
 cp -r "$here/bins" "$here/card.py" "$home/"; chown -R $who: "$home/bins" "$home/card.py"; chmod 755 "$home"/bins/*
