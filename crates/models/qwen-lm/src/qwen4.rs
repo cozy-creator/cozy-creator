@@ -1231,7 +1231,7 @@ pub fn forward<'g>(
     let attn_cfg = c.as_qwen35_attn_cfg();
 
     let (_, seq_len, x0) =
-        embed_3d(o, t, "token_embd", c.hidden_size, true, "qwen4::forward")?;
+        embed_3d(o, t, "token_embd", c.hidden_size, c.tie_word_embeddings, true, "qwen4::forward")?;
     let x0 = o.tap_layer("embedding", None, x0);
 
     if c.has_hc() {
@@ -1389,7 +1389,7 @@ pub fn draft_forward<'g>(
     let hc = c.hc_count.max(1);
     let hc_dim = hc * d;
 
-    let (_, seq_len, e) = embed_3d(o, t, "token_embd", d, true, "qwen4::draft_forward")?;
+    let (_, seq_len, e) = embed_3d(o, t, "token_embd", d, c.tie_word_embeddings, true, "qwen4::draft_forward")?;
     let h_prev_3d = match o.shape(h_prev)?.as_slice() {
         &[s, hd] if s == seq_len && hd == hc_dim => o.reshape(h_prev, [1, seq_len, hc_dim])?,
         &[1, s, hd] if s == seq_len && hd == hc_dim => h_prev,
