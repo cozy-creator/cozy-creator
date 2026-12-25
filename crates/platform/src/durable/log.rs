@@ -15,7 +15,10 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const BLOCK: u64 = 4096;
@@ -49,8 +52,11 @@ pub(super) struct Log {
     flushing: Mutex<()>,
     /// Held as this process takes SQLite's lock on writing: a save then waits for a repair that has it, and doesn't take it for another program.
     pub(super) turn: Mutex<()>,
-    /// Whether it still is as an earlier process left it. The first to open it sees to that (`sealed::open`), and the others wait.
+    /// Whether it still is as an earlier process left it. The first to open it for writing sees to that (`sealed::open`), and those after it
+    /// wait.
     pub(super) left: Mutex<bool>,
+    /// How many opened it for writing so far.
+    pub(super) writers: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -165,6 +171,7 @@ impl Log {
                 flushing: Mutex::default(),
                 turn: Mutex::default(),
                 left: Mutex::new(left),
+                writers: AtomicUsize::new(0),
             })
         });
         held(&log.state).open += 1;
@@ -180,6 +187,11 @@ impl Log {
             state.file = None;
             logs.remove(&self.path);
         }
+    }
+
+    /// Whether somebody in this process only reads it, while it still is as an earlier one left it: all others then wait to write.
+    pub(super) fn is_read(&self) -> bool {
+        held(&self.state).open > self.writers.load(Ordering::SeqCst)
     }
 
     /// `torn::anew` wrote all that `index` counts, and flushed it.

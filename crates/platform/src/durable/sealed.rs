@@ -38,8 +38,8 @@ const STEP: i64 = 16 * BLOCK;
 /// (cl-1619).
 ///
 /// The first of this process to open it for writing first writes a log that an earlier process left anew (`torn::anew`): some of it may be
-/// in memory alone. If that fails, it can be read, and no save is taken. It waits for those who only read it. If another program has the
-/// database open for longer than `wait`, the log stays as it is.
+/// in memory alone. If that fails, it can be read, and no save is taken. It waits as long as `wait` for those in this process who only read
+/// it. If another program has the database open, the log stays as it is.
 pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<Connection> {
     let open = |flags| {
         LazyLock::force(&FILES);
@@ -50,30 +50,26 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
         database.query_row(&format!("PRAGMA journal_size_limit = {}", i64::MAX), [], |_| Ok(()))?;
         Ok(database)
     };
-    let alone = || {
-        let until = Instant::now() + wait;
-        loop {
-            match open(OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(Alone::with) {
-                Err(why)
-                    if why.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
-                        && Instant::now() < until =>
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                alone => return alone,
-            }
-        }
-    };
+    let alone = || open(OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(Alone::with);
     let log = torn::log_of(path).map(|log| Opening(Log::opened(&log, true)));
     let writes = flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE);
     // Kept until what became of it is known to all who have it open.
-    let mut left = log
-        .as_ref()
-        .filter(|_| writes)
-        .map(|log| log.0.left.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut left = log.as_ref().filter(|_| writes).map(|log| {
+        log.0.writers.fetch_add(1, Ordering::SeqCst);
+        log.0.left.lock().unwrap_or_else(PoisonError::into_inner)
+    });
     let mut anew = Ok(None);
-    if left.as_deref_mut().is_some_and(std::mem::take) {
-        match alone() {
+    if let Some(log) = log.as_ref().filter(|_| left.as_deref_mut().is_some_and(std::mem::take)) {
+        let until = Instant::now() + wait;
+        let only = loop {
+            let read = log.0.is_read();
+            let only = alone();
+            if only.is_ok() || !(read || log.0.is_read()) || Instant::now() >= until {
+                break only;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        match only {
             Ok(alone) => anew = torn::anew(&alone, path),
             Err(why) => tracing::warn!(
                 "{}: its log stays as an earlier process left it: {why}",

@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const BLOCK: usize = 4096;
@@ -573,6 +573,24 @@ fn a_left_log_is_seen_to_by_the_first_to_open_it() {
     sealed::watched_by(&writer, &durable).unwrap();
     assert!(durable.refused().is_none());
     put(&writer, 6).unwrap();
+    assert_eq!(all(&there), 6);
+}
+
+/// Another program has the database open: its log stays as it is, and nobody waits for that program.
+#[test]
+fn a_left_log_waits_for_no_other_program() {
+    let project = Project::new();
+    let there = project.with(&fs::read(project.log()).unwrap());
+    let log = || fs::metadata(beside(&there, "-wal")).unwrap().ino();
+    let (was, begun) = (log(), Instant::now());
+    let other = Connection::open(&there).unwrap();
+    other
+        .query_row("SELECT COUNT(*) FROM saved", [], |_| Ok(()))
+        .unwrap();
+    let writer = open(&there);
+    assert!(begun.elapsed() < Duration::from_secs(3) && log() == was);
+    put(&writer, 6).unwrap();
+    drop(other);
     assert_eq!(all(&there), 6);
 }
 
