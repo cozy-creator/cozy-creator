@@ -175,8 +175,8 @@ pub struct LiveAdmissionDecision {
     pub min_floor_bytes: u64,
     pub peak_total_vram_bytes: u64,
     pub available_bytes: u64,
-    pub pinned_prefix_blocks: usize,
-    pub tail_ring_slots: usize,
+    pub resident_blocks: usize,
+    pub ring_slots: usize,
     pub peak_activation_bytes: u64,
     pub min_activation_bytes: u64,
 }
@@ -194,8 +194,8 @@ impl LiveAdmissionDecision {
         }
     }
 
-    /// Weight bytes the admitted plan reserves (pinned regions, resident prefix and stream slots):
-    /// the budget of the prefix requested from varena.
+    /// Weight bytes the admitted plan reserves (pinned regions, resident blocks and stream slots):
+    /// what varena is asked for.
     pub fn weight_reservation_bytes(&self) -> u64 {
         self.peak_total_vram_bytes
             .saturating_sub(self.activation_reservation_bytes())
@@ -669,8 +669,8 @@ impl GpuDeviceResidency {
             min_floor_bytes: lookahead.min_floor_bytes,
             peak_total_vram_bytes: lookahead.peak_total_vram_bytes,
             available_bytes,
-            pinned_prefix_blocks: lookahead.pinned_prefix_blocks,
-            tail_ring_slots: lookahead.ring_slots,
+            resident_blocks: lookahead.resident_blocks,
+            ring_slots: lookahead.ring_slots,
             peak_activation_bytes: peak_act_vmm,
             min_activation_bytes: min_act_vmm,
         })
@@ -1517,8 +1517,8 @@ mod tests {
             .evaluate_live_admission(&spec(GIB, 512 * MIB), &BTreeSet::new())
             .expect("partial prefix fits");
         let strassen::exec::ResidencyMode::PartialResidentPin {
-            pinned_prefix_blocks,
-            tail_ring_slots,
+            resident_blocks,
+            ring_slots,
         } = partial.residency_mode
         else {
             panic!(
@@ -1529,7 +1529,7 @@ mod tests {
         assert_eq!(partial.activation_reservation_bytes(), GIB);
         assert_eq!(
             partial.weight_reservation_bytes(),
-            GIB + (pinned_prefix_blocks + tail_ring_slots) as u64 * 200 * MIB
+            GIB + (resident_blocks + ring_slots) as u64 * 200 * MIB
         );
     }
 }

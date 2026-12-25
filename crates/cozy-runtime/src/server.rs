@@ -6105,8 +6105,8 @@ impl ExecutorSession {
                 regime = execution_regime_name(primary_regime),
                 min_floor_mib = primary_decision.min_floor_bytes >> 20,
                 activation_mib = primary_activation_bytes >> 20,
-                pinned_prefix_blocks = primary_decision.pinned_prefix_blocks,
-                stream_slots = primary_decision.tail_ring_slots.max(1),
+                resident_blocks = primary_decision.resident_blocks,
+                stream_slots = primary_decision.ring_slots.max(1),
                 "live strassen::exec + varena admission granted"
             );
             Some((

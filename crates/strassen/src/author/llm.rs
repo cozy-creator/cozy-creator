@@ -65,6 +65,17 @@ pub(crate) enum FastGraphInput<'a> {
     DeviceDirect(u64),
 }
 
+/// What a step of a language model does for its draft head, for `RequestHost::run_lm_graph`.
+#[derive(Clone, Copy)]
+pub(crate) enum Drafted<'g> {
+    No,
+    /// The draft head's step `head` comes after this one of the target's, with `state` bytes more to keep. Room for both
+    /// stays free.
+    Target { head: &'g OpGraph, state: u64 },
+    /// The draft head's own: refused as out of memory if weights would have to leave the device for it.
+    Head,
+}
+
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 
 // How the inputs that bind kept values, and the room for their copies, are named.
@@ -913,14 +924,21 @@ pub(crate) struct Kept {
     copies: Option<(TensorDesc, usize)>,
 }
 
-impl Kept {
-    /// Its shape with room for `cap` tokens.
-    fn with_room(&self, cap: usize) -> TensorDesc {
-        let mut desc = self.desc.clone();
-        if let Keep::Rows { axis, tokens } = self.keep {
+impl Keep {
+    /// `desc` with room for `cap` tokens.
+    fn with_room(self, desc: &TensorDesc, cap: usize) -> TensorDesc {
+        let mut desc = desc.clone();
+        if let Keep::Rows { axis, tokens } = self {
             desc.shape[axis] = (cap / tokens).max(1);
         }
         desc
+    }
+}
+
+impl Kept {
+    /// Its shape with room for `cap` tokens.
+    fn with_room(&self, cap: usize) -> TensorDesc {
+        self.keep.with_room(&self.desc, cap)
     }
 }
 
@@ -6400,8 +6418,8 @@ struct Step<'a, 'r> {
     media: Option<&'a EncodedMediaDevice>,
     /// The target's hidden row of the token before each of these: the draft head reads them.
     carry: Option<&'a Tensor<'r>>,
-    /// Only a speed-up: refused if weights would have to leave the device for it.
-    keep_weights: bool,
+    /// How the answer is drafted that this step of the target's is for.
+    draft: DraftPolicy,
 }
 
 impl Step<'_, '_> {
@@ -6489,6 +6507,21 @@ fn ready_state<'r>(
     }
     host.record_llm_stat(if copied { LlmStatEvent::CowKvWrite } else { LlmStatEvent::InPlaceKvWrite });
     Ok(fresh)
+}
+
+/// State of the session's own that had to leave the card comes back once it fits there, instead of being copied for every
+/// token. The step copies what it shares anyway.
+fn bring_back<'r>(host: &mut (dyn RequestHost + '_), session: &mut Session<'r>, head: bool) -> AuthorResult<()> {
+    let away = |t: &Tensor<'r>| is_own(host, t) && host.is_handle_host_spilled(t.handle_id());
+    if !session.copies.values().any(away) && !session.state_read_by(head)?.values().any(away) {
+        return Ok(());
+    }
+    let mut kept = session.copies.values().map(|copy| (copy.handle_id(), 0)).collect::<Vec<_>>();
+    let state = session.state_read_by(head)?;
+    for (keep, value) in state.kept.values().filter(|(_, value)| is_own(host, value)) {
+        kept.push((value.handle_id(), keep.with_room(value.desc(), planned_room(state.cap)).byte_len()?));
+    }
+    host.bring_back(&kept)
 }
 
 /// Gets ready all that a step keeps, its copies too. Says whether that took memory. If it fails it can be asked again.
@@ -6801,9 +6834,9 @@ fn missing_state<'r>(
     Ok(most as u64)
 }
 
-/// Lets experts leave the card if they are in the way of `recorded` or the state it needs. Before the first answer that is
-/// drafted they make way for a whole round, the draft head too. True if other ones stay now: the step has to be recorded for
-/// that.
+/// Lets experts leave the card if they are in the way of `recorded` or the state it needs, and other chats' state before the
+/// session's own. Before the first answer that is drafted they make way for a whole round, the draft head too. True if other
+/// ones stay now: the step has to be recorded for that.
 fn fit_experts<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
@@ -6820,6 +6853,10 @@ fn fit_experts<'r>(
         (false, _) => Some(&session.state.target),
     };
     let mut more = missing_state(host, state, &session.copies, &recorded.kept, cap)?;
+    if more > 0 {
+        let state = session.state.values().chain(session.copies.values());
+        host.leave_last(&state.map(Tensor::handle_id).collect::<Vec<_>>());
+    }
     let counted = host.expert_fit(recorded.graph.fingerprint);
     if more == 0 && counted.step {
         return Ok(false);
@@ -6892,6 +6929,7 @@ fn run_step<'r>(
     let out_rows = if step.out_rows.is_empty() { &last } else { step.out_rows };
     let step = &Step { out_rows, ..*step };
     let room = kv_bucket_capacity(step.room.max(step.cursor + n));
+    bring_back(host, session, head)?;
     let cap = session.state_read_by(head)?.cap.max(room);
 
     // Kernels write in place only what is on the card. What a saved chat shares, which may have left it, is copied there
@@ -6919,10 +6957,16 @@ fn run_step<'r>(
             Some(strides) if copies => Some(Undo::Copies(strides)),
             _ => Some(Undo::Before(session.state_read_by(head)?.latest())),
         };
-        let fresh = match ready_kept(host, session, head, &recorded.kept, cap, wrap) {
+        let mut fresh = match ready_kept(host, session, head, &recorded.kept, cap, wrap) {
             Err(err) if host.fewer_expert_slots(&err) => continue,
             ready => ready?,
         };
+        let next_head = match step.draft {
+            // What fails here fails in the head's own step too, which an answer can do without.
+            DraftPolicy::Force(_) => head_step(host, session, model, step, &recorded, cap, direct, wrap).ok().flatten(),
+            _ => None,
+        };
+        fresh |= next_head.is_some();
         // Making room may have moved some off the card.
         let state = &session.state_read_by(head)?.kept;
         let mut written = recorded.kept.iter().filter(|k| k.left != Left::Whole).filter_map(|k| state.get(&k.key));
@@ -6930,7 +6974,12 @@ fn run_step<'r>(
             || (!fresh || written.all(|(_, t)| on_card(host, t)))
                 && (!copies || session.copies.values().all(|t| on_card(host, t)))
         {
-            let ran = keep_step(host, session, step, &recorded, direct, wrap);
+            let drafted = match &next_head {
+                _ if step.carry.is_some() => Drafted::Head,
+                Some((head, state)) => Drafted::Target { head: &head.graph, state: *state },
+                None => Drafted::No,
+            };
+            let ran = keep_step(host, session, step, &recorded, direct, drafted, wrap);
             // Memory is only asked for before a step runs.
             if ran.as_ref().is_err_and(|err| host.fewer_expert_slots(err)) {
                 continue;
@@ -6957,6 +7006,44 @@ fn run_step<'r>(
     ran.map(|out| StepOut { undo, ..out })
 }
 
+/// The step in which the draft head proposes a token after `recorded` of the target's, and what more it keeps with room
+/// for `cap` tokens.
+fn head_step<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    step: &Step<'_, 'r>,
+    recorded: &RecordedLmGraph,
+    cap: usize,
+    direct: bool,
+    wrap: &Wrap<'_, 'r>,
+) -> AuthorResult<Option<(Arc<RecordedLmGraph>, u64)>> {
+    let carry = match &session.state.head {
+        Some(head) => head.carry.clone(),
+        None => {
+            let hidden = recorded.graph.outputs.get(usize::from(step.logits)).filter(|_| recorded.has_hidden);
+            let Some(mut row) = hidden.and_then(|&v| recorded.graph.value_desc(v)).cloned() else { return Ok(None) };
+            let axis = usize::from(row.shape.len() >= 3);
+            row.shape[axis] = 1;
+            wrap(host.create_zeros(row)?, None)
+        }
+    };
+    let proposes = Step {
+        ids: &[0],
+        mrope_4d: step.mrope_4d,
+        out_rows: &[0],
+        logits: true,
+        argmax: true,
+        hidden: true,
+        carry: Some(&carry),
+        ..Step::default()
+    };
+    let proposes = record_step(host, session, model, &proposes, cap, direct, false)?;
+    let state = session.state.head.as_ref().map(|head| &head.state);
+    let state = missing_state(host, state, &BTreeMap::new(), &proposes.kept, cap)?;
+    Ok(Some((proposes, state)))
+}
+
 /// Runs a recorded step, and puts what it returns for kept values in their place.
 fn keep_step<'r>(
     host: &mut (dyn RequestHost + '_),
@@ -6964,6 +7051,7 @@ fn keep_step<'r>(
     step: &Step<'_, 'r>,
     recorded: &RecordedLmGraph,
     direct: bool,
+    drafted: Drafted<'_>,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<StepOut<'r>> {
     let (n, cursor, graph) = (step.ids.len(), step.cursor, &recorded.graph);
@@ -7064,7 +7152,7 @@ fn keep_step<'r>(
         Some(bytes) => (bytes, Vec::new()),
         None => {
             let capture = n <= SHORT_STEP;
-            host.run_lm_graph(graph, &inputs, step.logits, capture, step.next, step.keep_weights)?
+            host.run_lm_graph(graph, &inputs, step.logits, capture, step.next, drafted)?
         }
     };
     let mut outs = outs.into_iter().map(|rec| wrap(rec, None)).collect::<VecDeque<_>>();
@@ -7230,7 +7318,6 @@ fn head_reads<'r>(
             next: step.next,
             media: step.media,
             carry: Some(&carry),
-            keep_weights: true,
             ..Step::default()
         };
         run_step(host, session, model, &read, wrap)?;
@@ -7270,6 +7357,7 @@ fn take_back<'r>(
                     positions: &step.positions_of(0..stay),
                     mrope_4d: step.mrope_4d,
                     cursor: step.cursor,
+                    draft: step.draft,
                     undo: true,
                     ..Step::default()
                 };
@@ -7445,7 +7533,7 @@ fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
         return false;
     };
     headroom >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES
-        && host.may_have_room_now()
+        && host.may_have_room_now(false)
         && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
 }
 
@@ -7980,7 +8068,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     } else {
                         match self.draft {
                             // Refused before, and nothing has made room since: the prompt isn't read again for it.
-                            DraftPolicy::Force(k) if k > 0 && !host.may_have_room_now() => {
+                            DraftPolicy::Force(k) if k > 0 && !host.may_have_room_now(true) => {
                                 host.push_warning(undrafted_warning(self.draft));
                                 0
                             }
@@ -8182,6 +8270,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             next,
                             logits: drafting || end == full_n,
                             hidden: drafting,
+                            draft: if drafting { self.draft } else { DraftPolicy::Off },
                             ..Step::default()
                         };
                         let mut undrafted = None;
@@ -8656,7 +8745,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     argmax: draft_use_argmax,
                                     hidden: true,
                                     carry: Some(&cur_carry),
-                                    keep_weights: true,
                                     ..Step::default()
                                 };
                                 let d_out = run_step(host, self.session, model, &step, &wrap_tensor)?;
@@ -8773,6 +8861,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             logits: true,
                             argmax: use_argmax,
                             hidden: self.session.state.head.is_some(),
+                            draft: if self.session.state.head.is_some() { self.draft } else { DraftPolicy::Off },
                             undo: true,
                             ..Step::default()
                         };

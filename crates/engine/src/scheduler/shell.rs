@@ -3364,7 +3364,7 @@ fn run_gang_ranks(
                     if let Ok(Frame { short: Some(short), .. }) = &mut res {
                         short.gpu = r.ordered_physical_ranks.get(r.rank as usize).copied().filter(|_| r.world_size > 1);
                         short.tell_share(r.host_ram_credit_bytes, r.host_ram_most_bytes);
-                        crate::private_io::out_of_memory(&payload.request_id, Some(&r.client.gpu), short);
+                        crate::private_io::out_of_memory(&job_id.to_string(), Some(&r.client.gpu), short);
                     }
                     let failed = match &res {
                         Err(e) => Some(e.to_string()),

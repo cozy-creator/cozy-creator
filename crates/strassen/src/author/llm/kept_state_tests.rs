@@ -265,10 +265,15 @@ static NO_ROWS: Lm = model!(copied, false);
 const HEAVY: usize = 8 << 20;
 const HEAVY_BYTES: u64 = 4 * HEAVY as u64;
 
+/// Each block of [`STACKED`], and its draft head, reads a weight of so many values.
+const LAYER: usize = 2 << 20;
+const LAYER_BYTES: u64 = 4 * LAYER as u64;
+const LAYERS: usize = 8;
+
 /// `x`, for which all of a large weight of zeros must be there.
-fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str) -> AuthorResult<Value<'g>> {
+fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str, values: usize) -> AuthorResult<Value<'g>> {
     let shape = o.shape(x)?;
-    let zeros = o.weight_tensor(weight, &[HEAVY], DType::F32)?;
+    let zeros = o.weight_tensor(weight, &[values], DType::F32)?;
     let zeros = o.slice(zeros, 0, 0, shape.iter().product())?;
     o.add(o.cast(x, DType::F32)?, o.reshape(zeros, shape)?)
 }
@@ -276,13 +281,34 @@ fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str) -> AuthorResult<Value<'g
 /// A model and a draft head that each read a large weight of their own.
 static BOTH_HEAVY: Lm = Lm {
     forward: |o, t, p, kv| {
-        let x = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy")?;
+        let x = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy", HEAVY)?;
         out(o, block(o, x, p, kv, average, true)?, p, "lm_head")
     },
     media: None,
     draft: Some(Draft {
         run: |o, t, target, p, kv| {
-            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_head")?;
+            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_head", HEAVY)?;
+            let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
+            out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
+        },
+        mode: DraftMode::ShiftedOwnKv,
+    }),
+    chat_dialect: None,
+};
+
+/// A model of several blocks that can be copied in one by one, and a draft head of the size of one.
+static STACKED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let mut x = t.embed(o, "token_embd", 1.0)?;
+        for i in 0..LAYERS {
+            x = o.block(i, "layers", |b| weighed(b, x, "heavy", LAYER))?;
+        }
+        out(o, block(o, x, p, kv, average, true)?, p, "lm_head")
+    },
+    media: None,
+    draft: Some(Draft {
+        run: |o, t, target, p, kv| {
+            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_layer", LAYER)?;
             let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
             out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
         },
@@ -901,6 +927,65 @@ fn a_draft_head_without_room_pushes_no_weights_out() {
     }
 }
 
+/// An answer of twelve words by [`STACKED`] under a limit, whether any were drafted, and how many warnings came with it.
+fn stacked() -> (Arc<CheckpointWeightStore>, impl Fn(&mut AuthorSession, Option<u64>, DraftPolicy) -> (Vec<u32>, bool, usize)) {
+    let (store, names) = weights();
+    let layers = (0..LAYERS).map(|i| format!("layers.{i}.heavy"));
+    for weight in layers.chain(["heavy_layer".to_owned()]) {
+        store.insert_f32("m", &weight, [LAYER], &vec![0.0; LAYER]).unwrap();
+    }
+    let ask = {
+        let store = Arc::clone(&store);
+        move |session: &mut AuthorSession, limit, policy| {
+            session.backend_mut().config_mut().oom_limit_bytes = limit;
+            let mut host = host_of(session, &store, &names);
+            let answer = with_request(&mut host, |req| {
+                let mut s = req.session("m");
+                say(&STACKED, req, &mut s, [2, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12], 12, policy).unwrap()
+            });
+            (answer.tokens, answer.usage.drafted > 0, host.take_warnings().len())
+        }
+    };
+    (store, ask)
+}
+
+/// Fails if an answer changes where its largest plan finds no room, or if each word tries that plan again.
+#[test]
+fn only_the_first_word_tries_a_plan_that_finds_no_room() {
+    let (store, ask) = stacked();
+    for engine in engines() {
+        let mut session = session_with(engine, &store);
+        let (said, ..) = ask(&mut session, None, DraftPolicy::Off);
+        let every_layer = session.peak_plan_vram_bytes() - LAYER_BYTES;
+        session.backend_mut().inject_oom_above = Some((every_layer, 99, crate::Memory::Gpu));
+        assert_eq!(ask(&mut session, Some(1 << 30), DraftPolicy::Off).0, said);
+        // Once for the prompt, which is a step of its own.
+        assert_eq!(session.backend_mut().inject_oom_above.unwrap().1, 97);
+    }
+}
+
+/// Once blocks took all the room, the draft head never got any, and a forced answer went on undrafted.
+#[test]
+fn a_forced_draft_head_keeps_its_room() {
+    let (store, ask) = stacked();
+    for engine in engines() {
+        let mut session = session_with(engine, &store);
+        let (said, drafted, _) = ask(&mut session, None, DraftPolicy::Auto);
+        assert!(drafted);
+        // With room for what a chat keeps, but not for the head.
+        let all_blocks = session.peak_plan_vram_bytes() + LAYER_BYTES / 4;
+        for _ in 0..2 {
+            let before = session.stats().streamed_bytes_h2d_total;
+            assert_eq!(ask(&mut session, Some(all_blocks), DraftPolicy::Auto), (said.clone(), false, 0));
+            assert_eq!(session.stats().streamed_bytes_h2d_total, before, "every block stays");
+        }
+        for limit in [all_blocks, all_blocks, all_blocks - 4 * LAYER_BYTES] {
+            assert_eq!(ask(&mut session, Some(limit), DraftPolicy::Force(2)), (said.clone(), true, 0));
+        }
+        assert_eq!(ask(&mut session, None, DraftPolicy::Auto), (said, true, 0));
+    }
+}
+
 /// A step finds no memory, or the state doesn't when it grows. Fails if that ends the answer, or if the layers are streamed
 /// from there to its end.
 #[test]
@@ -911,7 +996,7 @@ fn experts_come_back_within_an_answer() {
     session.card_to_fit = Some(2 << 30);
     let prompt = with_request(&mut host_of(&mut session, &store, &names), |req| nearly_full(&MIXED, req));
     let mut ask = |refused, fault| {
-        session.backend_mut().inject_oom_above = Some((0, refused));
+        session.backend_mut().inject_oom_above = Some((0, refused, crate::Memory::Gpu));
         let mut host = host_of(&mut session, &store, &names);
         *host.speculative_repair_fault_injector().lock().unwrap() = fault;
         let said = with_request(&mut host, |req| {
@@ -1588,6 +1673,42 @@ fn a_saved_chat_leaves_the_card_before_one_being_written() {
         assert!(left > 0, "there was room for all of it");
         assert_eq!(crosses, crossed, "of a state of {state} B");
     });
+}
+
+/// Two chats fill a card, and the one whose turn it is grows. Fails if its own rows leave the card first, read longest ago,
+/// and not the other's.
+#[test]
+fn a_chat_that_grows_stays_on_the_card() {
+    let (store, names) = weights();
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let host = &mut host_of(&mut session, &store, &names);
+    let dropped = host.drop_queue();
+    let wrap = |rec: HandleRecord, digest: Option<[u8; 32]>| Request::wrap_tensor_raw(0, 0, &dropped, rec, digest);
+    let step = Step { ids: &[2], positions: &[0], out_rows: &[0], logits: true, ..Step::default() };
+    // Of two sizes, to tell whose left.
+    let mut chats = [256, 512].map(|room| {
+        let mut s = Session::new("m", 0, 0);
+        run_step(host, &mut s, &AVERAGE, &Step { room, ..step }, &wrap).unwrap();
+        s
+    });
+    let next = Step { positions: &[1], cursor: 1, ..step };
+    let recorded = record_step(host, &mut chats[0], &AVERAGE, &next, 512, false, false).unwrap();
+    fit_experts(host, &mut chats[0], &AVERAGE, &next, &recorded, 512, false, &wrap).unwrap();
+    // On a CPU the state is new after each step, so only a part of it would count as a running chat's.
+    host.session_mut().backend_mut().running.clear();
+    let mut more = |bytes: u64, limit: Option<u64>| {
+        host.session_mut().backend_mut().config_mut().oom_limit_bytes = limit;
+        let (zeros, ..) = host.create_zeros(TensorDesc::contiguous([bytes as usize / 4], DType::F32)).unwrap();
+        let left = host.session().stats().host_ram_tier_bytes;
+        host.release_handle(zeros);
+        let card = host.session().backend();
+        let working = card.resident_pinned_bytes() + card.allocated_arena_bytes() as u64;
+        (left, card.tensor_store().resident_tensor_bytes() + working)
+    };
+    let other = chats[1].state.target.values().map(|t| t.desc().byte_len().unwrap()).sum::<u64>();
+    // The first time, what the steps dropped goes.
+    let (_, full) = more(4, None);
+    assert_eq!(more(other, Some(full)).0, other);
 }
 
 #[test]
