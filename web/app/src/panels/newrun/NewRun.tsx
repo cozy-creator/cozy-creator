@@ -87,7 +87,7 @@ function Asking({ target, resolved, id, startInput, rewriter }: { target: string
     lane.trim() !== ""
   useReloadHold(hasUnsentInput)
 
-  // What Run again brought that this release doesn't declare goes on being sent, and says so. `models` is what it chose, which `input` takes.
+  // What Run again brought that this release doesn't declare: the person leaves it out. `models` is what it chose, which `input` takes.
   const extra = Object.keys(values).filter((name) => !declared.has(name) && name !== "models")
   const unreadable = Object.values(values).includes(UNREADABLE)
 
@@ -166,9 +166,12 @@ function Asking({ target, resolved, id, startInput, rewriter }: { target: string
             return next
           })} />
           {extra.length > 0 && (
-            <p className="warn">
-              This release doesn't take {extra.join(", ")}. They're sent anyway, and Cozy drops what it can't use and tells you.
-            </p>
+            <div className="row center">
+              <p className="warn">This release doesn't take {extra.join(", ")}, so the run may be refused.</p>
+              <button type="button" className="tb" onClick={() => setValues((now) => Object.fromEntries(Object.entries(now).filter(([name]) => !extra.includes(name))))}>
+                Leave out
+              </button>
+            </div>
           )}
           {unreadable && <p className="warn">A field above isn't valid yet, so this can't run.</p>}
         </>
@@ -204,7 +207,7 @@ function Asking({ target, resolved, id, startInput, rewriter }: { target: string
                 <code>{label}</code> is a file from the earlier run.
               </p>
             ))}
-          <p className="muted">Fields the function doesn't take are dropped, with a warning on the run.</p>
+          <p className="muted">A run with a field the function doesn't take is refused.</p>
         </>
       )}
       <details className="sect">
