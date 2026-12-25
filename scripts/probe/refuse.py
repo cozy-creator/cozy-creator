@@ -85,30 +85,33 @@ def joined(ranges):
         else: out.append((a, b))
     return out
 def backing(disk): return [f for f in walk(disk.at, lambda f: "project.vault.data" in f.parts and ".vault-runtime" not in f.parts and f.stat().st_size >= 8 << 20)] # an encrypted project's files as they are on the disk
-def refuse(disk, q, root, least, late=60, known=(), hold=None):
-    """While `q` works: from the moment a new file of `least` bytes is there until the kernel has lost a write, no large new file gets to the disk."""
+def refuse(disk, q, when, pid=None, late=90):
+    """From the moment that `when` says where (or that nothing new shall get to the disk) until the kernel has lost a write."""
     seen, on, off = len(lost()), None, None; t = time.time()
     while time.time() - t < late and (q.poll() is None or (on and not off)):
-        if not on and (new := [f for f in walk(root, lambda f: str(f) not in known and f.stat().st_size >= least)]):
-            if hold: os.kill(hold, signal.SIGSTOP); time.sleep(8); subprocess.run(["sync"])
-            if hold: new = list(walk(root, lambda f: str(f) not in known and f.name.endswith(".part")))
-            aim = [] if hold or "view" in f_parts(root) else [r for f in new for r in places(f, f.stat().st_size * 3 // 8 >> 16 << 16, (f.stat().st_size * 3 // 8 >> 16 << 16) + (64 << 10))]
-            if aim: say("  64 KB in the middle of", [str(f)[-60:] for f in new], aim)
-            disk.set(aim or joined(disk.free() + [r for f in (new if "view" not in f_parts(root) else backing(disk)) for r in places(f, 0, 1 << 40)])); hold and os.kill(hold, signal.SIGCONT); on = time.time() - t
+        if not on and (aim := when()) is not None:
+            if pid: os.kill(pid, signal.SIGSTOP)
+            disk.set(aim or disk.free()); on = time.time() - t
+            if pid: os.kill(pid, signal.SIGCONT)
         if on and not off and len(lost()) > seen: time.sleep(0.2); disk.set([]); off = time.time() - t
-        time.sleep(0.004 if not on else 0.05)
-    disk.set([]); told = lost()[seen:]; say("  the kernel:", told[:3], {i: must(sudo("find", disk.at, "-xdev", "-inum", i))[-90:] for i in set(re.findall(r"inode (\d+)", " ".join(told)))}); return len(told), on, off
+        time.sleep(0.002 if not on else 0.05)
+    disk.set([]); told = lost()[seen:]; say("  the kernel:", told[:3], {i: sudo("find", disk.at, "-xdev", "-inum", i).stdout.strip()[-110:] for i in set(re.findall(r"inode (\d+)", " ".join(told)))}); return len(told), on, off
+def middle(root, known, least):
+    """64 KB in the middle of the new file, if it has its places already. All that is free, if it hasn't."""
+    new = [f for f in walk(root, lambda f: str(f) not in known and f.stat().st_size >= least)]
+    if not new: return None
+    at = new[0].stat().st_size * 3 // 8 >> 16 << 16; return [] if "view" in Path(root).parts else places(new[0], at, at + (64 << 10))
 
 def output(side, kind):
-    h, disk, p, root = project(side, "output", kind); pkg = big(h); n = 100; tag = f"{side}, seven outputs of 32 MB, {kind}"
+    h, disk, p, root = project(side, "output", kind); pkg = big(h); n = 100; p.cozy("run", f"{pkg}/module.wasm/big", "input=9", "--on", "local", "--json"); time.sleep(3); subprocess.run(["sync"]); tag = f"{side}, seven outputs of 32 MB, {kind}"
     for _ in range(5):
-        n += 1; known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir); refused, on, off = refuse(disk, q, root, 32 << 20, known=known, hold=h.pid())
+        n += 1; known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir); refused, on, off = refuse(disk, q, lambda: [] if sum(1 for _ in walk(root / ".vault-machine/objects/blobs", lambda f: str(f) not in known and f.stat().st_size == 32 << 20)) >= 7 else None, h.pid())
         try: out, err = q.communicate(timeout=90)
         except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
         say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel")
         if refused: break
     check(f"{tag}: a write was refused", refused); want = expected(n); t = time.time()
-    def there(): return list(walk(root, lambda f: f.stat().st_size == 32 << 20 and not f.name.endswith(".part")))
+    def there(): return list(walk(root, lambda f: str(f) not in known and f.stat().st_size == 32 << 20 and "files" in f.relative_to(root).parts and not f.name.endswith((".part", ".linked"))))
     while len(there()) < 7 and time.time() - t < 60: time.sleep(0.5)
     time.sleep(3); r = (p.runs() or [{}])[0]; show = p.cozy("run", "show", r.get("number") or r.get("id") or "1", "--json").json() or {}; v = show.get("run", show); say("  the run says:", v.get("status"), v.get("reason"), v.get("warnings"), [o.get("export_error") for o in v.get("output") or []]); say("  the box or the project says:", str((p.cozy("status", "--json").json() or {}).get("warnings"))[:500]); say("  logs:", logs(h, ERR))
     drop(); files = there(); right = {sha(f) for f in files}; wrong = [str(f.relative_to(root)) for f in files if sha(f) not in want]
@@ -120,7 +123,7 @@ def put(side, kind):
         with open(src, "wb") as f:
             f.write(b"RIFF" + (size + 36).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (2).to_bytes(2, "little") + (48000).to_bytes(4, "little") + (192000).to_bytes(4, "little") + (4).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data" + size.to_bytes(4, "little"))
             for _ in range(size >> 20): f.write(os.urandom(1 << 20))
-        want = sha(src); note = T / "put.yaml"; note.write_text(f'snd{n}:\n  kind: audio\n  takes:\n    - file: "{src}"\n'); known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("apply", "-f", note, "--json", cwd=p.dir); refused, on, off = refuse(disk, q, root, 100 << 20, known=known)
+        want = sha(src); note = T / "put.yaml"; note.write_text(f'snd{n}:\n  kind: audio\n  takes:\n    - file: "{src}"\n'); known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("apply", "-f", note, "--json", cwd=p.dir); refused, on, off = refuse(disk, q, lambda: middle(root, known, 100 << 20))
         try: out, err = q.communicate(timeout=120)
         except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
         say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel\n    {(out + err)[-400:].strip()}")
