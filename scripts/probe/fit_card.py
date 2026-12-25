@@ -12,8 +12,7 @@ builds = (here / "builds.txt").read_text().replace(" run 0 ", f" run {run} "); (
 (here / "models.txt").write_text("9b journeys/small/ask\nqwen4 journeys/small/ask\n")
 # The stand-in's package, put where the script asks for one before it installs models.
 from fit_lib import d; pkg = Path("/opt/small"); subprocess.run(["sudo", "cp", "-r", d, pkg], check=True)
-script(T / "prepare", """cozy open --json > /dev/null
-python3 -I - <<'P'
+script(T / "prepare", """python3 -I - <<'P'
 import json, os, urllib.request as u
 at = json.load(open(os.path.expanduser("~/.cozy/run/calcifer.lock.holder")))
 ask = {"package": "journeys/small", "version": "0.1.0", "path": "/opt/small/module.wasm", "interface_path": "/opt/small/interface.json"}
