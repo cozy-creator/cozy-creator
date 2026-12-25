@@ -73,8 +73,8 @@ def big(h):
     (d / "cozy.toml").write_text('[package]\nname = "journeys/big"\nversion = "0.1.0"\nsummary = "Answers with seven files of 32 MB"\n\n[[functions]]\nname = "big"\naccelerator = false\n[functions.request]\nfields = [{ name = "input", type = "str", wire = "required" }]\n[functions.result]\nfields = [' + ", ".join('{ name = "f%d", type = { asset = "video" } }' % i for i in range(7)) + "]\n")
     o = h.cozy("package", "build", d, "--json"); o.code and check("the package builds", False, o); shutil.copy(d / "manifest.json", d / "interface.json"); return d
 def expected(n): return {hashlib.sha256(array.array("Q", range((n << 32) + (i << 22), (n << 32) + ((i + 1) << 22))).tobytes()).hexdigest() for i in range(7)}
-def project(side, case, kind):
-    h = Home(f"home-{case}-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); disk = Disk(f"d{case}{side}{kind}", T / "projects"); h.start(); p = Project(h, f"{side}-{case}-{kind}", kind == "plain"); root = p.dir if kind == "plain" else p.view()
+def project(side, case, kind, gb=4):
+    h = Home(f"home-{case}-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); disk = Disk(f"d{case}{side}{kind}", T / "projects", gb); h.start(); p = Project(h, f"{side}-{case}-{kind}", kind == "plain"); root = p.dir if kind == "plain" else p.view()
     for i in range(12): subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'n{i}:\n  kind: text\n  text: "{"x" * 9000}"\n', text=True, capture_output=True, timeout=90)
     subprocess.run(["sync"]); return h, disk, p, root
 def f_parts(p): return Path(p).parts
@@ -103,19 +103,19 @@ def middle(root, known, least):
     at = new[0].stat().st_size * 3 // 8 >> 16 << 16; return [] if "view" in Path(root).parts else places(new[0], at, at + (64 << 10))
 
 def output(side, kind):
-    """Plain: the disk refuses from the project's first `.part` on; the machine's own store is on another disk, so that nothing the machine writes is hit. Encrypted: the disk refuses what isn't on it yet when the run says it's done."""
-    h, disk, p, root = project(side, "output", kind); pkg = big(h); n = 100; tag = f"{side}, seven outputs of 32 MB, {kind}"; own = None
+    """Plain: the disk refuses from the project's first `.part` on; the machine's own store is on another disk, so that nothing the machine writes is hit. Encrypted: from the moment the machine has stored all seven, but not where small files grow, tried until it's only the project's copies."""
+    h, disk, p, root = project(side, "output", kind, 8); pkg = big(h); n = 100; tag = f"{side}, seven outputs of 32 MB, {kind}"; own = None
     if kind == "plain": h.kill(); (root / ".vault-machine").mkdir(exist_ok=True); shutil.copytree(root / ".vault-machine", T / f"vm-{side}"); own = Disk(f"dm{side}", root / ".vault-machine"); sudo("rmdir", root / ".vault-machine/lost+found"); shutil.copytree(T / f"vm-{side}", root / ".vault-machine", dirs_exist_ok=True); h.start()
     p.cozy("run", f"{pkg}/module.wasm/big", "input=9", "--on", "local", "--json"); time.sleep(3); subprocess.run(["sync"])
     for _ in range(8):
         n += 1; want = expected(n); known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir)
-        if own: refused, on, off = refuse(disk, q, lambda: disk.free(1024) if any(str(f) not in known and ".vault-machine" not in f.parts for f in walk(root, lambda f: f.name.endswith(".part"))) else None, h.pid())
+        stored = lambda: all((root / ".vault-machine/objects/blobs" / x[:2] / x[2:4] / x).exists() for x in want)
+        refused, on, off = refuse(disk, q, lambda: (disk.free(1024) if stored() else None) if not own else disk.free(1024) if any(str(f) not in known and ".vault-machine" not in f.parts for f in walk(root, lambda f: f.name.endswith(".part"))) else None, h.pid())
         try: out, err = q.communicate(timeout=90)
         except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
-        if not own: seen = len(lost()); disk.set(disk.free()); subprocess.run(["sync"]); disk.set([]); refused, on, off = len(lost()) - seen, "the run's end", "a sync's end"
         say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off}, {refused} lines of the kernel; {(err or '')[-300:].strip() if q.returncode else ''}")
-        if refused and q.returncode == 0 or not own: break
-    check(f"{tag}: a write was refused and the run completed", (refused or side == "mine" and not own) and q.returncode == 0); t = time.time()
+        if refused and q.returncode == 0: break
+    check(f"{tag}: a write was refused and the run completed", refused and q.returncode == 0); t = time.time()
     def there(): return list(walk(root, lambda f: str(f) not in known and f.stat().st_size == 32 << 20 and {"files", ".runs"} & set(f.relative_to(root).parts) and not f.name.endswith((".part", ".linked"))))
     while len(there()) < 7 and time.time() - t < 60: time.sleep(0.5)
     time.sleep(3); r = (p.runs() or [{}])[0]; show = p.cozy("run", "show", r.get("number") or r.get("id") or "1", "--json").json() or {}; v = show.get("run", show); say("  the run says:", v.get("status"), v.get("reason"), v.get("warnings"), [o.get("export_error") for o in v.get("output") or []]); say("  the box or the project says:", str((p.cozy("status", "--json").json() or {}).get("warnings"))[:500]); say("  logs:", logs(h, ERR))
@@ -142,14 +142,14 @@ def put(side, kind):
 
 def cut(side, kind):
     """The power goes 7 s after seven outputs and a file of 400 MB are reported as saved: nothing gets to the disk any more, all processes end, and the disk is mounted again. What has its final name must be whole."""
-    h, disk, p, root = project(side, "cut", kind); pkg = big(h); tag = f"{side}, the power goes, {kind}"; src = T / "cut.wav"; size = 400 << 20
+    h, disk, p, root = project(side, "cut", kind, 10); pkg = big(h); tag = f"{side}, the power goes, {kind}"; src = T / "cut.wav"; size = 400 << 20
     with open(src, "wb") as f:
         f.write(b"RIFF" + (size + 36).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (2).to_bytes(2, "little") + (48000).to_bytes(4, "little") + (192000).to_bytes(4, "little") + (4).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data" + size.to_bytes(4, "little"))
         for _ in range(size >> 20): f.write(os.urandom(1 << 20))
     note = T / "cut.yaml"; note.write_text(f'snd:\n  kind: audio\n  takes:\n    - file: "{src}"\n'); p.cozy("run", f"{pkg}/module.wasm/big", "input=9", "--on", "local", "--json"); time.sleep(3); subprocess.run(["sync"]); bad = []; total = 0
     for n in range(4):
         with open(src, "r+b") as f: f.seek(4096); f.write(os.urandom(4096))
-        want = expected(200 + n) | {sha(src)}; subprocess.run(["sync"]); o = p.cozy("run", f"{pkg}/module.wasm/big", f"input={200 + n}", "--on", "local", "--json"); w = p.cozy("apply", "-f", note, "--json"); dirty = re.findall(r"(?:Dirty|Writeback): +(\d+)", Path("/proc/meminfo").read_text()); time.sleep(7)
+        put = sha(src); want = expected(200 + n) | {put}; subprocess.run(["sync"]); o = p.cozy("run", f"{pkg}/module.wasm/big", f"input={200 + n}", "--on", "local", "--json"); w = p.cozy("apply", "-f", note, "--json"); dirty = re.findall(r"(?:Dirty|Writeback): +(\d+)", Path("/proc/meminfo").read_text()); time.sleep(7); at = p.dir if kind == "plain" else p.view(); had = {f.name.split(".")[0]: str(f.relative_to(at)) for f in walk(at, lambda f: f.name.split(".")[0] in want and "files" in f.parts)}
         disk.set([(0, disk.size)]); subprocess.run(["sync"]); h.kill(); sudo("fuser", "-km", disk.at); time.sleep(1)
         for m in [l.split()[1] for l in open("/proc/mounts") if str(T) in l and "fuse" in l]: sudo("umount", "-l", m)
         sudo("umount", disk.at); still = str(disk.at) in Path("/proc/mounts").read_text(); disk.set([]); sudo("blockdev", "--flushbufs", f"/dev/mapper/{disk.name}"); must(sudo("mount", f"/dev/mapper/{disk.name}", disk.at))
@@ -159,8 +159,7 @@ def cut(side, kind):
             try: d = sha(f)
             except OSError as e: d = str(e)
             if d != f.name.split(".")[0]: end.append(f"{f.name[:12]}… {f.stat().st_size} bytes: {d[:60]}")
-        say(f"{tag}, try {n}: run {o.code}, put {w.code}; {dirty} kB unwritten before the 7 s; {'STILL MOUNTED' if still else ''} opened again {u.code if u else ''}: {len([f for f in found if f.name.split('.')[0] in want])} of 8 new files have their names, {len(end)} of {len(found)} files are wrong", end[:4], str(u)[:300] if u and u.code else ""); bad += end
-        for f in found: f.unlink(missing_ok=True)
+        say(f"{tag}, try {n}: run {o.code}, put {w.code}; {dirty} kB unwritten before the 7 s; {'STILL MOUNTED' if still else ''} opened again {u.code if u else ''}: {len([f for f in found if f.name.split('.')[0] in want])} of 8 new files have their names (before the cut {len(had)}, {'with' if put in had else 'without'} the sound: {w.out[-160:].strip()}), {len(end)} of {len(found)} files are wrong", end[:4], str(u)[:300] if u and u.code else ""); bad += end
     check(f"{tag}: {len(bad)} of {total} files have wrong bytes under their names", not bad and total, bad[:3]); h.kill(); disk.end()
 
 if __name__ == "__main__":
