@@ -3255,6 +3255,9 @@ mod tests {
             let package = serde_json::json!({"package": target.split('@').next(), "hub": hub}).to_string();
             let installed = crate::toolbox::install_package(axum::extract::State(api.clone()), Ok(package.into())).await.expect_err(target);
             assert_eq!(installed.0.code, "package_name_taken", "{target}");
+            let input = serde_json::from_value(serde_json::json!({"package": target.split('@').next()})).unwrap();
+            let on_a_machine = RunRequest { target: api::calcifer::hub::job::PACKAGE_INSTALL.into(), input: Some(input), hub: hub.into(), on: vec![On::New(None)], ..Default::default() };
+            assert_eq!(priced(&api, on_a_machine).await.expect_err(target).code, "package_name_taken", "{target}");
         }
 
         // Host-owned `quantize` recipes remain unblocked by `model_unmigrated`.
