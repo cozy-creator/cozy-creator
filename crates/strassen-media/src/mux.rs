@@ -1668,8 +1668,9 @@ impl Mp4StreamWriter {
 #[cfg(feature = "ffmpeg")]
 struct AudioSourceProbe {
     has_audio: bool,
-    duration_secs: Option<f64>,
-    picture_from_s: f64,
+    /// When its picture starts on the file's own clock, which an MPEG file doesn't start at 0; its
+    /// sound's start, if it has no picture.
+    picture_at_s: f64,
     audio_channels: Option<u16>,
 }
 
@@ -1686,7 +1687,7 @@ impl AudioSourceProbe {
 }
 
 /// Probe an audio-bearing media file (video container or standalone audio file like WAV/MP3/FLAC/M4A/OGG)
-/// for audio presence, duration, video-start offset (ignoring embedded album art), and channel count.
+/// for audio presence, where its picture starts (ignoring embedded album art), and channel count.
 #[cfg(feature = "ffmpeg")]
 fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
     validate_local_path_no_nul(path)?;
@@ -1729,8 +1730,7 @@ fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
     else {
         return Ok(AudioSourceProbe {
             has_audio: false,
-            duration_secs: None,
-            picture_from_s: 0.0,
+            picture_at_s: 0.0,
             audio_channels: None,
         });
     };
@@ -1739,42 +1739,25 @@ fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
             && s["disposition"]["attached_pic"].as_i64() != Some(1)
     });
     let starts = |of: &serde_json::Value| of["start_time"].as_str()?.parse::<f64>().ok();
-    let picture_from_s = video
-        .and_then(starts)
-        .zip(starts(&json["format"]))
-        .map_or(0.0, |(picture, file)| (picture - file).max(0.0));
-    let duration_secs = audio["duration"]
-        .as_str()
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| {
-            video.and_then(|v| v["duration"].as_str().and_then(|s| s.parse::<f64>().ok()))
-        })
-        .or_else(|| {
-            json["format"]["duration"]
-                .as_str()
-                .and_then(|s| s.parse::<f64>().ok())
-        });
+    let picture_at_s = video.and_then(starts).or_else(|| starts(audio)).unwrap_or(0.0);
     let audio_channels = audio["channels"]
         .as_u64()
         .and_then(|c| u16::try_from(c).ok())
         .filter(|&c| c > 0);
     Ok(AudioSourceProbe {
         has_audio: true,
-        duration_secs,
-        picture_from_s,
+        picture_at_s,
         audio_channels,
     })
 }
 
-/// Mux a video-only MP4 (`video_mp4_path`, stream-copied via `-c:v copy`) with the original audio
-/// track of `source_media_path` (either a video container or a standalone audio file such as
-/// WAV/MP3/FLAC/M4A) trimmed to `[start_s, start_s + duration_s)`.
+/// Write `video_mp4_path`, its picture copied, with the sound that `source_media_path`, a video or a
+/// sound file, has in the `duration_s` seconds from `start_s` on, counted from its picture's start. The
+/// sound stays where it is against that picture: silent until a track that starts later, and without
+/// what comes before.
 ///
-/// Returns `Ok(false)` without creating `output_path` when `source_media_path` has no audio
-/// stream (silent source stays video-only) or `start_s` starts at/past the source duration.
-/// Never passes `-shortest`, so a shorter source audio track never truncates the generated video.
-/// When `lossless_audio` is true (intermediate before `splice_video`), normalizes to stereo `s32p`
-/// ALAC so non-standard channel layouts (e.g. `5.1(side)`, `2.1`, `quad`) never fail encoding.
+/// `Ok(false)`, and no file, if the source has no sound. Sound that ends before the video doesn't
+/// shorten it. `lossless_audio` writes stereo ALAC, for `splice_video`.
 #[cfg(feature = "ffmpeg")]
 pub fn mux_video_with_source_audio(
     video_mp4_path: &Path,
@@ -1801,75 +1784,42 @@ pub fn mux_video_with_source_audio(
         )));
     }
 
-    let AudioSourceProbe {
-        has_audio,
-        duration_secs: source_duration_secs,
-        picture_from_s,
-        ..
-    } = probe_audio_source(source_media_path)?;
-    if !has_audio {
+    let probe = probe_audio_source(source_media_path)?;
+    if !probe.has_audio {
         return Ok(false);
     }
     let clean_start = if start_s.is_finite() && start_s > 0.0 { start_s } else { 0.0 };
-    if source_duration_secs.is_some_and(|d| d.is_finite() && clean_start >= d) {
-        return Ok(false);
-    }
 
-    let vid_in_args = ffmpeg_input_args(video_mp4_path, false, true)?;
-    let src_in_args = ffmpeg_input_args(source_media_path, false, true)?;
-    let out_arg = ffmpeg_file_arg(output_path)?;
-    let seek_s = clean_start + picture_from_s.max(0.0);
-
-    let mut audio_filters: Vec<String> = Vec::with_capacity(3);
-    audio_filters.push("asetpts=PTS-STARTPTS".to_owned());
-    if duration_s.is_finite() && duration_s > 0.0 {
-        audio_filters.push(format!("atrim=end={duration_s:.6}"));
-    }
+    // On the file's own clock (`-copyts`): FFmpeg counts an MPEG file from the first stream in use,
+    // which is the sound here, wherever its picture starts.
+    let from = probe.picture_at_s + clean_start;
+    let end = if duration_s.is_finite() && duration_s > 0.0 { format!(":end={duration_s:.6}") } else { String::new() };
+    // Cut before it's filled with silence: FFmpeg makes a whole pause at once, 3 GB for one of 90 minutes.
+    let placed = format!("asetpts=PTS-{from:.6}/TB,atrim=start=0{end},aresample=async=1:first_pts=0");
+    // Mixed as floats: FFmpeg turns a mix of whole numbers down, 5.1.4 by 10 dB.
+    let stereo = format!("{placed},{},aformat=sample_fmts=fltp", probe.to_stereo());
+    let mux = |filters: &str, codec: &[&str]| -> Result<bool> {
+        let mut args: Vec<OsString> = ["-y", "-loglevel", "error", "-nostdin", "-copyts"].map(Into::into).into();
+        args.extend(ffmpeg_input_args(video_mp4_path, false, true)?);
+        args.extend(ffmpeg_input_args(source_media_path, false, true)?);
+        args.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-af", filters].map(Into::into));
+        args.extend(codec.iter().map(Into::into));
+        // The source's chapters and its track's name aren't the new video's.
+        args.extend(["-map_chapters", "-1", "-map_metadata:s:a", "-1"].map(Into::into));
+        args.extend(["-movflags", "+faststart+use_metadata_tags"].map(Into::into));
+        for (k, v) in metadata {
+            args.extend(["-metadata".into(), format!("{k}={v}").into()]);
+        }
+        args.push(ffmpeg_file_arg(output_path)?);
+        run_ffmpeg_checked(&args.iter().map(OsString::as_os_str).collect::<Vec<&OsStr>>())?;
+        Ok(true)
+    };
     if lossless_audio {
-        audio_filters.push("aformat=sample_fmts=s32p:channel_layouts=stereo".to_owned());
+        return mux(&format!("{stereo},aformat=sample_fmts=s32p"), &["-c:a", "alac"]);
     }
-    let af = audio_filters.join(",");
-
-    let mut mux = Command::new("ffmpeg");
-    mux.args(["-y", "-loglevel", "error", "-nostdin"])
-        .args(vid_in_args);
-    if seek_s > 0.0 {
-        mux.args(["-ss", &format!("{seek_s:.6}")]);
-    }
-    mux.args(src_in_args).args([
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-c:v",
-        "copy",
-        "-af",
-        &af,
-    ]);
-    if lossless_audio {
-        mux.args(["-c:a", "alac"]);
-    } else {
-        mux.args(["-c:a", "aac", "-b:a", "192k"]);
-    }
-    mux.args(["-movflags", "+faststart+use_metadata_tags"]);
-    for (k, v) in metadata {
-        mux.args(["-metadata", &format!("{k}={v}")]);
-    }
-    mux.arg(&out_arg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    let out = mux.output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(MediaError::Runtime(format!(
-            "ffmpeg source-audio mux failed ({}): {}",
-            out.status,
-            stderr.trim()
-        )));
-    }
-    Ok(true)
+    // Some layouts AAC can't take, such as 5.1.4: those are mixed down to stereo.
+    let aac = ["-c:a", "aac", "-b:a", "192k"];
+    mux(&placed, &aac).or_else(|_| mux(&stereo, &aac))
 }
 
 #[cfg(feature = "ffmpeg")]
