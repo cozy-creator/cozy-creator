@@ -870,6 +870,9 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loras: Option<Vec<String>>,
+    /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferable_params: Option<Vec<Value>>,
 }
 
 impl ModelRequest for PromptEnhancerEnhanceRequest {

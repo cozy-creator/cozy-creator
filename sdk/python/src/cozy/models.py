@@ -1084,6 +1084,7 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     edit_mode: str | None
     checkpoint: str | None
     loras: Sequence[str]
+    inferable_params: Sequence[JsonValue]
 
 
 class QwenImage2GenerateEditFrame(TypedDict, total=False):

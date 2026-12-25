@@ -1054,15 +1054,37 @@ pub(crate) struct Unwritten {
     pub(crate) rewriting: crate::enhance::Rewriting,
     /// The field of the run's payload the prompt is in.
     field: String,
+    /// User-explicit fields captured before derived seeds/normalization/defaults so inferred
+    /// parameters can never override user-set values (`xs-291`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    explicit_fields: std::collections::BTreeSet<String>,
 }
 
 impl Unwritten {
-    /// What `run` is sent with once its prompt is `words`, and the words it held.
-    pub(crate) fn payload(&self, run: &crate::store::RunRow, words: &str) -> Option<(v1::Json, std::collections::BTreeMap<String, String>)> {
+    /// What `run` is sent with once its prompt is `words` and its inferred parameters are
+    /// `inferred_params`, along with the typed prompt words and exact applied inferred parameters.
+    pub(crate) fn payload(
+        &self,
+        run: &crate::store::RunRow,
+        words: &str,
+        inferred_params: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Option<(
+        v1::Json,
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, serde_json::Value>,
+    )> {
         let typed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
         let mut sent = typed.clone();
-        crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words)
-            .then(|| (bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent)))
+        if !crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words) {
+            return None;
+        }
+        let applied = crate::enhance::apply_inferred_params_to_payload(
+            &mut sent,
+            inferred_params,
+            &self.rewriting.inferable_params,
+            &self.explicit_fields,
+        );
+        Some((bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent), applied))
     }
 
     /// Holds the pictures its rewriter reads where the rewrite's run finds them, from the run's own inputs in `given`: `cozy run` may have
@@ -1267,7 +1289,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             on: on.clone(),
         }
     };
-    let (mut submit, mut notes, remote_inputs) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
+    let (mut submit, mut notes, remote_inputs, explicit_fields) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
     for warning in placement_warnings {
         notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
@@ -1370,7 +1392,8 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         && !interface.runs_recipes(callable)
         && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
         && let Some(field) = crate::project::binder::primary_prompt_field(callable)
-        && let Some(canonical) = bound.as_ref().and_then(|payload| crate::enhance::compile_bound_prompt(callable, payload))
+        && let Some(bound_payload) = bound.as_ref()
+        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload)
     {
         let prompt = crate::enhance::PromptFor {
             package,
@@ -1380,11 +1403,13 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             interface: Some(interface),
             made: &direct_run_made_models(&submit.spec.models),
             canonical: &canonical,
+            explicit_inputs: bound_payload,
+            explicit_fields: Some(&explicit_fields),
             mode: direct_enhancer_mode,
         };
         if let Some(rewriting) = prompt.rewriting() {
             notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-            unwritten = Some(Unwritten { rewriting, field: field.to_owned() });
+            unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
         }
     }
     // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
@@ -1546,7 +1571,7 @@ async fn call(
     ask: &RunRequest,
     key: &str,
     hub: &str,
-) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>), Error> {
+) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>, std::collections::BTreeSet<String>), Error> {
     if let Some(gpus) = ask.gpus {
         api::calcifer::gpu_count(&gpus.to_string()).map_err(|why| Error::new(Kind::Usage, "gpus_invalid", why))?;
         validate_provisioning_gpus(&code.on, Some(gpus), ask.warm.is_some())?;
@@ -1634,8 +1659,12 @@ async fn call(
         submission.project = Some(id);
         submission.out = project.as_deref().map(crate::project::landing);
     }
+    let explicit_fields = bound
+        .as_ref()
+        .map(|b| b.explicit_fields.clone())
+        .unwrap_or_default();
     submission.inputs.extend(code.files.iter().cloned());
-    Ok((submission, notes, remote_inputs))
+    Ok((submission, notes, remote_inputs, explicit_fields))
 }
 
 /// Resolves remote artifact inputs after placement picks `submit.on`:

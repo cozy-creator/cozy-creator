@@ -12,7 +12,7 @@ use crate::shared::RETIRED_INSTRUCTIONS;
 pub const ENHANCE_MEDIA_TYPE_JSON: &str = r#"{"list":{"fields":[{"default":1,"name":"slot","type":"int","wire":"optional"},{"default":"reference","name":"role","type":"str","wire":"optional"},{"default":"image","name":"kind","type":"str","wire":"optional"},{"default":"","name":"label","type":"str","wire":"optional"},{"default":"","name":"asset","type":"str","wire":"optional"},{"name":"description","type":{"union":["str","null"]},"wire":"optional"}]}}"#;
 
 /// Typed JSON output schema for `_/prompt-enhancer/enhance`.
-pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"}]}"#;
+pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"},{"default":{},"name":"params","type":{"map":{"key":"str","value":"any"}},"wire":"optional"}]}"#;
 
 /// Execution mode for `_/prompt-enhancer/enhance` (`"qwen4"` or `"official"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
@@ -60,6 +60,9 @@ pub struct EnhanceInput {
     /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
     #[cozy(default, max_length = 16)]
     pub loras: Vec<String>,
+    /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
+    #[cozy(default, max_length = 32)]
+    pub inferable_params: Vec<Value>,
 }
 
 const ENHANCE_CALLS: &[CallSpec] = &[

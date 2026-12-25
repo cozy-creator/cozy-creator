@@ -490,10 +490,11 @@ fn validate_schema(
                 || f.args.choice.is_some()
                 || f.args.staged_media.is_some()
                 || f.args.max_items.is_some()
+                || f.args.inferable
             {
                 return Err(syn::Error::new(
                     flat_span,
-                    "`flatten` cannot be combined with `alias`, `default`, `range`, `choices`, `choice`, `staged_media`, or `max_items`",
+                    "`flatten` cannot be combined with `alias`, `default`, `range`, `choices`, `choice`, `staged_media`, `max_items`, or `inferable`",
                 ));
             }
             continue;
@@ -800,6 +801,7 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
     let advanced = f.args.advanced;
     let prose = f.args.prose;
     let hidden = f.args.hidden;
+    let inferable = f.args.inferable;
     let type_json = match &f.args.type_json {
         Some(s) => quote! { ::core::option::Option::Some(#s) },
         None => quote! { ::core::option::Option::None },
@@ -828,6 +830,7 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
             advanced: #advanced,
             prose: #prose,
             hidden: #hidden,
+            inferable: #inferable,
             type_json: #type_json,
             extra_json: #extra_json,
             choice_options: #choice_options,

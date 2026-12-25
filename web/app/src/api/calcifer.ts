@@ -176,7 +176,11 @@ typed?: { [key in string]: string },
 /**
  * The rewriter they chose for this run, as `RunRequest.rewriter` takes it; `off` for none.
  */
-rewriter?: string | null, };
+rewriter?: string | null,
+/**
+ * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+ */
+inferred_params?: { [key in string]: JsonValue }, };
 
 /**
  * An asset: a stable name holding a set of files.
@@ -4304,6 +4308,10 @@ fields?: { [key in string]: JsonValue } | null,
  * Auto-routing provenance when this version was generated via `cozy/auto`.
  */
 routed?: AutoRouteProvenance | null,
+/**
+ * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+ */
+inferred_params?: { [key in string]: JsonValue },
 /**
  * Why this attempt failed, when its run ended with an error rather than a file.
  */
