@@ -370,7 +370,7 @@ pub(crate) struct Publisher {
 const FRESH: Duration = Duration::from_secs(10 * 60);
 
 /// The rule held answers and the preparations made of them were resolved under: one moved makes them again.
-const RESOLVE: &str = "resolve-v1";
+const RESOLVE: &str = "resolve-v2";
 
 /// What a capability's reads resolved to (`Publisher::resolve`), by it and the name and hardware asked, and when: kept `ASKED_FOR`.
 type AnswerSlot = Arc<Mutex<Option<(Instant, Answer)>>>;
@@ -2208,7 +2208,7 @@ impl Publisher {
                 // A slot the call may never read: a definite answer why it did not bind fails the
                 // call only when its function reads it. A Hub that doesn't answer is waited for
                 // (`patiently`), and a cancel ends the plan.
-                Err(failure) if slot["on_demand"] == true && !matches!(failure.0, CANCELED | UNREACHABLE) => {
+                Err(failure) if may_stay_unbound(slot, &mains) && !matches!(failure.0, CANCELED | UNREACHABLE) => {
                     let (parameter, refusal) = unbound_slot(slot, &choices, failure);
                     tracing::info!(slot = %parameter, code = %refusal.0, "an on-demand slot is unbound: {}", refusal.1);
                     granted.unbound.insert(parameter, refusal);
@@ -2246,7 +2246,7 @@ pub(crate) fn left_unneeded(unbound: &BTreeMap<String, (String, String)>) -> BTr
 }
 
 /// The slots a call binds, in order. An unneeded slot constructed up front gives its place to the needed sibling
-/// that shares its model: `--lane` and the plan's precision go by the first slot (`main_models`, `Plan::bits`).
+/// that shares its model: the main model is the first marked one of these that always loads (`main_models`).
 pub(crate) fn bound_slots(slots: &[Value], unneeded: &BTreeSet<String>) -> Vec<Value> {
     let needed = |slot: &Value| api::interface::slot_param(slot).is_none_or(|param| !unneeded.contains(param));
     let mut bound: Vec<Value> = vec![];
@@ -2314,8 +2314,15 @@ fn forward(source: &hub::Source, named: Named) -> (Named, Option<String>) {
 /// A call's main model, the one a run's `--lane` names (owner, 10-22), of the slots it binds. Its LoRAs and auxiliary models
 /// take their own choice's lane, else the Hub's pick.
 fn main_models(slots: &[Value]) -> Vec<&Value> {
-    let built = slots.iter().filter(|slot| crate::gpu_service::constructed(slot));
+    let lora = |slot: &Value| api::choices::holds_lora(api::interface::slot_param(slot).unwrap_or_default(), slot["class"].as_str().unwrap_or_default());
+    let built = slots.iter().filter(|slot| crate::gpu_service::constructed(slot) && !lora(slot));
     api::choices::main_slots(built.map(|slot| (slot, slot["primary"] == true, slot["on_demand"] != true)))
+}
+
+/// Whether a plan goes on without `slot` when it does not bind: the call may never read an on-demand one, unless it's the
+/// call's one main model.
+fn may_stay_unbound(slot: &Value, mains: &[&Value]) -> bool {
+    slot["on_demand"] == true && mains != [slot]
 }
 
 /// The components a slot reads (`components=`); none declared: all of them.
@@ -5062,6 +5069,40 @@ mod tests {
                 assert_eq!(warm.len(), if tool == "_/flux.3-klein/image" { 2 } else { 1 }, "{tool}: {warm:?}");
             }
         }
+    }
+
+    /// So `--lane fp8`, which Klein doesn't publish, ends the run with the Hub's reason.
+    #[test]
+    fn a_plan_never_goes_on_without_its_main_model() {
+        let left_out = |package: &str, input: Value| -> Vec<String> {
+            let interface = api::builtins::find(package).unwrap().interface_value();
+            let slots = model_slots(&interface, "image").unwrap().unwrap();
+            let bound = bound_slots(&slots, &unneeded_slots(&interface, "image", &input));
+            let mains = main_models(&bound);
+            let spared = bound.iter().filter(|slot| may_stay_unbound(slot, &mains));
+            spared.map(|slot| api::interface::slot_param(slot).unwrap().to_owned()).collect()
+        };
+        for turbo in [true, false] {
+            assert!(left_out("flux.3-klein", json!({"turbo": turbo})).is_empty(), "turbo {turbo}");
+        }
+        assert_eq!(left_out("qwen-image-2", json!({"turbo": true})), ["turbo_lora"]);
+        // A warm-up may read either of Klein's, so one that isn't there leaves the other.
+        assert_eq!(left_out("flux.3-klein", Value::Null), ["full", "model", "expander"]);
+    }
+
+    #[test]
+    fn a_lora_is_never_the_main_model() {
+        let slot = |name: &str, class: &str, more: Value| {
+            let mut slot = json!({"slot": name, "path": format!("generate.models.{name}"), "class": class});
+            slot.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            slot
+        };
+        let lora = slot("speed_lora", "SpeedLoRA", json!({"primary": true}));
+        let encoder = slot("text_encoder", "Encoder", json!({}));
+        let needed = slot("model", "Flora", json!({"primary": true, "on_demand": true}));
+        assert_eq!(main_models(&[lora.clone(), encoder.clone(), needed.clone()]), [&needed]);
+        let unmarked = slot("model", "Flora", json!({}));
+        assert_eq!(main_models(&[lora, unmarked.clone(), encoder]), [&unmarked]);
     }
 
     #[test]

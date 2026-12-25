@@ -332,7 +332,13 @@ fn lora_slot(slot: &Slot) -> bool {
     slot.weights && slot.class == "Model"
 }
 
-/// A call's main model, the one a run's `--lane` names, of its constructed `slots`: (slot, marked `primary`, loads with every
+/// Whether a slot holds a LoRA, by a word of its name (`turbo_lora`) or its class (`FunAccLoRA`; not `Flora`).
+pub fn holds_lora(name: &str, class: &str) -> bool {
+    let word = |text: &str| matches!(text.to_ascii_lowercase().as_str(), "lora" | "loras");
+    name.split(['_', '-']).any(word) || word(class) || ["LoRA", "Lora"].iter().any(|said| class.contains(said))
+}
+
+/// A call's main model, the one a run's `--lane` names, of its constructed `slots` that hold no LoRA: (slot, marked `primary`, loads with every
 /// call). It's the first marked one that always loads, or, when none is marked, the first that does. Of marked ones that all
 /// load on demand (Klein's `full` and `model`) it's each, as a request loads only one.
 pub fn main_slots<T>(slots: impl Iterator<Item = (T, bool, bool)>) -> Vec<T> {
@@ -347,7 +353,7 @@ pub fn main_slots<T>(slots: impl Iterator<Item = (T, bool, bool)>) -> Vec<T> {
 
 /// [`main_slots`] as one: of several, the one named as a model usually is.
 fn main_slot<'s>(slots: impl Iterator<Item = &'s Slot>) -> Option<&'s Slot> {
-    let mains = main_slots(slots.filter(|s| !s.weights).map(|s| (s, s.primary == Some(true), !s.on_demand)));
+    let mains = main_slots(slots.filter(|s| !s.weights && !holds_lora(&s.param, &s.class)).map(|s| (s, s.primary == Some(true), !s.on_demand)));
     model_ref::find_primary_slot(&mains, |s| s.param.as_str()).or(mains.first()).copied()
 }
 
