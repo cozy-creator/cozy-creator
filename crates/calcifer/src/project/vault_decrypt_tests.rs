@@ -555,7 +555,10 @@ struct Replacing {
 }
 
 impl Drop for Replacing {
-    fn drop(&mut self) { self.close(); }
+    fn drop(&mut self) {
+        self.close();
+        LOCKING.lock().unwrap().remove(&self.root);
+    }
 }
 
 impl Replacing {
@@ -609,8 +612,10 @@ impl Replacing {
         self.root.with_file_name(if self.rekeyed { "film-old-keys-copy" } else { "film-unencrypted-copy" })
     }
 
-    /// Its replacement mounted, as an unlock or a restarted Calcifer adopting the live mount leaves it.
+    /// Its replacement mounted, as an unlock or a restarted Calcifer adopting the live mount leaves it. The vault clock is kept from looking
+    /// at it: a recovery during a look leaves everything for the next time.
     fn open(&self) {
+        LOCKING.lock().unwrap().insert(self.root.clone());
         locking_tests::hold(&self.root, &self.view, self.created.keybag.clone(), self.created.secret.duplicate());
         self.api.calcifer.store().project_opened(&self.id, "film", &self.root, None, None).unwrap();
     }
