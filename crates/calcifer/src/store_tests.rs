@@ -466,4 +466,8 @@ fn a_run_says_its_number_on_the_machine_that_has_it() {
     assert!(store.mark_sent(id, "pod-two").unwrap());
     store.accept(id, "pod-two", &running(3)).unwrap();
     assert_eq!(number(), Some(3));
+    store.moved(id, "pod-one").unwrap().unwrap();
+    assert!(store.mark_sent(id, "pod-one").unwrap());
+    store.accept(id, "pod-one", &running(0)).unwrap();
+    assert_eq!(number(), None, "a machine's update has no number there");
 }

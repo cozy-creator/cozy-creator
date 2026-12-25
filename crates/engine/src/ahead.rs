@@ -10,7 +10,7 @@
 //! the same request (`RunSpec::predicted`, its identity the item's) is that request (`adopts`).
 //!
 //! A prepare item is no job (cl-1104): it never holds a rental or starts its idle clock again (`journal::Invocation::background`),
-//! its build gives the install line to a run's (`line`), its download ends for a run's need that has to make room (`make_way`), and
+//! its download ends for a run's need that has to make room (`make_way`), and
 //! what only it brought is the first the store drops (`brought`). A guess that changes is a set difference over the store's objects
 //! (Paul: "I switch to another checkpoint, then cancel the parts of that download which are not needed, and start downloading the
 //! new checkpoint instead"): a dropped item's run goes on until what replaced it is in the download line (`lined`), where an object
@@ -180,7 +180,7 @@ pub(crate) fn adopts(runs: &Runs, actor: VerifiedActor, key: &str, digest: &str,
     let held = lock(&IDENTIFIED).get(&id).cloned();
     let fields = match (held.as_ref().and_then(serde_json::Value::as_object), asked.as_ref().and_then(serde_json::Value::as_object)) {
         (Some(held), Some(sent)) => differing(held, sent),
-        _ => vec![],
+        _ => return format!("names {item}, but isn't the request it predicted"),
     };
     format!("names {item}, but isn't the request it predicted: {fields:?} differ")
 }

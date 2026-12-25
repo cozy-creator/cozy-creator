@@ -196,8 +196,7 @@ pub(crate) struct Job {
     pub(crate) observer: Option<Observer>,
     /// Its run's stop: a cancel ends its downloads and installs.
     pub(crate) stop: Option<Stop>,
-    /// Its run as its caller names it, and how that run is told what it waits for
-    /// (`Engine::waiting`).
+    /// Its run, and how that run is told what it waits for (`Engine::waiting`).
     pub(crate) caller: crate::execution::RunName,
     pub(crate) waiting: Option<Box<dyn Fn(Option<String>) + Send + Sync>>,
     /// How far its run's own readers read run `id` (a caller's id): what it waits behind names no other project's run (cl-1217).

@@ -1407,7 +1407,7 @@ pub(crate) trait RunJournal {
             tx.execute(
                 "UPDATE runs SET state = 'accepted', machine_number = ?2, machine_state = ?3, accepted_at = ?4,
                  started_at = ?5 WHERE id = ?1",
-                params![id, state.number as i64, state.state, accepted_at, started_at],
+                params![id, (state.number > 0).then_some(state.number as i64), state.state, accepted_at, started_at],
             )?;
             Ok(Acceptance::Fresh(vec![lifecycle(tx, id)?]))
         })
