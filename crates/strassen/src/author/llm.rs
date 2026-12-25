@@ -47,6 +47,7 @@ use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, Tap, Template, TextEncode, TextMeta, TokenKind,
 };
 use crate::author::tool_calls::{self, CALL, CALL_END, CallForm, CallReader, Calls, ToolChoice, Tools};
+use crate::exec::expert_slots::SlotLayers;
 use crate::exec::graph::{
     AttentionMask, CanonicalF32, DType, GraphFingerprint, Layout, OpGraph, PrecisionReq,
     TensorDesc, WeightEncoding,
@@ -2405,7 +2406,7 @@ pub(crate) struct LmBucketKey {
     copies: bool,
     mrope_4d: bool,
     is_draft: bool,
-    expert_slots: Option<usize>,
+    expert_slots: Option<SlotLayers>,
 }
 
 /// What an input after the fixed ones binds.
@@ -6443,7 +6444,7 @@ fn ready_state<'r>(
         let desc = k.with_room(cap);
         let now = state.kept.get(&k.key).map(|(_, now)| now);
         if let Some(now) = now {
-            let own = now.interest_count() == 1 && host.is_handle_unaliased(now.handle_id(), 1);
+            let own = is_own(host, now);
             if *now.desc() != desc {
                 if !grew {
                     host.maybe_inject_speculative_repair_fault("kv_growth_oom")?;
@@ -6528,7 +6529,7 @@ fn record_step_with<'r>(
     let argmax = direct && step.logits && step.argmax;
     let (weights_revision, adapter_digest) = host.weights_revision();
     // A draft head keeps all its experts on the card.
-    let expert_slots = host.expert_slots().filter(|_| step.carry.is_none());
+    let expert_slots = host.expert_slots(&session.role).filter(|_| step.carry.is_none());
     let key = LmBucketKey {
         role: session.role.clone(),
         model_ptr: model.semantic_id(),
@@ -6705,7 +6706,7 @@ fn record_step_with<'r>(
         any_room = !graph.growing.is_empty();
     }
     let graph = match expert_slots {
-        Some(count) => graph.with_expert_slots(count)?,
+        Some(slots) => graph.with_expert_slots(slots)?,
         None => graph,
     };
     let recorded = Arc::new(RecordedLmGraph {
@@ -6725,6 +6726,99 @@ fn record_step_with<'r>(
     }
     host.record_llm_stat(LlmStatEvent::GraphRecorded);
     Ok(recorded)
+}
+
+/// Whether no fork or saved prefix shares `value`.
+fn is_own(host: &(dyn RequestHost + '_), value: &Tensor<'_>) -> bool {
+    value.interest_count() == 1 && host.is_handle_unaliased(value.handle_id(), 1)
+}
+
+/// The most that `run_step` takes at a time, beside what is there, to get ready what a step keeps with room for `cap`
+/// tokens. Rows of the session's own grow where they are. Anything else gets a buffer of its own, one after another, and
+/// frees the one it replaces if that is the session's own.
+fn missing_state<'r>(
+    host: &(dyn RequestHost + '_),
+    state: Option<&State<Tensor<'r>>>,
+    copies: &BTreeMap<StateKey, Tensor<'r>>,
+    kept: &[Kept],
+    cap: usize,
+) -> AuthorResult<u64> {
+    let copies = kept.iter().filter_map(|k| Some((k.copies.as_ref()?.0.clone(), copies.get(&k.key), true, false)));
+    let values = kept.iter().map(|k| {
+        let now = state.and_then(|s| Some(&s.kept.get(&k.key)?.1));
+        (k.with_room(cap), now, k.left == Left::Whole, matches!(k.keep, Keep::Rows { .. }))
+    });
+    let (mut taken, mut most) = (0, 0);
+    for (desc, now, shared_too, grows) in copies.chain(values) {
+        let own = now.is_some_and(|now| is_own(host, now));
+        if now.is_some_and(|now| *now.desc() == desc) && (own || shared_too) {
+            continue;
+        }
+        let replaced = match now.filter(|_| own) {
+            Some(now) => now.desc().byte_len()? as i64,
+            None => 0,
+        };
+        taken += desc.byte_len()? as i64;
+        most = most.max(if grows { taken - replaced } else { taken });
+        taken -= replaced;
+    }
+    Ok(most as u64)
+}
+
+/// Lets experts leave the card if they are in the way of `recorded` or the state it needs. Before the first answer that is
+/// drafted they make way for a whole round, the draft head too. True if other ones stay now: the step has to be recorded for
+/// that.
+fn fit_experts<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    step: &Step<'_, 'r>,
+    recorded: &RecordedLmGraph,
+    cap: usize,
+    direct: bool,
+    wrap: &Wrap<'_, 'r>,
+) -> AuthorResult<bool> {
+    let head = step.carry.is_some();
+    let state = match (head, &session.state.head) {
+        (true, of) => of.as_ref().map(|h| &h.state),
+        (false, _) => Some(&session.state.target),
+    };
+    let mut more = missing_state(host, state, &session.copies, &recorded.kept, cap)?;
+    let counted = host.expert_fit(recorded.graph.fingerprint);
+    if more == 0 && counted.step {
+        return Ok(false);
+    }
+    let first_drafted = step.hidden && !counted.draft_head && model.draft.is_some();
+    if head || !first_drafted || recorded.graph.expert_layers().is_empty() {
+        return host.fit_experts(&[(&recorded.graph, head)], more);
+    }
+    const ROUND: usize = 1 + AUTO_DRAFT_K;
+    let out_rows: [i32; ROUND] = std::array::from_fn(|i| i as i32);
+    let round = Step {
+        ids: &[0; ROUND],
+        mrope_4d: step.mrope_4d,
+        out_rows: &out_rows,
+        logits: true,
+        argmax: true,
+        hidden: true,
+        undo: true,
+        ..Step::default()
+    };
+    let verify = record_step(host, session, model, &round, cap, direct, direct)?;
+    more = more.max(missing_state(host, Some(&session.state.target), &session.copies, &verify.kept, cap)?);
+    let mut row = verify.graph.outputs.get(1).and_then(|&v| verify.graph.value_desc(v)).cloned();
+    if let Some(row) = &mut row {
+        let axis = usize::from(row.shape.len() >= 3);
+        row.shape[axis] = 1;
+    }
+    let Some(row) = row.filter(|_| verify.has_hidden) else {
+        return host.fit_experts(&[(&recorded.graph, false)], more);
+    };
+    let carry = wrap(host.create_zeros(row)?, None);
+    let read = Step { ids: &[0], out_rows: &[0], undo: false, carry: Some(&carry), ..round };
+    let reads = record_step(host, session, model, &read, cap, direct, false)?;
+    more += missing_state(host, None, &BTreeMap::new(), &reads.kept, cap)?;
+    host.fit_experts(&[(&recorded.graph, false), (&verify.graph, false), (&reads.graph, true)], more)
 }
 
 /// Runs `step` and keeps what it leaves; moving the session's end past it is the caller's. A step
@@ -6756,11 +6850,14 @@ fn run_step<'r>(
     let mut direct = host.is_cuda_host()
         && step.media.is_none()
         && session.state_read_by(head)?.values().all(|t| on_card(host, t));
-    let (recorded, undo) = loop {
+    let (ran, undo) = loop {
         let copies = direct && step.undo && n <= SHORT_STEP;
         let recorded = record_step(host, session, model, step, cap, direct, copies)?;
         if direct && !recorded.in_place {
             direct = false;
+            continue;
+        }
+        if fit_experts(host, session, model, step, &recorded, cap, direct, wrap)? {
             continue;
         }
         let latest = recorded.kept.iter().filter(|k| k.keep == Keep::Latest);
@@ -6783,12 +6880,16 @@ fn run_step<'r>(
             || (!fresh || session.state_read_by(head)?.values().all(|t| on_card(host, t)))
                 && (!copies || session.copies.values().all(|t| on_card(host, t)))
         {
-            break (recorded, undo);
+            let ran = keep_step(host, session, step, &recorded, direct, wrap);
+            // Memory is only asked for before a step runs.
+            if ran.as_ref().is_err_and(|err| host.fewer_expert_slots(err)) {
+                continue;
+            }
+            break (ran, undo);
         }
         direct = false;
     };
 
-    let ran = keep_step(host, session, step, &recorded, direct, wrap);
     if ran.is_err() {
         // Written in place, some values may be a token ahead of the others.
         match (undo, head) {
@@ -7212,7 +7313,7 @@ fn prefix_input(
 }
 
 const AUTO_DRAFT_K: usize = 2;
-const AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
+pub(crate) const AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
 const AUTO_DRAFT_WINDOW_ROUNDS: usize = 32;
 const AUTO_DRAFT_MAX_REPREFILL_TOKENS: usize = 512;
 /// How many tokens to read again for a saved prefix that has the draft head's state, when a longer
