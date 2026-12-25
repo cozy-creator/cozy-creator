@@ -2,6 +2,11 @@
 import os, struct
 os.environ.update(KINDS="none", SIDES="rc", KIND="encrypted")
 from pathlib import Path
+if os.environ.get("RELEASED", "0.29.0"): # as "rc" the released one, and as "mine" today's RC
+    import subprocess, tempfile
+    to = Path(tempfile.mkdtemp()); url = "https://github.com/cozy-creator/cozy-creator/releases/download/v0.29.0/cozy-x86_64-unknown-linux-gnu.tar.gz"
+    subprocess.run(f"curl -sSfL --max-time 300 {url} | tar -xz -C {to}", shell=True, check=True); own = next(f for f in to.rglob("cozy") if f.is_file()); os.environ.update(COZY_MINE=os.environ["COZY_RC"], COZY_RC=str(own))
+    print("released:", subprocess.run([own, "--version"], text=True, capture_output=True).stdout.strip(), "as rc; the RC as mine:", subprocess.run([os.environ["COZY_MINE"], "--version"], text=True, capture_output=True).stdout.strip(), flush=True)
 exec((Path(__file__).with_name("enc_many.py")).read_text().split('\nfor side in os.environ.get("SIDES"')[0])
 def index(p):
     """The log's pages that count, and how many of them the database has, by SQLite's index beside it."""
