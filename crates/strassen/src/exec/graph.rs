@@ -3568,8 +3568,8 @@ pub struct OpGraph {
     /// their room to others.
     #[serde(default)]
     pub leaving: BTreeSet<ValId>,
-    /// The GPU memory of `in_place` and `leaving`, if plans are to leave room for them beside their own. Not for a
-    /// language model's state: its session makes that room.
+    /// The GPU memory of `in_place` and `leaving`, if plans are to leave room for them beside their own. Language models'
+    /// graphs say nothing here: where their experts have slots, their session makes that room.
     #[serde(default)]
     pub beside: u64,
     pub states: Vec<StateDecl>,

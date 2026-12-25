@@ -568,7 +568,7 @@ mod tests {
             rungs(some) == rungs(others)
         };
         // What plans get of a limit of 8 and of 6 GiB, and of a whole card of 24 GB.
-        for (megapixels, room, roomy) in [(1, 7776 * MIB, false), (1, 5728 * MIB, false), (4, 22488 * MIB, true)] {
+        for (megapixels, room, roomy) in [(1, 7680 * MIB, false), (1, 5728 * MIB, false), (4, 22488 * MIB, true)] {
             let (pass, step, ..) = graphs(WeightEncoding::Int8, megapixels, 1);
             let made = pass.outputs.iter().copied().collect();
             let read: BTreeSet<_> = step.inputs[4..].iter().copied().collect();
