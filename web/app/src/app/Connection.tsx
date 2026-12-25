@@ -4,7 +4,7 @@ import { Client } from "../api/client"
 import { EventStream } from "../api/events"
 import { Outbox } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
-import { applyRunsToLists, isCursorAtOrPast, machinesQuery, newerRun, projectsQuery, withAssets } from "../api/queries"
+import { applyRunsToLists, hearing, isCursorAtOrPast, machinesQuery, newerRun, projectsQuery, withAssets } from "../api/queries"
 import { heardThumb } from "../api/thumbs"
 import { sameOrigin } from "../api/transport"
 import type { Asset, Machine, MachineList, ProjectState, Run, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
@@ -47,7 +47,7 @@ interface Owed {
 }
 
 /** Stream events into the query cache. The stream invalidates, so nothing goes stale by itself. */
-class Bridge {
+export class Bridge {
   /** Calcifer came back as another version: the page reloads itself when it's safe to (`reloadWhenSafe`). */
   readonly newVersion = signal<string | null>(null)
   private queries: QueryClient
@@ -273,25 +273,30 @@ class Bridge {
       return
     }
     const began = nextProjectOrder()
+    const heard = hearing(this.stream, id)
     try {
       // What changed, in one read that says a box gone as an answer: one deleted as it's asked for is no 404 a browser logs (cl-973).
       const [read, said] = await Promise.all([
         names.length ? this.client.readAssets(id, names) : undefined,
         head ? this.client.projectHead(id) : undefined,
       ])
-      const at = read?.heads ?? []
-      const heads: Record<string, string[]> = Object.fromEntries(at.length ? (read?.found ?? []).map((asset) => [asset.name, at]) : [])
       if (this.privateBlocked.has(id) || (this.privacyEpoch.get(id) ?? 0) !== epoch) return
-      const asked = read?.found ?? []
+      // A box the stream said more of since is as it said: this read is older.
+      const newer = new Set(heard.since(read?.covered).flatMap(({ event }) => [...(event.assets ?? []), ...(event.gone ?? [])]))
+      const asked = (read?.found ?? []).filter(({ name }) => !newer.has(name))
+      const at = read?.heads ?? []
+      const heads: Record<string, string[]> = Object.fromEntries(at.length ? asked.map((asset) => [asset.name, at]) : [])
       // One not found went after the stream said it changed: renamed or deleted, as the stream says next. Taken off now, a rename would
       // come as another box, and its Focus and what's typed in it would go.
-      const left = gone
+      const left = gone.filter((name) => this.gone.get(id)?.has(name))
       if (asked.length || left.length || said) this.queries.setQueryData<Project>(key, (state) => state && { ...withAssets(state, asked, left, said, heads, cursor, Object.fromEntries(asked.map((asset) => [asset.name, began]))), began })
       if (cursor) this.stream.setCursor(id, cursor)
     } catch {
       // Whatever kept it from reading those, the next says why, of all of it.
       held.whole = true
       held.wholeCursor = null
+    } finally {
+      heard.done()
     }
   }
 
@@ -533,7 +538,8 @@ class Bridge {
           const at = event.heads ?? []
           const needsAssetFetch = Boolean(event.assets?.length && event.rows == null)
           const needsHeadFetch = Boolean(event.head && event.state == null)
-          const inlineCursor = needsAssetFetch || needsHeadFetch ? null : (event.cursor ?? null)
+          // With a read of the whole owed, what this covers leaves out what that's for.
+          const inlineCursor = needsAssetFetch || needsHeadFetch || this.owed.get(event.id)?.whole ? null : (event.cursor ?? null)
           if (state || needsAssetFetch || needsHeadFetch) {
             this.revs.set(event.id, revision)
           }

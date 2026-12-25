@@ -224,6 +224,10 @@ async fn native_presence_fixture() {
         if read_first { assert!(told.iter().any(|assets| assets.is_null()), "{told:?} {event}") }
         else { assert!(told.iter().filter_map(|assets| assets.as_array()).flatten().any(|name| name == "words"), "{told:?} {event}") }
         assert!(event["cursor"]["sequence"].as_u64().unwrap() > full["covered"]["sequence"].as_u64().unwrap(), "snapshot covered a later write");
+        let read: serde_json::Value = client.post(format!("{base}/v1/projects/{id}/read")).bearer_auth("presence-fixture")
+            .json(&serde_json::json!({"names": ["words"]})).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&read["found"][0]["name"], &read["covered"]["generation"]), (&"words".into(), &event["cursor"]["generation"]));
+        assert!(read["covered"]["sequence"].as_u64().unwrap() >= event["cursor"]["sequence"].as_u64().unwrap(), "a read is as new as what was said before it: {read}");
         println!("{}", serde_json::json!({"schedule": if read_first { "GET-close-show-write" } else { "show-GET-write" }, "event": event}));
     }
     let mut many: Vec<String> = (0..64).map(|i| format!("absent-{i:02}")).collect();
