@@ -337,21 +337,22 @@ pub fn load_base_adaln_tables_from_checkpoint(
     Ok(Some(Arc::new(tables)))
 }
 
-/// Loaded Open-H3-Regenerate-2K overlay (`fl2va_regenerate` LoRA + baked LMS Sharp AdaLN tables).
+/// Loaded Open-H3-Regenerate-2K upscale overlay (`fl2va_regenerate` LoRA + baked LMS Sharp AdaLN tables).
 #[derive(Clone)]
-pub struct LoadedRegenerate2kOverlay {
+pub struct LoadedUpscale2kOverlay {
     pub lora_set: Option<Arc<LoraSet>>,
     pub adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
     pub adapter_name: String,
 }
 
-/// Stream-load the Open-H3-Regenerate-2K refine overlay (`fl2va_regenerate` component:
-/// rank-576 merged LoRA + baked LMS Sharp AdaLN curve tables) directly from a TensorFS `Checkpoint`.
-pub fn load_regenerate_2k_overlay_from_checkpoint(
+/// Stream-load the Open-H3-Regenerate-2K upscale refine overlay (on-disk `fl2va_regenerate`
+/// component: rank-576 merged LoRA + baked LMS Sharp AdaLN curve tables) directly from a TensorFS
+/// `Checkpoint`.
+pub fn load_upscale_2k_overlay_from_checkpoint(
     checkpoint: &Checkpoint,
     cfg: &MinimaxH3Config,
     fallback_layout: &AdalnTableLayout,
-) -> Result<LoadedRegenerate2kOverlay> {
+) -> Result<LoadedUpscale2kOverlay> {
     const COMP_NAME: &str = "fl2va_regenerate";
     let comp = checkpoint.component(COMP_NAME).map_err(|_| {
         let avail: Vec<&str> = checkpoint
@@ -387,7 +388,7 @@ pub fn load_regenerate_2k_overlay_from_checkpoint(
     let lora_set = if has_lora_tensors {
         let loaded = load_h3_adapter_from_checkpoint(
             COMP_NAME,
-            H3AdapterKind::Regenerate2k,
+            H3AdapterKind::Upscale2k,
             checkpoint,
             COMP_NAME,
             1.0,
@@ -416,7 +417,7 @@ pub fn load_regenerate_2k_overlay_from_checkpoint(
         None
     };
 
-    Ok(LoadedRegenerate2kOverlay {
+    Ok(LoadedUpscale2kOverlay {
         lora_set,
         adaln_tables,
         adapter_name: COMP_NAME.to_owned(),
