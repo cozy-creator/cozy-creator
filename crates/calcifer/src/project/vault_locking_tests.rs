@@ -598,6 +598,9 @@ async fn a_failed_unlock_leaves_the_project_locked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_is_unlocked_while_the_disk_refuses_its_saves() {
     use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return eprintln!("skipped: root writes to every folder");
+    }
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
@@ -605,8 +608,11 @@ async fn a_project_is_unlocked_while_the_disk_refuses_its_saves() {
     clocks_off(&vault.root);
     let view = vault.mount.view.clone();
     let of = [db::DB, "project.db-wal", "project.db-shm"].map(|name| view.join(name));
-    db::set_meta(&db::open(&of[0]).unwrap(), &of[0], "beside", Some("1")).unwrap();
+    // Open until its files are read: the last connection to close takes its log with it.
+    let open = db::open(&of[0]).unwrap();
+    db::set_meta(&open, &of[0], "beside", Some("1")).unwrap();
     let left = of.each_ref().map(|path| fs::read(path).unwrap());
+    drop(open);
     let_go(&api, &vault);
     // As a Calcifer that was killed left them. No new file can be made beside them, as on a full disk.
     for (path, bytes) in of.iter().zip(left) { fs::write(path, bytes).unwrap(); }
