@@ -11,7 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use api::{error::Error, machine::PeerTier};
+use api::error::Error;
 use axum::{
     body::{Body, Bytes},
     extract::{rejection::QueryRejection, DefaultBodyLimit, Path, Query, State},
@@ -91,9 +91,7 @@ impl VaultApi {
             )
             .into());
         };
-        let allowed = self.authority.keys.owns(&actor.public_key)
-            || self.authority.keys.tier_for_actor(&actor.public_key) == Some(PeerTier::VaultPeer);
-        if !allowed {
+        if !self.authority.keys.trusts(&actor.public_key) {
             return Err(Error::forbidden(
                 "vault_tier_required",
                 "vault sync requires a vault_peer trust tier",
@@ -578,7 +576,7 @@ mod tests {
         engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
         Engine as _,
     };
-    use api::machine::capability::MlDsa65Keypair;
+    use api::machine::{PeerTier, capability::MlDsa65Keypair};
     use http_body_util::BodyExt;
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;

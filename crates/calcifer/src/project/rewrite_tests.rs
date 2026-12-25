@@ -5,7 +5,7 @@ use api::machine as v1;
 use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 
-use super::{Project, apply, assets, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
+use super::{Project, apply, assets, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage}, vlm_routes};
 use crate::{api::Api, store::{RunFilter, RunJournal as _}};
 
 const TOOL: &str = "minimax-h3/generate";
@@ -67,6 +67,7 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
             super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
             let ran = tokio::time::timeout(Duration::from_secs(60), first_run(&api, &project)).await;
             let (target, payload) = ran.unwrap_or_else(|_| panic!("no run was recorded: {said}"));
+            assert_eq!(priority(&api, &project).await, api::machine::Priority::Normal, "a render, its rewrite too, pauses no other: {said}");
             if let Some(words) = sends {
                 assert!(target.contains(TOOL), "{said}: {target}");
                 assert_eq!(payload["prompt"]["text"], json!(words), "{said}");

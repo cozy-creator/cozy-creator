@@ -1,7 +1,7 @@
 //! What Calcifer's own LLM runs are sent in a project whose boxes are called what their words say, read from the run each records.
 use std::{future::Future, sync::Arc, time::Duration};
 
-use api::{calcifer::{MachineKind, MachineState, On, RunRequest}, canonical_prompt::{CanonicalPrompt, EnhancerMode}};
+use api::{calcifer::{MachineKind, MachineState, On, RunRequest}, canonical_prompt::{CanonicalPrompt, EnhancerMode}, machine::Priority};
 use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -84,6 +84,12 @@ async fn sent(
     payload
 }
 
+/// How urgent the newest run of `project` is.
+pub(super) async fn priority(api: &Arc<Api>, project: &Project) -> Priority {
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0[0].spec.priority
+}
+
 /// Runs `test` on Calcifer's own stack size, which submitting a run needs in a debug build (`serve::runtime`, cl-1069).
 pub(super) fn deep(test: impl Future<Output = ()> + Send + 'static) {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
@@ -108,7 +114,7 @@ fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
             let request = EnhanceRequest {
                 package: builtin.package, entrypoint: "edit", model_target: "minimax-h3/edit", callable, interface: Some(&interface),
                 made: &Map::new(), canonical: &canonical, mode: EnhancerMode::Qwen4, project_id: Some(&id),
-                on: vec![On::Machine("rental".into())], hub: String::new(), agreed: None, gpus: None, speculative: false, force: false, hard_fail: true, cancel: None,
+                on: vec![On::Machine("rental".into())], hub: String::new(), agreed: None, gpus: None, priority: Default::default(), force: false, hard_fail: true, cancel: None,
             };
             format!("{:?}", asking.enhancer.enhance_canonical(&asking, request).await)
         }).await;
@@ -135,6 +141,7 @@ fn a_rewrite_runs_on_the_machine_it_is_asked_for() {
         let store = api.projects.store(&api, &project.id).await.unwrap();
         let (rows, ..) = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap();
         assert_eq!((rows[0].machine.as_deref(), rows[0].pinned), (Some("rental"), true));
+        assert_eq!(rows[0].spec.priority, Priority::Interactive, "someone pressed Enhance");
     });
 }
 
@@ -150,13 +157,15 @@ fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {
         let prompt = payload["prompt"].as_str().unwrap();
         assert!(prompt.contains("a poster that says Open late"), "{prompt}");
         assert!(!prompt.contains("<Slogan>"), "{prompt}");
+        assert_eq!(priority(&api, &project).await, Priority::Interactive);
     });
 }
 
-/// Only Calcifer says a request's words are plain: a client that sends it says nothing.
+/// Only Calcifer says a request's words are plain, and that someone waits for its answer: a client that sends either says nothing.
 #[test]
-fn no_client_can_send_plain_words() {
-    let asked: RunRequest = serde_json::from_value(json!({"target": "qwen4/ask", "plain": true})).unwrap();
-    assert!(!asked.plain);
-    assert_eq!(serde_json::to_value(RunRequest { plain: true, ..asked }).unwrap(), json!({"target": "qwen4/ask"}));
+fn no_client_can_send_plain_words_or_a_priority() {
+    let asked: RunRequest = serde_json::from_value(json!({"target": "qwen4/ask", "plain": true, "priority": "interactive"})).unwrap();
+    assert!(!asked.plain && asked.priority == Priority::Normal);
+    let said = RunRequest { plain: true, priority: Priority::Interactive, ..asked };
+    assert_eq!(serde_json::to_value(said).unwrap(), json!({"target": "qwen4/ask"}));
 }

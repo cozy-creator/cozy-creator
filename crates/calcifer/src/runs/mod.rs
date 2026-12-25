@@ -307,38 +307,6 @@ async fn describe_asked(api: &Arc<Api>, asked: Asked) -> Result<Json<api::calcif
 /// answers the run that makes it ready (`preparing`): its client follows that, then asks again.
 /// The files it's given join its project, so asking it again still finds them once what held them is gone.
 pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Result<Submitted, Error> {
-    request_with_priority(api, key, ask, v1::RequestPriority::Background).await
-}
-
-/// Like [`request`], stamping an explicit scheduling `priority` onto the submitted `RunSpec`
-/// (`xs-262`, Owner decision 2026-12-17: live user-blocked VLM requests use
-/// [`v1::RequestPriority::Interactive`]; standard generation renders use
-/// [`v1::RequestPriority::Background`]).
-pub(crate) async fn request_with_priority(
-    api: &Arc<Api>,
-    key: &str,
-    ask: RunRequest,
-    priority: v1::RequestPriority,
-) -> Result<Submitted, Error> {
-    request_with_priority_inner(api, key, ask, priority).await
-}
-
-/// Internal submission entry for Calcifer's own VLM calls (`vlm.rs`).
-pub(crate) async fn request_vlm(
-    api: &Arc<Api>,
-    key: &str,
-    ask: RunRequest,
-    priority: v1::RequestPriority,
-) -> Result<Submitted, Error> {
-    request_with_priority_inner(api, key, ask, priority).await
-}
-
-async fn request_with_priority_inner(
-    api: &Arc<Api>,
-    key: &str,
-    ask: RunRequest,
-    priority: v1::RequestPriority,
-) -> Result<Submitted, Error> {
     // A job that plans a call (a quantization) goes on as that call, here: Calcifer's job of that type (cl-1028).
     let job = crate::store::Task::of_job(&ask.target);
     let ask = match crate::hub::jobs::is(&ask.target) {
@@ -394,7 +362,7 @@ async fn request_with_priority_inner(
             Ok(Submitted { run, replay: false, notes, preparing: true })
         }
         Prepared::Run { mut submit, mut notes, offers } => {
-            submit.spec.priority = priority;
+            submit.spec.priority = ask.priority;
             // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
             submit.placed |= as_new.is_some();
             if let Some(auto) = auto_note {
@@ -416,7 +384,7 @@ async fn request_with_priority_inner(
                         (ask.on, ask.gpus) = (on, gpus);
                     }
                     let Prepared::Run { mut submit, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
-                    submit.spec.priority = priority;
+                    submit.spec.priority = ask.priority;
                     offer = None;
                     calcifer.submit_under(key, &digest, submit, task).await.map_err(refused)?
                 }
@@ -789,6 +757,7 @@ fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
         gpus: ask.gpus,
         agreed: ask.agreed.clone(),
         plain: ask.plain,
+        priority: ask.priority,
         ..Default::default()
     }
 }
@@ -1236,7 +1205,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates, &preferred_machines).await;
+            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, ask.priority, count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
@@ -1338,7 +1307,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                             hub: hub.clone(),
                             agreed: enhance_agreed,
                             gpus: enhance_gpus,
-                            speculative: false,
+                            priority: ask.priority,
                             force: false,
                             hard_fail: false,
                             cancel: None,

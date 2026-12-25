@@ -774,38 +774,27 @@ pub struct WarmSet {
     pub items: Vec<WarmItem>,
 }
 
-/// Scheduling priority class for a run (`xs-262`, Owner decision 2026-12-17; `cl-1426` / `cl-1443`,
-/// Owner decision 2026-12-18): speculative draft preparation (`Speculative`) stays strictly below
-/// standard renders (`Background` / alias `"normal"`), and live user-blocked interactive requests
-/// (`Interactive`) take priority over both.
+/// How urgent a run is, from the request to the scheduler (cl-1607). What a run calls has its caller's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RequestPriority {
-    /// Speculative background preparation while the user drafts (`cl-1426`): strictly below active/queued renders.
-    #[serde(alias = "low")]
-    Speculative,
-    /// Standard generation / batch render (default for backward compatibility).
+pub enum Priority {
+    /// Work nobody asked for yet, or that can wait: it gives way to any other.
+    Batch,
+    /// A render.
     #[default]
-    #[serde(alias = "normal")]
-    Background,
-    /// Live user-blocked interactive request (`qwen4/ask`, prompt enhancer, auto-route, caption).
+    Normal,
+    /// Someone waits for the answer: it goes first, and a render on its GPU pauses at its next step. Only the machine's owner may ask
+    /// for it; anyone else's run is `Normal`.
     Interactive,
 }
 
-impl RequestPriority {
-    /// Returns `true` when this priority is the default (`Background`), for compact wire serialization.
-    pub fn is_default(&self) -> bool {
-        matches!(self, Self::Background)
+impl Priority {
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
     }
 
-    /// Returns `true` when this request is live user-blocked interactive work.
     pub fn is_interactive(self) -> bool {
-        matches!(self, Self::Interactive)
-    }
-
-    /// Returns `true` when this request is speculative background preparation.
-    pub fn is_speculative(self) -> bool {
-        matches!(self, Self::Speculative)
+        self == Self::Interactive
     }
 }
 
@@ -858,10 +847,8 @@ pub struct RunSpec {
     /// (its run identity, `sha256` of the spec as sent, access aside) adopts what the item made ready.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predicted: Option<String>,
-    /// Scheduling priority class (`xs-262`, Owner decision 2026-12-17). Default `Background`
-    /// preserves full backward compatibility over wire and persisted state.
-    #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
-    pub priority: RequestPriority,
+    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    pub priority: Priority,
     /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_plan: bool,
@@ -1527,9 +1514,8 @@ pub struct EstimateJob {
     /// its size (`estimate::Shape`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub formula_at: Vec<(JobSize, f64)>,
-    /// Scheduling priority class for unified `api::estimate::plan_queue` Tier 0/1/2 modeling (`cl-1443`).
-    #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
-    pub priority: RequestPriority,
+    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    pub priority: Priority,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -2027,9 +2013,8 @@ pub struct Queued {
     /// Machine GPU indices this run currently holds (empty while queued or on CPU).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<u32>,
-    /// Scheduling priority class of this queued or running root (`cl-1443`).
-    #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
-    pub priority: RequestPriority,
+    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    pub priority: Priority,
 }
 
 fn is_zero_i64(n: &i64) -> bool {
@@ -2746,32 +2731,15 @@ mod tests {
         assert_eq!(parsed_lease, lease);
     }
 
+    /// A build before cl-1607 wrote a priority only for `interactive`, in the same word: what it stored or sends reads as it is.
     #[test]
-    fn run_spec_priority_defaults_to_background_and_roundtrips_interactive() {
-        // Omitted on wire for backward compatibility when Background (default).
-        let bg = RunSpec::default();
-        assert_eq!(bg.priority, RequestPriority::Background);
-        let wire_bg = serde_json::to_value(&bg).unwrap();
-        assert!(wire_bg.get("priority").is_none());
-
-        // Legacy payload missing `priority` deserializes as Background.
-        let legacy: RunSpec = serde_json::from_value(serde_json::json!({
-            "kind": "call",
-            "entrypoint": "generate"
-        }))
-        .unwrap();
-        assert_eq!(legacy.priority, RequestPriority::Background);
-
-        // Interactive serializes explicitly and round-trips cleanly.
-        let interactive = RunSpec {
-            priority: RequestPriority::Interactive,
-            ..Default::default()
-        };
-        let wire = serde_json::to_value(&interactive).unwrap();
-        assert_eq!(wire["priority"], serde_json::json!("interactive"));
-        let parsed: RunSpec = serde_json::from_value(wire).unwrap();
-        assert_eq!(parsed.priority, RequestPriority::Interactive);
-        assert!(parsed.priority > bg.priority);
+    fn a_priority_is_said_only_when_it_is_not_normal() {
+        let said = |priority| serde_json::to_value(RunSpec { priority, ..Default::default() }).unwrap().get("priority").cloned();
+        assert_eq!(said(Priority::Normal), None);
+        assert_eq!(said(Priority::Interactive), Some("interactive".into()));
+        assert_eq!(said(Priority::Batch), Some("batch".into()));
+        assert_eq!(serde_json::from_str::<RunSpec>("{}").unwrap().priority, Priority::Normal);
+        assert!(Priority::Batch < Priority::Normal && Priority::Normal < Priority::Interactive);
     }
 
     #[test]

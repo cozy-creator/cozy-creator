@@ -77,7 +77,7 @@ pub enum PeerTier {
     /// Compute-only peer: may execute runs, never sync encrypted project vaults.
     #[default]
     Compute,
-    /// Trusted personal peer: may execute runs and sync encrypted project vaults.
+    /// Trusted personal peer: may execute runs, sync encrypted project vaults, and ask for `Priority::Interactive`.
     VaultPeer,
     /// A peer tier this reader does not know.
     #[serde(other)]

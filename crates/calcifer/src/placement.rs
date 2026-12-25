@@ -282,6 +282,8 @@ pub(crate) struct Job {
     /// It builds a model on a GPU, itself or a call it makes (`Interface::needs_gpu`): a machine with none takes it only on a time
     /// that stands on something (`api::estimate::quote`).
     pub gpu: bool,
+    /// As its run will ask: a question's quote knows that it pauses a render.
+    pub priority: v1::Priority,
     /// The machines it may go to.
     pub on: Vec<On>,
     /// Its project's scope: its history (`prior`) and what `local` holds of it (`scoped_picture`) are read in its project alone. None:
@@ -618,6 +620,7 @@ pub(crate) fn asked(job: &Job, prior: Prior) -> v1::EstimateJob {
         size: job.size.clone(),
         gpus: job.gpus,
         gpu: job.gpu,
+        priority: job.priority,
         prior: prior.runs,
         prior_runs: prior.own,
         ..Default::default()

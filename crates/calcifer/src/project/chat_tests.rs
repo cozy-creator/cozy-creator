@@ -191,8 +191,8 @@ async fn a_question_keeps_its_words_and_the_answer_it_goes_on_from() {
     let written = project.folder.written().unwrap();
     assert_eq!(written.get("chat").unwrap().get("prompt"), Some(&json!("Half a thought")), "the composer isn't written");
     // Only what someone asked as a message is waited for.
-    let waits = project.folder.walk_now().unwrap().walk.asks.iter().map(|ask| ask.takes[0].chat.as_ref().unwrap().waited).collect::<Vec<_>>();
-    assert_eq!(waits, [true, true, false]);
+    let levels = project.folder.walk_now().unwrap().walk.asks.iter().map(|ask| ask.takes[0].priority()).collect::<Vec<_>>();
+    assert_eq!(levels, [v1::Priority::Interactive, v1::Priority::Interactive, v1::Priority::Normal]);
 
     // It ends before it has a run: its question stays, to be asked again.
     let error = Error::new(Kind::NotFound, "file_missing", "chat: answer 1 isn't on this computer.");

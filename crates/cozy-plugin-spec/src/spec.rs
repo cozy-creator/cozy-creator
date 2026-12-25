@@ -63,35 +63,6 @@ impl ConcurrencyMode {
     }
 }
 
-/// Scheduling priority class eligibility for an entrypoint (`cl-1499`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PriorityClass {
-    /// Standard generation / background priority (`RequestPriority::Interactive` requests are
-    /// downgraded to `Background`).
-    #[default]
-    Standard,
-    /// Permitted to claim `RequestPriority::Interactive` head-of-line scheduling.
-    Interactive,
-}
-
-impl PriorityClass {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Interactive => "interactive",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "standard" => Some(Self::Standard),
-            "interactive" => Some(Self::Interactive),
-            _ => None,
-        }
-    }
-}
-
 /// Accelerator backend supported for native execution (`cl-1499`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,7 +130,7 @@ fn canonical_backends_slice(cuda: bool, metal: bool, cpu: bool) -> &'static [Acc
 
 /// Declarative runtime & scheduling capabilities for a package or entrypoint (`cl-1499`).
 ///
-/// Consolidates concurrency multiplexing, interactive priority eligibility, ephemeral output
+/// Consolidates concurrency multiplexing, ephemeral output
 /// lifecycle, host-RAM weight demotion, cooperative step-boundary yield, and supported backends
 /// into one declarative contract shared across `cozy-plugin-spec`, `api`, `engine`, and
 /// `cozy-runtime`.
@@ -168,8 +139,6 @@ pub struct EntrypointCapabilities {
     /// Whether invokes execute exclusively on a GPU lane or multiplex concurrently on one shared
     /// worker instance.
     pub concurrency: ConcurrencyMode,
-    /// Highest scheduling priority class this entrypoint is permitted to claim.
-    pub priority_class: PriorityClass,
     /// When `true`, completed outputs are ephemeral/internal and never block `cozy machine end`
     /// (`cl-1374`).
     pub ephemeral_outputs: bool,
@@ -193,7 +162,6 @@ impl EntrypointCapabilities {
     /// Default capabilities for VMM-backed CUDA diffusion / video models.
     pub const DEFAULT: Self = Self {
         concurrency: ConcurrencyMode::Exclusive,
-        priority_class: PriorityClass::Standard,
         ephemeral_outputs: false,
         supports_host_ram_demotion: true,
         step_yieldable: false,
@@ -217,11 +185,6 @@ impl EntrypointCapabilities {
 
     pub const fn with_concurrency(mut self, concurrency: ConcurrencyMode) -> Self {
         self.concurrency = concurrency;
-        self
-    }
-
-    pub const fn with_priority_class(mut self, priority_class: PriorityClass) -> Self {
-        self.priority_class = priority_class;
         self
     }
 
@@ -250,11 +213,6 @@ impl EntrypointCapabilities {
         matches!(self.concurrency, ConcurrencyMode::Multiplexed)
     }
 
-    #[inline]
-    pub const fn is_interactive(self) -> bool {
-        matches!(self.priority_class, PriorityClass::Interactive)
-    }
-
     pub fn supports_backend(self, backend: AcceleratorBackend) -> bool {
         self.backends.contains(&backend)
     }
@@ -265,10 +223,6 @@ impl EntrypointCapabilities {
         obj.insert(
             "concurrency".into(),
             Value::String(self.concurrency.as_str().to_owned()),
-        );
-        obj.insert(
-            "priority_class".into(),
-            Value::String(self.priority_class.as_str().to_owned()),
         );
         obj.insert(
             "ephemeral_outputs".into(),
@@ -295,11 +249,6 @@ impl EntrypointCapabilities {
             && let Some(mode) = ConcurrencyMode::parse(raw)
         {
             base.concurrency = mode;
-        }
-        if let Some(raw) = obj.get("priority_class").and_then(Value::as_str)
-            && let Some(class) = PriorityClass::parse(raw)
-        {
-            base.priority_class = class;
         }
         if let Some(b) = obj.get("ephemeral_outputs").and_then(Value::as_bool) {
             base.ephemeral_outputs = b;
@@ -334,7 +283,6 @@ impl EntrypointCapabilities {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EntrypointCapabilityOverrides {
     pub concurrency: Option<ConcurrencyMode>,
-    pub priority_class: Option<PriorityClass>,
     pub ephemeral_outputs: Option<bool>,
     pub supports_host_ram_demotion: Option<bool>,
     pub step_yieldable: Option<bool>,
@@ -344,7 +292,6 @@ pub struct EntrypointCapabilityOverrides {
 impl EntrypointCapabilityOverrides {
     pub const NONE: Self = Self {
         concurrency: None,
-        priority_class: None,
         ephemeral_outputs: None,
         supports_host_ram_demotion: None,
         step_yieldable: None,
@@ -354,9 +301,6 @@ impl EntrypointCapabilityOverrides {
     pub const fn apply_to(self, mut base: EntrypointCapabilities) -> EntrypointCapabilities {
         if let Some(v) = self.concurrency {
             base.concurrency = v;
-        }
-        if let Some(v) = self.priority_class {
-            base.priority_class = v;
         }
         if let Some(v) = self.ephemeral_outputs {
             base.ephemeral_outputs = v;
@@ -1282,12 +1226,6 @@ impl EntrypointSpec {
     /// Override concurrency mode (`Exclusive` vs `Multiplexed`) for this entrypoint.
     pub const fn with_concurrency(mut self, concurrency: ConcurrencyMode) -> Self {
         self.capabilities.concurrency = Some(concurrency);
-        self
-    }
-
-    /// Override scheduling priority class eligibility for this entrypoint.
-    pub const fn with_priority_class(mut self, priority_class: PriorityClass) -> Self {
-        self.capabilities.priority_class = Some(priority_class);
         self
     }
 

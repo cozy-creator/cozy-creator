@@ -9,7 +9,7 @@
 //!   Owner decision 2026-12-23): launches a detached background video render (`--action-id j6b_bg`),
 //!   polls live run status until it enters denoising (`step >= 1`), fires 3 concurrent foreground
 //!   **interactive priority** calls (`cozy route` -> `POST /v1/prompts/route` ->
-//!   `RequestPriority::Interactive`), asserts target contended machine placement (`M08`), elevated
+//!   `Priority::Interactive`), asserts target contended machine placement (`M08`), elevated
 //!   interactive effective priority (`M07`), cooperative pause/shrink -> interactive -> resume on
 //!   saturated targets (both 1-GPU and multi-GPU gangs), durable single-take idempotency (`M14`),
 //!   and multi-GPU nonzero-rank fault isolation (`M09`).
@@ -1123,7 +1123,7 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         ],
         &scratch.support_dir,
     )?;
-    // Pin project to `&machine` so `cozy route` (`POST /v1/prompts/route` -> RequestPriority::Interactive)
+    // Pin project to `&machine` so `cozy route` (`POST /v1/prompts/route` -> Priority::Interactive)
     // routes directly onto the same multi-GPU machine running the background video render.
     runner.run_ok(
         "pin machine for J6b",
@@ -1188,7 +1188,7 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     //    denoising steps (`step >= 1`) BEFORE firing foreground interactive requests!
     let mut bg_denoise = wait_for_bg_denoising_step(runner, &scratch.path, &machine, &config.video_tool).await?;
     // 3. Fire 3 concurrent foreground **interactive priority** requests via `cozy route`
-    //    (`POST /v1/prompts/route` -> Calcifer `router::route_extended` -> `RequestPriority::Interactive`),
+    //    (`POST /v1/prompts/route` -> Calcifer `router::route_extended` -> `Priority::Interactive`),
     //    using distinct unique prompts so every call executes live on the pinned machine.
     let salt = random_hex(4);
     let prompt_1 = format!("minimalist ceramic vase in warm morning sunlight [{salt}-1]");
@@ -1212,7 +1212,7 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         tokio::task::spawn_blocking(move || {
             let t = Instant::now();
             let v = r1.run_json(
-                "interactive route #1 (RequestPriority::Interactive)",
+                "interactive route #1 (Priority::Interactive)",
                 &["route", "--kind", "image", "--json", &prompt_1],
                 &p1,
             )?;
@@ -1221,7 +1221,7 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         tokio::task::spawn_blocking(move || {
             let t = Instant::now();
             let v = r2.run_json(
-                "interactive route #2 (RequestPriority::Interactive)",
+                "interactive route #2 (Priority::Interactive)",
                 &["route", "--kind", "image", "--json", &prompt_2],
                 &p2,
             )?;
@@ -1230,7 +1230,7 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         tokio::task::spawn_blocking(move || {
             let t = Instant::now();
             let v = r3.run_json(
-                "interactive route #3 (RequestPriority::Interactive)",
+                "interactive route #3 (Priority::Interactive)",
                 &["route", "--kind", "image", "--json", &prompt_3],
                 &p3,
             )?;

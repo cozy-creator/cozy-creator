@@ -36,7 +36,7 @@ pub use crate::spec::{
     ConcurrencyMode, DEFAULT_COZY_REQ, DefaultValue, EntrypointCapabilities,
     EntrypointCapabilityOverrides, EntrypointSpec, EstimateSpec, FieldConstraint, FieldType,
     FieldWire, InputFieldSpec, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec,
-    NativeSystemPrompt, NativeUserFormat, PACKAGE_FORMAT, PriorityClass, PromptingSpec,
+    NativeSystemPrompt, NativeUserFormat, PACKAGE_FORMAT, PromptingSpec,
     QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind,
     SlotSpec, ToolDeclSpec, ToolRole, WeightsOutputSpec, entrypoint_spec,
 };

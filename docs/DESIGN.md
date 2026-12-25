@@ -19,7 +19,7 @@
 > **Owner Decisions (2026-12-20 & 2026-12-21 — Binding Across `rc/0.30.0`):**
 > - **Off-Critical-Path Runtime Compilation Allowed (`cr-413`, `cr-414`):** `"we can allow for compilation. There's nothing wrong with compilation at all; remove any rule / constraint that says 'no runtime compilation'. The only problem with compilation is if it blocks the crtiical path of inference, i.e., we're waiting on something to compile while the job is ready to run"` — cuDNN 9 runtime-compiled SDPA engines + bundled NVRTC are shipped, pre-warmed off the hot step path, and persisted on disk (`--kernel-cache`) with zero global lock across compiles, while preserving caller-owned workspace, 256 MiB cap, denied numerical notes, and clean native FlashAttention fallback when NVRTC is absent. Live Triton codegen remains prohibited.
 > - **Multi-GPU Is a Release Gate (2026-12-21, `cr-422`, `cl-1444`):** `"no I want multi-GPU parallelism to work, otherwise it doesn't count as working or finished"` — zero single-GPU fallback for `0.30.0`; Option B cross-process Ulysses must qualify end-to-end on 2 and 4 GPUs (matching 1-GPU output, faster wall-clock than 1 GPU, clean cancel & rank-kill recovery, and `cr-422` 4× 24 GB H3 15 s completion).
-> - **Single-GPU-Only Preemption (`cl-1443`, `cl-1445`):** `"pausing a 4-GPU run, to have 3 GPUs be idle, and 1 do LLM-inference, is a bad idea generally … If there were a single GPU, pre-empting its long run with a short interactive run might be important"` — interactive requests never pause a running multi-GPU gang (route to a free GPU or queue); single-GPU long runs yield at step boundaries.
+> - **Three Priorities, Said by the Request (2026-12-25, `cl-1607`; pausing a gang is `cr-497`, 2026-12-23):** `"we need a notion of priority. Every run has a priority attached to it, right? I think it's just 3 levels; batch, normal, and interactive / priority? If a user is looking at a text box, and they push 'send' or something, they want a quick response. So that is a priority to respond. Other generations are less important. Presumably that means that, if there is a job using the GPU, it can be paused at its next boundary, we answer the question, and then resume."`
 > - **6 GiB VRAM Target & Hybrid OOM Architecture (`cr-415`, `var-043`, `cr-422`):** Realistic upfront planning refuses upfront when the minimum viable floor genuinely exceeds the VRAM cap, paired with `varena` on-the-fly weight auto-eviction and a bounded step-level OOM fallback ladder that gives back what was lacking first (idle tensors, then weights the step doesn't read), then steps down with the weights already on the card, and empties it only if that fails too (`StepVerifier` fatal in production only past the reserved total; strict under `--verify-plan`).
 > - **Unified `prompt` & Single H3 Text Field (`cr-408`, `cr-410`):** Unified primary text field `prompt` across all models (hard-cut `instructions`, loud `option_retired` refusal); MiniMax-H3 single text field using `[summary]` template (multi-beat retired).
 > - **Release Flow & `rc/0.30.0` (`xs-280`):** Active RC is `rc/0.30.0` (`v0.29.0` already tagged); RCs merge into `master` before cutting releases; `strassen-dev` D17 execution pilot & W-series (`#5126`–`#5137`) remain **PAUSED** pending owner pilot-entry approval.
@@ -569,7 +569,10 @@ Cozy's "Option B" multi-GPU architecture cleanly isolates control-plane scheduli
 
 Long background video renders never block interactive studio actions (`cozy route`, prompt enhancement, canvas previews), and multi-GPU gangs seamlessly shrink, pause, or expand at denoising step boundaries:
 
-1. Jobs are classified into **3 priority tiers** (`High`, `Regular`, `Flex`) by one pure deterministic allocator (`crates/engine/src/scheduler/allocate.rs`).
+1. Every run has one of **three priorities** (`api::machine::Priority`), said by its request and kept from the API to the scheduler: `interactive` where a person waits for the answer (a chat message, Enhance, a caption, `cozy route`, the Responses API), `normal` for a render, `batch` for what is made ahead of time. What a run calls has its caller's; no model or package asks for one. One pure deterministic allocator (`crates/engine/src/scheduler/allocate.rs`) orders jobs by it.
+   - Only the machine's owner, or a computer joined with `--tier vault`, gets `interactive` (`Keys::trusts`). Anyone else's is `normal`: a guest never pauses the owner's render.
+   - After 4 interactive jobs in a row on a GPU a waiting normal one has its turn (`MAX_CONSECUTIVE_INTERACTIVE`), a paused job runs at least a step before it pauses again, and a batch job goes first once it has waited 2 minutes.
+   - A run that waits for a GPU says which run has it and what it waits for (`Service::gpu_wait`): that one *to pause* at its next step, or, in its last steps, its decode or a model that can't pause, *to finish*.
 2. When higher-priority work arrives or GPUs free up, `NodeScheduler` sends a single `Command::Yield` to rank 0. Rank 0 broadcasts a 1-byte decision to followers at the next denoising step boundary.
 3. Rank 0 writes a tiny between-step checkpoint (`~5–50 MiB` latent + RNG + step index, zero weights) and ALL participating ranks exit `Invoke` cleanly (`terminal == "paused"`), immediately freeing the permanent workers for any incoming job (no parked threads, no standalone-borrower side paths).
 4. Interactive work executes directly on the contended machine (`J6b` verifies placement on the contended machine — `M07`, `M08`).
@@ -583,7 +586,7 @@ Long background video renders never block interactive studio actions (`cozy rout
                            Core::apply() -> Dispatch(video) ─────▶ denoise s=1 ◀────▶ denoise s=1
                                                                    (graph replay)     (graph replay)
   cozy route             ▶ Core::apply() -> Yield(rank 0) ───────▶ step ckpt   ──1B─▶ exit Invoke
-  (High / Interactive)     Core::apply() ◀─ JobPaused(ckpt, s=k) ─ exit Invoke        (free!)
+  (interactive)            Core::apply() ◀─ JobPaused(ckpt, s=k) ─ exit Invoke        (free!)
                            Core::apply() -> Dispatch(route, g1) ─────────────────────▶ run route
                            Core::apply() -> Dispatch(video,g0,k) ▶ resume s=k (1-GPU)
   ◀── route JSON ───────── Core::apply() ◀─ JobFinished(route) ─────────────────────── done
@@ -705,7 +708,7 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 | **`J4`** | GPU | `qwen4/ask` strict JSON schema validation, `cozy route`, `cozy/auto` canvas render that passes the user's prompt through unchanged, `qwen4/caption` VLM verification. |
 | **`J5`** | GPU | Video+audio render (`ltx-2.5/generate`), `strassen-media::Mp4Reader` multi-frame variance + motion + non-silent audio (`M11`), `cozy/edit` timeline cut + `.otio` companion (`M12`), `--verify-graph` (`M01`–`M03`). |
 | **`J6a`** | GPU | RAII `--gpu-memory-limit 6GiB` cap: heavy DiT -> `qwen4/ask` -> second DiT through VAE decode; asserts peak & transient VRAM `<= cap`, zero OOMs, varena async dedup integrity (`M06`, `M10`). |
-| **`J6b`** | Multi-GPU | Background multi-GPU video render enters denoising (`step >= 1`), 3 concurrent `RequestPriority::Interactive` `cozy route` calls execute on contended machine while video yields and resumes (`M07`–`M09`, `M14`). |
+| **`J6b`** | Multi-GPU | Background multi-GPU video render enters denoising (`step >= 1`), 3 concurrent `interactive` `cozy route` calls execute on contended machine while video yields and resumes (`M07`–`M09`, `M14`). |
 | **`J7a`** | CPU | Machine lifecycle (`ls`/`show`/`logs`) + two-Calcifer zero-knowledge `VaultPeer` pairing (`share --tier vault` / `join` / `vault sync`), scanning peer disk for zero plaintext canary or media bytes. |
 | **`J7b`** | GPU | Live `cozy machine update --engine / --strassen` hot-swap + atomic kernel co-install rollback (`M13`, `M16`) verifying `engine_version`, git SHA, binary digest, and `SIDECAR_SCHEMA_HASH`. |
 | **`UI-1`** | Playwright CPU | Cold Start -> Encrypted Create -> Recovery Key Gate -> Clean PixiJS Board (zero console/5xx errors, step screenshots). |
@@ -748,7 +751,7 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 | `M04` | `J3` | Swap two reference image bindings | `j3_image_chain` reference-role parity validator |
 | `M05` | `J3` | Ignore an advertised model input parameter | `j3_image_chain` input contract validator |
 | `M06` | `J6a` | Exceed VRAM limit briefly (transient spike > cap) | `j6_gpu_stress` peak/transient VRAM telemetry validator |
-| `M07` | `J6b` | Disable interactive priority elevation | `j6_gpu_stress` preemption & priority validator |
+| `M07` | `J6b` | Run an interactive call as `normal` | `j6_gpu_stress` preemption & priority validator |
 | `M08` | `J6b` | Route interactive call to another idle machine | `j6_gpu_stress` contended-machine placement validator |
 | `M09` | `J6b` | Terminate a nonzero NCCL rank mid-gang | `j6_gpu_stress` gang abort + healthy-job survival validator |
 | `M10` | `J6a` | Corrupt an async deduplicated VMM chunk fill | `harness::validate_async_dedup_fill` |

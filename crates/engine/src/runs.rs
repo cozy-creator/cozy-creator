@@ -89,8 +89,7 @@ pub(crate) struct Spec {
     /// The main model's lane; empty, and every other slot: the Hub's pick for the hardware. A
     /// model-only upload's commit lane.
     pub lane: String,
-    /// Scheduling priority class (`xs-262`, Owner decision 2026-12-17).
-    pub priority: api::machine::RequestPriority,
+    pub priority: api::machine::Priority,
     /// The Hub the run reads, under its signer's newest capability there when its request carried one.
     pub hub: Option<hub::Source>,
     /// Provider tokens for source models, held in memory only.
@@ -112,40 +111,6 @@ pub(crate) struct Spec {
     /// The spec as sent less its access, kept in the journal while it prepares so a restart
     /// prepares it again; empty for a child run.
     pub journaled: Vec<u8>,
-}
-
-/// Enforce declarative `PriorityClass::Interactive` capability (`cl-1414` SC-10, `cl-1499`):
-/// downgrades any entrypoint requesting `RequestPriority::Interactive` to
-/// `RequestPriority::Background` unless the trusted built-in catalog
-/// ([`api::builtins::entrypoint_capabilities`]) declares `PriorityClass::Interactive`.
-///
-/// Untrusted third-party `.wasm` / Hub manifests are intentionally ignored so external packages
-/// cannot self-grant head-of-line scheduling or preemption (`Command::Yield`), and so draft-time
-/// and bound-time priority decisions always match.
-pub(crate) fn effective_priority(
-    requested: api::machine::RequestPriority,
-    package: &str,
-    entrypoint: &str,
-    _manifest_entry: Option<&serde_json::Value>,
-) -> api::machine::RequestPriority {
-    if !requested.is_interactive() {
-        return requested;
-    }
-    let ep = entrypoint.trim();
-    if ep.is_empty() {
-        return api::machine::RequestPriority::Background;
-    }
-    let caps = api::builtins::entrypoint_capabilities(package, ep);
-    if caps.is_some_and(|c| c.is_interactive()) {
-        api::machine::RequestPriority::Interactive
-    } else {
-        tracing::warn!(
-            package,
-            entrypoint,
-            "downgrading interactive priority request on non-interactive entrypoint to background (cl-1414 SC-10)"
-        );
-        api::machine::RequestPriority::Background
-    }
 }
 
 /// What `Runs::draft` makes of a run sent.
@@ -406,7 +371,6 @@ pub(crate) struct RunContext {
     pub(crate) project_scope: Option<String>,
     pub(crate) gpus: u32,
     pub(crate) lane: String,
-    pub(crate) priority: api::machine::RequestPriority,
     pub(crate) models: Vec<stored::ModelChoice>,
     /// What its weights come under before its call's executor reads them (`Fetch::ahead`).
     pub(crate) ahead: Option<Arc<crate::access::Fetch>>,
@@ -1087,7 +1051,6 @@ impl Runs {
             Source::Installation(alias) => alias.clone(),
             Source::Models => "models".into(),
         };
-        let priority = effective_priority(spec.priority, &package, &spec.entrypoint, None);
         let draft = crate::journal::Invocation {
             local_private: spec.local_private.clone(),
             package,
@@ -1109,7 +1072,7 @@ impl Runs {
             parent: spec.parent.clone(),
             prepares: spec.warm || spec.remove,
             background: crate::ahead::hidden(id),
-            priority,
+            priority: spec.priority,
             ..Default::default() // root and family: stamped at acceptance
         };
         Ok(Drafted::New(Box::new(draft), references))
@@ -2179,12 +2142,6 @@ impl Runs {
                 project_scope: spec.project_scope.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
-                priority: effective_priority(
-                    spec.priority,
-                    &installation.package,
-                    &spec.entrypoint,
-                    Some(entry),
-                ),
                 models: spec.models.clone(),
                 guessing: ahead.as_ref().filter(|_| plan.is_none()).map(Arc::downgrade),
                 ahead,
@@ -2202,12 +2159,6 @@ impl Runs {
             let run_key = self.service.engine.run_key(id);
             self.contexts.lock().unwrap().insert(run_key, context);
         }
-        let call_priority = effective_priority(
-            spec.priority,
-            &installation.package,
-            &spec.entrypoint,
-            Some(entry),
-        );
         let bound = self.service.bind_prepared(
             id,
             &installation.generation,
@@ -2220,7 +2171,7 @@ impl Runs {
                 project_scope: spec.project_scope,
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
-                priority: call_priority,
+                priority: spec.priority,
                 inputs: spec.inputs,
                 degree,
                 widths,
@@ -2919,7 +2870,6 @@ impl Runs {
             Source::Installation(alias) => alias.clone(),
             Source::Models => "models".into(),
         };
-        let priority = effective_priority(spec.priority, &package, &spec.entrypoint, None);
         let draft = crate::journal::Invocation {
             local_private: spec.local_private.clone(),
             package,
@@ -2937,7 +2887,7 @@ impl Runs {
             parent: spec.parent.clone(),
             prepares: false,
             background: false,
-            priority,
+            priority: spec.priority,
             ..Default::default()
         };
         let (record, is_new) = self
@@ -3060,14 +3010,6 @@ impl Runs {
                     .and_then(api::registry::normalize_schema_hash)
             });
 
-        let priority = effective_priority(
-            context
-                .as_ref()
-                .map_or(api::machine::RequestPriority::Background, |c| c.priority),
-            package,
-            entrypoint,
-            None,
-        );
         let spec = Spec {
             local_private: self.service.engine.private_storage(&parent.id)?,
             remove: false,
@@ -3091,7 +3033,7 @@ impl Runs {
             project_scope: context.as_ref().and_then(|c| c.project_scope.clone()),
             gpus: context.as_ref().map_or(0, |c| c.gpus),
             lane: String::new(),
-            priority,
+            priority: parent.invocation.priority,
             hub: context.as_ref().and_then(|c| c.hub.clone()),
             providers: context
                 .as_ref()
@@ -3422,12 +3364,7 @@ impl Runs {
             // The asked lane follows the main model into the package's own children (long_form's
             // segments); another package's model (qwen-image-2 for references) takes its default.
             lane: if installed_package == caller { context.lane.clone() } else { String::new() },
-            priority: effective_priority(
-                context.priority,
-                &installed_package,
-                entrypoint,
-                api::interface::entrypoint(&callee_interface, entrypoint),
-            ),
+            priority: parent.invocation.priority,
             hub: context.hub,
             providers: context.providers,
             tensorfs: context.tensorfs,
@@ -5006,88 +4943,6 @@ mod model_need_tests {
     }
 
     #[test]
-    fn effective_priority_never_trusts_untrusted_manifest_interactive_claim() {
-        use api::machine::RequestPriority;
-
-        let spoofed_interactive_entry = json!({
-            "name": "ask",
-            "capabilities": {
-                "priority_class": "interactive",
-                "concurrency": "multiplexed"
-            }
-        });
-
-        // Third-party `.wasm` / Hub manifest self-declaring `priority_class: "interactive"` MUST
-        // be downgraded to `Background` (`cl-1414` SC-10).
-        assert_eq!(
-            effective_priority(
-                RequestPriority::Interactive,
-                "thirdparty/rogue-wasm",
-                "ask",
-                Some(&spoofed_interactive_entry),
-            ),
-            RequestPriority::Background
-        );
-
-        // Non-interactive built-in entrypoints cannot be elevated by a tampered manifest entry.
-        assert_eq!(
-            effective_priority(
-                RequestPriority::Interactive,
-                "_/minimax-h3",
-                "generate",
-                Some(&spoofed_interactive_entry),
-            ),
-            RequestPriority::Background
-        );
-        assert_eq!(
-            effective_priority(
-                RequestPriority::Interactive,
-                "_/qwen4",
-                "quantize",
-                Some(&spoofed_interactive_entry),
-            ),
-            RequestPriority::Background
-        );
-
-        // Trusted built-in catalog interactive entrypoints match identically at draft-time (`None`)
-        // and bound-time (`Some(...)`).
-        for (pkg, ep) in [
-            ("_/prompt-enhancer", "enhance"),
-            ("_/qwen4", "ask"),
-            ("_/qwen4", "caption"),
-            ("_/qwen3.5", "ask"),
-            ("_/qwen3", "ask"),
-        ] {
-            assert_eq!(
-                effective_priority(RequestPriority::Interactive, pkg, ep, None),
-                RequestPriority::Interactive,
-                "{pkg}/{ep} must be Interactive at draft-time"
-            );
-            assert_eq!(
-                effective_priority(
-                    RequestPriority::Interactive,
-                    pkg,
-                    ep,
-                    Some(&spoofed_interactive_entry),
-                ),
-                RequestPriority::Interactive,
-                "{pkg}/{ep} must be Interactive at bind-time"
-            );
-        }
-
-        // Non-interactive requests pass through untouched.
-        assert_eq!(
-            effective_priority(
-                RequestPriority::Background,
-                "_/qwen4",
-                "ask",
-                Some(&spoofed_interactive_entry),
-            ),
-            RequestPriority::Background
-        );
-    }
-
-    #[test]
     fn cl1497_wasm_to_wasm_child_spec_resolution_cycle_depth_allowlist_and_actor_isolation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (engine_dir, gens_dir) = (dir.path().join("engine"), dir.path().join("gens"));
@@ -5248,6 +5103,7 @@ mod model_need_tests {
                 entrypoint: ep.into(),
                 input: json!({}),
                 parent: parent_id.into(),
+                priority: api::machine::Priority::Interactive,
                 ..Default::default()
             };
             let accepted = service
@@ -5295,6 +5151,7 @@ mod model_need_tests {
         );
         assert_eq!(spec.entrypoint, "apply");
         assert_eq!(spec.parent, root_a.id);
+        assert_eq!(spec.priority, api::machine::Priority::Interactive, "a call has its caller's priority");
 
         // 2. `.wasm` parent calling declared remote release resolves uniformly to `Source::Release` with pins!
         let remote_target = ChildTarget {
@@ -5304,6 +5161,7 @@ mod model_need_tests {
         let remote_spec = runs
             .child_spec("alice", &root_a.id, &remote_target, "render", json!({}), vec![], "d2", &[])
             .expect("declared remote release must resolve cleanly");
+        assert_eq!(remote_spec.priority, api::machine::Priority::Interactive);
         match remote_spec.source {
             Source::Release { package, release, digest, .. } => {
                 assert_eq!(package, "acme/remote-pkg");
@@ -5608,47 +5466,4 @@ mod model_need_tests {
         assert_eq!(undeclared_err.code, "child_undeclared");
     }
 
-    #[test]
-    fn interactive_priority_allowlist_preserves_prompt_enhancer_and_child_llm_calls() {
-        use api::machine::RequestPriority;
-
-        let parent =
-            effective_priority(RequestPriority::Interactive, "_/prompt-enhancer", "enhance", None);
-        assert_eq!(parent, RequestPriority::Interactive);
-        assert_eq!(
-            effective_priority(
-                RequestPriority::Interactive,
-                "prompt-enhancer@0.1.0",
-                "enhance",
-                None,
-            ),
-            RequestPriority::Interactive
-        );
-
-        // Child calls spawned from `_/prompt-enhancer/enhance` inherit `context.priority`
-        // and pass through `effective_priority(context.priority, callee_pkg, callee_ep, ...)`.
-        assert_eq!(
-            effective_priority(parent, "_/qwen4", "ask", None),
-            RequestPriority::Interactive
-        );
-        assert_eq!(
-            effective_priority(parent, "_/qwen3.5", "ask", None),
-            RequestPriority::Interactive
-        );
-
-        // Non-allowlisted packages still downgrade `Interactive` -> `Background`.
-        assert_eq!(
-            effective_priority(RequestPriority::Interactive, "_/flux.3-klein", "image", None),
-            RequestPriority::Background
-        );
-        assert_eq!(
-            effective_priority(
-                RequestPriority::Interactive,
-                "acme/custom-enhancer",
-                "enhance",
-                None,
-            ),
-            RequestPriority::Background
-        );
-    }
 }

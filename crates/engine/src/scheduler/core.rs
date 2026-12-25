@@ -10,17 +10,15 @@ use executor_api::{AttemptId, JobId, PhysicalGpuId, ResidencyTier, StagePhase};
 use serde::{Deserialize, Serialize};
 
 use super::allocate::{
-    AllocationContext, FLEX_STARVE_AGE_MS, GpuSlot, JobRunState, MAX_CONSECUTIVE_HIGH,
+    AllocationContext, BATCH_STARVE_AGE_MS, GpuSlot, JobRunState, MAX_CONSECUTIVE_INTERACTIVE,
     MIN_RUN_STEPS_BEFORE_REPAUSE, RunnableJob, YieldReason, has_topology_subset,
     plan_allocation,
 };
 use super::types::{
-    CommKey, CommState, Command, Event, GpuDeviceInfo, GpuState, GpuStatusOverlay, JobPriority,
-    JobSpec, PairwiseTopology, PausedJob, Priority, Tick,
+    CommKey, CommState, Command, Event, GpuDeviceInfo, GpuState, GpuStatusOverlay, JobSpec,
+    PairwiseTopology, PausedJob, Priority, Tick,
 };
 
-pub const MAX_INTERACTIVE_CONSECUTIVE: usize = MAX_CONSECUTIVE_HIGH;
-pub const BACKGROUND_STARVE_AGE_MS: u64 = FLEX_STARVE_AGE_MS;
 pub const MAX_COALESCE_BATCH: usize = api::estimate::MAX_COALESCE_BATCH;
 pub const MAX_STARVE_SKIPS: usize = 4;
 pub const MAX_STARVE_AGE_MS: u64 = 60_000;
@@ -476,6 +474,15 @@ impl Core {
             })
     }
 
+    /// Whether running `job_id` lets a more urgent job have its GPU before it ends: it's leaving now, or can at a step to come.
+    pub(super) fn pauses(&self, job_id: JobId) -> bool {
+        self.running.get(&job_id).map(|run| self.running_to_runnable(job_id, run)).is_some_and(|job| match job.state {
+            JobRunState::Running { yielding: true, .. } => true,
+            JobRunState::Running { phase, yieldable, .. } => yieldable && !phase.is_peak() && super::allocate::worth_pausing(&job),
+            _ => false,
+        })
+    }
+
     /// Authoritative per-GPU residency & yield-ETA overlays for Calcifer quoting and status frames.
     pub fn gpu_status_overlays(&self) -> BTreeMap<PhysicalGpuId, GpuStatusOverlay> {
         self.gpus
@@ -486,19 +493,13 @@ impl Core {
                         if phase.is_yieldable() =>
                     {
                         self.running.get(job_id).and_then(|run| {
-                            if run.spec.priority.to_tier() == Priority::High
+                            if run.spec.priority == Priority::Interactive
                                 || !self.running_job_is_yieldable_structurally(*job_id, run)
                             {
                                 return None;
                             }
                             let runnable = self.running_to_runnable(*job_id, run);
-                            let (rem_steps, rem_ms) = super::allocate::remaining_steps_and_ms(&runnable);
-                            if rem_steps.is_some_and(|s| s < super::allocate::MIN_YIELD_REMAINING_STEPS)
-                                || rem_ms.is_some_and(|ms| ms < super::allocate::PAUSE_MIN_REMAINING_MS)
-                            {
-                                return None;
-                            }
-                            Some(r.last_step_ms.unwrap_or(DEFAULT_YIELD_ETA_MS))
+                            super::allocate::worth_pausing(&runnable).then(|| r.last_step_ms.unwrap_or(DEFAULT_YIELD_ETA_MS))
                         })
                     }
                     _ => None,
@@ -1910,14 +1911,14 @@ impl Core {
         if self.has_parked_gpu_ancestor(c) {
             return;
         }
-        let prio = c.priority.scheduling_class();
-        let non_int_wait = self.paused.values().any(|p| p.spec.id != c.id && p.spec.priority.scheduling_class().is_non_interactive())
+        let prio = c.priority;
+        let non_int_wait = self.paused.values().any(|p| p.spec.id != c.id && p.spec.priority < Priority::Interactive)
             || self.queued.values().any(|e| {
                 e.spec.id != c.id
-                    && e.spec.priority.scheduling_class().is_non_interactive()
+                    && e.spec.priority < Priority::Interactive
                     && !self.job_already_waiting_comm_init(e.spec.id)
             });
-        if prio == JobPriority::Interactive {
+        if prio == Priority::Interactive {
             self.interactive_consecutive = if non_int_wait {
                 self.interactive_consecutive.saturating_add(1)
             } else {
@@ -1928,7 +1929,7 @@ impl Core {
         self.interactive_consecutive = 0;
         for o in self.queued.values_mut() {
             if o.spec.id != c.id
-                && o.spec.priority.scheduling_class() == prio
+                && o.spec.priority == prio
                 && o.spec.model_key != c.model_key
                 && (o.spec.enqueued_at, o.spec.id) < (c.enqueued_at, c.id)
             {
@@ -2463,7 +2464,7 @@ impl Core {
         let yieldable = self.running_job_is_yieldable_structurally(job_id, run);
         RunnableJob {
             id: job_id,
-            priority: run.spec.priority.to_tier(),
+            priority: run.spec.priority,
             has_parked_gpu_ancestor: self.running_has_parked_gpu_ancestor(job_id),
             enqueued_at: run.spec.enqueued_at,
             model_key: run.spec.model_key.clone(),
@@ -2605,7 +2606,7 @@ impl Core {
             });
             jobs.push(RunnableJob {
                 id: jid,
-                priority: p.spec.priority.to_tier(),
+                priority: p.spec.priority,
                 has_parked_gpu_ancestor: self.has_parked_gpu_ancestor(&p.spec),
                 enqueued_at: p.spec.enqueued_at,
                 model_key: p.spec.model_key.clone(),
@@ -2638,7 +2639,7 @@ impl Core {
         for (&jid, e) in &self.queued {
             jobs.push(RunnableJob {
                 id: jid,
-                priority: e.spec.priority.to_tier(),
+                priority: e.spec.priority,
                 has_parked_gpu_ancestor: self.has_parked_gpu_ancestor(&e.spec),
                 enqueued_at: e.spec.enqueued_at,
                 model_key: e.spec.model_key.clone(),
@@ -2677,7 +2678,7 @@ impl Core {
         let alloc_ctx = AllocationContext {
             topology: self.topology.clone(),
             total_cluster_gpus: self.gpus.len() as u32,
-            high_consecutive: self.interactive_consecutive,
+            interactive_consecutive: self.interactive_consecutive,
             host_budget_limit_bytes: self.host_budget_limit_bytes,
             fixed_host_ram_bytes,
             fixed_slabs,
@@ -2867,7 +2868,7 @@ mod tests {
         }
         c
     }
-    fn job(id: u64, priority: JobPriority, model: &str, widths: Vec<u32>) -> JobSpec {
+    fn job(id: u64, priority: Priority, model: &str, widths: Vec<u32>) -> JobSpec {
         JobSpec {
             id: JobId(id),
             priority,
@@ -2954,10 +2955,33 @@ mod tests {
 
     // --- Unified Scheduler Core E2E State-Machine Tests (`cr-497`) ---
 
+    /// What a waiting question is told (cl-1607): a render pauses for it, but not in its last steps, not in its decode, and a job
+    /// that can't pause never.
+    #[test]
+    fn a_job_says_whether_it_pauses() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
+        let _ = c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(20), ..job(1, Priority::Normal, "h3", vec![1]) }));
+        let mut at = |phase, remaining_ms| {
+            let _ = c.apply(Tick(11), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase, step_ms: Some(1_500), remaining_ms: Some(remaining_ms) });
+            c.pauses(JobId(1))
+        };
+        assert!(at(StagePhase::Encode, 30_000));
+        assert!(at(StagePhase::Denoise, 27_000));
+        assert!(!at(StagePhase::Denoise, 3_000));
+        assert!(!at(StagePhase::PeakDecode, 9_000));
+        let _ = at(StagePhase::Denoise, 27_000);
+        let _ = c.apply(Tick(12), Event::SubmitJob(job(2, Priority::Interactive, "q", vec![1])));
+        assert!(c.is_job_yielding(JobId(1)) && c.pauses(JobId(1)));
+
+        let mut upscale = boot(1, PairwiseTopology::SingleGpu, 24, 64);
+        let _ = upscale.apply(Tick(10), Event::SubmitJob(JobSpec { yieldable: false, ..job(1, Priority::Normal, "upscale", vec![1]) }));
+        assert!(!upscale.pauses(JobId(1)));
+    }
+
     #[test]
     fn unified_1gpu_regular_pause_high_resume_with_checkpoint() {
         let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
-        let mut reg = job(1, JobPriority::Normal, "minimax-h3", vec![1]);
+        let mut reg = job(1, Priority::Normal, "minimax-h3", vec![1]);
         reg.total_steps = Some(20);
         let init_cmds = c.apply(Tick(10), Event::SubmitJob(reg));
         assert_eq!(dispatched(&init_cmds), vec![JobId(1)]);
@@ -2975,8 +2999,8 @@ mod tests {
                 remaining_ms: Some(27_000),
             },
         );
-        // High arrives -> emits YieldWorkerJob on rank 0 (GPU-0) fenced with `init_attempt`.
-        let ycmds = c.apply(Tick(12), Event::SubmitJob(job(2, JobPriority::Interactive, "qwen35", vec![1])));
+        // Interactive arrives -> emits YieldWorkerJob on rank 0 (GPU-0) fenced with `init_attempt`.
+        let ycmds = c.apply(Tick(12), Event::SubmitJob(job(2, Priority::Interactive, "qwen35", vec![1])));
         assert!(ycmds.iter().any(|x| matches!(
             x,
             Command::YieldWorkerJob { job_id: JobId(1), attempt_id, gpu: g, .. }
@@ -3015,7 +3039,7 @@ mod tests {
         for i in 0..4 {
             warm(&mut c, i, "minimax-h3", 40);
         }
-        let mut reg = job(1, JobPriority::Normal, "minimax-h3", vec![1, 2, 4]);
+        let mut reg = job(1, Priority::Normal, "minimax-h3", vec![1, 2, 4]);
         (reg.total_steps, reg.workload_tokens, reg.estimated_one_gpu_ms) = (Some(20), 60_000, Some(120_000));
         let m4 = c.apply(Tick(10), Event::SubmitJob(reg));
         let (_, _, d4) = finish_comm(&mut c, 11, &m4);
@@ -3031,14 +3055,14 @@ mod tests {
             },
         );
 
-        // 2-GPU High arrives -> Regular yields ONCE (sent ONLY to rank 0 GPU-0)!
-        let ycmds = c.apply(Tick(20), Event::SubmitJob(job(2, JobPriority::Interactive, "high2", vec![2])));
+        // 2-GPU Interactive arrives -> Normal yields ONCE (sent ONLY to rank 0 GPU-0)!
+        let ycmds = c.apply(Tick(20), Event::SubmitJob(job(2, Priority::Interactive, "high2", vec![2])));
         assert_eq!(
             ycmds.iter().filter(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(1), gpu: g, .. } if *g == gpu(0))).count(),
             1
         );
 
-        // Regular pauses at step 4 -> High gets [2, 3], Regular resumes on [0, 1] (keeping rank 0)!
+        // Normal pauses at step 4 -> Interactive gets [2, 3], Normal resumes on [0, 1] (keeping rank 0)!
         let ckpt = PathBuf::from("/spool/job-1-step-4.bin");
         let pcmds = c.apply(
             Tick(25),
@@ -3049,7 +3073,7 @@ mod tests {
                 total_steps: 20,
             },
         );
-        // High mints comm [2, 3] first; Regular [0, 1] queues behind serialized comm init!
+        // Interactive mints comm [2, 3] first; Normal [0, 1] queues behind serialized comm init!
         let m_high: Vec<_> = pcmds.iter().filter(|x| matches!(x, Command::MintNcclUniqueId { .. })).cloned().collect();
         assert_eq!(m_high.len(), 1);
         let (_, _, after_high_comm) = finish_comm(&mut c, 26, &m_high);
@@ -3067,7 +3091,7 @@ mod tests {
             Command::DispatchGangRank { job_id: JobId(1), rank: 1, resume_checkpoint: None, .. }
         )));
 
-        // Regular completes 1 step on [0, 1] (satisfies MIN_RUN_STEPS_BEFORE_REPAUSE), then High finishes!
+        // Normal completes 1 step on [0, 1] (satisfies MIN_RUN_STEPS_BEFORE_REPAUSE), then Interactive finishes!
         let _ = c.apply(
             Tick(35),
             Event::JobProgress {
@@ -3081,7 +3105,7 @@ mod tests {
         let exp_cmds = c.apply(Tick(40), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
         assert!(exp_cmds.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(1), reason, .. } if reason == "expand_into_idle_gpus")));
 
-        // Regular pauses at step 6 -> comm [0, 1, 2, 3] is ALREADY Ready -> dispatches IMMEDIATELY on 4 GPUs!
+        // Normal pauses at step 6 -> comm [0, 1, 2, 3] is ALREADY Ready -> dispatches IMMEDIATELY on 4 GPUs!
         let ckpt2 = PathBuf::from("/spool/job-1-step-6.bin");
         let reexp = c.apply(
             Tick(45),
@@ -3101,7 +3125,7 @@ mod tests {
     #[test]
     fn unified_4gpu_full_gang_pause_for_4gpu_high_and_resume() {
         let mut c = boot(4, PairwiseTopology::NvSwitchFull, 48, 256);
-        let mut reg = job(1, JobPriority::Normal, "minimax-h3", vec![1, 2, 4]);
+        let mut reg = job(1, Priority::Normal, "minimax-h3", vec![1, 2, 4]);
         reg.total_steps = Some(20);
         let m4 = c.apply(Tick(10), Event::SubmitJob(reg));
         let _ = finish_comm(&mut c, 11, &m4);
@@ -3115,18 +3139,18 @@ mod tests {
                 remaining_ms: Some(27_000),
             },
         );
-        // 4-GPU High pauses entire 4-GPU Regular gang (`[0,1,2,3] -> []`).
-        let y = c.apply(Tick(20), Event::SubmitJob(job(2, JobPriority::Interactive, "high4", vec![4])));
+        // 4-GPU Interactive pauses entire 4-GPU Normal gang (`[0,1,2,3] -> []`).
+        let y = c.apply(Tick(20), Event::SubmitJob(job(2, Priority::Interactive, "high4", vec![4])));
         assert!(y.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(1), reason, .. } if reason == "pause_for_higher_priority")));
         let ckpt = PathBuf::from("/spool/job-1-step-4.bin");
         let p = c.apply(
             Tick(25),
             Event::JobPaused { job_id: JobId(1), checkpoint_path: Some(ckpt.clone()), next_step: 4, total_steps: 20 },
         );
-        // Comm [0,1,2,3] is already cached Ready -> High 4-GPU dispatches immediately!
+        // Comm [0,1,2,3] is already cached Ready -> Interactive 4-GPU dispatches immediately!
         assert!(p.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(2), rank: 0, world_size: 4, .. })));
         assert!(c.is_job_paused(JobId(1)));
-        // High finishes -> Regular immediately resumes on all 4 GPUs!
+        // Interactive finishes -> Normal immediately resumes on all 4 GPUs!
         let r = c.apply(Tick(40), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
         assert!(r.iter().any(|x| matches!(
             x,
@@ -3140,10 +3164,10 @@ mod tests {
         let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
         warm(&mut c, 0, "minimax-h3", 40);
         warm(&mut c, 1, "minimax-h3", 40);
-        let mut blk = job(1, JobPriority::Normal, "img", vec![1]);
+        let mut blk = job(1, Priority::Normal, "img", vec![1]);
         blk.preferred_gpus = vec![gpu(0)];
         assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(blk))), vec![JobId(1)]);
-        let mut h3 = job(2, JobPriority::Normal, "minimax-h3", vec![1, 2]);
+        let mut h3 = job(2, Priority::Normal, "minimax-h3", vec![1, 2]);
         (h3.total_steps, h3.workload_tokens) = (Some(20), 60_000);
         assert_eq!(dispatched(&c.apply(Tick(11), Event::SubmitJob(h3))), vec![JobId(2)]);
         let _ = c.apply(
@@ -3161,9 +3185,9 @@ mod tests {
             Command::DispatchGangRank { job_id: JobId(2), rank: 0, world_size: 2, resume_checkpoint: Some(p), .. } if p == &ckpt
         )));
 
-        // 2. Flex yields immediately for Regular, and Regular never shrinks for peer Regular!
+        // 2. Batch yields immediately for Normal, and Normal never shrinks for peer Normal!
         let mut f = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
-        let mut flex = job(10, JobPriority::Background, "batch", vec![1, 2]);
+        let mut flex = job(10, Priority::Batch, "batch", vec![1, 2]);
         flex.total_steps = Some(20);
         let mf = f.apply(Tick(10), Event::SubmitJob(flex));
         let _ = finish_comm(&mut f, 11, &mf);
@@ -3171,7 +3195,7 @@ mod tests {
             Tick(12),
             Event::JobProgress { job_id: JobId(10), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(2_000), remaining_ms: Some(36_000) },
         );
-        let y_flex = f.apply(Tick(15), Event::SubmitJob(job(11, JobPriority::Normal, "user", vec![1, 2])));
+        let y_flex = f.apply(Tick(15), Event::SubmitJob(job(11, Priority::Normal, "user", vec![1, 2])));
         assert!(y_flex.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(10), .. })));
     }
 
@@ -3285,11 +3309,11 @@ mod tests {
     fn unified_cancel_while_paused_and_gpu_fault_while_paused_recovery() {
         // 1. Cancel-while-paused emits FailJob cleanly and removes from paused pool.
         let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
-        let mut reg = job(1, JobPriority::Normal, "h3", vec![1]);
+        let mut reg = job(1, Priority::Normal, "h3", vec![1]);
         reg.total_steps = Some(20);
         let _ = c.apply(Tick(10), Event::SubmitJob(reg));
         let _ = c.apply(Tick(11), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(2_000), remaining_ms: Some(36_000) });
-        let _ = c.apply(Tick(12), Event::SubmitJob(job(2, JobPriority::Interactive, "q", vec![1])));
+        let _ = c.apply(Tick(12), Event::SubmitJob(job(2, Priority::Interactive, "q", vec![1])));
         let _ = c.apply(Tick(13), Event::JobPaused { job_id: JobId(1), checkpoint_path: Some(PathBuf::from("/spool/p1.bin")), next_step: 2, total_steps: 20 });
         assert!(c.is_job_paused(JobId(1)));
         let cancel_cmds = c.apply(Tick(14), Event::CancelJob { job_id: JobId(1), reason: "user_cancel".into() });
@@ -3297,15 +3321,15 @@ mod tests {
         assert!(!c.is_job_paused(JobId(1)));
         assert_eq!(c.paused_len(), 0);
 
-        // 2. GPU fault while paused: 2-GPU job paused for 2-GPU High; GPU 1 faults while paused;
-        //    High fails on GPU 1 fault, and paused Job 1 AUTOMATICALLY resumes on surviving GPU 0!
+        // 2. GPU fault while paused: 2-GPU job paused for 2-GPU Interactive; GPU 1 faults while paused;
+        //    Interactive fails on GPU 1 fault, and paused Job 1 AUTOMATICALLY resumes on surviving GPU 0!
         let mut f = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
-        let mut reg2 = job(10, JobPriority::Normal, "h3", vec![1, 2]);
+        let mut reg2 = job(10, Priority::Normal, "h3", vec![1, 2]);
         reg2.total_steps = Some(20);
         let m = f.apply(Tick(10), Event::SubmitJob(reg2));
         let _ = finish_comm(&mut f, 11, &m);
         let _ = f.apply(Tick(12), Event::JobProgress { job_id: JobId(10), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(2_000), remaining_ms: Some(36_000) });
-        let _ = f.apply(Tick(15), Event::SubmitJob(job(11, JobPriority::Interactive, "h2", vec![2])));
+        let _ = f.apply(Tick(15), Event::SubmitJob(job(11, Priority::Interactive, "h2", vec![2])));
         let ckpt = PathBuf::from("/spool/reg2.bin");
         let _ = f.apply(Tick(18), Event::JobPaused { job_id: JobId(10), checkpoint_path: Some(ckpt.clone()), next_step: 4, total_steps: 20 });
         assert!(f.is_job_paused(JobId(10)));
@@ -3327,9 +3351,9 @@ mod tests {
             let _ = c.apply(Tick(5), Event::GpuFault { gpu: gpu(i), reason: "hold".into() });
         }
         for (t, id, p, m) in [
-            (6, 100, JobPriority::Normal, "h3"),
-            (7, 101, JobPriority::Interactive, "q"),
-            (8, 102, JobPriority::Interactive, "q"),
+            (6, 100, Priority::Normal, "h3"),
+            (7, 101, Priority::Interactive, "q"),
+            (8, 102, Priority::Interactive, "q"),
         ] {
             let _ = c.apply(Tick(t), Event::SubmitJob(job(id, p, m, vec![1])));
         }
@@ -3338,9 +3362,9 @@ mod tests {
 
         let mut bg = boot(1, PairwiseTopology::SingleGpu, 48, 64);
         for (t, id, p, m) in [
-            (0, 1, JobPriority::Normal, "m"),
-            (1, 2, JobPriority::Background, "bg"),
-            (120_001, 3, JobPriority::Interactive, "q"),
+            (0, 1, Priority::Normal, "m"),
+            (1, 2, Priority::Batch, "bg"),
+            (120_001, 3, Priority::Interactive, "q"),
         ] {
             let _ = bg.apply(Tick(t), Event::SubmitJob(job(id, p, m, vec![1])));
         }
@@ -3349,7 +3373,7 @@ mod tests {
         let mut coal = boot(1, PairwiseTopology::SingleGpu, 48, 64);
         warm(&mut coal, 0, "A", 40);
         for (t, id, m) in [(10, 1, "A"), (11, 99, "B"), (12, 2, "A"), (13, 3, "A"), (14, 4, "A"), (15, 5, "A")] {
-            let _ = coal.apply(Tick(t), Event::SubmitJob(job(id, JobPriority::Normal, m, vec![1])));
+            let _ = coal.apply(Tick(t), Event::SubmitJob(job(id, Priority::Normal, m, vec![1])));
         }
         let (mut order, mut prev) = (vec![JobId(1)], JobId(1));
         for s in 0..5 {
@@ -3361,7 +3385,7 @@ mod tests {
         let mut age = boot(1, PairwiseTopology::SingleGpu, 48, 64);
         warm(&mut age, 0, "A", 40);
         for (t, id, m) in [(10, 1, "A"), (11, 50, "B"), (12, 2, "A")] {
-            let _ = age.apply(Tick(t), Event::SubmitJob(job(id, JobPriority::Normal, m, vec![1])));
+            let _ = age.apply(Tick(t), Event::SubmitJob(job(id, Priority::Normal, m, vec![1])));
         }
         assert_eq!(dispatched(&age.apply(Tick(60_020), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() })), vec![JobId(50)]);
     }
@@ -3369,22 +3393,22 @@ mod tests {
     #[test]
     fn gang_placement_islands_arbitrary_subsets_and_pro80_four_gpu_expansion() {
         let mut isl = boot(4, PairwiseTopology::NvLinkIslands { islands: vec![vec![gpu(0), gpu(1)], vec![gpu(2), gpu(3)]] }, 80, 128);
-        let _ = isl.apply(Tick(5), Event::SubmitJob(job(1, JobPriority::Normal, "te", vec![1])));
-        assert!(isl.apply(Tick(6), Event::SubmitJob(job(2, JobPriority::Normal, "h3", vec![2]))).iter().any(|c| matches!(c, Command::MintNcclUniqueId { gang_gpus, .. } if *gang_gpus == vec![gpu(2), gpu(3)])));
+        let _ = isl.apply(Tick(5), Event::SubmitJob(job(1, Priority::Normal, "te", vec![1])));
+        assert!(isl.apply(Tick(6), Event::SubmitJob(job(2, Priority::Normal, "h3", vec![2]))).iter().any(|c| matches!(c, Command::MintNcclUniqueId { gang_gpus, .. } if *gang_gpus == vec![gpu(2), gpu(3)])));
         for topo in [PairwiseTopology::NvSwitchFull, PairwiseTopology::PcieOnly] {
             let mut c = boot(4, topo, 80, 128);
             for (id, g) in [(1, gpu(0)), (2, gpu(3))] {
-                let mut j = job(id, JobPriority::Normal, "x", vec![1]);
+                let mut j = job(id, Priority::Normal, "x", vec![1]);
                 j.preferred_gpus = vec![g];
                 let _ = c.apply(Tick(5), Event::SubmitJob(j));
             }
-            assert!(c.apply(Tick(6), Event::SubmitJob(job(3, JobPriority::Normal, "h3", vec![2]))).iter().any(|c| matches!(c, Command::MintNcclUniqueId { gang_gpus, .. } if *gang_gpus == vec![gpu(1), gpu(2)])));
+            assert!(c.apply(Tick(6), Event::SubmitJob(job(3, Priority::Normal, "h3", vec![2]))).iter().any(|c| matches!(c, Command::MintNcclUniqueId { gang_gpus, .. } if *gang_gpus == vec![gpu(1), gpu(2)])));
         }
         let mut p80 = boot(4, PairwiseTopology::NvSwitchFull, 80, 128);
         for (i, m) in [(0, "minimax-h3"), (1, "minimax-h3"), (2, "qwen4"), (3, "qwen4")] {
             warm(&mut p80, i, m, 60);
         }
-        let mut h3 = job(7, JobPriority::Normal, "minimax-h3", vec![1, 2, 4]);
+        let mut h3 = job(7, Priority::Normal, "minimax-h3", vec![1, 2, 4]);
         (h3.estimated_one_gpu_ms, h3.workload_tokens, h3.cold_load_ms) = (Some(120_000), 60_000, 5_000);
         assert!(p80.apply(Tick(10), Event::SubmitJob(h3)).iter().any(|c| matches!(c, Command::MintNcclUniqueId { gang_gpus, .. } if *gang_gpus == vec![gpu(0), gpu(1), gpu(2), gpu(3)])));
     }
@@ -3394,22 +3418,22 @@ mod tests {
         let mut c = boot(4, PairwiseTopology::NvSwitchFull, 24, 32);
         let _ = c.apply(Tick(5), Event::GpuFault { gpu: gpu(3), reason: "xid".into() });
         for (t, id, w) in [(6, 1, 1), (7, 2, 4)] {
-            let _ = c.apply(Tick(t), Event::SubmitJob(job(id, JobPriority::Normal, "m", vec![w])));
+            let _ = c.apply(Tick(t), Event::SubmitJob(job(id, Priority::Normal, "m", vec![w])));
         }
         assert!(!matches!(c.gpu_state(&gpu(1)), Some(GpuState::DrainingForGang { .. })));
-        assert_eq!(dispatched(&c.apply(Tick(8), Event::SubmitJob(job(3, JobPriority::Background, "s", vec![1])))), vec![JobId(3)]);
+        assert_eq!(dispatched(&c.apply(Tick(8), Event::SubmitJob(job(3, Priority::Batch, "s", vec![1])))), vec![JobId(3)]);
         let mut c2 = boot(2, PairwiseTopology::NvSwitchFull, 80, 32);
         for (t, id, w) in [(5, 1, 1), (6, 2, 2)] {
-            let _ = c2.apply(Tick(t), Event::SubmitJob(job(id, JobPriority::Normal, "m", vec![w])));
+            let _ = c2.apply(Tick(t), Event::SubmitJob(job(id, Priority::Normal, "m", vec![w])));
         }
         assert_eq!(c2.gpu_state(&gpu(1)), Some(&GpuState::DrainingForGang { target_job: JobId(2) }));
-        assert!(c2.apply(Tick(7), Event::SubmitJob(job(3, JobPriority::Normal, "w1", vec![1]))).is_empty());
+        assert!(c2.apply(Tick(7), Event::SubmitJob(job(3, Priority::Normal, "w1", vec![1]))).is_empty());
         assert_eq!(dispatched(&c2.apply(Tick(8), Event::GpuFault { gpu: gpu(0), reason: "lost".into() })), vec![JobId(3)]);
     }
 
     #[test]
     fn lazy_comm_registry_caching_double_reserve_guard_and_init_failed_recovery() {
-        for prio in [JobPriority::Child, JobPriority::Interactive, JobPriority::Normal, JobPriority::Background] {
+        for prio in [Priority::Interactive, Priority::Normal, Priority::Batch] {
             let mut g = boot(4, PairwiseTopology::NvSwitchFull, 80, 128);
             let mut j = job(1, prio, "h3", vec![2]);
             j.preferred_gpus = vec![gpu(0), gpu(1)];
@@ -3418,7 +3442,7 @@ mod tests {
             assert_eq!((g.gpu_state(&gpu(2)), g.gpu_state(&gpu(3))), (Some(&GpuState::Healthy { idle_since: Tick(1) }), Some(&GpuState::Healthy { idle_since: Tick(1) })));
         }
         let mut c = boot(4, PairwiseTopology::NvSwitchFull, 80, 128);
-        let mut g1 = job(1, JobPriority::Normal, "h3", vec![2]);
+        let mut g1 = job(1, Priority::Normal, "h3", vec![2]);
         g1.preferred_gpus = vec![gpu(1), gpu(2)];
         let c1 = c.apply(Tick(10), Event::SubmitJob(g1.clone()));
         assert!(matches!(&c1[0], Command::MintNcclUniqueId { gpu: g, gang_gpus, .. } if *g == gpu(1) && *gang_gpus == vec![gpu(1), gpu(2)]));
@@ -3436,7 +3460,7 @@ mod tests {
         assert!(!reuse.iter().any(|x| matches!(x, Command::MintNcclUniqueId { .. } | Command::InitNcclComm { .. })) && match_dispatch(&reuse, 2) == 2);
         let _ = c.apply(Tick(16), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
 
-        let (mut ga, mut gb) = (job(20, JobPriority::Child, "h3", vec![2]), job(21, JobPriority::Normal, "h3", vec![2]));
+        let (mut ga, mut gb) = (job(20, Priority::Normal, "h3", vec![2]), job(21, Priority::Normal, "h3", vec![2]));
         (ga.preferred_gpus, gb.preferred_gpus) = (vec![gpu(0), gpu(1)], vec![gpu(2), gpu(3)]);
         let ca = c.apply(Tick(20), Event::SubmitJob(ga));
         let (cid_a, cgen_a) = match &ca[0] {
@@ -3456,7 +3480,7 @@ mod tests {
     fn nonzero_rank_worker_exited_isolates_fault_to_affected_gang_only() {
         let mut c = boot(4, PairwiseTopology::NvSwitchFull, 80, 128);
         for (id, gp) in [(1, vec![gpu(0), gpu(1)]), (2, vec![gpu(2), gpu(3)])] {
-            let mut j = job(id, JobPriority::Normal, "h3", vec![2]);
+            let mut j = job(id, Priority::Normal, "h3", vec![2]);
             j.preferred_gpus = gp;
             let cm = c.apply(Tick(10 + id), Event::SubmitJob(j));
             let _ = finish_comm(&mut c, 20 + id * 2, &cm);
@@ -3471,15 +3495,15 @@ mod tests {
     #[test]
     fn plan_failed_isolation_pruning_host_ram_conservation_and_replay_determinism() {
         let mut c = boot(4, PairwiseTopology::NvSwitchFull, 80, 32);
-        let mut g4 = job(1, JobPriority::Normal, "h3", vec![4]);
+        let mut g4 = job(1, Priority::Normal, "h3", vec![4]);
         (g4.per_rank_host_ram_bytes, g4.shared_slab_key, g4.shared_slab_bytes) = (2 * GIB, Some("slab-h3".into()), 16 * GIB);
         let c1 = c.apply(Tick(10), Event::SubmitJob(g4));
         assert_eq!(c.reserved_host_ram_bytes(), 24 * GIB);
         let (_, _, disp) = finish_comm(&mut c, 11, &c1);
         assert_eq!(disp.iter().filter(|x| matches!(x, Command::AttachSharedSlab { slab_id, .. } if slab_id == "slab-h3")).count(), 4);
-        let (mut j3, mut j4) = (job(3, JobPriority::Normal, "good", vec![1]), job(4, JobPriority::Normal, "good", vec![1]));
+        let (mut j3, mut j4) = (job(3, Priority::Normal, "good", vec![1]), job(4, Priority::Normal, "good", vec![1]));
         (j3.shared_slab_key, j3.shared_slab_bytes, j4.shared_slab_key, j4.shared_slab_bytes) = (Some("slab-qwen".into()), 20 * GIB, Some("slab-qwen".into()), 20 * GIB);
-        for (t, j) in [(13, job(2, JobPriority::Normal, "bad", vec![1])), (14, j3), (14, j4)] {
+        for (t, j) in [(13, job(2, Priority::Normal, "bad", vec![1])), (14, j3), (14, j4)] {
             let _ = c.apply(Tick(t), Event::SubmitJob(j));
         }
         assert_eq!(c.apply(Tick(15), Event::PlanFailed { job_id: JobId(2), reason: "bad".into() }), vec![Command::FailJob { job_id: JobId(2), reason: "bad".into() }]);
@@ -3499,9 +3523,9 @@ mod tests {
         let trace = vec![
             (Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 80 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 64 * GIB }),
             (Tick(1), Event::WorkerRegistered { gpu: gpu(0), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }),
-            (Tick(2), Event::SubmitJob(job(1, JobPriority::Normal, "m", vec![1]))),
+            (Tick(2), Event::SubmitJob(job(1, Priority::Normal, "m", vec![1]))),
             (Tick(3), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(1_500), remaining_ms: Some(18_000) }),
-            (Tick(4), Event::SubmitJob(job(2, JobPriority::Interactive, "q", vec![1]))),
+            (Tick(4), Event::SubmitJob(job(2, Priority::Interactive, "q", vec![1]))),
             (Tick(5), Event::JobPaused { job_id: JobId(1), checkpoint_path: Some(PathBuf::from("/spool/p.bin")), next_step: 2, total_steps: 14 }),
             (Tick(6), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() }),
             (Tick(7), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() }),
@@ -3516,7 +3540,7 @@ mod tests {
     #[test]
     fn b3_nccl_invalidation_forces_new_generation_and_two_comm_limit_evicts_lru_with_ack() {
         let mut c = boot(4, PairwiseTopology::NvSwitchFull, 80, 128);
-        let mut g01 = job(1, JobPriority::Normal, "h3", vec![2]);
+        let mut g01 = job(1, Priority::Normal, "h3", vec![2]);
         g01.preferred_gpus = vec![gpu(0), gpu(1)];
         let m1 = c.apply(Tick(10), Event::SubmitJob(g01.clone()));
         let (cid1, gen1, _) = finish_comm(&mut c, 11, &m1);
@@ -3533,13 +3557,13 @@ mod tests {
         assert!(gen2 > gen1 && cid2 > cid1);
         let _ = c.apply(Tick(26), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
 
-        let mut g02 = job(3, JobPriority::Normal, "h3", vec![2]);
+        let mut g02 = job(3, Priority::Normal, "h3", vec![2]);
         g02.preferred_gpus = vec![gpu(0), gpu(2)];
         let m2 = c.apply(Tick(30), Event::SubmitJob(g02));
         let (cid3, gen3, _) = finish_comm(&mut c, 31, &m2);
         let _ = c.apply(Tick(35), Event::JobFinished { job_id: JobId(3), ok: true, detail: String::new() });
 
-        let mut g03 = job(4, JobPriority::Normal, "h3", vec![2]);
+        let mut g03 = job(4, Priority::Normal, "h3", vec![2]);
         g03.preferred_gpus = vec![gpu(0), gpu(3)];
         let evict = c.apply(Tick(40), Event::SubmitJob(g03));
         assert!(!evict.iter().any(|x| matches!(x, Command::MintNcclUniqueId { .. })));
@@ -3555,8 +3579,8 @@ mod tests {
     #[test]
     fn b4_unified_width_feasibility_and_honest_zero_free_telemetry() {
         let mut c = boot(2, PairwiseTopology::NvSwitchFull, 80, 128);
-        let _ = c.apply(Tick(10), Event::SubmitJob(job(1, JobPriority::Normal, "m", vec![1])));
-        let mut forced = job(2, JobPriority::Normal, "h3", vec![2]);
+        let _ = c.apply(Tick(10), Event::SubmitJob(job(1, Priority::Normal, "m", vec![1])));
+        let mut forced = job(2, Priority::Normal, "h3", vec![2]);
         (forced.workload_tokens, forced.explicit_width) = (1_024, true);
         let _ = c.apply(Tick(11), Event::SubmitJob(forced));
         assert_eq!(c.gpu_state(&gpu(1)), Some(&GpuState::DrainingForGang { target_job: JobId(2) }));
@@ -3564,8 +3588,8 @@ mod tests {
         assert!(fin.iter().any(|x| matches!(x, Command::MintNcclUniqueId { gang_gpus, .. } if *gang_gpus == vec![gpu(0), gpu(1)])));
 
         let mut c2 = boot(2, PairwiseTopology::NvSwitchFull, 80, 128);
-        let _ = c2.apply(Tick(10), Event::SubmitJob(job(1, JobPriority::Normal, "m", vec![1])));
-        let mut auto_j = job(2, JobPriority::Normal, "h3", vec![1, 2]);
+        let _ = c2.apply(Tick(10), Event::SubmitJob(job(1, Priority::Normal, "m", vec![1])));
+        let mut auto_j = job(2, Priority::Normal, "h3", vec![1, 2]);
         auto_j.workload_tokens = 1_024;
         let auto_disp = c2.apply(Tick(11), Event::SubmitJob(auto_j));
         assert_eq!(dispatched(&auto_disp), vec![JobId(2)]);
@@ -3573,7 +3597,7 @@ mod tests {
 
         let mut t = boot(1, PairwiseTopology::SingleGpu, 80, 64);
         assert!(!t.gpu_status_overlays()[&gpu(0)].telemetry_reported);
-        let _ = t.apply(Tick(10), Event::SubmitJob(job(1, JobPriority::Normal, "h3", vec![1])));
+        let _ = t.apply(Tick(10), Event::SubmitJob(job(1, Priority::Normal, "h3", vec![1])));
         let _ = t.apply(Tick(11), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(0), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 0, varena_reclaimable_bytes: 0, host_ram_used_bytes: 8 * GIB, ..Default::default() } });
         let _ = t.apply(Tick(12), Event::WarmModelsUpdated { gpu: gpu(0), worker_incarnation: 1, warm_models: vec!["qwen4".into()] });
         let ov = &t.gpu_status_overlays()[&gpu(0)];
@@ -3596,18 +3620,18 @@ mod tests {
     fn p1_8_draining_for_gang_clears_immediately_when_gang_places_on_other_island() {
         let islands = PairwiseTopology::NvLinkIslands { islands: vec![vec![gpu(0), gpu(1)], vec![gpu(2), gpu(3)]] };
         let mut c = boot(4, islands.clone(), 80, 128);
-        let mut j0 = job(1, JobPriority::Normal, "m", vec![1]);
+        let mut j0 = job(1, Priority::Normal, "m", vec![1]);
         j0.preferred_gpus = vec![gpu(0)];
-        let mut j2 = job(2, JobPriority::Normal, "m", vec![1]);
+        let mut j2 = job(2, Priority::Normal, "m", vec![1]);
         j2.preferred_gpus = vec![gpu(2)];
         assert_eq!(dispatched(&c.apply(Tick(5), Event::SubmitJob(j0))), vec![JobId(1)]);
         assert_eq!(dispatched(&c.apply(Tick(6), Event::SubmitJob(j2))), vec![JobId(2)]);
-        assert!(c.apply(Tick(7), Event::SubmitJob(job(3, JobPriority::Normal, "h3", vec![2]))).is_empty());
+        assert!(c.apply(Tick(7), Event::SubmitJob(job(3, Priority::Normal, "h3", vec![2]))).is_empty());
         assert_eq!(c.gpu_state(&gpu(1)), Some(&GpuState::DrainingForGang { target_job: JobId(3) }));
         let fin = c.apply(Tick(10), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
         assert!(fin.iter().any(|x| matches!(x, Command::MintNcclUniqueId { gang_gpus, .. } if *gang_gpus == vec![gpu(2), gpu(3)])));
         assert_eq!(c.gpu_state(&gpu(1)), Some(&GpuState::Healthy { idle_since: Tick(10) }));
-        let d4 = c.apply(Tick(11), Event::SubmitJob(job(4, JobPriority::Normal, "q", vec![1])));
+        let d4 = c.apply(Tick(11), Event::SubmitJob(job(4, Priority::Normal, "q", vec![1])));
         assert!(d4.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(4), gpu: g, .. } if *g == gpu(1))));
         let mint_cmd: Vec<Command> = fin.into_iter().filter(|x| matches!(x, Command::MintNcclUniqueId { .. })).collect();
         let _ = finish_comm(&mut c, 12, &mint_cmd);
@@ -3622,7 +3646,7 @@ mod tests {
         let _ = c.apply(Tick(1), Event::GpuFault { gpu: gpu(0), reason: "nvml_xid_79".into() });
         assert!(c.apply(Tick(2), Event::WorkerRegistered { gpu: gpu(0), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }).is_empty());
         assert!(matches!(c.gpu_state(&gpu(0)), Some(GpuState::Out { reason }) if reason == "nvml_xid_79"));
-        assert!(c.apply(Tick(3), Event::SubmitJob(job(1, JobPriority::Normal, "m", vec![1]))).is_empty());
+        assert!(c.apply(Tick(3), Event::SubmitJob(job(1, Priority::Normal, "m", vec![1]))).is_empty());
         assert_eq!(dispatched(&c.apply(Tick(4), Event::GpuRecovered { gpu: gpu(0) })), vec![JobId(1)]);
         let _ = c.apply(Tick(5), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
         let _ = c.apply(Tick(6), Event::GpuFault { gpu: gpu(0), reason: "nvml_ecc_uncorrectable".into() });
@@ -3641,25 +3665,25 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let mut nagyunn = boot(1, PairwiseTopology::SingleGpu, 32, 22);
         let _ = nagyunn.apply(Tick(2), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(0), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 28 * GIB, varena_reclaimable_bytes: 4 * GIB, host_ram_used_bytes: 16 * GIB, ..Default::default() } });
-        let mut qwen4 = job(10, JobPriority::Interactive, "qwen4-35b-a3b", vec![1]);
+        let mut qwen4 = job(10, Priority::Interactive, "qwen4-35b-a3b", vec![1]);
         qwen4.per_rank_vram_bytes = 24 * GIB;
         qwen4.per_rank_host_ram_bytes = 6 * GIB + 410 * MIB;
         assert_eq!(dispatched(&nagyunn.apply(Tick(3), Event::SubmitJob(qwen4))), vec![JobId(10)]);
 
         let mut pro46 = boot(1, PairwiseTopology::SingleGpu, 6, 24);
-        let mut q8_32b = job(20, JobPriority::Interactive, "qwen-32b-q8", vec![1]);
+        let mut q8_32b = job(20, Priority::Interactive, "qwen-32b-q8", vec![1]);
         q8_32b.per_rank_vram_bytes = 4 * GIB;
         q8_32b.per_rank_host_ram_bytes = 37 * GIB + 512 * MIB;
         let fail_cmds = pro46.apply(Tick(4), Event::SubmitJob(q8_32b));
         assert!(fail_cmds.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(20), reason } if reason.contains("insufficient host RAM"))));
 
         let mut dual = boot(2, PairwiseTopology::PcieOnly, 32, 22);
-        let mut bg = job(30, JobPriority::Normal, "flux2", vec![1]);
+        let mut bg = job(30, Priority::Normal, "flux2", vec![1]);
         bg.preferred_gpus = vec![gpu(1)];
         assert_eq!(dispatched(&dual.apply(Tick(5), Event::SubmitJob(bg))), vec![JobId(30)]);
         let _ = dual.apply(Tick(6), Event::ResidencyReport { gpu: gpu(1), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(1), local_ordinal: 1, worker_incarnation: 1, nvml_free_bytes: 16 * GIB, host_ram_used_bytes: 16 * GIB, ..Default::default() } });
         let _ = dual.apply(Tick(7), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(0), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 28 * GIB, host_ram_used_bytes: 12 * GIB, ..Default::default() } });
-        let mut llm7 = job(31, JobPriority::Normal, "qwen4", vec![1]);
+        let mut llm7 = job(31, Priority::Normal, "qwen4", vec![1]);
         llm7.per_rank_host_ram_bytes = 7 * GIB;
         assert!(dual.apply(Tick(8), Event::SubmitJob(llm7)).is_empty());
         let drop_cmds = dual.apply(Tick(9), Event::ResidencyReport { gpu: gpu(1), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(1), local_ordinal: 1, worker_incarnation: 1, nvml_free_bytes: 28 * GIB, host_ram_used_bytes: 2 * GIB, ..Default::default() } });
@@ -3669,12 +3693,12 @@ mod tests {
     #[test]
     fn cr422_aborting_init_peer_blocks_placement_and_overlapping_comm_mint() {
         let mut c = boot(2, PairwiseTopology::NvSwitchFull, 24, 64);
-        let mut gang = job(1, JobPriority::Normal, "h3", vec![2]);
+        let mut gang = job(1, Priority::Normal, "h3", vec![2]);
         gang.preferred_gpus = vec![gpu(0), gpu(1)];
         let m = c.apply(Tick(10), Event::SubmitJob(gang));
         let (cid, cgen) = match &m[0] { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => (*comm_id, *comm_generation), o => panic!("{o:?}") };
         let _ = c.apply(Tick(11), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], unique_id_b64: "U".into(), worker_incarnation: 1 });
-        assert!(c.apply(Tick(12), Event::SubmitJob(job(2, JobPriority::Normal, "birefnet", vec![1]))).is_empty());
+        assert!(c.apply(Tick(12), Event::SubmitJob(job(2, Priority::Normal, "birefnet", vec![1]))).is_empty());
         let ex0 = c.apply(Tick(13), Event::WorkerExited { gpu: gpu(0), worker_incarnation: 1, reason: "cuda error".into() });
         assert!(ex0.iter().any(|x| matches!(x, Command::AbortNcclComm { gpu: g, comm_id, .. } if *g == gpu(1) && *comm_id == cid)));
         assert!(dispatched(&ex0).is_empty() && c.gpu_state(&gpu(1)) == Some(&GpuState::Healthy { idle_since: Tick(13) }));
@@ -3705,19 +3729,19 @@ mod tests {
         let mut c = boot(2, PairwiseTopology::PcieOnly, 12, 64);
         let _ = c.apply(Tick(5), rep(0, 1760 * MIB, 10_270 * MIB, 2 * GIB, Some("flux3-klein")));
         let _ = c.apply(Tick(5), rep(1, 11_800 * MIB, 0, 0, None));
-        let mut run2 = job(2, JobPriority::Normal, "flux3-klein", vec![1]);
+        let mut run2 = job(2, Priority::Normal, "flux3-klein", vec![1]);
         run2.per_rank_vram_bytes = 10_500 * MIB;
         let d2 = c.apply(Tick(10), Event::SubmitJob(run2));
         assert!(d2.iter().any(|cmd| matches!(cmd, Command::DispatchGangRank { job_id: JobId(2), gpu: g, .. } if *g == gpu(0))));
         let _ = c.apply(Tick(20), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
         let _ = c.apply(Tick(21), rep(1, 1760 * MIB, 10_066 * MIB, 2 * GIB, Some("flux3-klein")));
-        let mut run3 = job(3, JobPriority::Normal, "qwen-image-2.1", vec![1]);
+        let mut run3 = job(3, Priority::Normal, "qwen-image-2.1", vec![1]);
         run3.per_rank_vram_bytes = 10_500 * MIB;
         assert_eq!(dispatched(&c.apply(Tick(22), Event::SubmitJob(run3))), vec![JobId(3)]);
 
         let mut s = boot(1, PairwiseTopology::SingleGpu, 12, 64);
         let _ = s.apply(Tick(5), rep(0, 1760 * MIB, 4000 * MIB, 3 * GIB, Some("flux3-klein")));
-        let mut j5 = job(5, JobPriority::Normal, "qwen-image-2.1", vec![1]);
+        let mut j5 = job(5, Priority::Normal, "qwen-image-2.1", vec![1]);
         j5.per_rank_vram_bytes = 10_500 * MIB;
         j5.needs_vram_bytes = Some(10_500 * MIB);
         assert!(s.short_of_memory().is_empty());
@@ -3732,7 +3756,7 @@ mod tests {
     #[test]
     fn a_job_takes_less_memory_only_when_waiting_brings_no_more() {
         let holds = |c: &mut Core, n: u32, free: u64| c.apply(Tick(2), Event::NvmlFreeUpdated { gpu: gpu(n), worker_incarnation: 1, nvml_free_bytes: Some(free), others_bytes: None, clear_reclaimable: false });
-        let asking = |id: u64| JobSpec { per_rank_vram_bytes: 4 * GIB, ..job(id, JobPriority::Normal, "m", vec![1]) };
+        let asking = |id: u64| JobSpec { per_rank_vram_bytes: 4 * GIB, ..job(id, Priority::Normal, "m", vec![1]) };
         let sent = |cmds: &[Command]| cmds.iter().find_map(|c| match c { Command::DispatchGangRank { gpu, .. } => Some(gpu.clone()), _ => None });
 
         let mut c = boot(1, PairwiseTopology::SingleGpu, 6, 64);
@@ -3770,13 +3794,13 @@ mod tests {
     fn a_job_short_of_memory_beside_a_parked_parent_starts_once_it_is_free() {
         for need in [8 * GIB, 9 * GIB] {
             let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
-            let mut parent = job(1, JobPriority::Normal, "parent", vec![1]);
+            let mut parent = job(1, Priority::Normal, "parent", vec![1]);
             parent.per_rank_vram_bytes = GIB;
             assert_eq!(dispatched(&c.apply(Tick(2), Event::SubmitJob(parent))), vec![JobId(1)]);
             let residency = GpuResidency { gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: 2 * GIB, varena_reclaimable_bytes: 6 * GIB, ..Default::default() };
             c.apply(Tick(3), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency });
             c.apply(Tick(4), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t".into() });
-            let mut other = job(2, JobPriority::Normal, "other", vec![1]);
+            let mut other = job(2, Priority::Normal, "other", vec![1]);
             other.per_rank_vram_bytes = need;
             other.needs_vram_bytes = Some(need);
             assert!(c.apply(Tick(5), Event::SubmitJob(other)).is_empty());
@@ -3791,15 +3815,15 @@ mod tests {
         for cached in [false, true] {
             let mut c = boot(2, PairwiseTopology::PcieOnly, 24, 64);
             if cached {
-                let mint = c.apply(Tick(2), Event::SubmitJob(job(10, JobPriority::Normal, "warm", vec![2])));
+                let mint = c.apply(Tick(2), Event::SubmitJob(job(10, Priority::Normal, "warm", vec![2])));
                 let (_, _, run) = finish_comm(&mut c, 3, &mint);
                 assert_eq!(dispatched(&run), vec![JobId(10)]);
                 c.apply(Tick(5), Event::JobFinished { job_id: JobId(10), ok: true, detail: String::new() });
             }
-            c.apply(Tick(6), Event::SubmitJob(job(1, JobPriority::Normal, "parent", vec![1])));
+            c.apply(Tick(6), Event::SubmitJob(job(1, Priority::Normal, "parent", vec![1])));
             let release = c.apply(Tick(7), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t".into() });
             assert!(matches!(release.as_slice(), [Command::ParentGpuReleaseAck { ok: true, .. }]));
-            let mut gang = job(2, JobPriority::Normal, "video", vec![2]);
+            let mut gang = job(2, Priority::Normal, "video", vec![2]);
             gang.explicit_width = true;
             assert!(c.find_drain_target(&gang).is_none());
             assert!(c.apply(Tick(8), Event::SubmitJob(gang)).is_empty());
@@ -3814,7 +3838,7 @@ mod tests {
     fn parked_rank_requires_exclusive_ownership_and_admits_children_cleanly() {
         let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 64);
         let _ = c.apply(Tick(2), Event::WorkerLlmConcurrency { gpu: gpu(0), worker_incarnation: 1, enabled: true });
-        let mut p = job(1, JobPriority::Interactive, "qwen", vec![1]);
+        let mut p = job(1, Priority::Interactive, "qwen", vec![1]);
         p.concurrency = api::ConcurrencyMode::Multiplexed;
         c.apply(Tick(3), Event::SubmitJob(p.clone()));
         let mut p2 = p;
@@ -3827,7 +3851,7 @@ mod tests {
         let retry = c.apply(Tick(7), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "retry".into() });
         assert!(matches!(retry.as_slice(), [Command::ParentGpuReleaseAck { ok: true, .. }]));
 
-        let mut child = job(3, JobPriority::Child, "child", vec![1]);
+        let mut child = job(3, Priority::Normal, "child", vec![1]);
         child.caller_id = Some(JobId(1));
         assert_eq!(dispatched(&c.apply(Tick(8), Event::SubmitJob(child))), vec![JobId(3)]);
         let _ = c.apply(Tick(9), Event::JobFinished { job_id: JobId(3), ok: true, detail: String::new() });
@@ -3839,7 +3863,7 @@ mod tests {
         let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
         let _ = c.apply(Tick(2), Event::WorkerLlmConcurrency { gpu: gpu(0), worker_incarnation: 1, enabled: true });
         let llm_job = |id: u64| {
-            let mut s = job(id, JobPriority::Interactive, "qwen35-9b", vec![1]);
+            let mut s = job(id, Priority::Interactive, "qwen35-9b", vec![1]);
             s.concurrency = api::ConcurrencyMode::Multiplexed;
             s
         };
@@ -3856,20 +3880,20 @@ mod tests {
     fn unparked_workflow_children_and_hang1_hang2_and_parked_crash_safety() {
         // Unparked children yield to Interactive; parked parent's child jumps ahead of Interactive.
         let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
-        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(job(1, JobPriority::Normal, "bg-img", vec![1])))), vec![JobId(1)]);
+        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(job(1, Priority::Normal, "bg-img", vec![1])))), vec![JobId(1)]);
         for i in 0..10u64 {
-            let prio = if i < 5 { JobPriority::Background } else { JobPriority::Child };
+            let prio = if i < 5 { Priority::Batch } else { Priority::Normal };
             assert!(c.apply(Tick(20 + i), Event::SubmitJob(job(10 + i, prio, "bg-img", vec![1]))).is_empty());
         }
-        assert!(c.apply(Tick(70), Event::SubmitJob(job(100, JobPriority::Interactive, "int", vec![1]))).is_empty());
+        assert!(c.apply(Tick(70), Event::SubmitJob(job(100, Priority::Interactive, "int", vec![1]))).is_empty());
         assert_eq!(dispatched(&c.apply(Tick(80), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() })), vec![JobId(100)]);
 
         // Hang 1: oversized grandchild of parked parent fails cleanly.
         let mut h1 = boot(1, PairwiseTopology::SingleGpu, 24, 64);
-        let _ = h1.apply(Tick(1), Event::SubmitJob(job(1, JobPriority::Normal, "parent", vec![1])));
+        let _ = h1.apply(Tick(1), Event::SubmitJob(job(1, Priority::Normal, "parent", vec![1])));
         let _ = h1.apply(Tick(2), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: 6 * GIB, varena_pinned_bytes: 6 * GIB, varena_reclaimable_bytes: 12 * GIB, ..Default::default() } });
         let _ = h1.apply(Tick(3), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t-h1".into() });
-        let mut gc = job(2, JobPriority::Normal, "big-gc", vec![1]);
+        let mut gc = job(2, Priority::Normal, "big-gc", vec![1]);
         gc.caller_id = Some(JobId(1));
         gc.per_rank_vram_bytes = 10 * GIB;
         gc.needs_vram_bytes = Some(10 * GIB);
@@ -3877,9 +3901,9 @@ mod tests {
 
         // Hang 2: two parked parents holding 28/32 GiB host RAM break mutual deadlock cleanly.
         let mut h2 = boot(2, PairwiseTopology::PcieOnly, 24, 32);
-        let mut p1 = job(1, JobPriority::Normal, "p1", vec![1]);
+        let mut p1 = job(1, Priority::Normal, "p1", vec![1]);
         p1.preferred_gpus = vec![gpu(0)];
-        let mut p2 = job(2, JobPriority::Normal, "p2", vec![1]);
+        let mut p2 = job(2, Priority::Normal, "p2", vec![1]);
         p2.preferred_gpus = vec![gpu(1)];
         let _ = h2.apply(Tick(1), Event::SubmitJob(p1));
         let _ = h2.apply(Tick(2), Event::SubmitJob(p2));
@@ -3888,10 +3912,10 @@ mod tests {
         }
         let _ = h2.apply(Tick(4), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t1".into() });
         let _ = h2.apply(Tick(5), Event::ParentGpuReleased { job_id: JobId(2), grant_token: "t2".into() });
-        let mut c1 = job(10, JobPriority::Normal, "c1", vec![1]);
+        let mut c1 = job(10, Priority::Normal, "c1", vec![1]);
         (c1.caller_id, c1.per_rank_host_ram_bytes) = (Some(JobId(1)), 8 * GIB);
         assert!(h2.apply(Tick(6), Event::SubmitJob(c1)).is_empty());
-        let mut c2 = job(20, JobPriority::Normal, "c2", vec![1]);
+        let mut c2 = job(20, Priority::Normal, "c2", vec![1]);
         (c2.caller_id, c2.per_rank_host_ram_bytes) = (Some(JobId(2)), 8 * GIB);
         assert!(h2.apply(Tick(7), Event::SubmitJob(c2)).iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(20), reason } if reason.contains("insufficient host RAM"))));
         let _ = h2.apply(Tick(8), Event::ParentGpuReacquireRequested { job_id: JobId(2), grant_token: "t2".into() });
@@ -3899,12 +3923,12 @@ mod tests {
 
         // Worker crash while parent parked holds GPU until standalone child drains.
         let mut cr = boot(1, PairwiseTopology::SingleGpu, 24, 64);
-        let _ = cr.apply(Tick(1), Event::SubmitJob(job(1, JobPriority::Normal, "parent", vec![1])));
+        let _ = cr.apply(Tick(1), Event::SubmitJob(job(1, Priority::Normal, "parent", vec![1])));
         let _ = cr.apply(Tick(2), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "tok-crash".into() });
-        let mut ch = job(2, JobPriority::Normal, "child", vec![1]);
+        let mut ch = job(2, Priority::Normal, "child", vec![1]);
         ch.caller_id = Some(JobId(1));
         assert_eq!(dispatched(&cr.apply(Tick(3), Event::SubmitJob(ch))), vec![JobId(2)]);
-        assert!(cr.apply(Tick(4), Event::SubmitJob(job(3, JobPriority::Normal, "next", vec![1]))).is_empty());
+        assert!(cr.apply(Tick(4), Event::SubmitJob(job(3, Priority::Normal, "next", vec![1]))).is_empty());
         let crash = cr.apply(Tick(5), Event::WorkerExited { gpu: gpu(0), worker_incarnation: 1, reason: "sigsegv".into() });
         assert!(crash.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(1), .. })));
         assert!(crash.iter().any(|x| matches!(x, Command::CancelWorkerJob { job_id: JobId(2), .. })));
@@ -3917,7 +3941,7 @@ mod tests {
     #[test]
     fn non_yieldable_job_spec_never_receives_yield_or_reports_yield_eta() {
         let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 128);
-        let mut reg = job(1, JobPriority::Normal, "qwen-image-2", vec![1]);
+        let mut reg = job(1, Priority::Normal, "qwen-image-2", vec![1]);
         reg.yieldable = false;
         reg.total_steps = Some(20);
         assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(reg))), vec![JobId(1)]);
@@ -3932,7 +3956,7 @@ mod tests {
             },
         );
         assert_eq!(c.gpu_status_overlays()[&gpu(0)].tier2_yield_eta_ms, None);
-        let cmds = c.apply(Tick(20), Event::SubmitJob(job(2, JobPriority::Interactive, "qwen4", vec![1])));
+        let cmds = c.apply(Tick(20), Event::SubmitJob(job(2, Priority::Interactive, "qwen4", vec![1])));
         assert!(cmds.is_empty(), "non-yieldable job must never receive YieldWorkerJob: {cmds:?}");
         assert!(!c.is_job_yielding(JobId(1)));
     }

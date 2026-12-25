@@ -29,7 +29,7 @@ pub(crate) struct Call {
     pub project_scope: Option<String>,
     pub gpus: u32,
     pub lane: String,
-    pub priority: api::machine::RequestPriority,
+    pub priority: api::machine::Priority,
     pub inputs: Vec<crate::journal::InputFile>,
     /// GPUs its plan runs on: 0 deviceless.
     pub degree: u32,
@@ -1052,13 +1052,8 @@ impl Service {
             }
         }
         source_ready.sort_by(|(sa, a), (sb, b)| {
-            let prio = |r: &Execution| match r.invocation.priority {
-                api::machine::RequestPriority::Interactive => 0u8,
-                api::machine::RequestPriority::Background => 1u8,
-                api::machine::RequestPriority::Speculative => 2u8,
-            };
-            prio(a)
-                .cmp(&prio(b))
+            (b.invocation.priority)
+                .cmp(&a.invocation.priority)
                 .then_with(|| a.accepted_at_ms.cmp(&b.accepted_at_ms))
                 .then_with(|| {
                     a.id.parse::<u64>()
@@ -1068,6 +1063,7 @@ impl Service {
                 .then_with(|| sa.cmp(sb))
         });
 
+        let on_gpus = if source_ready.is_empty() { vec![] } else { self.on_gpus(&pool) };
         let (mut place, held) = (0, self.held.get().is_some_and(|held| held()));
         let mut next_gpu: Option<(RunKey, Execution, Plan)> = None;
         let mut next_gpu_seen = false;
@@ -1123,22 +1119,24 @@ impl Service {
                         0 => holders.len() >= self.parallelism,
                         _ => holders.len() > self.parallelism,
                     };
+                    let mut others: Vec<(&Option<String>, &Execution)> = vec![];
                     let why = if held {
                         "waiting for this machine to finish updating".to_owned()
                     } else if invocation.degree > 0 && gpu_fenced {
                         "waiting for an earlier process to let go of the GPUs".to_owned()
                     } else if cpu_full {
-                        self.cpu_wait(&scope, &record, &holders)
+                        others.extend(holders.iter().map(|(scope, holder)| (scope, holder)));
+                        self.cpu_wait(&scope, &record, &others)
                     } else if invocation.degree > 0 {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
-                        sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned())
+                        sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| {
+                            others.extend(on_gpus.iter().map(|(scope, holder, _)| (scope, holder)));
+                            self.gpu_wait(&scope, &record, &on_gpus)
+                        })
                     } else {
                         "waiting for its turn".to_owned()
                     };
-                    let private = cpu_full
-                        && holders.iter().any(|(hscope, holder)| {
-                            hscope != &scope || holder.invocation.local_private.is_some()
-                        });
+                    let private = others.iter().any(|(hscope, holder)| *hscope != &scope || holder.invocation.local_private.is_some());
                     self.waits_for(&key, &record, &why, private, &mut waiting);
                     if let Err(error) = self.engine.in_line(&record.id, place, why) {
                         tracing::warn!("run {}: its place was not shown: {error}", record.id);
@@ -1171,13 +1169,43 @@ impl Service {
         );
         failed.map_or(Ok(()), Err)
     }
-    /// What deviceless run `record` waits for while this machine's CPU slots are full: the runs holding them as its readers hear them
-    /// (`others`, cl-1223), by their callers' ids, which each caller names as people know them (`waiting for LAB2-12 to finish with
-    /// this machine's CPU`), and another project's only as that.
-    fn cpu_wait(&self, record_scope: &Option<String>, record: &Execution, holders: &[(Option<String>, Execution)]) -> String {
+    /// The runs holding this machine's GPUs, each as what was asked (a call's root), with whether it pauses for a more urgent one.
+    fn on_gpus(&self, pool: &Pool) -> Vec<(Option<String>, Execution, bool)> {
+        let asked = |key: &RunKey| {
+            crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
+                let run = self.engine.get(&key.id)?;
+                if run.invocation.root.is_empty() { Ok(run) } else { self.engine.get(&run.invocation.root) }
+            })
+        };
+        pool.gpu_holders().into_iter().filter_map(|(key, pauses)| Some((key.scope.clone(), asked(&key).ok()?, pauses))).collect()
+    }
+    /// What GPU run `record` waits for: those holding the GPUs that pause for it, else those that end first.
+    pub(crate) fn gpu_wait(&self, scope: &Option<String>, record: &Execution, held: &[(Option<String>, Execution, bool)]) -> String {
+        let said = |pausing: bool| {
+            let those: Vec<_> = (held.iter())
+                .filter(|(_, holder, pauses)| (*pauses && record.invocation.priority > holder.invocation.priority) == pausing)
+                .map(|(scope, holder, _)| (scope, holder))
+                .collect();
+            self.others_said(scope, record, &those)
+        };
+        match said(true) {
+            Some(pausing) => format!("waiting for {pausing} to pause"),
+            None => said(false).map_or_else(|| "waiting for a free GPU".to_owned(), |busy| format!("waiting for {busy} to finish")),
+        }
+    }
+    /// What deviceless run `record` waits for while this machine's CPU slots are full: the runs holding them.
+    fn cpu_wait(&self, scope: &Option<String>, record: &Execution, holders: &[(&Option<String>, &Execution)]) -> String {
+        match self.others_said(scope, record, holders) {
+            None => "waiting for this machine's CPU to free up".to_owned(),
+            Some(holders) => format!("waiting for {holders} to finish with this machine's CPU"),
+        }
+    }
+    /// `holders` as the readers of `record` hear them (`others`, cl-1223): by their callers' ids, which each caller names as people know
+    /// them (`waiting for LAB2-12 to finish`), and another project's only as that.
+    fn others_said(&self, record_scope: &Option<String>, record: &Execution, holders: &[(&Option<String>, &Execution)]) -> Option<String> {
         let ids: Vec<(String, &Option<String>, &Execution)> = holders
             .iter()
-            .map(|(scope, holder)| {
+            .map(|&(scope, holder)| {
                 let caller = if scope == record_scope {
                     crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.caller_id(&holder.id))
                 } else {
@@ -1197,10 +1225,7 @@ impl Service {
                     }
                 })
         };
-        match Others::of(ids.iter().map(|(id, _, _)| id), reads).said("or") {
-            None => "waiting for this machine's CPU to free up".to_owned(),
-            Some(holders) => format!("waiting for {holders} to finish with this machine's CPU"),
-        }
+        Others::of(ids.iter().map(|(id, _, _)| id), reads).said("or")
     }
     /// Run `record` left waiting `why` this pass: this machine's log says so when what it waits for changes. A project's run, or a
     /// wait that names one (`private`), it doesn't say: no log of the machine's names a project's run (cl-1130).

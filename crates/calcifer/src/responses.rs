@@ -382,7 +382,7 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, Path(project): Path<Stri
         // then submit the routed run under the same key.
         let (submitted, tail) = loop {
             let mut tail = api.calcifer.subscribe();
-            let submitted = crate::runs::request_with_priority(&api, &key, ask.clone(), ::api::machine::RequestPriority::Interactive).await.map_err(Refusal)?;
+            let submitted = crate::runs::request(&api, &key, ask.clone()).await.map_err(Refusal)?;
             if !submitted.preparing {
                 break (submitted, tail);
             }
@@ -662,7 +662,7 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, mut system: Strin
         }
         None => vec![],
     };
-    Ok(RunRequest { target: target.to_owned(), input: Some(input), terms, project: Some(project.to_owned()), hub, plain: true, ..Default::default() })
+    Ok(RunRequest { target: target.to_owned(), input: Some(input), terms, project: Some(project.to_owned()), hub, plain: true, priority: ::api::machine::Priority::Interactive, ..Default::default() })
 }
 
 /// One output item as it is answered: its key (`text`, `texts/2`), its id and the words said of it. `thinking`: it's the `reasoning` item

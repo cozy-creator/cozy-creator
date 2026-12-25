@@ -6859,7 +6859,7 @@ fn run_prepared_plugin_invoke(
             if let Some(ref mut g) = nccl_guard {
                 g.succeeded = true;
                 // On `Paused` (`Resize(W -> 0)` preemption), keep the NCCL communicator intact
-                // but release cached Ulysses workspaces so maximum VRAM is freed for `High`
+                // but release cached Ulysses workspaces so maximum VRAM is freed for `Interactive`
                 // interactive jobs.
                 g.keep_workspaces = false;
             }

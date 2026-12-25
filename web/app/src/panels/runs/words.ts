@@ -254,11 +254,15 @@ export function stageParts(progress: Progress, model?: string): { words: string;
 }
 
 /** Why a run waits, as Calcifer says it (`waiting for 2 GPUs, held by run PRO6-60, about 2 min`: cl-1187), less the machine state its
- *  reason repeats (`queued: `), each run `boxOf` knows by its bare number named by its box (`<hero>`). The one wording for the drawer, the
- *  run list, the canvas face and the machine tabs (cl-1197); none while it waits for nothing. */
-export function waitReason(waiting: string | null | undefined, boxOf?: (run: number) => string | undefined): string {
+ *  reason repeats (`queued: `), each run of its project `boxOf` knows named by its box (`<hero>`): `run 12`, or `PRO6-12` where `name` is
+ *  the waiting run's own (`PRO6-61`). The one wording for the drawer, the run list, the canvas face and the machine tabs (cl-1197); none
+ *  while it waits for nothing. */
+export function waitReason(waiting: string | null | undefined, boxOf?: (run: number) => string | undefined, name?: string): string {
   const said = waiting?.replace(/^(queued|preparing|running): /, "") ?? ""
-  return boxOf ? said.replace(/\brun (\d+)/g, (whole, number: string) => { const box = boxOf(Number(number)); return box ? `<${box}>` : whole }) : said
+  if (!boxOf) return said
+  const key = name?.match(/^[A-Z0-9]+-(?=\d+$)/)?.[0]
+  const runs = new RegExp(`\\b(?:${key ? `(?:run )?${key}|` : ""}run )(\\d+)\\b`, "g")
+  return said.replace(runs, (whole, number: string) => { const box = boxOf(Number(number)); return box ? `<${box}>` : whole })
 }
 
 /** `waitReason` as a line. */

@@ -90,6 +90,8 @@ export interface Seen {
   /** The boxes ahead of it in its project's line. */
   ahead?: string[]
   canceling: boolean
+  /** Someone waits for its answer (a chat's): it says what it waits for, whole, not its place in line. */
+  whole?: boolean
   boxOf: (run: number) => string | undefined
   /** Which face this is, when it isn't its box's own (a take's run, in Focus): each is steadied by itself. */
   slot?: string
@@ -179,7 +181,7 @@ function faceNow(seen: Seen): Face {
     if (view.ui.queued) return face("queued", "Queued,", "Choosing a machine", `${ordinal((ahead?.length ?? 0) + 1)} in line`)
     return face("queued", "Queued", "Choosing a machine")
   }
-  const waiting = waitReason(run.waiting, seen.boxOf)
+  const waiting = waitReason(run.waiting, seen.boxOf, run.name)
   if (!run.machine) {
     const renting = waiting?.match(/^renting (.+)$/)
     return renting ? face("renting", "Placing the order", `Renting ${renting[1]}`) : run.queue_position != null ? face("queued", "Queued,", where, `${ordinal(run.queue_position)} in line`) : face("queued", "Queued")
@@ -187,6 +189,7 @@ function faceNow(seen: Seen): Face {
   if (machine?.state === "booting") return face("renting", machine.boot ? sentence(machine.boot) : "Starting up")
   if (waiting?.startsWith("uploading ")) return face("uploading", `Uploading ${waiting.slice("uploading ".length)}`)
   if (on) return waitingOn(on.kind, run.machine, on.id)
+  if (seen.whole && waiting && !run.progress?.waiting_on?.length) return face("queued", sentence(waiting))
   if (run.queue_position != null) return face("queued", "Queued,", where, `${ordinal(run.queue_position)} in line`)
   if (run.status === "completed") {
     const arriving = run.arriving
@@ -226,7 +229,7 @@ function prepared(state: string, row?: Ahead): Face {
 
 /** A render on its way, two plain lines (Paul, 11-12): its machine and time, then what it's doing with how far and how fast; Cancel
  *  beside them. On the canvas at its box's text size; in Focus, between its name and its picture, the same two lines. */
-export function RunFace({ view, name, number, above = false }: { view: NodeRecord; name: string; number?: number; full?: boolean; above?: boolean }) {
+export function RunFace({ view, name, number, whole = false, above = false }: { view: NodeRecord; name: string; number?: number; whole?: boolean; above?: boolean }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
@@ -250,7 +253,7 @@ export function RunFace({ view, name, number, above = false }: { view: NodeRecor
   // Its clock ticks while it has an estimate or live elapsed time across any active phase.
   const now = useNow(run !== undefined && (leftOf(run) !== undefined || !settled(run) || run.status === "completed"))
   const slot = later ? `${name}\0${number}` : name
-  const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: isRenderCanceling(view), boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
+  const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: isRenderCanceling(view), whole, boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
   // A phase held back is drawn once it has lasted, though nothing else changes by then.
   const settles = faceSettles(slot, store.projectId)
   const [, wake] = useState(0)

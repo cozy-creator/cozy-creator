@@ -750,10 +750,10 @@ pub fn eval_m07() -> MutationCaseResult {
             let baseline_obs = sample_j6b_baseline();
             let baseline = validate_j6b_preemption(&baseline_obs);
 
-            // Mutation M07a: interactive priority downgraded to background.
+            // Mutation M07a: interactive priority lowered to normal.
             let mut disabled_prio = baseline_obs.clone();
             for req in &mut disabled_prio.interactive_requests {
-                req.effective_priority = "background".into();
+                req.effective_priority = "normal".into();
             }
             let mut_a = validate_j6b_preemption(&disabled_prio);
 

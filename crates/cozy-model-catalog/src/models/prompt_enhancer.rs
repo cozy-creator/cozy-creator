@@ -76,7 +76,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[entrypoint_spec::<EnhanceInput>(OutputK
     .with_module("prompt_enhancer")
     .with_memoize(false, &[])
     .with_accelerator(false)
-    .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
     .with_ephemeral_outputs(true)
     .with_ephemeral(true)
     .with_no_enhance(true)

@@ -23,7 +23,7 @@ use ::api::{
     },
     error::{Error, Kind},
     interface::{Callable, Interface, Type},
-    machine::RequestPriority,
+    machine::Priority,
 };
 use futures_util::{
     FutureExt as _,
@@ -188,7 +188,8 @@ pub(crate) struct EnhanceRequest<'a> {
     pub agreed: Option<Agreed>,
     /// The GPU count of the one rental the enhancement and the target run share (`cl-1496`).
     pub gpus: Option<u32>,
-    pub speculative: bool,
+    /// `Interactive`: someone asked for this rewrite and waits. `Normal`: part of a render. `Batch`: prepared while they type.
+    pub priority: Priority,
     pub force: bool,
     pub hard_fail: bool,
     pub cancel: Option<watch::Receiver<bool>>,
@@ -486,12 +487,8 @@ impl EnhancerService {
             .cache_key(req.model_target, &req.mode, &cache_sig);
 
         let fallback_label = official_label.unwrap_or_else(|| req.mode.label().to_owned());
-        let priority = if req.speculative {
-            RequestPriority::Speculative
-        } else {
-            RequestPriority::Interactive
-        };
-        let allow_rent = !req.speculative;
+        let priority = req.priority;
+        let allow_rent = priority > Priority::Batch;
 
         let target_model = format!(
             "{}/{}",

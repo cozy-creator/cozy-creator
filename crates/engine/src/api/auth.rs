@@ -123,6 +123,10 @@ impl Keys {
                 .and_then(|owner| owner())
                 .is_some_and(|k| &k.actor_bytes() == key)
     }
+    /// Whether `key` is the machine owner's, or a computer's they joined with `--tier vault`: theirs too.
+    pub(crate) fn trusts(&self, key: &[u8; 32]) -> bool {
+        self.owns(key) || self.tier_for_actor(key) == Some(PeerTier::VaultPeer)
+    }
     /// Trust tier for `public_key` (unpadded base64url `ML-DSA-65` key), reloading home key files
     /// when `peers.json` or `owner.pem` changed.
     pub(crate) fn tier_for(&self, public_key: &str) -> Option<PeerTier> {

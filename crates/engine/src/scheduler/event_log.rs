@@ -414,11 +414,11 @@ fn replay_with_snapshot(boot_id: u64, base_snap: Option<&CoreSnapshot>, boot_rec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::types::{GpuDeviceInfo, GpuState, JobPriority, JobSpec};
+    use crate::scheduler::types::{GpuDeviceInfo, GpuState, JobSpec, Priority};
 
     fn gpu(i: u32) -> PhysicalGpuId { PhysicalGpuId::new(format!("GPU-wal-{i}")) }
     fn boot_ev(n: u32) -> Event { Event::BootTopology { gpus: (0..n).map(|i| GpuDeviceInfo { gpu: gpu(i), ordinal: i, total_vram_bytes: 24 << 30 }).collect(), topology: if n > 1 { PairwiseTopology::NvSwitchFull } else { PairwiseTopology::SingleGpu }, host_budget_limit_bytes: 64 << 30 } }
-    fn job_spec(id: u64) -> JobSpec { JobSpec { id: JobId(id), priority: JobPriority::Normal, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, ..JobSpec::default() } }
+    fn job_spec(id: u64) -> JobSpec { JobSpec { id: JobId(id), priority: Priority::Normal, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, ..JobSpec::default() } }
     fn reg_ev(i: u32) -> Event { Event::WorkerRegistered { gpu: gpu(i), worker_incarnation: 1, step_yield: true, nccl_version: 22300 } }
 
     #[test]
@@ -585,7 +585,7 @@ mod tests {
         let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 2).unwrap());
         let sentinels = ["PRIVATE_QUEUED_CANCEL_101", "PRIVATE_CUDA_XID_202", "PRIVATE_STDERR_303", "PRIVATE_RUNNING_CANCEL_404"];
         let start_gang = |log: &mut SchedulerEventLog, core: &mut Core, id: u64, t: u64| -> (u64, u64) {
-            let spec = JobSpec { id: JobId(id), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, ..JobSpec::default() };
+            let spec = JobSpec { id: JobId(id), priority: Priority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, ..JobSpec::default() };
             let mint = log.apply_and_record(core, Tick(t), Event::SubmitJob(spec)).unwrap();
             let (cid, cgen) = mint.iter().find_map(|c| match c { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => Some((*comm_id, *comm_generation)), _ => None }).expect("mint");
             let gpus = vec![gpu(0), gpu(1)];
@@ -663,7 +663,7 @@ mod tests {
         let db = dir.path().join(SCHEDULER_WAL_FILE);
         let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 3).unwrap());
         let h3 = JobSpec {
-            id: JobId(2), priority: JobPriority::Normal, model_key: "minimax-h3".into(),
+            id: JobId(2), priority: Priority::Normal, model_key: "minimax-h3".into(),
             allowed_widths: vec![1, 2], is_gang_capable: true, total_steps: Some(20),
             per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, shared_slab_bytes: 2 << 30,
             ..JobSpec::default()
@@ -686,7 +686,7 @@ mod tests {
         log.apply_and_record(&mut core, Tick(16), Event::JobProgress { job_id: JobId(2), gpu: gpu(0), phase: executor_api::StagePhase::Denoise, step_ms: Some(1_200), remaining_ms: Some(20_400) }).unwrap();
         // Interactive job arrives -> H3 shrinks [0, 1] -> [0].
         let mut inter = job_spec(3);
-        inter.priority = JobPriority::Interactive;
+        inter.priority = Priority::Interactive;
         let shrink = log.apply_and_record(&mut core, Tick(20), Event::SubmitJob(inter)).unwrap();
         assert!(shrink.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id: JobId(2), .. })));
         let p2 = log.apply_and_record(&mut core, Tick(22), Event::JobPaused { job_id: JobId(2), checkpoint_path: Some(std::path::PathBuf::from("/spool/h3-4.bin")), next_step: 4, total_steps: 20 }).unwrap();

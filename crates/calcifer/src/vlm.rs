@@ -99,9 +99,8 @@ pub(crate) struct ChatRequest {
     pub(crate) presence_penalty: Option<f32>,
     pub(crate) thinking: bool,
     pub(crate) stop: Vec<String>,
-    /// Scheduling priority (`Interactive` for foreground user-blocked calls; `Speculative` for
-    /// background typing preparation strictly below active renders).
-    pub(crate) priority: ::api::machine::RequestPriority,
+    /// `Interactive` where someone waits for the answer, `Normal` for a part of a render, `Batch` for what is prepared while they type.
+    pub(crate) priority: ::api::machine::Priority,
     /// Whether this call is allowed to rent a new GPU (`On::New`). Always `false` for speculative
     /// background drafting (`cl-1426`).
     pub(crate) allow_rent: bool,
@@ -302,12 +301,12 @@ pub(crate) struct ChatExecution {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) executed_machine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) effective_priority: Option<::api::machine::RequestPriority>,
+    pub(crate) effective_priority: Option<::api::machine::Priority>,
 }
 
 #[derive(Default)]
 struct RunningAttempts {
-    priorities: std::collections::HashMap<(String, String), ::api::machine::RequestPriority>,
+    priorities: std::collections::HashMap<(String, String), ::api::machine::Priority>,
 }
 
 impl RunningAttempts {
@@ -815,7 +814,7 @@ pub(crate) async fn run_json_call(
     gpus: Option<u32>,
     target: &str,
     input: Map<String, Value>,
-    priority: ::api::machine::RequestPriority,
+    priority: ::api::machine::Priority,
     allow_rent: bool,
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<JsonCallOutcome, Error> {
@@ -923,7 +922,7 @@ async fn submit_internal_run(
     terms: Vec<String>,
     loras: Vec<String>,
     plain: bool,
-    priority: ::api::machine::RequestPriority,
+    priority: ::api::machine::Priority,
     allow_rent: bool,
     mut cancel: Option<watch::Receiver<bool>>,
 ) -> Result<Asked, Error> {
@@ -935,7 +934,7 @@ async fn submit_internal_run(
             .cloned()
             .collect()
     };
-    if priority.is_speculative() {
+    if priority == ::api::machine::Priority::Batch {
         // Owner decision (2026-12-18, cl-1426): speculative draft preparation must NEVER rent a
         // new GPU and must NEVER evict or delay an active render on a busy machine. Restrict
         // placement to already-ready, currently idle machines (running == 0).
@@ -986,6 +985,8 @@ async fn submit_internal_run(
         gpus: gpus.filter(|_| allow_rent),
         no_enhance: true,
         plain,
+        // An engine before cl-1607 refuses every run of a batch with a priority it doesn't know. `Batch` went to an idle machine (above).
+        priority: priority.max(::api::machine::Priority::Normal),
         ..Default::default()
     };
 
@@ -1012,19 +1013,10 @@ async fn submit_internal_run(
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("vlm-{}", hex::encode(nonce));
-        // Owner decision (2026-12-17, xs-262; 2026-12-18, cl-1426): live user-blocked VLM requests
-        // run at `RequestPriority::Interactive`; speculative drafting prep is gated above to idle
-        // ready machines (no rentals, no busy GPUs) and sent on the wire as `Background` so
-        // pre-#4909 remote GPU engines accept the batch JSON without serde unknown-variant errors.
-        let wire_priority = if priority.is_speculative() {
-            ::api::machine::RequestPriority::Background
-        } else {
-            priority
-        };
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
         let (owner, ask) = (api.clone(), ask.clone());
         let submitting = async move {
-            let submitted = crate::runs::request_vlm(&owner, &key, ask, wire_priority).await?;
+            let submitted = crate::runs::request(&owner, &key, ask).await?;
             let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
             Ok::<_, Error>((submitted, guard))
         };
@@ -1085,14 +1077,14 @@ mod tests {
 
     #[test]
     fn observed_route_uses_only_completed_machine_and_matching_running_attempt() {
-        use ::api::machine::{Outcome, Queued, RequestPriority};
+        use ::api::machine::{Outcome, Priority, Queued};
 
         let mut attempts = RunningAttempts::default();
         let id = RunId::mint([42; 12]);
         let mut root = Queued {
             own: true,
             run: id.to_string(),
-            priority: RequestPriority::Interactive,
+            priority: Priority::Interactive,
             ..Default::default()
         };
         let success = Outcome { status: "succeeded".into(), ..Default::default() };
@@ -1119,10 +1111,10 @@ mod tests {
         );
         root.run = format!("{id}~2");
         assert_eq!(attempts.settled(Some("pod"), &root.run, Some(&success)).effective_priority, None);
-        root.priority = RequestPriority::Background;
+        root.priority = Priority::Normal;
         attempts.observe(&id, "pod", &[root.clone()]);
         let retry = attempts.settled(Some("pod"), &root.run, Some(&success));
-        assert_eq!(retry.effective_priority, Some(RequestPriority::Background));
+        assert_eq!(retry.effective_priority, Some(Priority::Normal));
 
         let memo = Outcome { memoized: true, ..success.clone() };
         for outcome in [Some(&memo), None] {
@@ -1553,7 +1545,7 @@ mod tests {
             presence_penalty: None,
             thinking: false,
             stop: Vec::new(),
-            priority: ::api::machine::RequestPriority::Interactive,
+            priority: ::api::machine::Priority::Interactive,
             allow_rent: true,
             cancel: None,
         };

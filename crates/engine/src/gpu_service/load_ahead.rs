@@ -1,11 +1,11 @@
 //! Predicted-request pre-staging and speculative background GPU preloading (`cl-1123`, `cl-1318`).
 //!
-//! Submits speculative GPU loads as `JobPriority::Background` into `Engine::NodeScheduler` so
+//! Submits speculative GPU loads as `Priority::Batch` into `Engine::NodeScheduler` so
 //! `Core` enforces fairness, VRAM/host-RAM limits, and immediate preemption on foreground demand.
 
 use super::*;
 use crate::scheduler::shell::{JobAction, JobMeta};
-use crate::scheduler::types::{JobPriority, JobSpec};
+use crate::scheduler::types::{JobSpec, Priority};
 use std::collections::BTreeSet;
 use std::sync::mpsc;
 
@@ -427,7 +427,7 @@ impl Pool {
         false
     }
 
-    /// Submit one speculative background GPU load (`JobPriority::Background`) to `NodeScheduler`.
+    /// Submit one speculative background GPU load (`Priority::Batch`) to `NodeScheduler`.
     fn try_load(self: &Arc<Self>, engine: &Arc<Engine>, item: &Arc<Item>) -> Result<(), (String, bool)> {
         let plan = &item.predicted.plan;
         let absent = merged(plan.slots.iter().filter(|slot| !slot.on_demand))
@@ -448,7 +448,7 @@ impl Pool {
         let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native);
         let spec = JobSpec {
             id: job_id,
-            priority: JobPriority::Background,
+            priority: Priority::Batch,
             model_key: plan.construction.clone(),
             allowed_widths: vec![1],
             is_gang_capable: false,
