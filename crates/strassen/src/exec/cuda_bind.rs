@@ -135,7 +135,6 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::l2_normalize_rows" => (OpTag::L2NormalizeRows, F32),
         "cuda_backend::bmm_nt" => (OpTag::BmmNT, F32),
         "cuda_backend::scale_softmax_rows" => (OpTag::ScaleSoftmaxRows, F32),
-        "cuda_backend::aim_gate_fuse" => (OpTag::AimGateFuse, F32),
         "cuda_backend::conv1d_f32" => (OpTag::Conv1d, F32),
         "cuda_backend::conv_transpose1d_f32" => (OpTag::ConvTranspose1d, F32),
         "cuda_backend::snake1d_f32" => (OpTag::Snake1d, F32),
@@ -2034,23 +2033,6 @@ fn check_operands(
                 .as_ref()
                 .map_or(Ok(()), |s| check_weight(s, DType::F32, heads))
         }
-        OpKind::AimGateFuse { .. } => {
-            arity(ins, outs, 4, 1)?;
-            let [b, hw, c] = dims::<3>(ins[0], "AIM attention")?;
-            let [cb, cc, ch, cw] = nchw(ins[1], "AIM conv")?;
-            ensure(
-                (cb, cc) == (b, c)
-                    && ch.checked_mul(cw) == Some(hw)
-                    && ins.iter().all(|d| d.dtype == DType::F32)
-                    && ins[2].numel().ok() == b.checked_mul(c)
-                    && ins[3].numel().ok() == b.checked_mul(hw),
-                || {
-                    let shapes: Vec<_> = ins.iter().map(|d| (&d.shape, d.dtype)).collect();
-                    format!("AIM operands {shapes:?} are not F32 [B,HW,C], [B,C,H,W], B*C, B*HW")
-                },
-            )?;
-            same(ins[0], outs[0], "AIM output")
-        }
         OpKind::Conv1d {
             in_channels,
             out_channels,
@@ -3074,7 +3056,7 @@ mod tests {
     }
 
     /// #5306: each graph records and, admitted unchecked, would make a vision kernel read or
-    /// write outside its tensors. DAT2 and BiRefNet test that their real graphs still bind.
+    /// write outside its tensors. The real BiRefNet graph must still bind.
     #[test]
     fn bind_refuses_vision_operands_the_kernels_would_overrun() {
         let mut r = MemoryWeightResolver::new();
