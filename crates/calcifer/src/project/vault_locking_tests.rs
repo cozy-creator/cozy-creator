@@ -1216,6 +1216,7 @@ async fn the_first_warm_run_adds_to_the_machines_warm_set() {
     use api::machine::{capability::MlDsa65Keypair, RunKind, RunSpec, WarmItem, WarmLevel, WarmSet};
     use crate::{machine_client::{Auth, Machine}, store::RunJournal as _};
 
+    let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let api = make_api(temp.path());
     let key_path = temp.path().join("warm-key.pem");
