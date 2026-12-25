@@ -4637,7 +4637,7 @@ impl Pool {
         JobSpec {
             id: self.host_budget.alloc_job_id(),
             scope_id,
-            priority: record.invocation.priority,
+            priority: record.invocation.priority(),
             model_key: plan.construction.clone(),
             allowed_widths,
             is_gang_capable,

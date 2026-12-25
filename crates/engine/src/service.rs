@@ -1052,8 +1052,8 @@ impl Service {
             }
         }
         source_ready.sort_by(|(sa, a), (sb, b)| {
-            (b.invocation.priority)
-                .cmp(&a.invocation.priority)
+            (b.invocation.priority())
+                .cmp(&a.invocation.priority())
                 .then_with(|| a.accepted_at_ms.cmp(&b.accepted_at_ms))
                 .then_with(|| {
                     a.id.parse::<u64>()

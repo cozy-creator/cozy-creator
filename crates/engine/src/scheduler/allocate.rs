@@ -348,7 +348,8 @@ pub fn plan_allocation(
         if yielding_now.contains(&job.id) {
             for slot in gpus {
                 if slot.idle && slot.draining_for == Some(job.id) && !gpu_owner.contains_key(&slot.gpu) {
-                    drained_for_same_or_lower.insert(slot.gpu.clone(), (job.id, job.priority));
+                    // Idle until this job's step ends: anything but batch may take it, and the job goes on without it (cr-597).
+                    drained_for_same_or_lower.insert(slot.gpu.clone(), (job.id, Priority::Batch));
                 }
             }
         }

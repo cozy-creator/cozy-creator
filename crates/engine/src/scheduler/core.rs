@@ -2836,6 +2836,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::allocate::MAX_RESIZES_PER_JOB;
     use executor_api::{GpuResidency, ResidentModel};
 
     const GIB: u64 = 1 << 30;
@@ -3237,6 +3238,60 @@ mod tests {
     }
     fn done(c: &mut Core, at: u64, id: u64) {
         let _ = c.apply(Tick(at), Event::JobFinished { job_id: JobId(id), ok: true, detail: String::new() });
+    }
+
+    /// A card reserved for a render that is about to spread is idle until then: a run sent meanwhile takes it, and the render goes on
+    /// alone (cr-597).
+    #[test]
+    fn a_run_takes_the_card_a_render_is_only_about_to_spread_to() {
+        for (priority, starts) in [(Priority::Interactive, true), (Priority::Normal, true), (Priority::Batch, false)] {
+            let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
+            assert!(gpu_0_becomes_idle(&mut c, 10, 1));
+            let sent = c.apply(Tick(4_500), Event::SubmitJob(job(5, priority, "img", vec![1])));
+            assert_eq!(dispatched(&sent), if starts { vec![JobId(5)] } else { vec![] }, "{priority:?}");
+            let cmds = c.apply(Tick(6_100), paused(2));
+            assert_eq!(dispatched(&cmds), if starts { vec![JobId(2)] } else { vec![] }, "{priority:?}: alone at once, or first the two cards are connected");
+        }
+    }
+    fn paused(id: u64) -> Event {
+        Event::JobPaused { job_id: JobId(id), checkpoint_path: Some("/spool/h3.bin".into()), next_step: 2, total_steps: 20 }
+    }
+
+    /// A job that needs both cards is sent before the render has spread, and a picture after it: the render ends first, then the job
+    /// has both.
+    #[test]
+    fn a_job_that_needs_both_cards_gets_them_after_the_render() {
+        let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
+        assert!(gpu_0_becomes_idle(&mut c, 10, 1));
+        assert_eq!(dispatched(&c.apply(Tick(4_500), Event::SubmitJob(job(5, Priority::Normal, "wan", vec![2])))), vec![]);
+        assert_eq!(dispatched(&c.apply(Tick(4_600), Event::SubmitJob(job(6, Priority::Normal, "img", vec![1])))), vec![]);
+        let both = c.apply(Tick(6_100), paused(2));
+        let _ = finish_comm(&mut c, 6_200, &both);
+        assert_eq!(c.running[&JobId(2)].gang_gpus.len(), 2);
+        let next = c.apply(Tick(40_000), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
+        let started = if dispatched(&next).is_empty() { finish_comm(&mut c, 40_100, &next).2 } else { next };
+        assert_eq!(dispatched(&started), vec![JobId(5)]);
+        assert_eq!(c.running[&JobId(5)].gang_gpus.len(), 2);
+    }
+
+    /// Pictures that come just then, one after the other: each costs the render at most one pause, and none while a picture has the card.
+    #[test]
+    fn a_render_is_paused_for_a_card_it_doesnt_get_only_so_often() {
+        let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
+        assert!(gpu_0_becomes_idle(&mut c, 10, 1));
+        let (mut at, mut pauses) = (4_500, 0);
+        for picture in 5..50 {
+            assert_eq!(dispatched(&c.apply(Tick(at), Event::SubmitJob(job(picture, Priority::Normal, "img", vec![1])))), vec![JobId(picture)]);
+            if c.running[&JobId(2)].yielding_expand_target.is_some() {
+                pauses += 1;
+                assert_eq!(dispatched(&c.apply(Tick(at + 1_000), paused(2))), vec![JobId(2)]);
+            }
+            step(&mut c, at + 3_000, 2, 1, 2_000, 36_000);
+            assert!(c.running[&JobId(2)].yielding_expand_target.is_none(), "after {pauses} pauses");
+            done(&mut c, at + 4_000, picture);
+            at += 10_000;
+        }
+        assert_eq!(pauses, MAX_RESIZES_PER_JOB);
     }
 
     #[test]

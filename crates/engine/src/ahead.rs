@@ -256,7 +256,7 @@ pub(crate) fn put(
             });
             // The request, made ready and never run: its payload kept, which its function's rules read as its call's; its files are
             // its call's to bring, as nothing here reads them.
-            let spec = v1::RunSpec { kind: v1::RunKind::Warm, inputs: vec![], predicted: None, tensorfs, priority: v1::Priority::Batch, ..spec };
+            let spec = v1::RunSpec { kind: v1::RunKind::Warm, inputs: vec![], predicted: None, tensorfs, ..spec };
             v1::RunRequest { id, spec }
         })
         .collect();

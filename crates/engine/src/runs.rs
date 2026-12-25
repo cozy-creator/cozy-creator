@@ -4843,6 +4843,11 @@ mod model_need_tests {
         assert_eq!(accepted.len(), 2);
         assert!(accepted[0].as_ref().unwrap().0.invocation.background);
         assert!(accepted[1].as_ref().unwrap().0.invocation.background);
+        for (record, _) in accepted.iter().flatten() {
+            assert_eq!(record.invocation.priority(), api::machine::Priority::Batch);
+            let kept = serde_json::to_string(record).unwrap();
+            assert!(!kept.contains("batch"), "an engine from before cl-1607 can't read the word: {kept}");
+        }
 
         let (working, ended_ms) = journal.jobs(0).unwrap();
         assert!(!working, "background upcoming/prepare runs must not hold Lifecycle::working()");

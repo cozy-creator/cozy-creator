@@ -286,7 +286,7 @@ fn roots_in_scope(service: &Service, scope: Option<String>) -> io::Result<Vec<Ro
             bytes_left,
             drive_left: (u128::from(bytes_left) * u128::from(drive.min(left)) / u128::from(left.max(1))) as u64,
             client: crate::clients::name(&actor),
-            priority: invocation.priority,
+            priority: invocation.priority(),
             ..stepped(record, private)
         };
         roots.push(Root {
