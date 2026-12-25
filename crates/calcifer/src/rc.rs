@@ -6,7 +6,7 @@
 //! while idle, which it ends (cl-1203). Legacy Python `cozy-runtime` / `tensorfs` wheel tracking
 //! is retired (`PR-CUTOVER-1`).
 use std::{
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -27,8 +27,6 @@ const FRESH: Duration = Duration::from_secs(60);
 /// How often, while one is up, the rentals are looked over besides when one becomes ready: GitHub says nothing when the RC
 /// moves.
 const EVERY: Duration = Duration::from_secs(30);
-/// What a rental's `cozy` is fetched for before its first frame names its platform: every worker image's.
-const RENTAL_PLATFORM: &str = "linux/x86_64";
 /// The key every idle move to the RC is made under: `rc-<rental>-<boot>-<versions>`, `~<n>` after one that yielded (`Machines::move_key`).
 pub(crate) const MOVE: &str = "rc-";
 /// The key a freshly booted non-RC rental's initial bootstrap move to the RC is made under: `boot-rc-<rental>-<boot>`.
@@ -57,6 +55,8 @@ pub(crate) fn open() -> String {
 pub(crate) struct Sums {
     pub rc: String,
     creator: String,
+    /// It's the list before this one, there while CI replaces it.
+    old: bool,
 }
 
 impl Sums {
@@ -70,18 +70,15 @@ impl Sums {
         Some((build, url))
     }
 
-    /// Each member of the RC a machine on `platform` running `cozy_version` doesn't run, with the
-    /// RC's version of it. `local`'s cozy is the one installed here, never the RC's build of it.
+    /// Each member of the RC that a machine on `platform` running `cozy_version` moves onto, with the RC's version of it:
+    /// never an older one than it runs, but for the release of the RC's own version. `local`'s cozy is the one installed here, never the RC's build of it.
     pub(crate) fn behind(&self, platform: &str, cozy_version: &str, local: bool) -> Vec<(&'static str, String)> {
         if local {
             return vec![];
         }
-        let Some((build, _)) = self.build("engine", platform) else {
-            return vec![];
-        };
-        (build.version != cozy_version)
-            .then(|| vec![("engine", build.version)])
-            .unwrap_or_default()
+        let builds = prerelease::rc_builds(&self.creator, "cozy", platform);
+        let moves = prerelease::moves_onto_rc(&builds, cozy_version, self.old);
+        builds.into_iter().take(usize::from(moves)).map(|build| ("engine", build.version)).collect()
     }
 
     /// The RC's builds for `platform`, in words: `cozy 5e6f7a8b`; `local`'s, empty.
@@ -113,8 +110,8 @@ impl Read {
         }
         let rc = open();
         let base = prerelease::rc("cozy-creator", &rc);
-        let creator = verified_rc_sums(&base, &rc).await?;
-        let sums = Arc::new(Sums { rc, creator });
+        let (creator, old) = verified_rc_sums(&base, &rc).await?;
+        let sums = Arc::new(Sums { rc, creator, old });
         *read = Some((Instant::now(), sums.clone()));
         *self.last.lock().expect("rc lock") = Some(sums.clone());
         Ok(sums)
@@ -166,8 +163,8 @@ fn client(read_silence: Duration) -> Result<reqwest::Client, Error> {
 /// Fetches a rolling RC prerelease's `SHA256SUMS` (falling back to `SHA256SUMS.old` while
 /// `rc-dev.yaml` swaps the index) and verifies its Sigstore attestation bundle
 /// (`SHA256SUMS.sigstore.jsonl`, falling back to `.old`) signed by `rc-dev.yaml` on
-/// `refs/heads/rc/<rc>` (xs-248, CL-9). One with neither index yet names nothing.
-async fn verified_rc_sums(base: &str, rc: &str) -> Result<String, Error> {
+/// `refs/heads/rc/<rc>` (xs-248, CL-9). One with neither index yet names nothing. Says whether it's the old index.
+async fn verified_rc_sums(base: &str, rc: &str) -> Result<(String, bool), Error> {
     let resolved = prerelease::fetch_verified_rc_sums(base, rc, |url| async move {
         let failed =
             |e: reqwest::Error| Error::new(Kind::Unavailable, "rc_unreadable", format!("{url}: {e}"));
@@ -188,14 +185,16 @@ async fn verified_rc_sums(base: &str, rc: &str) -> Result<String, Error> {
         Ok(Some(body))
     })
     .await?;
-    Ok(resolved.map_or_else(String::new, |r| r.sums))
+    Ok(resolved.map(|read| (read.sums, read.index == prerelease::RC_SUMS_OLD)).unwrap_or_default())
 }
+
+/// `held_cozy` fetches one build at a time.
+static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The RC's `cozy` for a machine, held here to stage with its update: fetched once, one fetch at a time,
 /// verified against its per-file Sigstore bundle (`<file>.sigstore.jsonl` signed by `rc-dev.yaml` on
 /// `refs/heads/rc/<rc>` at the build's `+g<sha8>` commit) and held to its sha256 (xs-248).
 pub(crate) async fn held_cozy(rc: &str, build: &Build, url: &str) -> Result<DevBuild, Error> {
-    static FETCHING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(tokio::sync::Mutex::default);
     let refused = |why: String| Error::new(Kind::Unavailable, "rc_cozy_unfetched", format!("{url}: {why}"));
     let digest: Digest = format!("sha256:{}", build.sha256).parse().map_err(|e: &str| refused(e.into()))?;
     let held = DevBuild { sha256: digest, name: "cozy".into(), version: Some(build.version.clone()) };
@@ -241,9 +240,14 @@ pub(crate) async fn held_cozy(rc: &str, build: &Build, url: &str) -> Result<DevB
     Ok(held)
 }
 
-/// The RC's `cozy` for a machine on `platform` held here (`held_cozy`); none to hold when the RC builds none for it.
-async fn rc_cozy(sums: &Sums, platform: &str) -> Result<(), Error> {
-    match sums.build("engine", platform) {
+/// Whether the machine fetches the RC's builds itself; an older one gets them from here.
+pub(crate) fn fetches(node: &v1::NodeStatus) -> bool {
+    node.has_capability(v1::node_cap::RC_BUILDS_V1)
+}
+
+/// The RC's `cozy` for the machine of `frame` held here (`held_cozy`), unless it fetches it itself or the RC builds none for it.
+async fn rc_cozy(sums: &Sums, frame: &v1::StatusFrame) -> Result<(), Error> {
+    match sums.build("engine", &frame.node.platform).filter(|_| !fetches(&frame.node)) {
         Some((build, url)) => held_cozy(&sums.rc, &build, &url).await.map(drop),
         None => Ok(()),
     }
@@ -463,11 +467,14 @@ impl Machines {
             Err(e) => return as_is(format!("the open RC's builds couldn't be read: {}", e.message)),
         };
         let behind = sums.behind(&frame.node.platform, frame.node.version.as_str(), false);
-        if behind.is_empty() {
+        if sums.build("engine", &frame.node.platform).is_none() {
             let why = format!("the open RC {} has no build for {}", sums.rc, frame.node.platform);
             return Before::as_it_is(name, &frame.node.version, &why);
         }
-        if let Err(e) = rc_cozy(&sums, &frame.node.platform).await {
+        if behind.is_empty() {
+            return Before::Nothing;
+        }
+        if let Err(e) = rc_cozy(&sums, frame).await {
             return as_is(format!("the open RC {} couldn't be fetched: {}", sums.rc, e.message));
         }
         if self.held_by_hand(name).is_some() {
@@ -516,7 +523,7 @@ impl Machines {
         if behind.is_empty() {
             return None;
         }
-        if let Err(e) = rc_cozy(&sums, &frame.node.platform).await {
+        if let Err(e) = rc_cozy(&sums, &frame).await {
             warn!(machine = name, "to the open RC {}: {}", sums.rc, e.message);
             return None;
         }
@@ -571,17 +578,13 @@ impl Machines {
         self.calcifer.record(&row).ok()
     }
 
-    fn rc_ahead(&self, frame: Option<&v1::StatusFrame>) {
-        let platform = frame
-            .map(|frame| frame.node.platform.as_str())
-            .filter(|platform| !platform.is_empty())
-            .unwrap_or(RENTAL_PLATFORM)
-            .to_owned();
+    /// Fetches here what a rental on its way will be moved to, once it says that it can't fetch it itself.
+    fn rc_ahead(&self, frame: v1::StatusFrame) {
         let rc = self.rc.clone();
         self.spawn(async move {
-            let ahead = async { rc_cozy(&*rc.now().await?, &platform).await };
+            let ahead = async { rc_cozy(&*rc.now().await?, &frame).await };
             if let Err(e) = ahead.await {
-                warn!(platform, "the open RC's cozy, ahead of a rental's boot: {}", e.message);
+                warn!(platform = frame.node.platform, "the open RC's cozy, ahead of a rental's boot: {}", e.message);
             }
         });
     }
@@ -601,7 +604,11 @@ impl Machines {
                             MachineKind::Rental if row.state == MachineState::Ready && ready => {
                                 self.follow_rc(&row.name).await;
                             }
-                            MachineKind::Rental => self.rc_ahead(frame.as_ref()),
+                            MachineKind::Rental => {
+                                if let Some(frame) = frame.filter(|frame| !frame.node.platform.is_empty()) {
+                                    self.rc_ahead(frame);
+                                }
+                            }
                             _ => continue,
                         }
                         up = true;
@@ -628,7 +635,7 @@ impl Machines {
         let follow = |state: &str, detail: String| Some(RcFollow { rc: open(), state: state.into(), detail });
         if let Some(target) = self.held_by_hand(name) {
             let runs = self.unheld(name, Some(frame)).map_or_else(String::new, |runs| format!(", but it runs {runs}"));
-            return follow("held", format!("held by hand on {target}{runs}; `cozy machine update {name}` moves it to the RC again"));
+            return follow("held", format!("held by hand on {target}{runs}; `cozy machine update {name}` lets it follow the RC again"));
         }
         let Some(sums) = self.rc.last() else {
             return follow("none", "its builds haven't been read yet".into());
@@ -638,7 +645,9 @@ impl Machines {
             return follow("none", format!("rc-{} holds no build for {}", sums.rc, frame.node.platform));
         }
         let behind = sums.behind(&frame.node.platform, frame.node.version.as_str(), local);
+        let newest = sums.build("engine", &frame.node.platform).is_some_and(|(build, _)| build.version == frame.node.version.as_str());
         match behind.is_empty() {
+            true if !local && !newest => follow("current", format!("runs a newer build than {said}")),
             true => follow("current", said),
             false if !on_rc(&frame.node.version) => follow("behind", format!("moves to {said} before work")),
             false => follow("behind", format!("moves to {said} once it has no work")),
@@ -655,6 +664,7 @@ mod tests {
         Sums {
             rc: "0.29.0".into(),
             creator: format!("{sha}  cozy-0.29.0-dev+gdeadbeef-linux-x86_64\n"),
+            old: false,
         }
     }
 
@@ -666,6 +676,11 @@ mod tests {
 
         let current = sums.behind("linux/x86_64", "0.29.0-dev+gdeadbeef", false);
         assert!(current.is_empty());
+
+        // A machine that's newer stays (cl-1616).
+        for newer in ["0.30.0-rc.2+g00000000", "0.30.0"] {
+            assert!(sums.behind("linux/x86_64", newer, false).is_empty());
+        }
 
         assert_eq!(sums.said("linux/x86_64", false), "cozy deadbeef");
         assert!(sums.build("runtime", "linux/x86_64").is_none());
@@ -737,6 +752,7 @@ mod tests {
             .seed_for_test(Sums {
                 rc: rc_minor,
                 creator: format!("{sha}  cozy-{rc_version}-linux-x86_64\n"),
+                old: false,
             })
             .await;
 
@@ -782,6 +798,7 @@ mod tests {
             agreed: None,
             stays: vec![],
             placed: false,
+            prompt: Default::default(),
             on: api::calcifer::On::Machine(machine.to_owned()),
             hub: String::new(),
             kind: api::calcifer::Kind::Call,
@@ -888,6 +905,54 @@ mod tests {
         let waited = machines.current(sent_name).await.unwrap().update().expect("must wait on already-sent rc move");
         assert_eq!(waited.id, sent_run.id);
 
+        calcifer.close();
+    }
+
+    #[test]
+    fn an_update_asked_before_the_last_one_is_not_done_after_it() {
+        run_isolated_fixture("rc::tests::an_update_asked_before_the_last_one_is_not_done_after_it_fixture");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_asked_before_the_last_one_is_not_done_after_it_fixture() {
+        let Some(root) = std::env::var_os(RC_TEST_ROOT_ENV).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let (calcifer, machines, rc_version) = test_machines(&root, "dev", true).await;
+        let name = "pod-by-hand";
+        insert_rental(&machines, name, "rent-hand-1", &root);
+        machines.record_test_frame(name, ready_frame("0.29.0", "boot-1", "linux/x86_64"));
+        let to = |version: &str| MachineUpdate { engine: Some(api::calcifer::Component::Version(version.into())), ..Default::default() };
+
+        let earlier = Instant::now();
+        // A machine that doesn't answer holds up its own updates, no other's.
+        let silent = machines.hand("pod-silent");
+        let _turn = silent.turn.lock().await;
+        // One that's refused doesn't stand in the way of an earlier one.
+        assert!(machines.update("refused", name, to("no version")).await.is_err());
+        machines.update_independent(earlier, "first", name, to("0.29.1")).await.unwrap();
+        machines.update("last", name, to("0.29.2")).await.unwrap();
+        for ask in [to("0.29.3"), MachineUpdate::default()] {
+            assert_eq!(machines.update_independent(earlier, "given-up", name, ask).await.unwrap_err().code, "update_superseded");
+        }
+        assert_eq!(machines.held_by_hand(name).as_deref(), Some("engine 0.29.2"));
+        // A setting has nothing to do with the software.
+        let limit = MachineUpdate { gpu_memory_limit: Some(0), ..Default::default() };
+        machines.update_independent(earlier, "limit", name, limit).await.unwrap();
+
+        // The download of one that's given up ends, however slow it is.
+        let _slow = FETCHING.lock().await;
+        let name = "pod-download";
+        insert_rental(&machines, name, "rent-hand-2", &root);
+        machines.record_test_frame(name, ready_frame("0.29.0", "boot-2", "linux/x86_64"));
+        machines.rc.seed_for_test(Sums { rc: open(), creator: format!("{}  cozy-{rc_version}-linux-x86_64\n", "b".repeat(64)), old: false }).await;
+        let given_up = tokio::spawn({
+            let (machines, ask) = (machines.clone(), to(&rc_version));
+            async move { machines.update_independent(earlier, "slow", name, ask).await.map(drop) }
+        });
+        machines.update("later", name, to("0.29.2")).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(30), given_up).await.expect("it goes on downloading").unwrap();
+        assert_eq!(ended.unwrap_err().code, "update_superseded");
         calcifer.close();
     }
 

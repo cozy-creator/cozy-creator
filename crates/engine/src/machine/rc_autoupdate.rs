@@ -21,6 +21,8 @@ use platform::release::{self, StrassenFileKind};
 use sha2::{Digest as _, Sha256};
 
 use super::update::{Paths, StrassenSwapItem, Updates};
+use crate::{origin::Machine, stop::Stop};
+use tensorfs::err::{Code, Refusal};
 
 /// Per-read silence bound for index lookups and binary downloads (category a, design/liveness.md §4 a):
 /// resets on every received byte so slow links never fail whole binary transfers.
@@ -817,16 +819,8 @@ fn sync_cozy_on_boot(
         paths,
         updates,
         transport,
-        |rc, sums, bundles_url, bundles_text| {
-            ::api::prerelease::verify_rc_sums(rc, sums, bundles_url, bundles_text)
-                .map(|v| v.signer)
-                .map_err(api_verify_error)
-        },
-        |rc, build, bundles_url, bundles_text| {
-            ::api::prerelease::verify_rc_build(rc, build, bundles_url, bundles_text)
-                .map(|v| v.signer)
-                .map_err(api_verify_error)
-        },
+        sums_signer,
+        build_signer,
         super::binary::check,
         |staged_cozy, candidate_version| {
             let _lock = super::local_sidecars::acquire_sidecars_lock(home).map_err(|e| {
@@ -849,63 +843,16 @@ fn sync_cozy_on_boot(
     )
 }
 
-fn api_verify_error(e: ::api::error::Error) -> AutoUpdateError {
-    let code = match e.code.as_str() {
-        "unattested" => "unattested",
-        "rc_tag_invalid" => "rc_channel_invalid",
-        _ => "rc_verify_failed",
-    };
-    AutoUpdateError::new(code, e.message.clone())
-}
-
-/// Whether pod-boot RC auto-update should replace `current` with `candidate`.
-/// - Already running `candidate` -> `false`.
-/// - Running an RC/dev build (`0.29.0-dev+g...`, `0.29.0-rc.18+g...`) -> only move strictly
-///   forward (`VersionMove::Up`), so a mid-swap `SHA256SUMS.old` or older RC never downgrades.
-/// - Running a plain stable baked image (`0.29.0`) that explicitly opted into RC auto-update ->
-///   move onto the RC channel unless served from `SHA256SUMS.old`.
-fn should_boot_update_cozy(
-    candidate: &str,
-    current: &str,
-    ordered_versions: &[String],
-    from_old_index: bool,
-) -> bool {
-    match ::api::prerelease::compare_rc_build(candidate, current, ordered_versions, from_old_index)
-    {
-        ::api::prerelease::VersionMove::Up => true,
-        ::api::prerelease::VersionMove::Stay => false,
-        ::api::prerelease::VersionMove::Down => !is_rc_version(current) && !from_old_index,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sync_cozy_on_boot_with<F, G, C, S>(
+/// The RC's `SHA256SUMS`, signed by its workflow.
+fn signed_sums(
     base_url: &str,
     rc_minor: &str,
-    platform: &str,
-    current_version: &str,
-    launch_path: &Path,
-    paths: &Paths,
-    updates: &Updates,
     transport: &dyn Transport,
-    verify_sums: F,
-    verify_build: G,
-    check_cozy: C,
-    stage_kernels: S,
-) -> Result<Option<String>, AutoUpdateError>
-where
-    F: Fn(&str, &str, &str, &str) -> Result<String, AutoUpdateError>,
-    G: Fn(&str, &::api::prerelease::Build, &str, &str) -> Result<String, AutoUpdateError>,
-    C: Fn(&Path) -> Result<String, String>,
-    S: Fn(&Path, &str) -> Result<StagedSidecarsForEngine, AutoUpdateError>,
-{
-    if updates.has_pending_activation() {
-        return Ok(None);
-    }
-    let rc_minor = normalize_rc_channel(rc_minor)?;
-    let resolved = ::api::prerelease::resolve_rc_sums_with(
+    verify_sums: impl Fn(&str, &str, &str, &str) -> Result<String, AutoUpdateError>,
+) -> Result<::api::prerelease::ResolvedRcSums, AutoUpdateError> {
+    ::api::prerelease::resolve_rc_sums_with(
         base_url,
-        &rc_minor,
+        rc_minor,
         |url| transport.get_text(url),
         verify_sums,
         |base| {
@@ -928,34 +875,20 @@ where
                 ),
             )
         },
-    )?;
-    let sums_text = resolved.sums;
-    let all_builds = ::api::prerelease::rc_builds(&sums_text, "cozy", platform);
-    let Some(build) = all_builds.first().cloned() else {
-        return Ok(None);
-    };
-    validate_safe_filename(&build.file)?;
-    let ordered_versions: Vec<String> = all_builds.iter().map(|b| b.version.clone()).collect();
-    let from_old_index = resolved.index == ::api::prerelease::RC_SUMS_OLD;
-    if !should_boot_update_cozy(&build.version, current_version, &ordered_versions, from_old_index) {
-        return Ok(None);
-    }
-    if let Ok(Some(local_sha)) = file_sha256(launch_path) {
-        if local_sha == build.sha256 {
-            return Ok(None);
-        }
-    }
-    let operation = format!("rc-boot-{}", &build.sha256[..12.min(build.sha256.len())]);
-    if updates.rc_boot_attempted_failed(&operation) {
-        tracing::warn!(
-            target: crate::config::MACHINE,
-            operation = %operation,
-            version = %build.version,
-            "skipping rc-dev cozy boot auto-update: candidate previously failed or rolled back"
-        );
-        return Ok(None);
-    }
+    )
+}
 
+/// `build` in `dir`, held to its own signature, its sha256 and the version it says it is.
+fn fetch_build(
+    base_url: &str,
+    rc_minor: &str,
+    build: &::api::prerelease::Build,
+    dir: &Path,
+    transport: &dyn Transport,
+    verify_build: impl Fn(&str, &::api::prerelease::Build, &str, &str) -> Result<String, AutoUpdateError>,
+    check_cozy: impl Fn(&Path) -> Result<String, String>,
+) -> Result<PathBuf, AutoUpdateError> {
+    validate_safe_filename(&build.file)?;
     let build_bundles_url = format!(
         "{base_url}/{}",
         ::api::prerelease::rc_build_bundle_asset(&build.file)
@@ -966,27 +899,9 @@ where
             format!("rolling RC build {} has no Sigstore bundle at {build_bundles_url}", build.file),
         )
     })?;
-    let _build_signer = verify_build(&rc_minor, &build, &build_bundles_url, &build_bundles_text)?;
+    let _build_signer = verify_build(rc_minor, build, &build_bundles_url, &build_bundles_text)?;
 
-    let rand_suffix = super::identity::random::<8>()
-        .map(|bytes| hex_lower(&bytes))
-        .unwrap_or_else(|_| format!("{}", std::process::id()));
-    let staging_dir = paths.update(&format!("cozy-rc-boot-staging-{rand_suffix}"));
-    fs::create_dir_all(&staging_dir).map_err(|e| {
-        AutoUpdateError::new(
-            "io_error",
-            format!("cannot create {}: {e}", staging_dir.display()),
-        )
-    })?;
-    struct StagingCleanup(PathBuf);
-    impl Drop for StagingCleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = StagingCleanup(staging_dir.clone());
-
-    let staged = staging_dir.join(super::update::BINARY);
+    let staged = dir.join(super::update::BINARY);
     let url = format!("{base_url}/{}", build.file);
     let actual_sha = transport.download_to_file(&url, &staged)?;
     if actual_sha != build.sha256 {
@@ -1014,6 +929,140 @@ where
             format!("downloaded cozy reports {reported}, expected {}", build.version),
         ));
     }
+    Ok(staged)
+}
+
+/// An update's downloads: asked again by the one retry rule, ended by the update's cancel.
+struct UpdateTransport<'a> {
+    machine: &'a Machine,
+    stop: &'a Stop,
+}
+
+impl Transport for UpdateTransport<'_> {
+    fn get_text(&self, url: &str) -> Result<Option<String>, AutoUpdateError> {
+        match super::fetch::text(self.machine, self.stop, url.to_owned()) {
+            Ok(text) => Ok(Some(text)),
+            Err(refusal) if refusal.code == Code::REF_NOT_FOUND => Ok(None),
+            Err(refusal) => Err(AutoUpdateError::new("network_error", refusal.to_string())),
+        }
+    }
+
+    fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, AutoUpdateError> {
+        // An earlier build's: this one doesn't go on from it.
+        let _ = fs::remove_file(dest);
+        let (url, dest) = (url.to_owned(), dest.to_owned());
+        let fetched = self.machine.block(self.stop, async move {
+            let failed = |detail| Refusal { code: Code::TRANSFER_FAILED, detail };
+            let (file, sha256) = tensorfs::fetch::get_pinned_into(&url, &dest, &mut |_| {}).await.map_err(failed)?;
+            file.sync_all().map_err(|e| failed(format!("{}: {e}", dest.display())))?;
+            Ok(sha256)
+        });
+        fetched.map_err(|refusal| AutoUpdateError::new("network_error", refusal.to_string()))
+    }
+}
+
+/// The open RC's build `version` for this machine, fetched into `dir` and checked as its own start checks one: what `cozy machine
+/// update` asks for by its version.
+pub(super) fn candidate(version: &str, dir: &Path, machine: &Machine, stop: &Stop) -> Result<PathBuf, AutoUpdateError> {
+    let rc = rc_minor_from_version(version).ok_or_else(|| AutoUpdateError::new("rc_build_absent", format!("cozy {version} is no RC build")))?;
+    let base = ::api::prerelease::rc("cozy-creator", &rc);
+    let transport = UpdateTransport { machine, stop };
+    let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    let sums = signed_sums(&base, &rc, &transport, sums_signer)?.sums;
+    let build = (::api::prerelease::rc_builds(&sums, "cozy", &platform).into_iter())
+        .find(|build| build.version == version)
+        .ok_or_else(|| AutoUpdateError::new("rc_build_absent", format!("rc-{rc} has no cozy {version} for {platform}")))?;
+    fs::create_dir_all(dir).map_err(|e| AutoUpdateError::new("io_error", format!("cannot create {}: {e}", dir.display())))?;
+    fetch_build(&base, &rc, &build, dir, &transport, build_signer, super::binary::check)
+}
+
+fn sums_signer(rc: &str, sums: &str, bundles_url: &str, bundles: &str) -> Result<String, AutoUpdateError> {
+    ::api::prerelease::verify_rc_sums(rc, sums, bundles_url, bundles).map(|v| v.signer).map_err(api_verify_error)
+}
+
+fn build_signer(rc: &str, build: &::api::prerelease::Build, bundles_url: &str, bundles: &str) -> Result<String, AutoUpdateError> {
+    ::api::prerelease::verify_rc_build(rc, build, bundles_url, bundles).map(|v| v.signer).map_err(api_verify_error)
+}
+
+fn api_verify_error(e: ::api::error::Error) -> AutoUpdateError {
+    let code = match e.code.as_str() {
+        "unattested" => "unattested",
+        "rc_tag_invalid" => "rc_channel_invalid",
+        _ => "rc_verify_failed",
+    };
+    AutoUpdateError::new(code, e.message.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_cozy_on_boot_with<F, G, C, S>(
+    base_url: &str,
+    rc_minor: &str,
+    platform: &str,
+    current_version: &str,
+    launch_path: &Path,
+    paths: &Paths,
+    updates: &Updates,
+    transport: &dyn Transport,
+    verify_sums: F,
+    verify_build: G,
+    check_cozy: C,
+    stage_kernels: S,
+) -> Result<Option<String>, AutoUpdateError>
+where
+    F: Fn(&str, &str, &str, &str) -> Result<String, AutoUpdateError>,
+    G: Fn(&str, &::api::prerelease::Build, &str, &str) -> Result<String, AutoUpdateError>,
+    C: Fn(&Path) -> Result<String, String>,
+    S: Fn(&Path, &str) -> Result<StagedSidecarsForEngine, AutoUpdateError>,
+{
+    if updates.has_pending_activation() {
+        return Ok(None);
+    }
+    let rc_minor = normalize_rc_channel(rc_minor)?;
+    let resolved = signed_sums(base_url, &rc_minor, transport, verify_sums)?;
+    let sums_text = resolved.sums;
+    let all_builds = ::api::prerelease::rc_builds(&sums_text, "cozy", platform);
+    let Some(build) = all_builds.first().cloned() else {
+        return Ok(None);
+    };
+    let from_old_index = resolved.index == ::api::prerelease::RC_SUMS_OLD;
+    if !::api::prerelease::moves_onto_rc(&all_builds, current_version, from_old_index) {
+        return Ok(None);
+    }
+    if let Ok(Some(local_sha)) = file_sha256(launch_path) {
+        if local_sha == build.sha256 {
+            return Ok(None);
+        }
+    }
+    let operation = format!("rc-boot-{}", &build.sha256[..12.min(build.sha256.len())]);
+    if updates.rc_boot_attempted_failed(&operation) {
+        tracing::warn!(
+            target: crate::config::MACHINE,
+            operation = %operation,
+            version = %build.version,
+            "skipping rc-dev cozy boot auto-update: candidate previously failed or rolled back"
+        );
+        return Ok(None);
+    }
+
+    let rand_suffix = super::identity::random::<8>()
+        .map(|bytes| hex_lower(&bytes))
+        .unwrap_or_else(|_| format!("{}", std::process::id()));
+    let staging_dir = paths.update(&format!("cozy-rc-boot-staging-{rand_suffix}"));
+    fs::create_dir_all(&staging_dir).map_err(|e| {
+        AutoUpdateError::new(
+            "io_error",
+            format!("cannot create {}: {e}", staging_dir.display()),
+        )
+    })?;
+    struct StagingCleanup(PathBuf);
+    impl Drop for StagingCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = StagingCleanup(staging_dir.clone());
+
+    let staged = fetch_build(base_url, &rc_minor, &build, &staging_dir, transport, verify_build, check_cozy)?;
     let staged_kernels = stage_kernels(&staged, &build.version)?;
     updates
         .begin_boot_cozy_swap(
@@ -1188,56 +1237,6 @@ mod tests {
         assert_eq!(rc_minor_from_version("0.29.0-rc.18+g12345678").as_deref(), Some("0.29.0"));
         assert_eq!(rc_minor_from_version("0.29.3-rc.1").as_deref(), Some("0.29.0"));
         assert_eq!(rc_minor_from_version("0.29.0"), None);
-
-        // SemVer progression & downgrade guard for boot RC auto-updates.
-        let ordered = vec![
-            "0.29.0-rc.18+g22222222".to_owned(),
-            "0.29.0-rc.17+g11111111".to_owned(),
-            "0.29.0-dev+g00000000".to_owned(),
-        ];
-        assert!(should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0-dev+g00000000",
-            &ordered,
-            false
-        ));
-        assert!(should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0-rc.17+g11111111",
-            &ordered,
-            false
-        ));
-        assert!(!should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0-rc.18+g22222222",
-            &ordered,
-            false
-        ));
-        assert!(!should_boot_update_cozy(
-            "0.29.0-rc.17+g11111111",
-            "0.29.0-rc.18+g22222222",
-            &ordered,
-            false
-        ));
-        assert!(!should_boot_update_cozy(
-            "0.29.0-dev+g00000000",
-            "0.29.0-rc.18+g22222222",
-            &ordered,
-            false
-        ));
-        // Opted-in stable baked image moves onto RC unless served from `.old`.
-        assert!(should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0",
-            &ordered,
-            false
-        ));
-        assert!(!should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0",
-            &ordered,
-            true
-        ));
     }
 
     #[test]

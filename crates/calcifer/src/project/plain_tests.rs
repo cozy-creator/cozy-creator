@@ -9,7 +9,7 @@ use sha2::{Digest as _, Sha256};
 use super::{Project, assets, folder::{self, File, Files, Version}, made_new, migrate_tests::build_test_api};
 use crate::{
     api::Api,
-    enhance::EnhanceRequest,
+    enhance::{Place, PromptFor},
     store::{MachineRow, RunFilter, RunJournal as _, Trust},
 };
 
@@ -91,9 +91,10 @@ pub(super) async fn priority(api: &Arc<Api>, project: &Project) -> Priority {
 }
 
 /// Runs `test` on Calcifer's own stack size, which submitting a run needs in a debug build (`serve::runtime`, cl-1069).
-pub(super) fn deep(test: impl Future<Output = ()> + Send + 'static) {
+/// When it returns, nothing `test` started goes on, as when Calcifer's process ends.
+pub(super) fn deep<T: Send + 'static>(test: impl Future<Output = T> + Send + 'static) -> T {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
-    runtime.block_on(async { tokio::spawn(test).await.unwrap() });
+    runtime.block_on(async { tokio::spawn(test).await.unwrap() })
 }
 
 /// STR-9: a compiled prompt's `<Performer>` is the label of the picture sent with it, whatever the project calls its boxes.
@@ -111,12 +112,12 @@ fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
             let builtin = api::builtins::find("minimax-h3").unwrap();
             let interface = builtin.interface();
             let callable = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
-            let request = EnhanceRequest {
+            let prompt = PromptFor {
                 package: builtin.package, entrypoint: "edit", model_target: "minimax-h3/edit", callable, interface: Some(&interface),
-                made: &Map::new(), canonical: &canonical, mode: EnhancerMode::Qwen4, project_id: Some(&id),
-                on: vec![On::Machine("rental".into())], hub: String::new(), agreed: None, gpus: None, priority: Default::default(), force: false, hard_fail: true, cancel: None,
+                made: &Map::new(), canonical: &canonical, mode: EnhancerMode::Qwen4,
             };
-            format!("{:?}", asking.enhancer.enhance_canonical(&asking, request).await)
+            let place = Place { project: Some(id), on: vec![On::Machine("rental".into())], ..Place::default() };
+            format!("{:?}", asking.enhancer.enhance(&asking, prompt, place, false, true).await)
         }).await;
         assert_eq!(payload["prompt"], json!("A turn by <Performer>, under <Slogan>."));
         assert_eq!(payload["media"][0]["label"], json!("<Performer>"));

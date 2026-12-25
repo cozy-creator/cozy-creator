@@ -141,7 +141,7 @@ pub struct ImageDitResolvedLayout {
     pub upscale: bool,
     pub denoise: f64,
     pub has_edit_target: bool,
-    pub edit_frame: Option<[f64; 4]>,
+    pub edit_frame: Option<EditFrame>,
     pub references: Vec<ResolvedImageRef>,
     pub init_artifact_id: Option<String>,
     pub init_digest: Option<String>,
@@ -173,7 +173,7 @@ pub struct ImageDitRequestInput {
     pub guidance: Option<f64>,
     pub negative_prompt: Option<String>,
     pub prompt_drafting: Option<bool>,
-    pub edit_frame: Option<[f64; 4]>,
+    pub edit_frame: Option<EditFrame>,
     pub init_image: Option<StagedMedia>,
     pub turbo: bool,
     pub upscale: bool,
@@ -187,7 +187,7 @@ impl ImageDitRequestInput {
         megapixels: Option<f64>,
         seed: Option<u64>,
         turbo: bool,
-        edit_frame: Option<[f64; 4]>,
+        edit_frame: Option<EditFrame>,
     ) -> Self {
         Self { prompt, aspect_ratio, megapixels, seed, turbo, edit_frame, ..Default::default() }
     }
@@ -269,7 +269,7 @@ impl PlannedImageDitGeometry {
             steps: extras.steps, guidance_scale: extras.guidance_scale.unwrap_or(1.0), seed,
             turbo: input.turbo, upscale: input.upscale, denoise: extras.denoise,
             has_edit_target: self.has_edit_target,
-            edit_frame: self.edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
+            edit_frame: self.edit_frame,
             references: self.references, init_artifact_id: self.init_artifact_id,
             init_digest: self.init_digest, single_ref_crop_box: extras.single_ref_crop_box,
             total_ref_tokens: self.total_ref_tokens,
@@ -535,7 +535,7 @@ mod tests {
         let ref1 = make_resolved("img1", 512, 512, "b");
         let init = make_resolved("init:0", 2048, 1024, "c");
         let input = ImageDitRequestInput {
-            megapixels: Some(1.0), edit_frame: Some([-0.5, 0.0, 2.0, 1.0]),
+            megapixels: Some(1.0), edit_frame: Some(EditFrame::rect(-0.5, 0.0, 2.0, 1.0)),
             init_image: Some(init), turbo: true, ..Default::default()
         };
         let policy = ImageDitGeometryPolicy {

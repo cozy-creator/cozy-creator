@@ -64,6 +64,9 @@ fn write(ck: &Checkpoint, meta: &Meta, dest: &Path) -> Result<()> {
         out.write_all(&gguf::header(meta.version, &meta.kv, &infos)?)
             .map_err(|e| io(&temp, e))?;
         for (row, (_, ne, ty)) in meta.tensors.iter().zip(&infos) {
+            if row.from.is_empty() {
+                return invalid(format!("{}: its import changed its bytes, so this GGUF can't be written back", row.name));
+            }
             let mut bytes = Vec::new();
             for (component, key, role) in &row.from {
                 let t = ck.tensor(component, key)?;

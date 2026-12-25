@@ -354,6 +354,7 @@ fn answer(
         }
         request
     });
+    let rewrites = callable.is_some_and(|callable| crate::enhance::rewrites(&package, interface, callable));
     let next = match function {
         Some(_) => vec![],
         None => public
@@ -367,7 +368,7 @@ fn answer(
             })
             .collect(),
     };
-    Target { package, function, release, release_from, summary, interface: document, functions, contract, request, next }
+    Target { package, function, release, release_from, summary, interface: document, functions, contract, request, rewrites, next }
 }
 
 /// The function local code's run calls: the one named, else its only public one.
@@ -684,9 +685,10 @@ impl Releases {
         }
     }
 
-    /// Yanked, un-yanked or published here: the next run reads it, not one read later.
+    /// Yanked, un-yanked, published or deleted here: the next run reads it, not one read later.
     pub(crate) fn forget(&self, hub: &str, package: &str) {
-        let key = (canonical(hub), package.to_owned());
+        // As runs and the Hub spell it: a manifest may have it in capitals.
+        let key = (canonical(hub), package.to_ascii_lowercase());
         self.entries.lock().expect("releases lock").remove(&key);
     }
 }
@@ -979,7 +981,7 @@ mod releases_tests {
         // What was forgotten while it was read isn't put back.
         aged(RECENT);
         api.releases.kept(&api, &hub, "acme/tool").await.unwrap();
-        api.releases.forget(&hub, "acme/tool");
+        api.releases.forget(&hub, "Acme/Tool");
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(api.releases.entries.lock().unwrap().is_empty());
         assert_eq!(release_of(&api, &hub, "acme/tool", Some("9.9.9"), None).await.unwrap().card.release, "9.9.9");

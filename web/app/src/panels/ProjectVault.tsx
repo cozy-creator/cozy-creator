@@ -296,7 +296,7 @@ export function VaultBody({ id }: { id: string }) {
   const unlocked = status.state === "unlocked"
   return (
     <div className="stack" style={{ overflowWrap: "anywhere" }} data-vault-state={status.state}>
-      <p>{!status.encrypted ? "This project isn't encrypted. Its files are ordinary files on this computer." : unlocked ? "This project is unlocked." : status.state === "locking" ? (status.holding === "runs" ? "Locking: a run is still finishing. The project locks once it ends." : "Couldn't lock the project yet: another app still has one of its files open. Close that app, then try again.") : "This project is locked."}</p>
+      <p>{!status.encrypted ? "This project isn't encrypted. Its files are ordinary files on this computer." : unlocked ? "This project is unlocked." : status.state === "locking" ? (status.holding === "runs" ? "Locking: a run is still finishing. The project locks once it ends." : status.holding === "view" ? "Locking: the project's files are still being closed. It's locked once that's done." : status.holding === "files" ? `Couldn't lock the project yet: ${status.held_by || "another app"} still has one of its files open. Close it, then try again.` : status.holding === "left" ? "The project isn't locked: its files are still open from before Cozy last started. Lock it to close them." : "The project isn't locked yet.") : status.state === "storage_update_required" ? "The project isn't locked: the last change to its encryption isn't finished, or its folder was copied with unencrypted files in it. If nothing is running, unlock the project and Cozy sees to it." : "This project is locked."}</p>
       <Failure error={ask.error} plain />
       {status.kept?.map((line) => <p className="warn" key={line}>{line}</p>)}
       {sourceRemoved && !error && status.encrypted && unlocked && <p>The unencrypted copy of the project was removed.</p>}
@@ -316,15 +316,16 @@ export function VaultBody({ id }: { id: string }) {
         </form>
       ) : status.state === "locking" ? (
         <>
-          {status.holding !== "runs" && (
-            <button className="tb" type="button" disabled={ask.busy || lockingHere} onClick={() => void change("lock")}>Try locking again</button>
+          {status.holding !== "runs" && status.holding !== "view" && (
+            <button className="tb" type="button" disabled={ask.busy || lockingHere} onClick={() => void change("lock")}>{status.holding === "left" ? "Lock" : "Try locking again"}</button>
           )}
-          {unlockForm}
+          {status.holding !== "left" && unlockForm}
         </>
       ) : !unlocked ? (
         unlockForm
       ) : (
         <>
+          <p>Open an encrypted project only in the private window that <code>cozy open</code> opens.</p>
           {status.view && <p>The unlocked files are in <code>{status.view}</code></p>}
           {pending.count > 0 && <p className="muted">Wait for your edits and uploads to finish saving, then lock it.</p>}
           <button className="tb" type="button" disabled={ask.busy || lockingHere || pending.count > 0} onClick={() => void change("lock")}>Lock project</button>

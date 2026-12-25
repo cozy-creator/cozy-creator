@@ -31,7 +31,7 @@ pub struct EnhanceInput {
     #[cozy(staged_media(image), default, max_items = 16)]
     pub images: Vec<StagedMedia>,
     /// Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide).
-    #[cozy(max_length = 1048576)]
+    #[cozy(max_length = 1048576, prose)]
     pub guide: Option<String>,
     /// Enhancer mode: `"qwen4"` (default) or `"official"` (uses the target model's declared official upsampler).
     #[cozy(default = "qwen4", choices("qwen4", "official"))]

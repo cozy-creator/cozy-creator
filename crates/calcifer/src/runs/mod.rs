@@ -190,7 +190,7 @@ async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Cop
             });
         }
     }
-    let Prepared::Run { submit, mut notes, offers } = prepare(api, key, &ask, For::Estimate(count)).await.map_err(Refusal)? else {
+    let Prepared::Run { submit, mut notes, offers, .. } = prepare(api, key, &ask, For::Estimate(count)).await.map_err(Refusal)? else {
         unreachable!("an estimate installs and updates nothing first");
     };
     if let Some(note) = auto_estimate_note {
@@ -307,6 +307,20 @@ async fn describe_asked(api: &Arc<Api>, asked: Asked) -> Result<Json<api::calcif
 /// answers the run that makes it ready (`preparing`): its client follows that, then asks again.
 /// The files it's given join its project, so asking it again still finds them once what held them is gone.
 pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Result<Submitted, Error> {
+    request_inner(api, key, ask, false, None).await
+}
+
+/// A run's own request once more, whose prompt was `asked` that way.
+pub(crate) async fn request_again(api: &Arc<Api>, key: &str, ask: RunRequest, asked: api::calcifer::AskedPrompt) -> Result<Submitted, Error> {
+    request_inner(api, key, ask, false, Some(asked)).await
+}
+
+/// For Calcifer's own VLM calls (`vlm.rs`). `placed`: nobody named its machine (`SubmitRun::placed`).
+pub(crate) async fn request_vlm(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool) -> Result<Submitted, Error> {
+    request_inner(api, key, ask, placed, None).await
+}
+
+async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool, asked: Option<api::calcifer::AskedPrompt>) -> Result<Submitted, Error> {
     // A job that plans a call (a quantization) goes on as that call, here: Calcifer's job of that type (cl-1028).
     let job = crate::store::Task::of_job(&ask.target);
     let ask = match crate::hub::jobs::is(&ask.target) {
@@ -361,10 +375,11 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
             }
             Ok(Submitted { run, replay: false, notes, preparing: true })
         }
-        Prepared::Run { mut submit, mut notes, offers } => {
+        Prepared::Run { mut submit, mut notes, offers, unwritten } => {
             submit.spec.priority = ask.priority;
+            submit.prompt = asked.clone().unwrap_or(submit.prompt);
             // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
-            submit.placed |= as_new.is_some();
+            submit.placed |= placed || as_new.is_some();
             if let Some(auto) = auto_note {
                 notes.insert(0, auto);
             }
@@ -377,16 +392,17 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
                 crate::store::Task::None if submit.kind == ::api::calcifer::Kind::Warm => crate::store::Task::Warm,
                 job => job,
             };
-            let mut submitted = match calcifer.submit_under(key, &digest, submit, task).await.map_err(refused) {
+            let mut submitted = match calcifer.submit_under(key, &digest, submit, task, unwritten).await.map_err(refused) {
                 // The machine placement chose went as it was sent (a pod releasing itself that second, cl-920): placed again, once.
                 Err(e) if (ask.on.len() != 1 || as_new.is_some()) && crate::project::GONE.contains(&e.code.as_str()) => {
                     if let Some(AsNew { on, gpus }) = as_new.take() {
                         (ask.on, ask.gpus) = (on, gpus);
                     }
-                    let Prepared::Run { mut submit, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
+                    let Prepared::Run { mut submit, unwritten, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
                     submit.spec.priority = ask.priority;
+                    submit.prompt = asked.unwrap_or(submit.prompt);
                     offer = None;
-                    calcifer.submit_under(key, &digest, submit, task).await.map_err(refused)?
+                    calcifer.submit_under(key, &digest, submit, task, unwritten).await.map_err(refused)?
                 }
                 submitted => submitted?,
             };
@@ -982,7 +998,7 @@ pub(crate) fn asked(row: &crate::store::RunRow) -> Option<api::calcifer::RunAske
     if !models.is_empty() {
         input.insert("models".into(), models.into());
     }
-    Some(api::calcifer::RunAsked { target: row.target.clone(), input, seed })
+    Some(api::calcifer::RunAsked { target: row.target.clone(), input, seed, prompt: Default::default() })
 }
 
 /// The ask's identity: what it asks, whatever price it was quoted since.
@@ -991,9 +1007,73 @@ pub(crate) fn digest(ask: &RunRequest) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(serde_json::to_vec(&asked).expect("serializes"))))
 }
 
+/// What a call's record keeps of its prompt beside its input, as its job.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Prompt {
+    #[serde(flatten)]
+    pub(crate) unwritten: Option<Unwritten>,
+    #[serde(default)]
+    pub(crate) asked: api::calcifer::AskedPrompt,
+}
+
+impl Prompt {
+    /// The job that keeps it; none when there's nothing to keep.
+    pub(crate) fn job(&self) -> Option<Vec<u8>> {
+        (self.unwritten.is_some() || !self.asked.is_empty()).then(|| serde_json::to_vec(self).expect("serializes"))
+    }
+}
+
+/// A run's prompt still to be rewritten: its driver has it done before it sends the run (cl-1578).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Unwritten {
+    pub(crate) rewriting: crate::enhance::Rewriting,
+    /// The field of the run's payload the prompt is in.
+    field: String,
+}
+
+impl Unwritten {
+    /// What `run` is sent with once its prompt is `words`, and the words it held.
+    pub(crate) fn payload(&self, run: &crate::store::RunRow, words: &str) -> Option<(v1::Json, std::collections::BTreeMap<String, String>)> {
+        let typed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
+        let mut sent = typed.clone();
+        crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words)
+            .then(|| (bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent)))
+    }
+
+    /// Holds the pictures its rewriter reads where the rewrite's run finds them, from the run's own inputs in `given`: `cozy run` may have
+    /// read them from their paths, or their upload be gone since (cl-1496).
+    pub(crate) async fn hold_pictures(&self, api: &Arc<Api>, project: Option<&str>, given: std::path::PathBuf) {
+        let pictures: Vec<::api::ids::Digest> = self.rewriting.input.get("images").and_then(serde_json::Value::as_array).into_iter().flatten()
+            .filter_map(|picture| picture.as_str()?.parse().ok()).collect();
+        if pictures.is_empty() {
+            return;
+        }
+        let (api, project) = (api.clone(), project.map(str::to_owned));
+        let scope_root = crate::private_io::current().map(|scope| scope.storage.view_root);
+        let _ = tokio::task::spawn_blocking(move || {
+            for digest in pictures {
+                let already_held = match scope_root.as_deref() {
+                    Some(root) => files::held_for(root, &digest).is_some(),
+                    None => files::held(&digest).is_some(),
+                };
+                if already_held {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(given.join(hex::encode(digest.bytes()))) {
+                    let _ = match project.as_deref() {
+                        Some(project) => files::hold_in(&api, project, &bytes),
+                        None => files::hold(&bytes),
+                    };
+                }
+            }
+        })
+        .await;
+    }
+}
+
 enum Prepared {
-    /// The submission, what binding it said, and its machines' offers where they were asked, for each copy quoted.
-    Run { submit: SubmitRun, notes: Vec<Note>, offers: Vec<Vec<crate::placement::Offer>> },
+    /// The submission, what binding it said, its machines' offers where they were asked, for each copy quoted, and its prompt to rewrite.
+    Run { submit: SubmitRun, notes: Vec<Note>, offers: Vec<Vec<crate::placement::Offer>>, unwritten: Option<Unwritten> },
     /// Local code's install, still running.
     Install(api::calcifer::Run),
     /// cozy's own update for the release the run takes (cl-978), and the line it says.
@@ -1062,7 +1142,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
     )?;
     let set = candidates.machines;
-    let placement_warnings = candidates.warnings;
+    let (encrypted, placement_warnings) = (candidates.encrypted, candidates.warnings);
     let mut on = set.first().cloned().unwrap_or_else(|| default_on(api));
     validate_provisioning_gpus(&on, ask.gpus, ask.warm.is_some())?;
     // A machine on an older minor this computer may move is updated first, which the client follows, then asks again (cl-1069). Before
@@ -1205,7 +1285,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, ask.priority, count, !estimates, &preferred_machines).await;
+            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
@@ -1214,7 +1294,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             // None of them can run it (no room for its weights; no GPU, and nothing measured says it runs without one;
             // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
             if let Err(e) = &chosen
-                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS)
+                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
                 && !estimates
                 && !named_gpuless
             {
@@ -1248,122 +1328,38 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if purpose == For::Run && !remote_inputs.is_empty() {
         resolve_remote_inputs_for_target(api, &mut submit, &mut notes, remote_inputs).await?;
     }
-    // Bug 1 (`cl-1496`): honor `--rewriter` / `--no-enhance` (and Settings `calcifer.prompt_enhancer`)
-    // on direct `cozy run` invocations during execution (never during quotes, estimates, warming,
-    // quantize, or internal plain calls).
+    // `--rewriter`, `--no-enhance` and Settings (`calcifer.prompt_enhancer`) hold for a direct run too (cl-1496), never for a quote, an estimate,
+    // a warm set, a quantization or a plain call that names no rewriter.
+    let bound = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
+    let mut unwritten = None;
+    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
+        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
+            true => Some(direct_enhancer_mode.to_string()),
+            false => ask.plain.then(|| "off".into()),
+        };
+    }
     if purpose == For::Run
         && ask.warm.is_none()
         && !ask.recipes
-        && !ask.plain
+        && (!ask.plain || ask.rewriter.is_some())
         && !interface.runs_recipes(callable)
+        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
+        && let Some(field) = crate::project::binder::primary_prompt_field(callable)
+        && let Some(canonical) = bound.as_ref().and_then(|payload| crate::enhance::compile_bound_prompt(callable, payload))
     {
-        if direct_enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
-            && !callable.no_enhance
-            && !crate::enhance::is_non_enhanced_package(package)
-            && crate::project::binder::primary_prompt_field(callable).is_some()
-        {
-            let eligible = ::api::builtins::find(package).is_some()
-                || interface.prompt_guide.is_some()
-                || ask.rewriter.is_some();
-            if eligible
-                && let Some(mut payload_map) = submit
-                    .spec
-                    .payload
-                    .as_ref()
-                    .and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok())
-                && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, &payload_map)
-            {
-                // Ensure any local-path reference images attached via `cozy run` (`submit.inputs`)
-                // are held in Calcifer's staged file store so the enhancer run can resolve their
-                // `sha256:...` digests even when they were not uploaded through `ask.paths`.
-                hold_staged_prompt_images(api, submit.project.as_deref(), &canonical, &submit.inputs)
-                    .await;
-                let made = direct_run_made_models(&submit.spec.models);
-                // On a new rental, the enhancement rents the card, GPU count and price agreed to, and
-                // the target run goes to that same machine.
-                let enhance_on = match &submit.on {
-                    On::Machine(_) | On::New(_) => vec![submit.on.clone()],
-                    _ => ask.on.clone(),
-                };
-                let (enhance_agreed, enhance_gpus) = match submit.on {
-                    On::New(_) => (submit.agreed.clone(), ask.gpus),
-                    _ => (None, None),
-                };
-                let outcome = api
-                    .enhancer
-                    .enhance_canonical(
-                        api,
-                        crate::enhance::EnhanceRequest {
-                            package,
-                            entrypoint: &callable.name,
-                            model_target: &named,
-                            callable,
-                            interface: Some(interface),
-                            made: &made,
-                            canonical: &canonical,
-                            mode: direct_enhancer_mode,
-                            project_id: submit.project.as_deref(),
-                            on: enhance_on,
-                            hub: hub.clone(),
-                            agreed: enhance_agreed,
-                            gpus: enhance_gpus,
-                            priority: ask.priority,
-                            force: false,
-                            hard_fail: false,
-                            cancel: None,
-                        },
-                    )
-                    .await?;
-                // Reuse the newly rented pod on BOTH `Enhanced` and `Skipped` outcomes so
-                // a failed/empty enhancement never causes `submit` to double-rent a second GPU pod,
-                // while `rented_new` guarantees we never divert onto an unrelated existing machine.
-                let (rented_machine, rented_new) = match &outcome {
-                    crate::enhance::EnhanceOutcome::Enhanced(res) if !res.reused => {
-                        (res.executed_machine.as_deref(), res.rented_new)
-                    }
-                    crate::enhance::EnhanceOutcome::Skipped {
-                        executed_machine,
-                        rented_new,
-                        ..
-                    } => (executed_machine.as_deref(), *rented_new),
-                    _ => (None, false),
-                };
-                if matches!(submit.on, On::New(_))
-                    && rented_new
-                    && let Some(machine) = rented_machine
-                    && api.machines.gone(machine).is_none()
-                {
-                    submit.on = On::Machine(machine.to_owned());
-                    submit.spec.gpus = 0;
-                }
-                match outcome {
-                    crate::enhance::EnhanceOutcome::Enhanced(res) => {
-                        if crate::enhance::apply_enhanced_prompt_to_payload(
-                            callable,
-                            &mut payload_map,
-                            &res.prompt,
-                        ) {
-                            let canonical_json =
-                                bind::json_object(&payload_map);
-                            submit.spec.payload = Some(canonical_json);
-                            notes.push(Note {
-                                level: NoteLevel::Info,
-                                message: format!(
-                                    "Prompt enhanced by {} ({}).",
-                                    res.rewriter_label, res.rewriter
-                                ),
-                            });
-                        }
-                    }
-                    crate::enhance::EnhanceOutcome::Skipped { note, .. } => {
-                        notes.push(Note {
-                            level: NoteLevel::Warning,
-                            message: note,
-                        });
-                    }
-                    crate::enhance::EnhanceOutcome::Off => {}
-                }
-            }
+        let prompt = crate::enhance::PromptFor {
+            package,
+            entrypoint: &callable.name,
+            model_target: &named,
+            callable,
+            interface: Some(interface),
+            made: &direct_run_made_models(&submit.spec.models),
+            canonical: &canonical,
+            mode: direct_enhancer_mode,
+        };
+        if let Some(rewriting) = prompt.rewriting() {
+            notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
+            unwritten = Some(Unwritten { rewriting, field: field.to_owned() });
         }
     }
     // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
@@ -1388,7 +1384,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     }
     notes.extend(resolved.moved(api, &submit.on));
     notes.extend(cozy);
-    Ok(Prepared::Run { submit, notes, offers })
+    Ok(Prepared::Run { submit, notes, offers, unwritten })
 }
 
 /// Resolves the effective prompt enhancer mode for a direct `cozy run` request, honoring
@@ -1417,51 +1413,6 @@ pub(crate) fn resolve_direct_run_enhancer_mode(
         });
     }
     Ok(global)
-}
-
-/// Ensures any local-path image inputs bound into `submit.inputs` are held in Calcifer's staged
-/// file store before dispatching the enhancer run, so `_/prompt-enhancer/enhance` can resolve
-/// their `sha256:...` digests even when `cozy run` read local paths directly (`cl-1496`).
-async fn hold_staged_prompt_images(
-    api: &Arc<Api>,
-    project_id: Option<&str>,
-    canonical: &::api::canonical_prompt::CanonicalPrompt,
-    inputs: &[StagedInput],
-) {
-    let paths: Vec<(::api::ids::Digest, std::path::PathBuf)> = canonical
-        .media
-        .iter()
-        .filter(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"))
-        .filter_map(|m| {
-            let digest: ::api::ids::Digest = m.asset.parse().ok()?;
-            let staged = inputs.iter().find(|s| s.digest == digest)?;
-            Some((digest, staged.path.clone()))
-        })
-        .collect();
-    if paths.is_empty() {
-        return;
-    }
-    let api_hold = api.clone();
-    let project = project_id.map(str::to_owned);
-    let scope_root = crate::private_io::current().map(|scope| scope.storage.view_root);
-    let _ = tokio::task::spawn_blocking(move || {
-        for (digest, path) in paths {
-            let already_held = match scope_root.as_deref() {
-                Some(root) => files::held_for(root, &digest).is_some(),
-                None => files::held(&digest).is_some(),
-            };
-            if already_held {
-                continue;
-            }
-            if let Ok(bytes) = std::fs::read(&path) {
-                let _ = match project.as_deref() {
-                    Some(proj) => files::hold_in(&api_hold, proj, &bytes),
-                    None => files::hold(&bytes),
-                };
-            }
-        }
-    })
-    .await;
 }
 
 /// Converts bound `RunSpec.models` choices into the `{"models": {<slot>: <ref>}}` shape expected
@@ -1616,7 +1567,6 @@ async fn call(
         lane: ask.lane.clone().unwrap_or_default(),
         attention_kernel: ask.attention_kernel.as_deref().unwrap_or_default(),
         attention_capture: ask.attention_capture.as_deref().unwrap_or_default(),
-        verify_plan: ask.verify_plan,
     };
     let target = format!("{}/{}", code.package, callable.name);
     let (spec, bound, out) = match ask.warm {
@@ -2165,7 +2115,7 @@ pub(crate) fn kind(spec: &v1::RunSpec) -> RunKind {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use api::calcifer::RunRequest;
@@ -2354,13 +2304,11 @@ mod tests {
     }
 
     async fn film_at(dir: &std::path::Path, hub: api::config::Origin) -> (std::sync::Arc<crate::api::Api>, String, String) {
-        let home = platform::paths::Home::under(&dir.join("home"));
-        home.open().unwrap();
-        signed_in(&home, &hub);
-        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
-        let cfg = api::config::Config { hub_url: hub, ..Default::default() };
-        let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir, &cfg, false);
-        let api = crate::api::Api::new(calcifer, machines, "film-test");
+        signed_in(&platform::paths::Home::under(&dir.join("home")), &hub);
+        film_of(calcifer_in(dir, hub), dir).await
+    }
+
+    async fn film_of(api: std::sync::Arc<crate::api::Api>, dir: &std::path::Path) -> (std::sync::Arc<crate::api::Api>, String, String) {
         let routes = crate::project::routes(&api).with_state(api.clone());
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listen.local_addr().unwrap());
@@ -2370,6 +2318,376 @@ mod tests {
             .send().await.unwrap().json().await.unwrap();
         let id = made["id"].as_str().unwrap_or_else(|| panic!("no project: {made}")).to_owned();
         (api, base, id)
+    }
+
+    /// The Calcifer of the home in `dir`.
+    fn calcifer_in(dir: &std::path::Path, hub: api::config::Origin) -> std::sync::Arc<crate::api::Api> {
+        let home = platform::paths::Home::under(&dir.join("home"));
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config { hub_url: hub, ..Default::default() };
+        let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir, &cfg, false);
+        crate::api::Api::new(calcifer, machines, "film-test")
+    }
+
+    /// The rental `name` is up: it takes each run it's sent, and ends none.
+    fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
+        up_with(api, rented(dir, name, ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::new);
+    }
+
+    fn up_with(api: &crate::api::Api, row: crate::store::MachineRow, machine: fn(&str) -> crate::compute_machine::tests::FakeMachine) {
+        let address = format!("in-process://{}", row.name);
+        let machine = machine(&address);
+        let endpoint = crate::store::Endpoint { worker_id: row.name.clone(), address, addresses: vec![], pin: [0; 32] };
+        let row = crate::store::MachineRow { endpoint: Some(endpoint), state: ::api::calcifer::MachineState::Ready, ..row };
+        api.calcifer.put_machine_with_link(&row, crate::link::Link::from_machine(std::sync::Arc::new(machine))).unwrap();
+    }
+
+    /// Waits until a run of project `id` is `wanted`.
+    async fn run_that(api: &crate::api::Api, id: &str, what: &str, wanted: impl Fn(&crate::store::RunRow) -> bool) -> crate::store::RunRow {
+        let runs = || api.calcifer.project_store(id).unwrap().runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+        let found = async {
+            loop {
+                if let Some(run) = runs().into_iter().find(&wanted) {
+                    return run;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), found).await.unwrap_or_else(|_| {
+            let runs: Vec<_> = runs().iter().map(|run| serde_json::to_string(&api.calcifer.record(run).unwrap()).unwrap()).collect();
+            panic!("no run {what}: {runs:#?}")
+        })
+    }
+
+    fn rewrites(run: &crate::store::RunRow) -> bool {
+        run.target.contains("prompt-enhancer") && run.state == crate::store::State::Accepted
+    }
+
+    fn sent_prompt(run: &crate::store::RunRow) -> String {
+        let payload: serde_json::Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+        payload["prompt"].as_str().or(payload["prompt"]["text"].as_str()).unwrap_or_else(|| panic!("{payload}")).to_owned()
+    }
+
+    /// Runs `test` on Calcifer's own stack size (`serve::runtime`).
+    fn deep(test: impl Future<Output = ()> + Send + 'static) {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
+        let ended = runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(200), tokio::spawn(test)).await });
+        ended.expect("it never ends").unwrap();
+    }
+
+    /// Signed out, with a Hub that doesn't answer: a run goes to its machine all the same.
+    fn offline(dir: &std::path::Path) -> std::sync::Arc<crate::api::Api> {
+        calcifer_in(dir, api::config::Origin::parse("http://127.0.0.1:9").unwrap())
+    }
+
+    const REWRITTEN: &str = "A tabby cat on a sunlit sill.";
+
+    /// A run whose prompt is to be rewritten is answered and listed at once, and its machine gets the rewriter's words, or its own if the
+    /// rewriter failed. Asked again meanwhile, it's the same run.
+    #[test]
+    fn a_run_is_there_while_its_prompt_is_rewritten() {
+        deep(async {
+            for fails in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+                api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+                let client = reqwest::Client::new();
+                let runs = format!("{base}/v1/projects/{id}/runs");
+                let ask = async || {
+                    let body = serde_json::json!({"target": "flux.3-klein/image", "on": ["rental"], "input": {"prompt": "a cat"}});
+                    let answer = client.post(format!("{runs}/submit")).header("idempotency-key", "cat").json(&body).send().await.unwrap();
+                    let (status, said) = (answer.status(), answer.json::<serde_json::Value>().await.unwrap());
+                    assert!(status.is_success(), "{said}");
+                    said
+                };
+                let waits = async |run: &str, what: &str| loop {
+                    let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
+                    if shown["waiting"] == what {
+                        break shown;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                };
+                let said = tokio::time::timeout(std::time::Duration::from_secs(60), ask()).await.expect("no answer before its rewrite");
+                assert!(said["notes"].to_string().contains("Its prompt is rewritten first"), "{said}");
+                let run = said["run"]["id"].as_str().unwrap().to_owned();
+                let listed: serde_json::Value = client.get(&runs).send().await.unwrap().json().await.unwrap();
+                assert_eq!(listed["runs"].as_array().unwrap().iter().map(|run| run["id"].as_str().unwrap()).collect::<Vec<_>>(), [&run], "{listed}");
+                waits(&run, "waiting for rental to start up").await;
+
+                up(&api, dir.path(), "rental");
+                let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
+                let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
+                assert_eq!((rewrite.machine.as_deref(), rewrite.pinned), (Some("rental"), true));
+                assert_eq!(waits(&run, "waiting for its prompt to be rewritten").await["status"], "queued");
+                let again = ask().await;
+                assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
+
+                api.calcifer.ended_here(&rewrite.id, match fails {
+                    false => Ok(serde_json::json!({"prompt": REWRITTEN})),
+                    true => Err(::api::error::Error::new(::api::error::Kind::Unavailable, "no_words", "It wrote nothing.")),
+                });
+                let sent = run_that(&api, &id, "is sent", |row| row.id.as_str() == run && row.state == crate::store::State::Accepted).await;
+                assert_eq!(sent_prompt(&sent), if fails { "a cat" } else { REWRITTEN });
+                // What Run again starts from: the words as typed, wherever others were sent.
+                let asked = client.get(format!("{runs}/{run}?detail=full")).send().await.unwrap().json::<serde_json::Value>().await.unwrap()["request"].take();
+                assert_eq!((asked["input"]["prompt"]["text"].as_str(), asked["prompt"]["typed"]["prompt"].as_str()), match fails {
+                    false => (Some(REWRITTEN), Some("a cat")),
+                    true => (Some("a cat"), None),
+                });
+                assert!(api.calcifer.prompt(&sent).unwrap().unwritten.is_none());
+                let log = serde_json::to_string(&store.events_after(&run, 0).unwrap()).unwrap();
+                assert!(log.contains(if fails { "It wrote nothing." } else { "Prompt enhanced by" }), "{log}");
+                api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// `Target::rewrites` is what a run does that says nothing of a rewriter, for each function of Cozy's own that a prompt alone runs.
+    #[test]
+    fn a_target_says_whether_a_run_of_it_is_rewritten() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+            let on = super::On::Machine("rental".into());
+            let (mut rewritten, mut typed) = (vec![], vec![]);
+            for package in ::api::builtins::all() {
+                for function in package.interface().public() {
+                    let target = format!("{}/{function}", package.package);
+                    let ask = RunRequest {
+                        target: target.clone(), on: vec![on.clone()], project: Some(id.clone()),
+                        input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+                    };
+                    let Ok(super::Prepared::Run { unwritten, .. }) = super::prepare(&api, &target, &ask, super::For::Run).await else { continue };
+                    let said = super::target::describe(&api, "", &target, None, None, &on).await.expect(&target);
+                    assert_eq!(said.rewrites, unwritten.is_some(), "{target}");
+                    if said.rewrites { rewritten.push(target) } else { typed.push(target) }
+                }
+            }
+            for (of, target) in [(&rewritten, "_/flux.3-klein/image"), (&rewritten, "_/minimax-h3-image/generate"), (&typed, "_/qwen4/ask"), (&typed, "_/prompt-enhancer/enhance")] {
+                assert!(of.iter().any(|name| name == target), "{target}: {rewritten:?}, {typed:?}");
+            }
+            // Another's package is rewritten if it brings a prompt guide.
+            let mut other = ::api::builtins::find("flux.3-klein").unwrap().interface();
+            let image = other.callables.iter().find(|c| c.name == "image").unwrap().clone();
+            for guide in [None, Some("Name the subject first.".to_owned())] {
+                other.prompt_guide = guide;
+                assert_eq!(crate::enhance::rewrites("acme/klein", &other, &image), other.prompt_guide.is_some());
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// The rewriter is given the run's picture also when what was uploaded is gone by then: the run has its own.
+    #[test]
+    fn a_rewrite_reads_the_picture_its_run_was_given() {
+        use base64::Engine as _;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+            let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+            let picture = super::files::hold(&base64::engine::general_purpose::STANDARD.decode(pixel).unwrap()).unwrap();
+            let words = serde_json::json!({"text": "Put image 1 on a beach", "references": [{"key": "it", "role": "reference", "type": "image", "file": picture}]});
+            let ask = RunRequest {
+                target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                input: serde_json::json!({"prompt": words}).as_object().cloned(), ..Default::default()
+            };
+            super::request(&api, "beach", ask).await.unwrap();
+            std::fs::remove_file(super::files::held(&picture).unwrap()).unwrap();
+            assert!(super::files::held(&picture).is_none());
+            up(&api, dir.path(), "rental");
+            let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
+            assert_eq!(rewrite.inputs.iter().map(|(digest, _)| digest).collect::<Vec<_>>(), [&picture]);
+            api.down().await.unwrap();
+        });
+    }
+
+    /// A rental whose end is asked takes no rewrite: the run leaves it unsent, once, and has its prompt rewritten on another machine, one
+    /// its project keeps beside that rental, or with none, the next to come up. One asked on that rental fails, as it runs nowhere else.
+    #[test]
+    fn a_run_leaves_an_ending_rental_before_its_prompt_is_rewritten() {
+        use crate::{compute_machine::tests::FakeMachine, store::{RunStore, State}};
+        deep(async {
+            for (placed, kept) in [(true, vec!["rental", "second"]), (true, vec!["rental"]), (false, vec![])] {
+                let dir = tempfile::tempdir().unwrap();
+                let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+                let booting = crate::store::MachineRow { rental_id: Some("r-1".into()), ..rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting) };
+                let store = api.calcifer.maintenance_store();
+                store.put_machine(&booting).unwrap();
+                let second = || {
+                    up_with(&api, rented(dir.path(), "second", ::api::calcifer::MachineState::Ready), FakeMachine::serving);
+                    api.machines.watch(&store.machine("second").unwrap().unwrap());
+                };
+                if kept.len() == 2 {
+                    second();
+                }
+                let keep = reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", "kept").json(&serde_json::json!({"machines": kept}));
+                assert!(keep.send().await.unwrap().status().is_success());
+                let ask = RunRequest {
+                    target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                    input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+                };
+                let run = super::request_vlm(&api, "cat", ask, placed).await.unwrap().run.id;
+                store.begin_ask(&crate::store::Ask {
+                    key: "end-r-1".into(), kind: crate::store::AskKind::End, hub: booting.hub.clone(), digest: "r-1".into(), body: b"{}".to_vec(),
+                    machine: Some("rental".into()), run: None, state: crate::store::AskState::Pending, reason: None,
+                }).unwrap();
+                up_with(&api, booting, FakeMachine::serving);
+                assert!(api.machines.pending_end("rental").unwrap().is_some());
+                if !placed {
+                    let failed = run_that(&api, &id, "left the rental", |row| row.id == run && row.state == State::Settled).await;
+                    let why = failed.reason.unwrap_or_default().message;
+                    assert!(why.contains("(--on), so it runs nowhere else"), "{why}");
+                    api.down().await.unwrap();
+                    continue;
+                }
+                if kept.len() == 1 {
+                    let left = run_that(&api, &id, "left the rental", |row| row.id == run && row.machine.is_none()).await;
+                    assert_eq!((left.state, sent_prompt(&left)), (State::Queued, "a cat".into()));
+                    assert!(api.calcifer.prompt(&left).unwrap().unwritten.is_some());
+                    // Long enough for it to go there again and again, as it once did.
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    second();
+                }
+                let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
+                assert_eq!(rewrite.machine.as_deref(), Some("second"));
+                api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"prompt": REWRITTEN})));
+                let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == State::Accepted).await;
+                assert_eq!((sent.machine.as_deref(), sent_prompt(&sent)), (Some("second"), REWRITTEN.into()));
+                let log = RunStore::Project(api.calcifer.project_store(&id).unwrap()).events_after(run.as_str(), 0).unwrap();
+                let log: Vec<String> = log.iter().map(|event| serde_json::to_string(event).unwrap()).collect();
+                let times = |text: &str| log.iter().filter(|line| line.contains(text)).count();
+                assert_eq!((times("rental is ending"), times("Cozy placed it")), (1, 1), "{log:#?}");
+                api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// Canceled while its prompt is rewritten, a run ends with its rewrite. Retried, it has its prompt rewritten. Failed after that and
+    /// retried, it's sent the same words, and still knows the ones that were typed.
+    #[test]
+    fn a_run_canceled_before_its_prompt_is_rewritten_ends_its_rewrite() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            let client = reqwest::Client::new();
+            let runs = format!("{base}/v1/projects/{id}/runs");
+            let post = async |to: String, body: serde_json::Value| {
+                let answer = client.post(&to).header("idempotency-key", &to).json(&body).send().await.unwrap();
+                let (status, said) = (answer.status(), answer.json::<serde_json::Value>().await.unwrap());
+                assert!(status.is_success(), "{said}");
+                said
+            };
+            let said = post(format!("{runs}/submit"), serde_json::json!({"target": "flux.3-klein/image", "on": ["rental"], "input": {"prompt": "a cat"}})).await;
+            let run = said["run"]["id"].as_str().unwrap().to_owned();
+            let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
+            assert_eq!(post(format!("{runs}/{run}/cancel"), serde_json::json!({})).await["status"], "canceled");
+            let _ = run_that(&api, &id, "is its canceled rewrite", |row| row.id == rewrite.id && row.cancel_requested).await;
+
+            let retried = post(format!("{runs}/{run}/retry"), serde_json::json!({})).await;
+            let retried = retried["run"]["id"].as_str().unwrap_or_else(|| panic!("{retried}")).to_owned();
+            let rewrite = run_that(&api, &id, "rewrites it again", |row| rewrites(row) && !row.cancel_requested).await;
+            api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"prompt": REWRITTEN})));
+            let sent = run_that(&api, &id, "is sent", |row| row.id.as_str() == retried && row.state == crate::store::State::Accepted).await;
+            assert_eq!(sent_prompt(&sent), REWRITTEN);
+            api.calcifer.ended_here(&sent.id, Err(::api::error::Error::new(::api::error::Kind::Unavailable, "no_picture", "It made nothing.")));
+            let _ = run_that(&api, &id, "failed", |row| row.id == sent.id && row.state == crate::store::State::Settled).await;
+
+            let retried = post(format!("{runs}/{}/retry", sent.id), serde_json::json!({})).await;
+            let again = run_that(&api, &id, "is sent again", |row| retried["run"]["id"] == row.id.as_str() && row.state == crate::store::State::Accepted).await;
+            assert_eq!(sent_prompt(&again), REWRITTEN);
+            assert_eq!(serde_json::json!(api.calcifer.prompt(&again).unwrap().asked), serde_json::json!({"typed": {"prompt": "a cat"}}));
+            api.down().await.unwrap();
+        });
+    }
+
+    /// A run that was to go out as typed says so, for the one asked again from it.
+    #[test]
+    fn a_run_keeps_that_its_prompt_was_not_to_be_rewritten() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            let ask = RunRequest {
+                target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()), no_enhance: true,
+                input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+            };
+            let run = super::request(&api, "cat", ask).await.unwrap().run.id;
+            let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
+            assert_eq!(sent_prompt(&sent), "a cat");
+            assert_eq!(serde_json::json!(api.calcifer.prompt(&sent).unwrap().asked), serde_json::json!({"rewriter": "off"}));
+            api.down().await.unwrap();
+        });
+    }
+
+    /// The rental lost while the prompt is rewritten, a run nobody named it for goes back to the queue with its rewrite, and on with it elsewhere.
+    #[test]
+    fn a_run_and_its_rewrite_outlive_their_rental() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            let ask = RunRequest {
+                target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+            };
+            let run = super::request_vlm(&api, "cat", ask, true).await.unwrap().run.id;
+            let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await.id;
+            api.calcifer.machine_ended("rental", "its host is gone").unwrap();
+            // Their drivers see the rental's end too, so either puts them back.
+            for left in [&run, &rewrite] {
+                let left = run_that(&api, &id, "left the rental", |row| row.id == *left && row.machine.is_none()).await;
+                assert_eq!(left.state, crate::store::State::Queued);
+            }
+
+            up(&api, dir.path(), "second");
+            let store = api.calcifer.project_store(&id).unwrap();
+            for id in [&run, &rewrite] {
+                assert!(store.place(id.as_str(), "second").unwrap());
+                api.calcifer.wake(id);
+            }
+            let _ = run_that(&api, &id, "rewrites it there", |row| rewrites(row) && row.machine.as_deref() == Some("second")).await;
+            api.calcifer.ended_here(&rewrite, Ok(serde_json::json!({"prompt": REWRITTEN})));
+            let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
+            assert_eq!((sent.machine.as_deref(), sent_prompt(&sent)), (Some("second"), REWRITTEN.into()));
+            api.down().await.unwrap();
+        });
+    }
+
+    /// A Calcifer that stops while a run's prompt is rewritten leaves the run, and the next one has it rewritten.
+    #[test]
+    fn a_run_outlives_a_stop_while_its_prompt_is_rewritten() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            let ask = RunRequest {
+                target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+            };
+            let run = super::request(&api, "cat", ask).await.unwrap().run.id;
+            let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
+            let first = run_that(&api, &id, "rewrites its prompt", rewrites).await.id;
+            api.down().await.unwrap();
+            let left = store.run(run.as_str()).unwrap().unwrap();
+            assert_eq!((left.state, sent_prompt(&left)), (crate::store::State::Queued, "a cat".into()));
+            drop(store);
+            api.machines.close();
+            api.calcifer.close();
+            drop(api);
+
+            let api = offline(dir.path());
+            up(&api, dir.path(), "rental");
+            let _open = api.projects.store(&api, &id).await.unwrap();
+            let rewrite = run_that(&api, &id, "rewrites it after the start", |row| rewrites(row) && row.id != first).await;
+            api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"prompt": REWRITTEN})));
+            let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
+            assert_eq!(sent_prompt(&sent), REWRITTEN);
+            api.down().await.unwrap();
+        });
     }
 
     /// The TS, Python and Rust SDKs name the project in the route alone; its recorded request holds it.
@@ -2493,7 +2811,7 @@ mod tests {
     }
 
     /// Signs the computer whose home is `home` in to `hub`, as `cozy login` leaves it.
-    fn signed_in(home: &platform::paths::Home, hub: &api::config::Origin) {
+    pub(crate) fn signed_in(home: &platform::paths::Home, hub: &api::config::Origin) {
         use base64::Engine as _;
         let key = api::machine::capability::MlDsa65Keypair::generate().unwrap().to_pkcs8().unwrap();
         let key = serde_json::json!({
@@ -3050,7 +3368,7 @@ mod tests {
         assert_eq!(canonical.media[0].label, "image 1");
         assert_eq!(canonical.aspect_ratio.as_deref(), Some("16:9"));
         assert!(crate::enhance::apply_enhanced_prompt_to_payload(
-            klein_call,
+            "prompt",
             &mut payload,
             "A vivid shot of image 1 riding a maple skateboard down a sunlit street."
         ));

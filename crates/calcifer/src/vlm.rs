@@ -392,6 +392,13 @@ async fn wait_canceled(cancel: Option<&mut watch::Receiver<bool>>) {
     }
 }
 
+/// The code of what a stop of Calcifer cut off: it didn't fail, and what asked for it asks again after the start.
+pub(crate) const STOPPING: &str = "calcifer_stopping";
+
+fn stopping() -> Error {
+    Error::new(Kind::Unavailable, STOPPING, "Calcifer is stopping.")
+}
+
 struct CalciferRunGuard {
     api: Arc<Api>,
     id: RunId,
@@ -408,15 +415,6 @@ impl Drop for CalciferRunGuard {
     }
 }
 
-/// Outcome of an internal JSON package call (`vlm::run_json_call`), preserving the executing
-/// machine and whether this call provisioned a new rental even on terminal run failure so
-/// callers that rent can reuse the newly rented pod instead of double-renting (`cl-1496`).
-pub(crate) struct JsonCallOutcome {
-    pub result: Result<Value, Error>,
-    pub executed_machine: Option<String>,
-    pub rented_new: bool,
-}
-
 /// A question put to a VLM: its run, followed to its end. Dropped before that, the run is canceled.
 struct Asked {
     guard: CalciferRunGuard,
@@ -428,37 +426,12 @@ struct Asked {
 }
 
 impl Asked {
-    fn execution_facts(&self) -> (Option<String>, bool) {
-        let (calcifer, id) = (&self.guard.api.calcifer, self.guard.id.as_str());
-        let row = calcifer
-            .run_store(id)
-            .and_then(|store| store.run(id))
-            .ok()
-            .flatten();
-        let machine = self
-            .run
-            .machine
-            .clone()
-            .or_else(|| row.as_ref().and_then(|r| r.machine.clone()));
-        let rented_new = row
-            .as_ref()
-            .is_some_and(|r| r.wants.starts_with("new:"));
-        (machine, rented_new)
-    }
-
     /// Awaits terminal completion and returns the settled run's JSON result document.
-    async fn result_value(self) -> Result<Value, Error> {
-        self.into_json_call_outcome().await?.result
-    }
-
-    /// Awaits terminal completion and returns [`JsonCallOutcome`], preserving `executed_machine`
-    /// and `rented_new` even when the run ends in `Failed`/`Canceled` so callers that rent do not
-    /// double-rent a second GPU pod (`cl-1496`).
-    async fn into_json_call_outcome(mut self) -> Result<JsonCallOutcome, Error> {
+    async fn result_value(mut self) -> Result<Value, Error> {
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
                 received = self.tail.recv() => received,
-                () = wait_canceled(Some(&mut self.stop)) => return Err(Error::new(Kind::Unavailable, "calcifer_stopping", "Calcifer is stopping.")),
+                () = wait_canceled(Some(&mut self.stop)) => return Err(stopping()),
                 () = wait_canceled(self.cancel.as_mut()) => return Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled.")),
             };
             match received {
@@ -474,38 +447,19 @@ impl Asked {
                         self.run = run;
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(Error::new(
-                        Kind::Unavailable,
-                        "calcifer_stopping",
-                        "Calcifer is stopping.",
-                    ));
-                }
+                Err(broadcast::error::RecvError::Closed) => return Err(stopping()),
             }
         }
         self.guard.ended = true;
-        let (executed_machine, rented_new) = self.execution_facts();
         if self.run.status != Status::Completed {
-            let said = self
-                .run
-                .reason
-                .as_ref()
-                .map(|reason| reason.message.clone());
-            return Ok(JsonCallOutcome {
-                result: Err(Error::new(
-                    Kind::Unavailable,
-                    "vlm_run_failed",
-                    said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
-                )),
-                executed_machine,
-                rented_new,
-            });
+            let said = self.run.reason.map(|reason| reason.message);
+            return Err(Error::new(
+                Kind::Unavailable,
+                "vlm_run_failed",
+                said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
+            ));
         }
-        Ok(JsonCallOutcome {
-            result: Ok(self.run.result.unwrap_or(Value::Null)),
-            executed_machine,
-            rented_new,
-        })
+        Ok(self.run.result.unwrap_or(Value::Null))
     }
 
     /// Completed raw response text + `finish_reason` from the settled run result.
@@ -694,11 +648,7 @@ where
         let received = tokio::select! {
             biased;
             () = wait_canceled(Some(&mut *stop)) => {
-                return Err(Error::new(
-                    Kind::Unavailable,
-                    "calcifer_stopping",
-                    "Calcifer is stopping.",
-                ));
+                return Err(stopping());
             }
             () = wait_canceled(cancel.as_deref_mut()) => {
                 return Err(Error::new(
@@ -803,52 +753,43 @@ fn build_vlm_input(
 /// Invokes a composable Cozy package target (such as `_/prompt-enhancer/enhance` or a custom
 /// third-party `.wasm` prompt enhancer) through Calcifer's unified placement, speculative idle
 /// gating, `preparing: true` retry loop, and cancel-on-drop guard, returning its settled JSON
-/// result document and executing machine name (`cl-1496`).
-#[allow(clippy::too_many_arguments)]
+/// result document (`cl-1496`).
 pub(crate) async fn run_json_call(
     api: &Arc<Api>,
-    project_id: Option<&str>,
-    on: &[On],
-    hub: &str,
-    agreed: Option<&Agreed>,
-    gpus: Option<u32>,
+    place: crate::enhance::Place,
     target: &str,
     input: Map<String, Value>,
-    priority: ::api::machine::Priority,
-    allow_rent: bool,
-    cancel: Option<watch::Receiver<bool>>,
-) -> Result<JsonCallOutcome, Error> {
-    if is_canceled(cancel.as_ref()) {
-        return Err(Error::new(
-            Kind::Conflict,
-            "canceled",
-            "Request was canceled.",
-        ));
-    }
+) -> Result<Value, Error> {
+    let crate::enhance::Place { project, on, placed, hub, priority, cancel } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
     } else {
         hub.to_owned()
     };
-    let asked = submit_internal_run(
-        api,
-        project_id,
-        on,
-        &hub,
-        agreed,
-        gpus,
-        target,
-        input,
-        Vec::new(),
-        Vec::new(),
-        true,
-        priority,
-        allow_rent,
-        cancel,
-    )
-    .await?;
-    asked.into_json_call_outcome().await
+    let ended = async {
+        let asked = submit_internal_run(
+            api,
+            project.as_deref(),
+            &on,
+            placed,
+            &hub,
+            None,
+            target,
+            input,
+            Vec::new(),
+            Vec::new(),
+            true,
+            priority,
+            priority > ::api::machine::Priority::Batch,
+            cancel,
+        )
+        .await?;
+        asked.result_value().await
+    }
+    .await;
+    // A stop cancels it too (`vlm_routes::project_cancel_signal`), whichever is heard first.
+    ended.map_err(|error| if *api.stop_signal().borrow() { stopping() } else { error })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -894,9 +835,9 @@ async fn ask_calcifer_run(
         api,
         project_id,
         on,
+        false,
         hub,
         agreed,
-        None,
         target,
         input,
         vec![format!("model.model={checkpoint}")],
@@ -914,9 +855,9 @@ async fn submit_internal_run(
     api: &Arc<Api>,
     project_id: Option<&str>,
     on: &[On],
+    placed: bool,
     hub: &str,
     agreed: Option<&Agreed>,
-    gpus: Option<u32>,
     target: &str,
     input: Map<String, Value>,
     terms: Vec<String>,
@@ -982,7 +923,6 @@ async fn submit_internal_run(
         loras,
         project: project_id.map(str::to_owned),
         agreed: if allow_rent { agreed.cloned() } else { None },
-        gpus: gpus.filter(|_| allow_rent),
         no_enhance: true,
         plain,
         // An engine before cl-1607 refuses every run of a batch with a priority it doesn't know. `Batch` went to an idle machine (above).
@@ -995,11 +935,7 @@ async fn submit_internal_run(
 
     let (submitted, guard, tail) = loop {
         if *stop.borrow() {
-            return Err(Error::new(
-                Kind::Unavailable,
-                "calcifer_stopping",
-                "Calcifer is stopping.",
-            ));
+            return Err(stopping());
         }
         if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(Error::new(
@@ -1016,7 +952,7 @@ async fn submit_internal_run(
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
         let (owner, ask) = (api.clone(), ask.clone());
         let submitting = async move {
-            let submitted = crate::runs::request(&owner, &key, ask).await?;
+            let submitted = crate::runs::request_vlm(&owner, &key, ask, placed).await?;
             let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
             Ok::<_, Error>((submitted, guard))
         };

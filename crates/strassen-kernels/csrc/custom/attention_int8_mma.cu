@@ -925,11 +925,12 @@ cudaError_t launch_int8_sol_impl(
             (raw_sink_q_blk < layout.num_q_blk) ? raw_sink_q_blk : layout.num_q_blk;
         const int sink_k_end_blk =
             (raw_sink_k_blk < layout.num_k_blk) ? raw_sink_k_blk : layout.num_k_blk;
+        const int q_key_offset = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
         err = launch_sol_route(
             q_c, k_c, thresh, exact_counts, exact_indices, exact_bitmask,
             batch, heads, eff_q_start, q_cta_start, layout.num_q_cta, layout.num_q_blk,
             layout.num_k_blk, layout.num_k_words, sink_q_end_blk, sink_k_end_blk,
-            scale_log2, tau, stream);
+            q_key_offset, scale_log2, tau, stream);
         if (err != cudaSuccess) {
             return err;
         }

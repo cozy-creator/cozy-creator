@@ -77,8 +77,6 @@ pub fn cap_image_file(
 
     let hex_sha = hex::encode(Sha256::digest(&png));
     let digest = format!("sha256:{hex_sha}");
-    fs::create_dir_all(spool_dir)
-        .map_err(|e| format!("create spool dir {}: {e}", spool_dir.display()))?;
     let spool_path = spool_dir.join(format!("sha256-{hex_sha}"));
     if !spool_path.exists() {
         let tmp_path = spool_dir.join(format!(".sha256-{hex_sha}.tmp"));
@@ -109,6 +107,7 @@ mod tests {
     fn cap_image_file_resizes_oversized_images_to_1024_and_keeps_small_images_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let spool = dir.path().join("spool");
+        fs::create_dir(&spool).unwrap();
 
         // 1. Oversized 2048x1024 lossless WebP (zero ffmpeg needed for decode) -> resized to 1024x512 PNG.
         let big_rgba = vec![120u8; 2048 * 1024 * 4];

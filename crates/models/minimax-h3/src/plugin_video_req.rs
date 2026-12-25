@@ -1,4 +1,4 @@
-//! Pure-Rust typed request normalization, story/prompt assembly, and canvas/frame geometry for
+//! Pure-Rust typed request normalization, prompt formatting, and canvas/frame geometry for
 //! **MiniMax-H3** (`_/minimax-h3`: `generate`, `edit`, `retake`, `upscale`, `fl2va_segment`,
 //! `ref2va_segment`, `regenerate_shot`) and **Orbit** (`_/orbit`: `orbit`).
 //!
@@ -18,7 +18,7 @@ use cozy_model_catalog::models::minimax_h3::{
     RetakeInput, UpscaleInput,
 };
 use cozy_model_catalog::models::orbit::OrbitInput;
-use cozy_plugin_spec::{AspectRatio, MediaKind, PromptReference, StagedMedia};
+use cozy_plugin_spec::{AspectRatio, MediaKind, StagedMedia};
 use strassen::adapter::{AttentionBackend, InferenceProfile, SparseAttentionSchedule};
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
@@ -35,9 +35,11 @@ use crate::orbit::{
     OrbitOrchestrationPlan, orbit_metadata_json, plan_orbit_turn,
 };
 use crate::plates::{PlateMode, inject_plate_trigger};
-use crate::ref2va::{RefKind, validate_reference_policy, within_ratio};
-use crate::regenerate::{H3_REGENERATE_STARTS, RegeneratePreset, RegenerateResolution};
-use crate::story::{self as h3_story, SegmentCallOptions, StoryReference, StoryReferenceKind};
+use crate::prompt_format::{
+    self as h3_prompt, PromptReference, PromptReferenceKind, SegmentCallOptions,
+};
+use crate::ref2va::{RefKind, clip_canvas_size, validate_reference_policy, within_ratio};
+use crate::upscale::{H3_UPSCALE_STARTS, UpscalePreset, UpscaleResolution};
 use crate::{
     CanvasSize, H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH,
     H3_FPS, H3_FRAMES_PER_CHUNK, H3_LATENTS_PER_CHUNK, H3_MAX_DURATION_S, H3_MAX_FRAMES,
@@ -78,8 +80,8 @@ pub const fn h3_regular_sparse_schedule(profile: InferenceProfile) -> SparseAtte
     }
 }
 
-/// Canonical MiniMax-H3 Regenerate-2K Sol sparse schedule (`1+rest` Fast / `0+all tau=1.75` Aggressive).
-pub const fn h3_regenerate_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
+/// Canonical MiniMax-H3 2K upscale Sol sparse schedule (`1+rest` Fast / `0+all tau=1.75` Aggressive).
+pub const fn h3_upscale_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
     let (dense_first_steps, tau_x100) = match profile {
         InferenceProfile::Aggressive => (0, 175),
         _ => (1, 100),
@@ -407,15 +409,15 @@ pub(crate) fn resolve_canvas_from_media_dims(raw_w: u32, raw_h: u32) -> Option<(
         .map(|c| (c.width, c.height))
 }
 
-struct ParsedStoryRef {
+struct ParsedPromptRef {
     input: H3ReferenceInput,
-    story: StoryReference,
+    prompt_ref: PromptReference,
     always_include: bool,
 }
 
 fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> String {
     let trimmed = prompt.trim();
-    if h3_story::starts_with_section_header(trimmed) {
+    if h3_prompt::starts_with_section_header(trimmed) {
         let injected = inject_plate_trigger(trimmed, mode);
         if injected == trimmed {
             trimmed.to_owned()
@@ -429,23 +431,23 @@ fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> St
 
 fn classify_media_kind(
     media_kind: MediaKind,
-    image_story_kind: StoryReferenceKind,
+    image_ref_kind: PromptReferenceKind,
     is_anchor_video: bool,
-) -> (RefKind, StoryReferenceKind, usize, &'static str, Option<bool>) {
+) -> (RefKind, PromptReferenceKind, usize, &'static str, Option<bool>) {
     match media_kind {
-        MediaKind::Image => (RefKind::Image, image_story_kind, 0, "Image", Some(false)),
+        MediaKind::Image => (RefKind::Image, image_ref_kind, 0, "Image", Some(false)),
         MediaKind::Video => (
             RefKind::Video,
             if is_anchor_video {
-                StoryReferenceKind::AnchorVideo
+                PromptReferenceKind::AnchorVideo
             } else {
-                StoryReferenceKind::Video
+                PromptReferenceKind::Video
             },
             1,
             "Video",
             None,
         ),
-        MediaKind::Audio => (RefKind::Audio, StoryReferenceKind::Audio, 2, "Audio", Some(true)),
+        MediaKind::Audio => (RefKind::Audio, PromptReferenceKind::Audio, 2, "Audio", Some(true)),
     }
 }
 
@@ -457,7 +459,9 @@ fn resolved_media_kind(media: &StagedMedia) -> MediaKind {
         .unwrap_or(MediaKind::Image)
 }
 
-fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef> {
+fn parse_typed_prompt_references(
+    refs: &[cozy_plugin_spec::PromptReference],
+) -> Vec<ParsedPromptRef> {
     let mut out = Vec::with_capacity(refs.len());
     let mut dedup: BTreeSet<(String, u8, String)> = BTreeSet::new();
     let mut anon_counts = [0usize; 3];
@@ -466,13 +470,13 @@ fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef
             .role
             .as_deref()
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("edit"));
-        let image_story = if is_edit {
-            StoryReferenceKind::EditImage
+        let image_kind = if is_edit {
+            PromptReferenceKind::EditImage
         } else {
-            StoryReferenceKind::from_image_asset_type(r.asset_type.as_deref().unwrap_or(""), false)
+            PromptReferenceKind::from_image_asset_type(r.asset_type.as_deref().unwrap_or(""), false)
         };
-        let (ref_kind, story_kind, slot_idx, prefix, has_audio) =
-            classify_media_kind(resolved_media_kind(&r.media), image_story, is_edit);
+        let (ref_kind, prompt_kind, slot_idx, prefix, has_audio) =
+            classify_media_kind(resolved_media_kind(&r.media), image_kind, is_edit);
         let trimmed_name = r.name.trim();
         let (name, always_include) = if !trimmed_name.is_empty() {
             (trimmed_name.to_owned(), false)
@@ -480,19 +484,19 @@ fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef
             anon_counts[slot_idx] += 1;
             (format!("{prefix} {}", anon_counts[slot_idx]), true)
         };
-        if !dedup.insert((h3_story::name_key(&name), slot_idx as u8, r.media.id().to_owned())) {
+        if !dedup.insert((h3_prompt::name_key(&name), slot_idx as u8, r.media.id().to_owned())) {
             continue;
         }
         let source = MediaSource::from_staged_media(&format!("prompt.references.{idx}.file"), &r.media);
-        let story = StoryReference::new(name, story_kind)
+        let prompt_ref = PromptReference::new(name, prompt_kind)
             .with_description(r.description.as_deref().unwrap_or("").trim().to_owned());
-        out.push(ParsedStoryRef {
+        out.push(ParsedPromptRef {
             input: H3ReferenceInput {
                 kind: ref_kind,
                 source,
                 has_audio,
             },
-            story,
+            prompt_ref,
             always_include,
         });
     }
@@ -639,7 +643,7 @@ fn resolve_duration_and_frames(
 
 struct StandardH3Plan {
     prompt: String,
-    parsed_refs: Vec<ParsedStoryRef>,
+    parsed_refs: Vec<ParsedPromptRef>,
     bound_count: usize,
     first_frame: Option<MediaSource>,
     last_frame: Option<MediaSource>,
@@ -698,7 +702,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         .parsed_refs
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.story.kind == StoryReferenceKind::AnchorVideo)
+        .filter(|(_, r)| r.prompt_ref.kind == PromptReferenceKind::AnchorVideo)
         .map(|(i, _)| i)
         .collect();
     if anchor_ref_indices.len() > 1 || (!anchor_ref_indices.is_empty() && guide_video.is_some()) {
@@ -731,30 +735,30 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     )?;
 
     let (references, call_prompt_opt) = if !plan.parsed_refs.is_empty() || is_plate_edit {
-        let mut story_refs: Vec<StoryReference> = plan
+        let mut prompt_refs: Vec<PromptReference> = plan
             .parsed_refs
             .iter()
             .enumerate()
-            .map(|(idx, r)| r.story.clone().with_source_index(idx))
+            .map(|(idx, r)| r.prompt_ref.clone().with_source_index(idx))
             .collect();
         if is_plate_edit && !has_ref_anchor {
-            story_refs.push(StoryReference::new("Plate", StoryReferenceKind::AnchorVideo));
+            prompt_refs.push(PromptReference::new("Plate", PromptReferenceKind::AnchorVideo));
         }
-        warnings.extend(h3_story::unique_names(&mut story_refs));
+        warnings.extend(h3_prompt::unique_names(&mut prompt_refs));
 
         let mut forced = BTreeSet::new();
-        for sref in &story_refs {
-            if sref.kind == StoryReferenceKind::AnchorVideo {
-                forced.insert(sref.name.clone());
-            } else if let Some(idx) = sref.source_index
+        for pref in &prompt_refs {
+            if pref.kind == PromptReferenceKind::AnchorVideo {
+                forced.insert(pref.name.clone());
+            } else if let Some(idx) = pref.source_index
                 && (idx < plan.bound_count || plan.parsed_refs[idx].always_include)
             {
-                forced.insert(sref.name.clone());
+                forced.insert(pref.name.clone());
             }
         }
-        let call = h3_story::segment_call(
+        let call = h3_prompt::segment_call(
             &plan.prompt,
-            &story_refs,
+            &prompt_refs,
             &SegmentCallOptions {
                 forced,
                 keyframes: plan.first_frame.is_some() || plan.last_frame.is_some(),
@@ -763,7 +767,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         );
         warnings.extend(call.warnings);
 
-        for (idx, bound) in story_refs.iter().take(plan.bound_count).enumerate() {
+        for (idx, bound) in prompt_refs.iter().take(plan.bound_count).enumerate() {
             let selected = call
                 .references
                 .iter()
@@ -778,8 +782,8 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         let final_refs: Vec<H3ReferenceInput> = call
             .references
             .iter()
-            .filter(|sref| sref.kind != StoryReferenceKind::AnchorVideo)
-            .filter_map(|sref| sref.source_index.map(|i| plan.parsed_refs[i].input.clone()))
+            .filter(|pref| pref.kind != PromptReferenceKind::AnchorVideo)
+            .filter_map(|pref| pref.source_index.map(|i| plan.parsed_refs[i].input.clone()))
             .collect();
         if !final_refs.is_empty() {
             let kinds: Vec<RefKind> = final_refs.iter().map(|r| r.kind).collect();
@@ -803,17 +807,17 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         plan.last_frame.is_some(),
     );
     let synthesized_prompt = if execution_mode.is_base_mode() {
-        h3_story::fl2va_prompt(
+        h3_prompt::fl2va_prompt(
             &plan.prompt,
             plan.first_frame.is_some(),
             plan.last_frame.is_some(),
             f64::from(duration_s),
         )
     } else if let Some(call_prompt) = call_prompt_opt {
-        h3_story::encoder_prompt(false, &call_prompt)
+        h3_prompt::encoder_prompt(false, &call_prompt)
     } else {
-        let normalized = h3_story::normalize_prompt_headers(&plan.prompt);
-        h3_story::encoder_prompt(false, &normalized)
+        let normalized = h3_prompt::normalize_prompt_headers(&plan.prompt);
+        h3_prompt::encoder_prompt(false, &normalized)
     };
     let effective_prompt = match plan.plate {
         Some(mode) => inject_plate_trigger_preserving_sections(&synthesized_prompt, mode),
@@ -969,13 +973,13 @@ pub fn prepare_edit_request(
     // A plate supplies motion privately. Without a separate picture, make its
     // opening visible to both encoders as a scene, never a fixed keyframe (#5492).
     if !parsed_refs.iter().any(|r| r.input.kind == RefKind::Image) {
-        parsed_refs.push(ParsedStoryRef {
+        parsed_refs.push(ParsedPromptRef {
             input: H3ReferenceInput {
                 kind: RefKind::Image,
                 source: MediaSource::PlateOpening,
                 has_audio: Some(false),
             },
-            story: StoryReference::new("Plate opening", StoryReferenceKind::WorldState),
+            prompt_ref: PromptReference::new("Plate opening", PromptReferenceKind::WorldState),
             always_include: true,
         });
     }
@@ -1073,8 +1077,8 @@ pub fn prepare_ref2va_segment_request(
         } else {
             false
         };
-        let (ref_kind, story_kind, slot_idx, prefix, has_audio) =
-            classify_media_kind(kind, StoryReferenceKind::Character, is_anchor);
+        let (ref_kind, prompt_kind, slot_idx, prefix, has_audio) =
+            classify_media_kind(kind, PromptReferenceKind::Character, is_anchor);
         let name = match item
             .label
             .as_deref()
@@ -1087,13 +1091,13 @@ pub fn prepare_ref2va_segment_request(
                 format!("{prefix} {}", anon_counts[slot_idx])
             }
         };
-        parsed_refs.push(ParsedStoryRef {
+        parsed_refs.push(ParsedPromptRef {
             input: H3ReferenceInput {
                 kind: ref_kind,
                 source: MediaSource::from_staged_media(&format!("assets[{idx}].asset"), &item.asset),
                 has_audio,
             },
-            story: StoryReference::new(name, story_kind),
+            prompt_ref: PromptReference::new(name, prompt_kind),
             always_include: true,
         });
     }
@@ -1176,21 +1180,21 @@ impl MinimaxH3Request {
         } else {
             H3_DEFAULT_FULL_STEPS
         };
-        let story_refs = vec![
-            StoryReference::new("Image 1", StoryReferenceKind::Character).with_source_index(0),
+        let prompt_refs = vec![
+            PromptReference::new("Image 1", PromptReferenceKind::Character).with_source_index(0),
         ];
         let mut forced = BTreeSet::new();
         forced.insert("Image 1".to_owned());
-        let call = h3_story::segment_call(
+        let call = h3_prompt::segment_call(
             caption,
-            &story_refs,
+            &prompt_refs,
             &SegmentCallOptions {
                 forced,
                 keyframes: true,
                 continues: false,
             },
         );
-        let effective_prompt = h3_story::encoder_prompt(false, &call.prompt);
+        let effective_prompt = h3_prompt::encoder_prompt(false, &call.prompt);
         let first_frame = Some(MediaSource::InlineRgb {
             width,
             height,
@@ -1320,10 +1324,10 @@ impl MinimaxH3Request {
     pub fn refresh_canvas_from_media(&mut self) {
         let holder = self.take().or(self.guide_video.as_ref());
         if let Some((vw, vh)) = holder.and_then(MediaSource::probe_video_dimensions)
-            && let Some((w, h)) = resolve_canvas_from_media_dims(vw, vh)
+            && let Ok(c) = clip_canvas_size(vw, vh)
         {
-            self.width = w;
-            self.height = h;
+            self.width = c.width;
+            self.height = c.height;
             return;
         }
         if self.explicit_dimensions {
@@ -1350,14 +1354,14 @@ impl MinimaxH3Request {
 // Open-H3-Regenerate-2K (`minimax-h3/upscale` & `regenerate_shot`) Request
 // ============================================================================
 
-/// Snap a requested Regenerate-2K strength onto the nearest served start sigma.
-pub fn snap_regenerate_strength(raw: f64) -> std::result::Result<(f64, Option<String>), String> {
+/// Snap a requested 2K upscale strength onto the nearest served start sigma.
+pub fn snap_upscale_strength(raw: f64) -> std::result::Result<(f64, Option<String>), String> {
     if !raw.is_finite() || raw <= 0.0 || raw >= 1.0 {
         return Err(format!(
             "minimax-h3/upscale `denoise` ({raw}) must be finite and in (0, 1) (supported: 0.7, 0.8, 0.909375)"
         ));
     }
-    let nearest = H3_REGENERATE_STARTS
+    let nearest = H3_UPSCALE_STARTS
         .iter()
         .copied()
         .min_by(|a, b| (a - raw).abs().total_cmp(&(b - raw).abs()))
@@ -1367,20 +1371,20 @@ pub fn snap_regenerate_strength(raw: f64) -> std::result::Result<(f64, Option<St
     Ok((nearest, warn))
 }
 
-fn regenerate_resolution_str(res: RegenerateResolution) -> &'static str {
+fn upscale_resolution_str(res: UpscaleResolution) -> &'static str {
     match res {
-        RegenerateResolution::R768p => "768p",
-        RegenerateResolution::R1080p => "1080p",
-        RegenerateResolution::R1440p => "1440p",
-        RegenerateResolution::R2160p => "2160p",
+        UpscaleResolution::R768p => "768p",
+        UpscaleResolution::R1080p => "1080p",
+        UpscaleResolution::R1440p => "1440p",
+        UpscaleResolution::R2160p => "2160p",
     }
 }
 
-fn regenerate_preset_str(preset: RegeneratePreset) -> &'static str {
+fn upscale_preset_str(preset: UpscalePreset) -> &'static str {
     match preset {
-        RegeneratePreset::Full => "full",
-        RegeneratePreset::Standard => "standard",
-        RegeneratePreset::Draft => "draft",
+        UpscalePreset::Full => "full",
+        UpscalePreset::Standard => "standard",
+        UpscalePreset::Draft => "draft",
     }
 }
 
@@ -1389,9 +1393,9 @@ pub struct MinimaxH3UpscaleRequest {
     pub video: MediaSource,
     pub latents: Option<MediaSource>,
     pub prompt: String,
-    pub resolution: RegenerateResolution,
+    pub resolution: UpscaleResolution,
     pub strength: f64,
-    pub preset: RegeneratePreset,
+    pub preset: UpscalePreset,
     pub seed: Option<u64>,
     pub warnings: Vec<String>,
     pub profile: InferenceProfile,
@@ -1419,19 +1423,19 @@ fn build_upscale_request(
     if prompt.is_empty() && latents.is_none() {
         warnings.push("no text to guide this upscale; add a prompt for a closer result".to_owned());
     }
-    let resolution = RegenerateResolution::parse(resolution_raw)
+    let resolution = UpscaleResolution::parse(resolution_raw)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let (strength, strength_warn) =
-        snap_regenerate_strength(raw_strength).map_err(ModelError::InvalidInput)?;
+        snap_upscale_strength(raw_strength).map_err(ModelError::InvalidInput)?;
     if let Some(w) = strength_warn {
         warnings.push(w);
     }
-    let preset = RegeneratePreset::parse(quality_raw)
+    let preset = UpscalePreset::parse(quality_raw)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let profile = match preset {
-        RegeneratePreset::Full => InferenceProfile::Quality,
-        RegeneratePreset::Standard => InferenceProfile::Fast,
-        RegeneratePreset::Draft => InferenceProfile::Aggressive,
+        UpscalePreset::Full => InferenceProfile::Quality,
+        UpscalePreset::Standard => InferenceProfile::Fast,
+        UpscalePreset::Draft => InferenceProfile::Aggressive,
     };
     Ok(MinimaxH3PreparedRequest::Upscale(Box::new(
         MinimaxH3UpscaleRequest {
@@ -1502,9 +1506,9 @@ impl MinimaxH3UpscaleRequest {
     pub fn populate_hints_features(&self, hints: &mut EntrypointPrepareHints) {
         let (comp_h, comp_w, kept_h) = self.resolution.canonical_16_9();
         hints.set_feature("entrypoint", "upscale");
-        hints.set_feature("resolution", regenerate_resolution_str(self.resolution));
+        hints.set_feature("resolution", upscale_resolution_str(self.resolution));
         hints.set_feature("strength", self.strength);
-        hints.set_feature("preset", regenerate_preset_str(self.preset));
+        hints.set_feature("preset", upscale_preset_str(self.preset));
         hints.set_feature("target_width", comp_w);
         hints.set_feature("target_height", kept_h);
         hints.set_feature("computed_height", comp_h);
@@ -1796,8 +1800,8 @@ mod tests {
         assert!(!p.contains("<Scene>: fully_preserved"));
         assert!(p.contains("<Woman1> is the character shown in <Picture 2>."));
         assert!(p.contains("<Person2> is the character shown in <Picture 3>."));
-        assert!(p.contains(&format!("<Woman1>: {}", h3_story::KEEP_LOOK_RETENTION)));
-        assert!(p.contains(&format!("<Person2>: {}", h3_story::KEEP_LOOK_RETENTION)));
+        assert!(p.contains(&format!("<Woman1>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
+        assert!(p.contains(&format!("<Person2>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
         assert!(p.contains("[reference generation]"));
         assert!(!p.contains("[video editing"));
     }
@@ -1889,7 +1893,7 @@ mod tests {
         assert!(
             authored_req
                 .effective_prompt
-                .contains(&format!("<Woman1>: {}", h3_story::KEEP_LOOK_RETENTION))
+                .contains(&format!("<Woman1>: {}", h3_prompt::KEEP_LOOK_RETENTION))
         );
 
         let donor_only = GenerateInput::from_wire_value(json!({
@@ -1920,7 +1924,7 @@ mod tests {
         assert!(
             donor_req
                 .effective_prompt
-                .contains(&format!("<Woman1>: {}", h3_story::KEEP_LOOK_RETENTION))
+                .contains(&format!("<Woman1>: {}", h3_prompt::KEEP_LOOK_RETENTION))
         );
         assert!(!donor_req.effective_prompt.contains("base image to edit"));
         assert!(!donor_req.effective_prompt.contains("partially_preserved"));

@@ -761,7 +761,7 @@ impl Store {
             let shard = blob.parent().expect("a blob has a shard");
             let created = !shard.is_dir();
             if created {
-                fs::create_dir_all(shard).map_err(fail("create", shard))?;
+                platform::durable::create_dir_below(&self.root, shard).map_err(fail("create", shard))?;
             }
             match fs::rename(&entry, &blob) {
                 Ok(()) => {

@@ -132,7 +132,7 @@ pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
             working.insert(answer.clone(), false);
         }
         let (api, working) = (api.clone(), Working { project: project.clone(), answer, over: false });
-        tokio::spawn(drive(api, working));
+        project.spawn(drive(api, working));
     }
 }
 
@@ -449,7 +449,7 @@ async fn on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, aga
 
 /// `Runs` of `names`, `n` takes each, on `on`, and nothing else said.
 pub(super) fn runs(names: Vec<String>, n: u32, on: Vec<On>) -> Runs {
-    Runs { names, n, on, hub: String::new(), approve: false, join: false, pickup: None, question: None, character_look: None, video_span: None, returned: vec![], seeds: vec![], takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, verify_plan: false }
+    Runs { names, n, on, hub: String::new(), approve: false, join: false, pickup: None, question: None, character_look: None, video_span: None, returned: vec![], seeds: vec![], takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false }
 }
 
 /// Answer `answer`'s work ends here: what's undone isn't done, as its model reads by `why`, and a person reads `said`.

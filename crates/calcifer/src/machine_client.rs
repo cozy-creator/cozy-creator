@@ -25,6 +25,7 @@ use rustls::{
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use api::{
@@ -49,6 +50,19 @@ const PROBES: u32 = 3;
 /// its last picture stands, never a wait with no end (xs-199: a walk's quote waited on one forever).
 const STATUS_WAIT: Duration = Duration::from_secs(15);
 
+/// How often one request opens a project a machine had closed.
+pub(crate) const OPENINGS: usize = 3;
+
+/// The refusal in `result`, when it's that the machine has the request's project closed.
+fn closed(result: &Result<Response, Error>) -> Option<&api::error::Error> {
+    match result {
+        Err(Error::Refused { status: 423, error }) => {
+            matches!(error.code.as_str(), "vault_locked" | "project_locked" | "http_423").then_some(error)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub(crate) enum Error {
     /// The machine refused: its HTTP status and envelope.
@@ -64,6 +78,9 @@ pub(crate) enum Error {
     /// A connection was made and broke, or the request failed on it.
     #[error("{0}")]
     Transport(String),
+    /// The project had been closed there and is open again: it took nothing of this request, which can be sent anew.
+    #[error("{0}")]
+    Opened(String),
     /// It answered what this API does not say: another service on its port, a proxy's error page.
     #[error("{0}")]
     Answer(String),
@@ -263,6 +280,8 @@ pub(crate) struct Machine {
     private: Option<crate::private_io::Scope>,
     scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
     project_scope: Option<RemoteProjectScope>,
+    /// Shared by every copy of this connection ([`Machine::cut`]).
+    cut: CancellationToken,
 }
 
 /// What a ranged `GET` of an output answered: the revision, the output's whole length, the
@@ -322,6 +341,7 @@ impl Machine {
             private: None,
             scratch_secret: None,
             project_scope: None,
+            cut: CancellationToken::new(),
         })
     }
 
@@ -342,6 +362,22 @@ impl Machine {
             .map_err(|e| Error::Unreachable(format!("the machine's address {winner}: {e}")))?;
         *self.origin.write().unwrap_or_else(|e| e.into_inner()) = url;
         Ok(winner)
+    }
+
+    /// Ends this connection and every copy of it, as its key isn't this computer's any more: no call goes out, and its streams end.
+    /// Answers a last one, for what the machine is still to be told under that key.
+    pub(crate) fn cut(&self) -> Self {
+        self.cut.cancel();
+        Self { cut: CancellationToken::new(), ..self.clone() }
+    }
+
+    /// The answer to `request`, unless this connection is cut: broken, as the machine may have got the request.
+    async fn answer(&self, request: RequestBuilder) -> Result<Response, Error> {
+        tokio::select! {
+            biased;
+            () = self.cut.cancelled() => Err(Error::Transport("this computer's sign-in changed".into())),
+            answer = send_with_pin(self.pin, request) => answer,
+        }
     }
 
     pub(crate) fn with_private(&self, scope: crate::private_io::Scope) -> Self {
@@ -476,7 +512,7 @@ impl Machine {
             .get(self.url(path::STATUS, &[]))
             .header(header::ACCEPT, "application/json")
             .timeout(STATUS_WAIT);
-        if let Ok(resp) = send_with_pin(*pin, req).await
+        if let Ok(resp) = self.answer(req).await
             && let Ok(frame) = json::<StatusFrame>(resp).await
         {
             record_fingerprint_auth(
@@ -496,7 +532,7 @@ impl Machine {
     /// - Retries once on `401 capability_expired` with a freshly minted capability.
     /// - On `423 vault_locked` (or bodyless `HEAD` `423`), derives the SPKI-bound
     ///   `(scope_id_W, K_scope_worker_W)` in RAM when an unlockable scope binder is active,
-    ///   calls `POST /v1/vault-scopes/{scope_id_W}/unlock`, and retries once seamlessly.
+    ///   calls `POST /v1/vault-scopes/{scope_id_W}/unlock`, and retries, up to `OPENINGS` times.
     /// - Never auto-unlocks a `HeaderOnly` / locked project scope.
     async fn send(&self, build: impl Fn() -> RequestBuilder) -> Result<Response, Error> {
         self.send_inner(true, build).await
@@ -518,27 +554,20 @@ impl Machine {
         if need_spki && self.active_scope_needs_spki() && self.cached_spki_id().is_none() {
             self.ensure_spki_id().await?;
         }
-        let first = match send_with_pin(self.pin, build()).await {
+        let mut result = match self.answer(build()).await {
             Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
-                send_with_pin(self.pin, build()).await
+                self.answer(build()).await
             }
             other => other,
         };
-        let result = match first {
-            Err(Error::Refused { status: 423, error })
-                if matches!(
-                    error.code.as_str(),
-                    "vault_locked" | "project_locked" | "http_423"
-                ) =>
-            {
-                if self.try_auto_unlock_scope(&error).await? {
-                    send_with_pin(self.pin, build()).await
-                } else {
-                    Err(Error::Refused { status: 423, error })
-                }
+        // Opened, it can be closed again before the request is there: a new Status stream closes what this key had open.
+        for _ in 0..OPENINGS {
+            let Some(error) = closed(&result) else { break };
+            if !self.try_auto_unlock_scope(error).await? {
+                break;
             }
-            other => other,
-        };
+            result = self.answer(build()).await;
+        }
         if result.is_ok()
             && let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope
             && let Some(spki) = self.cached_spki_id()
@@ -589,16 +618,22 @@ impl Machine {
         let body = VaultUnlockRequest {
             key_b64: STANDARD.encode(key.as_bytes()),
         };
-        let first = send_with_pin(
-            self.pin,
+        let open_here = || match &self.project_scope {
+            Some(RemoteProjectScope::Unlocked(binder)) => crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id),
+            _ => true,
+        };
+        // Recorded before it's sent.
+        if !open_here() {
+            return Ok(false);
+        }
+        let first = self.answer(
             self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
                 .json(&body),
         )
         .await;
         match first {
             Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
-                send_with_pin(
-                    self.pin,
+                self.answer(
                     self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
                         .json(&body),
                 )
@@ -608,8 +643,10 @@ impl Machine {
                 other?;
             }
         }
-        if let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope {
-            crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id);
+        // Locked here meanwhile, it was maybe locked there before this opened it.
+        if !open_here() {
+            self.answer(self.request(Method::POST, path::VAULT_SCOPE_LOCK, &[&scope_id])).await?;
+            return Ok(false);
         }
         Ok(true)
     }
@@ -711,7 +748,7 @@ impl Machine {
                     .header(header::ACCEPT, "text/event-stream")
             })
             .await?;
-        let events = sse(resp)?;
+        let events = sse(resp, self.cut.clone())?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "status" => Some(parse(&event.data)),
@@ -779,7 +816,7 @@ impl Machine {
         let url = Url::parse(&format!("https://{winner}/"))
             .map_err(|e| Error::Unreachable(format!("the machine's address {winner}: {e}")))?;
         *self.origin.write().unwrap_or_else(|e| e.into_inner()) = url;
-        let answer = json(send_with_pin(self.pin, self.request(Method::POST, path::PAIR_CLAIM, &[]).json(req)).await?).await?;
+        let answer = json(self.answer(self.request(Method::POST, path::PAIR_CLAIM, &[]).json(req)).await?).await?;
         Ok((winner, answer))
     }
 
@@ -851,7 +888,8 @@ impl Machine {
                     .query(&[("after", after_s.as_str()), ("limit", limit_s.as_str())])
             })
             .await?;
-        json(resp).await
+        // One entry may be as large as any answer, with a little around it.
+        parse(&String::from_utf8_lossy(&bytes_bounded(resp, MAX_JSON_BYTES + 64 * 1024).await?))
     }
 
     /// Checks which opaque ciphertext blob identifiers the peer holds (`POST /v1/vaults/{vault_id}/blobs/held`).
@@ -883,7 +921,7 @@ impl Machine {
             .header(header::CONTENT_LENGTH, length)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(body);
-        json(send_with_pin(self.pin, request).await?).await
+        json(self.answer(request).await?).await
     }
 
     /// Streams one framed AEAD ciphertext blob from the peer (`GET /v1/vaults/{vault_id}/blobs/{blob_id}`).
@@ -935,7 +973,7 @@ impl Machine {
         if !streams {
             return Ok((Self::admitted(runs, json(response).await?)?, None));
         }
-        let mut events = Box::pin(sse(response)?);
+        let mut events = Box::pin(sse(response, self.cut.clone())?);
         let answer = match events.next().await {
             Some(Ok(event)) if event.event == ::api::machine::ADMITTED => parse::<RunBatchAnswer>(&event.data)?,
             Some(Err(e)) => return Err(e),
@@ -996,7 +1034,7 @@ impl Machine {
                 request
             })
             .await?;
-        Ok(run_events(sse(resp)?))
+        Ok(run_events(sse(resp, self.cut.clone())?))
     }
 
     /// The run's newest preview (`path::PREVIEW`); none while it has none. Asking keeps the machine
@@ -1118,7 +1156,7 @@ impl Machine {
                 request.header(header::ACCEPT, "text/event-stream")
             })
             .await?;
-        let events = sse(resp)?;
+        let events = sse(resp, self.cut.clone())?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "lines" => Some(parse(&event.data)),
@@ -1136,7 +1174,7 @@ impl Machine {
                     .header(header::ACCEPT, "text/event-stream")
             })
             .await?;
-        let events = sse(resp)?;
+        let events = sse(resp, self.cut.clone())?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "gpus" => Some(parse(&event.data)),
@@ -1168,7 +1206,7 @@ impl Machine {
                     .header(header::ACCEPT, "text/event-stream")
             })
             .await?;
-        let events = sse(resp)?;
+        let events = sse(resp, self.cut.clone())?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "held" => {
@@ -1306,15 +1344,22 @@ pub(crate) struct Bulk {
 }
 
 impl Bulk {
-    async fn handle_bulk_locked(&self, error: &api::error::Error) -> Result<bool, Error> {
-        if matches!(
-            error.code.as_str(),
-            "vault_locked" | "project_locked" | "http_423"
-        ) {
-            self.machine.try_auto_unlock_scope(error).await
-        } else {
-            Ok(false)
+    /// Sends `body` as `build` asks for it, opening the project a machine had closed. A body that is read as it goes can't go again: the
+    /// caller sends it anew (`Error::Opened`).
+    async fn land(&self, body: reqwest::Body, build: impl Fn(reqwest::Body) -> RequestBuilder) -> Result<Response, Error> {
+        let whole = body.as_bytes().map(Bytes::copy_from_slice);
+        let mut result = self.machine.answer(build(body)).await;
+        for _ in 0..OPENINGS {
+            let Some(error) = closed(&result) else { break };
+            if !self.machine.try_auto_unlock_scope(error).await? {
+                break;
+            }
+            let Some(body) = &whole else {
+                return Err(Error::Opened("the project was closed there and is open again".into()));
+            };
+            result = self.machine.answer(build(body.clone().into())).await;
         }
+        result
     }
 
     /// Lands many whole objects in one request (`PUT /v1/objects`, cl-1123): `body`, `length` bytes of `OBJECTS_TYPE`. Answers
@@ -1330,8 +1375,6 @@ impl Bulk {
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }
-        let body: reqwest::Body = body.into();
-        let retry_body = body.as_bytes().map(|b| reqwest::Body::from(b.to_vec()));
         let build = |b: reqwest::Body| {
             let mut request = self
                 .request(Method::PUT, path::OBJECTS, &[])
@@ -1342,18 +1385,7 @@ impl Bulk {
             }
             request.body(b)
         };
-        let resp = match send_with_pin(self.machine.pin, build(body)).await {
-            Err(Error::Refused { status: 423, error }) if self.handle_bulk_locked(&error).await? => {
-                if let Some(b) = retry_body {
-                    send_with_pin(self.machine.pin, build(b)).await?
-                } else {
-                    return Err(Error::Transport(
-                        "remote vault scope unlocked; retrying upload".into(),
-                    ));
-                }
-            }
-            other => other?,
-        };
+        let resp = self.land(body.into(), build).await?;
         let answer: HeldAnswer = json(resp).await?;
         Ok(answer.held)
     }
@@ -1372,8 +1404,6 @@ impl Bulk {
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }
-        let body: reqwest::Body = body.into();
-        let retry_body = body.as_bytes().map(|b| reqwest::Body::from(b.to_vec()));
         let build = |b: reqwest::Body| {
             let mut request = self.request(Method::PUT, path::OBJECT, &[digest]);
             if total > 0 {
@@ -1391,18 +1421,7 @@ impl Bulk {
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .body(b)
         };
-        let resp = match send_with_pin(self.machine.pin, build(body)).await {
-            Err(Error::Refused { status: 423, error }) if self.handle_bulk_locked(&error).await? => {
-                if let Some(b) = retry_body {
-                    send_with_pin(self.machine.pin, build(b)).await?
-                } else {
-                    return Err(Error::Transport(
-                        "remote vault scope unlocked; retrying upload".into(),
-                    ));
-                }
-            }
-            other => other?,
-        };
+        let resp = self.land(body.into(), build).await?;
         held(&resp)
     }
 
@@ -1684,7 +1703,8 @@ fn run_events(events: impl Stream<Item = Result<sse::Event, Error>> + Send + 'st
     })
 }
 
-fn sse(response: Response) -> Result<impl Stream<Item = Result<sse::Event, Error>> + Send + 'static, Error> {
+/// `response`'s events until it ends or its connection is `cut`.
+fn sse(response: Response, cut: CancellationToken) -> Result<impl Stream<Item = Result<sse::Event, Error>> + Send + 'static, Error> {
     let streams = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1696,7 +1716,7 @@ fn sse(response: Response) -> Result<impl Stream<Item = Result<sse::Event, Error
         ));
     }
     let decoded = (response.bytes_stream(), sse::Decoder::default(), false);
-    Ok(futures_util::stream::unfold(decoded, |(mut bytes, mut decoder, mut ended)| async move {
+    let events = futures_util::stream::unfold(decoded, |(mut bytes, mut decoder, mut ended)| async move {
         loop {
             match decoder.next() {
                 Some(Ok(event)) => return Some((Ok(event), (bytes, decoder, ended))),
@@ -1710,7 +1730,8 @@ fn sse(response: Response) -> Result<impl Stream<Item = Result<sse::Event, Error
                 None => ended = true,
             }
         }
-    }))
+    });
+    Ok(events.take_until(cut.cancelled_owned()))
 }
 
 /// A transport failure with its causes: `Unreachable` when no connection was made.
@@ -2080,7 +2101,7 @@ mod sse {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::sse::{Decoder, MAX_BUFFER};
 
     #[test]
@@ -2159,19 +2180,23 @@ mod tests {
     async fn spawn_pinned_tls_router(
         router: axum::Router,
     ) -> (String, [u8; 32], tokio::task::AbortHandle) {
+        let (addr, cert, task) = spawn_tls_router(router).await;
+        (addr, crate::machines::pin_of(&cert).unwrap(), task)
+    }
+
+    /// `router` behind a machine's TLS: its address and its certificate's PEM.
+    pub(crate) async fn spawn_tls_router(router: axum::Router) -> (String, String, tokio::task::AbortHandle) {
         use hyper_util::{
             rt::{TokioExecutor, TokioIo},
             server::conn::auto,
             service::TowerToHyperService,
         };
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
-        use sha2::{Digest as _, Sha256};
         use std::sync::Arc;
 
         let (cert_pem, key_pem) = api::tls::mint_mldsa65_leaf(api::machine::SERVER_NAME)
             .expect("mint ML-DSA-65 leaf");
         let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
-        let pin: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
         let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
         let provider = api::tls::pq_crypto_provider();
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -2205,7 +2230,7 @@ mod tests {
             }
         })
         .abort_handle();
-        (addr, pin, task)
+        (addr, cert_pem, task)
     }
 
     #[tokio::test]

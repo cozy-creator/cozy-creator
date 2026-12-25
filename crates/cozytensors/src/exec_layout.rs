@@ -6,6 +6,8 @@
 //! `scale_layout="cublas_128x4"`) or compressed-tensors reciprocal NVFP4
 //! (`global_scale="divide"`) — are loudly refused instead of silently corrupting inference.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::format::{Body, Dtype, Encoding, Error, Header, Metadata, Part, Result, Tensor, Value};
 
 /// Valid ConvRot power-of-four block sizes (`H_B`, `cozytensors/1` spec §6).
@@ -19,13 +21,17 @@ pub const GGML_MATRIX_ROW_PADDING: u64 = 512;
 
 /// Canonical GGML block quantization variants for unified LLM `.cozytensors` lanes (`tfs-315`).
 ///
-/// Closed over every quantized type produced by Cozy's Q4_K_M and Q8_0 recipes, including
-/// shape fallbacks (`Q5_0` for `Q4_K`, `Q5_1` for `Q5_K`). Unquantized small/unaligned tensors
+/// Those kernels compute with: what Cozy's Q4_K_M and Q8_0 recipes write, including their
+/// shape fallbacks (`Q5_0` for `Q4_K`, `Q5_1` for `Q5_K`), and older GGUFs' `Q4_0` and `Q4_1`. Unquantized small/unaligned tensors
 /// (`F16`, `F32`, `BF16`) use [`ExecLayout::Plain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GgmlQuant {
     /// `ggml.q8_0`: 32-element blocks, 34-byte structs (`F16` scale + `I8[32]`).
     Q8_0,
+    /// `ggml.q4_0`: 32-element blocks, 18-byte structs (`F16` scale + 32 nibbles).
+    Q4_0,
+    /// `ggml.q4_1`: 32-element blocks, 20-byte structs (`F16` scale and min + 32 nibbles).
+    Q4_1,
     /// `ggml.q5_0`: 32-element blocks, 22-byte structs (Q4_K shape fallback when `ne0 % 256 != 0`).
     Q5_0,
     /// `ggml.q5_1`: 32-element blocks, 24-byte structs (Q5_K shape fallback when `ne0 % 256 != 0`).
@@ -42,6 +48,8 @@ impl GgmlQuant {
     /// All canonical GGML quantization variants in closed order.
     pub const ALL: &'static [Self] = &[
         Self::Q8_0,
+        Self::Q4_0,
+        Self::Q4_1,
         Self::Q5_0,
         Self::Q5_1,
         Self::Q4K,
@@ -53,6 +61,8 @@ impl GgmlQuant {
     pub const fn scheme_name(self) -> &'static str {
         match self {
             Self::Q8_0 => "ggml.q8_0",
+            Self::Q4_0 => "ggml.q4_0",
+            Self::Q4_1 => "ggml.q4_1",
             Self::Q5_0 => "ggml.q5_0",
             Self::Q5_1 => "ggml.q5_1",
             Self::Q4K => "ggml.q4_k",
@@ -61,24 +71,15 @@ impl GgmlQuant {
         }
     }
 
-    /// Parse a canonical GGML scheme name (`ggml.q8_0`, `ggml.q5_0`, `ggml.q5_1`, `ggml.q4_k`,
-    /// `ggml.q5_k`, `ggml.q6_k`).
+    /// Parse a canonical GGML scheme name.
     pub fn from_scheme(scheme: &str) -> Option<Self> {
-        match scheme {
-            "ggml.q8_0" => Some(Self::Q8_0),
-            "ggml.q5_0" => Some(Self::Q5_0),
-            "ggml.q5_1" => Some(Self::Q5_1),
-            "ggml.q4_k" => Some(Self::Q4K),
-            "ggml.q5_k" => Some(Self::Q5K),
-            "ggml.q6_k" => Some(Self::Q6K),
-            _ => None,
-        }
+        Self::ALL.iter().copied().find(|quant| quant.scheme_name() == scheme)
     }
 
     /// Number of logical scalar elements encoded by one GGML block struct (`n` in spec §6).
     pub const fn block_size(self) -> u64 {
         match self {
-            Self::Q8_0 | Self::Q5_0 | Self::Q5_1 => 32,
+            Self::Q8_0 | Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 => 32,
             Self::Q4K | Self::Q5K | Self::Q6K => 256,
         }
     }
@@ -87,11 +88,22 @@ impl GgmlQuant {
     pub const fn struct_bytes(self) -> u64 {
         match self {
             Self::Q8_0 => 34,
+            Self::Q4_0 => 18,
+            Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
+        }
+    }
+
+    /// The values of whole `blocks`, as `llama.cpp` reads them.
+    pub fn dequantize(self, blocks: &[u8], values: &mut [f32]) {
+        let known = crate::format::decode::ggml::STRUCTS.iter().find(|known| self.scheme_name().strip_prefix("ggml.") == Some(known.name));
+        let kind = known.expect("every ggml encoding that runs has a decoder");
+        for (block, values) in blocks.chunks_exact(kind.size).zip(values.chunks_exact_mut(kind.n)) {
+            (kind.decode)(block, values);
         }
     }
 
@@ -259,6 +271,57 @@ impl ExecLayout {
         Ok(layout)
     }
 
+    /// The zeroed bytes a `cozytensors/2` header reserves after `tensor`'s blocks (0 for all but `ggml.*`), once it is
+    /// checked as [`Self::validate_canonical_v2`] does. A tensor in an encoding of none of these layouts is held as its
+    /// source has it (spec §12.4) and reserves nothing.
+    pub fn reserved_tail_v2(tensor: &Tensor) -> Result<u64> {
+        if matches!(&tensor.body, Body::Encoded { encoding, .. } if !Self::computes(&encoding.scheme)) {
+            return Ok(0);
+        }
+        Ok(match Self::validate_canonical_v2(tensor)? {
+            Self::Ggml(_) => Self::ggml_placement(tensor)?.zeroed_tail_bytes,
+            _ => 0,
+        })
+    }
+
+    /// The encodings kernels compute with. The Hub chooses only among these by itself: TensorFS writes them into
+    /// `selection.json`, which it reads.
+    pub fn schemes() -> impl Iterator<Item = &'static str> {
+        ["int8.convrot", "fp8.rowwise", "fp8.tensorwise", "nvfp4", "svdq.nvfp4", "w4a8.convrot"].into_iter()
+            .chain(GgmlQuant::ALL.iter().map(|quant| quant.scheme_name()))
+    }
+
+    /// Whether kernels compute with `scheme`.
+    pub fn computes(scheme: &str) -> bool {
+        Self::schemes().any(|known| known == scheme)
+    }
+
+    /// By part, the encodings of `header` that no kernel computes with, as a person knows them: `ggml.q3_k` is a GGUF's Q3_K.
+    pub fn foreign(header: &Header) -> BTreeMap<String, BTreeSet<String>> {
+        let mut foreign = BTreeMap::<String, BTreeSet<String>>::new();
+        for (part, tensor) in header.tensors() {
+            if let Body::Encoded { encoding, .. } = &tensor.body && !Self::computes(&encoding.scheme) {
+                foreign.entry(part.to_owned()).or_default().insert(Self::shown(&encoding.scheme));
+            }
+        }
+        foreign
+    }
+
+    /// Why a model of `parts` parts can't run, `foreign` (as [`Self::foreign`]) being in it.
+    pub fn cant_run(foreign: &BTreeMap<String, BTreeSet<String>>, parts: usize) -> String {
+        let stored = |(part, encodings): (&String, &BTreeSet<String>)| {
+            format!("its {part} is stored as {}", encodings.iter().map(String::as_str).collect::<Vec<_>>().join(" and "))
+        };
+        let stored: Vec<String> = foreign.iter().map(stored).collect();
+        let whole = if parts > 1 { " A model opens only when all its parts can run, also those this run doesn't use." } else { "" };
+        format!("{}, which this version of Cozy can't compute with.{whole}", stored.join(", "))
+    }
+
+    /// `scheme` as a person knows it.
+    pub fn shown(scheme: &str) -> String {
+        scheme.strip_prefix("ggml.").map_or_else(|| scheme.to_owned(), str::to_uppercase)
+    }
+
     /// Validate that `tensor` conforms strictly to one of the closed canonical execution layouts.
     ///
     /// Loudly refuses:
@@ -328,7 +391,8 @@ impl ExecLayout {
                     return Ok(Self::Ggml(quant));
                 }
                 Err(Error::Decode(format!(
-                    "tensor {tensor_key:?}: unsupported or non-canonical execution scheme {other:?}"
+                    "tensor {tensor_key:?} is stored as {other}, which this version of Cozy can't run. Take the model in \
+                     another precision; of GGUF files, Q8_0, Q6_K, Q5_K and Q4_K run"
                 )))
             }
         }

@@ -306,7 +306,7 @@ mod tests {
         muxer.set_audio_stereo_f32(&[0.1f32; 2 * 8_000], 32_000).unwrap();
         let info = muxer.finish_verified().unwrap();
         assert!(info.frames_written == 6 && info.audio_samples_written == 8_000 && info.has_audio && info.file_size_bytes > 0);
-        let dec = crate::audio::decode_audio_stereo_f32(out_mp4.as_path(), 16_000).unwrap();
+        let dec = crate::mux::Mp4Reader::read_audio_stereo_f32(&out_mp4, 16_000, None, None).unwrap();
         assert!(dec.sample_rate == 16_000 && !dec.left.is_empty() && dec.left.len() == dec.right.len());
 
         // ThreadedMp4Muxer: Drop abort leaves no hang/panic, and finish_bytes produces decodable MP4.

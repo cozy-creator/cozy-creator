@@ -8,6 +8,7 @@ import { useTo } from "../../app/Shell"
 import { useProjectHref, useProjectId } from "../../app/project"
 import { Bar, Confirm, Failure, KV, useAsk, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
+import { textOf, typedInput } from "../newrun/fields"
 import { masked, usd, when } from "../format"
 import { Outputs } from "./Outputs"
 import { Report } from "./Report"
@@ -46,7 +47,7 @@ function NumberedRun() {
   const project = useProjectId()
   // A run is a project's (cl-1028): outside one there is none to read.
   const { data: run, error } = useQuery({ ...runQuery(client, project ?? "", number), enabled: Boolean(project) && Number.isSafeInteger(number) })
-  const { data: full } = useQuery({ ...runFullQuery(client, project ?? "", number, run?.settled_at_ms ?? 0), enabled: Boolean(project && run) })
+  const { data: full } = useQuery({ ...runFullQuery(client, project ?? "", number, run?.settled_at_ms ?? (run?.status === "queued" ? 0 : 1)), enabled: Boolean(project && run) })
   const again = useProjectHref(run?.project_id, `new?again=${number}`)
   const live = Boolean(run && !settled(run))
   const now = useNow(live)
@@ -168,10 +169,17 @@ function NumberedRun() {
       {asked && (
         <details className="sect">
           <summary>Input</summary>
-          <pre className="yaml">{masked(asked.input)}</pre>
+          <pre className="yaml">{masked(typedInput(asked))}</pre>
           {asked.seed !== undefined && <p className="muted">Seed {asked.seed}</p>}
         </details>
       )}
+      {asked &&
+        Object.keys(asked.prompt?.typed ?? {}).map((field) => (
+          <details className="sect" key={field}>
+            <summary>Rewritten {field.replaceAll("_", " ")}</summary>
+            <p>{textOf(asked.input[field])}</p>
+          </details>
+        ))}
       <RunLog run={run} project={project} />
       {full?.report && Boolean(full.report.measured?.length) && (
         <details className="sect">

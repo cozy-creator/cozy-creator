@@ -166,6 +166,19 @@ next?: Array<string>,
 board: Board, };
 
 /**
+ * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
+ */
+export type AskedPrompt = {
+/**
+ * The words they typed, by field, where the input holds a rewriter's. Empty for a field they left out.
+ */
+typed?: { [key in string]: string },
+/**
+ * The rewriter they chose for this run, as `RunRequest.rewriter` takes it; `off` for none.
+ */
+rewriter?: string | null, };
+
+/**
  * An asset: a stable name holding a set of files.
  */
 export type Asset = { name: string, standing: Standing,
@@ -193,6 +206,10 @@ tool?: string | null,
  * How many it has.
  */
 versions: number,
+/**
+ * The highest number a take of it was given, landed or not: the next one's is past it.
+ */
+last_number: number,
 /**
  * Each one's hash prefix, what a box's `approved` names it by.
  */
@@ -304,7 +321,11 @@ rendering?: number | null,
  * The versions that landed beside an approved one that this person hasn't looked at (cl-928). Calcifer's own (`state.db`), never the
  * project's: each person has theirs. `POST …/versions/{number}/seen` clears one.
  */
-unseen?: Array<number>, };
+unseen?: Array<number>,
+/**
+ * Its drafts on this computer; none if it had none since the project was opened.
+ */
+drafts?: Drafts | null, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -796,6 +817,17 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
 export type Digest = string;
 
 /**
+ * What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
+ * Also what `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}` takes, where the address has its `id`.
+ */
+export type Draft = { id: string, number: number, at_ms: number, active: boolean, tool: string | null, fields: { [key in string]: JsonValue }, };
+
+/**
+ * A box's drafts, newest first, as they were at `rev`: of two answers the one with the higher `rev` is later.
+ */
+export type Drafts = { rev: number, takes: Array<Draft>, };
+
+/**
  * `DELETE /v1/machines/{name}[?force=true]`: `changed` is false when it had ended already. While
  * its runs' outputs have not landed it is refused `outputs_exporting`, unless `force`.
  */
@@ -1099,12 +1131,16 @@ export type HeldRequest = { digests: Array<string>, };
 /**
  * `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.
  */
-export type History = { entries: Array<HistoryEntry>, undo?: number | null, redo?: number | null, };
+export type History = { entries: Array<HistoryEntry>, undo?: string | null, redo?: string | null, };
 
 /**
  * One edit of a project as its history keeps it: what it did in plain words, and whether it's undone.
  */
-export type HistoryEntry = { id: number, at_ms: number, by: By, words: string,
+export type HistoryEntry = {
+/**
+ * The same on every computer that has the project, and no other entry's.
+ */
+id: string, at_ms: number, by: By, words: string,
 /**
  * The assets it touched.
  */
@@ -1115,23 +1151,19 @@ names?: Array<string>,
 edits?: Array<string>, undone?: Undone | null, };
 
 /**
- * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with `to`, every entry back to it (undo)
- * or up to it (redo); with nothing, the next.
+ * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
  */
-export type HistoryStep = { entry?: number | null, edit?: string | null, to?: number | null, };
+export type HistoryStep = { entry?: string | null, edit?: string | null, };
 
 /**
- * What a step undid or redid, in the order it did them; `already` when the entry asked was so already.
+ * What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.
  */
 export type HistoryStepped = { entries: Array<HistoryEntry>, already?: boolean,
 /**
- * What refused the next of a `to`, short of it.
+ * What came back without its files or not at all, as a person says it: a box whose undo window ended (cl-919), a field where a sync kept
+ * another computer's edit.
  */
-stopped?: ErrorBody | null,
-/**
- * What came back without its files, as a person says it: a box whose undo window ended (cl-919).
- */
-lost?: Array<string>, undo?: number | null, redo?: number | null, };
+lost?: Array<string>, undo?: string | null, redo?: string | null, };
 
 /**
  * When a Hub last answered a machine listing.
@@ -1700,6 +1732,10 @@ others?: Array<ClientRun>,
  */
 kept_alive_ms?: number | null,
 /**
+ * Encrypted projects locked there: what they hold isn't counted anywhere here.
+ */
+locked_projects?: number,
+/**
  * Shared status protocol version ([`NODE_PROTOCOL_VERSION`]); 0 from older nodes.
  */
 protocol_version?: number, worker_id: string,
@@ -2155,9 +2191,14 @@ ssh_key?: string | null,
 image?: string | null, };
 
 /**
- * A render waiting because its machines have no GPU and nothing measured says its function runs without one (cl-1279).
+ * A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
+ * (cl-1279), too few GPUs, or too little memory for an encrypted project's files (cl-1585).
  */
-export type NoGpu = {
+export type NoMachine = {
+/**
+ * What they lack: `a GPU`.
+ */
+needs: string,
 /**
  * Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
  */
@@ -2778,9 +2819,9 @@ export type Queued = { name: string, running: boolean, run?: number | null,
  */
 no_room?: NoRoom | null,
 /**
- * Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits, nothing of it sent or downloaded.
+ * None of its machines can run it for another reason: it waits, nothing of it sent or downloaded.
  */
-no_gpu?: NoGpu | null, };
+no_machine?: NoMachine | null, };
 
 /**
  * One thing an ask queued, and the names ahead of it.
@@ -3166,8 +3207,7 @@ number: number,
  */
 name: string,
 /**
- * One another client of this account sent, as the machine it runs on numbers it: read there,
- * never held here.
+ * Its number on its machine, whose log names it so; none until the machine has taken it.
  */
 machine_number?: number | null, kind: RunKind, target: string,
 /**
@@ -3285,7 +3325,7 @@ input: { [key in string]: JsonValue },
 /**
  * Its integer seed, given or derived from its key.
  */
-seed?: number | null, };
+seed?: number | null, prompt?: AskedPrompt, };
 
 /**
  * One event of a run's stream.
@@ -3435,11 +3475,7 @@ rewriter?: string | null,
 /**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean,
-/**
- * Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
- */
-verify_plan?: boolean, };
+no_enhance?: boolean, };
 
 /**
  * Where a run is: queued, in progress, or completed, failed or canceled.
@@ -3508,11 +3544,7 @@ rewriter?: string | null,
 /**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean,
-/**
- * Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
- */
-verify_plan?: boolean, };
+no_enhance?: boolean, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -3711,7 +3743,11 @@ preparing?: boolean, };
  * until its turn, then sent, with its run once that has a number (cl-945). One that fails is gone: its failure is its asset's, said
  * once as it happens (cl-1070).
  */
-export type TakeNow = { id: string, queued?: boolean, run?: number | null,
+export type TakeNow = { id: string,
+/**
+ * The number it lands with. None: this computer makes it, and numbers it as it lands.
+ */
+number?: number | null, queued?: boolean, run?: number | null,
 /**
  * A chat's: the question it answers.
  */
@@ -3766,6 +3802,10 @@ contract?: string | null,
  * The named function's request schema (`--describe --json`), with the release and why when it is a published one.
  */
 request?: JsonValue | null,
+/**
+ * Whether a run of the named function has its prompt rewritten first, unless Settings or the run say otherwise.
+ */
+rewrites?: boolean,
 /**
  * Commands to run next.
  */
@@ -3891,6 +3931,10 @@ auto?: boolean, placeholder?: string | null,
  * `Advanced()`: drawn in a collapsed Advanced section under More.
  */
 advanced?: boolean,
+/**
+ * Words that a person writes: two changes of them merge by character, where any other value is one of the two.
+ */
+prose?: boolean,
 /**
  * `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
  */
@@ -4184,11 +4228,6 @@ owed?: string | null,
  */
 unfinished?: string | null,
 /**
- * What a lock says when another program holds this computer's project index open: the project's id stays in the index's
- * write log until that program closes (xs-220).
- */
-index?: string | null,
-/**
  * The machines whose synced copy still opens with the passphrase, recovery secret or keys this change replaced, until its
  * next sync.
  */
@@ -4205,17 +4244,23 @@ export type VaultEvent = { "type": "accepted", action: string, } | { "type": "pr
  */
 export type VaultStatus = { encrypted: boolean,
 /**
- * plain, locked, unlocked, or locking (`holding` says what it waits for).
+ * plain, unlocked, locking (`holding` says what it waits for), locked: nothing of it is open or mounted, or
+ * storage_update_required: its folder has an unfinished storage change, or readable files copied with it. Its next unlock sees to both.
  */
 state: string, path: string, view?: string | null, expires_at_ms?: number | null, idle_timeout_s: number, next?: Array<string>,
 /**
- * While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing) or `files` (an app with its files
- * open); empty: not said.
+ * While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing), `files` (an app with its files
+ * open), `view` (its files being closed, which a slow disk holds up) or `left` (a lock: its files are still open from before
+ * Calcifer last started); empty: not said.
  */
 holding?: string,
 /**
+ * With `files`, the programs that have them open, by name and pid.
+ */
+held_by?: string,
+/**
  * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
- * next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
+ * next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
  */
 kept?: Array<string>, };
 

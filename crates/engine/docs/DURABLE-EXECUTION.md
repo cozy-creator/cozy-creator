@@ -146,7 +146,7 @@ unfinished run or configured package names, a model a live executor, unfinished 
 preparation names, or a kernel namespace a live executor or kernel boot holds (`kernels/.u<uid>.hold`,
 shared; the sweep takes it exclusively). On a low disk an executor's compiled kernels go to its
 run-scoped JIT directory instead of the persistent store, and a download the disk cannot fit
-fails as `machine_disk_full`.
+fails as `machine_disk_full`, one it refuses a write of as `machine_disk_failed`.
 
 Write objects: each verified object gets a TensorFS object root (`roots/objects/<sha>.json`)
 before its Write is acknowledged, and a run's references (`run_objects`: its inputs, tree members

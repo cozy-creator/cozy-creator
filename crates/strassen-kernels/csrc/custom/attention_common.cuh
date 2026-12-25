@@ -769,6 +769,7 @@ cudaError_t launch_sol_route(
     int num_k_words,
     int sink_q_end_blk,
     int sink_k_end_blk,
+    int q_key_offset,
     float scale_log2,
     float tau,
     cudaStream_t stream);

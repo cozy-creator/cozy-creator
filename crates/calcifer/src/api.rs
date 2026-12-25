@@ -431,7 +431,7 @@ fn locked(code: &str) -> Error {
         // Reached by a run alone (`/v1/runs/{id}`), a locked encrypted project and a plaintext one not open look alike here: nothing
         // here names a locked project's runs (cl-984).
         "project_not_open" | "run_owner_required" => ("project_not_open", "The run's project isn't open in Cozy right now. Unlock it if it's encrypted, or open it, then try again."),
-        _ => ("project_locked", "The project is locked. Unlock it to see its run history."),
+        _ => ("project_locked", "The project is locked or locking. Unlock it to see its run history."),
     };
     Error::new(Kind::Conflict, code, said)
 }
@@ -546,8 +546,8 @@ pub(crate) fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
 }
 
 /// Calcifer's own page or this computer's cozy, as its own account; then the admission gate for every mutation but `down`, held
-/// while it runs. Detached request work retains this existing admission lease until its mutation is finished.
-pub(crate) type MutationLease = Arc<tokio::sync::OwnedRwLockReadGuard<bool>>;
+/// while it runs, and its place among the requests being served. Detached request work keeps both until it's finished.
+pub(crate) type MutationLease = Arc<(tokio::sync::OwnedRwLockReadGuard<bool>, Option<Counted>)>;
 
 async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>, mut request: Request, next: Next) -> Response {
     // Calcifer's own account, then its own page or this computer's cozy (`loopback::admitted`).
@@ -576,7 +576,7 @@ async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>
     let process = request.headers().get(PROCESS_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
     api.activity.note(if page { "page" } else { process });
     // Served until its answer is made (an SSE stream's body is counted via `held_open`, not `requests`); `/v1/activity` counts no one.
-    let _serving = (request.uri().path() != "/v1/activity").then(|| Counted::of(&api.activity.requests));
+    let serving = (request.uri().path() != "/v1/activity").then(|| Counted::of(&api.activity.requests));
     // A read is answered while Calcifer stops: a HEAD's refusal would lose its body.
     if matches!(*request.method(), Method::GET | Method::HEAD) || request.uri().path() == "/v1/down" {
         let response = next.run(request).await;
@@ -592,10 +592,9 @@ async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>
             .remedy("Try again once it's back.")
             .into_response();
     }
-    let lease = Arc::new(stopping);
+    let lease: MutationLease = Arc::new((stopping, serving));
     request.extensions_mut().insert(lease.clone());
     let response = next.run(request).await;
-    drop(lease);
     let stream = response.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
     match stream {
         true => api.activity.held_open(response),
@@ -813,6 +812,9 @@ pub(crate) async fn show(
         (record.waiting, record.progress, record.queue_position, record.gpu, record.gpu_width);
     (run.name, run.project, run.project_id, run.stalled) = (record.name, record.project, record.project_id, record.stalled);
     run.request = crate::runs::asked(&row);
+    if let Some(asked) = run.request.as_mut().filter(|_| row.kind == api::calcifer::Kind::Call) {
+        asked.prompt = api.calcifer.prompt(&row)?.asked;
+    }
     run.report = crate::runs::report::of(&run);
     Ok(Json(run))
 }
@@ -922,7 +924,7 @@ struct Activity {
 }
 
 /// One of `Activity`'s counts, held while this lives.
-struct Counted(Arc<AtomicU32>);
+pub(crate) struct Counted(Arc<AtomicU32>);
 
 impl Counted {
     fn of(count: &Arc<AtomicU32>) -> Self {

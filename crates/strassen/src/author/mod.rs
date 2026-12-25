@@ -22,6 +22,7 @@ pub mod gguf;
 pub mod host_net;
 pub mod host_tensor;
 mod json_schema;
+pub mod kv_cache;
 pub mod llm;
 pub mod media;
 pub mod multi_stream;
@@ -59,6 +60,10 @@ pub use host_tensor::{
     HostTensor, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, decode_graph_outputs,
     validate_graph_inputs, validate_graph_inputs_map,
 };
+pub use kv_cache::{
+    KvCache, KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvStorageDType, KvTier,
+};
 pub use llm::{
     Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,
     DraftFn, DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
@@ -73,7 +78,7 @@ pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
     CallId, Canvas, EncodedVideoOutput, Enhance, ErrorInfo, HostImage, HostMedia, HostPixelFormat,
     Image, ImageChannels, ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec,
-    Prompt, RationalFps, SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo,
+    Prompt, RationalFps, SidecarArtifactSpec, StagedVideo, TensorArtifact, TensorSpace, Text, UnpackedVideo, Video, VideoInfo,
     VideoReader, VideoSpec, VideoWriter,
 };
 pub use multi_stream::{MAX_MULTI_STREAM_COUNT, MultiStreamSampler, StreamUpdateSchedule};

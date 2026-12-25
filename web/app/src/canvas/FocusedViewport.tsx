@@ -37,7 +37,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   useLayoutEffect(() => {
     if (!entering || !shown) return
     const frame = requestAnimationFrame(() => {
-      const viewer = element.current?.querySelector<HTMLElement>(".character-sheets, .focus-viewer")
+      const viewer = element.current?.querySelector<HTMLElement>(".character-scroll, .focus-viewer")
       const room = viewer?.clientWidth && viewer.clientHeight ? viewer : element.current?.querySelector<HTMLElement>(".focus-body")
       const rect = room?.getBoundingClientRect()
       store.ports.enterFocus(rect ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height } : null)

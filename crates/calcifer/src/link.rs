@@ -86,7 +86,7 @@ impl From<Error> for LinkError {
                 LinkError::Unanswered(format!("{}: {}", error.code, error.message))
             }
             Error::Unreachable(message) => LinkError::Unreachable(message),
-            Error::Transport(message) | Error::Answer(message) => LinkError::Unanswered(message),
+            Error::Transport(message) | Error::Opened(message) | Error::Answer(message) => LinkError::Unanswered(message),
         }
     }
 }
@@ -136,6 +136,11 @@ impl Link {
         scope: Option<crate::project::vault::ProjectWorkerScope>,
     ) -> Self {
         Self { machine: self.machine.with_project_scope(scope) }
+    }
+
+    /// Ends this connection and every copy of it: no call goes out, and its streams end. Answers a last one, signed with the same key.
+    pub(crate) fn cut(&self) -> Option<Self> {
+        Some(Self { machine: self.machine.cut()? })
     }
 
     pub(crate) fn worker(&self) -> String {

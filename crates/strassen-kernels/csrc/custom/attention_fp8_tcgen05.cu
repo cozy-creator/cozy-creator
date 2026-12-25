@@ -545,11 +545,12 @@ cudaError_t launch_attn_tcgen05_sm100(
         const int sink_q_end_blk = (sink_q_tokens > 0) ? ceil_div(sink_q_tokens, kSolBlockQ) : 0;
         const int sink_k_end_blk = (sink_k_tokens > 0) ? ceil_div(sink_k_tokens, kSolBlockK) : 0;
 
+        const int q_key_offset = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
         err = launch_sol_route(
             q_c, k_c, thresh, exact_counts, exact_indices, exact_bitmask,
             batch, heads, q_route_start_row, q_route_cta_start, layout.num_q_cta, layout.num_q_blk,
             layout.num_k_blk, layout.num_k_words, sink_q_end_blk, sink_k_end_blk,
-            scale_log2, tau, stream);
+            q_key_offset, scale_log2, tau, stream);
         if (err != cudaSuccess) {
             return err;
         }

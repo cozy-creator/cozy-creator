@@ -38,14 +38,19 @@ use crate::{machines::Machines, project::Project};
 /// What Calcifer's log says of its predictions (cl-1123): each guess round, each box's guess, each list sent and how long each took.
 pub(crate) const TARGET: &str = "cozy.prefetch";
 
-/// A prediction's line about the project in `folder` (its readable folder): Calcifer's log names an unencrypted project's folder and
-/// boxes, and nothing of an encrypted one, whose line goes to its own log in its vault, kept only for a test's diagnostics
-/// (`private_io::diagnose`): a locked project leaves nothing of itself in Calcifer's (cl-1123).
+/// Whether Calcifer's log may name the project in `dir` (its readable folder) and what's in it: never an encrypted one, which leaves
+/// nothing of itself there once it's locked (cl-1123).
+pub(crate) fn named(dir: &std::path::Path) -> bool {
+    crate::project::vault::ordinary_storage(dir) && !crate::project::vault::encrypted_within(dir)
+}
+
+/// A prediction's line about the project in `folder` (its readable folder). An encrypted one's (`named`) goes to its own log in its
+/// vault, kept only for a test's diagnostics (`private_io::diagnose`).
 pub(crate) fn say(folder: &str, line: impl FnOnce() -> String) {
     let dir = std::path::Path::new(folder);
-    match !crate::project::vault::ordinary_storage(dir) || crate::project::vault::encrypted_within(dir) {
-        true => crate::private_io::diagnose(dir, line),
-        false => tracing::info!(target: TARGET, "{}", line()),
+    match named(dir) {
+        false => crate::private_io::diagnose(dir, line),
+        true => tracing::info!(target: TARGET, "{}", line()),
     }
 }
 
@@ -612,9 +617,8 @@ impl Lists {
             let upcoming_goes = was.as_ref().is_none_or(|was| started_since(was) || was.upcoming != now.upcoming);
             let prepare_goes = was.as_ref().is_none_or(|was| started_since(was) || was.prepare != now.prepare);
             lock(&self.sent).insert(name.clone(), now);
-            let keys: Vec<&str> = prepare.iter().map(|(_, item)| item.key.as_str()).collect();
             let said = |goes: bool| if goes { "" } else { " (unchanged)" };
-            tracing::info!(target: TARGET, "lists to {name}: {} upcoming{}, prepare {keys:?}{}", upcoming.len(), said(upcoming_goes), said(prepare_goes));
+            tracing::info!(target: TARGET, "lists to {name}: {} upcoming{}, {} to prepare{}", upcoming.len(), said(upcoming_goes), prepare.len(), said(prepare_goes));
             let hubs: Vec<String> = upcoming.iter().map(|listed| listed.hub.clone()).chain(prepare.iter().map(|(hub, _)| hub.clone())).collect();
             let upcoming: Vec<(String, v1::Predicted)> = upcoming.iter().map(|listed| (listed.hub.clone(), listed.item.clone())).collect();
             let (upcoming, prepare) = (upcoming_goes.then_some(upcoming), prepare_goes.then_some(prepare));
@@ -925,7 +929,7 @@ fn made_of(id: &str) -> String {
 /// download cut short, no room on the disk yet (its machine says when there is: `engine::ahead::standing`), its preparation cut by
 /// a restart. Any other is the request's or the package's, and stays.
 fn transient(code: &str) -> bool {
-    matches!(code, "hub_unreachable" | "model_fetch_failed" | "model_download_failed" | "package_file_download_failed" | "machine_disk_full" | "preparation_interrupted")
+    matches!(code, "hub_unreachable" | "model_fetch_failed" | "model_download_failed" | "package_file_download_failed" | "machine_disk_full" | "machine_disk_failed" | "preparation_interrupted")
 }
 
 /// A failure's words in one line, at most a short sentence's length (concise-errors).

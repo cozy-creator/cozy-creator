@@ -1,7 +1,7 @@
 //! A vault mutation is received once and observed over a reconnectable private SSE stream.
 //! The durable receipt holds only an opaque ID, a binding digest and state. Credentials,
 //! filenames, progress and recovery secrets never enter that receipt or the global stream.
-use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
+use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant, SystemTime}};
 use api::{calcifer::project::{VaultAsk, VaultChanged, VaultEvent}, error::{Error, Kind}};
 use axum::{Extension, body::Bytes, extract::{Path, State, rejection::BytesRejection}, http::{HeaderValue, StatusCode, header}, response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}}};
 use futures_util::StreamExt as _;
@@ -16,7 +16,7 @@ mod tests;
 
 // A client acknowledges its terminal reply. A lost client cannot retain a recovery
 // secret indefinitely.
-const RESULT_LIFETIME_SECONDS: u64 = 15 * 60;
+static RESULT_LIFETIME_SECONDS: AtomicU64 = AtomicU64::new(15 * 60);
 static OPERATIONS: LazyLock<Mutex<HashMap<String, Arc<Operation>>>> = LazyLock::new(Mutex::default);
 
 struct Operation {
@@ -58,7 +58,7 @@ fn binding(named: &str, ask: &VaultAsk) -> String {
 pub(super) fn expire() -> Option<SystemTime> {
     let mut next = None;
     OPERATIONS.lock().expect("vault operations").retain(|_, operation| {
-        let ends = operation.finished.lock().expect("vault result age").and_then(|(at, wall)| project_vault::limit_end(at, wall, RESULT_LIFETIME_SECONDS));
+        let ends = operation.finished.lock().expect("vault result age").and_then(|(at, wall)| project_vault::limit_end(at, wall, RESULT_LIFETIME_SECONDS.load(Ordering::Relaxed)));
         let keep = ends.is_none_or(|ends| ends > SystemTime::now());
         if keep { next = next.into_iter().chain(ends).min(); } else { retire(operation); }
         keep
@@ -202,11 +202,15 @@ fn sanitize(event: &mut VaultEvent, operation: &Operation) {
         // A storage transition can revoke its own old view before discovering
         // that a native reader is still using it. Preserve the public error
         // category (especially Busy); redact only its private details.
-        error.message = match error.code.as_str() {
-            "project_busy" => "Close applications using the project, then retry the storage change.",
-            "project_locked" => "The project is locked.",
-            _ => "The vault operation could not finish after project access changed; check its protection state before retrying.",
-        }.into();
+        let used = operation.root.lock().expect("vault operation root").as_deref().and_then(super::vault::used_by);
+        error.message = match (error.code.as_str(), used) {
+            ("project_busy", Some(used)) => used,
+            ("project_busy", None) => "Close applications using the project, then retry the storage change.".into(),
+            ("project_locked", _) => "The project is locked or locking.".into(),
+            ("project_unlocked" | "project_storage_pending", _) => std::mem::take(&mut error.message),
+            ("vault_verify" | "vault_copy_mismatch", _) => "The copy doesn't hold what the project does, so Cozy kept the original. This computer's disk may have failed: check it, then try again.".into(),
+            _ => "The vault operation could not finish after project access changed; check its protection state before retrying.".into(),
+        };
         error.remedy = None;
         error.next = vec!["cozy vault status".into()];
         error.cause = None;
@@ -230,6 +234,7 @@ fn perform(api: &Arc<Api>, id: &str, operation: &Operation, mut ask: super::vaul
     *operation.root.lock().expect("vault operation root") = Some(root.clone());
     let mut progress = Progress::with_operation(operation.events.clone(), id.to_owned(), operation.binding.clone());
     let result = super::vault::operate(api, &root, &mut ask, &mut progress);
+    let result = if ask.action == "lock" { result.and_then(|changed| super::vault::once_locked(&root, changed)) } else { result };
     *operation.readable.lock().expect("vault result authority") = progress.readable;
     result
 }
@@ -246,6 +251,10 @@ pub(super) struct Progress {
     bytes_total: u64,
     last: Instant,
     skipped: Vec<PathBuf>,
+    /// The files its inventory found, by their paths in the project.
+    pub(super) planned: Vec<PathBuf>,
+    /// The files copied, with the digest of what was read of each.
+    pub(super) read: Vec<(PathBuf, [u8; 32])>,
     pub(super) readable: Option<Arc<AtomicBool>>,
     /// Its receipt is admitted: a change it retries (a decrypt's drain) doesn't admit it again.
     pub(super) prepared: bool,
@@ -255,7 +264,7 @@ impl Progress {
     #[cfg(test)]
     fn new(events: watch::Sender<VaultEvent>) -> Self { Self { events: Some(events), ..Self::quiet() } }
     fn with_operation(events: watch::Sender<VaultEvent>, id: String, binding: String) -> Self { Self { operation: Some((id, binding)), events: Some(events), ..Self::quiet() } }
-    pub(super) fn quiet() -> Self { Self { operation: None, events: None, phase: "preparing", files: 0, bytes: 0, files_total: 0, bytes_total: 0, last: Instant::now(), skipped: vec![], readable: None, prepared: false } }
+    pub(super) fn quiet() -> Self { Self { operation: None, events: None, phase: "preparing", files: 0, bytes: 0, files_total: 0, bytes_total: 0, last: Instant::now(), skipped: vec![], planned: vec![], read: vec![], readable: None, prepared: false } }
     pub(super) fn admit_receipt(&self, store: &super::journal::SealingStore<'_>) -> Result<(), Error> {
         let Some((id, binding)) = &self.operation else { return Ok(()) };
         store.write(|tx| {
@@ -280,8 +289,8 @@ impl Progress {
             Ok(())
         }).map_err(|_| Error::new(Kind::Unavailable, "vault_operation_receipt", "Cozy couldn't save the record of this project's operation."))
     }
-    pub(super) fn begin_inventory(&mut self) { self.files_total = 0; self.bytes_total = 0; }
-    pub(super) fn plan_file(&mut self, bytes: u64) { self.files_total += 1; self.bytes_total = self.bytes_total.saturating_add(bytes); }
+    pub(super) fn begin_inventory(&mut self) { self.files_total = 0; self.bytes_total = 0; self.planned.clear(); self.read.clear(); }
+    pub(super) fn plan_file(&mut self, path: PathBuf, bytes: u64) { self.files_total += 1; self.planned.push(path); self.bytes_total = self.bytes_total.saturating_add(bytes); }
     pub(super) fn inventory_done(&mut self) { self.report(true); }
     #[cfg(test)]
     pub(super) fn counts(&self) -> (u64, u64, u64, u64) { (self.files, self.files_total, self.bytes, self.bytes_total) }

@@ -57,6 +57,24 @@ impl LockFile {
         }
     }
 
+    /// Whether someone holds it. A look shares the lock for a moment, so two at once don't take each other for its holder.
+    pub fn taken(&self) -> Result<bool> {
+        Ok(self.path.exists() && self.try_lock(Kind::Shared)?.is_none())
+    }
+
+    /// Takes it for good, exclusively; `None`: someone holds it. A look ([`Self::taken`]) that's just going on is no holder.
+    pub fn claim(&self) -> Result<Option<Held>> {
+        loop {
+            if let Some(held) = self.try_lock(Kind::Exclusive)? {
+                return Ok(Some(held));
+            }
+            if self.taken()? {
+                return Ok(None);
+            }
+            std::thread::yield_now();
+        }
+    }
+
     /// Waits until the holder lets go: the kernel wakes the caller, nothing samples.
     pub fn lock(&self, kind: Kind) -> Result<Held> {
         let file = self.open()?;
@@ -319,5 +337,31 @@ mod tests {
         );
         drop(dup);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_look_is_no_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = LockFile::new(dir.path().join("agent.lock"));
+        assert!(!lock.taken().unwrap() && !dir.path().join("agent.lock").exists(), "a look makes no file");
+        drop(lock.claim().unwrap().expect("a free lock"));
+        std::thread::scope(|threads| {
+            for _ in 0..2 {
+                threads.spawn(|| (0..20_000).for_each(|_| assert!(!lock.taken().unwrap(), "a look took another for a holder")));
+            }
+        });
+        let looking = AtomicBool::new(true);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while looking.load(Ordering::Relaxed) {
+                    let _ = lock.taken();
+                }
+            });
+            let refused = (0..20_000).filter(|_| !matches!(lock.claim(), Ok(Some(_)))).count();
+            looking.store(false, Ordering::Relaxed);
+            assert_eq!(refused, 0, "a claim took a look for a holder");
+        });
+        let _held = lock.claim().unwrap().expect("a free lock");
+        assert!(lock.taken().unwrap() && lock.claim().unwrap().is_none());
     }
 }

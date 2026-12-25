@@ -214,15 +214,18 @@ pub struct Queued {
     /// None of its machines has room on its disk for its models (cl-1175): it waits, nothing of it downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_room: Option<NoRoom>,
-    /// Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits, nothing of it sent or downloaded.
+    /// None of its machines can run it for another reason: it waits, nothing of it sent or downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_gpu: Option<NoGpu>,
+    pub no_machine: Option<NoMachine>,
 }
 
-/// A render waiting because its machines have no GPU and nothing measured says its function runs without one (cl-1279).
+/// A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
+/// (cl-1279), too few GPUs, or too little memory for an encrypted project's files (cl-1585).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct NoGpu {
+pub struct NoMachine {
+    /// What they lack: `a GPU`.
+    pub needs: String,
     /// Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
     pub line: String,
 }
@@ -254,6 +257,9 @@ pub struct Cancel {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TakeNow {
     pub id: String,
+    /// The number it lands with. None: this computer makes it, and numbers it as it lands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -960,6 +966,9 @@ pub struct Asset {
     pub tool: Option<String>,
     /// How many it has.
     pub versions: u32,
+    /// The highest number a take of it was given, landed or not: the next one's is past it.
+    #[serde(default)]
+    pub last_number: u32,
     /// Each one's hash prefix, what a box's `approved` names it by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefixes: Vec<VersionPrefix>,
@@ -1052,6 +1061,35 @@ pub struct Asset {
     /// project's: each person has theirs. `POST …/versions/{number}/seen` clears one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<u32>,
+    /// Its drafts on this computer; none if it had none since the project was opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafts: Option<Drafts>,
+}
+
+/// A box's drafts, newest first, as they were at `rev`: of two answers the one with the higher `rev` is later.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Drafts {
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub rev: u64,
+    pub takes: Vec<Draft>,
+}
+
+/// What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
+/// Also what `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}` takes, where the address has its `id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Draft {
+    #[serde(default)]
+    pub id: String,
+    pub number: u32,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub at_ms: i64,
+    #[serde(default)]
+    pub active: bool,
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub fields: Map<String, Value>,
 }
 
 /// `POST /v1/projects/{id}/read`: these boxes, as they stand, at once: what a page reads of what the stream said changed.
@@ -1397,9 +1435,6 @@ pub struct Runs {
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
 }
 
 fn one() -> u32 {
@@ -1853,7 +1888,8 @@ pub struct By {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct HistoryEntry {
-    pub id: u64,
+    /// The same on every computer that has the project, and no other entry's.
+    pub id: String,
     pub at_ms: i64,
     pub by: By,
     pub words: String,
@@ -1881,41 +1917,36 @@ pub struct Undone {
 pub struct History {
     pub entries: Vec<HistoryEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undo: Option<u64>,
+    pub undo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub redo: Option<u64>,
+    pub redo: Option<String>,
 }
 
-/// `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with `to`, every entry back to it (undo)
-/// or up to it (redo); with nothing, the next.
+/// `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct HistoryStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<u64>,
+    pub entry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<u64>,
 }
 
-/// What a step undid or redid, in the order it did them; `already` when the entry asked was so already.
+/// What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct HistoryStepped {
     pub entries: Vec<HistoryEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub already: bool,
-    /// What refused the next of a `to`, short of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stopped: Option<Error>,
-    /// What came back without its files, as a person says it: a box whose undo window ended (cl-919).
+    /// What came back without its files or not at all, as a person says it: a box whose undo window ended (cl-919), a field where a sync kept
+    /// another computer's edit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undo: Option<u64>,
+    pub undo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub redo: Option<u64>,
+    pub redo: Option<String>,
 }
 
 /// Local project encryption. Plain projects never need a mount provider or credentials.
@@ -1923,7 +1954,8 @@ pub struct HistoryStepped {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct VaultStatus {
     pub encrypted: bool,
-    /// plain, locked, unlocked, or locking (`holding` says what it waits for).
+    /// plain, unlocked, locking (`holding` says what it waits for), locked: nothing of it is open or mounted, or
+    /// storage_update_required: its folder has an unfinished storage change, or readable files copied with it. Its next unlock sees to both.
     pub state: String,
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1934,12 +1966,16 @@ pub struct VaultStatus {
     pub idle_timeout_s: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
-    /// While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing) or `files` (an app with its files
-    /// open); empty: not said.
+    /// While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing), `files` (an app with its files
+    /// open), `view` (its files being closed, which a slow disk holds up) or `left` (a lock: its files are still open from before
+    /// Calcifer last started); empty: not said.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub holding: String,
+    /// With `files`, the programs that have them open, by name and pid.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub held_by: String,
     /// A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
-    /// next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
+    /// next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
 }
@@ -1988,10 +2024,6 @@ pub struct VaultChanged {
     /// Why what comes after the change couldn't be finished. The change itself is made: only this answer has its recovery secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unfinished: Option<String>,
-    /// What a lock says when another program holds this computer's project index open: the project's id stays in the index's
-    /// write log until that program closes (xs-220).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index: Option<String>,
     /// The machines whose synced copy still opens with the passphrase, recovery secret or keys this change replaced, until its
     /// next sync.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2072,6 +2104,9 @@ pub struct VaultSyncResult {
     /// What the copy opens with now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<VaultCopyKeys>,
+    /// The copy isn't the one of this project's last sync there: it was lost, or an older one was put back. What it lacked was sent again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
 }
 
 /// A box a sync renamed.

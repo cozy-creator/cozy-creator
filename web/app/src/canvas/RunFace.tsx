@@ -175,10 +175,12 @@ function faceNow(seen: Seen): Face {
   if (run?.status === "failed") return face("failed", `Failed: ${run.reason?.message ?? "the run failed"}`)
   if (waits && !on) return prepared(`Waiting for <${waits}>`, preparing)
   if (!run) {
+    // It has a run, which this page hasn't read yet: nothing is known of its machine.
+    if (view.asset?.making?.length) return face("queued", "", "")
     // None of its machines has room on its disk for its models (cl-1175): it waits, nothing of them downloaded.
     if (view.ui.noRoom) return face("queued", "Needs", "Waiting for disk space", `${view.ui.noRoom.short} more`)
-    // Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits for a machine that can run it.
-    if (view.ui.noGpu) return face("queued", "Needs", "Waiting for a machine", "a GPU")
+    // Its machines lack a GPU or memory for it (cl-1279, cl-1585): it waits for a machine that can run it.
+    if (view.ui.noMachine) return face("queued", "Needs", "Waiting for a machine", view.ui.noMachine.needs)
     if (installing && installingOn) return waitingOn("install", installingOn, installing.id, "Choosing a machine")
     if (view.ui.queued && (preparing?.stage || preparing?.ready)) return prepared(`Queued, ${ordinal((ahead?.length ?? 0) + 1)} in line`, preparing)
     if (view.ui.queued) return face("queued", "Queued,", "Choosing a machine", `${ordinal((ahead?.length ?? 0) + 1)} in line`)
@@ -278,7 +280,7 @@ export function RunFace({ view, name, number, whole = false, above = false }: { 
       {/* Its words give way to a narrow box; its numbers never do (cl-953). */}
       <p className="face-machine">
         {indeterminate && <span className="face-live" aria-hidden="true" />}
-        <span className="face-where">{face.machine}</span>
+        <span className="face-where" title={face.machine}>{face.machine}</span>
         {time && <span className="face-time">{time}</span>}
       </p>
       <p className="face-state">

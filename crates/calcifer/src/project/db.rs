@@ -14,6 +14,7 @@ use api::{calcifer::project::VaultRenamed, error::{Error, Kind}};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, types::Value as Sql};
 use sha2::{Digest as _, Sha256};
 
+use crate::packages_store::PackagesStore;
 use super::{
     crdt,
     folder::{Asset, Ask, File, Lock, Measured, TOMBSTONE, Version, WalkFile},
@@ -153,6 +154,8 @@ pub(crate) struct Extra {
     pub answer: Option<(String, Said)>,
     /// `meta` rows set, or with none gone.
     pub meta: Vec<(String, Option<String>)>,
+    /// Whose tools mark which fields are prose (`crdt::Prose`).
+    pub packages: Option<Arc<PackagesStore>>,
 }
 
 /// A request's answer as its act says it: its status, and its JSON made at the revision and heads the act's commit leaves it at.
@@ -400,6 +403,7 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.pragma_update(None, "synchronous", synchronous).map_err(e)?;
     conn.pragma_update(None, "journal_mode", "WAL").map_err(e)?;
     conn.execute_batch(super::journal::UNSEEN_SCHEMA).map_err(e)?;
+    conn.execute_batch(super::journal::DRAFTS).map_err(e)?;
     conn.execute_batch(super::journal::PLACEMENTS).map_err(e)?;
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
     conn.execute_batch(super::journal::WORDS).map_err(e)?;
@@ -422,6 +426,12 @@ pub(crate) fn identity(conn: &Connection) -> Option<(String, String)> {
     }
     let (bytes, heads): (Vec<u8>, String) = conn.query_row("SELECT snapshot, heads FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?))).ok()?;
     crdt::identity_bytes(&bytes, &heads)
+}
+
+/// The project's id, and its public code if it holds one. None while either can't be read.
+pub(crate) fn address(conn: &Connection) -> Option<(String, Option<String>)> {
+    let (id, _) = identity(conn)?;
+    Some((id, conn.query_row("SELECT value FROM meta WHERE key = 'code'", [], |row| row.get(0)).optional().ok()?))
 }
 
 /// Keeps the project's identity and optional public code in one transaction.
@@ -1020,6 +1030,7 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     let mut ops = doc.ops()?;
     ops.retain(|row| !extra.ops_gone.iter().any(|(uid, _)| uid == &row.uid) && !extra.ops.iter().any(|next| next.uid == row.uid));
     ops.extend(extra.ops.iter().cloned());
+    doc.packages = extra.packages.clone();
     doc.update_stored(before, after, &ops)?;
     if doc.doc.get_heads() != old_heads {
         // A fresh staged store's first populated document is its full baseline, not
@@ -1296,9 +1307,11 @@ pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(St
     Ok(conn)
 }
 
-/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk.
+/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk. It may get another name now, so
+/// no log stays under this one.
 pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
     let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).map_err(|e| sql(path, e))?;
+    conn.file_control(None::<&str>, rusqlite::FileControl::PersistWal(&mut 0)).map_err(|e| sql(path, e))?;
     conn.close().map_err(|(_, e)| sql(path, e))?;
     if occupied != 0 {
         return Err(Error::new(Kind::Unavailable, "project_db", format!("{} is held by another program.", path.display())));
@@ -1500,8 +1513,8 @@ fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTree
 }
 
 /// Merges remote Automerge change chunks and file metadata atomically into `project.db`,
-/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly. The walk goes on by the names the merge gave:
-/// `follow` commits the merge, and tells it in memory.
+/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly. The chunks go on from `began`, so a project that lacks
+/// those heads is refused. The walk goes on by the names the merge gave: `follow` commits the merge, and tells it in memory.
 pub(super) fn apply_synced_merge(
     path: &Path,
     automerge_chunks: &[Vec<u8>],
@@ -1509,6 +1522,7 @@ pub(super) fn apply_synced_merge(
     remote_files: &BTreeMap<String, File>,
     project_code: Option<&str>,
     project_key: Option<&str>,
+    began: &[String],
     cursor: &super::vault_sync::PeerSyncCursor,
     follow: &mut Follow<'_>,
 ) -> Result<(SyncDbSnapshot, bool, Vec<VaultRenamed>), Error> {
@@ -1518,6 +1532,9 @@ pub(super) fn apply_synced_merge(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(e)?;
     let mut doc = read_document(&tx, path)?;
+    if !doc.has(began) {
+        return Err(Error::conflict("vault_project_replaced", "An earlier version of this project was put back while it was being synced. Nothing was merged into it.").remedy("Sync again."));
+    }
     let before_lock = read_lock(&tx, path)?;
     let seq = meta(&tx, "seq")
         .and_then(|value| value.parse::<u64>().ok())

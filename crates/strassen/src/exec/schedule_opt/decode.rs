@@ -19,7 +19,7 @@ use crate::exec::graph::{
     CanonicalF32, DType, ElementwiseOp, OpGraph, OpKind, OpNode, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
-use crate::exec::kernels::ExecTarget;
+use crate::exec::kernels::{ExecTarget, is_cuda_ggml_linear_kernel};
 use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp, SlotRef};
 
 use super::{ScheduleAnalysis, ScheduleOptPlan, overwrites_unread, ranges_overlap};
@@ -75,12 +75,12 @@ const MAX_CONV_SOURCE_BYTES: u64 = 256 * 1024;
 pub fn weight_mirror(op: &OpKind) -> Option<(&WeightRef, WeightMirror, u64)> {
     let half = |w: &WeightRef| matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16);
     let (w, mirror, bytes) = match op {
-        OpKind::RmsNorm { weight: Some(w), .. }
+        OpKind::RmsNorm { weight: Some(w), streams: 1, .. }
             if w.encoding == WeightEncoding::F32 && w.bytes >= 4 && w.bytes <= MAX_NORM_SOURCE_BYTES && w.bytes.is_multiple_of(4) =>
         {
             (w, WeightMirror::Bf16Norm, w.bytes / 2)
         }
-        OpKind::RmsNorm { weight: Some(w), .. } if half(w) && w.bytes >= 2 && w.bytes <= MAX_NORM_SOURCE_BYTES && w.bytes.is_multiple_of(2) => {
+        OpKind::RmsNorm { weight: Some(w), streams: 1, .. } if half(w) && w.bytes >= 2 && w.bytes <= MAX_NORM_SOURCE_BYTES && w.bytes.is_multiple_of(2) => {
             (w, WeightMirror::F32Norm, w.bytes * 2)
         }
         OpKind::Conv2d { in_channels, out_channels, kernel: [1, 4], stride: [1, 1], padding: [0, 0], groups, weight: w, bias: None }
@@ -101,15 +101,6 @@ pub fn weight_mirror(op: &OpKind) -> Option<(&WeightRef, WeightMirror, u64)> {
         {
             (w, WeightMirror::GdnALog, if half(w) { w.bytes * 2 } else { w.bytes })
         }
-        OpKind::WeightConst { weight: w }
-            if (w.key.ends_with(".ssm_norm.weight") || w.key == "ssm_norm.weight")
-                && half(w)
-                && w.bytes >= 2
-                && w.bytes <= MAX_NORM_SOURCE_BYTES
-                && w.bytes.is_multiple_of(2) =>
-        {
-            (w, WeightMirror::F32Norm, w.bytes * 2)
-        }
         _ => return None,
     };
     Some((w, mirror, bytes.max(256)))
@@ -122,20 +113,6 @@ pub(crate) fn weight_dense_dtype(w: &WeightRef) -> Option<DType> {
         WeightEncoding::F32 => Some(DType::F32),
         WeightEncoding::Bf16 => Some(DType::Bf16),
         WeightEncoding::F16 => Some(DType::Fp16),
-        _ => None,
-    }
-}
-
-/// Map a supported GGML quantized `WeightEncoding` to its [`GgmlType`].
-#[inline]
-pub(crate) fn ggml_weight_encoding_type(enc: WeightEncoding) -> Option<GgmlType> {
-    match enc {
-        WeightEncoding::GgmlQ8_0 => Some(GgmlType::Q8_0),
-        WeightEncoding::GgmlQ5_0 => Some(GgmlType::Q5_0),
-        WeightEncoding::GgmlQ5_1 => Some(GgmlType::Q5_1),
-        WeightEncoding::GgmlQ4K => Some(GgmlType::Q4K),
-        WeightEncoding::GgmlQ5K => Some(GgmlType::Q5K),
-        WeightEncoding::GgmlQ6K => Some(GgmlType::Q6K),
         _ => None,
     }
 }
@@ -806,10 +783,7 @@ fn decode_scratch<'a>(
                     && let Ok(numel) = in_desc.numel()
                 {
                     let rows = numel / (*in_features).max(1);
-                    if matches!(
-                        kernel_id,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) {
+                    if is_cuda_ggml_linear_kernel(kernel_id) {
                         let q8_row = GgmlType::q8_1_row_bytes(*in_features) as u64;
                         let q8_need = (rows as u64).saturating_mul(q8_row).next_multiple_of(256);
                         max_quant = max_quant.max(q8_need);
@@ -830,17 +804,7 @@ fn decode_scratch<'a>(
                     if rows == 1
                         && bias.is_none()
                         && matches!(in_desc.dtype, DType::Bf16 | DType::Fp16)
-                        && matches!(
-                            weight.encoding,
-                            WeightEncoding::Bf16
-                                | WeightEncoding::F16
-                                | WeightEncoding::GgmlQ8_0
-                                | WeightEncoding::GgmlQ5_0
-                                | WeightEncoding::GgmlQ5_1
-                                | WeightEncoding::GgmlQ4K
-                                | WeightEncoding::GgmlQ5K
-                                | WeightEncoding::GgmlQ6K
-                        )
+                        && (matches!(weight.encoding, WeightEncoding::Bf16 | WeightEncoding::F16) || weight.encoding.is_ggml())
                     {
                         let entry = sibling_out_bytes
                             .entry((node.inputs[0], weight.encoding))
@@ -854,7 +818,7 @@ fn decode_scratch<'a>(
                 }
             }
             OpKind::RmsNorm {
-                weight: Some(w), ..
+                weight: Some(w), streams: 1, ..
             } if w.encoding == WeightEncoding::F32 => {
                 if let Some(in_desc) = node.inputs.first().and_then(|&v| graph.value_desc(v))
                     && in_desc.dtype == DType::Bf16
@@ -1180,10 +1144,7 @@ pub(super) fn plan_analyzed_fusions(
             else {
                 continue;
             };
-            if !matches!(
-                k_lin,
-                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-            ) {
+            if !is_cuda_ggml_linear_kernel(k_lin) {
                 continue;
             }
             let Some(in_d) = graph.value_desc(ins_lin[0].0) else {
@@ -1289,10 +1250,7 @@ pub(super) fn plan_analyzed_fusions(
         else {
             continue;
         };
-        if !matches!(
-            k_gate,
-            "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-        ) || k_gate != k_up
+        if !is_cuda_ggml_linear_kernel(k_gate) || k_gate != k_up
         {
             continue;
         }
@@ -1322,7 +1280,7 @@ pub(super) fn plan_analyzed_fusions(
         {
             continue;
         }
-        let Some(wt) = ggml_weight_encoding_type(w_g.encoding) else {
+        let Some(wt) = GgmlType::of(w_g.encoding) else {
             continue;
         };
         let x_val = ins_gate[0].0;
@@ -1420,10 +1378,7 @@ pub(super) fn plan_analyzed_fusions(
                 && !all_skip_ops.contains(&op_dn)
                 && scratch_span_free(&fused_scratch_spans, idx, op_dn)
                 && get_compute(op_dn).is_some_and(|(n_dn, k_dn, _, _, _)| {
-                    matches!(
-                        k_dn,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) && matches!(&n_dn.op, OpKind::Linear { in_features, .. } if *in_features == *n_g)
+                    is_cuda_ggml_linear_kernel(k_dn) && matches!(&n_dn.op, OpKind::Linear { in_features, .. } if *in_features == *n_g)
                 }));
         let silu_out_is_f32 = graph
             .value_desc(silu_out_val)
@@ -1489,30 +1444,10 @@ pub(super) fn plan_analyzed_fusions(
             else {
                 continue;
             };
-            if !matches!(
-                k_id,
-                "cublaslt_matmul_bf16"
-                    | "cublaslt_matmul_f16"
-                    | "cuda_backend::ggml_q8_0_linear"
-                    | "cuda_backend::ggml_q5_0_linear"
-                    | "cuda_backend::ggml_q5_1_linear"
-                    | "cuda_backend::ggml_q4k_linear"
-                    | "cuda_backend::ggml_q5k_linear"
-                    | "cuda_backend::ggml_q6k_linear"
-            ) {
+            if !(matches!(k_id, "cublaslt_matmul_bf16" | "cublaslt_matmul_f16") || is_cuda_ggml_linear_kernel(k_id)) {
                 continue;
             }
-            if !matches!(
-                weight.encoding,
-                WeightEncoding::Bf16
-                    | WeightEncoding::F16
-                    | WeightEncoding::GgmlQ8_0
-                    | WeightEncoding::GgmlQ5_0
-                    | WeightEncoding::GgmlQ5_1
-                    | WeightEncoding::GgmlQ4K
-                    | WeightEncoding::GgmlQ5K
-                    | WeightEncoding::GgmlQ6K
-            ) {
+            if !(matches!(weight.encoding, WeightEncoding::Bf16 | WeightEncoding::F16) || weight.encoding.is_ggml()) {
                 continue;
             }
             if get_weight_slot(idx).is_some()
@@ -1684,7 +1619,7 @@ pub(super) fn plan_analyzed_fusions(
             let Some((node_norm, _, ins_norm, outs_norm, _)) = get_compute(idx) else {
                 continue;
             };
-            let OpKind::RmsNorm { weight, .. } = &node_norm.op else {
+            let OpKind::RmsNorm { weight, streams: 1, .. } = &node_norm.op else {
                 continue;
             };
             let Some(in_d) = graph.value_desc(ins_norm[0].0) else {
@@ -1773,10 +1708,7 @@ pub(super) fn plan_analyzed_fusions(
                     continue;
                 }
                 let is_plain_ggml = get_compute(c_op).is_some_and(|(cn, ck, _, _, _)| {
-                    matches!(
-                        ck,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) && cn.inputs.first() == Some(&norm_out)
+                    is_cuda_ggml_linear_kernel(ck) && cn.inputs.first() == Some(&norm_out)
                         && matches!(&cn.op, OpKind::Linear { in_features, .. } if *in_features == dim)
                 });
                 if is_plain_ggml {
@@ -1829,17 +1761,7 @@ pub(super) fn plan_analyzed_fusions(
                     return false;
                 }
                 !get_compute(mid).is_some_and(|(_, ck, _, _, _)| {
-                    matches!(
-                        ck,
-                        "gemm_int8_mma"
-                            | "gemm_fp8_tma"
-                            | "cuda_backend::ggml_q8_0_linear"
-                            | "cuda_backend::ggml_q5_0_linear"
-                            | "cuda_backend::ggml_q5_1_linear"
-                            | "cuda_backend::ggml_q4k_linear"
-                            | "cuda_backend::ggml_q5k_linear"
-                            | "cuda_backend::ggml_q6k_linear"
-                    )
+                    matches!(ck, "gemm_int8_mma" | "gemm_fp8_tma") || is_cuda_ggml_linear_kernel(ck)
                 })
             });
             if !scratch_clean {
@@ -2786,7 +2708,7 @@ pub(super) fn plan_analyzed_fusions(
             let Some((n_kn, _, _, outs_kn, _)) = get_compute(op_kn) else {
                 continue;
             };
-            let OpKind::RmsNorm { weight: kw, .. } = &n_kn.op else {
+            let OpKind::RmsNorm { weight: kw, streams: 1, .. } = &n_kn.op else {
                 continue;
             };
             let mut req_f32_norms: Vec<WeightRef> = Vec::new();
@@ -2871,7 +2793,7 @@ pub(super) fn plan_analyzed_fusions(
                 let Some((n_qn, _, _, outs_qn, _)) = get_compute(op_qn) else {
                     continue;
                 };
-                let OpKind::RmsNorm { weight: qw, .. } = &n_qn.op else {
+                let OpKind::RmsNorm { weight: qw, streams: 1, .. } = &n_qn.op else {
                     continue;
                 };
                 if let Some(w) = qw
@@ -2914,10 +2836,7 @@ pub(super) fn plan_analyzed_fusions(
                 let Some((n_o, k_o, _, _, _)) = get_compute(op_o) else {
                     continue;
                 };
-                if !matches!(
-                    k_o,
-                    "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                ) || !matches!(&n_o.op, OpKind::Linear { in_features, bias: None, .. } if *in_features == q_dim)
+                if !is_cuda_ggml_linear_kernel(k_o) || !matches!(&n_o.op, OpKind::Linear { in_features, bias: None, .. } if *in_features == q_dim)
                 {
                     continue;
                 }
@@ -3021,7 +2940,7 @@ pub(super) fn plan_analyzed_fusions(
                 else {
                     continue;
                 };
-                let OpKind::RmsNorm { weight: qw, .. } = &n_qn.op else {
+                let OpKind::RmsNorm { weight: qw, streams: 1, .. } = &n_qn.op else {
                     continue;
                 };
                 if let Some(w) = qw
@@ -3085,10 +3004,7 @@ pub(super) fn plan_analyzed_fusions(
                 let Some((n_o, k_o, _, _, _)) = get_compute(op_o) else {
                     continue;
                 };
-                if !matches!(
-                    k_o,
-                    "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                ) || !matches!(&n_o.op, OpKind::Linear { in_features, bias: None, .. } if *in_features == q_dim)
+                if !is_cuda_ggml_linear_kernel(k_o) || !matches!(&n_o.op, OpKind::Linear { in_features, bias: None, .. } if *in_features == q_dim)
                 {
                     continue;
                 }
@@ -3182,53 +3098,6 @@ pub(super) fn plan_analyzed_fusions(
 
     // Pass F_GDN_F32: End-to-end F32 GatedDeltaNet pipeline of a step of one to eight tokens.
     if f32_lin_cap > 0 && f32_attn_cap > 0 {
-        let unwrap_gdn_weight_const = |val: ValId,
-                                       expected_consumer: usize,
-                                       skip: &BTreeSet<usize>|
-         -> Option<(WeightRef, usize, Vec<usize>, bool)> {
-            let (root, mut extra_r, _) = unwrap_back_reshapes(val, skip);
-            let op_p = *producer.get(&root)?;
-            if !in_range(op_p) || skip.contains(&op_p) {
-                return None;
-            }
-            let (np, _, insp, _, _) = get_compute(op_p)?;
-            match &np.op {
-                OpKind::WeightConst { weight } => {
-                    let wc_cons = extra_r.last().copied().unwrap_or(expected_consumer);
-                    let can_skip_wc = !is_graph_output_with_aliases(root)
-                        && active_consumers_of(root, skip) == [wc_cons];
-                    Some((weight.clone(), op_p, extra_r, can_skip_wc))
-                }
-                OpKind::Expand { .. } => {
-                    let exp_cons = extra_r.last().copied().unwrap_or(expected_consumer);
-                    if is_graph_output_with_aliases(root)
-                        || active_consumers_of(root, skip) != [exp_cons]
-                    {
-                        return None;
-                    }
-                    let (w_root, w_r, _) = unwrap_back_reshapes(insp[0].0, skip);
-                    let op_w = *producer.get(&w_root)?;
-                    if !in_range(op_w) || skip.contains(&op_w) {
-                        return None;
-                    }
-                    let (nw, _, _, _, _) = get_compute(op_w)?;
-                    let OpKind::WeightConst { weight } = &nw.op else {
-                        return None;
-                    };
-                    let w_cons = w_r.last().copied().unwrap_or(op_p);
-                    if is_graph_output_with_aliases(w_root)
-                        || active_consumers_of(w_root, skip) != [w_cons]
-                    {
-                        return None;
-                    }
-                    extra_r.push(op_p);
-                    extra_r.extend_from_slice(&w_r);
-                    Some((weight.clone(), op_w, extra_r, true))
-                }
-                _ => None,
-            }
-        };
-
         for op_gdn in start_op..end_op {
             if all_skip_ops.contains(&op_gdn) {
                 continue;
@@ -3404,6 +3273,7 @@ pub(super) fn plan_analyzed_fusions(
                     eps,
                     weight: None,
                     zero_centered: false,
+                    streams: 1,
                 } = &n_rms.op
                 else {
                     return None;
@@ -3539,7 +3409,7 @@ pub(super) fn plan_analyzed_fusions(
                 continue;
             };
 
-            // 5. Match `y -> ssm_norm (weighted OR unweighted*WeightConst) -> mul(., silu(z) OR sigmoid(z)) -> ssm_out`.
+            // 5. Match `y -> ssm_norm -> mul(., silu(z) OR sigmoid(z)) -> ssm_out`.
             let y_val = outs_gdn[0].0;
             if is_graph_output_with_aliases(y_val) {
                 continue;
@@ -3553,8 +3423,9 @@ pub(super) fn plan_analyzed_fusions(
             };
             let OpKind::RmsNorm {
                 eps: y_eps,
-                weight: y_w_opt,
+                weight: Some(ssm_norm_w),
                 zero_centered: false,
+                streams: 1,
             } = &n_yn.op
             else {
                 continue;
@@ -3563,69 +3434,14 @@ pub(super) fn plan_analyzed_fusions(
             if is_graph_output_with_aliases(yn_out) {
                 continue;
             }
-            let Some((yn_next, r_after_yn, _)) = unwrap_fwd_reshapes(yn_out, &all_skip_ops) else {
+            let Some((op_ymul, r_after_yn, _)) = unwrap_fwd_reshapes(yn_out, &all_skip_ops) else {
                 continue;
             };
             gdn_extra_skips.extend_from_slice(&r_after_yn);
-            let (y_norm_final_val, ssm_norm_w, ssm_norm_slot, op_ymul, extra_skip_ops) =
-                if let Some(w) = y_w_opt {
-                    if !matches!(
-                        w.encoding,
-                        WeightEncoding::F32 | WeightEncoding::Bf16 | WeightEncoding::F16
-                    ) {
-                        continue;
-                    }
-                    (
-                        yn_out,
-                        w.clone(),
-                        get_weight_slot(op_ynorm),
-                        yn_next,
-                        Vec::new(),
-                    )
-                } else {
-                    let op_wmul = yn_next;
-                    let Some((n_wm, _, ins_wm, outs_wm, _)) = get_compute(op_wmul) else {
-                        continue;
-                    };
-                    if !matches!(n_wm.op, OpKind::Elementwise(ElementwiseOp::Mul))
-                        || ins_wm.len() != 2
-                        || is_graph_output_with_aliases(outs_wm[0].0)
-                    {
-                        continue;
-                    }
-                    let (wm0_r, _, _) = unwrap_back_reshapes(ins_wm[0].0, &all_skip_ops);
-                    let (wm1_r, _, _) = unwrap_back_reshapes(ins_wm[1].0, &all_skip_ops);
-                    let other_w_in = if wm0_r == origin_of(yn_out) {
-                        ins_wm[1].0
-                    } else if wm1_r == origin_of(yn_out) {
-                        ins_wm[0].0
-                    } else {
-                        continue;
-                    };
-                    let Some((w, op_nw, op_wextra, can_skip_nw)) =
-                        unwrap_gdn_weight_const(other_w_in, op_wmul, &all_skip_ops)
-                    else {
-                        continue;
-                    };
-                    if !matches!(
-                        w.encoding,
-                        WeightEncoding::F32 | WeightEncoding::Bf16 | WeightEncoding::F16
-                    ) {
-                        continue;
-                    }
-                    let Some((ym_op, r_after_wm, _)) =
-                        unwrap_fwd_reshapes(outs_wm[0].0, &all_skip_ops)
-                    else {
-                        continue;
-                    };
-                    let mut ex = vec![op_wmul];
-                    if can_skip_nw {
-                        ex.push(op_nw);
-                    }
-                    ex.extend_from_slice(&op_wextra);
-                    ex.extend_from_slice(&r_after_wm);
-                    (outs_wm[0].0, w, get_weight_slot(op_nw), ym_op, ex)
-                };
+            if !matches!(ssm_norm_w.encoding, WeightEncoding::F32 | WeightEncoding::Bf16 | WeightEncoding::F16) {
+                continue;
+            }
+            let ssm_norm_slot = get_weight_slot(op_ynorm);
             let Some((n_ym, _, ins_ym, outs_ym, _)) = get_compute(op_ymul) else {
                 continue;
             };
@@ -3637,9 +3453,9 @@ pub(super) fn plan_analyzed_fusions(
             }
             let (ym0_r, _, _) = unwrap_back_reshapes(ins_ym[0].0, &all_skip_ops);
             let (ym1_r, _, _) = unwrap_back_reshapes(ins_ym[1].0, &all_skip_ops);
-            let z_silu_in = if ym0_r == origin_of(y_norm_final_val) {
+            let z_silu_in = if ym0_r == origin_of(yn_out) {
                 ins_ym[1].0
-            } else if ym1_r == origin_of(y_norm_final_val) {
+            } else if ym1_r == origin_of(yn_out) {
                 ins_ym[0].0
             } else {
                 continue;
@@ -3686,15 +3502,7 @@ pub(super) fn plan_analyzed_fusions(
             {
                 continue;
             }
-            let ssm_out_is_ggml = matches!(
-                k_so,
-                "cuda_backend::ggml_q8_0_linear"
-                    | "cuda_backend::ggml_q5_0_linear"
-                    | "cuda_backend::ggml_q5_1_linear"
-                    | "cuda_backend::ggml_q4k_linear"
-                    | "cuda_backend::ggml_q5k_linear"
-                    | "cuda_backend::ggml_q6k_linear"
-            );
+            let ssm_out_is_ggml = is_cuda_ggml_linear_kernel(k_so);
             let ssm_out_is_cublas = matches!(k_so, "cublaslt_matmul_bf16" | "cublaslt_matmul_f16");
             if !ssm_out_is_ggml && !ssm_out_is_cublas {
                 continue;
@@ -3935,7 +3743,6 @@ pub(super) fn plan_analyzed_fusions(
             if op_k_sc != l2_anchor {
                 layer_skips.push(op_k_sc);
             }
-            layer_skips.extend(extra_skip_ops);
             layer_skips.retain(|op| !base.skip_ops.contains(op));
             layer_skips.sort_unstable();
             layer_skips.dedup();
@@ -3978,7 +3785,7 @@ pub(super) fn plan_analyzed_fusions(
                     out_gate: FusedGdnOutGatePlan {
                         y_val,
                         z_val,
-                        norm_weight: ssm_norm_w,
+                        norm_weight: ssm_norm_w.clone(),
                         norm_weight_slot: ssm_norm_slot,
                         rows: rows * hv,
                         head_dim: d,
@@ -4143,7 +3950,7 @@ pub(super) fn plan_analyzed_fusions(
             let Some((n_norm, _, ins_n, outs_n, _)) = get_compute(op_norm) else {
                 return false;
             };
-            let OpKind::RmsNorm { weight, .. } = &n_norm.op else {
+            let OpKind::RmsNorm { weight, streams: 1, .. } = &n_norm.op else {
                 return false;
             };
             if let Some(w) = weight
@@ -4179,10 +3986,7 @@ pub(super) fn plan_analyzed_fusions(
                     continue;
                 }
                 let is_plain_ggml = get_compute(c_op).is_some_and(|(cn, ck, _, _, _)| {
-                    matches!(
-                        ck,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) && equiv_vals(norm_out).contains(&cn.inputs[0])
+                    is_cuda_ggml_linear_kernel(ck) && equiv_vals(norm_out).contains(&cn.inputs[0])
                         && matches!(&cn.op, OpKind::Linear { in_features, .. } if *in_features == dim)
                 });
                 if is_plain_ggml {
@@ -4229,17 +4033,7 @@ pub(super) fn plan_analyzed_fusions(
                     return false;
                 }
                 !get_compute(mid).is_some_and(|(_, ck, _, _, _)| {
-                    matches!(
-                        ck,
-                        "gemm_int8_mma"
-                            | "gemm_fp8_tma"
-                            | "cuda_backend::ggml_q8_0_linear"
-                            | "cuda_backend::ggml_q5_0_linear"
-                            | "cuda_backend::ggml_q5_1_linear"
-                            | "cuda_backend::ggml_q4k_linear"
-                            | "cuda_backend::ggml_q5k_linear"
-                            | "cuda_backend::ggml_q6k_linear"
-                    )
+                    matches!(ck, "gemm_int8_mma" | "gemm_fp8_tma") || is_cuda_ggml_linear_kernel(ck)
                 })
             })
         };
@@ -4325,10 +4119,7 @@ pub(super) fn plan_analyzed_fusions(
                     let Some((n_sub, k_sub, ins_sub, _, _)) = get_compute(op_sub) else {
                         break;
                     };
-                    let sub_ok = matches!(
-                        k_sub,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) && matches!(
+                    let sub_ok = is_cuda_ggml_linear_kernel(k_sub) && matches!(
                         &n_sub.op,
                         OpKind::Linear { in_features, out_features, bias: None, .. }
                         if *out_features == hidden_dim
@@ -4365,6 +4156,7 @@ pub(super) fn plan_analyzed_fusions(
                         eps,
                         weight,
                         zero_centered,
+                        streams: 1,
                     } = &n_norm.op
                     else {
                         break;
@@ -4434,15 +4226,7 @@ pub(super) fn plan_analyzed_fusions(
                                     && sel_cs.iter().all(|&c| {
                                         in_range(c)
                                             && get_compute(c).is_some_and(|(cn, ck, _, _, _)| {
-                                                matches!(
-                                                    ck,
-                                                    "cuda_backend::ggml_q8_0_linear"
-                                                        | "cuda_backend::ggml_q5_0_linear"
-                                                        | "cuda_backend::ggml_q5_1_linear"
-                                                        | "cuda_backend::ggml_q4k_linear"
-                                                        | "cuda_backend::ggml_q5k_linear"
-                                                        | "cuda_backend::ggml_q6k_linear"
-                                                ) && matches!(
+                                                is_cuda_ggml_linear_kernel(ck) && matches!(
                                                     &cn.op,
                                                     OpKind::Linear { in_features, .. }
                                                     if *in_features == hidden_dim
@@ -4582,6 +4366,7 @@ pub(super) fn plan_analyzed_fusions(
             eps,
             weight,
             zero_centered,
+            streams: 1,
         } = &node_norm.op
         else {
             continue;
@@ -4767,8 +4552,8 @@ pub(super) fn plan_analyzed_fusions(
             else {
                 continue;
             };
-            if !matches!(n_qn.op, OpKind::RmsNorm { .. })
-                || !matches!(n_kn.op, OpKind::RmsNorm { .. })
+            if !matches!(n_qn.op, OpKind::RmsNorm { streams: 1, .. })
+                || !matches!(n_kn.op, OpKind::RmsNorm { streams: 1, .. })
             {
                 continue;
             }
@@ -4908,8 +4693,8 @@ pub(super) fn plan_analyzed_fusions(
                 && inplace_sib_cand.is_some()
                 && single_cons(ins_qn[0].0, op_qn)
                 && single_cons(ins_kn[0].0, op_kn)
-                && matches!(n_qn.op, OpKind::RmsNorm { weight: Some(ref w), .. } if weight_dense_dtype(w) == Some(aq_d.dtype))
-                && matches!(n_kn.op, OpKind::RmsNorm { weight: Some(ref w), .. } if weight_dense_dtype(w) == Some(aq_d.dtype));
+                && matches!(n_qn.op, OpKind::RmsNorm { weight: Some(ref w), streams: 1, .. } if weight_dense_dtype(w) == Some(aq_d.dtype))
+                && matches!(n_kn.op, OpKind::RmsNorm { weight: Some(ref w), streams: 1, .. } if weight_dense_dtype(w) == Some(aq_d.dtype));
             record_decode_skip(&mut opt, &mut all_skip_ops, op_qn);
             record_decode_skip(&mut opt, &mut all_skip_ops, op_kn);
             record_decode_skip(&mut opt, &mut all_skip_ops, op_qr);

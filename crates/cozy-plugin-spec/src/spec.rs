@@ -996,6 +996,8 @@ pub struct InputFieldSpec {
     pub default: Option<DefaultValue>,
     pub constraints: &'static [FieldConstraint],
     pub advanced: bool,
+    /// Words that a person writes: two changes of them merge by character, where any other string is one of the two.
+    pub prose: bool,
     pub hidden: bool,
     /// Optional canonical JSON schema override for structured wire types (`EditFrame`, `Control`,
     /// `PromptSpec` with `labels`, `Beat`, `Pickup`, `AskPrompt`, etc.).
@@ -1017,6 +1019,7 @@ impl InputFieldSpec {
         default: None,
         constraints: &[],
         advanced: false,
+        prose: false,
         hidden: false,
         type_json: None,
         extra_json: None,
@@ -1758,6 +1761,9 @@ impl ModelSpec {
         }
         if f.advanced {
             extra.insert("advanced".into(), Value::Bool(true));
+        }
+        if f.prose {
+            extra.insert("prose".into(), Value::Bool(true));
         }
         if f.hidden {
             extra.insert("hidden".into(), Value::Bool(true));

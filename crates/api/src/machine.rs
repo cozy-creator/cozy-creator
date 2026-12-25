@@ -227,8 +227,6 @@ pub mod path {
     pub const ARTIFACT_LEASE: &str = "/v1/artifacts/lease/{id}";
     /// `POST`: marks run outputs as durably saved on the client so disk-pressure reclaim may evict them (never unsaved outputs).
     pub const OUTPUTS_SAVED: &str = "/v1/outputs/saved";
-    /// `GET`: lists all non-ephemeral completed run outputs not yet marked durably saved by any client (`cl-1374`).
-    pub const OUTPUTS_UNSAVED: &str = "/v1/outputs/unsaved";
     /// `POST`: unlocks or initializes an encrypted worker vault scope (`project:<opaque_id>` or `scratch:<opaque_id>`).
     pub const VAULT_SCOPE_UNLOCK: &str = "/v1/vault-scopes/{scope}/unlock";
     /// `POST`: locks an encrypted worker vault scope, flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
@@ -415,29 +413,6 @@ pub struct SavedOutputsRequest {
 #[serde(default)]
 pub struct SavedOutputsResponse {
     pub marked: usize,
-}
-
-/// One non-ephemeral completed run output on this machine not yet marked durably saved by any
-/// client (`GET /v1/outputs/unsaved`, `cl-1374`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UnsavedOutput {
-    pub run_id: String,
-    pub output: String,
-    /// Content digest (`sha256:<hex>`).
-    pub digest: String,
-    pub length: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub target: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub actor: String,
-}
-
-/// Response to `GET /v1/outputs/unsaved`: all unsaved outputs across clients on this machine.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UnsavedOutputsResponse {
-    pub outputs: Vec<UnsavedOutput>,
 }
 
 
@@ -855,9 +830,6 @@ pub struct RunSpec {
     pub predicted: Option<String>,
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
     pub priority: Priority,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
@@ -998,6 +970,10 @@ pub struct ModelChoice {
     /// The base component a LoRA source was trained on, as its uploader says (`--trained-on`);
     /// empty: what its producer's fields declare, or nothing.
     pub trained_on: String,
+    /// What a source's components are, by name (`*`: the only one with weights), as its uploader says (`--arch`), in place
+    /// of what they're detected as.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub archs: std::collections::BTreeMap<String, String>,
     /// Optional explicit checkpoint component selection (from `REF:component,…`, e.g.
     /// `prunaai/p-h3-image@0.2.1:prompt_upsampler` overriding a generic `model` slot).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1520,6 +1496,9 @@ pub struct EstimateJob {
     /// its size (`estimate::Shape`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub formula_at: Vec<(JobSize, f64)>,
+    /// About what its files take where a machine keeps them in memory (`StatusFrame::files_memory_bytes`). 0: its project isn't encrypted.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files_bytes: u64,
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
     pub priority: Priority,
 }
@@ -1698,7 +1677,8 @@ pub struct Quote {
     pub key: String,
     /// It can run here at all; one that can't has no times.
     pub fits: bool,
-    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_disk_full` (its weights,
+    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_memory_small` (its files, which
+    /// an encrypted project keeps only in memory there: `StatusFrame::files_memory_bytes`), `machine_disk_full` (its weights,
     /// the disk).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Reason>,
@@ -1850,6 +1830,10 @@ pub struct StatusFrame {
     /// Probed GPU-to-GPU interconnect class (reported once from startup NVML topology probe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interconnect: Option<InterconnectClass>,
+    /// The most memory the files of one run of an encrypted project may take, which a rental keeps only there (cl-1585). None: they
+    /// lie in the project itself, on a person's own computer, or it doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_memory_bytes: Option<u64>,
     /// The caller's lists' items (`PUT /v1/upcoming`, `/v1/prepare`), each as its run stands: ready once it succeeded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ahead: Vec<RunState>,
@@ -1865,11 +1849,6 @@ pub struct StatusFrame {
     /// (LAN first, then Tailscale/WireGuard CGNAT `100.64.0.0/10`, then optional public address).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reach_addresses: Vec<String>,
-    /// Count of non-ephemeral completed run outputs across all clients not yet marked durably
-    /// saved (`POST /v1/outputs/saved`). Drives event-based `cozy machine end` wakeups without
-    /// polling (`cl-1374`). Always 0 while the rental vault is locked.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub unsaved_outputs: u64,
 }
 
 /// Whether `ip` falls in RFC 6598 CGNAT (`100.64.0.0/10`), used by Tailscale and WireGuard meshes.
@@ -2534,8 +2513,8 @@ pub struct VaultLogEnvelope {
 /// The peer can verify completeness of the opaque manifest without the project keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultRotation {
-    /// Last sequence applied by the rotating client before it changed keys.
-    pub expected_seq: u64,
+    /// The id of the last entry of the log it replaces. None: that log has no entry.
+    pub last_entry: Option<String>,
     /// The encrypted portable keybag, preserving its exact JSON bytes.
     pub keybag: String,
     /// The `ETag` of the keybag it replaces.

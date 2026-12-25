@@ -88,6 +88,10 @@ fn error(detail: &'static str) -> Error {
     Error::new(Kind::Conflict, "private_storage_unavailable", detail)
 }
 
+/// Its folder isn't where it's open, or wasn't for a moment: no run fails for that.
+pub(crate) const MOVED_AWAY: &str = "project_moved";
+fn moved_away(detail: &'static str) -> Error { Error::new(Kind::Conflict, MOVED_AWAY, detail) }
+
 /// Native project identity is checked before creating or reusing its owner proof. Preparation,
 /// source planning and uploads use this same scope, before any placement is accepted.
 pub(crate) fn scope_for_project(project_id: &str, project_root: &Path) -> Result<Scope, Error> {
@@ -99,9 +103,9 @@ pub(crate) fn scope_for_project(project_id: &str, project_root: &Path) -> Result
             false => error("This encrypted project's storage is changing (it's locking or converting). Try again when that finishes."),
         })?
     } else {
-        let view = platform::durable::canonical(project_root).map_err(|_| error("This project's files aren't available right now. Try again in a moment."))?;
+        let view = platform::durable::canonical(project_root).map_err(|_| moved_away("This project's files aren't available right now. Try again in a moment."))?;
         if crate::project::vault::plain_project_id(&view).as_deref() != Some(project_id) {
-            return Err(error("The project changed while the run was being sent. Try again."));
+            return Err(moved_away("The project changed while the run was being sent. Try again."));
         }
         match retained_scope(&view, project_id)? {
             Some(scope) => scope,
@@ -199,7 +203,7 @@ pub(crate) fn descriptor_for_mounted(
         token: hex::encode(bytes),
     };
     let path = view.join(LOCAL_PRIVATE_MARKER);
-    // A copy with an id of its own holds its original's marker until its own first run.
+    // A copy that was just given an id of its own holds its original's marker.
     let copy = storage.ordinary && crate::project::vault::plain_project_id(&view).as_deref() == Some(project_id);
     if path.exists() && !copy {
         let old = read_marker(&view)?;
@@ -222,6 +226,15 @@ pub(crate) fn descriptor_for_mounted(
         .unwrap()
         .insert(crate::project::vault::logical(&view), scope.clone());
     Ok(scope)
+}
+
+/// A copy in `from`, where the plain project in `to` was open here, loses the marker it came with: by that this computer's machine would
+/// take the project to be there still. Opened, the copy gets its own.
+pub(crate) fn left_copy(from: &Path, to: &Path) {
+    let token = |view: &Path| read_marker(view).ok().map(|marker| marker.token);
+    if token(to).is_some_and(|own| token(from) == Some(own)) && let Err(error) = fs::remove_file(from.join(LOCAL_PRIVATE_MARKER)) {
+        tracing::warn!("{}: its copy of {}'s execution marker stays: {error}", from.display(), to.display());
+    }
 }
 
 /// A plain project's folder is at `to` now: its marker says so, its token and namespace kept.

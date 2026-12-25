@@ -1,5 +1,5 @@
 import type { ChatUi } from "../chat"
-import type { Agreed, Asset, Card, JsonValue, NoGpu, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asset, Card, JsonValue, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -191,7 +191,7 @@ export interface NodeUiState {
   readonly linked?: Standing | "failed"
   readonly queued?: boolean
   readonly noRoom?: NoRoom
-  readonly noGpu?: NoGpu
+  readonly noMachine?: NoMachine
   readonly warnings?: string[]
   readonly viewed?: number
   readonly characterLook?: string
@@ -227,9 +227,7 @@ export interface NodeUiState {
   readonly attachedHostId?: NodeId
   readonly attachedTo?: string
   readonly collapsed?: boolean
-  /** Highest version number observed for this node in the current session (including discarded takes). */
-  readonly maxVersionSeen?: number
-  /** Logical vN slot numbers anchored to in-flight takes converted from draft slots (Owner decision 2026-12-18). */
+  /** The number a draft had, by the take it was sent as, until Calcifer says that one's own. */
   readonly takeSlots?: Readonly<Record<string, number>>
 }
 

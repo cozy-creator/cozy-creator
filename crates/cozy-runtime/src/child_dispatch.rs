@@ -16,7 +16,7 @@ use strassen::author::{
     ChildGrantBytes, ChildWaitPermit, PendingChild, PermitReleaseGuard,
 };
 
-use crate::model_need::{AnswerDemux, DeliveredAnswer, FrameSink};
+use crate::model_need::{AnswerDemux, DeliveredAnswer, FrameSink, sink_of_request};
 
 /// Default bounded in-flight child call ceiling per `cozy-runtime` IPC session.
 pub const DEFAULT_IPC_MAX_IN_FLIGHT_CHILDREN: usize = 64;
@@ -144,6 +144,19 @@ impl IpcGpuReleasePermit {
         self.on_before_release = Some(on_before_release);
         self.on_after_reacquire = Some(on_after_reacquire);
         self
+    }
+
+    /// The permit of `request_id` alone, whose grant it releases and takes back.
+    fn of_request(&self, request_id: &str) -> Self {
+        Self {
+            sink: sink_of_request(&self.sink, request_id),
+            demux: Arc::clone(&self.demux),
+            request_seq: Arc::clone(&self.request_seq),
+            active: Arc::default(),
+            reacquire_error: Arc::clone(&self.reacquire_error),
+            on_before_release: self.on_before_release.clone(),
+            on_after_reacquire: self.on_after_reacquire.clone(),
+        }
     }
 
     fn record_reacquire_failure(slot: &Mutex<Option<String>>, reason: String) {
@@ -374,6 +387,7 @@ impl Drop for InFlightGuard {
 }
 
 /// Asynchronous [`ChildDispatcher`] bridging `cozy-runtime` to `Engine::calls` over split IPC.
+#[derive(Clone)]
 pub struct IpcChildDispatcher {
     sink: Arc<dyn FrameSink>,
     demux: Arc<AnswerDemux>,
@@ -381,7 +395,7 @@ pub struct IpcChildDispatcher {
     next_call_index: Arc<AtomicU64>,
     max_in_flight: usize,
     in_flight: Arc<AtomicUsize>,
-    wait_permit: Option<Arc<dyn ChildWaitPermit>>,
+    wait_permit: Option<Arc<IpcGpuReleasePermit>>,
 }
 
 impl IpcChildDispatcher {
@@ -406,9 +420,18 @@ impl IpcChildDispatcher {
         self
     }
 
-    pub fn with_wait_permit(mut self, permit: Arc<dyn ChildWaitPermit>) -> Self {
+    pub fn with_wait_permit(mut self, permit: Arc<IpcGpuReleasePermit>) -> Self {
         self.wait_permit = Some(permit);
         self
+    }
+
+    /// This dispatcher for the calls of `request_id` alone.
+    pub(crate) fn of_request(&self, request_id: &str) -> Self {
+        Self {
+            sink: sink_of_request(&self.sink, request_id),
+            wait_permit: self.wait_permit.as_ref().map(|permit| Arc::new(permit.of_request(request_id))),
+            ..self.clone()
+        }
     }
 
     /// Clone this dispatcher sharing the same IPC sink/demux/sequence/in-flight counters,
@@ -975,7 +998,7 @@ impl ChildDispatcher for IpcChildDispatcher {
     }
 
     fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
-        self.wait_permit.clone()
+        self.wait_permit.clone().map(|permit| permit as Arc<dyn ChildWaitPermit>)
     }
 
     fn next_call_index(&self) -> Option<u64> {
@@ -1099,11 +1122,9 @@ mod tests {
                 _ => None,
             }
         });
-        let permit = IpcGpuReleasePermit::new(
-            Arc::clone(&sink) as Arc<dyn FrameSink>,
-            Arc::clone(&demux),
-            Arc::clone(&seq),
-        );
+        let sink_dyn = Arc::clone(&sink) as Arc<dyn FrameSink>;
+        let permit = IpcGpuReleasePermit::new(Arc::clone(&sink_dyn), Arc::clone(&demux), Arc::clone(&seq));
+        let permit = IpcChildDispatcher::new(sink_dyn, demux, seq).with_wait_permit(Arc::new(permit)).of_request("job-7").wait_permit().unwrap();
         let guard = permit
             .suspend_for_child_wait()
             .expect("released grant must return guard");
@@ -1114,6 +1135,7 @@ mod tests {
         assert_eq!(sent[0]["kind"], "gpu_release");
         assert_eq!(sent[1]["kind"], "gpu_reacquire");
         assert_eq!(sent[1]["grant_token"], "gpu-grant-42");
+        assert!(sent.iter().all(|frame| frame["request_id"] == "job-7"), "{sent:?}");
 
         // 2. NoGrantHeld -> explicitly acknowledged Ok(noop), zero reacquire frame on drop.
         let demux2 = Arc::new(AnswerDemux::new(None));

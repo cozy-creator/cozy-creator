@@ -211,7 +211,6 @@ fn run_machine(
         logs,
         gpu_samples,
         dev,
-        cuda_graph_replay_audit,
         vault_enabled,
         vault_quota_bytes,
         encrypt_objects,
@@ -324,9 +323,13 @@ fn run_machine(
     lifecycle.observe(crate::machine::lifecycle::Jobs { working, ended_ms }, lifecycle.epoch());
     // An update's activation holds queued runs; one that ends without its restart lets them start.
     // An admission or a follower letting go may start the idle clock.
-    let (holding, executions) = (lifecycle.clone(), service.engine.clone());
+    let (holding, executions) = (lifecycle.clone(), Arc::downgrade(&service.engine));
     service.hold_while(move || holding.holding());
-    lifecycle.on_change(move || executions.notify_activity());
+    lifecycle.on_change(move || {
+        if let Some(executions) = executions.upgrade() {
+            executions.notify_activity();
+        }
+    });
     boot.at("updates");
     let updates = crate::machine::update::Updates::open(
         paths.clone(),
@@ -449,10 +452,10 @@ fn run_machine(
             "host": {"mode": mode.name()},
             "gpu_samples": gpu_samples,
             "dev": dev,
-            "cuda_graph_replay_audit": cuda_graph_replay_audit,
             "broken": broken.as_ref().map(|broken| format!("broken: {}", broken.message)),
             "zero_trace": zero_trace,
             "ephemeral_root": zero_trace.then(|| service.engine.run_data_root().to_path_buf()),
+            "memory_root": service.engine.memory_root(),
         });
         let config = serde_json::from_value::<crate::gpu_service::GpuConfig>(config)
             .map_err(io::Error::other)?
@@ -544,26 +547,9 @@ fn run_machine(
         let check_ins = crate::machine::hub::Hub::for_check_ins(&hub)?;
         let leased = state.clone();
         let check_in_lifecycle = lifecycle.clone();
-        let mut vault_changes = keys.subscribe();
-        let keys_for_prune = keys.clone();
-        let vault_for_prune = service.engine.sealed_vault().cloned();
-        runtime.spawn(async move {
-            while vault_changes.changed().await.is_ok() {
-                if let Some(vault) = &vault_for_prune {
-                    let allowed: std::collections::HashSet<String> = keys_for_prune
-                        .admitted()
-                        .into_iter()
-                        .map(|vk| {
-                            crate::runs::actor_id(crate::api::auth::VerifiedActor {
-                                public_key: vk.actor_bytes(),
-                                owner: false, owns_machine: false,
-                            })
-                        })
-                        .collect();
-                    vault.prune_revoked_actors(&allowed);
-                }
-            }
-        });
+        if let Some(vault) = service.engine.sealed_vault() {
+            runtime.spawn(crate::sealed_vault::let_go_with_keys(vault.clone(), keys.clone()));
+        }
         std::thread::Builder::new().name("rental-check-ins".into()).spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(own) => own.block_on(crate::machine::lifecycle::keep_authority(

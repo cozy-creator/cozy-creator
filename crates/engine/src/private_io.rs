@@ -3,7 +3,7 @@
 //! never becomes a plaintext fallback directory.
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{self, Read},
     path::PathBuf,
@@ -12,6 +12,7 @@ use std::{
 
 use crate::{execution::Engine, project_objects::Records, storage::Store};
 use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
+use platform::durable::create_dir_below;
 use sha2::{Digest, Sha256};
 
 pub(crate) const AREA: &str = ".vault-machine";
@@ -25,7 +26,15 @@ struct Verified {
     store: Mutex<Option<Arc<Store>>>,
     records: Mutex<Option<Arc<Records>>>,
     roots: Mutex<crate::storage::Roots>,
+    unfinished: Mutex<Unfinished>,
 }
+
+/// The records of a project's unfinished runs, which everybody asks for: read here, not in its folder, which may never answer. By
+/// their context, each by its payload's name (`private_journal`): only the machine journal says which is the run's, and one it
+/// doesn't name is never read. The one before is kept too, for as long as the journal may still name it.
+type Unfinished = HashMap<String, Vec<(String, Payload)>>;
+/// A payload, and whether it's the one its row names (`private_journal::newest`).
+pub(crate) type Payload = (Arc<[u8]>, bool);
 
 impl Verified {
     fn records(&self) -> io::Result<Arc<Records>> {
@@ -128,14 +137,61 @@ thread_local! {
     static HTTP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn denied() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "the local private workspace is locked or not authorized",
-    )
+/// What an error says, or one that wraps it, if a project's folder can't be reached or isn't open here; a run's reason, in a person's
+/// words (`Failure::encode`).
+pub(crate) const DENIED: &str = "the local private workspace is locked or not authorized";
+pub(crate) fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, DENIED)
+}
+
+/// How many have asked for each of a project's in its folder since that last answered anybody.
+static UNANSWERED: Mutex<BTreeMap<(Asked, PathBuf), usize>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Asked {
+    Opening,
+    Marker,
+    Records,
+}
+/// Each that waits keeps a thread of those all requests share. After so many without one answer, the next requests are told; of those one
+/// asks each time their count has doubled, as the folder may be there again for whoever asks anew.
+pub(crate) const UNANSWERED_REQUESTS: usize = 64;
+
+#[derive(Debug)]
+struct Silent;
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This project's folder isn't answering. Check the drive it's on; its runs go on once it answers.")
+    }
+}
+impl std::error::Error for Silent {}
+pub(crate) fn silent(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Silent>())
+}
+pub(crate) fn silent_again(error: &io::Error) -> Option<io::Error> {
+    silent(error).then(|| io::Error::new(error.kind(), Silent))
+}
+
+/// `ask`, which waits for `what` in `folder` for as long as that takes; a request isn't let in where many already do (`Silent`).
+pub(crate) fn asking<T>(what: Asked, folder: &std::path::Path, ask: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let asked = (what, folder.to_owned());
+    {
+        let mut unanswered = UNANSWERED.lock().unwrap();
+        let unanswered = unanswered.entry(asked.clone()).or_default();
+        *unanswered += 1;
+        if *unanswered > UNANSWERED_REQUESTS && !unanswered.is_power_of_two() && (HTTP.get() || what == Asked::Opening) {
+            return Err(io::Error::other(Silent));
+        }
+    }
+    let answer = ask();
+    UNANSWERED.lock().unwrap().remove(&asked);
+    answer
 }
 
 fn marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
+    asking(Asked::Marker, &descriptor.view_root, || read_marker(descriptor))
+}
+
+fn read_marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
     if descriptor.project_id.is_empty()
         || descriptor.project_id.len() > 256
         || descriptor.project_id.chars().any(char::is_control)
@@ -180,7 +236,8 @@ fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
+/// The scope `descriptor`'s project is open in here. Its folder isn't asked: it may be locked since.
+fn open_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
     let verified = VERIFIED
         .lock()
         .unwrap()
@@ -192,6 +249,48 @@ fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>>
     if descriptor.generation == 0 || descriptor.generation > verified.descriptor.generation {
         return Err(denied());
     }
+    Ok(verified)
+}
+
+/// What a run's `descriptor` names, as it's open here, for what asks nothing of its folder; what does looks there itself.
+pub(crate) fn as_opened(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateStorage> {
+    Ok(open_scope(descriptor)?.descriptor.clone())
+}
+
+/// `payload`, under `context`, is what the name `name` reads as: an unfinished run's record.
+pub(crate) fn keep_unfinished(descriptor: &LocalPrivateStorage, context: &str, name: &str, payload: Payload) {
+    let Ok(scope) = open_scope(descriptor) else { return };
+    let mut unfinished = scope.unfinished.lock().unwrap();
+    let kept = unfinished.entry(context.to_owned()).or_default();
+    kept.drain(..kept.len().saturating_sub(1));
+    kept.push((name.to_owned(), payload));
+}
+
+/// The payload `name` under `context`, if it's kept here.
+pub(crate) fn unfinished(descriptor: &LocalPrivateStorage, context: &str, name: &str) -> io::Result<Option<Payload>> {
+    let scope = open_scope(descriptor)?;
+    let unfinished = scope.unfinished.lock().unwrap();
+    Ok(unfinished.get(context).and_then(|kept| kept.iter().find(|(kept, _)| kept == name)).map(|(_, payload)| payload.clone()))
+}
+
+/// No row names the payload `name`: its write failed.
+pub(crate) fn not_written(descriptor: &LocalPrivateStorage, name: &str) {
+    if let Ok(scope) = open_scope(descriptor) {
+        scope.unfinished.lock().unwrap().values_mut().for_each(|kept| kept.retain(|(kept, _)| kept != name));
+    }
+}
+
+/// The run whose record `context` is ended, and the journal says so.
+pub(crate) fn finished(project_id: &str, context: &str) {
+    let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
+    if let Some(scope) = scope {
+        scope.unfinished.lock().unwrap().remove(context);
+    }
+}
+
+fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
+    let verified = open_scope(descriptor)?;
+    crate::private_journal::may_ask()?;
     let current = marker(&verified.descriptor)?;
     if digest(&current.token) != verified.token_hash {
         return Err(denied());
@@ -246,6 +345,7 @@ pub(crate) fn register(
                 store: Mutex::new(None),
                 records: Mutex::new(None),
                 roots: Mutex::default(),
+                unfinished: Mutex::default(),
             }),
         );
         return Ok(true);
@@ -288,11 +388,22 @@ pub(crate) fn root(descriptor: &LocalPrivateStorage) -> io::Result<PathBuf> {
     area(&resolve(descriptor)?)
 }
 
+/// Whatever makes a folder in it uses `create_dir_below`: a view that has gone meanwhile stays gone.
 fn area(verified: &LocalPrivateStorage) -> io::Result<PathBuf> {
     let area = verified.view_root.join(AREA);
-    fs::create_dir_all(&area)?;
+    create_dir_below(&verified.view_root, &area)?;
+    follows_none(&area)?;
     platform::durable::set_mode(&area, 0o700)?;
     Ok(area)
+}
+
+/// Refuses `folder` if it's a link or has one in it: what a project's runs write and remove is all in its own folders.
+fn follows_none(folder: &std::path::Path) -> io::Result<()> {
+    if fs::symlink_metadata(folder)?.is_symlink() || fs::read_dir(folder)?.flatten().any(|at| at.file_type().is_ok_and(|at| at.is_symlink())) {
+        let why = format!("This project's {AREA} is a link or has one in it. Put a folder in the link's place.");
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    }
+    Ok(())
 }
 
 /// Only private run media/trees/results use this store. Public model weights retain the
@@ -303,6 +414,9 @@ pub(crate) fn store(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Store>> 
     let mut held = scope.store.lock().unwrap();
     if let Some(store) = held.as_ref() {
         return Ok(store.clone());
+    }
+    if path.is_dir() {
+        follows_none(&path)?;
     }
     let store = Arc::new(Store::shared(path).map_err(io::Error::other)?);
     *held = Some(store.clone());
@@ -336,6 +450,11 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
                 if unfinished()? { records.keep()?; }
                 // Its last run may have ended, and let go, just before there was anything to let go.
                 if !unfinished()? { records.let_go(); }
+                let runs = engine.read_journal(|journal| journal.unfinished_records(&descriptor.project_id))?;
+                for submission in crate::private_journal::keep_unfinished(runs).into_iter().filter(|run| !run.preparation_id.is_empty()) {
+                    // Kept by the engine once read (`RunTable`); one that can't be is that run's own trouble.
+                    let _ = within(Some(scope.descriptor.clone()), || engine.preparation(&submission.actor, &submission.preparation_id));
+                }
             }
             Ok(())
         };
@@ -344,7 +463,7 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
                 VERIFIED.lock().unwrap().retain(|_, now| !Arc::ptr_eq(now, &scope));
                 return Err(error);
             }
-            tracing::warn!("a project's records couldn't be opened: {error}");
+            tracing::warn!("a project's records couldn't be opened: {}", kind(&error));
         }
         if fresh {
             open.retain(|by| by.strong_count() > 0);
@@ -383,6 +502,11 @@ impl Looked {
     fn current(&self, all: &HashMap<String, Arc<Verified>>, project_id: &str) -> bool {
         all.get(project_id).map(Arc::as_ptr) == self.scope.as_ref().map(Weak::as_ptr)
     }
+}
+
+/// Whether `project_id` is open here. Its folder isn't asked.
+pub(crate) fn is_open(project_id: &str) -> bool {
+    VERIFIED.lock().unwrap().contains_key(project_id)
 }
 
 /// Whether `project_id` is open here, in a folder that still holds it. The folder may never answer: never asked with a lock held.
@@ -539,19 +663,57 @@ pub(crate) fn verified_scopes() -> Vec<LocalPrivateStorage> {
         .collect()
 }
 
+/// What the machine's log says of `error` where a project may be concerned: its kind and its number, without its text.
+pub(crate) fn kind(error: &io::Error) -> String {
+    match (crate::journal::waits_for(error), crate::journal::openly(error)) {
+        (Some(why), Some(number)) => format!("{why} ({number})"),
+        (Some(why), None) => why.to_owned(),
+        (None, Some(number)) => format!("{} ({number})", error.kind()),
+        (None, None) => error.kind().to_string(),
+    }
+}
+
+/// Whether the machine's log may hold what run `run`'s work says: a project's stays in that run's own history, and a list's item
+/// doesn't say whose it is.
+fn said_openly(engine: &crate::execution::Engine, run: &str) -> bool {
+    !engine.is_zero_trace()
+        && current().is_none()
+        && !crate::ahead::hidden(engine.run_name(run).sent_as())
+        && matches!(engine.private_storage(run), Ok(None))
+}
+
+/// What a line about run `run` adds where the machine's log may hold it, else nothing.
+pub(crate) fn openly(engine: &crate::execution::Engine, run: &str, detail: std::fmt::Arguments) -> String {
+    if said_openly(engine, run) { detail.to_string() } else { String::new() }
+}
+
+/// `what` of run `run` failed: the log has the error's text, or of a project's run its `kind`, and its root's own history the text.
+pub(crate) fn failed(engine: &crate::execution::Engine, run: &str, what: &'static str, error: &io::Error) {
+    if said_openly(engine, run) {
+        tracing::warn!(run, "{what}: {error}");
+    } else {
+        tracing::warn!(run, "{what}: {}", kind(error));
+        // While its records take no write, a line for them would only wait in memory.
+        if crate::journal::waits_for(error).is_none() {
+            let _ = engine.append_warning(run, &format!("{what}: {error}"));
+        }
+    }
+}
+
 /// Global machine logs keep only opaque run identity for protected (or unresolved)
-/// storage. Detailed failures remain in the authenticated run's private journal.
+/// storage. The detail goes into the authenticated run's private journal.
 pub(crate) fn warning(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {
-    if !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
+    if said_openly(engine, run) {
         tracing::warn!(run, "{detail}");
     } else {
         tracing::warn!(run, "execution warning; open the authorized run history for details");
+        let _ = engine.append_warning(run, &detail.to_string());
     }
 }
 
 /// What a run's work says, kept out of the global subscriber the same way.
 pub(crate) fn info(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {
-    if !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
+    if said_openly(engine, run) {
         tracing::info!(run, "{detail}");
     }
 }
@@ -559,7 +721,8 @@ pub(crate) fn info(engine: &crate::execution::Engine, run: &str, detail: impl st
 /// Public provider weights keep the shared model cache. A private local weight file
 /// cannot be imported there until model imports have their own protected-store contract.
 pub(crate) fn check_model_source(source: &str) -> io::Result<()> {
-    if current().is_none() || source.trim().is_empty() { return Ok(()); }
+    let private = current().is_some() || crate::sealed_vault::in_project();
+    if !private || source.trim().is_empty() { return Ok(()); }
     if source.starts_with("object://") || source.starts_with("input://")
         || matches!(tensorfs::hf_remote::parse(source), Ok(tensorfs::hf_remote::Spec::Local(_)))
     {
@@ -567,4 +730,32 @@ pub(crate) fn check_model_source(source: &str) -> io::Result<()> {
             "local model-weight imports are unavailable in encrypted project execution"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A project's folder goes right after it was found there: nothing a run makes in it brings it back.
+    #[test]
+    fn a_folder_gone_since_it_was_looked_at_stays_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (was, now) = (platform::durable::canonical(dir.path()).unwrap().join("was"), dir.path().join("now"));
+        fs::create_dir(&was).unwrap();
+        let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: was.clone(), ordinary: false };
+        let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "1".repeat(64) };
+        fs::write(was.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        register(&storage, &marker.token, "actor").unwrap();
+
+        let found = resolve(&storage).unwrap();
+        fs::rename(&was, &now).unwrap();
+        assert_eq!(area(&found).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!was.exists());
+
+        fs::rename(&now, &was).unwrap();
+        let area = root(&storage).unwrap();
+        fs::rename(&was, &now).unwrap();
+        assert!(Store::shared(area.join("objects")).is_err() && crate::memo::Memo::open(area.join("stage-memo")).is_err());
+        assert!(!was.exists());
+    }
 }

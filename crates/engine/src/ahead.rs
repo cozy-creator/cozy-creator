@@ -10,7 +10,7 @@
 //! the same request (`RunSpec::predicted`, its identity the item's) is that request (`adopts`).
 //!
 //! A prepare item is no job (cl-1104): it never holds a rental or starts its idle clock again (`journal::Invocation::background`),
-//! its build gives the install line to a run's (`line`), its download ends for a run's need that has to make room (`make_way`), and
+//! its download ends for a run's need that has to make room (`make_way`), and
 //! what only it brought is the first the store drops (`brought`). A guess that changes is a set difference over the store's objects
 //! (Paul: "I switch to another checkpoint, then cancel the parts of that download which are not needed, and start downloading the
 //! new checkpoint instead"): a dropped item's run goes on until what replaced it is in the download line (`lined`), where an object
@@ -29,6 +29,7 @@ use api::{error::Error, machine as v1};
 use crate::{
     access::{Fetch, Needs},
     api::auth::VerifiedActor,
+    execution::RunName,
     origin::priority,
     runs::Runs,
     stop::Stop,
@@ -86,7 +87,7 @@ static DROPPED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex:
 const ADOPTABLE: Duration = Duration::from_secs(120);
 
 /// Each listed item's extras still coming once its needs landed (`extras`), by its run's id: a list that drops it ends them.
-static EXTRAS: LazyLock<Mutex<HashMap<String, Stop>>> = LazyLock::new(Mutex::default);
+static EXTRAS: LazyLock<Mutex<HashMap<String, (RunName, Stop)>>> = LazyLock::new(Mutex::default);
 
 /// Each prepare item's place in the download line, by its run's id (`origin::priority::prepare`): the smaller goes first, and a
 /// list's items stand in the list's order (`placed`). By its run's acceptance, an edited box's new item went behind every box
@@ -127,7 +128,7 @@ fn placed(ids: &[String]) -> Vec<String> {
 
 /// Prepare item `id` moved ahead in the download line: what its run lined is lined at its new place too, each object taking the
 /// more urgent of its orders, so nothing of it stops or starts again. One whose run lined nothing yet lines there when it does.
-fn again(runs: &Runs, id: &str) {
+fn again(runs: &Runs, actor: VerifiedActor, id: &str) {
     let lined: Vec<(Arc<Fetch>, Needs)> = (lock(&FETCHES).get(id).into_iter().flatten()).filter_map(|(fetch, reads)| Some((fetch.upgrade()?, reads.clone()))).collect();
     if lined.is_empty() {
         return;
@@ -137,10 +138,10 @@ fn again(runs: &Runs, id: &str) {
     for (fetch, reads) in lined {
         let wanted = fetch.lined(&reads, &|rank| priority::prepare(at, false, rank), &|rank| priority::prepare(at, true, rank), free);
         if let Err(error) = wanted.and_then(|lined| fetch.hint(lined, None)) {
-            tracing::warn!("list item {id} wasn't moved ahead in the download line: {error}");
+            tracing::warn!("{} wasn't moved ahead in the download line: {error}", item(runs, actor, id));
         }
     }
-    tracing::info!("list item {id} moved ahead in the download line");
+    tracing::info!("{} moved ahead in the download line", item(runs, actor, id));
 }
 
 /// Each list's newest put, by caller and list (`put`): an older one its admission hasn't reached is never admitted.
@@ -166,29 +167,25 @@ pub(crate) fn rank(actor: &str, id: &str) -> Option<(usize, usize)> {
         .find_map(|(class, prefix)| Some((class, listed.get(&(actor.to_owned(), prefix))?.iter().position(|listed| listed == id)?)))
 }
 
-/// Run `id`, sent naming list item `key` (`RunSpec::predicted`, cl-1123), is the request that item predicted: its identity
-/// (`digest`) is the item's. Whether it is; said in the log either way.
-pub(crate) fn adopts(key: &str, id: &str, digest: &str) -> bool {
-    let predicted = lock(&PREDICTED);
-    let item = [UPCOMING, PREPARE].iter().map(|prefix| format!("{prefix}{key}")).find(|item| predicted.contains_key(item));
-    let Some(item) = item else {
-        tracing::info!("run {id} names the predicted request {key}, which no list holds now");
-        return false;
-    };
-    let same = predicted.get(&item).is_some_and(|held| !held.is_empty() && held == digest);
-    match same {
-        true => tracing::info!("run {id} is the request {item} predicted, and takes what it made ready"),
-        false => tracing::info!("run {id} names {item}, but isn't the request it predicted"),
+/// Whether a run `actor` sends naming list item `key` (`RunSpec::predicted`, cl-1123) is the request that item predicted, its identity
+/// (`digest`) the item's, as the log says it. One that isn't: the fields of what it is (`asked`) that differ, by name, the payload's by
+/// its own (no value is said), so the two can be made one.
+pub(crate) fn adopts(runs: &Runs, actor: VerifiedActor, key: &str, digest: &str, asked: Option<serde_json::Value>) -> String {
+    let predicted = [UPCOMING, PREPARE].iter().map(|prefix| format!("{prefix}{key}")).find_map(|id| lock(&PREDICTED).get(&id).cloned().map(|held| (id, held)));
+    let Some((id, predicted)) = predicted else { return "names a predicted request that no list holds now".to_owned() };
+    let item = item(runs, actor, &id);
+    if !predicted.is_empty() && predicted == digest {
+        return format!("is the request {item} predicted, and takes what it made ready");
     }
-    same
+    let held = lock(&IDENTIFIED).get(&id).cloned();
+    let fields = match (held.as_ref().and_then(serde_json::Value::as_object), asked.as_ref().and_then(serde_json::Value::as_object)) {
+        (Some(held), Some(sent)) => differing(held, sent),
+        _ => return format!("names {item}, but isn't the request it predicted"),
+    };
+    format!("names {item}, but isn't the request it predicted: {fields:?} differ")
 }
 
-/// Run `id` names list item `key` but isn't its request (`adopts`): the fields of what it is that differ, by name, the payload's by
-/// its own (no value is said), so the two can be made one.
-pub(crate) fn differs(key: &str, id: &str, asked: Option<serde_json::Value>) {
-    let item = [UPCOMING, PREPARE].iter().find_map(|prefix| lock(&IDENTIFIED).get(&format!("{prefix}{key}")).cloned());
-    let (Some(item), Some(asked)) = (item, asked) else { return };
-    let (Some(held), Some(sent)) = (item.as_object(), asked.as_object()) else { return };
+fn differing(held: &serde_json::Map<String, serde_json::Value>, sent: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
     let keys = |a: &serde_json::Map<String, serde_json::Value>, b: &serde_json::Map<String, serde_json::Value>| -> std::collections::BTreeSet<String> {
         a.keys().chain(b.keys()).cloned().collect()
     };
@@ -201,23 +198,29 @@ pub(crate) fn differs(key: &str, id: &str, asked: Option<serde_json::Value>) {
             _ => fields.push(name),
         }
     }
-    tracing::info!("run {id} differs from item {key}'s request in {fields:?}");
+    fields
+}
+
+/// `actor`'s list item `id` as the log names it: by its run's number here, or, without a run, by nothing. Its id is made from its request.
+fn item(runs: &Runs, actor: VerifiedActor, id: &str) -> String {
+    let run = runs.service.engine.get_public(Some(&crate::runs::actor_id(actor)), id);
+    run.map_or_else(|_| "a list item".to_owned(), |run| format!("list item {}", run.id))
 }
 
 /// Run `caller`'s needs (Y) landed (`Runs::download`): a list item is `ready` from here, its extras (Z) still coming behind
 /// (cl-1123). Its run returns now, and its load is registered as it does (`gpu_service::Pool::predict`, from `Runs::prepare`).
-pub(crate) fn landed(caller: &str) {
-    if hidden(caller) {
-        tracing::info!("{caller}: what it needs is here");
+pub(crate) fn landed(caller: &RunName) {
+    if hidden(caller.sent_as()) {
+        tracing::info!("run {caller}: what it needs is here");
     }
 }
 
 /// What ends run `caller`'s extras once its needs landed: for a list item, its list dropping it; for any other run, nothing but their
 /// landing or a need that has to make room.
-pub(crate) fn extras(caller: &str) -> Stop {
+pub(crate) fn extras(caller: &RunName) -> Stop {
     let stop = Stop::default();
-    if hidden(caller) {
-        lock(&EXTRAS).insert(caller.to_owned(), stop.clone());
+    if hidden(caller.sent_as()) {
+        lock(&EXTRAS).insert(caller.sent_as().to_owned(), (caller.clone(), stop.clone()));
     }
     stop
 }
@@ -293,11 +296,11 @@ pub(crate) fn put(
         predicted.retain(|id, _| named.contains(id) || kept.contains(id));
     }
     lock(&IDENTIFIED).retain(|id, _| named.contains(id) || kept.contains(id));
-    lock(&EXTRAS).retain(|id, stop| {
+    lock(&EXTRAS).retain(|id, (run, stop)| {
         let named = named.contains(id);
         if !named {
             stop.cancel();
-            tracing::info!("list item {id} dropped: its extras stop downloading");
+            tracing::info!("list item {run} dropped: its extras stop downloading");
         }
         named
     });
@@ -337,7 +340,7 @@ pub(crate) fn put(
 fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests: Vec<v1::RunRequest>, ids: Vec<String>, moved: Vec<String>, admission: crate::machine::lifecycle::Admission) {
     static ADMITTING: Mutex<()> = Mutex::new(());
     let _one = lock(&ADMITTING);
-    moved.iter().for_each(|id| again(runs, id));
+    moved.iter().for_each(|id| again(runs, actor, id));
     if lock(&PUTS).get(&list) != Some(&put) {
         return;
     }
@@ -357,8 +360,8 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
     };
     for id in &unlined {
         match runs.cancel(actor, id) {
-            Ok(_) => tracing::info!("list item {id} dropped before it was in line: its run ends, and what it was fetching stops"),
-            Err(error) => tracing::warn!("a list's dropped item {id} wasn't canceled: {}", error.message),
+            Ok(run) => tracing::info!("list item {} dropped before it was in line: its run ends, and what it was fetching stops", run.number),
+            Err(error) => tracing::warn!("{}, dropped, wasn't canceled: {}", item(runs, actor, id), error.code),
         }
     }
     // Noted before any is admitted: one in line at once is heard.
@@ -398,10 +401,10 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
         }
     }
     let mut planning = lock(&PLANNING);
-    let refused = |planning: &mut HashMap<String, Option<String>>, id: &String, why: &str| {
-        tracing::warn!("list item {id} won't be ready ahead: {why}");
+    let refused = |planning: &mut HashMap<String, Option<String>>, id: &String, error: &Error| {
+        tracing::warn!("a list item won't be ready ahead: {}", error.code);
         if let Some(held) = planning.get_mut(id) {
-            *held = Some(why.to_owned());
+            *held = Some(error.message.clone());
         }
     };
     match admitted {
@@ -409,11 +412,11 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
             for (id, admitted) in ids.iter().zip(admitted) {
                 match admitted {
                     Ok(_) => drop(planning.remove(id)),
-                    Err(error) => refused(&mut *planning, id, &error.message),
+                    Err(error) => refused(&mut *planning, id, &error),
                 }
             }
         }
-        Err(error) => ids.iter().for_each(|id| refused(&mut *planning, id, &error.message)),
+        Err(error) => ids.iter().for_each(|id| refused(&mut *planning, id, &error)),
     }
     tracing::info!("{prefix} list: {} items admitted in {} ms", ids.len(), began.elapsed().as_millis());
 }
@@ -467,12 +470,12 @@ fn settle(runs: &Runs, change: impl FnOnce(&mut Vec<Handed>)) {
                 for id in &dropped {
                     lock(&LINED).remove(id);
                     if !live.contains(id) {
-                        tracing::info!("list item {id} dropped: its run had ended");
+                        tracing::info!("{} dropped: its run had ended", item(runs, actor, id));
                         continue;
                     }
                     match runs.cancel(actor, id) {
-                        Ok(_) => tracing::info!("list item {id} dropped: its run ends, and what only it wanted stops downloading"),
-                        Err(error) => tracing::warn!("a list's dropped item {id} wasn't canceled: {}", error.message),
+                        Ok(run) => tracing::info!("list item {} dropped: its run ends, and what only it wanted stops downloading", run.number),
+                        Err(error) => tracing::warn!("{}, dropped, wasn't canceled: {}", item(runs, actor, id), error.code),
                     }
                 }
             })

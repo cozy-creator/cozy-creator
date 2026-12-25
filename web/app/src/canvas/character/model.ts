@@ -24,8 +24,9 @@ export interface Look {
   description?: string
 }
 
-// Aligned by position with raws so a project rename can update the mention
-// without changing the original media. Never follow a replacement photo.
+// Optional pin aligned by position with raws. Pinned `<Node.N>` refs retain their
+// original media digest even if the source node is deleted; unpinned `<Node>` refs
+// store `null` and dynamically follow the source node's currently selected take.
 export interface RawPin {
   sha256: string
   takeId?: string
@@ -33,7 +34,7 @@ export interface RawPin {
 
 export interface Character {
   raws: string[]
-  rawPins: RawPin[]
+  rawPins: (RawPin | null)[]
   looks: Look[]
 }
 
@@ -44,21 +45,31 @@ export const initialCharacter = (): Character => ({
 })
 
 const digest = (s: unknown) => typeof s === "string" && /^sha256:[a-f0-9]{64}$/.test(s)
+const isRawPin = (p: unknown): p is RawPin =>
+  Boolean(p && typeof p === "object" && digest((p as RawPin).sha256)
+    && ((p as RawPin).takeId === undefined || typeof (p as RawPin).takeId === "string"))
 
 export function characterOf(value: unknown): Character | undefined {
   if (!value || typeof value !== "object") return
-  const { raws, rawPins, looks } = value as Character
+  const { raws, rawPins, looks } = value as { raws?: unknown; rawPins?: unknown; looks?: unknown }
   if (!Array.isArray(raws) || !raws.every((raw) => typeof raw === "string")) return
-  if (!Array.isArray(rawPins) || rawPins.length !== raws.length
-    || !rawPins.every((p) => p && digest(p.sha256) && (p.takeId === undefined || typeof p.takeId === "string"))) return
-  if (!Array.isArray(looks) || looks[0]?.id !== "default") return
-  if (!looks.every((look) => look && typeof look.id === "string" && typeof look.name === "string"
-    && (!look.aliases || (Array.isArray(look.aliases) && look.aliases.every((name) => typeof name === "string")))
-    && (look.description === undefined || typeof look.description === "string")
-    && typeof look.prompt === "string" && Array.isArray(look.takes)
-    && look.takes.every((take) => take && typeof take.id === "string" && digest(take.body)
+  let normalizedPins: (RawPin | null)[]
+  if (rawPins === undefined || rawPins === null) {
+    normalizedPins = raws.map(() => null)
+  } else {
+    if (!Array.isArray(rawPins) || rawPins.length !== raws.length
+      || !rawPins.every((p) => p === null || isRawPin(p))) return
+    normalizedPins = rawPins as (RawPin | null)[]
+  }
+  if (!Array.isArray(looks) || (looks[0] as Look | undefined)?.id !== "default") return
+  if (!looks.every((look) => look && typeof look === "object"
+    && typeof (look as Look).id === "string" && typeof (look as Look).name === "string"
+    && (!(look as Look).aliases || (Array.isArray((look as Look).aliases) && (look as Look).aliases!.every((name) => typeof name === "string")))
+    && ((look as Look).description === undefined || typeof (look as Look).description === "string")
+    && typeof (look as Look).prompt === "string" && Array.isArray((look as Look).takes)
+    && (look as Look).takes.every((take) => take && typeof take === "object" && typeof take.id === "string" && digest(take.body)
       && digest(take.face) && typeof take.description === "string" && typeof take.prompt === "string"))) return
-  return { raws, rawPins, looks }
+  return { raws, rawPins: normalizedPins, looks: looks as Look[] }
 }
 
 const reserved = new Set(["image", "video", "audio", "file", "cleaned", "default"])

@@ -15,42 +15,20 @@ fn put(w: &mut Writer, component: &str, key: &str, n: u8) {
             key,
             &Dtype::U8,
             &[4],
-            Data::Plain(Source::Read(&mut &bytes[..])),
+            Data::Plain(&mut &bytes[..]),
         )
         .unwrap();
 }
 
+/// Two of three tensors in one group, whatever their names say.
 fn grouped_source(store: &Store) -> Checkpoint {
-    // The base was packed by a different producer. Its group metadata is
-    // authoritative even if two keys would look like the same numbered block.
-    let tensors = ["blocks.0.x", "blocks.0.y", "blocks.1.z"]
-        .into_iter()
-        .enumerate()
-        .map(|(i, name)| Tensor {
-            key: name.into(),
-            dtype: Dtype::U8,
-            shape: vec![4],
-            body: Body::Data(format::Location {
-                chunk: i as u64,
-                offset: 0,
-                length: 4,
-            }),
-        })
-        .collect();
-    let chunks = (1..=3u8)
-        .map(|n| store.put_bytes(&[n; 4]).unwrap())
-        .collect();
-    let component = Component {
-        name: "net".into(),
-        tensors,
-        ..Default::default()
-    };
-    let mut header = Header::new(chunks, None, vec![component], Metadata::new()).unwrap();
-    for (key, group) in [("blocks.0.x", 0), ("blocks.0.y", 9), ("blocks.1.z", 9)] {
-        header.set_tensor_group_id("net", key, Some(group)).unwrap();
+    let mut w = Writer::open(store, None, None).unwrap();
+    w.set_component_arch("net", "cozy.test/1").unwrap();
+    for (n, (key, group)) in (1u8..).zip([("blocks.0.x", 0), ("blocks.0.y", 9), ("blocks.1.z", 9)]) {
+        let bytes = [n; 4];
+        w.get("net").with_group_id(group).put(key, &Dtype::U8, &[4], Data::Plain(&mut &bytes[..])).unwrap();
     }
-    let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
-    store.checkpoint(&id).unwrap()
+    store.checkpoint(&w.commit().unwrap()).unwrap()
 }
 
 fn chunk(ck: &Checkpoint, name: &str, key: &str) -> u64 {
@@ -93,20 +71,21 @@ fn renamed_copy_retains_group_through_journal_replay() {
         let mut writer = Writer::open(&store, None, Some("copy")).unwrap();
         writer
             .get("alias")
-            .copy_as("renamed", &source, "net", "blocks.0.x")
+            .copy_as("renamed", &source, "net", "blocks.0.y")
             .unwrap();
     }
     let mut writer = Writer::open(&store, None, Some("copy")).unwrap();
     assert!(writer.has("alias", "renamed"));
+    writer.set_component_arch("alias", "cozy.test/1").unwrap();
     put(&mut writer, "alias", "untagged", 2);
     let ck = store.checkpoint(&writer.commit().unwrap()).unwrap();
-    assert_eq!(ck.header().tensor_group_id("alias", "renamed"), Some(0));
-    assert_eq!(ck.header().tensor_group_id("alias", "untagged"), None);
+    assert_eq!(ck.header().tensor_group_id("alias", "renamed"), Some(9));
+    assert_eq!(ck.header().tensor_group_id("alias", "untagged"), Some(0));
     assert_ne!(
         chunk(&ck, "alias", "renamed"),
         chunk(&ck, "alias", "untagged")
     );
-    assert_eq!(ck.read("alias", "renamed").unwrap(), [1; 4]);
+    assert_eq!(ck.read("alias", "renamed").unwrap(), [2; 4]);
 }
 
 #[test]
@@ -121,7 +100,7 @@ fn explicit_groups_span_encoded_parts_and_are_scoped_to_the_component() {
                 "audio_in",
                 &Dtype::U8,
                 &[4],
-                Data::Plain(Source::Read(&mut &[8u8; 4][..])),
+                Data::Plain(&mut &[8u8; 4][..]),
             )
             .unwrap();
         group
@@ -136,13 +115,13 @@ fn explicit_groups_span_encoded_parts_and_are_scoped_to_the_component() {
                             role: "weight".into(),
                             dtype: Dtype::F8_E4M3,
                             shape: vec![2, 2],
-                            data: Source::Read(&mut &[0x38u8; 4][..]),
+                            data: &mut &[0x38u8; 4][..],
                         },
                         PartData {
                             role: "scale".into(),
                             dtype: Dtype::F32,
                             shape: vec![2],
-                            data: Source::Read(&mut &[0u8, 0, 128, 63, 0, 0, 128, 63][..]),
+                            data: &mut &[0u8, 0, 128, 63, 0, 0, 128, 63][..],
                         },
                     ],
                 },
@@ -155,18 +134,21 @@ fn explicit_groups_span_encoded_parts_and_are_scoped_to_the_component() {
                 "audio_in",
                 &Dtype::U8,
                 &[4],
-                Data::Plain(Source::Read(&mut &[5u8; 4][..])),
+                Data::Plain(&mut &[5u8; 4][..]),
             )
             .unwrap();
     }
     let mut writer = Writer::open(&store, None, Some("new")).unwrap();
+    for component in ["net", "other"] {
+        writer.set_component_arch(component, "cozy.test/1").unwrap();
+    }
     put(&mut writer, "net", "audio_in", 9);
     put(&mut writer, "net", "untagged", 8);
     let ck = store.checkpoint(&writer.commit().unwrap()).unwrap();
     let packed = chunk(&ck, "net", "audio_in");
     assert_eq!(ck.header().tensor_group_id("net", "audio_in"), Some(3));
     assert_eq!(ck.header().tensor_group_id("net", "vision"), Some(3));
-    assert_eq!(ck.header().tensor_group_id("net", "untagged"), None);
+    assert_eq!(ck.header().tensor_group_id("net", "untagged"), Some(0));
     assert_eq!(ck.header().tensor_group_id("other", "audio_in"), Some(3));
     assert_ne!(packed, chunk(&ck, "other", "audio_in"));
     assert_ne!(packed, chunk(&ck, "net", "untagged"));
@@ -206,7 +188,6 @@ fn writer_v2_packs_contiguous_256b_group_slabs_and_ggml_zeroed_tails() {
     let dir = tempfile::tempdir().unwrap();
     let (_hold, store) = open(dir.path());
     let mut writer = Writer::open(&store, None, None).unwrap();
-    writer.set_format_version(format::HeaderVersion::V2);
     let mut cfg = Config::new();
     cfg.insert("hidden_size".into(), serde_json::json!(256));
     let mut comp = writer
@@ -220,7 +201,7 @@ fn writer_v2_packs_contiguous_256b_group_slabs_and_ggml_zeroed_tails() {
         "token_embd.weight",
         &Dtype::BF16,
         &[64],
-        Data::Plain(Source::Read(&mut &emb[..])),
+        Data::Plain(&mut &emb[..]),
     )
     .unwrap();
 
@@ -237,7 +218,7 @@ fn writer_v2_packs_contiguous_256b_group_slabs_and_ggml_zeroed_tails() {
                 role: "blocks".into(),
                 dtype: Dtype::U8,
                 shape: vec![2, 8, 34],
-                data: Source::Read(&mut &blocks[..]),
+                data: &mut &blocks[..],
             }],
         },
     )
@@ -250,7 +231,7 @@ fn writer_v2_packs_contiguous_256b_group_slabs_and_ggml_zeroed_tails() {
         "output_norm.weight",
         &Dtype::BF16,
         &[64],
-        Data::Plain(Source::Read(&mut &norm[..])),
+        Data::Plain(&mut &norm[..]),
     )
     .unwrap();
 
@@ -260,7 +241,7 @@ fn writer_v2_packs_contiguous_256b_group_slabs_and_ggml_zeroed_tails() {
         "output.weight",
         &Dtype::BF16,
         &[64],
-        Data::Plain(Source::Read(&mut &head[..])),
+        Data::Plain(&mut &head[..]),
     )
     .unwrap();
 

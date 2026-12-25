@@ -1,9 +1,9 @@
 //! `POST /v1/machines/{name}/update`: a machine's native Engine (`cozy` binary), Strassen runtime
 //! binaries/bundle (`--strassen`), and machine settings (`--gpu-memory-limit`, `--mode`).
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Instant};
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path as UrlPath, State},
     http::StatusCode,
@@ -16,7 +16,7 @@ use api::{
 use serde_json::Value;
 
 use crate::{
-    api::{Api, IdempotencyKey, Refusal, parse},
+    api::{Api, IdempotencyKey, MutationLease, Refusal, parse},
     machines::{Machines, internal},
     rentals::hub_refusal,
     store::{RunJournal, RunRow},
@@ -147,6 +147,15 @@ pub(crate) fn other_version(package: &str, name: &str, version: &str, peer: bool
     }
 }
 
+/// The updates of one machine's software that a person asked.
+#[derive(Default)]
+pub(crate) struct ByHand {
+    /// Held while one is recorded.
+    pub(crate) turn: tokio::sync::Mutex<()>,
+    /// When the last one was asked, and its key: one asked before it that is ready later isn't done.
+    last: tokio::sync::watch::Sender<Option<(Instant, String)>>,
+}
+
 impl Machines {
     /// Whether `e` from [`Machines::current`] means no release could be reached.
     pub(crate) fn unpublished(e: &Error) -> bool {
@@ -224,10 +233,14 @@ impl Machines {
     /// Starts the update `ask` of the machine `text` names under `key`: the same key again answers
     /// the run it made.
     pub(crate) async fn update(self: &Arc<Self>, key: &str, text: &str, ask: MachineUpdate) -> Result<(Updating, bool), Error> {
-        crate::private_io::context(None, self.update_independent(key, text, ask)).await
+        crate::private_io::context(None, self.update_independent(Instant::now(), key, text, ask)).await
     }
 
-    async fn update_independent(self: &Arc<Self>, key: &str, text: &str, ask: MachineUpdate) -> Result<(Updating, bool), Error> {
+    pub(crate) fn hand(&self, name: &str) -> Arc<ByHand> {
+        crate::machines::lock(&self.by_hand).entry(name.to_owned()).or_default().clone()
+    }
+
+    pub(crate) async fn update_independent(self: &Arc<Self>, at: Instant, key: &str, text: &str, ask: MachineUpdate) -> Result<(Updating, bool), Error> {
         wire::local_usable(text)?;
         if let Some(row) = self.store().keyed(key).map_err(internal)? {
             let run = self.calcifer.record(&row).map_err(|e| Refusal::from(e).0)?;
@@ -249,6 +262,10 @@ impl Machines {
             hub => hub.to_owned(),
         };
         let flagless = asked.is_empty() && ask.gpu_memory_limit.is_none() && ask.mode.is_none();
+        let by_hand = !crate::rc::calcifers(key) && (flagless || !asked.is_empty());
+        let hand = self.hand(&m.name);
+        let later = |last: &Option<(Instant, String)>| last.as_ref().is_some_and(|(last, by)| *last > at && by != key);
+        let superseded = || Error::new(Kind::Conflict, "update_superseded", format!("{} got a later update meanwhile, so this one wasn't done.", m.name));
         // The cozy `cozy update` installed here and `local` has not moved to yet: it goes with the
         // update, unless another `cozy` is named.
         let mut placed = placed(self, &m).await;
@@ -289,13 +306,19 @@ impl Machines {
         let settings = ask.gpu_memory_limit.is_some() || ask.mode.is_some();
         if asked.is_empty() && placed.is_none() && !settings {
             if let Some(None) = crate::rc::hold_of(key, "", flagless) {
+                let _turn = hand.turn.lock().await;
+                if later(&hand.last.borrow()) {
+                    return Err(superseded());
+                }
                 self.set_hold(&m.name, None);
+                hand.last.send_replace(Some((at, key.to_owned())));
             }
             return Ok((Updating { machine: m, run: None, target: String::new() }, true));
         }
         let platform = m.status.as_ref().map(|s| s.node.platform.clone()).unwrap_or_default();
         let hub_target = if flagless { " (Hub)" } else { "" };
         let (mut payload, mut inputs, mut staged, mut named) = (serde_json::Map::new(), vec![], vec![], vec![]);
+        let mut fetched = false;
         if asked.iter().any(|(_, c)| matches!(c, Component::Source(_))) {
             m.require_remote_build()?;
             if !self.dev {
@@ -340,11 +363,22 @@ impl Machines {
                     let Some((build, url)) = sums.build(member, &platform).filter(|(build, _)| same(build)) else {
                         let has = sums.build(member, &platform).map_or_else(|| format!("no build of it for {platform}"), |(build, _)| build.version);
                         return Err(Error::new(Kind::NotFound, "rc_build_absent", format!("{member} {version} isn't the open RC's build. rc-{} has {has}.", sums.rc))
-                            .remedy("Leave out the version to move it to the open RC's builds.")
+                            .remedy("Name that build, or leave out the version to let it follow the RC.")
                             .next(format!("cozy machine update {}", m.name)));
                     };
                     named.push(format!("{member} {version} (RC)"));
-                    (crate::rc::held_cozy(&sums.rc, &build, &url).await?, "RC")
+                    // It fetches the build itself, over its own line (cr-571).
+                    if m.status.as_ref().is_some_and(|status| crate::rc::fetches(&status.node)) {
+                        payload.insert(member.into(), build.version.into());
+                        fetched = true;
+                        continue;
+                    }
+                    let mut last = hand.last.subscribe();
+                    tokio::select! {
+                        biased;
+                        _ = async { last.wait_for(later).await.map(drop) }, if by_hand => return Err(superseded()),
+                        held = crate::rc::held_cozy(&sums.rc, &build, &url) => (held?, "RC"),
+                    }
                 }
                 Component::Version(version) => {
                     let version = release(&version)?;
@@ -393,6 +427,10 @@ impl Machines {
             payload.insert("mode".into(), mode.name().into());
         }
         let target = named.join(", ");
+        // Said to the machine as well, whose own start would move it on. A file says it by itself.
+        if fetched && crate::rc::hold_of(key, &target, flagless).is_some_and(|hold| hold.is_some()) {
+            payload.insert("by_hand".into(), true.into());
+        }
         if crate::rc::calcifers(key) && self.held_by_hand(&m.name).is_some() {
             return Err(Error::new(Kind::Conflict, "machine_held", format!("{} was held by hand meanwhile; it stays as it is", m.name)));
         }
@@ -401,6 +439,7 @@ impl Machines {
             agreed: None,
             stays: vec![],
             placed: false,
+            prompt: Default::default(),
             on: On::Machine(m.name.clone()),
             hub,
             kind: wire::Kind::Update,
@@ -416,6 +455,10 @@ impl Machines {
             out: None,
             warnings: vec![],
         };
+        let turn = if by_hand { Some(hand.turn.lock().await) } else { None };
+        if turn.is_some() && later(&hand.last.borrow()) {
+            return Err(superseded());
+        }
         let was = self.hold_for(&m.name, key, &target, flagless);
         let submitted = match self.calcifer.submit(key, submit, crate::store::Task::Update).await {
             Ok(submitted) => submitted,
@@ -426,6 +469,9 @@ impl Machines {
                 return Err(Refusal::from(e).0);
             }
         };
+        if turn.is_some() {
+            hand.last.send_replace(Some((at, key.to_owned())));
+        }
         let updating = Updating { machine: m, run: Some(submitted.run), target };
         Ok((updating, !submitted.replay))
     }
@@ -575,15 +621,25 @@ impl Machines {
 }
 
 /// `POST /v1/machines/{name}/update`: 202 with the update run, 200 when the key had made it or the
-/// machine runs its Hub's target already.
+/// machine runs its Hub's target already. A build is fetched before the run is recorded, so all of it is Calcifer's work, which
+/// goes on when the caller leaves (cl-1611).
 pub(crate) async fn update(
     State(api): State<Arc<Api>>,
     UrlPath(name): UrlPath<String>,
     IdempotencyKey(key): IdempotencyKey,
+    Extension(lease): Extension<MutationLease>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Updating>), Refusal> {
     let ask: MachineUpdate = parse(&body)?;
-    let (updating, fresh) = api.machines.update(&key, &name, ask).await.map_err(Refusal)?;
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _lease = lease;
+        if let Err(Err(unheard)) = answer.send(api.machines.update(&key, &name, ask).await) {
+            tracing::warn!(machine = name, code = unheard.code, "an update failed after its caller left: {}", unheard.message);
+        }
+    });
+    let stopped = |_| Err(Error::new(Kind::Internal, "update_stopped", "The update stopped unexpectedly."));
+    let (updating, fresh) = answered.await.unwrap_or_else(stopped).map_err(Refusal)?;
     let status = match fresh && updating.run.is_some() {
         true => StatusCode::ACCEPTED,
         false => StatusCode::OK,
@@ -726,6 +782,41 @@ fn newer(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cl-1611: an update whose caller left before its run was recorded never happened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_goes_on_when_its_caller_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let mut cfg = ::api::config::Config::default();
+        cfg.machine.root = Some(dir.path().join("machine-root"));
+        cfg.machine.store = Some(dir.path().join("tensorfs-store"));
+        cfg.machine.visible_devices = Some(String::new());
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start(calcifer.clone(), home, dir.path(), &cfg);
+        let api = Api::new(calcifer.clone(), machines.clone(), "update-test");
+
+        let held = machines.local.starting.lock().await;
+        let lease: MutationLease = Arc::new((Arc::new(tokio::sync::RwLock::new(false)).read_owned().await, None));
+        let ask = Bytes::from_static(br#"{"gpu_memory_limit":0}"#);
+        let caller = tokio::spawn(update(State(api), UrlPath("local".into()), IdempotencyKey("left".into()), Extension(lease), ask));
+        while machines.local.start.lock().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(machines.store().keyed("left").unwrap().is_none());
+        drop(held);
+        let recorded = async {
+            while machines.store().keyed("left").unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), recorded).await.expect("the update ended with its caller");
+        machines.close();
+        calcifer.close();
+    }
 
     #[test]
     fn a_refusal_by_another_cozy_names_both_versions() {

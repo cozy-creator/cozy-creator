@@ -1,6 +1,6 @@
 //! Controlled interleavings against a real pinned TLS VaultPeer. Every operation reopens project.db.
 use super::*;
-use super::super::{KEYBAG_FILE, new_generation, stage_clone};
+use super::super::{EnvelopeKind, KEYBAG_FILE, LOG_PAGE_LIMIT, SYNC_PAYLOAD_VERSION, keybag_replaced, new_generation, sealed_to_wire, stage_clone};
 use automerge::AutoCommit;
 use crate::project::crdt;
 use std::{
@@ -16,10 +16,14 @@ const MEDIA: &[u8] = b"shared media";
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) enum Step {
     CloneLog,
+    /// Between two parts of a log, by its vault's id.
+    Part,
     Asked,
     Held,
     Listed,
     Merge,
+    /// Before the sync keeps its place in `project.db`.
+    Place,
 }
 
 #[derive(Default)]
@@ -516,6 +520,366 @@ async fn upgrade_replays_a_skipped_entry_and_republishes_falsely_acknowledged_he
     f.verify_edits().await;
     let steady = f.sync(&f.b).await;
     assert_eq!((steady.pulled_deltas, steady.pushed_deltas), (0, 0));
+}
+
+/// What this computer remembers of the copy, as an earlier build kept it: how many entries it had, and not which was the last.
+fn forget_the_entry(dir: &FsPath) {
+    db::update_sync_meta(&dir.join(db::DB), |raw| {
+        let mut meta: serde_json::Value = serde_json::from_str(raw.unwrap()).unwrap();
+        assert!(meta["peers"]["nas"].as_object_mut().unwrap().remove("last_envelope").is_some());
+        Ok(meta.to_string())
+    })
+    .unwrap();
+}
+
+fn store_of(f: &Fixture) -> rusqlite::Connection {
+    rusqlite::Connection::open(f.home.path().join("peer/var/lib/cozy/engine/vaults/vaults.sqlite3")).unwrap()
+}
+
+/// The peer has the copy again as it was with its first `kept` entries, or none.
+fn put_back(f: &Fixture, kept: u64) {
+    let store = store_of(f);
+    store.execute("DELETE FROM log_envelopes WHERE seq > ?1", [kept]).unwrap();
+    store.execute("UPDATE vaults SET next_seq = ?1 + 1", [kept]).unwrap();
+    if kept == 0 {
+        store.execute_batch("DELETE FROM active_keybags; DELETE FROM vaults").unwrap();
+    }
+}
+
+/// The copy on the peer is lost, or an older one is put back, and then has as many entries again as this computer last saw. The same if that
+/// was before an update: nobody is told then, and the edits get there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_copy_gets_every_computers_edits() {
+    for (kept, a_first, updated) in [(0, false, false), (0, true, false), (1, false, false), (1, true, false), (0, false, true), (1, false, true)] {
+        let f = Fixture::new().await;
+        add_box(&f.a, "deleted", "A");
+        f.replicas().await;
+        add_box(&f.a, "two", "A");
+        // The older copy still has it, and so does the other computer.
+        edit(&f.a, |_, written| written.boxes.retain(|held| held.name != "deleted"));
+        assert!(!f.sync(&f.a).await.replaced);
+        put_back(&f, kept);
+        if updated {
+            [&f.a, &f.b].map(|dir| forget_the_entry(dir));
+        }
+        if a_first {
+            assert!(f.sync(&f.a).await.replaced);
+        }
+        assert_eq!(f.sync(&f.b).await.replaced, kept == 0 && !updated, "{kept}");
+        add_box(&f.b, "three", "B");
+        f.sync(&f.b).await;
+        if !a_first && !updated {
+            // New keys put nothing in place of what this computer hasn't read.
+            let next = f.created.keybag.new_generation(password()).unwrap();
+            let keys = Arc::new(SyncKeys::derive(&next.secret).unwrap());
+            let rotated = sync_project_dir(&f.a, keys, &next.keybag.to_bytes().unwrap(), "nas", &f.client).await;
+            assert_eq!(rotated.unwrap_err().code, "vault_rotation_pending");
+        }
+        assert_eq!(f.sync(&f.a).await.replaced, !a_first && !updated, "{kept}");
+        f.verify_edits().await;
+        for dir in [&f.a, &f.b] {
+            let steady = f.sync(dir).await;
+            assert_eq!((steady.pulled_deltas, steady.pushed_deltas, steady.replaced), (0, 0, false));
+        }
+    }
+}
+
+/// An older copy is put back while a sync runs, and another computer syncs to it: there are as many entries again as that sync had read when
+/// its own comes behind them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_replaced_while_a_sync_runs_gets_every_computers_edits() {
+    for step in [Step::Listed, Step::Merge] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        add_box(&f.a, "two", "first");
+        f.sync(&f.a).await;
+        edit(&f.a, |_, written| written.boxes.iter_mut().find(|held| held.name == "two").unwrap().set("prompt", serde_json::json!("A")));
+        let running = pause(&f.a, step);
+        tokio::join!(f.sync(&f.a), async {
+            running.arrived.notified().await;
+            put_back(&f, 1);
+            add_box(&f.b, "three", "B");
+            f.sync(&f.b).await;
+            running.resume.notify_one();
+        });
+        assert!(f.sync(&f.a).await.replaced);
+        names::settled(&f, &[&f.b, &f.a]).await;
+        f.verify_edits().await;
+    }
+}
+
+/// The copy is replaced as a sync is about to read it, or between two parts of a long log, and has as many entries again. That sync keeps
+/// nothing of it, whether it has something to send or not, and the next one reads it whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_replaced_while_it_is_read_gets_every_computers_edits() {
+    for (long, unsent) in [(false, false), (false, true), (true, false), (true, true)] {
+        let f = Fixture::new().await;
+        let (keys, keybag) = (f.keys(), f.created.keybag.to_bytes().unwrap());
+        let vault_id = keys.vault_id();
+        let set = |dir: &FsPath, name: &str, words: &str| edit(dir, |_, written| written.boxes.iter_mut().find(|held| held.name == name).unwrap().set("prompt", serde_json::json!(words)));
+        let grow = async || {
+            for _ in 0..LOG_PAGE_LIMIT {
+                let nothing = serde_json::json!({"version": SYNC_PAYLOAD_VERSION, "automerge_b64": ""});
+                let entry = keys.seal_envelope(EnvelopeKind::Delta, nothing.to_string().as_bytes()).unwrap();
+                f.client.post_vault_log(&vault_id, &sealed_to_wire(entry)).await.unwrap();
+            }
+        };
+        f.replicas().await;
+        add_box(&f.a, "two", if unsent { "first" } else { "A" });
+        f.sync(&f.a).await;
+        add_box(&f.b, "three", "first");
+        f.sync(&f.b).await;
+        if long {
+            grow().await;
+        }
+        if unsent {
+            set(&f.a, "two", "A");
+        }
+        let running = if long { pause(FsPath::new(&vault_id), Step::Part) } else { pause(&f.a, Step::Listed) };
+        let (stopped, ()) = tokio::join!(sync_project_dir(&f.a, f.keys(), &keybag, "nas", &f.client), async {
+            running.arrived.notified().await;
+            put_back(&f, 1);
+            f.sync(&f.b).await;
+            set(&f.b, "three", "B");
+            f.sync(&f.b).await;
+            if long {
+                grow().await;
+            }
+            running.resume.notify_one();
+        });
+        assert_eq!(stopped.unwrap_err().code, "vault_copy_replaced", "{long} {unsent}");
+        assert!(f.sync(&f.a).await.replaced, "{long} {unsent}");
+        names::settled(&f, &[&f.b, &f.a]).await;
+        f.verify_edits().await;
+    }
+}
+
+/// The copy is put back and has as many entries again by the time new keys reach it, the last one another computer's: the rotation replaces
+/// only the log it read, and that computer's edit stays, also when the rotation is tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_names_the_last_entry_it_replaces() {
+    // Whether an earlier build kept the place, without which entry was the last.
+    for updated in [false, true] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        add_box(&f.a, "two", "A");
+        f.sync(&f.a).await;
+        if updated {
+            forget_the_entry(&f.a);
+        }
+        let next = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
+        let (keys, keybag) = (Arc::new(SyncKeys::derive(&next.secret).unwrap()), next.keybag.to_bytes().unwrap());
+        let rotate = || sync_project_dir(&f.a, keys.clone(), &keybag, "nas", &f.client);
+        let running = pause(&f.a, Step::Merge);
+        let (rotated, ()) = tokio::join!(rotate(), async {
+            running.arrived.notified().await;
+            put_back(&f, 1);
+            add_box(&f.b, "three", "B");
+            assert_eq!(f.sync(&f.b).await.remote_latest_seq, 2);
+            running.resume.notify_one();
+        });
+        assert_eq!(rotated.unwrap_err().code, "vault_rotation_conflict", "{updated}");
+        assert_eq!(rotate().await.unwrap_err().code, "vault_rotation_pending", "{updated}");
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        assert_eq!(box_prompts(&c), box_prompts(&f.b), "{updated}");
+    }
+}
+
+/// This computer's own `project.db` is replaced by an earlier one while a sync runs, before it merges or before it keeps its place. The next
+/// syncs bring back all that the copy has, and until then new keys replace nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_put_back_while_a_sync_runs_gets_its_edits_again() {
+    // Whether the earlier one is from before the last sync too, and whether that sync has something to read.
+    for (older, read, step) in [(false, false, Step::Merge), (true, false, Step::Merge), (true, true, Step::Merge), (false, true, Step::Place), (true, true, Step::Place)] {
+        let case = format!("{older} {read} {}", step == Step::Place);
+        let f = Fixture::new().await;
+        f.replicas().await;
+        let (at, earlier) = (f.a.join(db::DB), f.home.path().join("earlier.db"));
+        db::open(&at).unwrap().execute("VACUUM INTO ?1", [earlier.to_str().unwrap()]).unwrap();
+        add_box(&f.a, "two", "A");
+        if older {
+            f.sync(&f.a).await;
+            f.sync(&f.b).await;
+        }
+        if read {
+            add_box(&f.b, "three", "B");
+            f.sync(&f.b).await;
+        }
+        let running = pause(&f.a, step);
+        let keybag = f.created.keybag.to_bytes().unwrap();
+        let (synced, ()) = tokio::join!(sync_project_dir(&f.a, f.keys(), &keybag, "nas", &f.client), async {
+            running.arrived.notified().await;
+            for end in ["", "-wal", "-shm"] {
+                let _ = fs::remove_file(f.a.join(format!("{}{end}", db::DB)));
+            }
+            fs::copy(&earlier, &at).unwrap();
+            running.resume.notify_one();
+        });
+        let merged_into = older && read && step == Step::Merge;
+        assert_eq!(synced.err().map(|e| e.code.clone()), merged_into.then(|| "vault_project_replaced".into()), "{case}");
+        let next = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
+        let keys = Arc::new(SyncKeys::derive(&next.secret).unwrap());
+        let rotated = sync_project_dir(&f.a, keys, &next.keybag.to_bytes().unwrap(), "nas", &f.client).await;
+        assert_eq!(rotated.unwrap_err().code, "vault_rotation_pending", "{case}");
+        if !read {
+            f.sync(&f.b).await;
+            add_box(&f.b, "three", "B");
+        }
+        names::settled(&f, &[&f.b, &f.a]).await;
+        f.verify_edits().await;
+    }
+}
+
+/// Two computers send at once, so that one's entry comes after one it hasn't read. Then the copy is lost, or put back to where that one stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_sent_behind_anothers_is_missed_too() {
+    for (first, kept) in [(false, 1), (false, 2), (true, 0), (true, 1)] {
+        let f = Fixture::new().await;
+        if first {
+            // Neither has synced with this machine: B is a copy of the folder.
+            fs::create_dir_all(f.b.join(folder::FILES)).unwrap();
+            fs::copy(f.a.join(db::DB), f.b.join(db::DB)).unwrap();
+        } else {
+            f.replicas().await;
+        }
+        add_box(&f.a, "two", "A");
+        add_box(&f.b, "three", "B");
+        names::at_once(&f, &[&f.a, &f.b], Step::Listed).await;
+        let behind = [&f.a, &f.b].map(|dir| {
+            let meta = db::sync_meta(&dir.join(db::DB)).unwrap();
+            !super::super::parse_sync_meta(meta.as_deref()).peers["nas"].applied_envelopes.is_empty()
+        });
+        assert!(behind[0] != behind[1], "{first} {kept}");
+        put_back(&f, kept);
+        let order = if behind[0] { [&f.b, &f.a] } else { [&f.a, &f.b] };
+        f.sync(order[0]).await;
+        assert!(f.sync(order[1]).await.replaced, "{first} {kept}");
+        names::settled(&f, &order).await;
+        f.verify_edits().await;
+    }
+}
+
+/// The first sync after an update has no id to look for. New keys from before it are published all the same: the old ones are gone. An
+/// earlier build kept no record of what they replace, so a passphrase and recovery secret set here have to say it first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_keys_from_before_an_update_reach_the_copy() {
+    for earlier in [false, true] {
+        let f = Fixture::new().await;
+        f.sync(&f.a).await;
+        forget_the_entry(&f.a);
+        let old = &f.created.keybag;
+        let mut next = if earlier { old.new_generation(password()).unwrap() } else { new_generation(&f.a, old, password()).unwrap().0 };
+        let keys = Arc::new(SyncKeys::derive(&next.secret).unwrap());
+        let sync = async |keybag: &Keybag| sync_project_dir(&f.a, keys.clone(), &keybag.to_bytes().unwrap(), "nas", &f.client).await;
+        if earlier {
+            assert_eq!(sync(&next.keybag).await.unwrap_err().code, "vault_copy_keys");
+            let before = next.keybag.clone();
+            next.keybag.change_passphrase(&next.secret, password()).unwrap();
+            next.keybag.replace_recovery(&next.secret).unwrap();
+            keybag_replaced(&f.a, Some(&before), &next.keybag).unwrap();
+        }
+        for sent in [1, 0] {
+            let synced = sync(&next.keybag).await.unwrap();
+            assert_eq!((synced.generation, synced.pushed_deltas, synced.replaced), (2, sent, false), "{earlier}");
+        }
+    }
+}
+
+/// Few entries make more than one answer may hold, and the document more than one entry: a sync that reads the whole log and a clone ask
+/// for fewer at a time, and the sync sends only what the log lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_larger_than_one_answer_is_read() {
+    use base64::Engine as _;
+    let f = Fixture::new().await;
+    for number in 1..=4u32 {
+        let text: Vec<u8> = (0..80_000u32).flat_map(|at| Sha256::digest([number.to_le_bytes(), at.to_le_bytes()].concat())).collect();
+        let text = Some(base64::engine::general_purpose::STANDARD.encode(text));
+        edit(&f.a, |lock, _| lock.asset_mut("one", "image").list(folder::Version { id: format!("take-{number}"), number, text, ..Default::default() }));
+        f.sync(&f.a).await;
+    }
+    let log: i64 = store_of(&f).query_row("SELECT SUM(size_bytes) FROM log_envelopes", [], |row| row.get(0)).unwrap();
+    assert!(log > 16 << 20, "{log}");
+    forget_the_entry(&f.a);
+    edit(&f.a, |lock, _| lock.asset_mut("one", "image").list(folder::Version { id: "take-5".into(), number: 5, text: Some("short".into()), ..Default::default() }));
+    assert_eq!(f.sync(&f.a).await.pulled_deltas, 4);
+    let last: i64 = store_of(&f).query_row("SELECT size_bytes FROM log_envelopes ORDER BY seq DESC LIMIT 1", [], |row| row.get(0)).unwrap();
+    assert!(last < 1 << 20, "{last}");
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    let at = c.join(db::DB);
+    assert_eq!(db::load(&db::open(&at).unwrap(), &at).unwrap().lock.asset("one").unwrap().versions.len(), 5);
+}
+
+/// One computer approves a take while another deletes it for good: whoever has the approval has the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_file_stays_though_its_take_is_deleted_for_good() {
+    for b_first in [false, true] {
+        let f = Fixture::new().await;
+        let [_, (id, approved)] = [import(&f.a, MEDIA), import(&f.a, b"approved elsewhere")];
+        let file = |dir: &FsPath| dir.join(folder::FILES).join(format!("{}.png", folder::hex_of(&approved)));
+        edit(&f.a, |lock, _| {
+            let path = format!("files/{}.png", folder::hex_of(&approved));
+            lock.files.insert(approved.clone(), folder::File { path, ext: ".png".into(), row: true, ..Default::default() });
+        });
+        f.replicas().await;
+        edit(&f.b, |_, written| written.selected_version("one", 2, Some(&id), &approved).unwrap());
+        edit(&f.a, |lock, _| {
+            let one = lock.asset_mut("one", "image");
+            one.discard(2);
+            one.clear_discarded(None);
+            lock.files.remove(&approved);
+        });
+        fs::remove_file(file(&f.a)).unwrap();
+        names::settled(&f, &if b_first { [&f.b, &f.a] } else { [&f.a, &f.b] }).await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        for dir in [&f.a, &f.b, &c] {
+            let at = dir.join(db::DB);
+            let stored = db::load(&db::open(&at).unwrap(), &at).unwrap();
+            let held = stored.written.get("one").unwrap().get("approved");
+            assert!(file(dir).exists() && crate::project::format::approved_file(held, &stored.lock).is_some(), "{b_first} {}", dir.display());
+        }
+    }
+}
+
+/// A take deleted for good, whose file older entries still name and another computer still has: it doesn't come back with a sync that reads
+/// the whole log, as each project's first one after an update does, nor with the other computer's next edit, nor in a clone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_deleted_for_good_does_not_come_back() {
+    let f = Fixture::new().await;
+    let [(_, used), (_, gone)] = [import(&f.a, MEDIA), import(&f.a, b"deleted for good")];
+    let file = |dir: &FsPath, hash: &str| dir.join(folder::FILES).join(format!("{}.png", folder::hex_of(hash)));
+    edit(&f.a, |lock, _| {
+        for hash in [&used, &gone] {
+            let path = format!("files/{}.png", folder::hex_of(hash));
+            lock.files.insert(hash.clone(), folder::File { path, ext: ".png".into(), row: true, ..Default::default() });
+        }
+        lock.asset_mut("one", "image").discard(2);
+    });
+    f.replicas().await;
+    edit(&f.a, |lock, _| {
+        lock.asset_mut("one", "image").clear_discarded(None);
+        lock.files.remove(&gone);
+    });
+    fs::remove_file(file(&f.a, &gone)).unwrap();
+    f.sync(&f.a).await;
+    forget_the_entry(&f.a);
+    // One still in use that is missing here does come.
+    fs::remove_file(file(&f.a, &used)).unwrap();
+    for edit_of_b in ["two", "three"] {
+        let synced = f.sync(&f.a).await;
+        assert!(synced.pulled_deltas > 0 && !synced.replaced, "{edit_of_b}");
+        assert_eq!([&used, &gone].map(|hash| file(&f.a, hash).exists()), [true, false], "{edit_of_b}");
+        let at = f.a.join(db::DB);
+        assert!(!db::load(&db::open(&at).unwrap(), &at).unwrap().lock.files.contains_key(&gone), "{edit_of_b}");
+        add_box(&f.b, edit_of_b, "B");
+        assert!(file(&f.b, &gone).exists());
+        f.sync(&f.b).await;
+    }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    assert_eq!([&used, &gone].map(|hash| file(&c, hash).exists()), [true, false]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1188,9 +1552,10 @@ async fn a_field_two_computers_set_is_there_once() {
         f.replicas().await;
         let c = f.home.path().join("C");
         f.clone_to(&c).await;
-        for (dir, own) in [(&f.a, "x/a"), (&c, "x/c")] {
+        // The third has a newer build, whose stamp is another: nobody can set that, so no note tells of it.
+        for (dir, own, stamp) in [(&f.a, "x/a", 2), (&c, "x/c", 3)] {
             edit(dir, |_, written| {
-                written.stamp_vocab();
+                written.head.push(("request_vocab".into(), json!(stamp)));
                 written.boxes[0].set("seed", json!(3));
                 written.boxes[0].set("lora", json!([own]));
                 written.boxes[0].set("enhanced", json!({"qwen-image-2/image": {"prompt": own}}));
@@ -1259,6 +1624,152 @@ async fn a_field_two_computers_set_is_there_once() {
         }
         names::settled(&f, &[&a.1, &b.1, &c]).await;
         assert_eq!(alike(&[&a.1, &b.1, &c]).conflicts[..], [] as [String; 0]);
+    }
+}
+
+/// Two computers edit apart and sync: Undo takes back the entry it names on either of them, down to where they parted, and Redo brings
+/// it all back. An edit the sync didn't keep is passed over, and of a text the sync put together from both, each edit takes its own out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_after_a_sync_takes_back_what_it_names() {
+    use api::calcifer::project::{History, HistoryStep, HistoryStepped};
+    use serde_json::json;
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| {
+        written.stamp_vocab();
+        written.boxes[0].set("tool", json!("qwen-image-2/image"));
+        written.boxes[0].set("seed", json!(9));
+        written.boxes[0].set("description", json!("a red door"));
+    });
+    f.replicas().await;
+    let one = |dir: &FsPath| names::opened(dir).written.boxes[0].map();
+    let start = one(&f.a);
+    let (a, b) = (calcifer(&f, "calcifer-a", &f.a).await, calcifer(&f, "calcifer-b", &f.b).await);
+    let http = reqwest::Client::new();
+    // The numbers are the same on both.
+    for (at, edits) in [
+        (&a.2, [json!({"megapixels": 1}), json!({"seed": 1}), json!({"seed": 3, "description": "a red door over the sea"}), json!({"description": "a red door over the wide sea"})]),
+        (&b.2, [json!({"negative_prompt": "of B"}), json!({"seed": 2}), json!({"description": "one boat, a red door"}), json!({"turbo": true})]),
+    ] {
+        for fields in edits {
+            let said = http.patch(format!("{at}/assets/one")).json(&json!({"fields": fields})).send().await.unwrap();
+            assert!(said.status().is_success(), "{}", said.text().await.unwrap());
+        }
+    }
+    for (project, dir, _) in [&a, &b, &a] {
+        f.sync_open(dir, project).await.unwrap();
+    }
+    let merged = one(&a.1);
+    assert_eq!(one(&b.1), merged);
+
+    for (at, dir, other) in [(&a.2, &a.1, &b.1), (&b.2, &b.1, &a.1)] {
+        let history = async || http.get(format!("{at}/history")).send().await.unwrap().json::<History>().await.unwrap();
+        let step = async |way: &str, asked: &HistoryStep| {
+            let said = http.post(format!("{at}/history/{way}")).json(asked).send().await.unwrap();
+            assert!(said.status().is_success(), "{way} {asked:?}: {}", said.text().await.unwrap());
+            said.json::<HistoryStepped>().await.unwrap()
+        };
+        let listed = history().await;
+        assert_eq!(listed.entries.len(), 8, "{listed:?}");
+        // As the page does it: the entry the answer before named.
+        let (mut next, mut undone) = (listed.undo, vec![]);
+        while let Some(id) = next {
+            let was = one(dir);
+            let done = step("undo", &HistoryStep { entry: Some(id.clone()), ..Default::default() }).await;
+            let [entry] = &done.entries[..] else { panic!("{done:?}") };
+            assert_eq!(entry.id, id);
+            let is = one(dir);
+            let moved: Vec<&str> = ["megapixels", "seed", "description", "negative_prompt", "turbo"].into_iter().filter(|field| was.get(*field) != is.get(*field)).collect();
+            assert!(!moved.is_empty() && moved.iter().all(|field| entry.words.contains(field)), "{}: {moved:?}", entry.words);
+            undone.push(id);
+            next = done.undo;
+        }
+        assert_eq!((undone.len(), one(dir)), (7, start.clone()));
+        let left: Vec<_> = history().await.entries.into_iter().filter(|entry| entry.undone.is_none()).collect();
+        let [lost] = &left[..] else { panic!("{left:?}") };
+        assert_eq!(lost.words, "Set seed on one");
+        let named = http.post(format!("{at}/history/undo")).json(&json!({"entry": lost.id})).send().await.unwrap();
+        let (status, said) = (named.status(), named.text().await.unwrap());
+        assert!(status == 409 && said.contains("one's seed changed since"), "{status}: {said}");
+
+        let mut next = history().await.redo;
+        while let Some(id) = next {
+            assert_eq!(Some(&id), undone.pop().as_ref());
+            next = step("redo", &HistoryStep { entry: Some(id), ..Default::default() }).await.redo;
+        }
+        assert!(undone.is_empty(), "{undone:?}");
+        assert_eq!(one(dir), merged);
+        names::settled(&f, &[dir, other]).await;
+        assert_eq!(one(other), merged);
+    }
+}
+
+/// The other ways a merge keeps one of two edits. On either computer Undo gets past the one it didn't keep, to before the box they both
+/// set was added, and Redo back to what was merged. A box that comes back has what the other computer wrote in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_gets_past_what_a_sync_did_not_keep() {
+    use api::calcifer::project::HistoryStepped;
+    use serde_json::json;
+    let set = ("assets/one", Some(json!({"fields": {"description": "of A"}})));
+    let delete = ("assets/one", None);
+    let rename = |to: &str| ("rename", Some(json!({"from": "one", "to": to})));
+    for (what, of_a, of_b) in [
+        ("both delete it", &delete, &delete),
+        ("one edits it, then the other deletes it", &set, &delete),
+        ("one deletes it, then the other edits it", &delete, &set),
+        ("both rename it", &rename("uno"), &rename("eins")),
+        ("one renames it, then the other deletes it", &rename("uno"), &delete),
+        ("one deletes it, then the other renames it", &delete, &rename("eins")),
+    ] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.stamp_vocab());
+        let boxes = |dir: &FsPath| names::opened(dir).written.boxes.iter().map(|held| (held.name.clone(), held.map())).collect::<BTreeMap<_, _>>();
+        let start = boxes(&f.a);
+        let http = reqwest::Client::new();
+        let a = calcifer(&f, "calcifer-a", &f.a).await;
+        let made = http.post(format!("{}/assets", a.2)).json(&json!({"tool": "qwen-image-2/image", "name": "two"})).send().await.unwrap();
+        assert!(made.status().is_success(), "{}", made.text().await.unwrap());
+        f.sync_open(&a.1, &a.0).await.unwrap();
+        f.clone_to(&f.b).await;
+        let b = calcifer(&f, "calcifer-b", &f.b).await;
+        for (at, own, (route, body)) in [(&a.2, json!({"megapixels": 1}), of_a), (&b.2, json!({"megapixels": 4}), of_b)] {
+            let asked = [
+                http.patch(format!("{at}/assets/two")).json(&json!({"fields": own})),
+                match (*route, body) {
+                    ("rename", Some(body)) => http.post(format!("{at}/rename")).json(body),
+                    (route, Some(body)) => http.patch(format!("{at}/{route}")).json(body),
+                    (route, None) => http.delete(format!("{at}/{route}")),
+                },
+            ];
+            for ask in asked {
+                let said = ask.send().await.unwrap();
+                assert!(said.status().is_success(), "{what}: {}", said.text().await.unwrap());
+            }
+        }
+        for (project, dir, _) in [&a, &b, &a] {
+            f.sync_open(dir, project).await.unwrap();
+        }
+        let merged = boxes(&a.1);
+        assert_eq!(boxes(&b.1), merged, "{what}");
+        for (at, dir, other) in [(&a.2, &a.1, &b.1), (&b.2, &b.1, &a.1)] {
+            for (way, back) in [("undo", &start), ("redo", &merged)] {
+                loop {
+                    let said = http.post(format!("{at}/history/{way}")).json(&json!({})).send().await.unwrap();
+                    let (status, said) = (said.status(), said.text().await.unwrap());
+                    if status == 409 && said.contains("history_empty") {
+                        break;
+                    }
+                    assert!(status.is_success(), "{what}, {way}: {said}");
+                    let done: HistoryStepped = serde_json::from_str(&said).unwrap();
+                    assert_eq!(done.entries.len(), 1, "{what}, {way}: {done:?}");
+                    if what.contains("edits it") && way == "undo" && done.entries[0].words == "Deleted one" {
+                        assert_eq!(boxes(dir)["one"]["description"], "of A", "{what}");
+                    }
+                }
+                assert_eq!(&boxes(dir), back, "{what}, {way} on {}", dir.display());
+            }
+            names::settled(&f, &[dir, other]).await;
+            assert_eq!(boxes(other), merged, "{what}");
+        }
     }
 }
 
@@ -1538,3 +2049,9 @@ mod keybag;
 
 #[path = "vault_sync_names_tests.rs"]
 mod names;
+
+#[path = "vault_sync_values_tests.rs"]
+mod values;
+
+#[path = "vault_sync_undo_tests.rs"]
+mod undo;

@@ -16,7 +16,7 @@
   grid-column: 2;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
   gap: 14px;
@@ -34,20 +34,28 @@
   border-color: var(--ember);
   background: color-mix(in srgb, var(--ember) 12%, var(--card));
 }
-.character-sheets, .character-draft {
+.character-scroll {
   min-height: 0;
-  overflow: auto;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding-bottom: 24px;
 }
 .character-sheets {
-  display: grid;
-  grid-template-rows: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  flex: none;
+  min-width: 0;
 }
 .character-sheet {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  flex: none;
   min-width: 0;
 }
 .character-sheet h3 {
@@ -62,12 +70,9 @@
   color: var(--ink);
 }
 .character-sheet > .focus-viewer {
-  grid-row: 2;
-  border-radius: var(--round2);
-  transition: box-shadow 120ms ease;
-}
-.character-sheet[data-active] > .focus-viewer {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ember) 45%, var(--line));
+  width: 100%;
+  aspect-ratio: var(--sheet-aspect, 1);
+  flex: none;
 }
 .character-main > .failed-take-panel {
   grid-row: 2;
@@ -82,6 +87,9 @@
 }
 .character-draft {
   grid-row: 2 / -1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
   align-self: center;
   justify-self: center;
   max-height: 100%;
@@ -109,6 +117,7 @@
   max-width: 100%;
 }
 .character-caption {
+  flex: none;
   display: grid;
   grid-template-columns: 1fr auto;
   align-items: center;

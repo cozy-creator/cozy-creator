@@ -102,7 +102,7 @@ jobs:
             scripts/check-ptx-isolation.sh
           fi
           # cl-1063: Linux sends a parent-death signal when the thread that forked the child ends, not the process.
-          # Only platform::process::die_with_parent (linux.rs, called in a single-threaded fork) may arm one.
+          # Only platform::process may arm one, at one place in linux.rs, in a child that the parent's main thread forked.
           found=$(git grep -cE 'PR_SET_PDEATHSIG|set_parent_process_death_signal' -- 'crates/*.rs' || true)
           [ "$found" = 'crates/platform/src/process/linux.rs:2' ] \
             || { echo "::error::a parent-death signal armed outside platform::process::die_with_parent:"; echo "$found"; exit 1; }
@@ -160,13 +160,20 @@ jobs:
               -p cozy-model-catalog -p cozy-journeys -p cli -p tensorfs-tools
               -p cozy-inputs-derive -p cozy-codegen -p cozy-sdk -p cozy-wasm-host
               -p needs -p project-vault -p project-mount -p cozy-package
-          - shard: strassen-calcifer
-            description: Strassen core/llm/model/media/components, Calcifer & cozy-eval
+          - shard: strassen
+            description: Strassen core/llm/model/media/components & cozy-eval
             lib_only_label: ""
             lib_only_packages: ""
             packages: >-
               -p strassen -p strassen-components -p strassen-media -p strassen-model
-              -p calcifer -p cozy-eval
+              -p cozy-eval
+          # On its own: cargo tests one package after another, so a test that hangs hides every package behind it.
+          - shard: calcifer
+            description: Calcifer
+            lib_only_label: ""
+            lib_only_packages: ""
+            packages: >-
+              -p calcifer
           - shard: runtime-image
             description: image & utility model crates
             lib_only_label: cozy-runtime
@@ -198,7 +205,7 @@ jobs:
           trap 'rm -rf "$COZY_D5_HOME"' EXIT
           HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast --lib --tests ${{ matrix.packages }}
       - name: Run strassen integration tests requiring test-hooks feature
-        if: matrix.shard == 'strassen-calcifer'
+        if: matrix.shard == 'strassen'
         run: |
           set -euo pipefail
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
@@ -212,7 +219,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p strassen-kernels --features cuda --lib
       - name: Run strassen CUDA cuDNN & causal FA2 FFI unit tests (no nvcc/GPU)
-        if: matrix.shard == 'strassen-calcifer'
+        if: matrix.shard == 'strassen'
         run: |
           set -euo pipefail
           tests=(

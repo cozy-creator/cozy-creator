@@ -31,6 +31,8 @@ pub mod node_cap {
     pub const SEALED_VAULT_V1: &str = "sealed_vault_v1";
     /// Supports canonical `cozy.package/1` install cards (`functions`, object `prompt` specs, `slot`).
     pub const PACKAGE_V1: &str = "package_v1";
+    /// Fetches and checks a build of the open RC itself, asked for by its version (`engine` of an update).
+    pub const RC_BUILDS_V1: &str = "rc_builds_v1";
 }
 
 /// Lifecycle phase of a node.

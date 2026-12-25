@@ -88,15 +88,15 @@ fn checkpoints(value: &Value) -> Value {
 }
 
 /// The models a call runs with: each slot's checkpoints and adapters once resolved (its raw
-/// sources too), else the choices it carries.
+/// sources too) with the parts it reads of them, else the choices it carries.
 pub(crate) fn models(plan: Option<&Plan>, choices: &[ModelChoice]) -> Value {
     match plan {
         Some(plan) => plan
             .slots
             .iter()
             .map(|slot| json!({"slot": slot.binding.model_binding_path,
-                "snapshot": slot.binding.snapshot}))
-            .chain(plan.sources.iter().map(|source| json!({"source": source.parameter, "manifest": source.manifest})))
+                "snapshot": slot.binding.snapshot, "components": slot.binding.components}))
+            .chain(plan.sources.iter().map(|source| json!({"source": source.parameter, "manifest": source.manifest, "components": source.components})))
             .collect(),
         None => {
             let mut chosen: Vec<_> = choices

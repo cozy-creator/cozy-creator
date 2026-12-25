@@ -161,6 +161,7 @@ pub(super) async fn delete(
 ) -> Result<Json<PackageDeleted>, Refusal> {
     let hub = origin(&api, query?.0.hub.as_deref())?;
     let deleted = (signed_in(&api, &hub)?.delete_package(&org, &name).await).map_err(|e| refusal(&hub, e))?;
+    api.releases.forget(&hub, &format!("{org}/{name}"));
     Ok(Json(PackageDeleted { package: deleted.package }))
 }
 
@@ -242,6 +243,7 @@ fn release_install(hub: &str, on: On, package: &str, release: &str, agreed: Opti
         agreed,
         stays: vec![],
         placed: false,
+        prompt: Default::default(),
         on,
         hub: hub.to_owned(),
         kind: RunKind::Warm,
@@ -312,6 +314,7 @@ impl Removal {
                 agreed: None,
                 stays: vec![],
                 placed: false,
+                prompt: Default::default(),
                 on: On::Machine(self.machine.clone()),
                 hub: from.clone(),
                 kind: RunKind::Remove,

@@ -18,7 +18,7 @@ use api::{
     error::{Error, Kind},
 };
 use platform::{
-    lock::{Kind as LockKind, LockFile},
+    lock::LockFile,
     paths::Home,
     watch::{Watcher, Writes},
 };
@@ -95,10 +95,15 @@ impl Drop for BootingGuard<'_> {
 
 impl Local {
     pub(crate) fn new(home: &Home, _user_home: &Path, config: &config::Config) -> Self {
+        let mut config = config.clone();
+        if cfg!(test) {
+            // Unnamed, it's the store of whoever runs the tests, and one for all of them.
+            config.machine.store.get_or_insert_with(|| home.root().join("tensorfs"));
+        }
         Self {
             root: config.machine.root(home),
             home: home.clone(),
-            config: config.clone(),
+            config,
             attach_shared_writer: false,
             starting: tokio::sync::Mutex::new(()),
             start: Mutex::default(),
@@ -154,9 +159,9 @@ impl Local {
     /// Whether an external `cozy machine serve` process (not this Calcifer's booting, live, or
     /// shutting-down in-process host) currently holds this computer's machine root.
     pub(crate) fn external_running(&self) -> bool {
-        !self.booting.load(Ordering::Acquire)
-            && self.hosted.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-            && held(&self.lock())
+        let ours = || self.booting.load(Ordering::Acquire) || self.host_generation().is_some();
+        // Asked on both sides of the look: a start or a stop of our own may begin or end at that moment.
+        !ours() && held(&self.lock()) && !ours()
     }
 
     /// Whether this computer's machine is currently running (either hosted live in-process inside
@@ -545,7 +550,7 @@ fn stuck_now(root: PathBuf, log: PathBuf, pid: Option<u32>) -> String {
 
 /// Whether an engine holds the machine root whose lock is at `lock`.
 fn held(lock: &Path) -> bool {
-    lock.exists() && matches!(LockFile::new(lock).try_lock(LockKind::Exclusive), Ok(None))
+    LockFile::new(lock).taken().unwrap_or(false)
 }
 
 /// The engines before this one that can't exit, as their stable parent recorded them (`engine::machine::stuck`), each still there.
@@ -589,6 +594,7 @@ mod tests {
     use super::*;
     use crate::{Calcifer, machines::Machines, store::{RunJournal as _, Sent}};
     use api::{ids::Digest, machine as v1};
+    use platform::lock::Kind as LockKind;
     use sha2::{Digest as _, Sha256};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -765,6 +771,7 @@ mod tests {
             agreed: None,
             stays: vec![],
             placed: false,
+            prompt: Default::default(),
             on: api::calcifer::On::Machine("local".into()),
             hub: String::new(),
             kind: api::calcifer::Kind::Call,

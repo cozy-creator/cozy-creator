@@ -18,15 +18,13 @@ mod tests;
 
 pub use config::{
     BiRefNetConfig, CANONICAL_ASPP_PARALLEL_SIZES, CANONICAL_INPUT_SIZE, COMPONENT_NAME,
-    CheckpointAudit, DEFAULT_MODEL_ID, DecChannelsInter, DecoderAttention, IMAGENET_MEAN,
-    IMAGENET_STD, LatBlock, MulScaleInput, SqueezeBlock, infer_birefnet_config_from_component,
-    looks_like_birefnet_component,
+    DEFAULT_MODEL_ID, DecChannelsInter, DecoderAttention, IMAGENET_MEAN, IMAGENET_STD, LatBlock,
+    MulScaleInput, SqueezeBlock,
 };
 pub use entrypoints::{
     BiRefNetOutputMode, BiRefNetResolvedRequest, REMOVE_BACKGROUND, REMOVE_BACKGROUND_REGISTRATION,
     package,
 };
 pub use model::{
-    birefnet_alpha_forward, birefnet_logits_forward, image2patches_split,
-    mount_birefnet_checkpoint, preprocess_rgb_imagenet,
+    birefnet_alpha_forward, birefnet_logits_forward, image2patches_split, preprocess_rgb_imagenet,
 };

@@ -26,14 +26,13 @@ export interface NodeTakesProjection<D extends TakeDraftLike = TakeDraftLike> {
   readonly pending: Taking[]
   readonly making: number[]
   readonly waiting: boolean
-  readonly minNumber: number
   readonly items: OrderedTake<VersionPrefix, D>[]
   readonly highestNumber: number
   readonly hasTakes: boolean
 }
 
 /**
- * Single projection of a node's Focus takes rail (`pending`, `making`, `waiting`, `minNumber`,
+ * Single projection of a node's Focus takes rail (`pending`, `making`, `waiting`,
  * `items`, `highestNumber`, and rail visibility `hasTakes`). Shared by `CanvasStore`, `TakesRail`,
  * and `cardViewModel` so numbering and rail visibility never drift.
  */
@@ -44,24 +43,15 @@ export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
 ): NodeTakesProjection<D> {
   const asset = view.asset
   if (!asset) {
-    return { pending: [], making: [], waiting: false, minNumber: 0, items: [], highestNumber: 0, hasTakes: false }
+    return { pending: [], making: [], waiting: false, items: [], highestNumber: 0, hasTakes: false }
   }
   const { versions, look } = takeScope(view)
   const allPending = takingOf(view)
   const pending = look ? allPending.filter((take) => (take.characterLook ?? "default") === look.id) : allPending
   const making = (asset.making ?? []).filter((run) => !allPending.some((take) => take.run === run))
   const waiting = !allPending.length && !making.length && Boolean(view.ui.queued || isRenderAsked(view))
-  const minNumber = Math.max(
-    view.ui.maxVersionSeen ?? 0,
-    asset.version ?? 0,
-    asset.approved ?? 0,
-    ...(asset.prefixes ?? []).map((v) => v.number),
-  )
-  const items = orderTakes({ waiting, pending, making, versions, minNumber, drafts: look ? [] : drafts })
-  let highestNumber = minNumber
-  for (const item of items) {
-    if (typeof item.number === "number" && item.number > highestNumber) highestNumber = item.number
-  }
+  const items = orderTakes({ waiting, pending, making, versions, lastNumber: asset.last_number, drafts: look ? [] : drafts })
+  const highestNumber = Math.max(asset.last_number, ...items.map((item) => item.number))
   const hasTakes = Boolean(
     view.ui.here &&
       !(asset.kind === "text" && !asset.tool) &&
@@ -75,7 +65,7 @@ export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
           draftCount > 0 ||
           canDraftNewTake(asset)),
   )
-  return { pending, making, waiting, minNumber, items, highestNumber, hasTakes }
+  return { pending, making, waiting, items, highestNumber, hasTakes }
 }
 
 /**
@@ -106,12 +96,13 @@ export interface TakeDraftLike {
 export type OrderedTake<
   V extends TakeVersionLike = TakeVersionLike,
   D extends TakeDraftLike = TakeDraftLike,
-> =
-  | { kind: "draft"; draft: D; number: number }
-  | { kind: "waiting"; number?: number }
-  | { kind: "pending"; take: Taking; number?: number }
-  | { kind: "making"; run: number; number?: number }
-  | { kind: "version"; version: V; number: number }
+> = { number: number } & (
+  | { kind: "draft"; draft: D }
+  | { kind: "waiting" }
+  | { kind: "pending"; take: Taking }
+  | { kind: "making"; run: number }
+  | { kind: "version"; version: V }
+)
 
 export interface OrderTakesInput<
   V extends TakeVersionLike,
@@ -123,35 +114,13 @@ export interface OrderTakesInput<
   versions?: readonly V[]
   /** Open unrendered draft takes interleaved in chronological `vN` position (`cl-1407`). */
   drafts?: readonly D[]
-  /** Highest version number already allocated for this asset (including discarded takes in this session). */
-  minNumber?: number
-}
-
-interface SortKey {
-  /**
-   * 2 = optimistic `waiting` placeholder (before Calcifer lists takes/runs)
-   * 1 = unnumbered queued/optimistic `pending` take after all run-assigned takes (LIFO click order)
-   * 0 = run-anchored take (`pending` with run, unnumbered `pending` preceding a later run-assigned `pending`,
-   *     raw `making` run, `version` with run, or run-less `version` anchored after its preceding run)
-   * -1 = run-less `version` before any run-backed version (e.g. initial dropped/imported files)
-   */
-  tier: number
-  run: number
-  sub: number
-  tie: number
-}
-
-const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
-
-function compareKeysDesc(a: SortKey, b: SortKey): number {
-  return (b.tier - a.tier) || (b.run - a.run) || (b.sub - a.sub) || (b.tie - a.tie)
+  /** The highest number the asset gave (`Asset.last_number`). */
+  lastNumber?: number
 }
 
 /**
- * Merges `waiting`, `pending`, `making`, and completed `versions` into a single
- * Focus takes strip strictly ordered newest-queued at the top, never re-shuffling
- * entries when their status transitions between queued, running, and completed
- * (including out-of-order completions across multiple GPUs).
+ * The Focus takes strip, the highest number on top: takes made, on their way and drafted (Owner decision 2026-12-18). Calcifer numbers a take
+ * as it's asked (cl-1573), so none moves when it's sent or lands, whichever does first. One with no number yet takes the next here.
  */
 export function orderTakes<
   V extends TakeVersionLike,
@@ -162,181 +131,21 @@ export function orderTakes<
   making = [],
   versions = [],
   drafts = [],
-  minNumber = 0,
+  lastNumber = 0,
 }: OrderTakesInput<V, D>): OrderedTake<V, D>[] {
-  const entries: { item: OrderedTake<V, D>; key: SortKey }[] = []
+  const landed = new Set<string | number>(versions.flatMap((version) => [version.id, version.run]).filter((held) => held != null))
+  const coming = pending.filter((take) => !landed.has(take.id) && !(take.run !== undefined && landed.has(take.run)))
+  const runs = new Set(coming.map((take) => take.run))
+  let last = Math.max(lastNumber, ...versions.map((version) => version.number), ...coming.map((take) => take.number ?? 0))
 
-  if (waiting) {
-    entries.push({ item: { kind: "waiting" }, key: { tier: 2, run: 0, sub: 0, tie: 0 } })
+  const takes: OrderedTake<V, D>[] = versions.map((version) => ({ kind: "version", version, number: version.number }))
+  for (const run of [...new Set(making)].sort((a, b) => a - b)) {
+    if (!runs.has(run) && !landed.has(run)) takes.push({ kind: "making", run, number: ++last })
   }
-
-  const landedIds = new Set<string>()
-  const landedRuns = new Set<number>()
-  for (const version of versions) {
-    if (version.id) landedIds.add(version.id)
-    if (isFiniteNumber(version.run)) landedRuns.add(version.run)
-  }
-
-  // Deduplicate `pending` by id and omit takes that already landed in `versions` (by id or run).
-  // Separate slot-anchored pending takes (converted from a specific draft slot `vN`) from
-  // unanchored takes (e.g. CLI runs) so a rendering take NEVER jumps above higher-numbered takes
-  // or drafts (Owner decision 2026-12-18).
-  const unanchoredPending: Taking[] = []
-  const anchoredPending: Array<Taking & { slotNumber: number }> = []
-  const seenPendingIds = new Set<string>()
-  const pendingRuns = new Set<number>()
-  for (const take of pending) {
-    if (landedIds.has(take.id) || (isFiniteNumber(take.run) && landedRuns.has(take.run)) || seenPendingIds.has(take.id)) continue
-    seenPendingIds.add(take.id)
-    if (isFiniteNumber(take.run)) pendingRuns.add(take.run)
-    if (isFiniteNumber(take.slotNumber) && take.slotNumber > 0) {
-      anchoredPending.push({ ...take, slotNumber: Math.floor(take.slotNumber) })
-    } else {
-      unanchoredPending.push(take)
-    }
-  }
-
-  // `unanchoredPending` arrives oldest-queued first (index 0 = oldest, last = newest click).
-  // Scan right-to-left so any unnumbered take queued BEFORE a later run-assigned take
-  // stays anchored below that later take, while unnumbered takes at the head of the
-  // queue stay at the very top in LIFO click order.
-  let nextRun: number | null = null
-  let beforeNextRun = 0
-  for (let i = unanchoredPending.length - 1; i >= 0; i--) {
-    const take = unanchoredPending[i]
-    let key: SortKey
-    if (isFiniteNumber(take.run)) {
-      if (nextRun === null || take.run < nextRun) {
-        nextRun = take.run
-        beforeNextRun = 0
-      }
-      key = { tier: 0, run: take.run, sub: 0, tie: i }
-    } else if (nextRun !== null) {
-      beforeNextRun += 1
-      key = { tier: 0, run: nextRun, sub: -beforeNextRun, tie: i }
-    } else {
-      key = { tier: 1, run: 0, sub: i, tie: 0 }
-    }
-    entries.push({ item: { kind: "pending", take }, key })
-  }
-
-  // Raw `making` runs not already represented by a `pending` take or landed `version`.
-  const seenMakingRuns = new Set<number>()
-  for (let i = 0; i < making.length; i++) {
-    const run = making[i]
-    if (!isFiniteNumber(run) || pendingRuns.has(run) || landedRuns.has(run) || seenMakingRuns.has(run)) continue
-    seenMakingRuns.add(run)
-    entries.push({ item: { kind: "making", run }, key: { tier: 0, run, sub: 0, tie: i } })
-  }
-
-  // Walk completed versions oldest-first (`number` ascending) so run-less versions
-  // (dropped/imported files, `cozy/cut`, `cozy/frame`) stay anchored in chronological
-  // order relative to surrounding run-backed takes.
-  const sortedVersions = [...versions].sort((a, b) => a.number - b.number)
-  let lastRun: number | null = null
-  let afterLastRun = 0
-  for (let i = 0; i < sortedVersions.length; i++) {
-    const version = sortedVersions[i]
-    let key: SortKey
-    if (isFiniteNumber(version.run)) {
-      if (lastRun === null || version.run > lastRun) {
-        lastRun = version.run
-        afterLastRun = 0
-      }
-      key = { tier: 0, run: version.run, sub: 0, tie: version.number }
-    } else if (lastRun !== null) {
-      afterLastRun += 1
-      key = { tier: 0, run: lastRun, sub: afterLastRun, tie: version.number }
-    } else {
-      key = { tier: -1, run: 0, sub: version.number, tie: i }
-    }
-    entries.push({ item: { kind: "version", version, number: version.number }, key })
-  }
-
-  entries.sort((a, b) => compareKeysDesc(a.key, b.key))
-  const ordered = entries.map((entry) => entry.item)
-
-  // Assign each in-progress take its reserved/upcoming vN right away so the Takes rail shows
-  // vN on the left immediately rather than waiting for generation to finish.
-  const nextHigher: (number | undefined)[] = new Array(ordered.length)
-  let upper: number | undefined
-  let topVersionIndex = ordered.length
-  for (let i = 0; i < ordered.length; i++) {
-    const item = ordered[i]
-    if (item.kind === "version") {
-      upper = item.version.number
-      if (topVersionIndex === ordered.length) topVersionIndex = i
-    } else {
-      nextHigher[i] = upper
-    }
-  }
-
-  const baseFloor = isFiniteNumber(minNumber) && minNumber > 0 ? Math.floor(minNumber) : 0
-  let last = 0
-  for (let i = ordered.length - 1; i >= 0; i--) {
-    const item = ordered[i]
-    if (item.kind === "version") {
-      last = Math.max(last, item.version.number)
-      item.number = item.version.number
-      continue
-    }
-    if (i < topVersionIndex) {
-      last = Math.max(last, baseFloor)
-    }
-    const candidate = last + 1
-    const ceiling = nextHigher[i]
-    if (ceiling !== undefined && candidate >= ceiling) {
-      item.number = undefined
-    } else {
-      last = candidate
-      item.number = candidate
-    }
-  }
-
-  if (!drafts.length && !anchoredPending.length) return ordered
-
-  // Interleave both unrendered drafts and slot-anchored rendering takes strictly in logical
-  // descending `vN` position alongside rendered/making/queued takes (Owner decision 2026-12-18):
-  // neither drafts nor rendering shots float above higher-numbered takes. Non-slot-anchored takes
-  // keep their exact relative order; each slot-anchored item sits immediately above the first
-  // non-slot-anchored take whose floor number is strictly lower.
-  const floorNumbers = new Array<number>(ordered.length)
-  let runningMax = 0
-  for (let i = ordered.length - 1; i >= 0; i--) {
-    const num = ordered[i].number
-    if (isFiniteNumber(num) && num > runningMax) runningMax = num
-    floorNumbers[i] = runningMax
-  }
-
-  type SlottedItem =
-    | { item: OrderedTake<V, D>; number: number; kindRank: number; createdAt: number }
-  const slotted: SlottedItem[] = [
-    ...anchoredPending.map((take, idx) => ({
-      item: { kind: "pending" as const, take, number: take.slotNumber },
-      number: take.slotNumber,
-      kindRank: 1,
-      createdAt: idx,
-    })),
-    ...drafts.map((draft) => ({
-      item: { kind: "draft" as const, draft, number: draft.number },
-      number: draft.number,
-      kindRank: 0,
-      createdAt: draft.createdAt ?? 0,
-    })),
-  ].sort((a, b) => (b.number - a.number) || (b.kindRank - a.kindRank) || (b.createdAt - a.createdAt))
-
-  const merged: OrderedTake<V, D>[] = []
-  let slotIdx = 0
-  for (let i = 0; i < ordered.length; i++) {
-    const floor = floorNumbers[i]
-    while (slotIdx < slotted.length && slotted[slotIdx].number > floor) {
-      merged.push(slotted[slotIdx++].item)
-    }
-    merged.push(ordered[i])
-  }
-  while (slotIdx < slotted.length) {
-    merged.push(slotted[slotIdx++].item)
-  }
-
-  return merged
+  for (const take of coming) takes.push({ kind: "pending", take, number: take.number ?? ++last })
+  if (waiting) takes.push({ kind: "waiting", number: ++last })
+  // A draft is under the take that has its number.
+  const drafted = [...drafts].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+  takes.push(...drafted.map((draft) => ({ kind: "draft" as const, draft, number: draft.number })))
+  return takes.sort((a, b) => b.number - a.number)
 }

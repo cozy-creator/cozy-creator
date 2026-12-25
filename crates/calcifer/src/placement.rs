@@ -153,7 +153,8 @@ pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
 /// 2. Encrypted-project rule: if `work.project` is encrypted, `Trust::Peer` machines are
 ///    never eligible (whatever their tier — `vault_peer` holds ciphertext only, never plaintext).
 ///    Fails closed (returns an error) if `work.project` cannot be resolved.
-/// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines: if a peer is
+/// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines, the pinned ones without those that are gone
+///    (`Machines::gone`): if a peer is
 ///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
 ///    falls back to the user's own machines (or refuses, naming a new rental, when none can run).
 /// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
@@ -209,20 +210,19 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
     } else if !work.named.is_empty() {
         normalize(work.named)
     } else if let Some(project) = work.project {
-        let pinned = crate::project::pinned_machines(api, project);
-        if pinned.is_empty() {
-            vec![]
-        } else if pinned.iter().all(|name| api.machines.gone(name).is_some()) {
+        let pinned: Vec<On> = crate::project::pinned_machines(api, project).into_iter().map(On::Machine).collect();
+        // One that is ending still answers, so it would be quoted and picked, but it takes no new run (cl-1578).
+        let mut live = normalize(&pinned);
+        live.retain(|on| !matches!(on, On::Machine(name) if api.machines.gone(name).is_some()));
+        if live.is_empty() && !pinned.is_empty() {
             // Every pinned machine is gone: fall back to own pool (never an unnamed peer, cl-1066).
             return Ok(Candidates {
                 machines: usable_own_pool,
                 warnings: vec![],
                 encrypted,
             });
-        } else {
-            let as_on: Vec<On> = pinned.into_iter().map(On::Machine).collect();
-            normalize(&as_on)
         }
+        live
     } else {
         vec![]
     };
@@ -279,6 +279,8 @@ pub(crate) struct Job {
     pub size: JobSize,
     /// The user's GPU count; 0: the machine chooses.
     pub gpus: u32,
+    /// About what its files take where a machine keeps them in memory (`api::output_capacity::files`). 0: its project isn't encrypted.
+    pub files_bytes: u64,
     /// It builds a model on a GPU, itself or a call it makes (`Interface::needs_gpu`): a machine with none takes it only on a time
     /// that stands on something (`api::estimate::quote`).
     pub gpu: bool,
@@ -345,10 +347,25 @@ impl Offer {
         self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::INSUFFICIENT_GPUS)
     }
 
+    /// Its project is encrypted, and its machine has too little memory for its files (`api::estimate::MEMORY_SMALL`, cl-1585).
+    pub(crate) fn memory_small(&self) -> bool {
+        self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::MEMORY_SMALL)
+    }
+
     /// Its machine can't run it, by what that machine has (cl-1279, Paul 11-18: "why are you trying to place jobs on a machine that
-    /// cannot run them?"): no room on its disk for its weights (cl-1175), no GPU, or fewer GPUs than requested. Nothing of it is ever sent there.
+    /// cannot run them?"): no room on its disk for its weights (cl-1175), no GPU, fewer GPUs than requested, or too little memory for
+    /// its files. Nothing of it is ever sent there.
     pub(crate) fn unable(&self) -> bool {
-        self.short_bytes > 0 || self.no_gpu() || self.insufficient_gpus()
+        self.short_bytes > 0 || self.no_gpu() || self.insufficient_gpus() || self.memory_small()
+    }
+
+    /// What it needs that its machine hasn't, on its box: `Needs <this>`.
+    pub(crate) fn needs(&self) -> &'static str {
+        match () {
+            _ if self.memory_small() => "more memory",
+            _ if self.insufficient_gpus() => "more GPUs",
+            _ => "a GPU",
+        }
     }
 
     /// What a job held for a machine on its way says (cl-915): `waits for pluto, ready in about 2 min`. None for one that serves.
@@ -623,6 +640,7 @@ pub(crate) fn asked(job: &Job, prior: Prior) -> v1::EstimateJob {
         gpus: job.gpus,
         gpu: job.gpu,
         priority: job.priority,
+        files_bytes: job.files_bytes,
         prior: prior.runs,
         prior_runs: prior.own,
         ..Default::default()
@@ -1038,25 +1056,32 @@ pub(crate) fn no_gpu_line(offer: &Offer, verb: &str) -> String {
     format!("{here} has no GPU, and nothing measured says this runs without one: {verb} it on a new rental.")
 }
 
-/// What a job says that asked for more GPUs than a machine has in service.
-pub(crate) fn insufficient_gpus_line(offer: &Offer, verb: &str) -> String {
+/// What a machine's refusal says of it (`it has 1 GPU in service, …`), with its name.
+fn refused_line(offer: &Offer, otherwise: &str) -> String {
     let here = if offer.machine.is_local() { "This computer".to_owned() } else { offer.machine.to_string() };
-    let detail = offer
-        .refusal
-        .as_ref()
-        .map(|reason| reason.message.as_str())
-        .filter(|message| !message.is_empty())
-        .map(|message| message.strip_prefix("it ").unwrap_or(message))
-        .unwrap_or("has fewer GPUs in service than requested");
-    format!("{here} {detail}: lower --gpus, or {verb} it on a machine with more GPUs.")
+    let said = offer.refusal.as_ref().map(|reason| reason.message.as_str()).filter(|message| !message.is_empty()).unwrap_or(otherwise);
+    format!("{here} {}", said.strip_prefix("it ").unwrap_or(said))
 }
 
-/// What a job none of whose machines can run it says, once (`Offer::unable`): `no_gpu_line`, `insufficient_gpus_line`, else `no_room_line`.
+/// What a job says that asked for more GPUs than a machine has in service.
+pub(crate) fn insufficient_gpus_line(offer: &Offer, verb: &str) -> String {
+    format!("{}: lower --gpus, or {verb} it on a machine with more GPUs.", refused_line(offer, "has fewer GPUs in service than requested"))
+}
+
+/// What a job of an encrypted project says whose files a machine has too little memory for.
+fn memory_small_line(offer: &Offer, verb: &str) -> String {
+    format!("{}: {verb} it on a machine with more memory.", refused_line(offer, "has too little memory for an encrypted project's files"))
+}
+
+/// What a job none of whose machines can run it says, once (`Offer::unable`): `no_gpu_line`, `insufficient_gpus_line`,
+/// `memory_small_line`, else `no_room_line`.
 pub(crate) fn unable_line(offer: &Offer, verb: &str) -> String {
     if offer.no_gpu() {
         no_gpu_line(offer, verb)
     } else if offer.insufficient_gpus() {
         insufficient_gpus_line(offer, verb)
+    } else if offer.memory_small() {
+        memory_small_line(offer, verb)
     } else {
         no_room_line(offer, verb)
     }
@@ -1072,6 +1097,9 @@ pub(crate) fn cant(offers: &[Offer]) -> Option<Error> {
         Error::new(Kind::Unavailable, api::estimate::INSUFFICIENT_GPUS, insufficient_gpus_line(offer, "run"))
             .remedy("Lower --gpus, pick a machine with more GPUs, or rent one with --on new:<card> --gpus N.")
             .next("cozy machine rent")
+    } else if offer.memory_small() {
+        Error::new(Kind::Unavailable, api::estimate::MEMORY_SMALL, memory_small_line(offer, "run"))
+            .remedy("Run it on this computer, or on a machine with more memory.")
     } else {
         Error::new(Kind::Unavailable, "machine_disk_full", no_room_line(offer, "run"))
             .remedy("Free up disk space, or rent a machine with --on new:<card>.")
@@ -1089,10 +1117,10 @@ pub(crate) fn elsewhere_line(short: &Offer, to: &On, verb: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn offer(machine: &str) -> Offer {
+    pub(crate) fn offer(machine: &str) -> Offer {
         Offer {
             machine: On::Machine(machine.into()),
             fits: true,
@@ -1248,6 +1276,18 @@ mod tests {
         assert!(line.contains("lower --gpus"));
         let err = cant(&[refused]).expect("cant error");
         assert_eq!(err.code, api::estimate::INSUFFICIENT_GPUS);
+    }
+
+    /// cl-1585: said as its machine says it, with what to do, and never as a disk that lacks 0 bytes.
+    #[test]
+    fn an_encrypted_projects_job_says_which_machine_has_too_little_memory() {
+        let frame = v1::StatusFrame { files_memory_bytes: Some(64 << 20), ..Default::default() };
+        let ask = v1::EstimateJob { function: "org/pkg/generate@1.0.0".into(), files_bytes: 512 << 20, ..Default::default() };
+        let quote = api::estimate::quote(&frame, 1_000, &[ask], &Default::default()).remove(0);
+        let small = Offer { fits: quote.fits, refusal: quote.refusal, ..offer("keena") };
+        assert_eq!(unable(&[offer("zodd"), small.clone()]).map(|held| held.needs()), Some("more memory"));
+        assert_eq!(unable_line(&small, "render"), "keena has room for 67 MB of an encrypted project's files, which it keeps only in memory, and this run needs up to 537 MB: render it on a machine with more memory.");
+        assert_eq!(cant(&[small]).unwrap().code, "machine_memory_small");
     }
 
     #[test]

@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use super::{Doc, binder, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
-    enhance::{EnhanceOutcome, EnhanceRequest, compile_project_prompt},
+    enhance::{EnhanceOutcome, Place, PromptFor, compile_project_prompt},
     router::RouteMention,
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
@@ -678,10 +678,12 @@ pub(super) async fn enhance_asset(
             .active_model_key()
             .unwrap_or_else(|| format::model_key(tool_id, asset.made.get("models")));
         let current_basis = stand[i].basis.clone();
+        let effective_mode =
+            crate::enhance::effective_enhancer_mode(&mode, &package, Some(&iface), &entrypoint);
 
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
-            && existing.rewriter.as_deref() == Some(mode.as_str())
+            && existing.rewriter.as_deref() == Some(effective_mode.as_str())
         {
             return Ok(Json(json!({
                 "status": "cached",
@@ -755,36 +757,29 @@ pub(super) async fn enhance_asset(
     let hub = api.machines.hubs.default_origin();
     let cancel = Some(project_cancel_signal(&api, &project.root));
 
-    let outcome = api
-        .enhancer
-        .enhance_canonical(
-            &api,
-            EnhanceRequest {
-                package: &package,
-                entrypoint: &entrypoint,
-                model_target: &model_key,
-                callable,
-                interface: Some(&iface),
-                made: &made,
-                canonical: &canonical,
-                mode,
-                project_id: Some(&project.id),
-                on: asked.on,
-                hub,
-                agreed: None,
-                gpus: None,
-                priority: if asked.speculative { ::api::machine::Priority::Batch } else { ::api::machine::Priority::Interactive },
-                force: asked.force,
-                hard_fail: false,
-                cancel,
-            },
-        )
-        .await
-        .map_err(Refusal)?;
+    let prompt = PromptFor {
+        package: &package,
+        entrypoint: &entrypoint,
+        model_target: &model_key,
+        callable,
+        interface: Some(&iface),
+        made: &made,
+        canonical: &canonical,
+        mode,
+    };
+    let place = Place {
+        project: Some(project.id.clone()),
+        on: asked.on,
+        hub,
+        priority: if asked.speculative { ::api::machine::Priority::Batch } else { ::api::machine::Priority::Interactive },
+        cancel,
+        ..Default::default()
+    };
+    let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, asked.force, false)).await.map_err(Refusal)?;
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Skipped { note, .. } => Ok(Json(json!({
+        EnhanceOutcome::Skipped { note } => Ok(Json(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": note,

@@ -80,7 +80,8 @@ impl Runs {
         };
         let signer = actor_id(actor);
         if let Some(scope) = crate::sealed_vault::current_scope() {
-            if vault.is_scope_accessible(&scope, &signer) {
+            if let Some(used) = vault.enter(&scope, &signer) {
+                crate::sealed_vault::hold(used);
                 return Ok(Some(scope));
             }
             let mut err = Error::conflict(
@@ -96,7 +97,10 @@ impl Runs {
         let private = crate::private_io::current();
         let stored = crate::journal::stored_id(private.as_ref(), request_id);
         if let Some(scope) = vault.scope_for_run(&stored, &signer, actor.owner) {
-            return Ok(Some(scope));
+            if let Some(used) = vault.enter(&scope, &signer) {
+                crate::sealed_vault::hold(used);
+                return Ok(Some(scope));
+            }
         }
         if vault.has_inaccessible_scope(&signer) {
             return Err(Error::conflict(
@@ -246,7 +250,7 @@ impl Runs {
             }
             let Some(submission) = record.submission.as_ref().filter(|s| !s.preparation_id.is_empty()) else { continue };
             // A closed project's runs run nothing now.
-            let Ok(scope) = engine.private_storage(&record.id) else { continue };
+            let Ok(scope) = crate::execution::Engine::project_of(&record) else { continue };
             let preparation = crate::private_io::within(scope, || engine.preparation(&submission.actor, &submission.preparation_id))
                 .map_err(problem)?;
             let Some(plan) = preparation.map(|p| crate::gpu_service::Plan::of(&p)).transpose().map_err(problem)? else { continue };
@@ -256,7 +260,7 @@ impl Runs {
             });
             if reads {
                 let root = if record.invocation.root.is_empty() { &record.id } else { &record.invocation.root };
-                runs.push(engine.caller_id(root));
+                runs.push(engine.run_name(root).sent_as().to_owned());
             }
         }
         runs.sort();
@@ -350,7 +354,7 @@ impl Runs {
             let existing = self
                 .service
                 .engine
-                .read_journal(|j| j.get_artifact_lease(lease_id))
+                .artifact_lease(lease_id)
                 .map_err(problem)?;
             let Some(existing) = existing else {
                 return Err(Error::not_found(
@@ -500,14 +504,12 @@ impl Runs {
             )),
         }
     }
-    /// The run's journaled log: its published products, its memoized calls' results and its
+    /// The run's journaled log after `after`: its published products, its memoized calls' results and its
     /// settled calls, as events with their journaled sequences.
-    fn product_events(&self, record: &Execution) -> Result<Vec<stored::LogEvent>, Error> {
+    fn product_events(&self, record: &Execution, after: u64) -> Result<Vec<stored::LogEvent>, Error> {
         let attempt = record.attempt.max(1) as u64;
-        let engine = &self.service.engine;
-        let mut events = engine
-            .products(&record.id)
-            .map_err(problem)?
+        let [products, calls, logs] = self.service.engine.history(&record.id, after).map_err(problem)?;
+        let mut events = products
             .iter()
             .map(|stored| {
                 let product = crate::products::decode(stored).map_err(problem)?;
@@ -522,9 +524,8 @@ impl Runs {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let calls = engine.calls(&record.id).map_err(problem)?.into_iter().map(|c| ("call", c));
-        let logs = engine.logs(&record.id).map_err(problem)?.into_iter().map(|l| ("log", l));
-        for (kind, stored) in calls.chain(logs) {
+        let calls = calls.into_iter().map(|c| ("call", c));
+        for (kind, stored) in calls.chain(logs.into_iter().map(|l| ("log", l))) {
             events.push(stored::LogEvent {
                 sequence: stored.sequence,
                 attempt_ordinal: attempt,
@@ -665,7 +666,7 @@ impl Runs {
         }
         // The log's published products keep their sequences; the result publishes only what
         // the log does not already show, after them.
-        let mut events = self.product_events(record)?;
+        let mut events = self.product_events(record, 0)?;
         let shown: Vec<_> = events.iter().filter_map(|e| e.product.clone()).collect();
         let mut manifest_products = products.clone();
         let mut latest_shown: BTreeMap<(String, i32, u32), stored::RunProduct> = BTreeMap::new();
@@ -781,10 +782,8 @@ impl Runs {
             body["error_code"] = json!(error_code);
         }
         // Observation only: the failed attempt's bundle, written before the run settled.
-        if let Some((_, bundle)) = self.service.engine.triage(&record.id).map_err(problem)? {
-            if let Some(detail) = crate::triage::detail(&bundle) {
-                body["failure_detail"] = json!(detail);
-            }
+        if let Some(detail) = self.service.engine.failure_detail(&record.id).map_err(problem)? {
+            body["failure_detail"] = json!(detail);
         }
         if !output_entries.is_empty() {
             body["output_manifest"] = json!({"outputs":output_entries});
@@ -909,7 +908,7 @@ impl Runs {
         let events = if terminal {
             self.terminal(record)?.events
         } else {
-            self.product_events(record)?
+            self.product_events(record, 0)?
         };
         let (op, position) = match index {
             Some(index) => (
@@ -1003,7 +1002,7 @@ impl Runs {
         let held = self
             .service
             .engine
-            .read_journal(|j| j.object(&crate::private_io::resource_key(&actor_id(actor)), sha256))
+            .object(&crate::private_io::resource_key(&actor_id(actor)), sha256)
             .map_err(problem)?;
         let Some(length) = held else {
             return Err(Error::not_found("object_not_found", "this signer wrote no such object"));
@@ -1025,7 +1024,7 @@ impl Runs {
         let held = self
             .service
             .engine
-            .read_journal(|j| j.object(&crate::private_io::resource_key(actor), sha256_hex))
+            .object(&crate::private_io::resource_key(actor), sha256_hex)
             .map_err(problem)?;
         let Some(length) = held else {
             return Err(Error::not_found(
@@ -1094,7 +1093,6 @@ impl Runs {
                 Err(error) => {
                     tracing::warn!(
                         installation = %installed.alias,
-                        package = %installed.package,
                         %error,
                         "skipping environment with undecodable cached interface"
                     );
@@ -1248,11 +1246,14 @@ impl Runs {
         }
         // Read before the record: what moves meanwhile is read at the next look.
         let mut seen = engine.cursor();
+        // Lines asked for by now are of this page too (`log_after`).
+        engine.flush_journal();
         let mut record = self.record(actor, id)?;
         let quiet = !record.state.terminal() && record.revision <= log.after && !engine.texts_untold(&record.id, &log.heard);
         if quiet && !waited && !self.service.stopping() {
             engine.wait_told(seen, Some(LOOK_AGAIN));
             seen = engine.cursor();
+            engine.flush_journal();
             record = self.record(actor, id)?;
         }
         let (own, terminal) = (record.id.clone(), record.state.terminal());
@@ -1287,9 +1288,12 @@ impl Runs {
             })
         };
         // Published products keep their journaled sequences; see `products.rs`.
-        let mut events = self.product_events(&record)?;
+        let mut events = self.product_events(&record, after)?;
+        let head_sequence = events.last().map_or(0, |event| event.sequence).max(record.revision);
+        // What was written since `record` was read is the next page's: some of it may be missing here, and a follower who went on
+        // after the rest would never get it (cl-1614).
+        events.retain(|event| event.sequence > after && event.sequence <= record.revision);
         let published = events.last().map_or(0, |event| event.sequence);
-        events.retain(|event| event.sequence > after);
         let running = record.state == State::Running && record.running_revision > 0;
         if running && record.running_revision > after {
             let mut started = event(
@@ -1340,7 +1344,7 @@ impl Runs {
         Ok(stored::LogPage {
             next_after: events.last().map(|e| e.sequence).unwrap_or(after),
             events,
-            head_sequence: record.revision,
+            head_sequence,
             compacted_through: record.revision.saturating_sub(1),
         })
     }
@@ -1407,7 +1411,7 @@ fn problem(error: io::Error) -> Error {
         }));
         return err;
     }
-    if crate::project_objects::held_open(&error) {
+    if crate::project_objects::held_open(&error) || crate::private_io::silent(&error) {
         return crate::objects::Refused::from(error).into();
     }
     match error.kind() {
@@ -1821,6 +1825,8 @@ impl Runs {
             let Some(mut event) = log.event(event) else { continue };
             if let v1::Event::Outcome(outcome) = &mut event.event {
                 let record = self.record(actor, id)?;
+                // All that is stored, whatever this follower was sent.
+                outcome.outputs = self.child_outcome(&record.id)?.outputs;
                 let measured = self.service.engine.measurements(&record.id).map_err(problem)?;
                 outcome.gpu_width = (record.width > 0).then_some(record.width).or_else(|| {
                     let v: Value = serde_json::from_slice(measured.as_deref()?).ok()?;
@@ -1998,6 +2004,91 @@ pub(super) mod lease_tests {
             .unwrap();
         assert!(runs.service.engine.with_journal(|j| j.claim(&exec.id, width)).unwrap());
         exec
+    }
+
+    fn image(output: &str) -> Vec<u8> {
+        crate::products::encode(&stored::RunProduct {
+            output: output.into(),
+            op: stored::RunProductOp::Set as i32,
+            content: Some(stored::Ref { digest: vec![7; 32], length: 3 }),
+            media_type: "image/png".into(),
+            ..Default::default()
+        })
+    }
+
+    /// The machine loses its power, and with it the end of a run's history, which its follower has read. The follower still gets all that
+    /// comes after, the run's end too: its number is past every one the follower may have read (`REOPENED`).
+    #[tokio::test]
+    async fn a_follower_goes_on_where_its_place_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let actor = VerifiedActor { public_key: [0x44u8; 32], owner: true, owns_machine: true };
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let engine = runs.service.engine.clone();
+        let journal = engine.root.join("executions.sqlite3");
+        let run = accept_claimed(&runs, &actor_id(actor), "req-place", 1, "", 0).id;
+        let write = |output: &str| engine.append_product(&run, |_| Ok(Some(image(output)))).unwrap();
+        engine.with_journal(|journal| journal.register_process(&run, platform::process::Birth::own()?)).unwrap();
+        engine.with_journal(|journal| journal.running(&run, None)).unwrap();
+        let kept = write("kept");
+        let on_disk = dir.path().join("on-disk.sqlite3");
+        rusqlite::Connection::open(&journal).unwrap().execute("VACUUM INTO ?1", [on_disk.to_str().unwrap()]).unwrap();
+        write("lost");
+        let lost = write("lost too");
+        drop((engine, runs, pool));
+        for file in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{file}", journal.display()));
+        }
+        std::fs::rename(on_disk, &journal).unwrap();
+
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        runs.service.engine.reconcile().unwrap();
+        for (place, unread) in [(0, vec!["kept"]), (kept, vec![]), (lost, vec![])] {
+            let mut events = crate::api::machine_runs::follow(runs.clone(), actor, "req-place".into(), place, None).await.unwrap();
+            let (mut outputs, mut end) = (vec![], None);
+            while let Some(event) = events.recv().await {
+                match event.unwrap().event {
+                    v1::Event::Product(product) => outputs.push(product.output),
+                    v1::Event::Outcome(outcome) => end = Some(outcome.outputs.into_iter().map(|output| output.output).collect::<Vec<_>>()),
+                    _ => {}
+                }
+            }
+            assert_eq!((outputs, end), (unread.into_iter().map(str::to_owned).collect(), Some(vec!["kept".to_owned()])), "after {place}");
+        }
+    }
+
+    /// A run starts, makes an output and says a line while a page of its history is being read, between its outputs and its lines.
+    #[test]
+    fn what_a_run_writes_while_its_history_is_read_reaches_its_follower() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let engine = &runs.service.engine;
+        let actor = VerifiedActor { public_key: [0x33u8; 32], owner: true, owns_machine: true };
+        let run = accept_claimed(&runs, &actor_id(actor), "req-image", 1, "", 0).id;
+        engine.with_journal(|journal| journal.register_process(&run, platform::process::Birth::own()?)).unwrap();
+        let written = run.clone();
+        engine.as_it_reads("run_logs", move |journal| {
+            journal.running(&written, None)?;
+            journal.append_product(&written, None, &image("image"))?;
+            journal.append_log(&written, None, 0, br#"{"level":"info","text":"returned"}"#).map(drop)
+        });
+
+        let (mut log, mut told) = (Log::default(), vec![]);
+        while !told.iter().any(|event| matches!(event, v1::Event::Log(line) if line.text == "returned")) {
+            told.extend(runs.read(actor, "req-image", &mut log).unwrap().into_iter().map(|event| event.event));
+        }
+        let place = |what: &dyn Fn(&v1::Event) -> bool| told.iter().position(what);
+        let running = place(&|event| matches!(event, v1::Event::State(state) if state.state == "running"));
+        let output = place(&|event| matches!(event, v1::Event::Product(product) if product.output == "image"));
+        assert!(running.is_some() && running < output, "{told:?}");
+        // How it ended names every output, also to a follower who never got it.
+        let mut without = Log { after: log.after, ..Default::default() };
+        engine.finish(&run, empty_completed()).unwrap();
+        for log in [&mut log, &mut without] {
+            let ended = runs.read(actor, "req-image", log).unwrap();
+            assert!(matches!(&ended.last().unwrap().event, v1::Event::Outcome(outcome) if outcome.outputs.len() == 1), "{ended:?}");
+        }
+        pool.stop().unwrap();
     }
 
     #[test]

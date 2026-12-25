@@ -378,12 +378,14 @@ pub(crate) struct InstallInput {
 
 type IndexStamp = Option<(Option<SystemTime>, u64)>;
 
+#[derive(Debug)]
 struct CachedManifests {
     stamp: IndexStamp,
     entries: Arc<BTreeMap<String, (String, Arc<Interface>)>>,
 }
 
 /// Atomic content-addressed store for locally installed `.wasm` packages under `~/.cozy/packages/`.
+#[derive(Debug)]
 pub(crate) struct PackagesStore {
     root: PathBuf,
     write_lock: Mutex<()>,

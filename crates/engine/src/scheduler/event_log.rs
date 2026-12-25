@@ -677,7 +677,7 @@ mod tests {
         // GPU 0 finishes -> H3 yields to expand [1] -> [0, 1].
         let fin = log.apply_and_record(&mut core, Tick(10), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() }).unwrap();
         assert!(fin.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id: JobId(2), .. })));
-        let p1 = log.apply_and_record(&mut core, Tick(11), Event::JobPaused { job_id: JobId(2), checkpoint_path: Some(std::path::PathBuf::from("/spool/h3-2.bin")), next_step: 2, total_steps: 20 }).unwrap();
+        let p1 = log.apply_and_record(&mut core, Tick(11), Event::JobPaused { job_id: JobId(2), state_bytes: 20 << 20, next_step: 2, total_steps: 20 }).unwrap();
         let (cid, cgen) = p1.iter().find_map(|c| match c { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => Some((*comm_id, *comm_generation)), _ => None }).expect("mint");
         log.apply_and_record(&mut core, Tick(12), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], unique_id_b64: "U".into(), worker_incarnation: 1 }).unwrap();
         for i in 0..2 {
@@ -689,9 +689,9 @@ mod tests {
         inter.priority = Priority::Interactive;
         let shrink = log.apply_and_record(&mut core, Tick(20), Event::SubmitJob(inter)).unwrap();
         assert!(shrink.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id: JobId(2), .. })));
-        let p2 = log.apply_and_record(&mut core, Tick(22), Event::JobPaused { job_id: JobId(2), checkpoint_path: Some(std::path::PathBuf::from("/spool/h3-4.bin")), next_step: 4, total_steps: 20 }).unwrap();
+        let p2 = log.apply_and_record(&mut core, Tick(22), Event::JobPaused { job_id: JobId(2), state_bytes: 20 << 20, next_step: 4, total_steps: 20 }).unwrap();
         assert!(p2.iter().any(|c| matches!(c, Command::DispatchGangRank { job_id: JobId(3), .. })));
-        assert!(p2.iter().any(|c| matches!(c, Command::DispatchGangRank { job_id: JobId(2), world_size: 1, resume_checkpoint: Some(_), .. })));
+        assert!(p2.iter().any(|c| matches!(c, Command::DispatchGangRank { job_id: JobId(2), world_size: 1, resume_checkpoint: true, .. })));
         let report = log.replay(None).unwrap();
         assert_eq!((report.boot_id, report.hash_matches, report.final_state_hash, report.mismatches.len()), (1, true, core.state_hash(), 0));
     }

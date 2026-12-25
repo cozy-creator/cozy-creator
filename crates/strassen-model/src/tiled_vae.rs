@@ -1534,7 +1534,6 @@ mod tests {
         fn state_handle(&self, sid: u64, ver: u64) -> AuthorResult<u64> { self.inner.state_handle(sid, ver) }
         fn commit_state(&mut self, sid: u64, ver: u64, next: u64) -> AuthorResult<u64> { self.inner.commit_state(sid, ver, next) }
         fn abort_state(&mut self, sid: u64, hs: &[u64]) { self.inner.abort_state(sid, hs); }
-        fn pause_checkpoint_path(&self) -> Option<PathBuf> { self.inner.pause_checkpoint_path() }
         fn work_dir(&self) -> Option<PathBuf> { self.inner.work_dir() }
         fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot {
             match phase {

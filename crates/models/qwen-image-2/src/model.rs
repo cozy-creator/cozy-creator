@@ -9,13 +9,18 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
 use strassen::author::{WeightMeta, WeightResolver, derive_manifest_from_graphs};
+#[cfg(test)]
 use strassen::exec::WeightEncoding;
-use strassen::prelude::*;
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
+use strassen::prelude::*;
 use strassen_model::PDD_SLOT;
 
-use crate::{PrefixScatterRun, PrefixSegment, QwenImage2Config, is_quantizable_block_linear};
+#[cfg(test)]
+use crate::is_quantizable_block_linear;
+use crate::{PrefixScatterRun, PrefixSegment, QwenImage2Config};
 
 #[derive(Clone, Copy)]
 struct BlockMods<'g> {
@@ -320,8 +325,10 @@ pub fn forward_step<'g>(
     }
 }
 
+#[cfg(test)]
 struct Qwen2ManifestProbe;
 
+#[cfg(test)]
 impl WeightResolver for Qwen2ManifestProbe {
     fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
         Ok(WeightMeta::new(2, WeightEncoding::Bf16))
@@ -334,6 +341,7 @@ impl WeightResolver for Qwen2ManifestProbe {
 
 /// Derive the canonical 297-tensor [`WeightManifest`] directly from recording [`forward_prefix`]
 /// and [`forward_step`] via [`derive_manifest_from_graphs`].
+#[cfg(test)]
 pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightManifest> {
     let (heads, hd, in_c, ctx_c, t_c) = (
         cfg.num_attention_heads as usize,

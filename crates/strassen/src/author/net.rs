@@ -37,6 +37,20 @@ use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(test)]
 mod f32_tests;
 
+/// What a paused call goes on from: its prompt's encodings, latents and source pictures (`Request::finish_paused`). Errors get
+/// logged, so its `Debug` says only how large it is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PausedState(std::sync::Arc<[u8]>);
+impl PausedState {
+    pub fn bytes(&self) -> &[u8] { &self.0 }
+}
+impl From<&[u8]> for PausedState {
+    fn from(bytes: &[u8]) -> Self { Self(bytes.into()) }
+}
+impl fmt::Debug for PausedState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "PausedState({} bytes)", self.0.len()) }
+}
+
 /// Typed authoring, recording, validation, planning, and execution error surface for thin models.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthorError {
@@ -86,7 +100,8 @@ pub enum AuthorError {
     Cancelled,
     #[error("request paused at step {next_step}/{total_steps}")]
     Paused {
-        checkpoint_path: Option<std::path::PathBuf>,
+        /// None on a follower.
+        state: Option<PausedState>,
         next_step: usize,
         total_steps: usize,
     },
@@ -1025,18 +1040,11 @@ impl<'p> Net<'p> {
         let meta = self.sink.resolve_weight(&self.slot, &full).ok()?;
         let shape = meta.shape?;
         let dtype = match meta.encoding {
-            WeightEncoding::Bf16
-            | WeightEncoding::NvFp4
-            | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ5_0
-            | WeightEncoding::GgmlQ5_1
-            | WeightEncoding::GgmlQ4K
-            | WeightEncoding::GgmlQ5K
-            | WeightEncoding::GgmlQ6K => DType::Bf16,
             WeightEncoding::F16 => DType::Fp16,
             WeightEncoding::F32 => DType::F32,
             WeightEncoding::Int8 => DType::I8,
             WeightEncoding::Fp8 => DType::Fp8E4m3,
+            _ => DType::Bf16,
         };
         Some(TensorDesc::contiguous(shape, dtype))
     }
@@ -1508,6 +1516,7 @@ impl<'p> Net<'p> {
                 eps: CanonicalF32::new(eps),
                 weight: None,
                 zero_centered: false,
+                streams: 1,
             },
             vec![x.id],
             vec![(format!("{op_name}.out"), x_desc)],
@@ -1550,9 +1559,10 @@ impl<'p> Net<'p> {
         self.rms_norm_with_weight_ext(name, &format!("{name}.weight"), &[dim], x, eps, true)
     }
 
-    /// Weighted RMSNorm resolving an explicit `weight_key` and checkpoint `weight_shape`
-    /// whose element count equals the normalized trailing dimension `dim` (e.g., Qwen-Image
-    /// VAE's `"{name}.gamma"` stored as `[C, 1, 1, 1]` or `[C, 1, 1]`).
+    /// Weighted RMSNorm resolving an explicit `weight_key` and checkpoint `weight_shape`, whose
+    /// elements cover `x`'s last axis (e.g., Qwen-Image VAE's `"{name}.gamma"` stored as
+    /// `[C, 1, 1, 1]` or `[C, 1, 1]`) or its last few: for `x: [tokens, streams, dim]` a weight of
+    /// `streams * dim` has a part for each stream. Rows are normalized one by one either way.
     pub fn rms_norm_with_weight(
         &self,
         name: &str,
@@ -1560,8 +1570,9 @@ impl<'p> Net<'p> {
         weight_shape: &[usize],
         x: Value<'p>,
         eps: f32,
+        zero_centered: bool,
     ) -> AuthorResult<Value<'p>> {
-        self.rms_norm_with_weight_ext(name, weight_key, weight_shape, x, eps, false)
+        self.rms_norm_with_weight_ext(name, weight_key, weight_shape, x, eps, zero_centered)
     }
 
     fn rms_norm_with_weight_ext(
@@ -1583,11 +1594,16 @@ impl<'p> Net<'p> {
                 detail: "rms_norm_with_weight requires rank >= 1 input".to_owned(),
             })?;
         let w_numel = checked_shape_numel(weight_shape, &op_name)?;
-        if w_numel != dim {
+        let mut covers = x_desc.shape.iter().rev().scan(1, |n: &mut usize, d| {
+            *n = n.saturating_mul(*d);
+            Some(*n)
+        });
+        if dim == 0 || !covers.any(|n| n == w_numel) {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
                 detail: format!(
-                    "rms_norm_with_weight '{weight_key}' shape {weight_shape:?} ({w_numel} elems) != normalized dim {dim}"
+                    "rms_norm_with_weight '{weight_key}' shape {weight_shape:?} ({w_numel} elems) covers none of the last axes of {:?}",
+                    x_desc.shape
                 ),
             });
         }
@@ -1601,6 +1617,7 @@ impl<'p> Net<'p> {
                 eps: CanonicalF32::new(eps),
                 weight: Some(weight),
                 zero_centered,
+                streams: w_numel / dim,
             },
             vec![x.id],
             vec![(format!("{op_name}.out"), x_desc)],
@@ -4830,16 +4847,7 @@ impl<'p> Net<'p> {
         let out_dtype = match meta.encoding {
             WeightEncoding::F32 => DType::F32,
             WeightEncoding::F16 => DType::Fp16,
-            WeightEncoding::Bf16
-            | WeightEncoding::Int8
-            | WeightEncoding::Fp8
-            | WeightEncoding::NvFp4
-            | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ5_0
-            | WeightEncoding::GgmlQ5_1
-            | WeightEncoding::GgmlQ4K
-            | WeightEncoding::GgmlQ5K
-            | WeightEncoding::GgmlQ6K => DType::Bf16,
+            _ => DType::Bf16,
         };
         let mut out_shape = ids_desc.shape.clone();
         out_shape.push(embed_dim);

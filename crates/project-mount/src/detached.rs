@@ -45,53 +45,6 @@ const CONTROLLER_RESTART_MIN_GRACE: Duration = Duration::from_secs(30);
 const BUSY_RETRY_WINDOW: Duration = Duration::from_secs(5);
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// True when any live process other than this supervisor currently holds an open file descriptor
-/// or working directory inside `view` (Linux `/proc`). Used to honour work in progress across a
-/// slow Calcifer restart instead of unmounting under a running job (cl-1377).
-#[cfg(target_os = "linux")]
-fn mount_in_use(view: &Path) -> bool {
-    let Ok(canonical_view) = fs::canonicalize(view) else {
-        return false;
-    };
-    let own_pid = std::process::id();
-    let Ok(proc_entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    for entry in proc_entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == own_pid {
-            continue;
-        }
-        let proc_dir = entry.path();
-        if fs::read_link(proc_dir.join("cwd"))
-            .is_ok_and(|target| target.starts_with(&canonical_view))
-        {
-            return true;
-        }
-        if let Ok(fds) = fs::read_dir(proc_dir.join("fd")) {
-            for fd in fds.flatten() {
-                if fs::read_link(fd.path())
-                    .is_ok_and(|target| target.starts_with(&canonical_view))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
-fn mount_in_use(_view: &Path) -> bool {
-    false
-}
-
 pub(crate) const HELD_NOTHING: u8 = 0;
 pub(crate) const HELD_WAITING: u8 = 1;
 pub(crate) const HELD_WORKING: u8 = 2;
@@ -415,6 +368,17 @@ fn rpc_call(
     command: &str,
     read_timeout: Duration,
 ) -> Result<String> {
+    rpc_call_while(socket_path, ctl_token, command, read_timeout, || false)
+}
+
+/// [`rpc_call`], its reply waited for past `read_timeout` while `going`.
+fn rpc_call_while(
+    socket_path: &Path,
+    ctl_token: &str,
+    command: &str,
+    read_timeout: Duration,
+    going: impl Fn() -> bool,
+) -> Result<String> {
     let mut stream = platform::ipc::connect(socket_path)?;
     stream
         .set_read_timeout(Some(read_timeout))
@@ -427,7 +391,17 @@ fn rpc_call(
         .write_all(wire.as_bytes())
         .and_then(|()| stream.flush())
         .map_err(io_error("send supervisor control request"))?;
-    let reply = read_bounded_line(&mut stream)
+    let reply = loop {
+        match read_bounded_line(&mut stream) {
+            Err(why)
+                if matches!(
+                    why.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && going() => {}
+            reply => break reply,
+        }
+    };
+    let reply = reply
         .map_err(io_error("read supervisor control response"))?
         .ok_or(Error::Invalid(
             "the mount supervisor closed its control connection without replying",
@@ -498,8 +472,19 @@ impl DetachedControl {
         }
     }
 
-    pub(crate) fn lock(&self, view: &Path, timeout: Duration) -> Result<()> {
-        let reply = rpc_call(&self.socket_path, &self.ctl_token, "LOCK", timeout)?;
+    pub(crate) fn lock(
+        &self,
+        view: &Path,
+        timeout: Duration,
+        going: impl Fn() -> bool,
+    ) -> Result<()> {
+        let reply = rpc_call_while(
+            &self.socket_path,
+            &self.ctl_token,
+            "LOCK",
+            timeout,
+            going,
+        )?;
         if reply == "OK" {
             return Ok(());
         }
@@ -1031,7 +1016,7 @@ pub(crate) fn run_detached_loop(
                 // files in the mount (or clean unmount reports Busy) so a slow Calcifer restart
                 // never unmounts under a running job (cl-1377).
                 if work_held_on_controller_exit
-                    && backend.view().is_some_and(mount_in_use)
+                    && backend.view().is_some_and(|view| sys::in_use(view, 0))
                 {
                     let next = SystemTime::now() + WORK_IN_USE_RECHECK;
                     grace_until = Some(next);
@@ -1209,6 +1194,13 @@ pub(crate) fn run_detached_loop(
     }
 }
 
+/// How long securefs may take to go by itself once its view is away.
+const LEAVES: Duration = if cfg!(target_os = "linux") {
+    Duration::from_secs(1)
+} else {
+    CONTROL_ACK
+};
+
 struct SecurefsBackend {
     child: OwnedChild,
     provider: Provider,
@@ -1225,12 +1217,16 @@ impl DetachedBackend for SecurefsBackend {
     }
 
     fn try_unmount(&mut self) -> Result<()> {
-        if self.is_mounted()? {
-            self.provider.unmount(&self.view)?;
+        if self.is_mounted()?
+            && sys::unmount_live(&self.provider, &self.view, Some(&mut self.child.child))?
+        {
+            // The unmount that didn't come takes the dead view off the mount table when it does.
+            return Ok(());
         }
-        // After clean unmount, securefs should exit promptly on its own; wait briefly before killing.
+        // Nothing was open in it any more, so all that was written is in the encrypted files. On Linux the kernel tells securefs
+        // to go only once it's done with the disks.
         let began = Instant::now();
-        while began.elapsed() < CONTROL_ACK {
+        while began.elapsed() < LEAVES {
             if self
                 .child
                 .child
@@ -1628,13 +1624,13 @@ mod tests {
         assert_eq!(st3.held, HELD_NOTHING);
 
         // LOCK while busy returns Error::Busy without tearing down.
-        let err = ctl.lock(&view, Duration::from_secs(2)).unwrap_err();
+        let err = ctl.lock(&view, Duration::from_secs(2), || false).unwrap_err();
         assert!(matches!(err, Error::Busy(_)));
         assert!(mounted.load(Ordering::Acquire));
 
         // LOCK once free succeeds, removes socket & record, and exits loop cleanly.
         busy.store(false, Ordering::Release);
-        ctl.lock(&view, Duration::from_secs(2)).unwrap();
+        ctl.lock(&view, Duration::from_secs(2), || false).unwrap();
         handle.join().unwrap();
         assert!(unmounted.load(Ordering::Acquire));
         assert!(!forced.load(Ordering::Acquire));
@@ -1931,7 +1927,7 @@ mod tests {
         ctl.touch(Some(now_ms() + 60_000), None, HELD_WORKING).unwrap();
 
         // Explicit LOCK cleans up the test thread.
-        ctl.lock(&view, Duration::from_secs(2)).unwrap();
+        ctl.lock(&view, Duration::from_secs(2), || false).unwrap();
         handle.join().unwrap();
 
         #[cfg(unix)]

@@ -756,18 +756,20 @@ pub fn unprotect_carried(
     let count = context.picture_rows(patch_size);
     let conditions = plan.num_condition_video_rows;
     let moved_suf = if held > 0 && held <= conditions {
-        plan.unprotect_video_run(conditions - held, held)?
+        let moved = plan.unprotect_video_run(conditions - held, held)?;
+        plan.carried_video_rows += moved;
+        moved
     } else {
         0
     };
     let moved_ctx = if count > 0 && count + held <= conditions {
-        plan.unprotect_video_run(conditions - held - count, count)?
+        let moved = plan.unprotect_video_run(conditions - held - count, count)?;
+        plan.carried_video_rows += moved;
+        moved
     } else {
         0
     };
-    let total_moved = moved_suf + moved_ctx;
-    plan.carried_video_rows += total_moved;
-    Ok(total_moved)
+    Ok(moved_suf + moved_ctx)
 }
 
 /// Streaming frame-chunk delivery slicer matching `continuation.py::DeliveredFrames`.

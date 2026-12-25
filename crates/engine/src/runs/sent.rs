@@ -31,6 +31,7 @@ pub(crate) fn choices(sent: Vec<v1::ModelChoice>) -> Result<Vec<stored::ModelCho
                 source: choice.source,
                 profiles: choice.profiles,
                 trained_on: choice.trained_on,
+                archs: choice.archs,
                 components: choice.components,
                 adapters: choice
                     .adapters
@@ -240,7 +241,6 @@ fn spec_of(mut spec: v1::RunSpec, by_owner: bool) -> Result<(crate::runs::Spec, 
         models,
         attention_kernel: spec.attention_kernel,
         attention_capture: spec.attention_capture,
-        verify_plan: spec.verify_plan,
         project_scope: spec.project_scope,
         gpus: spec.gpus,
         lane: spec.lane,
@@ -326,11 +326,12 @@ pub(crate) fn resume(runs: &Arc<crate::runs::Runs>) -> std::io::Result<()> {
 }
 
 /// Opens `project` here for `actor`, and its interrupted runs go on. Refused as `file_held` while another program writes to its
-/// records and it has such runs (`private_io::admit`).
+/// records and it has such runs (`private_io::admit`), and while many requests already wait for its folder.
 pub(crate) fn open_private(runs: &Arc<Runs>, project: &v1::LocalPrivateStorage, token: &str, actor: &str) -> Result<(), Error> {
     let engine = &runs.service.engine;
-    let fresh = crate::private_io::admit(engine, project, token, actor)
-        .map_err(|error| match crate::project_objects::held_open(&error) {
+    let opened = crate::private_io::asking(crate::private_io::Asked::Opening, &project.view_root, || crate::private_io::admit(engine, project, token, actor));
+    let fresh = opened
+        .map_err(|error| match crate::project_objects::held_open(&error) || crate::private_io::silent(&error) {
             true => crate::objects::Refused::from(error).into(),
             false => Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"),
         })?;
@@ -353,32 +354,38 @@ fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
     resume_scope(runs, Some(project))
 }
 
-fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> {
+/// Goes on past a run it can't take up, which stays for the next time.
+pub(crate) fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> {
+    let mut failed = None;
     for (run, actor, kept) in runs.service.engine.interrupted_for(project)? {
-        let spec = serde_json::from_slice::<Kept>(&kept)
-            .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {}", executor_api::misread(&e))));
-        if spec.as_ref().is_ok_and(|kept| kept.access) {
-            runs.service.engine.park(&run)?;
-            tracing::info!(run = %runs.service.engine.caller_id(&run), number = %run, "kept across the restart, needs_access: its sender sends its access again");
-            continue;
+        if let Err(error) = resume_one(runs, &run, &actor, &kept) {
+            runs.service.engine.end_observation(&run);
+            crate::journal::missed(&mut failed, &run, &error);
         }
-        let private = runs.service.engine.private_storage(&run)?;
-        let spec = spec
-            .and_then(|kept| crate::private_io::within(private, || spec_of(kept.spec, kept.by_owner)))
-            .and_then(|(spec, hub)| reach(&actor, spec, hub));
-        let failure = match spec {
-            Ok(spec) => {
-                runs.prepare_later(&actor, &run, spec)?;
-                continue;
-            }
-            Err(error) => {
-                let error = error.into_inner();
-                crate::journal::Failure::machine(&error.code, error.message)
-            }
-        };
-        runs.service.engine.end_preparation(&run, crate::journal::Outcome::Failed(failure))?;
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
+}
+
+fn resume_one(runs: &Arc<Runs>, run: &str, actor: &str, kept: &[u8]) -> std::io::Result<()> {
+    let engine = &runs.service.engine;
+    let spec = serde_json::from_slice::<Kept>(kept)
+        .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {}", executor_api::misread(&e))));
+    if spec.as_ref().is_ok_and(|kept| kept.access) {
+        engine.park(run)?;
+        tracing::info!(run = %run, "kept across the restart, needs_access: its sender sends its access again");
+        return Ok(());
+    }
+    let private = engine.private_storage(run)?;
+    let spec = spec
+        .and_then(|kept| crate::private_io::within(private, || spec_of(kept.spec, kept.by_owner)))
+        .and_then(|(spec, hub)| reach(actor, spec, hub));
+    match spec {
+        Ok(spec) => runs.prepare_later(actor, run, spec),
+        Err(error) => {
+            let error = error.into_inner();
+            engine.end_preparation(run, crate::journal::Outcome::Failed(crate::journal::Failure::machine(&error.code, error.message))).map(drop)
+        }
+    }
 }
 
 /// Whether a run sent is new, and its state; or why it was refused.
@@ -429,20 +436,19 @@ impl Runs {
         let private = self.service.engine.private_storage(&run);
         let (mut spec, private) = match (spec, private) {
             (Ok(spec), Ok(private)) => (spec, private),
-            (Err(error), _) => return tracing::warn!(run = %run, "its item isn't planned again: {}", error.message),
-            (_, Err(error)) => return tracing::warn!(run = %run, "its item isn't planned again: {error}"),
+            (Err(error), _) => return crate::private_io::warning(&self.service.engine, &run, format_args!("its item isn't planned again: {}", error.message)),
+            (_, Err(error)) => return crate::private_io::failed(&self.service.engine, &run, "its item isn't planned again", &error),
         };
         spec.local_private.clone_from(&private);
         let this = self.clone();
         let capability = spec.hub.as_ref().and_then(|hub| hub.capability.clone());
-        let vault_scope = crate::sealed_vault::current_scope()
-            .or_else(|| self.service.engine.vault_scope_for_run(&run));
+        let vault_scope = crate::sealed_vault::current_scope();
         let started = std::thread::Builder::new().name(format!("replan-{run}")).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || {
             // Its capability is renewed while it plans, as an accepted run's is: its reads wait on that renewal (cl-1189).
             let _serving = capability.map(|capability| capability.serves(&run, &this.service.engine));
             let stoppable = this.service.engine.stoppable(&run);
             if let Err(refused) = this.prepare(&signer, &run, spec, &stoppable) {
-                tracing::warn!(run = %run, "its item wasn't planned again: {}", refused.message);
+                crate::private_io::warning(&this.service.engine, &run, format_args!("its item wasn't planned again: {}", refused.message));
             }
         })));
         if let Err(error) = started {
@@ -472,23 +478,22 @@ impl Runs {
             });
             match spec {
                 Ok(spec) => {
-                    if let (Some(key), Some(asked)) = (&predicted, asked) {
-                        if !crate::ahead::adopts(key, &request.id, &spec.digest) {
-                            crate::ahead::differs(key, &request.id, identity_value(asked));
-                        }
-                    }
+                    let said = predicted.zip(asked).map(|(key, asked)| crate::ahead::adopts(self, actor, &key, &spec.digest, identity_value(asked)));
                     // Renewed from before it prepares: its first reads wait for the token.
                     let capability = spec.hub.as_ref().and_then(|hub| hub.capability.as_ref());
                     serving.extend(capability.map(|capability| capability.serves(&request.id, &self.service.engine)));
-                    sent.push((answers.len(), (request.id.clone(), spec)));
+                    sent.push(((answers.len(), said), (request.id.clone(), spec)));
                     answers.push((request.id, None));
                 }
                 Err(error) => answers.push((request.id, Some(Err(error)))),
             }
         }
-        let (at, sent): (Vec<usize>, Vec<_>) = sent.into_iter().unzip();
+        let (at, sent): (Vec<_>, Vec<_>) = sent.into_iter().unzip();
         let admitted = self.admit(&signer, sent).map_err(crate::objects::Refused::from)?;
-        for (at, admitted) in at.into_iter().zip(admitted) {
+        for ((at, said), admitted) in at.into_iter().zip(admitted) {
+            if let (Some(said), Ok((run, _))) = (said, &admitted) {
+                tracing::info!("run {} {said}", run.id);
+            }
             answers[at].1 = Some(admitted.map(|(_, new)| new).map_err(Error::from));
         }
         drop(serving);
@@ -560,6 +565,67 @@ mod tests {
         assert_eq!(state(&ids[0]), State::Failed);
     }
 
+    /// A project's folder doesn't answer, and a request reads an ended run there. Status answers meanwhile, with the project's unfinished
+    /// run in the line; if that isn't in memory, without it.
+    #[cfg(unix)]
+    #[test]
+    fn status_waits_for_no_projects_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = project(dir.path(), "one");
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
+        let ended = accept(&runs, "ended", "", Some(&one));
+        runs.service.engine.fail_unstarted(&ended, "failed", "it ended").unwrap();
+        let waits = accept(&runs, "waits", "", Some(&one));
+        let held = std::fs::read(one.view_root.join(LOCAL_PRIVATE_MARKER)).unwrap();
+        let store = dir.path().join("store");
+        std::thread::scope(|threads| {
+            let silent = crate::execution::tests::Silent::at(&one.view_root);
+            let reading = threads.spawn(|| runs.service.engine.get(&ended).unwrap().state);
+            let waiting = silent.looked();
+            let status = || {
+                let (tell, told) = std::sync::mpsc::channel();
+                let (runs, store) = (&runs, &store);
+                threads.spawn(move || {
+                    let actor = crate::api::auth::VerifiedActor { public_key: [0x44; 32], owner: true, owns_machine: true };
+                    tell.send(crate::api::machine_status::held_by(runs, store, actor, 0).map(|held| held.queue.len()))
+                });
+                told.recv_timeout(std::time::Duration::from_secs(10)).ok().map(Result::unwrap)
+            };
+            let in_memory = status();
+            crate::private_io::finished(&one.project_id, &format!("execution:{waits}"));
+            let not = status();
+            silent.answers(waiting, &held);
+            assert_eq!(reading.join().unwrap(), State::Failed);
+            assert_eq!((in_memory, not), (Some(1), Some(0)));
+        });
+    }
+
+    /// A project's run ends as Status reads the runs. Status answers all the same (cl-1529).
+    #[cfg(unix)]
+    #[test]
+    fn status_answers_as_a_projects_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = project(dir.path(), "one");
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
+        let ends = accept(&runs, "ends", "", Some(&one));
+        runs.service.engine.as_it_reads("public_terminals", move |journal| {
+            // Another thread's, as an end is.
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    journal.fail_unstarted(&ends, crate::journal::Failure::machine("failed", "it ended"))?;
+                    journal.commit_public_terminal(&ends, crate::stored::encode(&crate::stored::LogPage::default())).map(drop)
+                }).join().unwrap()
+            })
+        });
+        let actor = crate::api::auth::VerifiedActor { public_key: [0x44; 32], owner: true, owns_machine: true };
+        let status = crate::api::machine_status::held_by(&runs, &dir.path().join("store"), actor, 0).map(|held| held.queue.len());
+        assert!(status.is_ok(), "{:?}", status.err().map(|why| (why.code.clone(), why.message.clone())));
+    }
+
     /// Each way a run of a project can end: no other program writes there before the run's outcome is written (cl-1518).
     #[test]
     fn a_runs_outcome_is_written_before_another_program_writes() {
@@ -594,9 +660,21 @@ mod tests {
             assert!(engine.with_journal(|journal| journal.claim(&run.id, 1)).unwrap());
             run.id
         };
-        let ends: [(&str, &dyn Fn() -> String); 9] = [
+        let ends: [(&str, &dyn Fn() -> String); 10] = [
             ("finished", &|| engine.finish(&running("finished"), failed()).unwrap().id),
             ("left by its executor", &|| { let run = running("left"); engine.reconcile().unwrap(); engine.cancel(&run, "actor").unwrap().id }),
+            ("ended once its process has", &|| {
+                let run = running("outlived");
+                let mut process = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+                let birth = platform::process::Birth::of(process.id()).unwrap();
+                engine.with_journal(|journal| journal.register_process(&run, birth.clone())).unwrap();
+                engine.defer_completion(&run, failed(), vec![birth]).unwrap();
+                engine.reconcile().unwrap();
+                assert!(!engine.get(&run).unwrap().state.terminal() && !writes());
+                process.kill().and_then(|()| process.wait()).unwrap();
+                engine.reconcile().unwrap();
+                run
+            }),
             ("not prepared", &|| engine.end_preparation(&accept(&runs, "unprepared", "", Some(&one)), failed()).unwrap().id),
             ("not started", &|| engine.fail_unstarted(&accept(&runs, "unstarted", "", Some(&one)), "gpu_lost", "it's gone").unwrap().id),
             ("stopped before it's sent again", &|| {

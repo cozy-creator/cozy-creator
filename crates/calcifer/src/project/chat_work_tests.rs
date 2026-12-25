@@ -238,11 +238,10 @@ fn a_restart_goes_on_after_the_last_call_done() {
     });
 }
 
-/// Its folder is moved by hand while the calls of an answer are done, no run going: they're done where it was opened, so it's refused in
-/// its new place, as during a render. While a person's yes is waited for nothing is: a copy opens and asks nothing, and moved, it opens and
-/// still asks.
+/// Its folder is moved by hand while the calls of an answer are done, no run going: the next ones are done in its new place, and none twice.
+/// While a person's yes is waited for, a copy opens and asks nothing, and moved, it opens and still asks.
 #[test]
-fn a_project_moved_as_its_chat_works_is_put_back() {
+fn a_project_moved_as_its_chat_works_goes_on_there() {
     deep(async {
         let mut chat = Chat::new().await;
         super::bind_calcifer(chat.root.path()).unwrap();
@@ -255,12 +254,11 @@ fn a_project_moved_as_its_chat_works_is_put_back() {
         ]);
         assert!(chat_work::step(&chat.api, &chat.project, &answer).await.unwrap());
         std::fs::rename(&was, &moved).unwrap();
-        let refused = chat.api.projects.open(&chat.api, &moved).map(drop).unwrap_err();
-        assert_eq!((refused.code.as_str(), refused.next.as_slice()), ("project_busy", ["cozy restart".to_owned()].as_slice()));
-        std::fs::rename(&moved, &was).unwrap();
-        chat.project.working.lock().unwrap().clear();
-        chat_work::go_on(&chat.api, &chat.project);
+        chat.project = chat.api.projects.open(&chat.api, &moved).unwrap();
         chat.till(|chat| chat.went_on(&answer)).await;
+        assert!(chat.project.folder.dir.ends_with("elsewhere") && !was.exists());
+        let made: Vec<_> = chat.history().await.entries.into_iter().filter(|entry| entry.by.via == "chat").flat_map(|entry| entry.names).collect();
+        assert_eq!(made, ["note_2", "note_1"]);
         assert_eq!((chat.field("note_1", "text"), chat.field("note_2", "text")), (json!("One"), json!("Two")));
         chat.api.down().await.unwrap();
 
@@ -942,8 +940,8 @@ fn it_stops_when_it_gets_nowhere() {
             assert_eq!(chat.does(if i == 0 { "Look" } else { "" }, &same).await[0].again, again);
         }
         let answer = id_of(3);
-        chat.till(|chat| !chat.turn(&answer).ended.is_empty()).await;
-        assert!(chat.work().is_empty() && !chat.went_on(&answer));
+        chat.till(|chat| !chat.turn(&answer).ended.is_empty() && chat.work().is_empty()).await;
+        assert!(!chat.went_on(&answer));
         assert_eq!(chat.says(json!({"say": "go_on", "answer": answer, "on": []})).await.0, 200);
         chat.till(|chat| chat.went_on(&answer)).await;
         assert_eq!(chat.says(json!({"say": "go_on", "answer": answer, "on": []})).await.0 / 100, 4);
@@ -1554,11 +1552,14 @@ fn a_walk_an_older_build_saved_is_read_whole() {
     ] {
         let walk = super::folder::WalkFile::read(text.into());
         assert!(walk.unread.is_empty() && walk.pending.len() == 1 && walk.walk.asks.len() == 1 && walk.walk.works.values().any(|work| work.waits.is_some()), "{build}");
-        let mut saved: Value = serde_json::from_str(text).unwrap();
+        // `--verify-plan` checked nothing, and is gone (cr-501).
+        let mut saved: Value = serde_json::from_str(&text.replace(r#","verify_plan":true"#, "")).unwrap();
         // Until rc.280 a question named its boxes (`boxes`), not each one's id (`of`), so a no to it holds for that call alone.
         for work in saved["walk"]["works"].as_object_mut().unwrap().values_mut() {
             work["waits"]["for"]["yes"]["wants"].as_object_mut().unwrap().remove("boxes");
         }
+        // Its counter of what it sent: the takes have those numbers themselves (cl-1573).
+        assert!(saved["walk"].as_object_mut().unwrap().remove("numbered").is_some());
         assert_eq!(serde_json::to_value(&walk).unwrap(), saved, "{build}");
     }
 }
@@ -1569,7 +1570,7 @@ fn the_rest_of_a_saved_walk_is_read_beside_what_cant_be() {
     let text = include_str!("walks/0.30.0-rc.299.json");
     let whole = serde_json::to_value(super::folder::WalkFile::read(text.into())).unwrap();
     for (part, key) in [
-        ("/pending", "9"), ("/walk/asks", ""), ("/walk/asked", "9"), ("/walk/renames", ""), ("/walk/numbered", "9"), ("/walk/runs", "9"), ("/walk/landing", ""), ("/walk/works", "9"),
+        ("/pending", "9"), ("/walk/asks", ""), ("/walk/asked", "9"), ("/walk/renames", ""), ("/walk/runs", "9"), ("/walk/landing", ""), ("/walk/works", "9"),
     ] {
         let mut saved: Value = serde_json::from_str(text).unwrap();
         let (within, name) = part.rsplit_once('/').unwrap();
@@ -1594,19 +1595,10 @@ fn the_rest_of_a_saved_walk_is_read_beside_what_cant_be() {
 /// The warning names the kind and place of a piece it can't read.
 #[test]
 fn the_warning_names_the_place_of_what_cant_be_read() {
-    #[derive(Clone, Default)]
-    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Lines {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().extend_from_slice(bytes); Ok(bytes.len()) }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-    }
-    let lines = Lines::default();
-    let to = lines.clone();
     let mut saved: Value = serde_json::from_str(include_str!("walks/0.30.0-rc.299.json")).unwrap();
     saved["pending"].as_object_mut().unwrap().values_mut().for_each(|pending| pending["version"]["turn"] = json!(MARK));
-    tracing::subscriber::with_default(tracing_subscriber::fmt().with_writer(move || to.clone()).with_max_level(tracing::Level::TRACE).finish(), || {
-        assert_eq!(super::folder::WalkFile::read(saved.to_string()).unread.len(), 1);
-    });
-    let said = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-    assert!(said.contains("Data at line 1, column ") && !said.contains(MARK), "{said}");
+    let error = serde_json::from_str::<super::folder::WalkFile>(&saved.to_string()).unwrap_err();
+    assert!(error.to_string().contains(MARK), "{error}");
+    let said = super::unparsed(&error);
+    assert!(said.starts_with("Data at line 1, column ") && !said.contains(MARK), "{said}");
 }

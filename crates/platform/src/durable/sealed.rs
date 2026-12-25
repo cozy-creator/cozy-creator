@@ -4,8 +4,8 @@
 //! read that fails: it refuses the whole database. So here a full disk leaves no such block in a log, and a log whose last save has
 //! one all the same is put right before SQLite reads it (`torn`, cl-1535).
 #![allow(unsafe_code)]
-use super::torn;
-use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
+use super::{Durable, torn};
+use rusqlite::{Connection, ErrorCode, FileControl, OpenFlags, ffi};
 use std::{
     ffi::{CStr, c_int, c_void},
     path::Path,
@@ -21,11 +21,18 @@ const STEP: i64 = 16 * BLOCK;
 /// Opens the database at `path` with SQLite's own file access, but for its log, which takes the room it needs before it is written. If
 /// nothing can be read, and nothing else has the database open, what stands beside it is put right first (`torn::mend`), or isn't
 /// touched and this says why. It waits as long as `wait` for another's lock.
+///
+/// The last to close it leaves its log there, empty, without its index. A folder's copy made while the project was open has a log, and
+/// one made over that copy later must have something to put in its place: SQLite would play the old log over the newer database
+/// (cl-1619).
 pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<Connection> {
     let open = |flags| {
         LazyLock::force(&FILES);
         let database = Connection::open_with_flags_and_vfs(path, flags, NAME)?;
         database.busy_timeout(wait)?;
+        database.file_control(None::<&str>, FileControl::PersistWal(&mut 1))?;
+        // With any limit the last close empties the log. This one never cuts it before that.
+        database.query_row(&format!("PRAGMA journal_size_limit = {}", i64::MAX), [], |_| Ok(()))?;
         Ok(database)
     };
     let database: Connection = open(flags)?;
@@ -150,6 +157,8 @@ struct Ours {
     /// Where the last write to a log ended, and how far the log reached then.
     next: i64,
     room: i64,
+    /// Of a log: its database, which the same connection has open.
+    database: *mut ffi::sqlite3_file,
     /// Of a database: its log, and what is known of it as it is copied from.
     log: *mut ffi::sqlite3_file,
     copies: Copies,
@@ -157,6 +166,8 @@ struct Ours {
     /// so now.
     keeps: bool,
     kept: bool,
+    /// Of a database: whether its log's commits are flushed elsewhere (`flushed_by`).
+    flushed: bool,
 }
 
 /// Whether a checkpoint is under way, and all of the log it copies can be read.
@@ -190,9 +201,12 @@ unsafe extern "C" fn open_file(
         if opened == ffi::SQLITE_OK && (log || database) && !name.is_null() {
             let own = (*file).pMethods;
             let mut methods = *own;
+            let mut database = ptr::null_mut();
             if log {
                 methods.xWrite = Some(write);
-                (*ours(ffi::sqlite3_database_file_object(name))).log = file;
+                methods.xSync = Some(flush);
+                database = ffi::sqlite3_database_file_object(name);
+                (*ours(database)).log = file;
             } else {
                 if methods.xShmMap.is_some() {
                     methods.xShmLock = Some(lock);
@@ -200,16 +214,24 @@ unsafe extern "C" fn open_file(
                 }
                 methods.xFileControl = Some(control);
                 methods.xWrite = Some(copy);
+                // A write cut short breaks its whole block, not only the bytes that it writes. Told so, SQLite writes the last page of
+                // a flushed commit once more if it ends within a block. The next commit begins in the block that this copy ends in,
+                // which holds nothing that is only there.
+                let mut only_those = 0;
+                let (what, with) = (ffi::SQLITE_FCNTL_POWERSAFE_OVERWRITE, &raw mut only_those);
+                (*own).xFileControl.expect("a file answers")(file, what, with.cast());
             }
             ours(file).write(Ours {
                 own,
                 methods,
                 next: -1,
                 room: 0,
+                database,
                 log: ptr::null_mut(),
                 copies: Copies::Not,
                 keeps: false,
                 kept: false,
+                flushed: false,
             });
             (*file).pMethods = &raw const (*ours(file)).methods;
         }
@@ -267,6 +289,37 @@ unsafe extern "C" fn lock(
     }
 }
 
+/// A flush of a log: as its header is written, before a checkpoint, or as a commit ends, which may be left to `flushed_by`. Those two
+/// are asked for as `SQLITE_SYNC_FULL` then.
+unsafe extern "C" fn flush(file: *mut ffi::sqlite3_file, how: c_int) -> c_int {
+    // SAFETY: SQLite's own call, on its own method, and on the database that the log is of.
+    unsafe {
+        let left = (*ours((*ours(file)).database)).flushed && how & 0x0f == ffi::SQLITE_SYNC_NORMAL;
+        #[cfg(all(test, unix))]
+        FLUSHES.with(|all| all.borrow_mut()[usize::from(left)] += 1);
+        match left {
+            true => ffi::SQLITE_OK,
+            false => (*(*ours(file)).own).xSync.expect("a file is flushed")(file, how),
+        }
+    }
+}
+
+// How many flushes of a log this thread made, and how many it left out.
+#[cfg(all(test, unix))]
+thread_local!(pub(super) static FLUSHES: std::cell::RefCell<[u32; 2]> = const { std::cell::RefCell::new([0; 2]) });
+
+/// From now on `durable` flushes the commits of `database`, many at once, or none does if none need be flushed. SQLite only gives a
+/// commit a block of its own to end in if it is to flush it (`synchronous=FULL`), so it's told to, and that flush is left out.
+pub fn flushed_by(database: &Connection, durable: &Durable) -> rusqlite::Result<()> {
+    let flushed = durable.flushes();
+    // SAFETY: this module opened the file.
+    unsafe { (*ours(file(database)?)).flushed = flushed };
+    database.execute_batch(match flushed {
+        true => "PRAGMA checkpoint_fullfsync=ON; PRAGMA synchronous=FULL",
+        false => "PRAGMA synchronous=OFF",
+    })
+}
+
 /// Gives back the lock on writing, if this connection has it and SQLite doesn't know.
 unsafe fn release(file: *mut ffi::sqlite3_file) -> c_int {
     // SAFETY: SQLite's own method, which is there (`open_file`), for a lock of this connection.
@@ -280,11 +333,16 @@ unsafe fn release(file: *mut ffi::sqlite3_file) -> c_int {
     }
 }
 
-/// Another connection of this process keeps the index mapped, and with it a lock that isn't given back.
+/// Another connection of this process keeps the index mapped, and with it a lock that isn't given back. SQLite has the whole database
+/// locked here only as it closes the last, where it would delete the log's index with the log: the index goes though the log stays.
 unsafe extern "C" fn unmap(file: *mut ffi::sqlite3_file, delete: c_int) -> c_int {
-    // SAFETY: SQLite's own call, on its own method, which is there (`open_file`).
+    // SAFETY: SQLite's own call, on its own methods, which are there (`open_file`); this question is answered with an `int`.
     unsafe {
         release(file);
+        let mut held: c_int = 0;
+        let ask = (*(*ours(file)).own).xFileControl.expect("a file answers");
+        ask(file, ffi::SQLITE_FCNTL_LOCKSTATE, (&raw mut held).cast());
+        let delete = c_int::from(delete != 0 || held == ffi::SQLITE_LOCK_EXCLUSIVE);
         (*(*ours(file)).own).xShmUnmap.expect("it unmaps")(file, delete)
     }
 }

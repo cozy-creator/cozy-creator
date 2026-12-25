@@ -329,7 +329,11 @@ impl Transport for HttpTransport<'_> {
             .await
             .map_err(|why| room(dest, total).err().unwrap_or_else(|| network(why)))?;
             moved(total, total);
-            file.sync_all().map_err(|e| ProvisionError::new("io_error", format!("{}: {e}", dest.display())))?;
+            file.sync_all().map_err(|e| {
+                // It looks whole until it leaves memory: the next try starts from nothing.
+                let _ = fs::remove_file(dest);
+                ProvisionError::new("io_error", format!("{}: {e}", dest.display()))
+            })?;
             Ok(sha256)
         })
     }

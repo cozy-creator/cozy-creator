@@ -108,6 +108,53 @@ impl Machine {
 }
 fn called(id: u64, width: u32) -> JobSpec { JobSpec { caller_id: Some(JobId(1)), ..job(id, width) } }
 
+/// cl-1585: a run's files count once, however many GPUs it has, and until their folder is gone, not only its job.
+#[test]
+fn a_runs_files_count_until_their_folder_is_gone() {
+    let mut m = Machine::new(&[24 * GIB; 3], &[0; 3]);
+    let files = |id, width| JobSpec { files_bytes: 6 * GIB, ..job(id, width) };
+    assert!(!sent(&m.submit(files(1, 1)), 1), "there is no such folder");
+    m.apply(Event::PlanFailed { job_id: JobId(1), reason: String::new() });
+    m.apply(Event::FilesRoom { bytes: 10 * GIB });
+    assert!(sent(&m.submit(files(1, 2)), 1));
+    assert!(!sent(&m.submit(files(2, 1)), 2) && m.c.kept_off_idle_gpus() == BTreeSet::from([JobId(2)]));
+    assert!(sent(&m.submit(job(3, 1)), 3), "one without files doesn't wait for them");
+    m.ends(1);
+    assert!(!sent(&m.ends(3), 2));
+    assert!(sent(&m.apply(Event::FilesGone { job_id: JobId(1) }), 2));
+}
+
+/// cl-1585: workers let go of what they keep in the computer's RAM only where that makes room, and none that the job gets itself.
+#[test]
+fn idle_workers_let_go_only_where_it_makes_room() {
+    let mut m = Machine::new(&[24 * GIB; 2], &[0; 2]);
+    m.apply(Event::FilesRoom { bytes: 2000 * GIB });
+    for (n, held) in [(0, 600), (1, 300)] {
+        let residency = GpuResidency { gpu: gpu(n), worker_incarnation: 1, nvml_free_bytes: m.free(n), quiescent: true, host_ram_used_bytes: held * GIB, ..Default::default() };
+        m.apply(Event::ResidencyReport { gpu: gpu(n), worker_incarnation: 1, residency });
+    }
+    assert_eq!(m.c.idle_that_make_room(&[200 * GIB]), BTreeSet::from([gpu(0), gpu(1)]));
+    assert_eq!(m.c.idle_that_make_room(&[1100 * GIB]), BTreeSet::new());
+    assert!(!sent(&m.submit(JobSpec { files_bytes: 800 * GIB, ..job(1, 1) }), 1));
+    assert_eq!(m.c.idle_that_make_room(&[]), BTreeSet::from([gpu(1)]));
+    m.apply(Event::FilesHeld { job_id: JobId(9), bytes: 300 * GIB });
+    assert_eq!(m.c.idle_that_make_room(&[]), BTreeSet::new());
+}
+
+/// cl-1585: a job leaves as much room again as its files take, so that a small run can start beside it. Paused, it may find none.
+#[test]
+fn a_job_with_files_leaves_room_for_others_and_a_paused_one_may_be_short() {
+    let mut m = Machine::new(&[24 * GIB], &[0]);
+    m.apply(Event::FilesRoom { bytes: 2000 * GIB });
+    let cmds = m.submit(JobSpec { files_bytes: 100 * GIB, per_rank_host_ram_bytes: 500 * GIB, per_rank_host_ram_credit_bytes: 1024 * GIB, ..job(1, 1) });
+    let credit = cmds.iter().find_map(|c| match c { Command::DispatchGangRank { host_ram_credit_bytes, .. } => Some(*host_ram_credit_bytes), _ => None });
+    assert_eq!(credit, Some(824 * GIB));
+    m.apply(Event::FilesHeld { job_id: JobId(9), bytes: 500 * GIB });
+    assert!(!sent(&m.apply(Event::JobPaused { job_id: JobId(1), state_bytes: 40 << 20, next_step: 1, total_steps: 9 }), 1));
+    assert_eq!(m.c.kept_off_idle_gpus(), BTreeSet::from([JobId(1)]));
+    assert!(sent(&m.apply(Event::FilesGone { job_id: JobId(9) }), 1));
+}
+
 #[test]
 fn a_job_on_two_gpus_starts_once_the_one_short_of_memory_has_it() {
     for (needs, held) in [(None, 22 * GIB + 900 * MIB), (Some(6 * GIB), 20 * GIB)] {
@@ -254,7 +301,7 @@ fn a_render_is_paused_only_for_a_job_that_has_the_memory_then() {
             let steps = Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(1000), remaining_ms: Some((200 - step) * 1000) };
             if !m.apply(steps).iter().any(|c| matches!(c, Command::YieldWorkerJob { .. })) { continue }
             paused += 1;
-            let cmds = m.apply(Event::JobPaused { job_id: JobId(1), checkpoint_path: Some("/x".into()), next_step: step as u32, total_steps: 200 });
+            let cmds = m.apply(Event::JobPaused { job_id: JobId(1), state_bytes: 20 << 20, next_step: step as u32, total_steps: 200 });
             assert!(sent(&cmds, 2), "paused for a job that didn't start");
             assert!(sent(&m.ends(2), 1), "the render didn't go on");
         }
@@ -343,7 +390,7 @@ impl World {
                         let gpus = self.jobs.get_mut(&job_id).map(|on| std::mem::take(&mut on.1)).unwrap_or_default();
                         if gpus.is_empty() { continue }
                         for on in &gpus { cmds.extend(self.m.reports(index(on))) }
-                        cmds.extend(self.m.apply(Event::JobPaused { job_id, checkpoint_path: Some("/x".into()), next_step: 1, total_steps: 100 }));
+                        cmds.extend(self.m.apply(Event::JobPaused { job_id, state_bytes: 20 << 20, next_step: 1, total_steps: 100 }));
                     }
                     Command::CancelWorkerJob { job_id, .. } => if let Some((run, gpus)) = self.jobs.remove(&job_id) {
                         for on in &gpus { cmds.extend(self.m.reports(index(on))) }
