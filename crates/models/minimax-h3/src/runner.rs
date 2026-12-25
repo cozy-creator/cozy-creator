@@ -4053,7 +4053,7 @@ mod tests {
     fn kv_cache_reuse_asymmetric_sol_block_sparse_binds_int8_mma_on_sm120() {
         use strassen::adapter::InferenceProfile;
         use strassen::exec::{
-            AttentionMask, ExecTarget, HardwareBudget, Op, bind_cuda_plan,
+            AttentionMask, ExecTarget, HardwareBudget, OpKind, bind_cuda_plan,
             compile_plan_ladder_prepared,
         };
 
@@ -4154,7 +4154,7 @@ mod tests {
         assert!(
             g_p.nodes.iter().any(|n| matches!(
                 n.op,
-                Op::Attention(ref p)
+                OpKind::Attention(ref p)
                     if matches!(
                         p.mask,
                         AttentionMask::SolBlockSparse {
