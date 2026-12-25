@@ -85,9 +85,10 @@ async fn sent(
 }
 
 /// Runs `test` on Calcifer's own stack size, which submitting a run needs in a debug build (`serve::runtime`, cl-1069).
-pub(super) fn deep(test: impl Future<Output = ()> + Send + 'static) {
+/// When it returns, nothing `test` started goes on, as when Calcifer's process ends.
+pub(super) fn deep<T: Send + 'static>(test: impl Future<Output = T> + Send + 'static) -> T {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
-    runtime.block_on(async { tokio::spawn(test).await.unwrap() });
+    runtime.block_on(async { tokio::spawn(test).await.unwrap() })
 }
 
 /// STR-9: a compiled prompt's `<Performer>` is the label of the picture sent with it, whatever the project calls its boxes.

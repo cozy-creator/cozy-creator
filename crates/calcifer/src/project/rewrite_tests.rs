@@ -780,7 +780,7 @@ fn a_take_asked_again_has_its_own_seed() {
 /// An older build numbered a take as it was sent, in its walk alone. What it left on its way or queued has a number no other take gets.
 #[test]
 fn takes_an_older_build_left_have_numbers_of_their_own() {
-    deep(async {
+    let (root, dir, queued, going) = deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = stage(root.path()).await;
         applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
@@ -788,9 +788,9 @@ fn takes_an_older_build_left_have_numbers_of_their_own() {
         let going = asked(&api, &project, json!({"seeds": [102], "no_enhance": true})).await.unwrap().takes.remove(0);
         sent(&project, &going).await;
         project.folder.update_lock(|lock| lock.asset_mut("shot", "video").numbered = 0).unwrap();
-        api.down().await.unwrap();
-        let dir = project.folder.dir.clone();
-        drop((api, project));
+        (root, project.folder.dir.clone(), queued, going)
+    });
+    deep(async move {
         let written = db::open(&dir.join(db::DB)).unwrap();
         let text: String = written.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get(0)).unwrap();
         let mut record: Value = serde_json::from_str(&text).unwrap();
