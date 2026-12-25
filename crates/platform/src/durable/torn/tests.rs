@@ -331,11 +331,13 @@ fn a_torn_block_costs_the_last_save_at_most() {
                     .any(|page| page < end && begin < page + 24);
             let database = match try_open(&to) {
                 Ok(database) => database,
-                Err(_) if later && !own => {
-                    was.stays(&to, "more than the last save may be damaged");
-                    continue;
-                }
                 Err(why) => {
+                    let damaged = "more than the last save may be damaged";
+                    if later && !own && why.to_string().contains(damaged) {
+                        was.stays(&to, damaged);
+                        continue;
+                    }
+                    // Of a save whose last page is torn the second time, nothing is lost. So the next one may be the last.
                     assert_eq!(copied, 20, "block {block}: {why}");
                     was.stays(&to, "the database");
                     continue;
@@ -401,16 +403,20 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
     let dir = tempfile::tempdir().unwrap();
     let to = dir.path().join("to.db");
     let mut shut = vec![];
-    for (before, pages) in [(0, 1), (0, 2), (2, 1), (2, 2), (2, 3)] {
+    let saves = [(0, 1), (0, 2), (2, 1), (2, 2), (2, 3)];
+    for (before, pages, anew) in saves
+        .into_iter()
+        .flat_map(|(before, pages)| [false, true].map(|anew| (before, pages, anew)))
+    {
         // The log without the save, with it, and the blocks that it wrote.
         let [once, twice] = [false, true].map(|twice| {
-            let from = dir.path().join(format!("{before}-{pages}-{twice}.db"));
+            let name = format!("{before}-{pages}-{anew}-{twice}.db");
+            let from = dir.path().join(name);
             let writer = create_as(&from, twice);
             for table in 0..pages {
                 let new = format!("CREATE TABLE t{table}(n INTEGER PRIMARY KEY)");
                 writer.execute_batch(&new).unwrap();
             }
-            copy_all(&writer, "TRUNCATE").unwrap();
             let save = |n: i64| {
                 let add = |table| format!("INSERT INTO t{table} VALUES ({n});");
                 let all: String = (0..pages).map(add).collect();
@@ -418,8 +424,14 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
                     .execute_batch(&format!("BEGIN; {all} COMMIT"))
                     .unwrap();
             };
+            // A log that begins anew has older pages behind the new ones.
+            if anew {
+                (-9..=0).for_each(save);
+            }
+            copy_all(&writer, if anew { "RESTART" } else { "TRUNCATE" }).unwrap();
             (1..=before).for_each(save);
-            let (was, begin) = (Was::of(&from).log, end(&writer));
+            let begin = if before == 0 { 32 } else { end(&writer) };
+            let was = Was::of(&from).log;
             save(before + 1);
             let blocks = begin / BLOCK..(end(&writer) - 1) / BLOCK + 1;
             (was, Was::of(&from), blocks)
@@ -428,7 +440,10 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
         assert_eq!(twice.2.end - twice.2.start, u64::from(written) + 1);
         // Of each block, whether it is whole, torn or still as it was. How many saves are there then, and how many it says are missing.
         let opens = |(was, now, blocks): &(Vec<u8>, Was, Range<u64>), state: u32| {
-            let is = |block: u64| state / 3_u32.pow((block - blocks.start) as u32) % 3;
+            let is = |block: u64| match blocks.contains(&block) {
+                true => state / 3_u32.pow((block - blocks.start) as u32) % 3,
+                false => 0,
+            };
             let mut left = Was {
                 database: now.database.clone(),
                 log: now.log.clone(),
@@ -447,7 +462,7 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
             let database = try_open(&to).map_err(|why| why.to_string())?;
             assert_eq!(found(&database).unwrap(), 0);
             let there = (0..pages).map(|table| {
-                let ask = format!("SELECT COUNT(*) FROM t{table}");
+                let ask = format!("SELECT COUNT(*) FROM t{table} WHERE n > 0");
                 let there = database.query_row(&ask, [], |row| row.get::<_, i64>(0));
                 there.unwrap()
             });
@@ -458,6 +473,10 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
         };
         let mut opened = 0;
         for state in 0..3_u32.pow(written) {
+            // The new header is on the disk before a page is written.
+            if anew && before == 0 && state % 3 == 2 {
+                continue;
+            }
             let Ok((there, said)) = opens(&once, state) else {
                 continue;
             };
@@ -468,7 +487,8 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
             opened += 1;
             for more in 0..3 {
                 let now = opens(&twice, state + more * 3_u32.pow(written));
-                let what = format!("{pages} pages after {before} saves, {state} and {more}");
+                let what =
+                    format!("{pages} pages after {before} saves, anew: {anew}, {state} and {more}");
                 let (now, says) = match now {
                     Ok(now) => now,
                     Err(why) => {
