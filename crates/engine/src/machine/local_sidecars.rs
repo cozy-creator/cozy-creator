@@ -1017,7 +1017,7 @@ where
         }
         return Err(ProvisionError::new(
             "unpinned_kernel_missing",
-            "unpinned local build, which downloads none: install a build of GitHub's (`cozy update --rc`), or CUDA 13 runtime, cuBLAS, NVRTC and cuDNN 9 on the loader path",
+            "unpinned local build, which downloads none: install a build of GitHub's (`cozy update --rc`)",
         ));
     }
     let stamp = dirs.lib_dir.join(CUDA_RUNTIME_STAMP);
@@ -2532,6 +2532,10 @@ mod tests {
         fs::write(system.join("libcudnn.so.9"), b"system").unwrap();
         fs::write(system.join(part), b"system").unwrap();
         assert_eq!(missing(), [part]);
+        // Nor does another cuDNN with its part: Cozy's own package is whole or missing.
+        fs::remove_file(own.join("libcudnn.so.9")).unwrap();
+        assert_eq!(missing(), ["libcudnn.so.9", part]);
+        fs::write(own.join("libcudnn.so.9"), b"earlier").unwrap();
 
         let bundle = make_zip(&[
             ("libcudart.so.13", b"new"),
