@@ -66,6 +66,7 @@ pub(crate) mod binder;
 pub(crate) use binder::Inline;
 mod tools;
 mod unseen;
+mod draft_takes;
 mod values;
 mod vlm_routes;
 mod walker;
@@ -229,6 +230,8 @@ pub(crate) struct Project {
     unsent: Mutex<Vec<Error>>,
     /// The versions this person hasn't looked at, by box id (cl-928): `state.db`'s, held here.
     unseen: Mutex<unseen::Unseen>,
+    /// The drafts of its boxes, by box id.
+    draft_takes: Mutex<draft_takes::Kept>,
     /// Its folder watched while it's open, a plain one's (`Projects::look`).
     _watch: Option<platform::watch::Watcher>,
     /// What its boxes would run is guessed while it's open (`guess::keep`), since a page first showed it.
@@ -313,6 +316,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/seen", post(unseen::seen))
+        .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).delete(draft_takes::delete))
         .route("/v1/projects/{id}/files/{file}", get(file))
         .route("/v1/projects/{id}/cuts/{cut}", get(cut))
         .route("/v1/projects/{id}/nodes", get(nodes::read))
@@ -551,6 +555,7 @@ impl Projects {
             }
             None => {
                 let unseen=unseen::read(&folder,&id)?;
+                let draft_takes = draft_takes::read(&folder)?;
                 let watch = (!vault::encrypted(&root)).then(|| watch(&id, dir)).flatten();
                 let project = Arc::new(Project {
                     id: id.clone(),
@@ -575,6 +580,7 @@ impl Projects {
                     said: Mutex::default(),
                     unsent: Mutex::default(),
                     unseen: Mutex::new(unseen),
+                    draft_takes: Mutex::new(draft_takes),
                     _watch: watch,
                     guessing: Default::default(),
                     drafts: Mutex::default(),
@@ -1994,18 +2000,37 @@ fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Result<PathBu
     let written = if starter { format::starter() } else { written::Written::default() };
     let canonical = platform::durable::canonical(dir).map_err(io)?;
     let (id, name) = (fresh_id(), unique_name(api, "", &canonical, name.to_owned())?);
-    new_database(&canonical, &id, &name, written)?;
+    // Its code and key are in it from its first moment. The index has them first, and keeps a folder that's changing.
+    let _changing = vault::Converting::begin(&canonical);
+    new_database_with(&canonical, written, |conn, part| {
+        identify_with(api, &canonical, Some((id, name)), None, vec![], false, |keep| match keep {
+            Keep::Identity { id, name, code } => db::set_identity(conn, part, id, name, Some(code)),
+            Keep::Key { key, fresh } => db::set_key(conn, part, key, fresh),
+        }).map(drop)
+    })?;
     crate::events::project_changed(&canonical);
     Ok(canonical)
 }
 
-fn new_database(dir: &FsPath, id: &str, name: &str, mut written: written::Written) -> Result<(), Error> {
+fn new_database(dir: &FsPath, id: &str, name: &str, written: written::Written) -> Result<(), Error> {
+    new_database_with(dir, written, |conn, part| db::set_identity(conn, part, id, name, None))
+}
+
+/// A project.db made whole under another name, with what `identified` writes, flushed once, then named.
+fn new_database_with(dir: &FsPath, mut written: written::Written, identified: impl FnOnce(&mut rusqlite::Connection, &FsPath) -> Result<(), Error>) -> Result<(), Error> {
     written.stamp_vocab();
     let part = dir.join(format!("{}.new", db::DB));
     let creation=keyed::claimed();
-    db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[],creation.as_ref())?;
-    db::set_identity(&mut db::open(&part)?, &part, id, name, None)?;
-    std::fs::rename(&part, dir.join(db::DB)).map_err(|e| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display())))?;
+    let io = |e: std::io::Error| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display()));
+    let made = db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[], creation.as_ref())
+        .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| db::whole(conn, &part)))
+        .and_then(|()| std::fs::rename(&part, dir.join(db::DB)).map_err(io));
+    // One that couldn't be finished goes, so the folder can be tried again. One that was there before isn't this one's to remove.
+    made.inspect_err(|error| if error.code != "project_db_exists" {
+        for end in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(dir.join(format!("{}.new{end}", db::DB)));
+        }
+    })?;
     platform::durable::sync_dir(dir).map_err(|e| Error::new(Kind::Unavailable, "project_io", e.to_string()))
 }
 
@@ -2325,7 +2350,7 @@ fn heard_of(api: &Arc<Api>, with: &str, dir: &FsPath) -> Option<Arc<Package>> {
         tokio::spawn(async move {
             let found = match local {
                 true => Host::new(&api).described(&with, &dir).await,
-                false => Host::new(&api).published("", &with, None).await,
+                false => Host::new(&api).published("", &with, &[]).await,
             };
             if let Ok(package) = found {
                 api.projects.heard.lock().expect("heard lock").entry(key).or_default().package = Some(Arc::new(package));
@@ -2776,6 +2801,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         }),
         rendering: None,
         unseen: vec![],
+        drafts: None,
     }
 }
 
@@ -4724,11 +4750,7 @@ fn predicted(renderer: &Renderer, made: &Map<String, Value>, request: Option<Val
     let called = renderer.target();
     let mut choices = Choices::new(&called, &renderer.function, &renderer.slots, renderer.call_slots());
     choices.take(&mut payload)?;
-    let mut chosen = choices.into_choices();
-    if let Some(builtin) = renderer.builtin_override {
-        crate::runs::apply_builtin_default_overrides(builtin, &renderer.function, &renderer.slots, &mut chosen);
-    }
-    let models = choices::wire(&chosen)?;
+    let models = choices::wire(&choices.into_choices())?;
     let payload = v1::Json::parse(Value::Object(payload).to_string()).map_err(|e| Error::new(Kind::Internal, "payload", e.to_string()))?;
     Ok(v1::RunSpec { kind: v1::RunKind::Call, source: Some(source), entrypoint: renderer.function.clone(), payload: Some(payload), models, ..Default::default() })
 }
@@ -5133,8 +5155,8 @@ impl Walk {
         }
     }
 
-    /// Build `v1::Source::Release` for `renderer`, staging locally installed `.wasm`, embedded
-    /// built-in, or locally cached Hub built-in cards so Engine can run completely offline.
+    /// Build `v1::Source::Release` for `renderer`, staging a locally installed `.wasm` so Engine
+    /// can run completely offline.
     fn release_source(
         &self,
         hub: &str,
@@ -5152,37 +5174,7 @@ impl Walk {
                 card: card_digest,
             }));
         }
-        if let Some(builtin) = renderer.builtin_card {
-            let (card_digest, card_input) = crate::runs::target::stage_builtin_card(builtin)?;
-            staged.push(card_input);
-            return Ok(v1::Source::Release(v1::Release {
-                package: renderer.package.clone(),
-                release: renderer.release.clone(),
-                digest: String::new(),
-                card: card_digest,
-            }));
-        }
-        let pinned = self.pinned(hub, renderer)?;
-        let mut card_digest = String::new();
-        if let Some(builtin) = api::builtins::find(&renderer.package) {
-            let hub_origin = crate::runs::hub(&host_api, hub);
-            let root = host_api.machines.hubs.home().root();
-            if let Some(cached) =
-                api::hub::cards::kept(root, &hub_origin, builtin.package, &renderer.release)
-                && !cached.has_wasm_artifact()
-                && (pinned.is_empty() || cached.digest().unwrap_or_default() == pinned)
-            {
-                let (digest, card_input) = crate::runs::target::stage_release_card(&cached)?;
-                staged.push(card_input);
-                card_digest = digest;
-            }
-        }
-        Ok(v1::Source::Release(v1::Release {
-            package: renderer.package.clone(),
-            release: renderer.release.clone(),
-            digest: pinned,
-            card: card_digest,
-        }))
+        Ok(v1::Source::Release(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, renderer)?)))
     }
 
     /// What has landed, measured: a cut and a function read those sizes, and a film is judged by its frames.
@@ -5543,7 +5535,7 @@ impl Walk {
         let Wanted { machine, hub, with, kind, made, ask, asset } = wanted;
         let package = self.host.package(hub, with, &self.folder().dir, std::slice::from_ref(machine), key, None).await?;
         let Some(renderer) = package.first_making(kind) else { return Ok(None) };
-        let source = v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: self.pinned(hub, &renderer)?, ..Default::default() });
+        let source = v1::Source::Release(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, &renderer)?));
         let asking = Asking::asked(self.folder(), ask);
         let request = asking.as_ref().and_then(|asking| asking.request(asset, &package, &renderer.function));
         let mut spec = predicted(&renderer, made, request, self.project.draft_seed(asset), source)?;
@@ -7343,11 +7335,7 @@ impl Walk {
             message: format!("{name}: {replaced}"),
         }));
         warnings.extend(unused.iter().map(|unused| Warning { code: api::calcifer::MENTION_UNUSED.into(), message: unused.line(&name) }));
-        let mut chosen = choices.into_choices();
-        if let Some(builtin) = renderer.builtin_override {
-            crate::runs::apply_builtin_default_overrides(builtin, &renderer.function, &renderer.slots, &mut chosen);
-        }
-        let models = choices::wire(&chosen).map_err(named)?;
+        let models = choices::wire(&choices.into_choices()).map_err(named)?;
         let payload = Value::Object(payload);
         let lock = self.folder().lock()?;
         let (mut inputs, mut staged, mut held, mut holder) = (vec![], vec![], vec![], None);
@@ -7705,13 +7693,15 @@ impl Walk {
     /// no version, with its reason, and is never run again this walk. What it listed, if its files are on their way.
     fn land(&self, key: &str, run: &Run) -> Result<Option<Coming>, Error> {
         let folder = self.folder();
-        let Some(pending) = folder.walk_now()?.pending.remove(key) else { return Ok(None) };
+        let Some(mut pending) = folder.walk_now()?.pending.remove(key) else { return Ok(None) };
         let name = pending.asset.clone();
         // Nothing lands under a name that's gone: a later asset of that name would inherit it.
         if self.gone(&name) {
             self.deleted(pending.job_of(key), &name);
             return Ok(None);
         }
+        // As its run names it: a built-in in the version its machine ran (cl-1615).
+        pending.version.tool.iter_mut().for_each(|tool| tool.clone_from(&run.target));
         // A chat's answer that ends partway stays as far as it got, so the chat can go on from it: stopped, or failed with its reason beside it.
         let partway = pending.version.turn.as_ref().and(pending.words.as_deref()).zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field));
         let stopped = run.status == RunStatus::Canceled && partway.is_some();
@@ -8515,7 +8505,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         Some(v1::Source::Release(release)) => {
             // Read as a quote reads it: nothing started, moved or updated on the first of `set` (cl-1115).
             let first = set.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
-            let read = Host::new(api).read_published(&hub, &format!("{}@{}", release.package, release.release), &first).await.ok();
+            let read = Host::new(api).read_published(&hub, &release.name(), &first).await.ok();
             // What its request waits for, by its function's needs rules on its payload (cl-1103).
             let models = match &read {
                 Some(read) => fit::checkpoints(api, &hub, read, function, &made, Some(&payload)).await,
@@ -8524,7 +8514,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             let gpu = read.as_ref().and_then(|read| api::interface::Interface::parse(read.document()).ok()).is_some_and(|interface| {
                 interface.callables.iter().find(|callable| callable.name == function).is_some_and(|callable| interface.needs_gpu(callable))
             });
-            (read, format!("{}/{function}@{}", release.package, release.release), models, gpu)
+            (read, release.function(function), models, gpu)
         }
         _ => (None, row.target.clone(), vec![], false),
     };

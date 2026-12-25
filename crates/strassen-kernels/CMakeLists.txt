@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.27)
+cmake_minimum_required(VERSION 3.26)
 
 # Per-SM C-ABI CUDA sidecar build (`libstrassen_kernels_sm<SM>.so` / `strassen_kernels_sm<SM>.dll`).
 # Zero Python/PyTorch/Triton dependencies; 6 precision/standard-isolated OBJECT libraries:
@@ -130,14 +130,16 @@ sk_require_dep(STRASSEN_LLAMA_CPP_DIR llama_cpp "ggml/src/ggml-cuda/mmvq.cu" "th
 
 set(GGML_DIR "${STRASSEN_LLAMA_CPP_DIR}/ggml")
 set(GGML_CUDA_DIR "${GGML_DIR}/src/ggml-cuda")
-foreach(_req
+set(_ggml_required
     "${GGML_DIR}/include/ggml.h"
     "${GGML_DIR}/include/ggml-backend.h"
     "${GGML_DIR}/include/ggml-cuda.h"
     "${GGML_DIR}/src/ggml-impl.h"
     "${GGML_DIR}/src/ggml-common.h"
     "${GGML_CUDA_DIR}/common.cuh"
+    "${GGML_CUDA_DIR}/mmvf.cu"
     "${GGML_CUDA_DIR}/mmvq.cu"
+    "${GGML_CUDA_DIR}/norm.cu"
     "${GGML_CUDA_DIR}/quantize.cu"
     "${GGML_CUDA_DIR}/mmq.cuh"
     "${GGML_CUDA_DIR}/mmid.cu"
@@ -155,6 +157,7 @@ foreach(_req
     "${GGML_CUDA_DIR}/dsv4-hc.cuh"
     "${GGML_CUDA_DIR}/lightning-indexer.cu"
     "${GGML_CUDA_DIR}/lightning-indexer.cuh")
+foreach(_req ${_ggml_required})
     if(NOT EXISTS "${_req}")
         message(FATAL_ERROR "STRASSEN_LLAMA_CPP_DIR='${STRASSEN_LLAMA_CPP_DIR}' missing required upstream file: ${_req}")
     endif()
@@ -207,6 +210,7 @@ function(sk_apply_common target std enforce_spills)
     target_include_directories(${target} PRIVATE
         "${GEN_DIR}" "${CSRC_DIR}" "${CSRC_DIR}/include" "${CSRC_DIR}/ptx"
         "${CSRC_DIR}/custom" "${CSRC_DIR}/adapted" "${CUDAToolkit_INCLUDE_DIRS}")
+    target_compile_definitions(${target} PRIVATE STRASSEN_SM=${STRASSEN_SM})
     if(MSVC)
         target_compile_options(${target} PRIVATE
             "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc>"
@@ -229,7 +233,7 @@ set(TABLE_DEFINES "")
 # 1. sk_exact: IEEE-754 exact custom kernels (NEVER pass --use_fast_math)
 set(EXACT_SOURCES "")
 foreach(_u norm adaln rope residual activation sampling flash_attention window_attention
-    conv1d conv2d conv3d resample elementwise layout dat2
+    conv1d conv2d conv3d resample elementwise layout
     gemm_nvfp4 moe moe_expert_slots lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
     flash_attention_fp16acc attention_quantize block_sparse_select block_sparse_merge
     attention_int8_mma attention_int8_fp8_wgmma attention_fp8_tcgen05 quantize_activations
@@ -256,6 +260,11 @@ target_compile_options(sk_exact PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relax
 # 2. sk_cudnn: NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (host C++20, zero DT_NEEDED libcudnn/libnvrtc)
 add_library(sk_cudnn OBJECT "${CSRC_DIR}/shims/cudnn_fe.cpp" "${CSRC_DIR}/shims/cudnn_dlopen_trampoline.cpp")
 sk_apply_common(sk_cudnn 20 FALSE)
+# A compiled plan on disk is only read again by the graph code that made it.
+file(SHA256 "${CSRC_DIR}/shims/cudnn_fe.cpp" _cudnn_graphs)
+string(SUBSTRING "${_cudnn_graphs}" 0 16 _cudnn_graphs)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CSRC_DIR}/shims/cudnn_fe.cpp")
+target_compile_definitions(sk_cudnn PRIVATE STRASSEN_CUDNN_GRAPHS="${_cudnn_graphs}")
 target_include_directories(sk_cudnn PRIVATE "${CSRC_DIR}/shims" "${CUDNN_FRONTEND_DIR}/include")
 if(CUDNN_INCLUDE_DIR)
     target_include_directories(sk_cudnn PRIVATE "${CUDNN_INCLUDE_DIR}")
@@ -366,7 +375,7 @@ sk_apply_common(sk_upstream 17 FALSE)
 # Compiled with ggml's exact flags (`-use_fast_math -extended-lambda`, C++17, `/Zc:preprocessor` on MSVC),
 # cleanly isolated from Cozy's IEEE/C++20/spill gates (`sk_exact`, `sk_adapted`).
 # Each unmodified upstream `.cu` with `static` launchers (`mmvq.cu`, `gated_delta_net.cu`, `ssm-conv.cu`,
-# `topk-moe.cu`, `rope.cu`, `top-k.cu`) is `#include`d ONCE inside its dedicated Cozy wrapper TU under `csrc/shims/ggml/`;
+# `topk-moe.cu`, `rope.cu`, `top-k.cu`, `mmvf.cu`, `norm.cu`) is `#include`d ONCE inside its dedicated Cozy wrapper TU under `csrc/shims/ggml/`;
 # standalone upstream `.cu` files are compiled directly from `${GGML_CUDA_DIR}` preserving upstream's directory layout.
 set(GGML_CUDA_SOURCES
     "${GGML_CUDA_DIR}/quantize.cu"
@@ -377,7 +386,9 @@ set(GGML_CUDA_SOURCES
     "${GGML_CUDA_DIR}/dsv4-hc.cu"
     "${GGML_CUDA_DIR}/lightning-indexer.cu"
     "${CSRC_DIR}/shims/ggml_cuda_stubs.cpp"
+    "${CSRC_DIR}/shims/ggml/mmvf_inst.cu"
     "${CSRC_DIR}/shims/ggml/mmvq_inst.cu"
+    "${CSRC_DIR}/shims/ggml/norm_inst.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q4_0.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q4_1.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q5_0.cu"
@@ -459,3 +470,23 @@ add_custom_command(TARGET "${SIDECAR_TARGET}" POST_BUILD
     COMMENT "[strassen-kernels] verifying ${SIDECAR_TARGET} ABI, DT_NEEDED, PTX isolation, and required symbols"
     VERBATIM
 )
+
+# Kernels that may start before the previous one has ended must wait first, in the machine code (`cr-522`).
+if(STRASSEN_SM GREATER_EQUAL 90)
+    find_program(CUOBJDUMP_EXECUTABLE cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" REQUIRED)
+    set(_early_start_sources --source "${CSRC_DIR}")
+    foreach(_src ${_ggml_required})
+        if(_src MATCHES "\\.cuh?$")
+            list(APPEND _early_start_sources --source "${_src}")
+        endif()
+    endforeach()
+    add_custom_command(TARGET "${SIDECAR_TARGET}" POST_BUILD
+        COMMAND "${CARGO_EXECUTABLE}" run --quiet
+            --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/codegen/Cargo.toml"
+            --target-dir "${CMAKE_CURRENT_BINARY_DIR}/codegen-target" --
+            --check-early-start --cuobjdump "${CUOBJDUMP_EXECUTABLE}"
+            --library "$<TARGET_FILE:${SIDECAR_TARGET}>" ${_early_start_sources}
+        COMMENT "[strassen-kernels] checking that early kernels wait first (sm${STRASSEN_SM})"
+        VERBATIM
+    )
+endif()

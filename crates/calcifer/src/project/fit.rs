@@ -195,8 +195,7 @@ async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec
 async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
     // A packages checkout's first-party package from source (`_/pkg/fn`) is timed by its source's benchmarks; a project's own code
     // (`local/pkg/fn`), by nothing.
-    let (path, release) = job.target.split_once('@').unwrap_or((&job.target, ""));
-    if release.is_empty() && (job.source.is_none() || path.starts_with("local/")) {
+    if job.target.starts_with("local/") {
         return None;
     }
     let cpu = gpu.is_empty() && job.gpu;
@@ -595,20 +594,9 @@ fn loras_of(interface: &Interface, function: &str, made: &Map<String, Value>) ->
 
 async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, wanted: ::needs::Wants) -> Vec<api::machine::ModelRef> {
     let Ok(interface) = Interface::parse(package.document()) else { return vec![] };
-    let mut on_box: BTreeMap<String, String> = (made.get("models").and_then(Value::as_object).into_iter().flatten())
+    let on_box: BTreeMap<String, String> = (made.get("models").and_then(Value::as_object).into_iter().flatten())
         .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
         .collect();
-    if let Some(builtin) = package.builtin_override
-        && let Some(callable) = interface.callables.iter().find(|c| c.name == function)
-    {
-        let mut overrides = Vec::new();
-        crate::runs::apply_builtin_default_overrides(builtin, function, &callable.models, &mut overrides);
-        for choice in overrides {
-            if let Some(reference) = choice.reference {
-                on_box.entry(choice.slot).or_insert(reference);
-            }
-        }
-    }
     // Every slot of the package, by its path: a function's own, and those of the functions it calls.
     let slots: HashMap<&str, &Slot> = (interface.callables.iter())
         .flat_map(|callable| callable.models.iter().chain(interface.call_slots(callable)))

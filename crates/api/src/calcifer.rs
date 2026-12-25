@@ -65,7 +65,7 @@ pub struct SubmitRun {
     /// The Tensorhub origin the run belongs to.
     pub hub: String,
     pub kind: Kind,
-    /// What it runs, for people (`org/pkg/fn@release`).
+    /// What it runs, for people (`org/pkg/fn@release`); a built-in names the Cozy release its machine runs it on, once it began.
     pub target: String,
     /// The spec as it is sent to the machine, frozen at submit.
     pub spec: crate::machine::RunSpec,
@@ -1546,7 +1546,7 @@ pub struct Machine {
     pub unreachable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_since_ms: Option<i64>,
-    /// A booting rental's phase, as its Hub says it.
+    /// A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
     /// A booting rental's acquisition attempt, as its Hub says it.

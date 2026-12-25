@@ -395,14 +395,14 @@ fn named(function: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// The installation of `frame` holding code as a job names it: local code by its manifest's digest, a release by its package and
-/// its release when one is named, else any release of it, whose widths and times are about its own.
+/// its release when one is named, else any release of it, whose widths and times are about its own. A built-in is the machine's own.
 fn installed<'f>(frame: &'f StatusFrame, code: &str, release: &str) -> (Option<&'f v1::Environment>, bool) {
     let find = |held: &dyn Fn(&v1::Environment) -> bool| frame.environments.iter().rev().find(|e| held(e));
     if code.starts_with("sha256:") {
         let found = find(&|e| e.manifest == code);
         return (found, found.is_some());
     }
-    match find(&|e| e.package == code && (release.is_empty() || e.release == release)) {
+    match find(&|e| e.package == code && (release.is_empty() || e.release == release || crate::builtins::is_builtin(code))) {
         Some(found) => (Some(found), true),
         None => (find(&|e| e.package == code), false),
     }

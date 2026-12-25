@@ -34,6 +34,7 @@ use crate::author::child::{
     spawn_via_dispatcher,
 };
 use crate::exec::GraphFingerprint;
+use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
 use crate::author::host_tensor::HostTensor;
 use crate::author::llm::{
     CachedPrefixEntry, Chat, DetokenizeOpts, FastGraphInput, GenerateOptions, Generating,
@@ -1411,9 +1412,23 @@ pub trait RequestHost {
     fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
         (0, 0, 0, 0, 0)
     }
-    /// How many experts of each mixture layer a language model keeps on the card; `None` for all.
-    fn expert_slots(&self) -> Option<usize> {
+    /// Which mixtures of the language model in `slot` keep only some experts on the card, and how many; `None` for all.
+    fn expert_slots(&self, _slot: &str) -> Option<SlotLayers> {
         None
+    }
+    /// What the expert slots were chosen for.
+    #[allow(private_interfaces)]
+    fn expert_fit(&self, _step: GraphFingerprint) -> ExpertFitted {
+        ExpertFitted { step: true, draft_head: true }
+    }
+    /// Chooses the expert slots anew if `steps`, each with whether it is the draft head's, and `more` bytes of state don't
+    /// fit beside them. True if they changed.
+    fn fit_experts(&mut self, _steps: &[(&OpGraph, bool)], _more: u64) -> AuthorResult<bool> {
+        Ok(false)
+    }
+    /// Fewer expert slots, if a step failed with `err` for want of memory. False if there can't be fewer.
+    fn fewer_expert_slots(&mut self, _err: &AuthorError) -> bool {
+        false
     }
     #[allow(private_interfaces)]
     fn lookup_recorded_lm_graph(
@@ -2625,9 +2640,11 @@ impl<'r> Request<'r> {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);
     }
 
-    /// Record a non-fatal structured warning on the output receipt.
-    pub fn warn(&mut self, warning: serde_json::Value) {
-        self.host.borrow_mut().push_warning(warning);
+    /// Tells the person, in the run's record, what went otherwise than asked with `field`. The run goes on.
+    pub fn warn(&mut self, field: &str, reason: impl Into<String>) {
+        self.host.borrow_mut().push_warning(serde_json::json!({
+            "field": field, "kind": "warn", "requested": "", "applied": "", "reason": reason.into(), "source": "handler",
+        }));
     }
 
     /// Emit a complete pre-encoded container video (bytes, video/output receipt metadata, optional
@@ -7120,7 +7137,13 @@ impl RequestHost for SessionRequestHost<'_> {
                 let ceiling = cap.map_or(total, |c| total.min(c));
                 let mem_free = ceiling.saturating_sub(used);
                 let capped_free = cap.map_or(mem_free, |c| c.saturating_sub(pinned));
-                return Some(mem_free.min(capped_free));
+                let free = mem_free.min(capped_free);
+                // The system is asked how much RAM is free only if that matters, as this is called every round.
+                let experts = match free < super::llm::AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES {
+                    true => self.session.expert_bytes_that_can_leave(),
+                    false => 0,
+                };
+                return Some(free + experts);
             }
             return Some(hw.effective_cap_bytes().saturating_sub(pinned));
         }
@@ -7136,8 +7159,26 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.target().is_cuda && !self.is_handle_cuda_resident(handle_id)
     }
 
-    fn expert_slots(&self) -> Option<usize> {
-        self.session.request_spec().expert_slots.filter(|_| self.session.target().is_cuda)
+    fn expert_slots(&self, slot: &str) -> Option<SlotLayers> {
+        self.session.expert_slots(slot)
+    }
+
+    #[allow(private_interfaces)]
+    fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted {
+        self.session.expert_fitted(step)
+    }
+
+    fn fewer_expert_slots(&mut self, err: &AuthorError) -> bool {
+        self.session.fewer_expert_slots(err)
+    }
+
+    fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], more: u64) -> AuthorResult<bool> {
+        self.reclaim_dropped_handles();
+        // What running chats keep; saved prefixes nobody reads have no handle, and leave the card before experts do.
+        let mut live: Vec<_> = self.handles.values().map(|t| (t.id(), t.byte_len())).collect();
+        live.sort_unstable();
+        live.dedup();
+        self.session.fit_experts(steps, more + live.iter().map(|&(_, bytes)| bytes).sum::<u64>())
     }
 
     #[allow(private_interfaces)]
@@ -7192,6 +7233,7 @@ impl RequestHost for SessionRequestHost<'_> {
             };
             input_map.insert(val_id, exec_in);
         }
+        self.session.experts_make_way_for(self.handles.values().map(DeviceTensorId::id));
         let to_host = graph.outputs.first().filter(|_| first_to_host);
         let output_bindings = graph
             .unique_outputs()

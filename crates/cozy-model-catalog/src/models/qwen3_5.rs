@@ -235,9 +235,6 @@ const RECIPES: &[RecipeSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/qwen3.5",
     aliases: &[],
-    release: "0.9.0",
-    revision: 2,
-    updated_at: "2026-12-18T00:00:00Z",
     title: "Qwen3.5",
     summary: "Qwen3.5: questions and conversations about text, images and videos",
     runtime: RuntimeKind::NativeLlm,

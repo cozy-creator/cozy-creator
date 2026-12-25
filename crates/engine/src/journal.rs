@@ -230,41 +230,7 @@ pub(crate) struct ResultRecord {
     pub asset_bindings: Vec<AssetBinding>,
     /// How its executor served the request other than as sent; a memo answer repeats them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub adjustments: Vec<Adjustment>,
-}
-
-/// One request field its executor served other than as sent (the invoke reply's row).
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct Adjustment {
-    /// The request field's path: `steps`, `assets.2.asset`.
-    pub field: String,
-    pub kind: AdjustmentKind,
-    pub requested: String,
-    pub applied: String,
-    pub reason: String,
-    /// `handler`, or what the Runtime applied: `policy`, `checkpoint:…`, `adapter:…`.
-    pub source: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AdjustmentKind {
-    Adjusted,
-    Clamp,
-    Warn,
-    /// An input the function has no use for, left out (cl-944).
-    Ignored,
-}
-
-impl AdjustmentKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Adjusted => "adjusted",
-            Self::Clamp => "clamp",
-            Self::Warn => "warn",
-            Self::Ignored => "ignored",
-        }
-    }
+    pub adjustments: Vec<executor_api::Adjustment>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -336,6 +302,9 @@ pub(crate) struct Execution {
     /// What this machine had of what it loads, and what it fetched for it (`Account`), as first reckoned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<Account>,
+    /// The bytes one GPU must have available for it, known once a worker refused it for less.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_vram: Option<u64>,
     /// Its size by its function's own variables (`estimate.size`, cl-1286), as its plan read its request: what its time here is kept
     /// under (`timed`) and its measurements say. None: it declares none, and its input is guessed (`JobSize::of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,6 +344,17 @@ impl CallMemo {
 }
 
 impl Execution {
+    /// A worker refused it for want of GPU memory: it waits again, for a GPU that has `needs` bytes for it.
+    pub(crate) fn wait_for_vram(&mut self, needs: u64) -> io::Result<()> {
+        if !matches!(self.state, State::Starting | State::Running) || self.pending_completion.is_some() {
+            return Err(db_error("only an active attempt without an outcome waits again"));
+        }
+        (self.process, self.executor) = (None, None);
+        (self.running_revision, self.started_at_ms) = (0, 0);
+        self.needs_vram = Some(needs);
+        self.state = if self.cancel_actor.is_some() { State::Canceled } else { State::Queued };
+        Ok(())
+    }
     /// Its root run's acceptance order: GPU work queues by it.
     pub(crate) fn root_seq(&self) -> u64 {
         let root = if self.invocation.root.is_empty() { &self.id } else { &self.invocation.root };
@@ -649,6 +629,8 @@ pub(crate) struct Journal {
     in_memory: bool,
     /// What its runs' histories have yet to take.
     records: std::sync::Arc<crate::run_table::Records>,
+    /// The runs here that ended and whose outcome isn't written yet (`said`), each with its project.
+    unsaid: std::collections::HashMap<String, String>,
 }
 
 /// Result of purging one or more executions (or releasing terminal inputs / expired leases) from the journal.
@@ -694,7 +676,7 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
         .filter_map(|row| match decoded_execution(&row) {
             Ok(record) => Some(record),
             Err(error) => {
-                tracing::warn!("journal: skipping an unreadable execution row: {error}");
+                tracing::warn!("journal: skipping an unreadable execution row: {}", crate::private_io::kind(&error));
                 None
             }
         })
@@ -702,47 +684,65 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
 }
 
 pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
-    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
-    let code = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
-    match code {
-        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | FileLockingProtocolFailed | SystemIoFailure) => {
-            let why = match code {
-                Some(DiskFull) => FULL,
-                Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed) => HELD,
-                _ => FAILING,
-            };
-            io::Error::other(Unwritten { said: error.to_string(), why })
-        }
-        _ => io::Error::other(error.to_string()),
+    if let Some(error) = (&error as &dyn std::any::Any).downcast_ref::<serde_json::Error>() {
+        return io::Error::other(executor_api::misread(error));
     }
+    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
+    let any = &error as &dyn std::any::Any;
+    let sqlite = any.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error);
+    let why = sqlite.and_then(|error| match error.code {
+        DiskFull => Some(FULL),
+        DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed => Some(HELD),
+        CannotOpen | SystemIoFailure => Some(FAILING),
+        _ => None,
+    });
+    let misread = any.downcast_ref::<serde_json::Error>().map(executor_api::misread);
+    let open = (any.downcast_ref::<&'static str>().map(|text| (*text).to_owned()))
+        .or_else(|| sqlite.map(|error| format!("SQLite error {}", error.extended_code)))
+        .or_else(|| misread.clone())
+        .or_else(|| any.downcast_ref::<io::Error>().and_then(openly));
+    io::Error::other(Unrecorded { said: misread.unwrap_or_else(|| error.to_string()), why, open })
 }
-/// The journal takes no write now: another program holds it, or its disk is full or failing. The same write may work later.
+/// What the journal or a project's records couldn't do.
 #[derive(Debug)]
-pub(crate) struct Unwritten {
+struct Unrecorded {
     said: String,
-    /// What a run that waits for it waits for, in a person's words.
-    why: &'static str,
+    /// What a run that waits for it waits for, in a person's words: another program holds the records, or their disk is full or
+    /// failing. The same write may work later.
+    why: Option<&'static str>,
+    /// What any log may say of it: a number or words of our own, nothing of a project's.
+    open: Option<String>,
 }
 const HELD: &str = "waiting for another program, which has this machine's records open";
 const FULL: &str = "waiting for room: the disk is full";
 const FAILING: &str = "waiting for the disk, which can't be written to now";
-impl std::fmt::Display for Unwritten {
+impl std::fmt::Display for Unrecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.said)
     }
 }
-impl std::error::Error for Unwritten {}
+impl std::error::Error for Unrecorded {}
 pub(crate) fn unwritten(error: &io::Error) -> bool {
     waits_for(error).is_some()
 }
 /// What a run waits for whose write was refused with `error`, if the same write may work later.
 pub(crate) fn waits_for(error: &io::Error) -> Option<&'static str> {
-    error.get_ref()?.downcast_ref::<Unwritten>().map(|unwritten| unwritten.why)
+    if crate::project_objects::held_open(error) {
+        return Some("waiting for another program, which has this project's records open");
+    }
+    error.get_ref()?.downcast_ref::<Unrecorded>()?.why
+}
+/// What any log may say of `error` beside its kind.
+pub(crate) fn openly(error: &io::Error) -> Option<String> {
+    match error.raw_os_error() {
+        Some(code) => Some(format!("os error {code}")),
+        None => error.get_ref()?.downcast_ref::<Unrecorded>()?.open.clone(),
+    }
 }
 /// The error of a write that did not reach the journal's file.
 pub(crate) fn not_written(error: &io::Error) -> io::Error {
     let why = if error.kind() == io::ErrorKind::StorageFull { FULL } else { FAILING };
-    io::Error::other(Unwritten { said: error.to_string(), why })
+    io::Error::other(Unrecorded { said: error.to_string(), why: Some(why), open: openly(error) })
 }
 /// Keeps the first error of a pass that goes on past it, naming the run; one that may pass by itself goes before one that won't.
 pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error) {
@@ -750,13 +750,9 @@ pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error)
         *first = Some(said_of(format_args!("run {id}"), error));
     }
 }
-/// `error`, said of `what`: [`Unwritten`] still, if it was.
+/// `error`, said of `what`: one that may pass by itself still.
 pub(crate) fn said_of(what: impl std::fmt::Display, error: &io::Error) -> io::Error {
-    let said = format!("{what}: {error}");
-    match waits_for(error) {
-        Some(why) => io::Error::other(Unwritten { said, why }),
-        None => io::Error::other(said),
-    }
+    io::Error::other(Unrecorded { said: format!("{what}: {error}"), why: waits_for(error), open: openly(error) })
 }
 fn encoded(value: &impl Serialize) -> io::Result<String> {
     serde_json::to_string(value).map_err(db_error)
@@ -870,7 +866,7 @@ impl InstallationRows {
                     tracing::warn!(
                         actor = %actor,
                         alias = %alias,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "skipping undecodable cached installation row"
                     );
                     continue;
@@ -1065,6 +1061,7 @@ impl Journal {
             durable: std::sync::Arc::new(durable),
             in_memory: false,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1110,6 +1107,7 @@ impl Journal {
             durable: unflushed(),
             in_memory: true,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1138,6 +1136,7 @@ impl Journal {
             durable: unflushed(),
             in_memory: true,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1494,6 +1493,7 @@ impl Journal {
             durable: unflushed(),
             in_memory: true,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1523,6 +1523,7 @@ impl Journal {
             durable: unflushed(),
             in_memory: true,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1559,7 +1560,7 @@ impl Journal {
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
-        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default() })
+        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default(), unsaid: Default::default() })
     }
 
     /// A locking project leaves nothing here (cl-984): every row of its runs and every row its scope keyed goes, their
@@ -1753,7 +1754,7 @@ impl Journal {
                     tracing::warn!(
                         actor = %record.actor,
                         alias = %record.alias,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "overwriting undecodable cached installation row"
                     );
                     true
@@ -2127,7 +2128,7 @@ impl Journal {
                         tracing::warn!(
                             actor = %real,
                             position,
-                            %error,
+                            error = crate::private_io::kind(&error),
                             "skipping undecodable cached warm set row"
                         );
                         continue;
@@ -2153,7 +2154,7 @@ impl Journal {
                         actor = %actor,
                         installation = %installation,
                         preparation = %id,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "skipping undecodable cached preparation row"
                     );
                 }
@@ -2192,7 +2193,7 @@ impl Journal {
                     tracing::warn!(
                         actor = %record.actor,
                         preparation = %record.id,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "overwriting undecodable cached preparation row"
                     );
                 }
@@ -2245,7 +2246,7 @@ impl Journal {
                 tracing::warn!(
                     actor = %actor,
                     owner = %owner,
-                    %error,
+                    error = crate::private_io::kind(&error),
                     "overwriting undecodable cached native output row"
                 );
             }
@@ -2663,7 +2664,8 @@ impl Journal {
         id: &str,
         events: Vec<u8>,
     ) -> io::Result<Vec<u8>> {
-        if !self.get(id)?.state.terminal() {
+        let record = self.get(id)?;
+        if !record.state.terminal() {
             return Err(db_error(
                 "terminal projection requires durable terminal custody",
             ));
@@ -2677,7 +2679,14 @@ impl Journal {
                 params![id, write_payload(&self.connection, id, "terminal", &events)?],
             )
             .map_err(db_error)?;
+        self.said(&record);
         Ok(events)
+    }
+
+    /// `record` ended, and its outcome is written or can't be now: nothing of it is written any more.
+    pub(crate) fn said(&mut self, record: &Execution) {
+        self.unsaid.remove(&record.id);
+        self.rested(record.invocation.local_private.as_ref());
     }
 
     /// `actor`'s runs accepted as one admission, in one transaction (cl-816): each referencing its
@@ -2685,6 +2694,13 @@ impl Journal {
     /// preparation ends, for a restart to prepare it again. Each answers the run, and whether it
     /// is new; an id that names another spec or an update, or is invalid, is refused alone.
     pub(crate) fn accept_runs(&mut self, actor: &str, runs: Vec<Accepting<'_>>) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
+        let project = runs.first().and_then(|run| run.invocation.local_private.clone());
+        let accepted = self.accept_runs_kept(actor, runs);
+        // Refused, a run leaves its project as it was.
+        self.rested(project.as_ref());
+        accepted
+    }
+    fn accept_runs_kept(&mut self, actor: &str, runs: Vec<Accepting<'_>>) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
         let began = std::time::Instant::now();
         let tx = self
             .connection
@@ -2716,6 +2732,13 @@ impl Journal {
     /// Reserves an absent run as canceled in the same transaction namespace as acceptance.
     /// An accepted run is returned for normal cancellation; its spec/outcome is never replaced.
     pub(crate) fn reserve_run_cancellation(&mut self, actor: &str, id: &str) -> io::Result<Execution> {
+        let reserved = self.reserve_run_canceled(actor, id);
+        if reserved.is_err() {
+            self.rested(crate::private_io::current().as_ref());
+        }
+        reserved
+    }
+    fn reserve_run_canceled(&mut self, actor: &str, id: &str) -> io::Result<Execution> {
         validate_scope(actor, id, id)?;
         let key = format!("run:{}", encoded(&(actor, stored_id(crate::private_io::current().as_ref(), id)))?);
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2738,6 +2761,7 @@ impl Journal {
         tx.execute("UPDATE executions SET record=?1,state='canceled',updated_ms=?2 WHERE id=?3",
             params![encoded_execution(&record)?, timestamp(), record.id]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        self.ended(&record);
         Ok(record)
     }
 
@@ -2896,16 +2920,35 @@ impl Journal {
                 message: "the machine restarted while this run was preparing; run it again".into(),
             };
             if let Err(error) = self.end_preparation(&id, Outcome::Failed(failure)) {
-                tracing::warn!(run = %id, "an interrupted preparation can't be read, and stays: {error}");
+                tracing::warn!(run = %id, "an interrupted preparation can't be read, and stays: {}", crate::private_io::kind(&error));
             }
         }
         Ok(())
     }
 
-    /// The runs started here and not ended, by their callers' ids: what a restart would end.
-    pub(crate) fn started(&self) -> io::Result<Vec<String>> {
-        let mut statement = self.connection.prepare("SELECT COALESCE(request_id, CAST(id AS TEXT)) FROM executions WHERE state IN ('starting','running') ORDER BY id").map_err(db_error)?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)?;
+    /// Active executions (`state IN ('starting','running')`, ordered by `id`) as `(id, caller_id)`
+    /// pairs: what a restart would end on an unscoped machine.
+    pub(crate) fn started_ids(&self) -> io::Result<Vec<(String, String)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT CAST(id AS TEXT), COALESCE(request_id, CAST(id AS TEXT)) FROM executions WHERE state IN ('starting','running') ORDER BY id")
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)
+    }
+
+    /// Active execution row IDs (`state IN ('starting','running')`, ordered by `id`) without
+    /// reading caller `request_id`s or payloads (used by sealed-vault update drain).
+    pub(crate) fn started_execution_ids(&self) -> io::Result<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT CAST(id AS TEXT) FROM executions WHERE state IN ('starting','running') ORDER BY id")
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
 
@@ -2943,7 +2986,7 @@ impl Journal {
             let (id, actor, body) = row.map_err(db_error)?;
             match read_payload(&self.connection, &id, "spec", &body) {
                 Ok(body) => ready.push((id, actor, body)),
-                Err(error) => tracing::warn!(run = %id, "private or unreadable preparation remains deferred: {error}"),
+                Err(error) => tracing::warn!(run = %id, "private or unreadable preparation remains deferred: {}", crate::private_io::kind(&error)),
             }
         }
         Ok(ready)
@@ -3332,6 +3375,10 @@ fn insert(
         invocation.root = parent.root_seq().to_string();
         invocation.family = parent.family().unwrap_or_default().into();
     }
+    // Until its project has no unfinished run (`Journal::rested`).
+    if let Some(scope) = &invocation.local_private {
+        crate::private_io::records(scope)?.keep()?;
+    }
     let objects: Vec<_> = invocation
         .inputs
         .iter()
@@ -3371,6 +3418,7 @@ fn insert(
         width: 0,
         fetched: None,
         needs: None,
+        needs_vram: None,
         size: None,
         executor: None,
         result: None,
@@ -3753,7 +3801,11 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let (record, payloads) = crate::project_objects::together(|| Self::transition(&tx, id, progress, change, also));
-        Self::commit_naming(tx, record.and_then(|record| owed.wait().map(|()| record)), payloads)
+        let (record, ended) = Self::commit_naming(tx, record.and_then(|record| owed.wait().map(|()| record)), payloads)?;
+        if ended {
+            self.ended(&record);
+        }
+        Ok(record)
     }
     /// `done`, once `tx` is committed. Its rows name `payloads`, which are on disk before them, and go again if the journal took no row.
     fn commit_naming<T>(tx: rusqlite::Transaction<'_>, done: io::Result<T>, mut payloads: crate::project_objects::Owed) -> io::Result<T> {
@@ -3772,13 +3824,30 @@ impl Journal {
         payloads.take_back();
         Err(error)
     }
+    /// `record` ended just now. A root's outcome is still to be written (`said`).
+    fn ended(&mut self, record: &Execution) {
+        let Some(project) = &record.invocation.local_private else { return };
+        if record.invocation.parent.is_empty() {
+            self.unsaid.insert(record.id.clone(), project.project_id.clone());
+        }
+        self.rested(Some(project));
+    }
+    /// Other programs may write to `project`'s records again (`insert`) if each of its runs here has ended, with its outcome written.
+    fn rested(&self, project: Option<&api::machine::LocalPrivateStorage>) {
+        let Some(project) = project else { return };
+        let unsaid = self.unsaid.values().any(|of| *of == project.project_id);
+        if !unsaid && matches!(self.private_active(&project.project_id), Ok(false)) {
+            crate::private_io::let_go(&project.project_id);
+        }
+    }
+    /// The record as `change` left it, and whether it ended by that.
     fn transition(
         tx: &rusqlite::Transaction<'_>,
         id: &str,
         progress: Option<&ProgressSnapshot>,
         change: impl FnOnce(&mut Execution) -> io::Result<bool>,
         also: impl FnOnce(&rusqlite::Transaction<'_>, &Execution) -> io::Result<()>,
-    ) -> io::Result<Execution> {
+    ) -> io::Result<(Execution, bool)> {
         let record: Option<String> = tx
             .query_row("SELECT record FROM executions WHERE id=?1", [id], |row| {
                 row.get(0)
@@ -3839,7 +3908,8 @@ impl Journal {
             }
             also(tx, &record)?;
         }
-        Ok(record)
+        let ended = !was_terminal && record.state.terminal();
+        Ok((record, ended))
     }
 
     /// Journal one product on a started execution's output log. Its event sequence is the
@@ -4022,17 +4092,13 @@ impl Journal {
         )?;
         Ok(appended.then_some(record.revision))
     }
-    pub(crate) fn calls(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// The execution's settled calls after sequence `after`, oldest first.
+    pub(crate) fn calls(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
-    pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// Its log lines, likewise.
+    pub(crate) fn logs(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
 
     /// What the execution's executor measured of its latest attempt (`run watch`).
@@ -4054,17 +4120,30 @@ impl Journal {
         }
     }
 
-    /// The execution's output log, oldest first.
-    pub(crate) fn products(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// Its outputs, likewise.
+    pub(crate) fn products(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
-    fn stored(&self, query: &str, id: &str) -> io::Result<Vec<StoredProduct>> {
+    /// Does `then` once, as this connection comes to read `table`.
+    #[cfg(test)]
+    pub(crate) fn as_it_reads(&mut self, table: &'static str, then: impl FnOnce() + Send + 'static) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let mut then = Some(then);
+        let hook = move |asked: AuthContext<'_>| {
+            if matches!(asked.action, AuthAction::Read { table_name, .. } if table_name == table) {
+                if let Some(then) = then.take() {
+                    then();
+                }
+            }
+            Authorization::Allow
+        };
+        self.connection.authorizer(Some(hook)).unwrap();
+    }
+    fn stored(&self, query: &str, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
         let mut statement = self.connection.prepare(query).map_err(db_error)?;
         let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
-        let rows = statement.query_map([id], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let rows = statement.query_map(params![id, after], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
         rows.filter_map(|row| {
             let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
                 Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
@@ -4151,6 +4230,11 @@ impl Journal {
             };
             Ok(true)
         })
+    }
+
+    /// See [`Execution::wait_for_vram`].
+    pub(crate) fn wait_for_vram(&mut self, id: &str, needs: u64) -> io::Result<Execution> {
+        self.update(id, |record| record.wait_for_vram(needs).map(|()| true))
     }
 
     /// The GPUs root `id` took as its first call bound its lane (cl-1187): what its later calls and its time count.
@@ -4640,7 +4724,7 @@ mod tests {
         let mut journal = Journal::open(&root).unwrap();
         let kept = journal.get(&id).unwrap();
         assert_eq!((kept.state, kept.submission.unwrap().preparation_id.as_str()), (State::Starting, "prepared"));
-        assert!(journal.logs(&id).unwrap().is_empty());
+        assert!(journal.logs(&id, 0).unwrap().is_empty());
         let again = journal.requeue_unstarted(&id).unwrap();
         assert_eq!(again.state, State::Queued);
         assert!(again.revision > told);
@@ -4948,6 +5032,7 @@ mod tests {
             width: 1,
             fetched: None,
             needs: None,
+            needs_vram: None,
             size: None,
             executor: Some(ExecutorFacts::observed(1, "1".into(), "1".into()).with_memory_limit(cap)),
             result: None,
@@ -5026,6 +5111,7 @@ mod tests {
             width: 1,
             fetched: None,
             needs: None,
+            needs_vram: None,
             size: None,
             executor: None,
             result: None,

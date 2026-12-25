@@ -282,7 +282,7 @@ pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
     drop(checked);
     let mut conn = connect(path, false)?;
     require_current(&conn, path)?;
-    configure(&mut conn, path)?;
+    configure(&mut conn, path, "FULL")?;
     Ok(conn)
 }
 
@@ -394,11 +394,13 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     }
 }
 
-fn configure(conn: &mut Connection, path: &Path) -> Result<(), Error> {
+/// `synchronous`: SQLite's word for what it flushes, `FULL` for every database somebody may open.
+fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<(), Error> {
     let e = |error| sql(path, error);
+    conn.pragma_update(None, "synchronous", synchronous).map_err(e)?;
     conn.pragma_update(None, "journal_mode", "WAL").map_err(e)?;
-    conn.pragma_update(None, "synchronous", "FULL").map_err(e)?;
     conn.execute_batch(super::journal::UNSEEN_SCHEMA).map_err(e)?;
+    conn.execute_batch(super::journal::DRAFTS).map_err(e)?;
     conn.execute_batch(super::journal::PLACEMENTS).map_err(e)?;
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
     conn.execute_batch(super::journal::WORDS).map_err(e)?;
@@ -1272,17 +1274,18 @@ pub(crate) fn keep_answer(conn: &Connection, key: &str, digest: &str, status: u1
 
 /// Exclusively create a fresh current database. Existing paths, including incomplete stages, are preserved.
 pub(crate) fn create(path: &Path, stored: &Stored, ops: &[OpRow], asked: &[(String, String)]) -> Result<(), Error> {
-    create_with_key(path,stored,ops,asked,None)
+    whole(create_with_key(path,stored,ops,asked,None)?, path)
 }
 
-pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(String,String)],key:Option<&(String,String)>)->Result<(),Error> {
+/// Nothing of it is flushed until it's `whole`: nobody opens it before.
+pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(String,String)],key:Option<&(String,String)>)->Result<Connection,Error> {
     OpenOptions::new().write(true).create_new(true).open(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             Error::new(Kind::Conflict, "project_db_exists", format!("{} already exists. Keep it, and choose a new path for the database.", path.display()))
         } else { err(path, error) }
     })?;
     let mut conn = connect(path, false)?;
-    configure(&mut conn, path)?;
+    configure(&mut conn, path, "OFF")?;
     initialize_current(&mut conn, path,key)?;
     let mut fresh = stored.clone();
     crdt::identify(&Stored::default(), &mut fresh);
@@ -1291,9 +1294,17 @@ pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(St
     let extra = Extra { asked: asked.iter().map(|(digest, text)| (digest.clone(), Some(text.clone()))).collect(), ops, ..Default::default() };
     fresh.seq = 0;
     commit(&mut conn, path, &Stored::default(), &mut fresh, &extra, vec![], || (), || ())?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(|e| err(path, e))?;
-    drop(conn);
-    Ok(())
+    Ok(conn)
+}
+
+/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk.
+pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
+    let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).map_err(|e| sql(path, e))?;
+    conn.close().map_err(|(_, e)| sql(path, e))?;
+    if occupied != 0 {
+        return Err(Error::new(Kind::Unavailable, "project_db", format!("{} is held by another program.", path.display())));
+    }
+    OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()).map_err(|e| err(path, e))
 }
 
 /// What the WAL holds moved into the database, from a connection of its own, as far as readers let it: writes go on meanwhile.
@@ -1723,7 +1734,7 @@ pub(super) fn create_from_synced(
         })?;
     let e = |error: rusqlite::Error| sql(path, error);
     let mut conn = connect(path, false)?;
-    configure(&mut conn, path)?;
+    configure(&mut conn, path, "FULL")?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(e)?;

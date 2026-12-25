@@ -32,11 +32,7 @@ pub(crate) fn validate_package(ctx: &Context, package: &str, cwd: &std::path::Pa
     if api::target::written_as_path(package) {
         return Err(Error::not_found("target_not_found", format!("Package directory or script not found: {package}")));
     }
-    let invalid = || Error::new(Kind::Usage, "package_ref_invalid", format!("{package:?} is not [org/]name[@release]"));
-    match api::target::Published::parse(package.trim()).map_err(|_| invalid())? {
-        api::target::Published { function: None, .. } | api::target::Published { owned: Some(_), .. } => Ok(None),
-        _ => Err(invalid()),
-    }
+    api::target::Published::package(package).map(|_| None)
 }
 
 impl PreparedPackage {

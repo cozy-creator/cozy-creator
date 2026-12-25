@@ -439,7 +439,7 @@ impl PackagesStore {
             return Arc::clone(&cached.entries);
         }
         let mut map = BTreeMap::new();
-        if let Ok(index) = self.read_index() {
+        if let Ok(index) = self.named() {
             for record in index.packages.values() {
                 if let Some(interface) = self.load_interface(record) {
                     map.insert(
@@ -482,7 +482,7 @@ impl PackagesStore {
                 ),
             ));
         }
-        refuse_removed(&package)?;
+        refuse_taken(&package)?;
 
         let version = normalize_version(&input.version)?;
         let sha256 = validate_wasm_bytes(&input.wasm_bytes, input.expected_sha256.as_deref())?;
@@ -662,7 +662,13 @@ impl PackagesStore {
     /// Built-in packages are loudly refused with `409 Conflict` (`builtin_package_cannot_uninstall`).
     pub(crate) fn uninstall(&self, org: &str, name: &str) -> Result<UninstalledPackage, Error> {
         let package = validate_package_name(&format!("{org}/{name}"))?;
-        if builtins::is_builtin(&package) {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut index = self.read_index()?;
+        if builtins::is_builtin(&package) && !index.packages.contains_key(&package) {
             return Err(Error::conflict(
                 "builtin_package_cannot_uninstall",
                 format!(
@@ -671,13 +677,6 @@ impl PackagesStore {
                 ),
             ));
         }
-
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let mut index = self.read_index()?;
         let Some(removed) = index.packages.remove(&package) else {
             return Err(Error::not_found(
                 "package_not_installed",
@@ -716,7 +715,12 @@ impl PackagesStore {
         let index = self.read_index()?;
         for record in index.packages.values() {
             if self.verify_entry_present(record) {
-                out.push(record.to_installed_package());
+                let mut held = record.to_installed_package();
+                if builtins::is_own(&record.package) {
+                    held.tools.clear();
+                    held.summary = "It doesn't run any more: its name belongs to a package of Cozy's own now. Install it under another name.".into();
+                }
+                out.push(held);
             }
         }
         Ok(out)
@@ -738,7 +742,7 @@ impl PackagesStore {
 
     /// Every canvas tool declared by locally installed `.wasm` packages.
     pub(crate) fn tools(&self) -> Vec<Tool> {
-        let Ok(index) = self.read_index() else {
+        let Ok(index) = self.named() else {
             return vec![];
         };
         let mut tools = vec![];
@@ -761,7 +765,7 @@ impl PackagesStore {
         let plain = node::plain(tool_id.trim());
         let parsed = Published::parse(plain).ok()?;
         let canonical = validate_package_name(&parsed.package).ok()?;
-        let index = self.read_index().ok()?;
+        let index = self.named().ok()?;
         let record = index.packages.get(&canonical)?;
         let interface = self.load_interface(record)?;
         let tools = tool::tools_of(&record.package, &record.version, &interface, &record.summary);
@@ -775,7 +779,7 @@ impl PackagesStore {
     /// Look up an installed `.wasm` package's parsed [`Interface`] and canonical package name.
     pub(crate) fn interface_of(&self, package: &str) -> Option<(String, Interface)> {
         let canonical = validate_package_name(package).ok()?;
-        let index = self.read_index().ok()?;
+        let index = self.named().ok()?;
         let record = index.packages.get(&canonical)?;
         let interface = self.load_interface(record)?;
         Some((record.package.clone(), interface))
@@ -792,7 +796,7 @@ impl PackagesStore {
     /// `module.wasm` path, `interface.json`, and optional `signature.json` for execution.
     pub(crate) fn resolve_installed(&self, package: &str) -> Option<InstalledWasm> {
         let canonical = validate_package_name(package).ok()?;
-        let index = self.read_index().ok()?;
+        let index = self.named().ok()?;
         let record = index.packages.get(&canonical)?;
         if !self.verify_entry_present(record) {
             return None;
@@ -1033,6 +1037,13 @@ impl PackagesStore {
         Interface::parse(&doc).ok()
     }
 
+    /// The installed packages that a name finds: one from before its name was a package of Cozy's own isn't any more.
+    fn named(&self) -> Result<InstalledIndex, Error> {
+        let mut index = self.read_index()?;
+        index.packages.retain(|package, _| !builtins::is_own(package));
+        Ok(index)
+    }
+
     fn read_index(&self) -> Result<InstalledIndex, Error> {
         check_not_symlink(&self.root)?;
         if !self.root.exists() {
@@ -1110,7 +1121,7 @@ fn builtin_to_installed(builtin: &builtins::BuiltinPackage) -> InstalledPackage 
         summary: builtin.summary.to_owned(),
         source: PackageSource::Builtin,
         runtime: Some(builtin.runtime.as_str().to_owned()),
-        version: builtin.release.to_owned(),
+        version: api::RELEASE.to_owned(),
         sha256: None,
         size_bytes: None,
         wit_version: None,
@@ -1128,11 +1139,14 @@ pub(crate) fn is_valid_sha256(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Refuses a package under the name of a model that left the catalog.
-pub(crate) fn refuse_removed(package: &str) -> Result<(), Error> {
-    let Some(model) = builtins::removed(package) else { return Ok(()) };
-    Err(Error::conflict("package_name_taken", format!("{} is the name of {}, a model Cozy had built in.", shown(package), model.title))
-        .remedy("Install it under another name."))
+/// Refuses a package under the name of a model that left the catalog, or of an account named as a package of Cozy's own.
+pub(crate) fn refuse_taken(package: &str) -> Result<(), Error> {
+    let taken = match (builtins::removed(package), package.split_once('/')) {
+        (Some(model), _) => format!("{} is the name of {}, a model Cozy had built in.", shown(package), model.title),
+        (None, Some((org, _))) if org != ROOT && builtins::is_own(org) => format!("{org} is the name of a package of Cozy's own."),
+        _ => return Ok(()),
+    };
+    Err(Error::conflict("package_name_taken", taken).remedy("Install it under another name."))
 }
 
 /// Validate a package name (`org/name` or bare `name` normalized to `_/name`).
@@ -1645,6 +1659,39 @@ mod tests {
         fs::write(&big_iface, vec![b' '; MAX_META_BYTES + 1]).unwrap();
         let err = PackagesStore::read_local_interface(&big_iface).unwrap_err();
         assert_eq!(err.code, "package_interface_too_large");
+    }
+
+    /// A package had its name before a built-in did: the name is the built-in's now wherever it's looked up, and the package is still
+    /// listed and uninstalled as any other.
+    #[test]
+    fn a_name_that_became_a_built_ins_is_only_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PackagesStore::new(dir.path().join("packages"));
+        let install = |package: &str| {
+            store.install(InstallInput {
+                package: package.into(), version: "0.2.0".into(), summary: "Mine".into(), wasm_bytes: sample_wasm(), expected_sha256: None,
+                interface_doc: sample_interface(), wit_version: None, signature: None, origin: None,
+            }).unwrap()
+        };
+        let module = store.root().join(install("klein").sha256.unwrap()).join(MODULE_FILE);
+        assert!(store.resolve_installed("klein").is_some());
+        // As an earlier Cozy left it.
+        let index = store.root().join(INDEX_FILE);
+        fs::write(&index, fs::read_to_string(&index).unwrap().replace("_/klein", "_/flux.3-klein")).unwrap();
+        let kept = module.with_file_name(PACKAGES_SUBDIR);
+        fs::rename(kept.join("_/klein"), kept.join("_/flux.3-klein")).unwrap();
+        let looked_up = || (store.resolve_installed("flux.3-klein").is_some(), store.interface_of("flux.3-klein").is_some(), store.installed_title("flux.3-klein"), store.tools().len());
+        assert_eq!(looked_up(), (false, false, None, 0));
+
+        // The same module under another name, and that one gone again.
+        install("acme/other");
+        store.uninstall("acme", "other").unwrap();
+        let listed: Vec<_> = store.list_installed().unwrap().into_iter().filter(|held| held.source == PackageSource::Wasm).collect();
+        let [held] = &listed[..] else { panic!("{listed:?}") };
+        assert!(held.removable && held.tools.is_empty() && held.summary.contains("its name belongs to a package of Cozy's own"), "{held:?}");
+        assert!(module.is_file());
+        assert!(store.uninstall("_", "flux.3-klein").unwrap().removed_blob && !module.exists());
+        assert_eq!(store.uninstall("_", "flux.3-klein").unwrap_err().code, "builtin_package_cannot_uninstall");
     }
 
     #[test]

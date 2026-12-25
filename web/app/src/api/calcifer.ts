@@ -304,7 +304,11 @@ rendering?: number | null,
  * The versions that landed beside an approved one that this person hasn't looked at (cl-928). Calcifer's own (`state.db`), never the
  * project's: each person has theirs. `POST …/versions/{number}/seen` clears one.
  */
-unseen?: Array<number>, };
+unseen?: Array<number>,
+/**
+ * Its drafts on this computer; none if it had none since the project was opened.
+ */
+drafts?: Drafts | null, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -794,6 +798,17 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
  * Content's name on the wire: `sha256:` and 64 lowercase hex characters.
  */
 export type Digest = string;
+
+/**
+ * What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
+ * Also what `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}` takes, where the address has its `id`.
+ */
+export type Draft = { id: string, number: number, at_ms: number, active: boolean, tool: string | null, fields: { [key in string]: JsonValue }, };
+
+/**
+ * A box's drafts, newest first, as they were at `rev`: of two answers the one with the higher `rev` is later.
+ */
+export type Drafts = { rev: number, takes: Array<Draft>, };
 
 /**
  * `DELETE /v1/machines/{name}[?force=true]`: `changed` is false when it had ended already. While
@@ -1537,7 +1552,7 @@ status?: MachineStatus | null,
  */
 unreachable?: string | null, unreachable_since_ms?: number | null,
 /**
- * A booting rental's phase, as its Hub says it.
+ * A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
  */
 boot?: string | null,
 /**

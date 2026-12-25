@@ -44,6 +44,16 @@ int launch_ssm_conv_state(const StrassenGgmlSsmConvStateDesc & desc, cudaStream_
 int launch_topk_moe(const StrassenGgmlTopkMoeDesc & desc, cudaStream_t stream);
 int launch_rope(const StrassenGgmlRopeDesc & desc, cudaStream_t stream);
 
+// Dense weights with up to 8 rows (`mmvf_inst.cu`, wraps upstream `mmvf.cu`)
+int launch_mul_mat_vec_f(
+    const void * weight, ggml_type weight_type, const void * x, ggml_type x_type, float * out,
+    int cols, int rows, int batch, cudaStream_t stream);
+
+// RMS norm and its weight (`norm_inst.cu`, wraps upstream `norm.cu`)
+int launch_rms_norm(
+    const void * x, ggml_type type, const float * weight, int weight_rows, void * out,
+    int cols, int rows, int batch, float eps, cudaStream_t stream);
+
 // The k largest of each row (`top_k_inst.cu`, wraps upstream `top-k.cu`)
 void launch_top_k(ggml_cuda_pool & pool, const float * x, int32_t * ids, int ncols, int nrows, int k, cudaStream_t stream);
 

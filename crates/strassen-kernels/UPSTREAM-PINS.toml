@@ -47,7 +47,7 @@ used_by = [
 repo = "https://github.com/NVIDIA/cudnn-frontend"
 tag = "v1.35.1"
 commit = "9fcfa0e86cff618778fcfb9eb0e96b541dcf2cef"
-license = "MIT"
+license = "Apache-2.0 AND MIT"
 used_by = [
     "csrc/shims/cudnn_fe.cpp",
 ]
@@ -61,7 +61,9 @@ used_by = [
     "CMakeLists.txt",
     "csrc/shims/ggml_cuda_bridge.cu",
     "csrc/shims/ggml_cuda_stubs.cpp",
+    "csrc/shims/ggml/mmvf_inst.cu",
     "csrc/shims/ggml/mmvq_inst.cu",
+    "csrc/shims/ggml/norm_inst.cu",
     "csrc/shims/ggml/mmq_launcher.cuh",
     "csrc/shims/ggml/fattn_vec_launcher.cuh",
     "csrc/shims/ggml/gdn_ssm_inst.cu",

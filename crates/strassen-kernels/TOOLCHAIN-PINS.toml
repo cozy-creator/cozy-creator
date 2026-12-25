@@ -6,7 +6,8 @@ schema_version = 1
 
 [linux]
 cuda_version = "13.2.0"
-cuda_container_image = "nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a"
+# glibc 2.28, the oldest that scripts/patch-installers.sh names: a library needs the glibc it was built on (cr-538).
+cuda_container_image = "nvidia/cuda:13.2.0-devel-rockylinux8@sha256:3fd901e4420f5a65ed2540677501b96b1d66488220378898416a3b4b635cb8fe"
 cudnn_version = "9.29.0.40"
 
 [windows]
@@ -27,6 +28,10 @@ libnvvm_path = "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.51-archive.zi
 libnvvm_sha256 = "ef2a24cf40f9394e2f13df5a8a7315c65325103006a53692cd12b8c48431e372"
 libnvfatbin_path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"
 libnvfatbin_sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a"
+cuda_cuobjdump_path = "cuda_cuobjdump/windows-x86_64/cuda_cuobjdump-windows-x86_64-13.2.51-archive.zip"
+cuda_cuobjdump_sha256 = "85df7d24fa3dc534be028b655d77ec778f854eb3d9cef82b004bea65fe320976"
+cuda_nvdisasm_path = "cuda_nvdisasm/windows-x86_64/cuda_nvdisasm-windows-x86_64-13.2.51-archive.zip"
+cuda_nvdisasm_sha256 = "6d0e586686edf08164d1ef4b1af0defb9b65fc3dc27c19dec226b7e50a3c7a13"
 cudnn_version = "9.29.0.40"
 
 [macos]

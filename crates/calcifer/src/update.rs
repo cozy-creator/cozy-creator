@@ -1,9 +1,9 @@
 //! `POST /v1/machines/{name}/update`: a machine's native Engine (`cozy` binary), Strassen runtime
 //! binaries/bundle (`--strassen`), and machine settings (`--gpu-memory-limit`, `--mode`).
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Instant};
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path as UrlPath, State},
     http::StatusCode,
@@ -16,16 +16,11 @@ use api::{
 use serde_json::Value;
 
 use crate::{
-    api::{Api, IdempotencyKey, Refusal, parse},
+    api::{Api, IdempotencyKey, MutationLease, Refusal, parse},
     machines::{Machines, internal},
     rentals::hub_refusal,
     store::{RunJournal, RunRow},
 };
-
-/// The release this cozy is, or a dev build was built from (`0.25.0`, the RC's `0.26.0-dev`): what a release can fetch.
-pub(crate) fn this_release() -> &'static str {
-    ::api::VERSION.split('+').next().unwrap_or(::api::VERSION)
-}
 
 /// Whether this cozy is a dev build (the RC's `0.26.0-dev+g…`, a release's `+dev.g…`): no release of it to fetch.
 pub(crate) fn dev_build() -> bool {
@@ -34,7 +29,7 @@ pub(crate) fn dev_build() -> bool {
 
 /// Whether this cozy is the open RC's dev version (`0.26.0-dev+g…`, cl-976): a minor no release or worker image is on yet.
 pub(crate) fn rc_version() -> bool {
-    this_release().contains('-')
+    ::api::RELEASE.contains('-')
 }
 
 /// This very `cozy`, held as a file an update stages (`--engine <path>`): what a machine of this computer's platform runs to be on
@@ -88,6 +83,70 @@ fn hub_update_components(
     }
 }
 
+/// `pod runs Cozy 0.29.0, and this computer 0.30.0`: their builds too, where both are one release.
+fn both_versions(name: &str, version: &str) -> String {
+    let release = version.split('+').next().unwrap_or(version);
+    let (there, here) = if release == ::api::RELEASE { (version, ::api::VERSION) } else { (release, ::api::RELEASE) };
+    format!("{name} runs Cozy {there}, and this computer {here}")
+}
+
+/// What work for a machine waits for ([`Machines::current`]).
+pub(crate) enum Before {
+    Nothing,
+    Update(Run),
+    /// Nothing, though it's on an older minor: what the run says about it.
+    AsItIs(String),
+}
+
+impl Before {
+    pub(crate) fn update(self) -> Option<Run> {
+        match self {
+            Self::Update(run) => Some(run),
+            Self::Nothing | Self::AsItIs(_) => None,
+        }
+    }
+
+    pub(crate) fn as_it_is(name: &str, version: &str, why: &str) -> Self {
+        if !older_minor(version, ::api::RELEASE) {
+            return Self::Nothing;
+        }
+        let why = why.trim_end_matches('.');
+        let versions = both_versions(name, version);
+        Self::AsItIs(format!("{versions}: {why}. If the run fails, update it with `cozy machine update {name}`."))
+    }
+}
+
+/// Adds to the `reason` machine `name` refused a request of built-in `package` for, where its Cozy `version` isn't this one: a machine
+/// runs its own built-in, which may not have the function or take a field this computer's does (cl-1615). `peer`: someone else's computer,
+/// which only they update, so its command isn't quoted: a quoted one is for this computer ([`commands`]).
+pub(crate) fn other_version(package: &str, name: &str, version: &str, peer: bool, reason: &mut wire::Reason) {
+    let said = match reason.code.as_str() {
+        _ if version == ::api::VERSION => return,
+        "invalid_request" | "invalid_entrypoint" => reason.message.trim_end_matches('.').to_owned(),
+        // It asked the Hub, which has no built-in.
+        "package_absent" | "release_absent" => {
+            reason.next.clear();
+            format!("{name} found no {} to run", ::api::names::shown(package))
+        }
+        _ => return,
+    };
+    let is = match (::api::update::newer(version, ::api::VERSION), ::api::update::newer(::api::VERSION, version)) {
+        (true, _) => "newer",
+        (_, true) => "older",
+        _ => "of another build",
+    };
+    let (remedy, next) = match (is, peer) {
+        ("newer", _) => ("Update this computer with `cozy update`".to_owned(), Some("cozy update".to_owned())),
+        (_, true) => (format!("Run cozy update on {name}"), None),
+        (_, false) => (format!("Update it with `cozy machine update {name}`"), Some(format!("cozy machine update {name}"))),
+    };
+    reason.message = format!("{said}. {}. Its built-ins are {is}, which may be why. {remedy}.", both_versions(name, version));
+    if let Some(next) = next {
+        reason.next.truncate(1);
+        reason.next.push(next);
+    }
+}
+
 impl Machines {
     /// Whether `e` from [`Machines::current`] means no release could be reached.
     pub(crate) fn unpublished(e: &Error) -> bool {
@@ -96,9 +155,9 @@ impl Machines {
 
     /// What work for `name` waits for first (cl-1069): work goes to a machine of any version. One on
     /// an older minor that this computer may move (`local`, or a rental it ordered, not held by hand,
-    /// with no work going) moves up to this release first, once per boot. A dev home's rental that
+    /// with no work going) moves up to this release first, once per boot; if it can't, the run says so. A dev home's rental that
     /// booted on a non-RC Engine (`!on_rc`) moves onto the open RC before admitting its first job.
-    pub(crate) async fn current(self: &Arc<Self>, name: &str) -> Result<Option<Run>, Error> {
+    pub(crate) async fn current(self: &Arc<Self>, name: &str) -> Result<Before, Error> {
         if self.booting_for_rc(name) {
             return Err(Error::new(Kind::Unavailable, "machine_booting", format!("waiting for {name} to start")));
         }
@@ -109,42 +168,42 @@ impl Machines {
                 link.status().await.map_err(|e| Error::new(Kind::Unavailable, "machine_unreachable", format!("Cozy couldn't reach {name}: {e}.")))?
             }
         };
-        let own = this_release();
+        let own = ::api::RELEASE;
         let held = self.held_by_hand(name).is_some();
         if !held && self.follows(name).is_some() && !crate::rc::on_rc(&frame.node.version) {
             return Ok(self.bootstrap_rc(name, &frame).await);
         }
         if same_minor(&frame.node.version, own) || rc_version() {
-            return Ok(self.rc_moving(name));
+            return Ok(self.rc_moving(name).map_or(Before::Nothing, Before::Update));
         }
         if !older_minor(&frame.node.version, own) {
-            return Ok(None);
+            return Ok(Before::Nothing);
         }
         let row = self.named(name)?;
         let others = row.as_ref().is_some_and(|row| row.kind == MachineKind::Peer || !self.ordered_here(row));
         if others || held {
-            return Ok(None);
+            return Ok(Before::Nothing);
         }
         let id = row.as_ref().and_then(|row| row.rental_id.clone()).unwrap_or_else(|| name.to_owned());
         let key = format!("minor-{id}-{}-{own}", frame.boot_id);
         let as_is = |why: String| {
             tracing::warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.node.version);
-            Ok(None)
+            Ok(Before::as_it_is(name, &frame.node.version, &why))
         };
         if let Some(row) = self.store().keyed(&key).map_err(internal)? {
             let run = self.calcifer.record(&row).map_err(|e| Refusal::from(e).0)?;
             return match run.status {
-                Status::Completed => Ok(None),
+                Status::Completed => Ok(Before::Nothing),
                 Status::Failed | Status::Canceled => {
                     let why = run.reason.as_ref().map_or_else(|| "it did not finish".to_owned(), |reason| reason.message.clone());
-                    as_is(format!("its update to cozy {own} failed: {why}"))
+                    as_is(format!("its update failed: {why}"))
                 }
-                _ => Ok(Some(run)),
+                _ => Ok(Before::Update(run)),
             };
         }
         let working = self.calcifer.each_store(|store| store.working(name)).map_err(internal)?.into_iter().sum::<u32>() > 0;
         if working || self.others_on(&frame) > 0 {
-            return Ok(None);
+            return as_is("it has other work, so its update waits".into());
         }
         let m = self.show(name).await?;
         let engine = match placed(self, &m).await {
@@ -157,18 +216,18 @@ impl Machines {
         };
         let ask = MachineUpdate { engine: Some(engine), ..Default::default() };
         match self.update(&key, name, ask).await {
-            Ok((updating, _)) => Ok(updating.run),
-            Err(e) => as_is(format!("its update to cozy {own} was refused: {}", e.message)),
+            Ok((updating, _)) => Ok(updating.run.map_or(Before::Nothing, Before::Update)),
+            Err(e) => as_is(format!("its update was refused: {}", e.message)),
         }
     }
 
     /// Starts the update `ask` of the machine `text` names under `key`: the same key again answers
     /// the run it made.
     pub(crate) async fn update(self: &Arc<Self>, key: &str, text: &str, ask: MachineUpdate) -> Result<(Updating, bool), Error> {
-        crate::private_io::context(None, self.update_independent(key, text, ask)).await
+        crate::private_io::context(None, self.update_independent(Instant::now(), key, text, ask)).await
     }
 
-    async fn update_independent(self: &Arc<Self>, key: &str, text: &str, ask: MachineUpdate) -> Result<(Updating, bool), Error> {
+    pub(crate) async fn update_independent(self: &Arc<Self>, at: Instant, key: &str, text: &str, ask: MachineUpdate) -> Result<(Updating, bool), Error> {
         wire::local_usable(text)?;
         if let Some(row) = self.store().keyed(key).map_err(internal)? {
             let run = self.calcifer.record(&row).map_err(|e| Refusal::from(e).0)?;
@@ -190,6 +249,13 @@ impl Machines {
             hub => hub.to_owned(),
         };
         let flagless = asked.is_empty() && ask.gpu_memory_limit.is_none() && ask.mode.is_none();
+        let by_hand = !crate::rc::calcifers(key) && (flagless || !asked.is_empty());
+        let superseded = |last: Option<&(Instant, String)>| match last {
+            Some((later, by)) if *later > at && by != key => {
+                Err(Error::new(Kind::Conflict, "update_superseded", format!("{} got a later update meanwhile, so this one wasn't done.", m.name)))
+            }
+            _ => Ok(()),
+        };
         // The cozy `cozy update` installed here and `local` has not moved to yet: it goes with the
         // update, unless another `cozy` is named.
         let mut placed = placed(self, &m).await;
@@ -230,7 +296,10 @@ impl Machines {
         let settings = ask.gpu_memory_limit.is_some() || ask.mode.is_some();
         if asked.is_empty() && placed.is_none() && !settings {
             if let Some(None) = crate::rc::hold_of(key, "", flagless) {
+                let mut last = self.by_hand.lock().await;
+                superseded(last.get(&m.name))?;
                 self.set_hold(&m.name, None);
+                last.insert(m.name.clone(), (at, key.to_owned()));
             }
             return Ok((Updating { machine: m, run: None, target: String::new() }, true));
         }
@@ -281,7 +350,7 @@ impl Machines {
                     let Some((build, url)) = sums.build(member, &platform).filter(|(build, _)| same(build)) else {
                         let has = sums.build(member, &platform).map_or_else(|| format!("no build of it for {platform}"), |(build, _)| build.version);
                         return Err(Error::new(Kind::NotFound, "rc_build_absent", format!("{member} {version} isn't the open RC's build. rc-{} has {has}.", sums.rc))
-                            .remedy("Leave out the version to move it to the open RC's builds.")
+                            .remedy("Name that build, or leave out the version to let it follow the RC.")
                             .next(format!("cozy machine update {}", m.name)));
                     };
                     named.push(format!("{member} {version} (RC)"));
@@ -357,6 +426,8 @@ impl Machines {
             out: None,
             warnings: vec![],
         };
+        let last = if by_hand { Some(self.by_hand.lock().await) } else { None };
+        superseded(last.as_ref().and_then(|last| last.get(&m.name)))?;
         let was = self.hold_for(&m.name, key, &target, flagless);
         let submitted = match self.calcifer.submit(key, submit, crate::store::Task::Update).await {
             Ok(submitted) => submitted,
@@ -367,6 +438,9 @@ impl Machines {
                 return Err(Refusal::from(e).0);
             }
         };
+        if let Some(mut last) = last {
+            last.insert(m.name.clone(), (at, key.to_owned()));
+        }
         let updating = Updating { machine: m, run: Some(submitted.run), target };
         Ok((updating, !submitted.replay))
     }
@@ -516,15 +590,25 @@ impl Machines {
 }
 
 /// `POST /v1/machines/{name}/update`: 202 with the update run, 200 when the key had made it or the
-/// machine runs its Hub's target already.
+/// machine runs its Hub's target already. A build is fetched before the run is recorded, so all of it is Calcifer's work, which
+/// goes on when the caller leaves (cl-1611).
 pub(crate) async fn update(
     State(api): State<Arc<Api>>,
     UrlPath(name): UrlPath<String>,
     IdempotencyKey(key): IdempotencyKey,
+    Extension(lease): Extension<MutationLease>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Updating>), Refusal> {
     let ask: MachineUpdate = parse(&body)?;
-    let (updating, fresh) = api.machines.update(&key, &name, ask).await.map_err(Refusal)?;
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _lease = lease;
+        if let Err(Err(unheard)) = answer.send(api.machines.update(&key, &name, ask).await) {
+            tracing::warn!(machine = name, code = unheard.code, "an update failed after its caller left: {}", unheard.message);
+        }
+    });
+    let stopped = |_| Err(Error::new(Kind::Internal, "update_stopped", "The update stopped unexpectedly."));
+    let (updating, fresh) = answered.await.unwrap_or_else(stopped).map_err(Refusal)?;
     let status = match fresh && updating.run.is_some() {
         true => StatusCode::ACCEPTED,
         false => StatusCode::OK,
@@ -667,6 +751,67 @@ fn newer(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cl-1611: an update whose caller left before its run was recorded never happened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_goes_on_when_its_caller_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let mut cfg = ::api::config::Config::default();
+        cfg.machine.root = Some(dir.path().join("machine-root"));
+        cfg.machine.store = Some(dir.path().join("tensorfs-store"));
+        cfg.machine.visible_devices = Some(String::new());
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start(calcifer.clone(), home, dir.path(), &cfg);
+        let api = Api::new(calcifer.clone(), machines.clone(), "update-test");
+
+        let held = machines.local.starting.lock().await;
+        let lease: MutationLease = Arc::new((Arc::new(tokio::sync::RwLock::new(false)).read_owned().await, None));
+        let ask = Bytes::from_static(br#"{"gpu_memory_limit":0}"#);
+        let caller = tokio::spawn(update(State(api), UrlPath("local".into()), IdempotencyKey("left".into()), Extension(lease), ask));
+        while machines.local.start.lock().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(machines.store().keyed("left").unwrap().is_none());
+        drop(held);
+        let recorded = async {
+            while machines.store().keyed("left").unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), recorded).await.expect("the update ended with its caller");
+        machines.close();
+        calcifer.close();
+    }
+
+    #[test]
+    fn a_refusal_by_another_cozy_names_both_versions() {
+        // The commands offered are the reason's, else the message's own (`Machines::verified`).
+        let said = |version: &str, peer: bool, code: &str| {
+            let mut reason = wire::Reason { code: code.into(), message: "It has no field called shine.".into(), ..Default::default() };
+            other_version("_/flux.3-klein", "pod", version, peer, &mut reason);
+            let next = if reason.next.is_empty() { commands(&reason.message) } else { reason.next };
+            (reason.message, next)
+        };
+        let (own, build) = (::api::RELEASE, format!("{}+gabc", ::api::RELEASE));
+        for (version, peer, versions, is, remedy, next) in [
+            ("0.29.0+gabc", false, format!("0.29.0, and this computer {own}"), "older", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
+            ("0.29.0+gabc", true, format!("0.29.0, and this computer {own}"), "older", "Run cozy update on pod", None),
+            ("99.0.0", true, format!("99.0.0, and this computer {own}"), "newer", "Update this computer with `cozy update`", Some("cozy update")),
+            (build.as_str(), false, format!("{build}, and this computer {}", ::api::VERSION), "of another build", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
+        ] {
+            let message = format!("It has no field called shine. pod runs Cozy {versions}. Its built-ins are {is}, which may be why. {remedy}.");
+            assert_eq!(said(version, peer, "invalid_request"), (message, next.map(str::to_owned).into_iter().collect::<Vec<_>>()));
+        }
+        let (message, next) = said("0.29.0", true, "release_absent");
+        assert!(message.starts_with("pod found no flux.3-klein to run. pod runs Cozy 0.29.0, and this computer ") && next.is_empty(), "{message} {next:?}");
+        for (version, code) in [(::api::VERSION, "invalid_request"), ("0.29.0", "cuda_out_of_memory")] {
+            assert_eq!(said(version, false, code), ("It has no field called shine.".to_owned(), vec![]));
+        }
+    }
 
     #[test]
     fn wanted_reads_engine_and_cozy_versions() {

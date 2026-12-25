@@ -296,7 +296,7 @@ impl Service {
     }
     pub(crate) fn configure_store_writer(&self, writer: crate::storage::SharedStoreWriter) {
         writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .add_staging_dir(self.engine.run_data_root().join("staging"));
+            .add_staging_dir(self.engine.run_data_root().join(if self.engine.sealed_vault().is_some() { "runs" } else { "staging" }));
         if let Some(pool) = self.pool() { pool.set_store_writer(writer.clone()); }
         *self.store_writer.lock().unwrap() = Some(writer);
     }
@@ -470,6 +470,10 @@ impl Service {
         self.engine.notify_activity();
         crate::reclaim::wake_all();
         Ok(true)
+    }
+    #[cfg(test)]
+    pub(crate) fn job(&self, run: &RunKey) -> Option<crate::scheduler::JobId> {
+        self.submitted_gpu_jobs.lock().unwrap().get(run).map(|sent| sent.job)
     }
     /// Stops the dispatch loop and executor pool unconditionally (used during in-process
     /// host shutdown). Always wakes waiters and joins `machine-dispatch` even if `pool.stop()`
@@ -683,7 +687,7 @@ impl Service {
         let size = crate::reclaim::size;
         let warn = |text: String| {
             if let Err(error) = self.engine.append_warning(run, &text) {
-                tracing::warn!("run {run}: {text} ({error})");
+                crate::private_io::warning(&self.engine, run, format_args!("{text} ({error})"));
             }
         };
         let free = || crate::reclaim::measure(store.root()).map(|disk| disk.free());
@@ -1126,7 +1130,8 @@ impl Service {
                     } else if cpu_full {
                         self.cpu_wait(&scope, &record, &holders)
                     } else if invocation.degree > 0 {
-                        "waiting for a free GPU".to_owned()
+                        let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
+                        sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned())
                     } else {
                         "waiting for its turn".to_owned()
                     };
@@ -1136,7 +1141,7 @@ impl Service {
                         });
                     self.waits_for(&key, &record, &why, private, &mut waiting);
                     if let Err(error) = self.engine.in_line(&record.id, place, why) {
-                        tracing::warn!("run {}: its place was not shown: {error}", record.id);
+                        crate::private_io::failed(&self.engine, &record.id, "its place was not shown", &error);
                     }
                 }
                 Ok(())

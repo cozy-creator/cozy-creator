@@ -62,6 +62,7 @@ where
     name: String,
     priority: HookPriority,
     owner_id: Option<u64>,
+    reclaimable_fn: Option<Box<dyn Fn() -> usize + Send + Sync>>,
     reclaim_fn: F,
 }
 
@@ -75,8 +76,15 @@ where
             name: name.into(),
             priority,
             owner_id: None,
+            reclaimable_fn: None,
             reclaim_fn,
         }
+    }
+
+    /// Says how much the hook could give back now, 0 while it is busy.
+    pub fn with_reclaimable(mut self, reclaimable: impl Fn() -> usize + Send + Sync + 'static) -> Self {
+        self.reclaimable_fn = Some(Box::new(reclaimable));
+        self
     }
 
     /// Tag this hook with an owner id so self-triggered allocations can exclude it cleanly.
@@ -100,6 +108,10 @@ where
 
     fn owner_id(&self) -> Option<u64> {
         self.owner_id
+    }
+
+    fn reclaimable_bytes(&self) -> usize {
+        self.reclaimable_fn.as_ref().map_or(0, |bytes| bytes())
     }
 
     fn reclaim(&self, target_bytes: usize) -> usize {
@@ -210,8 +222,8 @@ impl HookRegistry {
         out
     }
 
-    /// Advisory sum of reclaimable bytes across all live hooks.
-    pub(crate) fn total_reclaimable_bytes(&self) -> usize {
+    /// Advisory sum of reclaimable bytes across all live hooks but those of `owner_id`.
+    pub(crate) fn reclaimable_bytes_beside(&self, owner_id: Option<u64>) -> usize {
         let hooks: Vec<Arc<dyn ReclaimHook>> = {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::with_capacity(guard.len());
@@ -226,6 +238,7 @@ impl HookRegistry {
         };
         hooks
             .iter()
+            .filter(|h| owner_id.is_none() || h.owner_id() != owner_id)
             .map(|h| h.reclaimable_bytes())
             .fold(0usize, usize::saturating_add)
     }

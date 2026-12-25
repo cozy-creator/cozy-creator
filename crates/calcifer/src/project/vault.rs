@@ -3555,6 +3555,8 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition)?;
             stale_copies = copies;
             drop(project);
+            // Pages that show it go on as an encrypted project's.
+            crate::events::project_vault(&id, &status(root).state);
         }
         "unlock" => {
             progress.phase("opening");
@@ -3837,10 +3839,10 @@ fn require_transition_ready(root: &FsPath, action: &str) -> Result<(), Error> {
     Ok(())
 }
 
-struct Converting(PathBuf);
+pub(super) struct Converting(PathBuf);
 impl Converting {
     /// None while another change of it is going.
-    fn begin(root: &FsPath) -> Option<Self> {
+    pub(super) fn begin(root: &FsPath) -> Option<Self> {
         let root = guarded(root);
         CONVERTING.lock().expect("vault conversions").insert(root.clone()).then(|| Self(root))
     }

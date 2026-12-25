@@ -296,65 +296,49 @@ impl OwnedBoundSlot {
     }
 }
 
-/// Compute exact `(total_stored_bytes, pinned_bytes, block_bytes)` directly from a `cozytensors/2`
-/// header's pack-time [`tensorfs::format::GroupMeta`] table (`tfs-325` Phase 2.5), bypassing
-/// `DitArchitecture` / `CheckpointResolver::resolve` dummy `OpGraph` recording.
-///
-/// Subtracts CPU-resident tensors (e.g., Qwen4 PLE embedding tables) from `PinnedShared` so GPU
-/// VRAM admission never over-counts host-only tables.
-fn extract_v2_header_group_layout(
+/// `(total, pinned, blocks)` bytes of a component from its header's pack-time group table (`cozytensors/2`), `None` without one.
+fn header_group_layout(header: &tensorfs::format::Header, component: &str) -> Option<(u64, u64, Vec<u64>)> {
+    let groups = header.component_groups(component)?;
+    group_layout(header, component, groups.values().map(|group| (group.kind, group.aligned_bytes)))
+}
+
+/// The same for a checkpoint without the table, by the rule that packing would group its tensors with. For families that have
+/// neither a [`DitLoadedPlan`] nor the LLM layout: without blocks every weight counts as pinned, and a small card is refused.
+fn derived_group_layout(header: &tensorfs::format::Header, component: &str) -> Option<(u64, u64, Vec<u64>)> {
+    let tensors = &header.component(component)?.tensors;
+    group_layout(header, component, tensors.iter().map(|t| (tensorfs_tools::format::layout::default_group_for_key(&t.key).1, stored_tensor_bytes(t))))
+}
+
+fn stored_tensor_bytes(t: &tensorfs::format::Tensor) -> u64 {
+    let stored: u64 = t.locations().into_iter().map(|(_, at)| at.length).sum();
+    match &t.body {
+        tensorfs::format::Body::Data(_) => stored.max(t.dtype.byte_len(&t.shape).unwrap_or(0)),
+        tensorfs::format::Body::Encoded { .. } => stored,
+    }
+}
+
+/// Sums groups into `(total, pinned, blocks)`. Tensors that stay in host RAM (Qwen4's PLE tables) are taken off the pinned part.
+fn group_layout(
     header: &tensorfs::format::Header,
     component: &str,
+    groups: impl Iterator<Item = (tensorfs::format::GroupKind, u64)>,
 ) -> Option<(u64, u64, Vec<u64>)> {
-    let groups = header.component_groups(component)?;
-    if groups.is_empty() {
-        return None;
+    use tensorfs::format::GroupKind;
+    let (mut pinned, mut blocks, mut any) = (0u64, BTreeMap::<u32, u64>::new(), false);
+    for (kind, bytes) in groups {
+        any = true;
+        let sum = match kind {
+            GroupKind::PinnedShared | GroupKind::StageOnly => &mut pinned,
+            GroupKind::StreamedBlock { index } => blocks.entry(index).or_insert(0),
+        };
+        *sum = sum.saturating_add(bytes);
     }
-    let cpu_resident_bytes: u64 = header
-        .component(component)
-        .map(|comp| {
-            comp.tensors
-                .iter()
-                .filter(|t| tensorfs::precision::is_cpu_resident_tensor(&t.key))
-                .map(|t| {
-                    let loc_bytes: u64 = t.locations().into_iter().map(|(_, at)| at.length).sum();
-                    match &t.body {
-                        tensorfs::format::Body::Data(_) => {
-                            loc_bytes.max(t.dtype.byte_len(&t.shape).unwrap_or(0))
-                        }
-                        tensorfs::format::Body::Encoded { .. } => loc_bytes,
-                    }
-                })
-                .sum()
-        })
-        .unwrap_or(0);
-    let mut pinned: u64 = 0;
-    let mut total: u64 = 0;
-    let mut by_block: BTreeMap<u32, u64> = BTreeMap::new();
-    for meta in groups.values() {
-        total = total.saturating_add(meta.aligned_bytes);
-        match meta.kind {
-            tensorfs::format::GroupKind::PinnedShared
-            | tensorfs::format::GroupKind::StageOnly => {
-                pinned = pinned.saturating_add(meta.aligned_bytes);
-            }
-            tensorfs::format::GroupKind::StreamedBlock { index } => {
-                let entry = by_block.entry(index).or_insert(0);
-                *entry = entry.saturating_add(meta.aligned_bytes);
-            }
-        }
-    }
-    if cpu_resident_bytes > 0 {
-        let deduct = cpu_resident_bytes.min(pinned);
-        pinned = pinned.saturating_sub(deduct);
-        total = total.saturating_sub(deduct);
-    }
-    let blocks: Vec<u64> = by_block.into_values().collect();
-    if blocks.is_empty() {
-        Some((total, total, Vec::new()))
-    } else {
-        Some((total, pinned, blocks))
-    }
+    let on_host: u64 = header.component(component).map_or(0, |comp| {
+        comp.tensors.iter().filter(|t| tensorfs::precision::is_cpu_resident_tensor(&t.key)).map(stored_tensor_bytes).sum()
+    });
+    pinned = pinned.saturating_sub(on_host);
+    let blocks: Vec<u64> = blocks.into_values().collect();
+    any.then(|| (blocks.iter().fold(pinned, |total, &b| total.saturating_add(b)), pinned, blocks))
 }
 
 struct DitLoadedPlan {
@@ -390,10 +374,10 @@ struct LoadedConstruction {
     /// `component_groups` (`tfs-325` Phase 2.5), bypassing `DitArchitecture` / `CheckpointResolver`.
     v2_regime: Option<varena::ExecutionRegime>,
     /// Physical per-layer weight layout `(total_stored_bytes, pinned_bytes, block_bytes)` parsed
-    /// from `cozytensors/2` `component_groups` (`extract_v2_header_group_layout`) or native LLM
-    /// checkpoint headers (`extract_llm_block_layout`), guaranteeing 100% total weight coverage
+    /// from `cozytensors/2` `component_groups` (`header_group_layout`), native LLM checkpoint headers
+    /// (`extract_llm_block_layout`) or tensor names (`derived_group_layout`), with 100% weight coverage
     /// for VRAM regime selection and live admission (`cr-445`, `tfs-325`).
-    llm_layout: Option<(u64, u64, Vec<u64>)>,
+    block_layout: Option<(u64, u64, Vec<u64>)>,
     primary_checkpoint: Arc<Checkpoint>,
     /// The LLM text encoder this model's prompts need (`None` when the model does not use an LLM TE).
     llm_te: Option<LlmTe>,
@@ -519,7 +503,7 @@ impl LoadedConstruction {
         let mut total = 0u64;
         if let Some(plan) = &self.dit_plan {
             total = total.saturating_add(plan.weights.total_stored_bytes);
-        } else if let Some((layout_total, _, _)) = &self.llm_layout {
+        } else if let Some((layout_total, _, _)) = &self.block_layout {
             total = total.saturating_add(*layout_total);
         }
         if total == 0 {
@@ -656,7 +640,7 @@ impl LoadedConstruction {
         self.dit_plan
             .as_ref()
             .map(|p| p.weights.blocks.len())
-            .or_else(|| self.llm_layout.as_ref().map(|(_, _, b)| b.len()))
+            .or_else(|| self.block_layout.as_ref().map(|(_, _, b)| b.len()))
             .unwrap_or(0)
     }
 
@@ -664,7 +648,7 @@ impl LoadedConstruction {
         self.dit_plan
             .as_ref()
             .map(|p| p.weights.total_stored_bytes)
-            .or_else(|| self.llm_layout.as_ref().map(|(total, _, _)| *total))
+            .or_else(|| self.block_layout.as_ref().map(|(total, _, _)| *total))
             .unwrap_or(0)
     }
 
@@ -694,7 +678,7 @@ impl LoadedConstruction {
                 tiled_activation_bytes: 0,
             };
         }
-        if let Some((total, pinned, blocks)) = self.llm_layout.as_ref() {
+        if let Some((total, pinned, blocks)) = self.block_layout.as_ref() {
             let max_block = blocks.iter().copied().max().unwrap_or(0);
             return RegimeWeightProfile {
                 total_weight_bytes: (*total).max(weight_bytes),
@@ -770,7 +754,7 @@ impl LoadedConstruction {
                     plan.weights.pinned.aligned_bytes,
                     blocks,
                 )
-            } else if let Some((total, pinned, blocks)) = self.llm_layout.as_ref() {
+            } else if let Some((total, pinned, blocks)) = self.block_layout.as_ref() {
                 let block_vmm: Vec<u64> = blocks
                     .iter()
                     .map(|&b| crate::gpu_residency::vmm_align_saturating(b))
@@ -2924,17 +2908,19 @@ impl ExecutorSession {
         let header = primary_checkpoint.header();
         let v2_layout = header
             .is_v2()
-            .then(|| extract_v2_header_group_layout(header, model.component_name()))
+            .then(|| header_group_layout(header, model.component_name()))
             .flatten();
-        let llm_layout = v2_layout.or_else(|| {
+        let block_layout = v2_layout.or_else(|| {
             if model.family() == "llm" {
                 strassen_model::native_llm::extract_llm_block_layout(header, model.component_name())
+            } else if model.as_dit().is_none() {
+                derived_group_layout(header, model.component_name())
             } else {
                 None
             }
         });
         let (dit_plan, v2_regime, stored_bytes, dominant_lane) =
-            if let (true, Some((total, pinned, blocks))) = (header.is_v2(), llm_layout.as_ref()) {
+            if let (true, Some((total, pinned, blocks))) = (header.is_v2(), block_layout.as_ref()) {
                 let max_block = blocks.iter().copied().max().unwrap_or(0);
                 let v2_profile = RegimeWeightProfile {
                     total_weight_bytes: *total,
@@ -2979,7 +2965,7 @@ impl ExecutorSession {
                     lane,
                 )
             } else {
-                let total_bytes = llm_layout
+                let total_bytes = block_layout
                     .as_ref()
                     .map(|(t, _, _)| *t)
                     .unwrap_or_else(|| {
@@ -3058,7 +3044,7 @@ impl ExecutorSession {
             model,
             dit_plan,
             v2_regime,
-            llm_layout,
+            block_layout,
             primary_checkpoint,
             llm_te,
             slots,
@@ -5213,6 +5199,8 @@ impl ExecutorSession {
         mut sink: InvokeSink<'_, W>,
     ) -> io::Result<Option<Frame>> {
         let req_id = invoke.request_id.clone();
+        let (worker_state, answering, places) = (Arc::clone(&self.worker_state), Arc::clone(&self.active_llm_tasks), self.places.clone());
+        let report_dev = first_device_ordinal(&self.devices).unwrap_or(0);
         let finish_frame = |sink: &mut InvokeSink<'_, W>, mut frame: Frame| -> io::Result<Option<Frame>> {
             if frame.request_id.is_empty() && !req_id.is_empty() {
                 frame.request_id = req_id.clone();
@@ -5220,6 +5208,11 @@ impl ExecutorSession {
             match sink {
                 InvokeSink::Sync(_) => Ok(Some(frame)),
                 InvokeSink::Async(s) => {
+                    // Whoever places it again goes by what is free now.
+                    if frame.needs_free_bytes.is_some() {
+                        let last = *answering.0.lock().unwrap_or_else(|e| e.into_inner()) == 0;
+                        ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &places, s, last);
+                    }
                     let mut w = FrameSinkWriter(Arc::clone(s));
                     write_frame(&mut w, &frame)?;
                     Ok(None)
@@ -6010,18 +6003,11 @@ impl ExecutorSession {
                     Err(refusal_err) => {
                         let (variant_name, block_count, peak) = construction_meta(self);
                         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        let (code, msg, extra_fields) = match refusal_err {
+                        let (code, msg, needs, extra_fields) = match refusal_err {
                             LiveAdmissionRefusal::UnknownDeviceCapacity { gpu_id } => (
                                 "unknown_device_capacity",
                                 format!("unknown device VRAM capacity on gpu={gpu_id}"),
-                                json!({
-                                    "variant": variant_name,
-                                    "block_count": block_count,
-                                }),
-                            ),
-                            LiveAdmissionRefusal::ZeroUsableCapacity { gpu_id } => (
-                                "zero_usable_capacity",
-                                format!("zero usable VRAM capacity on gpu={gpu_id}"),
+                                None,
                                 json!({
                                     "variant": variant_name,
                                     "block_count": block_count,
@@ -6040,6 +6026,7 @@ impl ExecutorSession {
                                 format!(
                                     "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
                                 ),
+                                needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes),
                                 json!({
                                     "variant": variant_name,
                                     "block_count": block_count,
@@ -6074,6 +6061,7 @@ impl ExecutorSession {
                                     gpu_count: Some(target_devs.len().max(1) as u32),
                                     ..Default::default()
                                 }),
+                                needs_free_bytes: needs,
                                 fields: extra_fields,
                                 ..Frame::default()
                             },
@@ -6115,6 +6103,7 @@ impl ExecutorSession {
                                 gpu_count: Some(target_devs.len().max(1) as u32),
                                 ..Default::default()
                             }),
+                            needs_free_bytes: needs_free_bytes(&self.worker_state, insuff.gpu_id, insuff.shortfall_bytes),
                             fields: json!({
                                 "variant": variant_name,
                                 "block_count": block_count,
@@ -10078,14 +10067,10 @@ impl Places {
     }
 }
 
-fn build_residency_report_frame(
-    worker_state: &WorkerState,
-    primary_dev: i32,
-    resident_models: Vec<ResidentModel>,
-    quiescent: bool,
-) -> Frame {
+/// What the driver has free on `primary_dev`, what this worker can give back there and what it can't, and whether it is poisoned.
+fn device_memory(worker_state: &WorkerState, primary_dev: i32, quiescent: bool) -> (u64, u64, u64, bool) {
     #[cfg(feature = "cuda")]
-    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) = {
+    {
         let mgr = varena::GpuMemoryManager::get(primary_dev);
         let stats = mgr.as_ref().map(|m| m.stats());
         let free = varena::query_nvml_free_bytes(primary_dev)
@@ -10114,12 +10099,29 @@ fn build_residency_report_frame(
             quiescent,
         );
         (free, rec, rep_pin, poisoned)
-    };
+    }
     #[cfg(not(feature = "cuda"))]
-    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) = {
-        let poisoned = worker_state.any_device_cuda_poisoned(&[primary_dev]);
-        (0u64, 0u64, 0u64, poisoned)
-    };
+    {
+        let _ = quiescent;
+        (0, 0, 0, worker_state.any_device_cuda_poisoned(&[primary_dev]))
+    }
+}
+
+/// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for: at least 64 MiB more than it had.
+fn needs_free_bytes(worker_state: &WorkerState, gpu_id: i32, shortfall_bytes: u64) -> Option<u64> {
+    let (free, reclaimable, _, poisoned) = device_memory(worker_state, gpu_id, true);
+    let limit = worker_state.vram_authority().device(gpu_id).and_then(|on| on.snapshot().software_cap_bytes).unwrap_or(u64::MAX);
+    (!poisoned && free > 0).then(|| free.saturating_add(reclaimable).min(limit).saturating_add(shortfall_bytes.max(64 << 20)))
+}
+
+fn build_residency_report_frame(
+    worker_state: &WorkerState,
+    primary_dev: i32,
+    resident_models: Vec<ResidentModel>,
+    quiescent: bool,
+) -> Frame {
+    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) =
+        device_memory(worker_state, primary_dev, quiescent);
     let (gpu, inc) = (worker_state.gpu_uuid(), worker_state.worker_incarnation());
     Frame {
         event: Some(Event::ResidencyReport),
@@ -11626,6 +11628,8 @@ mod tests {
     };
     use tensorfs::store::Store;
 
+    use strassen::prelude::{ModelInputs, Request, entrypoint};
+
     use super::*;
     use flux_3_klein::Flux3KleinModel;
 
@@ -12643,6 +12647,61 @@ mod tests {
         host.prepare_request(family, entrypoint, payload, &meta)
     }
 
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "warns", summary = "Answers with a warning")]
+    struct WarnsInputs {
+        prompt: String,
+    }
+
+    #[entrypoint(package = "_/test-warns")]
+    async fn warns(req: &mut Request<'_>, _args: WarnsInputs) -> strassen::AuthorResult<Value> {
+        req.warn("images", "one is too dark to read");
+        Ok(json!({"text": "ok"}))
+    }
+
+    /// What a request asked for in vain reaches the engine: a field its function doesn't use, and
+    /// what a language model says from its worker thread.
+    #[test]
+    fn an_ignored_field_and_a_models_warning_reach_the_engine() {
+        let request = json!({"prompt": "test", "lora_mode": "bake"});
+        let prepared = prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein-9b-distilled", &request).unwrap();
+
+        let mut registry = strassen::author::OperationRegistry::new();
+        registry.register(&WARNS_REGISTRATION).unwrap();
+        let engine = strassen::Engine::cpu(strassen::SmArch::Sm120);
+        let store = Arc::new(strassen::author::CheckpointWeightStore::new());
+        let worker = strassen_model::WorkerLlmHost::open_mounted(engine, None, store, "model", BTreeMap::new(), BTreeMap::new(), None).unwrap();
+        let job = strassen_model::LlmWorkerJob {
+            request_id: 1,
+            package: "_/test-warns".into(),
+            entrypoint: "warns".into(),
+            expected_schema_hash: Some(WARNS_REGISTRATION.schema_hash()),
+            payload: json!({"prompt": "test"}),
+            decoded_input: None,
+            registry: Arc::new(registry),
+            authority_scope: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            loras: strassen::adapter::LoraSet::empty_arc(),
+            staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
+            staged_image_max_edge: None,
+            staged_videos: Vec::new(),
+            resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::new(),
+        };
+        let mut rows = prepared.adjustments;
+        rows.extend(worker.submit_and_stream(job, |_| {}).unwrap().warnings);
+
+        let line = serde_json::to_vec(&attach_frame_adjustments(Frame::default(), &rows)).unwrap();
+        let read: Frame = serde_json::from_slice(&line).unwrap();
+        let read: Vec<_> = read.adjustment_rows().map(|row| row.unwrap()).collect();
+        let said: Vec<_> = read.iter().map(|row| (row.field.as_str(), row.kind.as_str(), row.requested.as_str(), row.reason.as_str())).collect();
+        assert_eq!(said, [
+            ("lora_mode", "ignored", "bake", "`flux3-klein/generate` doesn't use this field"),
+            ("images", "warn", "", "one is too dark to read"),
+        ]);
+    }
+
     #[test]
     fn cr366_explicit_image_sizes_snap_and_clamp_with_adjustment_warning() {
         let p_k = prepare_plugin_for_test(
@@ -13487,7 +13546,7 @@ mod tests {
             model: ResolvedCheckpoint::from_dit(Box::new(Flux3KleinModel::distilled())),
             dit_plan: None,
             v2_regime: None,
-            llm_layout: None,
+            block_layout: None,
             primary_checkpoint: Arc::clone(&full_ck),
             llm_te: None,
             slots,
@@ -14653,7 +14712,7 @@ mod tests {
             model,
             dit_plan: None,
             v2_regime: None,
-            llm_layout: None,
+            block_layout: None,
             primary_checkpoint: base_dit,
             llm_te: None,
             slots,
@@ -15267,7 +15326,6 @@ mod tests {
                 store: String::new(),
                 snapshot: String::new(),
                 tree: None,
-                release: String::new(),
                 package: "acme/custom".into(),
                 model: String::new(),
                 view: None,
@@ -17667,6 +17725,49 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 varena::ExecutionRegime::FullResident,
                 "unknown 16 GiB layout under 4 GiB VRAM MUST NOT select FullResident"
             );
+    }
+
+    #[test]
+    fn families_without_a_plan_have_blocks_and_fit_a_small_card() {
+        // cr-554: checkpoints packed without a group table counted as pinned in full, so SeedVR2 was refused at 6 GiB.
+        use strassen::DType;
+        use tensorfs::format::{Body, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
+        const GIB: u64 = 1 << 30;
+        let cases = [
+            ("dit", 36, seedvr2::SeedVr2DitConfig::canonical().weight_specs(DType::Bf16).unwrap()),
+            ("wan", 30, relayvsr::WanVsrConfig::default().weight_specs(DType::Bf16).unwrap()),
+        ];
+        for (name, block_count, specs) in cases {
+            let mut end = 0u64;
+            let tensors: Vec<Tensor> = specs
+                .into_iter()
+                .map(|(key, shape, _)| {
+                    let shape: Vec<u64> = shape.into_iter().map(|d| d as u64).collect();
+                    let (offset, length) = (end.next_multiple_of(4096), 2 * shape.iter().product::<u64>());
+                    end = offset + length;
+                    Tensor { key, dtype: Dtype::BF16, shape, body: Body::Data(Location { chunk: 0, offset, length }) }
+                })
+                .collect();
+            let stored: u64 = tensors.iter().map(stored_tensor_bytes).sum();
+            let comp = Component { name: name.into(), config: Config::default(), tensors, ..Default::default() };
+            let chunk = ObjectRef::new("a".repeat(64), end).unwrap();
+            let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+            assert!(header_group_layout(&header, name).is_none());
+            let (total, pinned, blocks) = derived_group_layout(&header, name).unwrap();
+            assert_eq!((total, blocks.len()), (stored, block_count), "{name}");
+            assert_eq!(pinned + blocks.iter().sum::<u64>(), total, "{name}");
+            let spec = LiveAdmissionSpec {
+                total_weight_bytes: total,
+                pinned_weight_bytes: pinned,
+                block_vmm_bytes: blocks,
+                peak_activation_bytes: GIB,
+                min_activation_bytes: GIB / 4,
+                steps: 1,
+            };
+            assert!(total > 6 * GIB, "{name} must be larger than the card for this to say anything");
+            let card = GpuDeviceResidency::new(-1, 6 * GIB);
+            assert!(card.evaluate_live_admission(&spec, &BTreeSet::new()).is_ok(), "{name}");
+        }
     }
 
     #[test]

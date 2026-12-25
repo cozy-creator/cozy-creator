@@ -88,6 +88,7 @@ use tracing::warn;
 
 use link::{Link, LinkError};
 use store::{Acceptance, Batch, MachineRow, NewRun, RunJournal, RunRow, State, Store, StoreError};
+use update::Before;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -501,6 +502,8 @@ enum Stop {
     Unauthorized(String),
     /// Something besides the machine holds the run (its Hub, Calcifer's store), said as it is.
     Waiting(String),
+    /// Another program has its project's records open, said as it is.
+    Held(String),
     Refused(Reason),
     Released(String),
     /// The machine answered that it has no record of the run.
@@ -520,6 +523,7 @@ impl From<LinkError> for Stop {
             LinkError::Unreachable(message) => Stop::Unreachable(message),
             LinkError::Unauthorized(message) => Stop::Unauthorized(message),
             e @ LinkError::Unanswered(_) => Stop::Unanswered(e.to_string()),
+            LinkError::Held(message) => Stop::Held(message),
             LinkError::Broken { code, message } => Stop::Broken(code, message),
         }
     }
@@ -2468,6 +2472,22 @@ impl Calcifer {
         self.machines().and_then(|machines| machines.gpu(machine)).unwrap_or_default()
     }
 
+    /// The Cozy `machine` runs, its build too, as it last said.
+    fn cozy_on(&self, machine: &str) -> Option<String> {
+        self.machines()?.frame(machine).map(|frame| frame.node.version).filter(|version| !version.is_empty())
+    }
+
+    /// `machine`'s `reason` as this computer says it: a machine names itself `<machine>` in the commands its refusal names, and one of
+    /// a built-in's request by another Cozy names both versions.
+    fn said_by(&self, run: &RunRow, machine: &str, reason: &mut Reason) {
+        reason.message = reason.message.replace("<machine>", machine);
+        reason.next.iter_mut().for_each(|next| *next = next.replace("<machine>", machine));
+        if let (Some(builtin), Some(version)) = (run.builtin(), self.cozy_on(machine)) {
+            let peer = matches!(self.store.machine(machine), Ok(Some(row)) if row.trust == store::Trust::Peer);
+            update::other_version(&builtin.package, machine, &version, peer, reason);
+        }
+    }
+
     /// Effective per-GPU VRAM cap on `machine`, as its latest Status reported (`0`: uncapped or unknown).
     fn memory_limit_of(&self, machine: &str) -> u64 {
         self.machines()
@@ -2534,6 +2554,8 @@ impl Calcifer {
         let mut broken: Option<(Instant, u32)> = None;
         // The update it is held for, and whether its machine runs it, when the machine was last told someone waits on it (cl-1236).
         let mut kept_for: Option<(RunId, bool)> = None;
+        // What it last said about its machine being on an older minor.
+        let mut said_older = String::new();
         loop {
             let run = match self.with_run_store(id.as_str(), |store| store.run(id.as_str())) {
                 Ok(Some(run)) => run,
@@ -2637,7 +2659,20 @@ impl Calcifer {
                     if !machines.local_runs() {
                         self.waiting(id, "waiting for this computer's machine to start".into());
                     }
-                    machines.local_up().await
+                    let mut downloads = machines.local.downloads.subscribe();
+                    downloads.mark_changed();
+                    let up = machines.local_up();
+                    tokio::pin!(up);
+                    loop {
+                        tokio::select! {
+                            up = &mut up => break up,
+                            Ok(()) = downloads.changed() => {
+                                if let Some(words) = downloads.borrow_and_update().clone() {
+                                    self.waiting(id, format!("this computer's machine is {words}"));
+                                }
+                            }
+                        }
+                    }
                 }
             {
                 if run.state != State::Queued {
@@ -2758,8 +2793,18 @@ impl Calcifer {
                 let mut settled = self.machine_watch(&name);
                 let current = machines.current(&name).await;
                 match current {
-                    Ok(None) => {}
-                    Ok(Some(update)) => {
+                    Ok(Before::Nothing) => {}
+                    Ok(Before::AsItIs(said)) if said == said_older => {}
+                    Ok(Before::AsItIs(said)) => {
+                        match self.with_run_store(id.as_str(), |store| store.note(id.as_str(), "warning", &said)) {
+                            Ok(noted) => {
+                                self.publish(id, noted);
+                                said_older = said;
+                            }
+                            Err(e) => warn!(run = %id, "{e}"),
+                        }
+                    }
+                    Ok(Before::Update(update)) => {
                         let taken = update.status == RunStatus::InProgress && update.machine_state.as_deref() != Some("queued");
                         self.keep_for(&machines, &name, id, (update.id.clone(), taken), &mut kept_for).await;
                         self.waiting(id, format!("updating {name} first (run {}, {})", update.name, update.target));
@@ -2845,6 +2890,12 @@ impl Calcifer {
                     self.waiting(id, message);
                     pause.wait(wake, Some(&mut changed)).await;
                 }
+                // This computer's own machine is asked, and that program may be done any moment: each pause is the shortest.
+                Err(Stop::Held(message)) => {
+                    self.waiting(id, message);
+                    pause.reset();
+                    pause.wait(wake, Some(&mut changed)).await;
+                }
                 // The machine refuses this controller's key: a run it never accepted fails now;
                 // one it accepted ends only with its outcome, and waits saying so.
                 Err(Stop::Unauthorized(message)) => {
@@ -2881,7 +2932,7 @@ impl Calcifer {
                     pause.wait(wake, Some(&mut changed)).await;
                 }
                 Err(Stop::Refused(mut reason)) => {
-                    reason.message = reason.message.replace("<machine>", &name);
+                    self.said_by(&run, &name, &mut reason);
                     match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
                         Ok(events) => self.publish(id, events),
                         Err(e) => warn!(run = %id, "{e}"),
@@ -3002,6 +3053,13 @@ impl Calcifer {
                 store::RunStore::Maintenance(_) => None,
             }
         };
+        let unopened = |error: ::api::error::Error| {
+            let error = error.into_inner();
+            match error.code.as_str() {
+                "file_held" => Stop::Held(error.message),
+                _ => Stop::Refused(Reason { code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default() }),
+            }
+        };
         let mut placed: Option<crate::placement::Placed> = None;
         let private = match &project_scope {
             Some((id, root)) => {
@@ -3018,12 +3076,7 @@ impl Calcifer {
                         Err(e) => Err(e),
                     }
                 };
-                Some(link_res.map_err(|error| {
-                    let error = error.into_inner();
-                    Stop::Refused(Reason {
-                        code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default()
-                    })
-                })?)
+                Some(link_res.map_err(unopened)?)
             }
             None => {
                 placed = Some(crate::placement::verify_maintenance_machine(machine));
@@ -3035,12 +3088,7 @@ impl Calcifer {
                 return Ok(token.clone());
             }
             match &project_scope {
-                Some((id, root)) => crate::placement::verify_project_machine(&self.store, id, root, machine).map_err(|error| {
-                    let error = error.into_inner();
-                    Stop::Refused(Reason {
-                        code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default()
-                    })
-                }),
+                Some((id, root)) => crate::placement::verify_project_machine(&self.store, id, root, machine).map_err(unopened),
                 None => Ok(crate::placement::verify_maintenance_machine(machine)),
             }
         };
@@ -3082,8 +3130,14 @@ impl Calcifer {
             }
             State::Sent | State::Accepted => {
                 if run.cancel_requested {
-                    link.cancel(&sent).await?;
-                    canceled = true;
+                    match link.cancel(&sent).await {
+                        // Another program has the project's records, so the machine took no run of it: it says so below.
+                        Err(LinkError::Held(_)) if run.state == State::Sent => {}
+                        ended => {
+                            ended?;
+                            canceled = true;
+                        }
+                    }
                 }
                 // It may be there: attach first, and send again only to a machine that never got it.
                 match self.answered(&run.id, machine, link.attach(&sent, run.cursor)).await {
@@ -3316,10 +3370,13 @@ impl Calcifer {
         // Each text output's words as this stream heard them: one attached again hears them whole first (xs-209).
         let mut heard = Words::new();
         // Why its machine says a finished run's outcome isn't sent, when it says (cl-806).
-        let mut unsent = String::new();
-        let unsent_said = |state_now: &str, unsent: &str| match unsent.is_empty() {
-            true => format!("{machine} says the run {state_now} but hasn't sent its result"),
-            false => format!("{machine} says the run {state_now} but hasn't sent its result: {unsent}"),
+        let mut unsent: Option<Reason> = None;
+        let outcome_unsent = |state_now: &str, unsent: Option<Reason>| match unsent {
+            Some(why) if why.code == "file_held" => Stop::Held(why.message),
+            why => {
+                let why = why.map_or_else(String::new, |why| format!(": {} ({})", why.message.trim_end_matches('.'), why.code));
+                Stop::Broken("outcome_unsent".into(), format!("{machine} says the run {state_now} but hasn't sent its result{why}"))
+            }
         };
         let mut ticks = tokio::time::interval(ETA_EVERY);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3367,7 +3424,7 @@ impl Calcifer {
                 // A stream's end with its outcome unread is, to a client, a body that broke off.
                 Some(Err(LinkError::Unanswered(_))) if finished(&state_now) => {
                     self.record_batch(id, &mut batch)?;
-                    return Err(Stop::Broken("outcome_unsent".into(), unsent_said(&state_now, &unsent)));
+                    return Err(outcome_unsent(&state_now, unsent));
                 }
                 Some(Err(e)) => {
                     self.record_batch(id, &mut batch)?;
@@ -3376,7 +3433,7 @@ impl Calcifer {
                 // A run its machine calls over with no outcome sent is no stream held open to start another: it can't read that outcome.
                 None if finished(&state_now) => {
                     self.record_batch(id, &mut batch)?;
-                    return Err(Stop::Broken("outcome_unsent".into(), unsent_said(&state_now, &unsent)));
+                    return Err(outcome_unsent(&state_now, unsent));
                 }
                 // The machine ends a stream it holds open only to start another: attach again.
                 None if frames > 0 => return self.record_batch(id, &mut batch),
@@ -3569,7 +3626,7 @@ impl Calcifer {
                         self.machine_changed();
                     }
                     if finished(&state.state) {
-                        unsent.clone_from(&state.waiting);
+                        unsent.clone_from(&state.reason);
                     }
                     // Its executor starting, what it does there is its stage (`importing <package>`, `starting the executor`):
                     // a phase of its own, kept with the run as its stages are (cl-921), not a wait.
@@ -3587,6 +3644,7 @@ impl Calcifer {
                     }
                     if state.started_at_ms > 0 {
                         batch.started_at_ms = Some(state.started_at_ms as i64);
+                        batch.cozy = self.cozy_on(machine).map(|version| version.split('+').next().unwrap_or_default().to_owned());
                         if let Some(clock) = lock(&self.live).get_mut(id).and_then(|live| live.clock.as_mut()) {
                             clock.started(state.started_at_ms as f64);
                         }
@@ -3634,10 +3692,8 @@ impl Calcifer {
                                     .and_then(|frame| frame_gpu_width(&frame, id.as_str()))
                             });
                         }
-                        // A machine names itself `<machine>` in the commands its refusal names: this computer's name for it.
                         if let Some(reason) = outcome.reason.as_mut() {
-                            reason.message = reason.message.replace("<machine>", machine);
-                            reason.next.iter_mut().for_each(|next| *next = next.replace("<machine>", machine));
+                            self.said_by(&row, machine, reason);
                         }
                     }
                     let received = Instant::now();

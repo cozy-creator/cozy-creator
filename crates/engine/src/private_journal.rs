@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::project_objects::failed;
 use api::machine::LocalPrivateStorage;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -27,9 +28,6 @@ fn invalid() -> io::Error {
 }
 fn lost() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "private journal payload is missing: lost with the power, or its earlier file couldn't be read")
-}
-fn failed(error: rusqlite::Error) -> io::Error {
-    crate::journal::said_of("private journal", &crate::journal::db_error(error))
 }
 
 fn reference(value: &[u8]) -> io::Result<Option<Reference>> {
@@ -120,7 +118,7 @@ pub(crate) fn adopt_files(project: &mut Connection, area: &Path) -> io::Result<(
         Ok(files) => files,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            tracing::warn!("{} stays as it is, and the runs it kept can't be read: {error}", journal.display());
+            tracing::warn!("a project's earlier journal stays as it is, and the runs it kept can't be read: {}", error.kind());
             return Ok(());
         }
     };
@@ -139,7 +137,7 @@ pub(crate) fn adopt_files(project: &mut Connection, area: &Path) -> io::Result<(
                 .map_err(failed)?;
                 moved.push(path);
             }
-            Err(error) => tracing::warn!("{} stays where it is, and the run it was of may not be readable: {error}", path.display()),
+            Err(error) => tracing::warn!("a project's earlier journal file stays where it is, and the run it was of may not be readable: {}", error.kind()),
         }
     }
     tx.commit().map_err(failed)?;
@@ -150,7 +148,7 @@ pub(crate) fn adopt_files(project: &mut Connection, area: &Path) -> io::Result<(
     }
     for path in &moved {
         if let Err(error) = fs::remove_file(path) {
-            tracing::warn!("{} moved in, and couldn't be removed: {error}", path.display());
+            tracing::warn!("a project's earlier journal file moved in, and couldn't be removed: {}", error.kind());
         }
     }
     // Only when nothing stays in it.
@@ -181,7 +179,7 @@ fn earlier_payload(path: &Path) -> io::Result<(String, Vec<u8>)> {
         context: String,
         payload: String,
     }
-    let blob: Blob = serde_json::from_slice(&fs::read(path)?)?;
+    let blob: Blob = serde_json::from_slice(&fs::read(path)?).map_err(|_| invalid())?;
     Ok((blob.context, STANDARD.decode(blob.payload).map_err(|_| invalid())?))
 }
 

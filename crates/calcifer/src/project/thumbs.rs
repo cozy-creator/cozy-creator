@@ -540,11 +540,15 @@ fn ran(ffmpeg: &FsPath, args: &[OsString], out: &FsPath) -> Result<(), String> {
     // Bounded threads per fallback ffmpeg job (video/JPEG): fast while keeping cores free for the page.
     let done = Media::new(ffmpeg).args(["-y", "-v", "error", "-nostdin", "-filter_threads", "2"]).args(args).args(["-threads", "2"]).arg(out).output();
     let done = done.map_err(|e| e.to_string())?;
-    let written = std::fs::metadata(out).is_ok_and(|meta| meta.len() > 0);
-    match done.status.success() && written {
+    match done.status.success() && written(out) {
         true => Ok(()),
         false => Err(String::from_utf8_lossy(&done.stderr).lines().next().unwrap_or("it wrote nothing").to_owned()),
     }
+}
+
+/// Whether ffmpeg wrote anything into `out`: it can succeed without.
+fn written(out: &FsPath) -> bool {
+    std::fs::metadata(out).is_ok_and(|meta| meta.len() > 0)
 }
 
 fn strs(args: &[&str]) -> Vec<OsString> {
@@ -591,7 +595,7 @@ fn draw(ffmpeg: &FsPath, ffprobe: &FsPath, drawing: &Drawing, dir: &FsPath, name
         "video" if drawing.preview => {
             let out = part("mp4")?;
             let seconds = seconds(ffprobe, drawing);
-            let at = if drawing.front { 0.0 } else { poster_at(ffmpeg, &source, seconds) };
+            let at = if drawing.front { 0.0 } else { poster_at(ffmpeg, &source, seconds, None).0 };
             preview(ffmpeg, &source, seconds, at, out.path())?;
             (out, "mp4")
         }
@@ -599,7 +603,7 @@ fn draw(ffmpeg: &FsPath, ffprobe: &FsPath, drawing: &Drawing, dir: &FsPath, name
             let out = part("jpg")?;
             let drawn = match drawing.frames {
                 0 if drawing.front => poster(ffmpeg, &source, 0.0, &scale, out.path()),
-                0 => poster(ffmpeg, &source, poster_at(ffmpeg, &source, seconds(ffprobe, drawing)), &scale, out.path()),
+                0 => still(ffmpeg, &source, seconds(ffprobe, drawing), &scale, out.path()),
                 frames => strip(ffmpeg, ffprobe, drawing, &source, frames, &scale, out.path()),
             };
             match drawn {
@@ -639,28 +643,49 @@ fn seconds(ffprobe: &FsPath, drawing: &Drawing) -> f64 {
     }
 }
 
+/// A video's poster at `out`: drawn as its frame is looked at, so again only when the one chosen isn't the last looked at.
+fn still(ffmpeg: &FsPath, source: &str, seconds: f64, scale: &str, out: &FsPath) -> Result<(), String> {
+    match poster_at(ffmpeg, source, seconds, Some((scale, out))) {
+        (_, true) if written(out) => Ok(()),
+        (at, _) => poster(ffmpeg, source, at, scale, out),
+    }
+}
+
 /// Where a video's poster is, as media-worker picks one: the first of `POSTER_AT` that isn't black or flat, else the busiest, as the first
-/// frame is often black or a cut. Each is kept off the end, past the last frame's start.
-fn poster_at(ffmpeg: &FsPath, source: &str, seconds: f64) -> f64 {
-    let mut busiest = (-1.0, 0.0);
+/// frame is often black or a cut. Each is kept off the end, past the last frame's start. And whether `drawn` holds that frame.
+fn poster_at(ffmpeg: &FsPath, source: &str, seconds: f64, drawn: Option<(&str, &FsPath)>) -> (f64, bool) {
+    let (mut busiest, mut last) = ((-1.0, 0.0), None);
     for fraction in POSTER_AT.iter().filter(|_| seconds > 0.0) {
         let at = ((seconds * fraction).min(seconds - 0.25).max(0.0) * 1000.0).round() / 1000.0;
-        let Some(spread) = spread(ffmpeg, source, at) else { continue };
-        if spread >= FLAT {
-            return at;
-        }
+        let looked = spread(ffmpeg, source, at, drawn);
+        last = looked.map(|_| at);
+        let Some(spread) = looked else { continue };
         if spread > busiest.0 {
             busiest = (spread, at);
         }
+        if spread >= FLAT {
+            break;
+        }
     }
-    busiest.1
+    (busiest.1, drawn.is_some() && last == Some(busiest.1))
 }
 
-/// How far the luma of the frame at `at` spreads, 0 to 255, measured on 64×36 of it: near 0 for black and flat frames.
-fn spread(ffmpeg: &FsPath, source: &str, at: f64) -> Option<f64> {
-    let before = strs(&["-v", "error", "-nostdin", "-threads", "1", "-ss", &format!("{at:.3}")]);
-    let after = strs(&["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=64:36,format=gray", "-f", "rawvideo", "-"]);
-    let done = Media::new(ffmpeg).args(before).input(source).args(after).output().ok()?;
+/// How far the luma of the frame at `at` spreads, 0 to 255, measured on 64×36 of it: near 0 for black and flat frames. The frame itself is
+/// drawn as `poster` draws it, at the scale and in the file of `drawn`.
+fn spread(ffmpeg: &FsPath, source: &str, at: f64, drawn: Option<(&str, &FsPath)>) -> Option<f64> {
+    const LOOK: &str = "scale=64:36,format=gray";
+    let mut look = Media::new(ffmpeg);
+    look.args(strs(&["-y", "-v", "error", "-nostdin", "-filter_threads", "2", "-ss", &format!("{at:.3}")])).input(source);
+    let grey = ["-frames:v", "1", "-f", "rawvideo", "-"];
+    match drawn {
+        None => look.args(strs(&["-map", "0:v:0", "-vf", LOOK])).args(strs(&grey)),
+        Some((scale, out)) => look
+            .args(strs(&["-filter_complex", &format!("[0:v:0]split[a][b];[a]{LOOK}[grey];[b]{scale}[still]"), "-map", "[grey]"]))
+            .args(strs(&grey))
+            .args(strs(&["-map", "[still]", "-q:v", "3", "-frames:v", "1", "-update", "1", "-threads", "2"]))
+            .arg(out),
+    };
+    let done = look.output().ok()?;
     let grey: Vec<f64> = done.stdout.iter().map(|&luma| f64::from(luma)).collect();
     if !done.status.success() || grey.is_empty() {
         return None;
@@ -671,7 +696,7 @@ fn spread(ffmpeg: &FsPath, source: &str, at: f64) -> Option<f64> {
 
 /// The frame at `at`; the first if that fails, as a length can mislead.
 fn poster(ffmpeg: &FsPath, source: &str, at: f64, scale: &str, out: &FsPath) -> Result<(), String> {
-    let after = strs(&["-vf", scale, "-q:v", "3"]);
+    let after = strs(&["-map", "0:v:0", "-vf", scale, "-q:v", "3"]);
     let opening = input(source);
     if at > 0.0 && run(ffmpeg, &[strs(&["-ss", &format!("{at:.3}")]), opening.clone()].concat(), &after, out).is_ok() {
         return Ok(());
@@ -706,4 +731,31 @@ fn strip(ffmpeg: &FsPath, ffprobe: &FsPath, drawing: &Drawing, source: &str, fra
         let rate = if seconds > 0.0 { f64::from(frames) / seconds } else { f64::from(frames) };
         run(ffmpeg, &input(source), &after(&format!("[0:v:0]fps={rate:.6},{scale},setsar=1,tile={frames}x1[out]")), out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Drawn as it's looked at, a still is the frame `poster` draws of the moment chosen; a faint one in the middle is drawn again.
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
+    fn a_still_is_the_frame_it_was_chosen_by() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ffmpeg, scale) = (FsPath::new("ffmpeg"), "scale='min(iw,200)':-2");
+        let at = |name: &str| dir.path().join(name);
+        for (source, moment, once) in [
+            ("testsrc2=s=320x180:r=10:d=10", 2.0, true),
+            ("testsrc2=s=320x180:r=10:d=10,drawbox=c=black:t=fill:enable='lt(t,4)'", 5.0, true),
+            ("color=gray:s=320x180:r=10:d=10,drawbox=w=160:c=0x8c8c8c:t=fill:enable='between(t,3,4)'", 3.5, false),
+        ] {
+            let (video, drawn, wanted) = (at("video.mp4"), at("drawn.jpg"), at("wanted.jpg"));
+            ran(ffmpeg, &strs(&["-f", "lavfi", "-i", source, "-c:v", "libx264", "-pix_fmt", "yuv420p"]), &video).unwrap();
+            let video = video.to_string_lossy();
+            assert_eq!(poster_at(ffmpeg, &video, 10.0, Some((scale, &drawn))), (moment, once), "{source}");
+            still(ffmpeg, &video, 10.0, scale, &drawn).unwrap();
+            poster(ffmpeg, &video, moment, scale, &wanted).unwrap();
+            assert!(std::fs::read(&drawn).unwrap() == std::fs::read(&wanted).unwrap(), "{source}");
+        }
+    }
 }

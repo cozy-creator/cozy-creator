@@ -56,22 +56,13 @@ impl Alone {
     /// Each one that uses a database's log or its index holds a shared lock on the database until it is closed. So SQLite too takes this
     /// one to know that it closes the last and may delete both.
     fn with(database: Connection) -> rusqlite::Result<Self> {
-        let mut file: *mut ffi::sqlite3_file = ptr::null_mut();
-        // SAFETY: SQLite says which file the connection has open, which nothing was read of yet: it holds no lock. `Alone` keeps it open,
-        // and lets go of the locks.
+        let alone = Self {
+            file: file(&database)?,
+            _open: database,
+        };
+        // SAFETY: nothing was read of the file yet, so the connection holds no lock on it. `Alone` keeps it open, and lets go of the locks.
         unsafe {
-            let into = (&raw mut file).cast();
-            let what = ffi::SQLITE_FCNTL_FILE_POINTER;
-            said(ffi::sqlite3_file_control(
-                database.handle(),
-                c"main".as_ptr(),
-                what,
-                into,
-            ))?;
-            let alone = Self {
-                file,
-                _open: database,
-            };
+            let file = alone.file;
             let lock = (*(*ours(file)).own).xLock.expect("a file locks");
             said(lock(file, ffi::SQLITE_LOCK_SHARED))?;
             said(lock(file, ffi::SQLITE_LOCK_EXCLUSIVE))?;
@@ -162,6 +153,10 @@ struct Ours {
     /// Of a database: its log, and what is known of it as it is copied from.
     log: *mut ffi::sqlite3_file,
     copies: Copies,
+    /// Of a database: whether the lock on writing stays with this connection once SQLite gives it back (`keep`), and whether that is
+    /// so now.
+    keeps: bool,
+    kept: bool,
 }
 
 /// Whether a checkpoint is under way, and all of the log it copies can be read.
@@ -199,6 +194,10 @@ unsafe extern "C" fn open_file(
                 methods.xWrite = Some(write);
                 (*ours(ffi::sqlite3_database_file_object(name))).log = file;
             } else {
+                if methods.xShmMap.is_some() {
+                    methods.xShmLock = Some(lock);
+                    methods.xShmUnmap = Some(unmap);
+                }
                 methods.xFileControl = Some(control);
                 methods.xWrite = Some(copy);
             }
@@ -209,6 +208,8 @@ unsafe extern "C" fn open_file(
                 room: 0,
                 log: ptr::null_mut(),
                 copies: Copies::Not,
+                keeps: false,
+                kept: false,
             });
             (*file).pMethods = &raw const (*ours(file)).methods;
         }
@@ -240,6 +241,90 @@ unsafe fn whole(log: *mut ffi::sqlite3_file) -> bool {
         }
     }
     true
+}
+
+/// The lock (`WAL_WRITE_LOCK`) that a connection takes to write to a log. SQLite asks for it alone.
+const WRITES: c_int = 0;
+
+unsafe extern "C" fn lock(
+    file: *mut ffi::sqlite3_file,
+    first: c_int,
+    count: c_int,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: SQLite's own call, on its own method, which is there (`open_file`).
+    unsafe {
+        if first == WRITES && flags & ffi::SQLITE_SHM_EXCLUSIVE != 0 {
+            if flags & ffi::SQLITE_SHM_UNLOCK != 0 && (*ours(file)).keeps {
+                (*ours(file)).kept = true;
+                return ffi::SQLITE_OK;
+            }
+            if std::mem::take(&mut (*ours(file)).kept) {
+                return ffi::SQLITE_OK;
+            }
+        }
+        (*(*ours(file)).own).xShmLock.expect("it locks")(file, first, count, flags)
+    }
+}
+
+/// Gives back the lock on writing, if this connection has it and SQLite doesn't know.
+unsafe fn release(file: *mut ffi::sqlite3_file) -> c_int {
+    // SAFETY: SQLite's own method, which is there (`open_file`), for a lock of this connection.
+    unsafe {
+        if !std::mem::take(&mut (*ours(file)).kept) {
+            return ffi::SQLITE_OK;
+        }
+        let lock = (*(*ours(file)).own).xShmLock.expect("it locks");
+        let flags = ffi::SQLITE_SHM_UNLOCK | ffi::SQLITE_SHM_EXCLUSIVE;
+        lock(file, WRITES, 1, flags)
+    }
+}
+
+/// Another connection of this process keeps the index mapped, and with it a lock that isn't given back.
+unsafe extern "C" fn unmap(file: *mut ffi::sqlite3_file, delete: c_int) -> c_int {
+    // SAFETY: SQLite's own call, on its own method, which is there (`open_file`).
+    unsafe {
+        release(file);
+        (*(*ours(file)).own).xShmUnmap.expect("it unmaps")(file, delete)
+    }
+}
+
+/// Keeps the lock on writing to `database`, in WAL mode, until `let_go` or its connection's end: SQLite gives it back after each
+/// transaction. Others read the database as ever meanwhile, and none can write to it. Busy if another writes now.
+pub fn keep(database: &Connection) -> rusqlite::Result<()> {
+    // SAFETY: this module opened the file.
+    unsafe {
+        let file = ours(file(database)?);
+        if (*file).kept {
+            return Ok(());
+        }
+        (*file).keeps = true;
+    }
+    let taken = database.execute_batch("BEGIN IMMEDIATE; COMMIT");
+    if taken.is_err() {
+        let_go(database)?;
+    }
+    taken
+}
+
+/// Others may write to `database` again.
+pub fn let_go(database: &Connection) -> rusqlite::Result<()> {
+    // SAFETY: this module opened the file.
+    let released = unsafe {
+        let file = file(database)?;
+        (*ours(file)).keeps = false;
+        release(file)
+    };
+    said(released)
+}
+
+/// The file `database` has open (`open`).
+fn file(database: &Connection) -> rusqlite::Result<*mut ffi::sqlite3_file> {
+    let mut file: *mut ffi::sqlite3_file = ptr::null_mut();
+    let (what, into) = (ffi::SQLITE_FCNTL_FILE_POINTER, (&raw mut file).cast());
+    // SAFETY: an open connection, which answers this with a pointer.
+    said(unsafe { ffi::sqlite3_file_control(database.handle(), c"main".as_ptr(), what, into) })?;
+    Ok(file)
 }
 
 /// Fills `to` from a file, with zeros past its end.

@@ -528,6 +528,7 @@ pub(crate) async fn unlock_for_open_at(ctx: &Context, directory: Option<PathBuf>
 fn show(ctx: &Context, status: &VaultStatus) {
     output::say(ctx, &format!("{}: {}", status.path.display(), status.state));
     if let Some(view) = &status.view { output::say(ctx, &format!("readable view: {}", output::link(ctx, view))); }
+    if status.encrypted && status.state == "unlocked" { output::say(ctx, "Open an encrypted project only in the private window that `cozy open` opens."); }
     for kept in &status.kept { output::warn(kept); }
     output::nexts(ctx, &status.next);
 }
@@ -720,6 +721,9 @@ async fn sync_cmd(
         output::warn(&format!("{what} If something that mentions one of them should use the other, change it there."));
     }
     for line in copy_differs(&result.machine, result.keys) { output::warn(&line); }
+    if result.replaced {
+        output::warn(&format!("The copy on {} isn't the one of your last sync: it was lost, or an older one was put back. Cozy sent again what was missing there. Edits from your other computers may be missing there until each of them syncs once more.", result.machine));
+    }
     Ok(ExitCode::SUCCESS)
 }
 

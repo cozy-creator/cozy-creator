@@ -10,15 +10,26 @@ use crate::exec::{cancel, dma_stage::READERS};
 pub(super) const COPY_BLOCKS: i32 = 256;
 
 /// All experts of a layer, a slot's stride apart. The budget for page-locked RAM counts them until they are dropped,
-/// which is when their slots leave the card.
+/// which is when their slots leave the card, unless the layer gets another number of them.
 pub(super) struct HostExperts {
     buf: PinnedHostBuf,
-    slots: usize,
     experts: usize,
     stride: u64,
+}
+
+/// What belongs to a layer's room on the card.
+pub(super) struct SlotRoom {
+    all: Arc<HostExperts>,
+    slots: usize,
     /// Steps that found too few slots, and how many of them have been reported.
     without_slot: PinnedCounter,
     reported: AtomicU32,
+}
+
+impl HostExperts {
+    pub(super) fn bytes(&self) -> u64 {
+        self.stride * self.experts as u64
+    }
 }
 
 fn refused(detail: String) -> ExecError {
@@ -108,22 +119,40 @@ pub(super) fn room_in_ram(bytes: usize) -> Result<(), ExecError> {
 
 fn no_ram(bytes: usize) -> ExecError {
     let budget = varena::global_pinned_host_budget();
-    let (used, limit) = (budget.used_bytes(), budget.limit_bytes());
-    refused(format!("the experts need {bytes} bytes of page-locked RAM; {used} of {limit} are in use"))
+    ExecError::OutOfPinnedRam {
+        context: "a mixture's experts".into(),
+        requested_bytes: bytes,
+        used_bytes: budget.used_bytes(),
+        limit_bytes: budget.limit_bytes(),
+    }
 }
 
-/// Reads all experts of a layer into page-locked RAM, and makes room for its slots, all empty. Returns the bytes on the
-/// card too.
-pub(super) fn load(
+/// Page-locked RAM for all experts of a layer, with `parts` in it, or zeros if there are none. It is filled before it is
+/// locked: locking RAM that nothing has touched takes far longer.
+fn in_locked_ram(
+    cuda: &CudaEngineInner,
+    slots: &ExpertSlots,
+    experts: usize,
+    parts: &[(LoadedWeightBytes, usize)],
+) -> Result<HostExperts, ExecError> {
+    let stride = slots.stride as usize;
+    let bytes = stride * experts;
+    let mut ram = RamToLock::try_alloc(bytes, varena::global_pinned_host_budget()).ok_or_else(|| no_ram(bytes))?;
+    let filled = fill(parts, stride, ram.as_uninit())?;
+    let buf = ram.lock(cuda.driver_arc(), filled).map_err(|e| map_strassen_err(&slots.room.key, bytes as u64, e))?;
+    Ok(HostExperts { buf, experts, stride: slots.stride })
+}
+
+/// Reads all experts of a layer into page-locked RAM.
+pub(super) fn read(
     cuda: &CudaEngineInner,
     slots: &ExpertSlots,
     weights: &MoeExpertWeights,
     experts: usize,
     source: impl Fn(&WeightRef) -> Result<LoadedWeightBytes, ExecError>,
-) -> Result<(PinnedWeightBuf, u64), ExecError> {
-    let name = slots.room.key.as_str();
+) -> Result<HostExperts, ExecError> {
     let mut parts = Vec::new();
-    for w in [weights.gate_proj.as_ref(), Some(&weights.up_proj), Some(&weights.down_proj)].into_iter().flatten() {
+    for w in weights.parts() {
         let data = source(w)?;
         if data.len() as u64 != w.bytes {
             return Err(ExecError::ByteLengthMismatch {
@@ -134,31 +163,67 @@ pub(super) fn load(
         }
         parts.push((data, w.bytes as usize / experts));
     }
-    let stride = slots.stride as usize;
-    let bytes = stride * experts;
-    let budget = varena::global_pinned_host_budget();
-    let mut ram = RamToLock::try_alloc(bytes, budget).ok_or_else(|| no_ram(bytes))?;
-    let filled = fill(&parts, stride, ram.as_uninit())?;
-    let buf = ram.lock(cuda.driver_arc(), filled).map_err(|e| map_strassen_err(name, bytes as u64, e))?;
+    in_locked_ram(cuda, slots, experts, &parts)
+}
 
+/// Copies all experts of a layer from the card, where `held` has their parts, into page-locked RAM.
+fn copy_from_card(
+    cuda: &CudaEngineInner,
+    slots: &ExpertSlots,
+    experts: usize,
+    held: &[CuDevicePtr],
+) -> Result<HostExperts, ExecError> {
+    let err = |e| map_strassen_err(&slots.room.key, slots.stride * experts as u64, e);
+    cuda.bind_thread_context().map_err(err)?;
+    let mut all = in_locked_ram(cuda, slots, experts, &[])?;
+    let parts: Vec<_> = held.iter().zip(slots.parts).map(|(&at, len)| (at, len as usize)).collect();
+    all.buf.copy_rows_from_device(experts, slots.stride as usize, &parts, cuda.compute_stream()).map_err(err)?;
+    Ok(all)
+}
+
+/// Makes room on the card for a layer's slots, all empty. Returns the bytes too.
+pub(super) fn make_room(
+    cuda: &CudaEngineInner,
+    slots: &ExpertSlots,
+    all: Arc<HostExperts>,
+) -> Result<(PinnedWeightBuf, u64), ExecError> {
     let stream = cuda.compute_stream();
-    let err = |e| map_strassen_err(name, slots.room.bytes, e);
+    let err = |e| map_strassen_err(&slots.room.key, slots.room.bytes, e);
     let (end, tail) = (slots.room.bytes as usize, GGML_WEIGHT_TAIL_BYTES as usize);
     let room = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), end + tail, stream).map_err(err)?;
     let at = room.ptr_at(end).map_err(err)?;
     cuda.driver_arc().memset_d8_on_stream(at, 0, tail, stream).map_err(err)?;
     let mut held = PinnedWeightBuf::owned(Arc::new(room), None, false, None, None, None, false);
     let without_slot = PinnedCounter::new(cuda.driver_arc()).map_err(err)?;
-    let (slots, stride) = (slots.count, slots.stride);
-    held.experts = Some(HostExperts { buf, slots, experts, stride, without_slot, reported: AtomicU32::new(0) });
+    held.experts = Some(SlotRoom { all, slots: slots.count, without_slot, reported: AtomicU32::new(0) });
     empty(&held, stream)?;
     Ok((held, (end + tail) as u64))
+}
+
+/// The layers whose experts are in RAM, by the key of their up projection.
+pub(super) fn in_ram(state: &CudaExecState) -> impl Iterator<Item = ((&str, &str), &HostExperts)> {
+    let for_slots = state.pinned.iter().filter_map(|(room, held)| {
+        let (layer, _) = room.1.split_once(ROOM)?;
+        Some(((&*room.0, layer), &*held.experts.as_ref()?.all))
+    });
+    state.experts_in_ram.iter().map(|(key, all)| ((&*key.0, &*key.1), &**all)).chain(for_slots)
+}
+
+/// Whether one of the weights on the card is a layer's slots.
+pub(super) fn has_slots(pinned: &PinnedWeightCache<PinnedWeightBuf>) -> bool {
+    pinned.iter().any(|(_, held)| held.experts.is_some())
+}
+
+/// Whether a plan's weights are those of a model that has slots, on the card or in this plan.
+pub(super) fn beside_slots(pinned: &PinnedWeightCache<PinnedWeightBuf>, plan: &BTreeMap<WeightKey, WeightRef>) -> bool {
+    let held = pinned.iter().filter(|(_, held)| held.experts.is_some()).map(|(key, _)| key);
+    held.chain(plan.keys().filter(|key| key.1.contains(ROOM))).any(|room| plan.keys().any(|key| key.0 == room.0))
 }
 
 /// Empties the table of a layer's slots, if `held` is one.
 pub(super) fn empty(held: &PinnedWeightBuf, stream: StreamHandle) -> Result<(), ExecError> {
     let Some(x) = &held.experts else { return Ok(()) };
-    let table = SlotTable::empty(x.slots, x.experts).to_bytes();
+    let table = SlotTable::empty(x.slots, x.all.experts).to_bytes();
     held.buf.upload_at_sync(0, &table, stream).map_err(|e| map_strassen_err("empty expert slots", 0, e))
 }
 
@@ -205,14 +270,14 @@ pub(super) fn finish_run(
 pub(super) struct Slots<'a> {
     of: &'a ExpertSlots,
     held: &'a PinnedWeightBuf,
-    all: &'a HostExperts,
+    room: &'a SlotRoom,
 }
 
 impl<'a> Slots<'a> {
     pub(super) fn of(state: &'a CudaExecState, slots: Option<&'a ExpertSlots>) -> Result<Option<Self>, ExecError> {
         let Some(of) = slots else { return Ok(None) };
         let held = state.pinned.get(&of.room.scoped_cache_key());
-        let found = held.and_then(|held| Some(Self { of, held, all: held.experts.as_ref()? }));
+        let found = held.and_then(|held| Some(Self { of, held, room: held.experts.as_ref()? }));
         found.map(Some).ok_or_else(|| ExecError::MissingWeight { slot: of.room.slot.clone(), key: of.room.key.clone() })
     }
 
@@ -238,15 +303,15 @@ impl<'a> Slots<'a> {
         top_k: usize,
         stream: StreamHandle,
     ) -> Result<(), ExecError> {
-        let (table, experts) = (self.held.ptr(), self.all.experts as i32);
+        let (table, experts) = (self.held.ptr(), self.room.all.experts as i32);
         let err = |e| map_strassen_err(&self.of.room.key, 0, e);
         cuda.ops()
-            .moe_expert_assign(ids, table, &self.all.without_slot, tokens as i32, top_k as i32, experts, experts, stream)
+            .moe_expert_assign(ids, table, &self.room.without_slot, tokens as i32, top_k as i32, experts, experts, stream)
             .map_err(err)?;
         #[cfg(test)]
         tests::stop_before_a_copy()?;
         cuda.ops()
-            .moe_expert_fill(&self.all.buf, self.part(0), table, self.of.stride, experts, COPY_BLOCKS, stream)
+            .moe_expert_fill(&self.room.all.buf, self.part(0), table, self.of.stride, experts, COPY_BLOCKS, stream)
             .map_err(err)
     }
 
@@ -254,7 +319,7 @@ impl<'a> Slots<'a> {
         let mut bytes = vec![0; self.of.first() as usize];
         let read = self.held.buf.download_at_sync(0, &mut bytes, stream);
         read.map_err(|e| map_strassen_err(&self.of.room.key, 0, e))?;
-        Ok(SlotTable::from_bytes(&bytes, self.all.experts))
+        Ok(SlotTable::from_bytes(&bytes, self.room.all.experts))
     }
 
     pub(super) fn set_table(&self, table: &SlotTable, stream: StreamHandle) -> Result<(), ExecError> {
@@ -267,20 +332,56 @@ impl<'a> Slots<'a> {
         tests::stop_before_a_copy()?;
         let stride = self.of.stride as usize;
         let to = self.of.first() as usize + slot * stride;
-        let copy = self.held.buf.upload_at_from_pinned_async(to, &self.all.buf, expert * stride, stride, stream);
+        let copy = self.held.buf.upload_at_from_pinned_async(to, &self.room.all.buf, expert * stride, stride, stream);
         copy.map_err(|e| map_strassen_err(&self.of.room.key, stride as u64, e))
     }
 }
 
 impl LiveExecBackend {
-    /// Takes the graph's layers off the card, and out of RAM, where they have another number of slots.
-    pub(super) fn drop_other_expert_rooms(&mut self, graph: &OpGraph) {
-        let wanted: BTreeSet<WeightKey> = graph.expert_rooms().into_keys().collect();
-        let weights = |key: &WeightKey| Some((key.0.clone(), key.1.split_once(ROOM)?.0.to_owned()));
-        let layers: BTreeSet<_> = wanted.iter().filter_map(weights).collect();
-        let other = |key: &WeightKey| !wanted.contains(key) && weights(key).is_some_and(|w| layers.contains(&w));
-        if !layers.is_empty() && self.cuda_state.as_ref().is_some_and(|state| state.pinned.keys_any(|k| other(k))) {
-            self.evict_pinned(|pinned| pinned.evict_where(other));
+    /// The bytes of RAM that have yet to be page-locked for the experts of `layers`.
+    pub(super) fn ram_missing_for(&self, layers: &[ExpertLayer]) -> u64 {
+        layers.iter().filter(|layer| !self.has_experts_in_ram(layer)).map(ExpertLayer::bytes_in_ram).sum()
+    }
+
+    /// Takes experts off the card where `layers` keeps them in another way: in that many slots, or all on the card. What
+    /// new slots need is kept in RAM, copied from the card if it isn't there yet. Nothing had to leave for want of memory,
+    /// so it isn't counted as evicted.
+    pub(crate) fn keep_experts<'a>(
+        &mut self,
+        layers: impl Iterator<Item = (&'a MoeExpertWeights, usize, Option<&'a ExpertSlots>)>,
+    ) {
+        let Some(state) = self.cuda_state.as_mut() else { return };
+        let mut leave = BTreeSet::new();
+        let rooms = state.pinned.iter().filter_map(|(room, held)| Some((room, held.experts.as_ref()?)));
+        let rooms: Vec<_> = rooms.collect();
+        for (weights, experts, slots) in layers {
+            if slots.is_some_and(|s| state.pinned.contains_key(&s.room.scoped_cache_key())) {
+                continue;
+            }
+            let key = weights.up_proj.scoped_cache_key();
+            let of_layer = |room: &WeightKey| room.0 == key.0 && room.1.split_once(ROOM).is_some_and(|(of, _)| of == key.1);
+            let other = rooms.iter().find(|(room, _)| of_layer(room));
+            leave.extend(other.map(|&(room, _)| room.clone()));
+            let Some(slots) = slots else {
+                state.experts_in_ram.remove(&key);
+                continue;
+            };
+            if let Some((_, held)) = other {
+                state.experts_in_ram.insert(key.clone(), Arc::clone(&held.all));
+            }
+            let on_card: Vec<_> = weights.parts().map(WeightRef::scoped_cache_key).collect();
+            let held: Option<Vec<_>> = on_card.iter().map(|part| state.pinned.get(part).map(|held| held.ptr())).collect();
+            if let Some(held) = held.filter(|_| !state.experts_in_ram.contains_key(&key)) {
+                let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("experts in RAM", 0, e));
+                match cuda.and_then(|cuda| copy_from_card(cuda, slots, experts, &held)) {
+                    Ok(all) => drop(state.experts_in_ram.insert(key, Arc::new(all))),
+                    Err(err) => tracing::warn!("experts have to be read from the file again: {err}"),
+                }
+            }
+            leave.extend(on_card.into_iter().filter(|part| state.pinned.contains_key(part)));
+        }
+        if !leave.is_empty() {
+            self.evict_pinned(|pinned| pinned.evict_where(|key| leave.contains(key)));
         }
     }
 
@@ -292,11 +393,11 @@ impl LiveExecBackend {
         cuda.bind_thread_context().map_err(|e| map_strassen_err("expert_copies", 0, e))?;
         let layers = state.pinned.iter().filter_map(|(key, held)| Some((key, held, held.experts.as_ref()?)));
         let counts = layers.map(|(key, held, x)| {
-            let mut bytes = vec![0; SlotTable::empty(x.slots, x.experts).to_bytes().len()];
+            let mut bytes = vec![0; SlotTable::empty(x.slots, x.all.experts).to_bytes().len()];
             let read = held.buf.download_at_sync(0, &mut bytes, cuda.compute_stream());
             read.map_err(|e| map_strassen_err("expert_copies", 0, e))?;
-            let (copied, picked) = SlotTable::from_bytes(&bytes, x.experts).copied_and_picked();
-            Ok((key.1.clone(), copied, picked, x.stride))
+            let (copied, picked) = SlotTable::from_bytes(&bytes, x.all.experts).copied_and_picked();
+            Ok((key.1.clone(), copied, picked, x.all.stride))
         });
         counts.collect()
     }

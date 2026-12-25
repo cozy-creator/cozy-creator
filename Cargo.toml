@@ -46,6 +46,8 @@ members = [
 ]
 
 [workspace.package]
+# The one version of the repository: every crate takes it, and so does every built-in package (`api::RELEASE`). Only
+# `strassen-kernels-codegen` keeps its own, as its files are part of the kernels' content address.
 # An RC branch carries the dev version of the minor it makes (cl-976; builds say `0.26.0-dev+g<sha8>`, crates/api/build.rs). A
 # freeze sets the RC's to the next minor's `-dev`; a release cut sets its plain X.Y.Z.
 version = "0.30.0-dev"
@@ -165,6 +167,10 @@ opt-level = 2
 
 [profile.dev.package.argon2]
 opt-level = 3
+
+# Every pixel of a picture passes through it: unoptimized, shrinking a 12-megapixel photo took 1.2 to 2 s (cr-571).
+[profile.dev.package.strassen-media]
+opt-level = 2
 
 # No LTO, 16 codegen units: half the build time of fat LTO, whose binary measured the same on startup and runs
 # and 3-5% less CPU on a TensorFS download (cl-669).

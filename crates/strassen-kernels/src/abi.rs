@@ -255,8 +255,8 @@ include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
-const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 250);
-const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 250);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 252);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 252);
 const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
@@ -842,6 +842,13 @@ pub struct SidecarProbeInfo {
     pub manifest: SidecarManifest,
 }
 
+/// `libloading` says only "dlopen failed"; the loader's own words ("version `GLIBC_2.38' not found") are its source.
+#[cfg(feature = "cuda")]
+fn load_failure(path: &Path, e: &libloading::Error) -> Error {
+    let why = std::error::Error::source(e).map_or_else(|| e.to_string(), ToString::to_string);
+    Error::Kernel(format!("failed to load Strassen kernel sidecar {}: {why}", path.display()))
+}
+
 #[cfg(feature = "cuda")]
 fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLib> {
     #[cfg(target_os = "linux")]
@@ -853,7 +860,7 @@ fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLi
         // numeric fd and cause glibc `dlopen("/proc/self/fd/<fd>")` to return a cached handle for
         // a different sidecar file.
         let lib = unsafe { Library::new(&fd_path) }
-            .map_err(|e| Error::Kernel(format!("failed to load Strassen kernel sidecar {} (via {fd_path}): {e}", path.display())))?;
+            .map_err(|e| load_failure(path, &e))?;
         Ok(OpenSidecarLib { lib, _backing_file: Some(file) })
     }
     #[cfg(not(target_os = "linux"))]
@@ -861,7 +868,7 @@ fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLi
         drop(file);
         // SAFETY: Loading a native Strassen kernel sidecar library at `path`.
         let lib = unsafe { Library::new(path) }
-            .map_err(|e| Error::Kernel(format!("failed to load Strassen kernel sidecar {}: {e}", path.display())))?;
+            .map_err(|e| load_failure(path, &e))?;
         Ok(OpenSidecarLib { lib, _backing_file: None })
     }
 }
@@ -1648,7 +1655,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
     fn generated_kernel_table_and_abi_structs_match_v4_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 4);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 250);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 252);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + size_of::<*const StrassenKernelManifest>()
@@ -1902,7 +1909,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             kernels: entries.as_ptr(),
         };
 
-        // 1. Valid in-memory sm89 table with all 250 manifest entries and sm100+ NVFP4 inactive:
+        // 1. Valid in-memory sm89 table with all 252 manifest entries and sm100+ NVFP4 inactive:
         let valid_table =
             make_table_for_arch(crate::SmArch::Sm89, SIDECAR_TARGET_OS_LINUX, &manifest);
         // SAFETY: `valid_table`, `manifest`, `entries`, and `strings` stay alive for this call.
@@ -2141,7 +2148,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             bad_manifest_count.kernel_count = wrong_count;
             bad_manifest_table.manifest = &bad_manifest_count;
             // SAFETY: `bad_manifest_table` and `bad_manifest_count` live on the stack;
-            // `read_and_validate_manifest` rejects `kernel_count != 250` before reading `kernels`.
+            // `read_and_validate_manifest` rejects `kernel_count != 252` before reading `kernels`.
             let err = unsafe {
                 validate_and_load_kernel_table(
                     &bad_manifest_table,
@@ -2225,6 +2232,16 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             matches!(err, SidecarError::InvalidManifest { ref detail, .. } if detail.contains("gemm_nvfp4") && detail.contains("sm89")),
             "expected InvalidManifest rejecting active gemm_nvfp4 on sm89, got: {err:?}"
         );
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    fn a_library_that_does_not_load_says_why() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let so = dir.path().join("libstrassen_kernels_sm89.so");
+        std::fs::write(&so, [0u8; 4096]).expect("write file");
+        let err = probe_sidecar_abi(&so, None).expect_err("not a library").to_string();
+        assert!(err.contains("invalid ELF header"), "{err}");
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -3035,11 +3052,12 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             assert!(cudnn_src.contains(pat), "cudnn_fe.cpp missing driver-only marker {pat}");
         }
 
-        // 4. Trampoline sibling discovery: resolve Linux `/proc/self/fd/` & preload Windows NVRTC.
+        // 4. Trampoline sibling discovery: resolve Linux `/proc/self/fd/` & preload NVRTC, whose files stay unmodified.
         let trampoline_src = std::fs::read_to_string(manifest_dir.join("csrc/shims/cudnn_dlopen_trampoline.cpp"))
             .expect("failed to read csrc/shims/cudnn_dlopen_trampoline.cpp");
         assert!(trampoline_src.contains("readlink(") && trampoline_src.contains("/proc/self/fd/"));
         assert!(trampoline_src.contains("nvrtc-builtins64_*.dll") && trampoline_src.contains("nvrtc64_*.dll"));
+        assert!(trampoline_src.contains("/libnvrtc-builtins.so.*"));
 
         // 5. Bundle guards (`P1.7`): the `cuda-runtime` pin ships cuDNN's precompiled and
         //    runtime-compiled engines plus CUDA NVRTC, while per-SM sidecars stay free of NVRTC.
@@ -3050,6 +3068,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             "cudnn_engines_precompiled64_9.dll",
             "libcudnn_engines_runtime_compiled.so.9",
             "cudnn_engines_runtime_compiled64_9.dll",
+            "libcudnn_engines_tensor_ir.so.9",
+            "cudnn_engines_tensor_ir64_9.dll",
             "libnvrtc.so.13",
             "libnvrtc-builtins.so.13.2",
             "nvrtc64_130_0.dll",

@@ -125,25 +125,44 @@ const fn gone(package: &'static str, aliases: &'static [&'static str], title: &'
     Removed { package, aliases, title, instead }
 }
 
-/// Models that left the catalog, by the names saved boxes and takes still have for them.
+/// Models that left the catalog, and Cozy's packages on the Hub from before it. Saved boxes and takes still have these names.
 const REMOVED: &[Removed] = &[
     gone("_/anima", &[], "Anima", None),
     gone("_/face-identity", &["_/face-detailer", "_/face-swap", "_/refine-faces", "_/swap-face"], "Face Identity", None),
     gone("_/fibo-2", &[], "Fibo 2.0", None),
-    gone("_/flux-2", &["_/flux2", "_/flux-2-klein", "_/flux.2-klein"], "FLUX.2 Klein", Some("flux.3-klein/image")),
-    gone("_/hidream-o1", &["_/hidream_o1"], "HiDream-O1", None),
-    gone("_/hunyuan-image-3", &["_/hunyuan-image3"], "HunyuanImage 3.0", None),
-    gone("_/hy-nomas", &["_/hynomas"], "Hy-Nomas", None),
-    gone("_/ideogram-4-6", &["_/ideogram-4.6", "_/ideogram46"], "Ideogram 4.6", None),
-    gone("_/kandinsky-6", &["_/kandinsky6", "_/kandinsky-6.0"], "Kandinsky 6.0", None),
-    gone("_/krea-2", &["_/krea2"], "Krea 2", None),
-    gone("_/ltx-2.5", &["_/ltx-2-5", "_/ltx25"], "LTX-2.5", None),
+    gone("_/flux-2", &["_/flux-2-klein"], "FLUX.2 Klein", Some("flux.3-klein/image")),
+    gone("_/hidream-o1", &[], "HiDream-O1", None),
+    gone("_/hunyuan-image-3", &[], "HunyuanImage 3.0", None),
+    gone("_/hy-nomas", &[], "Hy-Nomas", None),
+    gone("_/ideogram-4", &[], "Ideogram 4", None),
+    gone("_/ideogram-4-6", &[], "Ideogram 4.6", None),
+    gone("_/kandinsky-6", &["_/kandinsky-6.0"], "Kandinsky 6.0", None),
+    gone("_/krea-2", &[], "Krea 2", None),
+    gone("_/ltx-2.5", &[], "LTX-2.5", None),
+    gone("_/minimax-h3-tools", &[], "MiniMax H3 Tools", None),
     gone("_/moss-image", &[], "MOSS-Image", None),
+    gone("_/pan2", &[], "Pan2", None),
+    gone("_/qwen-image", &[], "Qwen-Image", Some("qwen-image-2/image")),
     gone("_/qwen3.6", &[], "Qwen3.6", None),
-    gone("_/rmbg-3", &["_/rmbg3", "_/rmbg-3.0", "_/fibo-edit-rmbg"], "RMBG 3.0", None),
+    gone("_/rmbg-3", &["_/rmbg-3.0", "_/fibo-edit-rmbg"], "RMBG 3.0", None),
     gone("_/sdxl", &["_/stable-diffusion-xl"], "SDXL", None),
     gone("_/upscale-models", &["_/upscale-dat2"], "DAT2", Some("seedvr2/upscale_image")),
 ];
+
+/// Whether `name` is a package of Cozy's own, built in or removed. `name/x` is then always its function `x`.
+pub fn is_own(name: &str) -> bool {
+    is_builtin(name) || removed_named(&normalize_package(name)).is_some()
+}
+
+/// Whether two packages have one name. Case, `-`, `_` and `.` make no difference: `flux_3_klein` is `flux.3-klein`, and `qwen-3.5` is
+/// `qwen3.5`.
+fn same_name(one: &str, other: &str) -> bool {
+    let letters = |name: &str| name.bytes().filter(|byte| !b"-_.".contains(byte)).map(|byte| byte.to_ascii_lowercase()).collect::<Vec<_>>();
+    match (one.split_once('/'), other.split_once('/')) {
+        (Some((org, name)), Some((other_org, other))) => org.eq_ignore_ascii_case(other_org) && letters(name) == letters(other),
+        _ => false,
+    }
+}
 
 /// One built-in package shipped natively with Cozy, projected from a [`ModelSpec`].
 #[derive(Clone, Copy, Debug)]
@@ -152,12 +171,6 @@ pub struct BuiltinPackage {
     pub package: &'static str,
     /// Additional accepted package names / legacy spellings (`_/flux-3-klein`).
     pub aliases: &'static [&'static str],
-    /// Canonical release version of the `cozy.package/1` manifest.
-    pub release: &'static str,
-    /// Monotonic card revision within `release` used to break ties against equal-version Hub cards.
-    pub revision: u64,
-    /// RFC 3339 UTC timestamp when this manifest was last updated (tie-breaker after `revision`).
-    pub updated_at: &'static str,
     /// Application entrypoint (`module:app`) passed in `executor_api::Start.application`.
     pub application: &'static str,
     /// Human-readable one-line summary (also drives `tool::title`).
@@ -208,9 +221,6 @@ const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
     BuiltinPackage {
         package: spec.id,
         aliases: spec.aliases,
-        release: spec.release,
-        revision: spec.revision,
-        updated_at: spec.updated_at,
         application: spec.application,
         summary: spec.summary,
         runtime,
@@ -268,11 +278,12 @@ impl BuiltinPackage {
         tool::title(&self.shown(), self.summary)
     }
 
-    /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`],
-    /// stamping any verified runtime `OperationDescriptor::schema_hash` registered for this
+    /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`], its release
+    /// [`crate::RELEASE`], stamping any verified runtime `OperationDescriptor::schema_hash` registered for this
     /// built-in package's entrypoints (`GEMINI-NEXT-11` §4 #6).
     pub fn interface_value(&self) -> Value {
         let mut doc = self.spec.to_package_manifest_json();
+        doc["release"] = crate::RELEASE.into();
         stamp_interface_schema_hashes(&mut doc);
         doc
     }
@@ -313,7 +324,7 @@ impl BuiltinPackage {
     /// All canvas tools (`@app.tool` entrypoints producing media or text) declared by this package.
     pub fn tools(&self) -> Vec<Tool> {
         let interface = self.interface();
-        let mut tools = tool::tools_of(self.package, self.release, &interface, self.summary);
+        let mut tools = tool::tools_of(self.package, crate::RELEASE, &interface, self.summary);
         let title = self.title();
         for t in &mut tools {
             t.package_title = title.clone();
@@ -590,13 +601,7 @@ pub fn find(package: &str) -> Option<&'static BuiltinPackage> {
     if needle.is_empty() {
         return None;
     }
-    BUILTINS.iter().find(|builtin| {
-        builtin.package.eq_ignore_ascii_case(&needle)
-            || builtin
-                .aliases
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(&needle))
-    })
+    BUILTINS.iter().find(|builtin| std::iter::once(&builtin.package).chain(builtin.aliases).any(|name| same_name(name, &needle)))
 }
 
 /// Look up a built-in package by its `executor_api::Start.application` entrypoint (`flux_2:app`,
@@ -656,9 +661,12 @@ pub fn servable(tool_id: &str) -> Result<(), BuiltinUnavailable> {
 
 /// The model `tool_or_pkg` names, if it left the catalog.
 pub fn removed(tool_or_pkg: &str) -> Option<&'static Removed> {
-    let plain = node::plain(tool_or_pkg.trim());
-    let package = normalize_package(&Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package));
-    REMOVED.iter().find(|model| model.package == package || model.aliases.contains(&package.as_str()))
+    let plain = node::plain(tool_or_pkg.trim()).trim();
+    removed_named(&normalize_package(&Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package)))
+}
+
+fn removed_named(package: &str) -> Option<&'static Removed> {
+    REMOVED.iter().find(|model| std::iter::once(&model.package).chain(model.aliases).any(|name| same_name(name, package)))
 }
 
 /// Look up a retired-field refusal reason declared by a built-in [`ModelSpec`] for `tool_or_pkg`
@@ -740,6 +748,9 @@ mod tests {
         for name in ["sdxl", "_/sdxl", "SDXL/image", "_/sdxl/image@0.13.2", "stable-diffusion-xl/upscale"] {
             assert_eq!(removed(name).map(|model| model.title), Some("SDXL"), "{name}");
         }
+        for (name, title) in [("ltx25", "LTX-2.5"), ("flux2_klein/image", "FLUX.2 Klein"), ("Qwen_Image/image", "Qwen-Image"), ("ideogram-46", "Ideogram 4.6")] {
+            assert_eq!(removed(name).map(|model| model.title), Some(title), "{name}");
+        }
         for name in ["acme/sdxl/image", "sdxl/image/generate", "acme/sdxl@1.0.0", "flux.3-klein/image", "qwen3.5/ask", ""] {
             assert_eq!(removed(name), None, "{name}");
         }
@@ -760,27 +771,6 @@ mod tests {
                 apps.insert(builtin.application),
                 "duplicate built-in application {}",
                 builtin.application
-            );
-            assert!(
-                builtin
-                    .release
-                    .trim_start_matches('v')
-                    .parse::<pep440_rs::Version>()
-                    .is_ok(),
-                "{} must declare a valid release version: {:?}",
-                builtin.package,
-                builtin.release
-            );
-            assert!(
-                builtin.revision >= 1,
-                "{} must declare revision >= 1",
-                builtin.package
-            );
-            assert!(
-                builtin.updated_at.parse::<jiff::Timestamp>().is_ok(),
-                "{} must declare a valid RFC 3339 updated_at timestamp: {:?}",
-                builtin.package,
-                builtin.updated_at
             );
             let value = builtin.interface_value();
             assert_eq!(
@@ -988,19 +978,37 @@ mod tests {
         }
     }
 
+    /// However it's written, one name is one package's.
     #[test]
-    fn legacy_python_packages_are_not_builtins() {
-        for legacy in [
-            "ideogram-4",
-            "qwen-image",
-            "pan2",
-            "minimax-h3-tools",
-        ] {
-            assert!(
-                !is_builtin(legacy),
-                "legacy Python package {legacy} must not be a built-in"
-            );
+    fn no_two_packages_have_one_name() {
+        let names: Vec<(&str, &str)> = (BUILTINS.iter().map(|held| (held.package, held.aliases)))
+            .chain(REMOVED.iter().map(|held| (held.package, held.aliases)))
+            .flat_map(|(package, aliases)| std::iter::once(&package).chain(aliases).map(|name| (package, *name)).collect::<Vec<_>>())
+            .collect();
+        for (package, name) in &names {
+            for (other, same) in &names {
+                assert!(package == other || !same_name(name, same), "{package} and {other}: {name}, {same}");
+            }
         }
+        for (name, package) in [("flux_3_klein", "_/flux.3-klein"), ("flux-3.klein", "_/flux.3-klein"), ("qwen-3.5", "_/qwen3.5"), ("_/QWEN-3", "_/qwen3")] {
+            assert_eq!(find(name).map(|held| held.package), Some(package), "{name}");
+        }
+        for name in ["acme/flux.3-klein", "./flux.3-klein", "flux.3-klein/image", "qwen", "-", ""] {
+            assert!(find(name).is_none(), "{name}");
+        }
+    }
+
+    /// `spec/names.json` has every name, built in or removed.
+    #[test]
+    fn the_file_of_names_is_current() {
+        let names: std::collections::BTreeSet<&str> = (BUILTINS.iter().map(|held| (held.package, held.aliases)))
+            .chain(REMOVED.iter().map(|held| (held.package, held.aliases)))
+            .flat_map(|(package, aliases)| std::iter::once(package).chain(aliases.iter().copied()))
+            .map(|name| name.trim_start_matches("_/"))
+            .collect();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/spec/names.json");
+        let now = serde_json::to_string_pretty(&names).unwrap() + "\n";
+        assert_eq!(std::fs::read_to_string(path).unwrap(), now, "write this to {path}");
     }
 
     #[test]
@@ -1427,7 +1435,7 @@ mod tests {
         );
 
         let klein = find("flux.3-klein").expect("flux.3-klein builtin");
-        let mut manifest = klein.spec.to_package_manifest_json();
+        let mut manifest = klein.interface_value();
         stamp_interface_schema_hashes_with(&mut manifest, |pkg, ep| {
             registry.schema_hash(pkg, ep).map(str::to_owned)
         });

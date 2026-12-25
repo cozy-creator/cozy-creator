@@ -493,8 +493,6 @@ impl OperationRegistry {
                         "package": canonical,
                         "functions": funcs,
                     },
-                    "revision": 1,
-                    "updated_at": "",
                 })
             })
             .collect();

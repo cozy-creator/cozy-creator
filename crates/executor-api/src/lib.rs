@@ -301,7 +301,7 @@ impl Command {
     /// default; the error names a needed member's path (`spool`, `bits`) or an unknown `cmd`.
     pub fn decode(data: &[u8]) -> Result<Command, String> {
         fn one<T: serde::de::DeserializeOwned>(fields: Value) -> Result<T, String> {
-            serde_path_to_error::deserialize(fields).map_err(|e| e.to_string())
+            serde_path_to_error::deserialize(fields).map_err(|e| misread_at(&e))
         }
         let fields: Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
         let cmd = fields.get("cmd").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -780,7 +780,7 @@ pub struct View {
 }
 
 /// One model's construction: where its weights are and how to fill them. A weightless binding
-/// names only its release.
+/// names only its package.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Binding {
@@ -799,7 +799,6 @@ pub struct Binding {
     /// guessed from store refs (`tfs-313` / TV-2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
-    pub release: String,
     pub package: String,
     pub model: String,
     /// `snapshot` as a view, when it is one: set only on the Load sent, never planned.
@@ -1265,6 +1264,9 @@ pub struct Frame {
     /// load); empty: it does (cl-913).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kernels_absent: String,
+    /// An `invoke` refused for want of GPU memory: the bytes its GPU must have free, with what the worker can give back, for it to start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_free_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_ref: Option<ResultRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1374,7 +1376,67 @@ pub struct Frame {
     pub resident_models: Option<Vec<ResidentModel>>,
 }
 
+/// One request field an executor served other than as sent: a row of [`Frame::adjustments`], which
+/// the engine keeps with the run.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Adjustment {
+    /// The request field's path: `steps`, `assets.2.asset`.
+    pub field: String,
+    pub kind: AdjustmentKind,
+    pub requested: String,
+    pub applied: String,
+    pub reason: String,
+    /// `handler`, or what the Runtime applied: `policy`, `checkpoint:…`, `adapter:…`.
+    pub source: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdjustmentKind {
+    Adjusted,
+    Clamp,
+    Warn,
+    /// An input the function has no use for, left out.
+    Ignored,
+}
+
+impl AdjustmentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adjusted => "adjusted",
+            Self::Clamp => "clamp",
+            Self::Warn => "warn",
+            Self::Ignored => "ignored",
+        }
+    }
+}
+
+impl From<Adjustment> for Value {
+    fn from(row: Adjustment) -> Self {
+        serde_json::json!(row)
+    }
+}
+
 impl Frame {
+    /// The rows of `adjustments`, each read by itself. The error of a malformed one names its field and kind, and never a value:
+    /// somebody typed those.
+    pub fn adjustment_rows(&self) -> impl Iterator<Item = Result<Adjustment, String>> {
+        let rows: &[Value] = match &self.adjustments {
+            Value::Null => &[],
+            Value::Array(rows) => rows.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        rows.iter().map(|row| {
+            Adjustment::deserialize(row).map_err(|_| {
+                let said = |key: &str| row[key].as_str().unwrap_or("?");
+                let lacking: Vec<_> = ["field", "kind", "requested", "applied", "reason", "source"]
+                    .into_iter().filter(|key| !row[*key].is_string()).collect();
+                let why = if lacking.is_empty() { "unknown kind".into() } else { format!("no text in {}", lacking.join(", ")) };
+                format!("field {}, kind {}: {why}", said("field"), said("kind"))
+            })
+        })
+    }
+
     /// A `log` observation (`Telemetry.log`) as its log line: the level (debug, info, warning or
     /// error) and the message followed by ` key=value` for each field.
     pub fn log(&self) -> Option<(&'static str, String)> {
@@ -1584,7 +1646,7 @@ impl Request {
     /// the error names a needed member's path or an unknown `kind`.
     pub fn decode(fields: Value) -> Result<Request, String> {
         fn one<T: serde::de::DeserializeOwned>(fields: Value) -> Result<T, String> {
-            serde_path_to_error::deserialize(fields).map_err(|e| e.to_string())
+            serde_path_to_error::deserialize(fields).map_err(|e| misread_at(&e))
         }
         let kind = fields.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned();
         Ok(match kind.as_str() {
@@ -1788,6 +1850,36 @@ impl std::fmt::Debug for TensorFSOptions {
     }
 }
 
+/// `bytes` as a `T`, or the member that doesn't fit and what was expected there, without its value.
+pub fn read_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let read = serde_path_to_error::deserialize(&mut json).map_err(|e| misread_at(&e))?;
+    json.end().map_err(|e| misread(&e))?;
+    Ok(read)
+}
+
+/// Why a JSON document couldn't be read, for a log, a kept record or an answer: what was expected and where, without the value.
+pub fn misread(error: &serde_json::Error) -> String {
+    let said = error.to_string();
+    if !error.is_data() || said.starts_with("missing field `") {
+        return said;
+    }
+    let quotes = ["invalid type: ", "invalid value: ", "invalid length ", "unknown variant `", "unknown field `"];
+    match said.rsplit_once(", expected ").filter(|_| quotes.iter().any(|quote| said.starts_with(quote))) {
+        Some((_, expected)) => format!("a value doesn't fit: expected {expected}"),
+        None if error.line() > 0 => format!("a value doesn't fit, at line {} column {}", error.line(), error.column()),
+        None => "a value doesn't fit".into(),
+    }
+}
+
+/// [`misread`], after the path of the member it is about.
+pub fn misread_at(error: &serde_path_to_error::Error<serde_json::Error>) -> String {
+    match error.path().iter().next() {
+        Some(_) => format!("{}: {}", error.path(), misread(error.inner())),
+        None => misread(error.inner()),
+    }
+}
+
 /// Bytes as base64 text.
 pub mod base64_bytes {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1809,7 +1901,54 @@ pub mod base64_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document whose value doesn't fit is told where and what was expected, in every way serde words it: never the value.
+    #[test]
+    fn an_unread_document_is_told_without_its_values() {
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Shot {
+            #[allow(dead_code)]
+            seconds: u8,
+            #[serde(default)]
+            #[allow(dead_code)]
+            look: Option<Look>,
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Look {
+            Wide,
+        }
+        let told = |text: &str| misread(&serde_json::from_str::<Shot>(text).unwrap_err());
+        assert_eq!(told(r#"{"seconds":"a secret, expected or not"}"#), "a value doesn't fit: expected u8 at line 1 column 38");
+        assert_eq!(told(r#"{"look":"wide"}"#), "missing field `seconds` at line 1 column 15");
+        assert_eq!(told(r#"{"seconds":1"#), "EOF while parsing an object at line 1 column 12");
+        for text in [r#"{"seconds":31337}"#, r#"{"seconds":1,"look":"secret"}"#, r#"{"seconds":1,"secret":2}"#, r#"["secret"]"#, r#""secret""#] {
+            let told = told(text);
+            assert!(told.starts_with("a value doesn't fit") && !told.contains("secret") && !told.contains("31337"), "{told}");
+        }
+        let call = serde_json::json!({"cmd": "invoke", "request_id": ["secret"]});
+        let told = Command::decode(&serde_json::to_vec(&call).unwrap()).unwrap_err();
+        assert!(told.starts_with("request_id: a value doesn't fit") && !told.contains("secret"), "{told}");
+    }
     use std::io::Cursor;
+
+    #[test]
+    fn a_malformed_adjustment_is_named_without_its_values() {
+        let row = |change: Value| {
+            let mut row = serde_json::json!({"field": "prompt", "kind": "ignored", "requested": "a secret", "applied": "", "reason": "", "source": "policy"});
+            row.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            row
+        };
+        let rows = serde_json::json!([row(serde_json::json!({})), row(serde_json::json!({"kind": "else"})), row(serde_json::json!({"applied": ["a secret"]})), "a secret"]);
+        let said: Vec<_> = Frame { adjustments: rows, ..Frame::default() }.adjustment_rows().map(|row| row.map(|row| row.requested)).collect();
+        assert_eq!(said, [
+            Ok("a secret".into()),
+            Err("field prompt, kind else: unknown kind".into()),
+            Err("field prompt, kind ignored: no text in applied".into()),
+            Err("field ?, kind ?: no text in field, kind, requested, applied, reason, source".into()),
+        ]);
+    }
 
     #[test]
     fn frame_and_reply_types_round_trip_through_wire_helpers() {

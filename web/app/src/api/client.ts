@@ -20,6 +20,8 @@ import type {
   Code,
   Copied,
   Copies,
+  Draft,
+  Drafts,
   Ended,
   ErrorBody,
   Families,
@@ -760,6 +762,13 @@ export class Client {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/seen`, { method: "POST" }, { once: write.once })
   }
 
+  /** A draft of a box, whole; null: it's gone. No key: saying it twice is saying it once. */
+  putDraft(id: string, name: string, draft: string, body: Draft | null, { once, keepalive }: Write = {}): Promise<Drafts> {
+    return body
+      ? this.json(`${project(id)}/assets/${encodeURIComponent(name)}/drafts/${encodeURIComponent(draft)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, { once, keepalive })
+      : this.json(`${project(id)}/assets/${encodeURIComponent(name)}/drafts/${encodeURIComponent(draft)}`, { method: "DELETE" }, { once, keepalive })
+  }
+
   /** The box currently focused in `id` (or `null` on the canvas overview): Calcifer prefetches only this box when it has a tool attached. */
   async focus(id: string, name: string | null, signal?: AbortSignal): Promise<void> {
     await this.send(`${project(id)}/focus`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) }, { once: signal })
@@ -802,15 +811,9 @@ export class Client {
     id: string,
     name: string,
     body: CropAssetRequest,
-    signal?: AbortSignal,
+    write: Write = {},
   ): Promise<CropAssetResponse> {
-    return this.write(
-      "POST",
-      `${project(id)}/assets/${encodeURIComponent(name)}/crop`,
-      body,
-      undefined,
-      { once: signal },
-    )
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/crop`, body, undefined, write)
   }
 
   /** The project's history, newest first. */

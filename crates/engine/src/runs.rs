@@ -33,7 +33,7 @@ mod model_folder;
 mod read;
 mod sent;
 pub(crate) use read::{actor_id, Log, OutputSnapshot};
-pub(crate) use sent::{choices, identity, identity_value, resume, resume_private};
+pub(crate) use sent::{choices, identity, identity_value, open_private, resume};
 
 pub(crate) enum Source {
     /// A published release by name (th-245); empty: the Hub's newest. `digest`: the release digest its caller pinned (a project's
@@ -165,8 +165,8 @@ pub(crate) struct Runs {
     /// Unfinished runs' preparation: their children prepare with it, and their weights are
     /// fetched and published with its access.
     pub contexts: Mutex<HashMap<RunKey, RunContext>>,
-    /// Held while a finished run's log is made: one maker of an output's custody at a time.
-    pub projection: Mutex<()>,
+    /// One maker of a finished run's log at a time. A run waits for no other's: the scheduler's thread makes that of a run it refuses.
+    pub projection: crate::one_per::OnePer<RunKey>,
     /// Bounded actor-scoped memo index for in-process `cozy:package@0.3.0` `.wasm` runs (`cl-1497`).
     pub wasm_memo: Arc<Mutex<crate::memo::MemoStore>>,
     /// Coalesced on-demand `model_need` fetches with ref-counted `Stop` across waiters (`cr-358`).
@@ -797,9 +797,7 @@ fn canonical_child_package(raw: &str) -> String {
 }
 
 /// Choose the child `Source` for an in-process `.wasm` `child_package_call`: prefer an active
-/// local installation, otherwise use `Source::Release` defaulting empty/unpinned releases of
-/// built-in packages to their embedded release string (avoiding cold-start `release_absent`
-/// when Hub returns `200 {"releases": []}`).
+/// local installation, otherwise use `Source::Release`. A built-in is this Cozy's own, whatever release is asked.
 fn child_package_call_source(
     matching_install: Option<Installation>,
     package: &str,
@@ -808,17 +806,13 @@ fn child_package_call_source(
     match matching_install {
         Some(inst) => Source::Installation(inst.alias),
         None => {
-            let requested_release = release.map(str::trim).filter(|rel| !rel.is_empty());
-            let (effective_package, effective_release) = match requested_release {
-                Some(rel) => (package.to_owned(), rel.to_owned()),
-                None => match api::builtins::find(package) {
-                    Some(builtin) => (builtin.package.to_owned(), builtin.release.to_owned()),
-                    None => (package.to_owned(), String::new()),
-                },
+            let (package, release) = match api::builtins::find(package) {
+                Some(builtin) => (builtin.package, api::RELEASE),
+                None => (package, release.map_or("", str::trim)),
             };
             Source::Release {
-                package: effective_package,
-                release: effective_release,
+                package: package.to_owned(),
+                release: release.to_owned(),
                 digest: String::new(),
                 card: String::new(),
             }
@@ -1659,11 +1653,11 @@ impl Runs {
                 }
                 waits.values().for_each(|wait| wait.moved(now, done, total));
                 if let Err(error) = engine.observe_waits(id, crate::access::waits_of(&waits, total.saturating_sub(done))) {
-                    tracing::warn!("run {id}: what it waits on: {error}");
+                    crate::private_io::failed(engine, id, "what it waits on", &error);
                 }
             });
             if let Err(error) = engine.observe_waits(id, None) {
-                tracing::warn!("run {id}: what it waits on: {error}");
+                crate::private_io::failed(engine, id, "what it waits on", &error);
             }
             drop(waits);
             let (named, landed) = downloaded?;
@@ -1749,7 +1743,7 @@ impl Runs {
                 continue;
             }
             if let Err(error) = self.service.engine.record_reads(&function, &reads) {
-                tracing::warn!("run {id}: what it reads: {error}");
+                crate::private_io::failed(&self.service.engine, id, "what it reads", &error);
             }
         }
     }
@@ -1925,7 +1919,7 @@ impl Runs {
             }
             if cost.sized() {
                 if let Err(error) = self.service.engine.size(id, cost.size) {
-                    tracing::warn!("run {id}: its size: {error}");
+                    crate::private_io::failed(&self.service.engine, id, "its size", &error);
                 }
             }
         }
@@ -1936,10 +1930,10 @@ impl Runs {
             let loras: Vec<String> = (spec.models.iter())
                 .flat_map(|choice| choice.adapters.iter().map(move |lora| format!("{} on {}", if lora.source.is_empty() { &lora.model } else { &lora.source }, choice.parameter)))
                 .collect();
-            tracing::info!(
-                "{caller}: its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}, with its LoRAs {loras:?}; planned in {} ms, its code ready in {installed_ms} ms",
+            crate::private_io::info(&self.service.engine, id, format_args!(
+                "its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}, with its LoRAs {loras:?}; planned in {} ms, its code ready in {installed_ms} ms",
                 fields.len(), ruled.needed, ruled.unneeded, ruled.unanswered, wants.needed, wants.either, wants.extras, planning.elapsed().as_millis()
-            );
+            ));
         }
         // What a root call reads, for its function's next quote on any machine (cl-967).
         if let (false, true, Some(plan)) = (spec.warm, spec.parent.is_empty(), &plan) {
@@ -2273,12 +2267,12 @@ impl Runs {
         let report = |done: u64, total: u64| {
             waits.values().for_each(crate::activity::Waiting::look);
             if let Err(error) = engine.observe_waits(id, crate::access::waits_of(&waits, total.saturating_sub(done))) {
-                tracing::warn!("run {id}: what it waits on: {error}");
+                crate::private_io::failed(engine, id, "what it waits on", &error);
             }
         };
         let downloaded = fetch.download(lined, &stoppable.stop, &report, wanted);
         if let Err(error) = engine.observe_waits(id, None) {
-            tracing::warn!("run {id}: what it waits on: {error}");
+            crate::private_io::failed(engine, id, "what it waits on", &error);
         }
         drop(waits);
         let (landed, extras) = downloaded.map_err(|e| match stoppable.stop.is_cancelled() {
@@ -2301,7 +2295,7 @@ impl Runs {
     /// What run `id`'s machine had of what it loads and what it fetches for it, on its record (`Journal::needs`).
     fn account(&self, id: &str, account: crate::journal::Account) {
         if let Err(error) = self.service.engine.needs(id, account) {
-            tracing::warn!("run {id}: what it had and needed: {error}");
+            crate::private_io::failed(&self.service.engine, id, "what it had and needed", &error);
         }
     }
 
@@ -2458,7 +2452,8 @@ impl Runs {
         self.service.rewarm(&gpu)
     }
 
-    /// One kept member, with its plan as it was bound while the store still holds its weights.
+    /// One kept member, with its plan as it was bound while the store still holds its weights. That plan only loads ahead: a run
+    /// makes its own build's (`resolution_key`), and finds these weights loaded when both construct the same.
     fn restore_member(&self, gpu: &Pool, actor: &str, record: &str) -> Option<Arc<Member>> {
         let kept: KeptMember = serde_json::from_str(record).ok()?;
         let installed = self.service.engine.installation(actor, &kept.installation).ok()??;
@@ -2634,7 +2629,7 @@ impl Runs {
             Source::Installation(alias) => &installed.alias == alias,
             Source::Release { package, release, .. } => {
                 &installed.package == package
-                    && (release.is_empty() || &installed.release == release)
+                    && (release.is_empty() || &installed.release == release || api::builtins::is_builtin(package))
                     && (package.starts_with("local/") || installed.hub.is_empty() || installed.hub == origin)
             }
             Source::Models => false,
@@ -3040,6 +3035,7 @@ impl Runs {
                 list.into_iter().find(|inst| {
                     inst.package == package
                         && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
+                        && !self.is_builtin(inst)
                 })
             });
         let source = child_package_call_source(matching_install, package, release);
@@ -3364,14 +3360,9 @@ impl Runs {
                 )
             })?;
             public_root(entry)?;
-            let effective_release = if compiled_caller.is_some() {
-                builtin.release.to_owned()
-            } else {
-                pinned_release.unwrap_or_else(|| builtin.release.to_owned())
-            };
             let src = Source::Release {
                 package: builtin.package.to_owned(),
-                release: effective_release,
+                release: api::RELEASE.to_owned(),
                 digest: pinned_digest.unwrap_or_default(),
                 card: String::new(),
             };
@@ -3483,6 +3474,12 @@ impl Runs {
         Ok(spec)
     }
 
+    /// Whether `installed` is a built-in's. It may be from before an update: preparing the built-in's release finds it, or
+    /// brings it up to date.
+    fn is_builtin(&self, installed: &Installation) -> bool {
+        self.service.catalog.record(&installed.generation).is_ok_and(|held| held.builtin())
+    }
+
     /// Resolve an actor-owned installed package matching `requested_pkg` and optional
     /// `pinned_release`, verifying the target `entrypoint` exists and is public (`!internal`).
     fn resolve_actor_installed_callee(
@@ -3512,6 +3509,9 @@ impl Runs {
                 if inst.release != rel {
                     continue;
                 }
+            }
+            if self.is_builtin(&inst) {
+                continue;
             }
             let Ok(iface) = serde_json::from_slice::<Value>(&inst.interface) else {
                 continue;
@@ -3709,7 +3709,7 @@ impl Runs {
                         let tell = |waits: Option<crate::journal::Waits>| {
                             for run in root.iter().map(String::as_str).chain([id]) {
                                 if let Err(error) = engine.observe_waits(run, waits.clone()) {
-                                    tracing::warn!("run {run}: what it waits on to read now: {error}");
+                                    crate::private_io::failed(&engine, run, "what it waits on to read now", &error);
                                 }
                             }
                         };
@@ -5151,7 +5151,7 @@ mod model_need_tests {
                 "calls": [
                     { "package": "acme/child-filter", "function": "apply" },
                     { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "digest": format!("sha256:{}", "b".repeat(64)), "schema_hash": "aabbccddeeff0011" },
-                    { "package": "_/flux.3-klein", "function": "generate" }
+                    { "package": "_/flux.3-klein", "function": "image", "release": "0.13.2" }
                 ]
             },
             {
@@ -5318,6 +5318,19 @@ mod model_need_tests {
             "pinned calls[].schema_hash must propagate into Spec.expected_schema_hash (P1-2)"
         );
 
+        // A built-in is the machine's own: neither the number pinned nor what an earlier Cozy installed matters (cl-1546).
+        let gen_klein = "4".repeat(32);
+        let native = crate::native_executor::NativeExecutor::Strassen(std::env::current_exe().unwrap());
+        let earlier = api::builtins::find("_/flux.3-klein").unwrap().interface_value();
+        crate::published::publish_native_generation(&gens_dir, &gen_klein, "_/flux.3-klein", "0.13.2", &earlier, "", &native).unwrap();
+        service.engine.bind_installation(Installation {
+            actor: "alice".into(), alias: "inst-klein".into(), generation: gen_klein, package: "_/flux.3-klein".into(),
+            release: "0.13.2".into(), interface: serde_json::to_vec(&earlier).unwrap(), ..Default::default()
+        }).unwrap();
+        let klein = ChildTarget { package: "_/flux.3-klein".into(), ..Default::default() };
+        let spec = runs.child_spec("alice", &root_a.id, &klein, "image", json!({}), vec![], "d-klein", &[]).expect("Cozy's own has it");
+        assert!(matches!(spec.source, Source::Release { ref package, .. } if package == "_/flux.3-klein"));
+
         // Verify post-fetch `verify_resolved_schema_hash` enforces exact pinned hash match (`P1-2`).
         let fetched_fn = &child_iface["functions"][0];
         let real_hash = api::interface::function_schema_hash("acme/child-filter", fetched_fn).unwrap();
@@ -5441,10 +5454,7 @@ mod model_need_tests {
             .expect("depth > MAX_CHILD_DEPTH must be rejected loudly");
         assert_eq!(depth_err.code, "child_depth_exceeded");
 
-        // 6. Unpinned built-in child calls default `Source::Release.release` to the built-in's
-        //    embedded release string (both `child_spec` and `child_package_call_source`), avoiding
-        //    cold-start `release_absent` when Hub returns `200 {"releases": []}`.
-        let expected_klein_rel = api::builtins::find("_/flux.3-klein").unwrap().release;
+        // 6. A built-in child is this Cozy's own release (both `child_spec` and `child_package_call_source`), so the Hub isn't asked.
         let klein_spec = runs
             .child_spec(
                 "alice",
@@ -5460,7 +5470,7 @@ mod model_need_tests {
         match klein_spec.source {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, expected_klein_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected Source::Release for unpinned _/flux.3-klein child"),
         }
@@ -5468,23 +5478,23 @@ mod model_need_tests {
         match child_package_call_source(None, "_/flux.3-klein", None) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, expected_klein_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected Source::Release for unpinned built-in child_package_call"),
         }
         match child_package_call_source(None, "flux.3-klein", Some("  ")) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, expected_klein_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected blank release on built-in alias to default to embedded release"),
         }
         match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9")) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, "9.9.9");
+                assert_eq!(release, api::RELEASE);
             }
-            _ => panic!("explicit pinned release must be preserved"),
+            _ => panic!("a built-in is this Cozy's own, whatever release is asked"),
         }
         match child_package_call_source(None, "acme/custom-pkg", None) {
             Source::Release { package, release, .. } => {
@@ -5505,13 +5515,12 @@ mod model_need_tests {
             _ => panic!("local installation must win over Source::Release"),
         }
 
-        // 7. Native weightless built-in `_/prompt-enhancer/enhance` -> `_/qwen3.5/ask` defaults
-        //    `Source::Release.release` to the built-in's embedded release string (`cl-1496`,
+        // 7. Native weightless built-in `_/prompt-enhancer/enhance` calls this Cozy's own `_/qwen3.5/ask` (`cl-1496`,
         //    `cl-1479`) and refuses undeclared built-ins.
         let pe = api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin");
         let pe_iface = pe.interface_value();
         let gen_pe = "4".repeat(32);
-        write_wasm_gen(&gen_pe, "_/prompt-enhancer", pe.release, &pe_iface);
+        write_wasm_gen(&gen_pe, "_/prompt-enhancer", api::RELEASE, &pe_iface);
         service
             .engine
             .bind_installation(Installation {
@@ -5519,7 +5528,7 @@ mod model_need_tests {
                 alias: "inst-pe".into(),
                 generation: gen_pe.clone(),
                 package: "_/prompt-enhancer".into(),
-                release: pe.release.into(),
+                release: api::RELEASE.into(),
                 interface: serde_json::to_vec(&pe_iface).unwrap(),
                 ..Default::default()
             })
@@ -5576,11 +5585,10 @@ mod model_need_tests {
                 &[],
             )
             .expect("unpinned _/prompt-enhancer/enhance -> _/qwen3.5/ask must resolve cleanly");
-        let expected_q35_rel = api::builtins::find("_/qwen3.5").unwrap().release;
         match q35_spec.source {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/qwen3.5");
-                assert_eq!(release, expected_q35_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected Source::Release for _/qwen3.5 child"),
         }
