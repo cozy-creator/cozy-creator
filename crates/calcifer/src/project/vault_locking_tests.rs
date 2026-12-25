@@ -884,7 +884,7 @@ pub(in crate::project) fn change_left(root: &FsPath, source_key: Option<String>)
     let id = |at: &FsPath| Some(directory_id(at).unwrap());
     save_conversion(&Conversion { root: root.to_owned(), staged: staged.clone(), saved: saved.clone(), key_id: Keybag::load(&root.join(KEYBAG_FILE)).unwrap().info().key_id,
         remove_source: false, source_id: id(&saved), root_id: id(root), staged_id: id(&staged), ready: true, internal: true, source_key, backing_id: id(&root.join(BACKING)),
-        verified: true, plain: None, source_files: vec![], target_files: vec![], copied: false, switched: None, settled: None }).unwrap();
+        verified: true, plain: None, source_files: vec![], target_files: vec![], copied: false, switched: None, settled: None, forms: false }).unwrap();
     saved
 }
 
