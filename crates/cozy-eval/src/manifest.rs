@@ -1392,7 +1392,7 @@ fn select_builtin_entrypoints<'a>(
     Some((primary, None))
 }
 
-/// Canonical catalog of all active servable Cozy models, projected directly from
+/// Canonical catalog of all active servable Cozy models with weight slots, projected directly from
 /// `api::builtins::all()` (`b.servable().is_ok()`).
 ///
 /// Includes every active workspace Strassen and native LLM package (`minimax-h3`, `orbit`,
@@ -1404,7 +1404,9 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
     let mut variant_specs = Vec::new();
 
     for builtin in api::builtins::all() {
-        if builtin.servable().is_err() {
+        // The suite measures individual models. An orchestration package delegates
+        // to its children and may return several artifacts with different roles.
+        if builtin.servable().is_err() || builtin.spec.slots.is_empty() {
             continue;
         }
         let iface = builtin.interface();

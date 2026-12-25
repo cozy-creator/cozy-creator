@@ -420,12 +420,12 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
 
     let expected_servable: Vec<String> = api::builtins::all()
         .iter()
-        .filter(|b| b.servable().is_ok())
+        .filter(|b| b.servable().is_ok() && !b.spec.slots.is_empty())
         .map(api::builtins::BuiltinPackage::shown)
         .collect();
     assert_eq!(
         primaries, expected_servable,
-        "default_model_catalog primaries must match active servable api::builtins packages 1-to-1"
+        "default_model_catalog primaries must match active servable model packages 1-to-1"
     );
     assert_eq!(primary_images.len() + primary_videos.len() + primary_texts.len(), primaries.len());
     for (kind, names) in [

@@ -2716,14 +2716,14 @@ esac
 
         let expected_servable: Vec<String> = api::builtins::all()
             .iter()
-            .filter(|b| b.servable().is_ok())
+            .filter(|b| b.servable().is_ok() && !b.spec.slots.is_empty())
             .map(api::builtins::BuiltinPackage::shown)
             .collect();
         let specs = default_model_specs();
         let spec_ids: Vec<String> = specs.iter().map(|s| s.id.clone()).collect();
         assert_eq!(
             spec_ids, expected_servable,
-            "default_model_specs must match active servable api::builtins packages 1-to-1"
+            "default_model_specs must match active servable model packages 1-to-1"
         );
 
         for spec in specs {
