@@ -199,10 +199,6 @@ pub(crate) struct PlanSlot {
     /// of a call, which may never use it (cl-804); a warm set's `downloaded` holds them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_demand: bool,
-    /// Components the model class declares placeable (`@placeable`): in a group, Engine names
-    /// the GPU that keeps each at Load (`Binding::homes`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub placeable: Vec<String>,
     /// Its LoRAs, when its checkpoint is their adapter view (`run watch`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapted: Option<Adapted>,
@@ -545,7 +541,7 @@ fn declared_components(model: &serde_json::Value) -> Vec<String> {
     let names = |value: &serde_json::Value| -> Vec<String> {
         value.as_array().into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect()
     };
-    match model.get("components") {
+    match model.get("components").filter(|declared| declared.is_array()) {
         Some(declared) => names(declared),
         None => {
             let used = model.get("component_use").and_then(serde_json::Value::as_object);
@@ -553,6 +549,31 @@ fn declared_components(model: &serde_json::Value) -> Vec<String> {
             used.into_iter().collect()
         }
     }
+}
+
+/// The parts of `grant`'s model its slot reads: those the run `asked` for (`model:part`), else those the package declares, else all.
+/// A model that is only one part called `model`, as a single file is imported, is the one part a slot declares.
+fn slot_parts(slot: &serde_json::Value, asked: &[String], grant: &ModelGrant) -> io::Result<Vec<String>> {
+    let held = &grant.components;
+    let wanted = if asked.is_empty() { declared_components(slot) } else { asked.to_vec() };
+    let missing: Vec<&str> = wanted.iter().filter(|part| !held.contains(part)).map(String::as_str).collect();
+    if missing.is_empty() && !held.is_empty() {
+        return Ok(held.iter().filter(|part| wanted.is_empty() || wanted.contains(part)).cloned().collect());
+    }
+    if asked.is_empty() && wanted.len() == 1 && held.as_slice() == ["model"] {
+        return Ok(held.clone());
+    }
+    let named = if grant.model.is_empty() { &grant.manifest } else { &grant.model };
+    let instead = match held.first().filter(|_| wanted.len() == 1 && !grant.model.is_empty()) {
+        Some(part) => format!(". To use another of its parts, name it, as in {named}:{part}"),
+        None => String::new(),
+    };
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
+        "{} uses {} that its model {named} does not hold (it holds {}){instead}",
+        grant.slot,
+        if missing.is_empty() { "components".to_owned() } else { missing.join(", ") },
+        if held.is_empty() { "none".to_owned() } else { held.join(", ") },
+    )))
 }
 
 /// A model row of an interface entry that is constructed: not a `Weights[M]` argument.
@@ -4231,59 +4252,8 @@ impl Pool {
             }
             let on_demand = model.get("on_demand").and_then(serde_json::Value::as_bool) == Some(true);
             let bind = || -> io::Result<PlanSlot> {
-                let mut wanted = std::collections::BTreeSet::new();
-                // Explicit caller component selector (`REF:component,…`, e.g.
-                // `prunaai/p-h3-image@0.2.1:prompt_upsampler`) overrides the slot's default
-                // declared component name(s); otherwise use the callable's declared components.
-                if let Some(explicit) = chosen.filter(|c| !c.components.is_empty()) {
-                    for component in &explicit.components {
-                        wanted.insert(component.clone());
-                    }
-                } else if let Some(declared) = model.get("components").and_then(serde_json::Value::as_array) {
-                    for component in declared {
-                        wanted.insert(
-                            component
-                                .as_str()
-                                .ok_or_else(|| invalid("declared component is not a name"))?
-                                .to_string(),
-                        );
-                    }
-                } else if let Some(use_map) = model
-                    .get("component_use")
-                    .and_then(serde_json::Value::as_object)
-                {
-                    for components in use_map.values() {
-                        for component in components
-                            .as_array()
-                            .ok_or_else(|| invalid("declared component use is not an array"))?
-                        {
-                            wanted.insert(
-                                component
-                                    .as_str()
-                                    .ok_or_else(|| invalid("declared component is not a name"))?
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-                let components: Vec<_> = grant
-                    .components
-                    .iter()
-                    .filter(|c| wanted.is_empty() || wanted.contains(*c))
-                    .cloned()
-                    .collect();
-                let missing: Vec<&str> = wanted.iter().filter(|c| !components.contains(c)).map(String::as_str).collect();
-                if components.is_empty() || !missing.is_empty() {
-                    let model = if grant.model.is_empty() { grant.manifest.clone() } else { grant.model.clone() };
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "{path} uses {} that its model {model} does not hold (it holds {})",
-                            if missing.is_empty() { "components".to_string() } else { missing.join(", ") },
-                            if grant.components.is_empty() { "none".to_string() } else { grant.components.join(", ") }
-                        ),
-                    ));
-                }
+                let asked = chosen.map(|c| c.components.as_slice()).unwrap_or_default();
+                let components = slot_parts(model, asked, grant)?;
                 let (selected_encoded_bytes, length) = selected_bytes(&self.store, &grant.manifest, &components)?;
                 if chosen
                     .and_then(|c| c.manifest.as_ref())
@@ -4305,19 +4275,12 @@ impl Pool {
                     model: format!("{}@{}", grant.model, grant.release),
                     ..Default::default()
                 };
-                let placeable = model.get("placeable").and_then(serde_json::Value::as_array).into_iter().flatten()
-                    .map(|c| c.as_str().map(str::to_owned).ok_or_else(|| invalid("A model's placeable component entry must be a string name.")))
-                    .collect::<io::Result<Vec<_>>>()?;
-                if placeable.iter().any(|c| !binding.components.contains(c)) {
-                    return Err(invalid(&format!("Model slot '{path}' lists a placeable component that is not in its loaded components.")));
-                }
                 Ok(PlanSlot {
                     binding,
                     lane: grant.lane.clone(),
                     precision: precision(&self.store, &grant.manifest),
                     selected_encoded_bytes,
                     on_demand,
-                    placeable,
                     adapted: grant.adapted.clone(),
                     view: crate::storage::view(&grant.manifest).map(|view| view.recipe.clone()),
                 })
@@ -8265,7 +8228,6 @@ mod pool_tests {
                 precision: "bf16".into(),
                 selected_encoded_bytes: 1024,
                 on_demand: false,
-                placeable: vec![],
                 adapted: None,
                 view: None,
             }],
@@ -8647,7 +8609,6 @@ mod option_b_pool_tests {
             precision: String::new(),
             selected_encoded_bytes: 0,
             on_demand: false,
-            placeable: vec![],
             adapted: Some(Adapted {
                 model: "org/base".into(),
                 adapters: vec![Applied { model: "org/lora@1.0".into(), strength: 1.0, components: vec![], layers: 1 }],
@@ -8674,7 +8635,6 @@ mod option_b_pool_tests {
             precision: String::new(),
             selected_encoded_bytes: bytes,
             on_demand,
-            placeable: vec![],
             adapted: None,
             view: None,
         };
@@ -8719,7 +8679,6 @@ mod option_b_pool_tests {
             precision: String::new(),
             selected_encoded_bytes: bytes,
             on_demand,
-            placeable: vec![],
             adapted: None,
             view: None,
         };
@@ -8881,7 +8840,6 @@ mod option_b_pool_tests {
                 precision: "bf16".into(),
                 selected_encoded_bytes: 1024,
                 on_demand: false,
-                placeable: vec![],
                 adapted: None,
                 view: None,
             }],
@@ -9096,7 +9054,6 @@ mod option_b_pool_tests {
                 precision: "bf16".into(),
                 selected_encoded_bytes: 2 * 1024 * 1024 * 1024,
                 on_demand: false,
-                placeable: vec![],
                 adapted: None,
                 view: None,
             }],
@@ -9644,7 +9601,7 @@ mod option_b_pool_tests {
                 id: format!("p-{degree}-{weight_bytes}"), construction: format!("c-{degree}-{weight_bytes}"),
                 executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(),
                 entrypoint: "generate".into(),
-                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: weight_bytes, on_demand: false, placeable: vec![], adapted: None, view: None }],
+                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: weight_bytes, on_demand: false, adapted: None, view: None }],
                 sources: vec![], unbound: BTreeMap::new(), degree,
             };
             p.bind_native_executor(Some(exec)).unwrap();
@@ -10184,7 +10141,7 @@ mod option_b_pool_tests {
             let mut p = Plan {
                 id: format!("p-{construction}"), construction: construction.into(), executor: String::new(), executor_binary: None,
                 installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(),
-                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, placeable: vec![], adapted: None, view: None }],
+                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }],
                 sources: vec![], unbound: BTreeMap::new(), degree: 1,
             };
             p.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
@@ -10329,7 +10286,7 @@ mod option_b_pool_tests {
             let mut p = Plan {
                 id: format!("p-{bytes}"), construction: format!("c-{bytes}"), executor: String::new(), executor_binary: None,
                 installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(),
-                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, placeable: vec![], adapted: None, view: None }],
+                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }],
                 sources: vec![], unbound: BTreeMap::new(), degree: 1,
             };
             p.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
@@ -11207,7 +11164,7 @@ mod option_b_pool_tests {
         let run_on = |id: &str, model: &str, sha: &str, bytes: u64, target_gpu: &PhysicalGpuId| {
             let held = catalog.resolve("88888888888888888888888888888888").unwrap();
             let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
-            let mut plan = Plan { id: format!("p-{model}"), construction: model.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, placeable: vec![], adapted: None, view: None }], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            let mut plan = Plan { id: format!("p-{model}"), construction: model.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
             plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
             let rec = engine.bind_prepared(&rec.id, rec.invocation.clone(), &plan.id, Default::default(), None).unwrap();
             let mut spec = pool.build_job_spec(&engine, &rec, &held, &plan);

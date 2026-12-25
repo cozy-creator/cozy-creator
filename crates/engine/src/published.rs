@@ -30,7 +30,7 @@ use tensorfs::sha256;
 use tensorfs::{
     err::{Code, Refusal},
     fetch::{Hardware, Landed, Progress as Counted, Wanted},
-    format::ObjectRef,
+    format::{Dtype, Header, ObjectRef},
     store::retention::Hold,
 };
 
@@ -548,6 +548,28 @@ impl Publisher {
             components: self.components(&made.header.id())?,
             adapted: None,
         })
+    }
+
+    /// Refuses a checkpoint (its model, release and lane; its header `read`) that its worker would refuse to open, so that it's said
+    /// before its weights are downloaded; and names the lanes of its release that run.
+    fn runnable(&self, source: Option<&hub::Source>, (model, release, lane): (&str, &str, &str), read: &Header) -> Result<(), Failure> {
+        let Err(why) = tensorfs::ExecLayout::validate_header(read) else { return Ok(()) };
+        let published = source.zip(model.split_once('/').filter(|(org, _)| *org != "local"))
+            .and_then(|(source, (org, name))| Catalog::new(source, self.machine.ended()).ok()?.model(org, name).ok())
+            .and_then(|card| card.releases.into_iter().find(|published| published.version == release));
+        let mut named = if model.is_empty() { "this checkpoint".to_owned() } else { model.to_owned() };
+        if !release.is_empty() {
+            named = format!("{named}@{release}");
+        }
+        if !lane.is_empty() {
+            named = format!("{named} in {lane}");
+        }
+        let foreign: Vec<String> = tensorfs::ExecLayout::foreign(read).into_iter().collect();
+        let why = match foreign.is_empty() {
+            true => why.to_string(),
+            false => format!("it is stored as {}, which this version of Cozy can't compute with", foreign.join(", ")),
+        };
+        Err(("model_encoding_unsupported", format!("{named} can't run: {why}. {}", instead(published.as_ref()))))
     }
 
     /// The component names a held checkpoint's header declares.
@@ -1095,7 +1117,7 @@ impl Publisher {
     /// model choice: `cozy model install`): whole, or its header and tree alone (`structure`: a
     /// composition's base, whose components stay the Hub's). `room` is asked for the bytes absent
     /// before any is fetched, as a run's weights are (`Service::room_for`). Answers what the Hub
-    /// named and its bytes by where they came from (`pull`).
+    /// named and its bytes by where they came from (`pull`). `warn` hears of one that can't run, before its weights come.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn download(
         &self,
@@ -1107,6 +1129,7 @@ impl Publisher {
         order: u64,
         stop: Option<&Stop>,
         room: &dyn Fn(u64) -> Result<(), String>,
+        warn: &dyn Fn(&str),
         bytes: &(dyn Fn(u64, u64) + Sync),
     ) -> Result<(Named, Landed), Refused> {
         let failed = |(code, message)| Refused { code, message, locked: None };
@@ -1117,7 +1140,16 @@ impl Publisher {
         // Held payload bytes move nothing; resolve already checked capability-backed authority.
         let components = structure.then_some(&[][..]);
         let granted = granted.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (moved, _) = self.pull(source, &named, granted, components, order, stop, Some(room), bytes).map_err(failed)?;
+        // Asked for room, it has the header.
+        let room = |absent| {
+            let read = named.header().ok().and_then(|header| storage::structure(&self.store, &header.id()).ok());
+            let runs = read.map_or(Ok(()), |(_, read)| self.runnable(Some(source), (&named.model, &named.release, &named.lane), &read));
+            if let Err((_, why)) = runs {
+                warn(&why);
+            }
+            room(absent)
+        };
+        let (moved, _) = self.pull(source, &named, granted, components, order, stop, Some(&room), bytes).map_err(failed)?;
         Ok((named, moved))
     }
 
@@ -2139,16 +2171,14 @@ impl Publisher {
                     tracing::info!("{}: {}: its structure landed in {} ms", job.caller, grant.slot, began.elapsed().as_millis());
                 }
             }
-            if !warnings.is_empty() {
-                if let Some(free) = free_vram {
-                    if let Ok((_, header)) = storage::structure(&self.store, &grant.manifest) {
-                        let profile = crate::precision::Profile::of(&header);
-                        filter_cpu_resident_fit_warnings(&mut warnings, &profile, free);
-                    }
-                }
+            let (_, read) = storage::structure(&self.store, &grant.manifest)
+                .map_err(|e| ("checkpoint_absent", format!("{}: {e}", grant.manifest)))?;
+            self.runnable(request.source.as_ref(), (&grant.model, &grant.release, &grant.lane), &read)?;
+            if let Some(free) = free_vram.filter(|_| !warnings.is_empty()) {
+                filter_cpu_resident_fit_warnings(&mut warnings, &crate::precision::Profile::of(&read), free);
             }
             if grant.components.is_empty() && !grant.model.is_empty() {
-                grant.components = self.components(&grant.manifest)?;
+                grant.components = read.components().iter().map(|c| c.name.clone()).collect();
             }
             if let Some(choice) = find_slot_choice(slot, &choices, |c| !c.adapters.is_empty()) {
                 // An adapter resolves for the run's hardware: `--lane` is the main model's.
@@ -2331,6 +2361,19 @@ struct Said {
 fn gpu_bytes(store: &Store, id: &str) -> Option<u64> {
     let (_, header) = storage::structure(store, id).ok()?;
     Some(crate::precision::Profile::of(&header).gpu_bytes)
+}
+
+/// What to run instead of a lane that can't, of the release it is `published` in.
+fn instead(published: Option<&api::hub::types::ModelRelease>) -> String {
+    let Some(published) = published else {
+        return "Take the model in another precision; of GGUF files, Q8_0, Q6_K, Q5_K and Q4_K run".into();
+    };
+    let computes = |kind: &String| !matches!(Dtype::parse(kind), Dtype::Other(_)) || tensorfs::ExecLayout::computes(kind);
+    let lanes: Vec<&str> = published.lanes.iter().filter(|(_, lane)| lane.kinds.iter().all(computes)).map(|(name, _)| name.as_str()).collect();
+    match lanes.is_empty() {
+        true => "No other lane of this release runs either".into(),
+        false => format!("The lanes of this release that run: {}", lanes.join(", ")),
+    }
 }
 
 /// Whether free memory passed a better lane over, in the Hub's words (its `cozytensors.Select`).
@@ -4311,7 +4354,6 @@ mod tests {
                     precision: "bf16".into(),
                     selected_encoded_bytes: 1024,
                     on_demand,
-                    placeable: vec![],
                     adapted: None,
                     view: None,
                 }
@@ -4660,7 +4702,6 @@ mod tests {
                     precision: "bf16".into(),
                     selected_encoded_bytes: 1024,
                     on_demand: slot["on_demand"].as_bool() == Some(true),
-                    placeable: vec![],
                     adapted: None,
                     view: None,
                 }
@@ -5066,6 +5107,15 @@ mod tests {
         assert_eq!(main_models(&[lora.clone(), encoder.clone(), needed.clone()]), [&needed]);
         let unmarked = slot("model", "Flora", json!({}));
         assert_eq!(main_models(&[lora, unmarked.clone(), encoder]), [&unmarked]);
+    }
+
+    #[test]
+    fn a_lane_that_cant_run_names_those_that_do() {
+        let published = |lanes: Value| -> api::hub::types::ModelRelease { serde_json::from_value(json!({"version": "1.0", "lanes": lanes})).unwrap() };
+        let lane = |kinds: &[&str]| json!({"header": {"sha256": "0".repeat(64), "length": 1}, "kinds": kinds});
+        let some = published(json!({"bf16": lane(&["BF16", "F32"]), "q3_k": lane(&["F32", "ggml.q3_k"]), "q8_0": lane(&["F32", "ggml.q8_0"])}));
+        assert_eq!(instead(Some(&some)), "The lanes of this release that run: bf16, q8_0");
+        assert_eq!(instead(Some(&published(json!({"q3_k": lane(&["ggml.q3_k"])})))), "No other lane of this release runs either");
     }
 
     #[test]

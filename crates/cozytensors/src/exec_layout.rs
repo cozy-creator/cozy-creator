@@ -6,6 +6,8 @@
 //! `scale_layout="cublas_128x4"`) or compressed-tensors reciprocal NVFP4
 //! (`global_scale="divide"`) — are loudly refused instead of silently corrupting inference.
 
+use std::collections::BTreeSet;
+
 use crate::format::{Body, Dtype, Encoding, Error, Header, Metadata, Part, Result, Tensor, Value};
 
 /// Valid ConvRot power-of-four block sizes (`H_B`, `cozytensors/1` spec §6).
@@ -272,10 +274,30 @@ impl ExecLayout {
         })
     }
 
-    /// Whether `scheme` is one of these layouts, so kernels compute with it.
+    /// The encodings kernels compute with. The Hub chooses only among these by itself: TensorFS writes them into
+    /// `selection.json`, which it reads.
+    pub fn schemes() -> impl Iterator<Item = &'static str> {
+        ["int8.convrot", "fp8.rowwise", "fp8.tensorwise", "nvfp4", "svdq.nvfp4", "w4a8.convrot"].into_iter()
+            .chain(GgmlQuant::ALL.iter().map(|quant| quant.scheme_name()))
+    }
+
+    /// Whether kernels compute with `scheme`.
     pub fn computes(scheme: &str) -> bool {
-        matches!(scheme, "int8.convrot" | "fp8.rowwise" | "fp8.tensorwise" | "nvfp4" | "svdq.nvfp4" | "w4a8.convrot")
-            || GgmlQuant::from_scheme(scheme).is_some()
+        Self::schemes().any(|known| known == scheme)
+    }
+
+    /// The encodings of `header` that no kernel computes with, as a person knows them: `ggml.q3_k` is a GGUF's Q3_K.
+    pub fn foreign(header: &Header) -> BTreeSet<String> {
+        let schemes = header.tensors().filter_map(|(_, tensor)| match &tensor.body {
+            Body::Encoded { encoding, .. } => Some(encoding.scheme.as_str()),
+            Body::Data(_) => None,
+        });
+        schemes.filter(|scheme| !Self::computes(scheme)).map(Self::shown).collect()
+    }
+
+    /// `scheme` as a person knows it.
+    pub fn shown(scheme: &str) -> String {
+        scheme.strip_prefix("ggml.").map_or_else(|| scheme.to_owned(), str::to_uppercase)
     }
 
     /// Validate that `tensor` conforms strictly to one of the closed canonical execution layouts.

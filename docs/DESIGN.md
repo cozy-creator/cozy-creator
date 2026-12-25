@@ -496,6 +496,8 @@ pub enum ExecLayout {
 
 Any non-canonical wire encoding (such as ComfyUI `high_first` / `cublas_128x4` NVFP4, reciprocal `divide` scales, unknown `Dtype::Other`, or third-party `comfy.*` / `bnb.*` schemes) is **refused loudly** where it would be computed with, rather than silently producing corrupted outputs. An import keeps an encoding no kernel computes with (a GGUF in Q3_K or IQ4_XS) as its source has it, and says before the download that Cozy can't run it.
 
+`ExecLayout::schemes` is the one list of encodings that run (`cr-585`). The loaders check against it, and `selection.json`, the table the Hub chooses a lane by, is written from it: a lane in another encoding is never chosen by itself. A run that names one is refused once its header is here, before its weights are downloaded, and the refusal names the release's lanes that run (`Publisher::runnable`, the check the worker opens the checkpoint with). A plain download of one goes on, with a warning.
+
 #### One format is written: `cozytensors/2` (`tfs-325`)
 
 - **Everything that makes a checkpoint writes `cozytensors/2`:** imports, quantization, repacking, cuts and compositions. `cozytensors/1` is only read, until the last Hub models are converted.

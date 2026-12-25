@@ -151,10 +151,8 @@ impl Held<'_> {
             }
         }
         let (name, all) = (&self.comp.name, self.plan.tensors.len());
-        // As a GGUF's own name says them: `ggml.q3_k` is Q3_K.
         let named = |schemes: &[&str]| {
-            let named: BTreeSet<String> =
-                schemes.iter().map(|s| s.strip_prefix("ggml.").map_or_else(|| (*s).to_owned(), str::to_uppercase)).collect();
+            let named: BTreeSet<String> = schemes.iter().map(|scheme| ExecLayout::shown(scheme)).collect();
             named.into_iter().collect::<Vec<_>>().join(", ")
         };
         if !kept.is_empty() {
