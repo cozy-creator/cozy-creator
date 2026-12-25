@@ -255,12 +255,14 @@ fn allocate_arena_from_byte_lens(
             intervals.entry(out).or_insert((idx, idx));
         }
     }
-    // Graph outputs remain live past the final node so callers can read them after TerminalJoin.
+    // Graph outputs remain live past the final node so callers can read them after TerminalJoin, but those that leave.
     let graph_inputs: std::collections::BTreeSet<ValId> = graph.inputs.iter().copied().collect();
     let graph_outputs: std::collections::BTreeSet<ValId> = graph.outputs.iter().copied().collect();
     for &out in &graph.outputs {
         let entry = intervals.entry(out).or_insert((0, num_nodes));
-        entry.1 = num_nodes;
+        if !graph.leaving.contains(&out) {
+            entry.1 = num_nodes;
+        }
     }
 
     // Zero-byte arena aliasing for read-only `Reshape` views and last-use in-place `QkNormRope`
@@ -1049,6 +1051,7 @@ pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
 /// Otherwise returns `Ok(None)` so the planner refuses rather than dividing an untiled estimate.
 pub fn physically_stripeable_rows(graph: &OpGraph) -> Result<Option<usize>, PlanError> {
     if !graph.is_stripeable
+        || !graph.leaving.is_empty()
         || !graph.states.is_empty()
         || graph.nodes.is_empty()
         || graph.inputs.is_empty()
@@ -1659,9 +1662,11 @@ pub fn plan_residency_ladder_with_policy(
         "min_floor + explicit_slots",
     )?;
 
-    if min_floor_bytes > cap {
+    // What lies beside a plan stays.
+    let floor_beside = checked_add_u64(min_floor_bytes, graph.beside, "min_floor + beside")?;
+    if floor_beside > cap {
         return Err(PlanError::InfeasibleFloor {
-            min_floor_bytes,
+            min_floor_bytes: floor_beside,
             cap_bytes: cap,
             min_activation_bytes: min_activation_with_comm,
             largest_block_bytes: largest_single_block_vmm,

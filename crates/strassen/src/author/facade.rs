@@ -1355,6 +1355,10 @@ pub trait RequestHost {
     fn sync_compute(&mut self) -> AuthorResult<()> {
         Ok(())
     }
+    /// Whether a tensor lies on the GPU, where kernels can read it.
+    fn is_on_card(&self, _handle_id: u64) -> bool {
+        false
+    }
     fn is_cuda_host(&self) -> bool {
         false
     }
@@ -3867,6 +3871,7 @@ impl<'r> Request<'r> {
                 },
             )?
         };
+        let graph = large_outputs_leave(graph);
         let resolved_dynamic = collect_ordered_dynamic_inputs(
             op_name,
             &graph,
@@ -4541,6 +4546,8 @@ impl<'r> Request<'r> {
         let mut in_handles = Vec::with_capacity(old_handles.len() + input_handles.len());
         in_handles.extend_from_slice(&old_handles);
         in_handles.extend_from_slice(&input_handles);
+        let stay = self.large_inputs_on_card(&graph, state_count, &input_handles[..bound_inputs.len()]);
+        let graph = if stay.is_empty() { graph } else { graph.with_in_place(stay).with_room_beside() };
 
         // Fast path: direct unaliased in-place `write_slice` state update with minimal undo region.
         if !has_extra_output {
@@ -5009,6 +5016,18 @@ impl<'r> Request<'r> {
         )
     }
 
+    /// Which inputs a step can read where they lie, instead of from a copy in its working memory. `handles` are those of
+    /// the inputs from `first` on, which it doesn't change. Asked before each step: between two, they can go to host
+    /// memory.
+    fn large_inputs_on_card(&self, graph: &OpGraph, first: usize, handles: &[u64]) -> BTreeSet<ValId> {
+        let h = self.host.borrow();
+        // Small ones may be what a kernel looks up in the arena before it launches.
+        let large = |val| graph.value_desc(val).is_some_and(|desc| desc.byte_len().is_ok_and(|n| n >= 1 << 20));
+        let steady = graph.inputs[first..].iter().zip(handles);
+        let stay = steady.filter(|&(&val, &handle)| large(val) && !graph.outputs.contains(&val) && h.is_on_card(handle));
+        held_once(graph, stay.map(|(&val, _)| val).collect()).unwrap_or_default()
+    }
+
     /// Unified device-resident sampling loop backing both [`Request::sample`] and
     /// [`Request::sample_streams`] (plus their resumable `cr-497` variants).
     #[allow(clippy::too_many_arguments)]
@@ -5236,8 +5255,14 @@ impl<'r> Request<'r> {
                         recorded_cases.len() - 1
                     };
 
+                    let first_cond = state_count + 4 + extra_scalars_len;
+                    let case = &mut recorded_cases[case_idx];
+                    let stay = self.large_inputs_on_card(&case.graph, first_cond, &cond_handles);
+                    if stay != case.graph.in_place {
+                        case.graph = case.graph.clone().with_in_place(stay).with_room_beside();
+                    }
                     let case = &recorded_cases[case_idx];
-                    let base_dynamic = state_count + 4 + extra_scalars_len + cond_handles.len();
+                    let base_dynamic = first_cond + cond_handles.len();
                     let mut in_handles = Vec::with_capacity(case.graph.inputs.len());
                     {
                         let h = self.host.borrow();
@@ -5910,6 +5935,35 @@ fn lineage_for_dynamic_input(item: &ResolvedDynamicInput) -> [u8; 32] {
         ResolvedDynamicInput::ScalarI64(v) => lineage_for_scalar_i64(*v),
         ResolvedDynamicInput::Tensor(ht) => lineage_for_host_tensor("step_tensor", ht, None),
         ResolvedDynamicInput::Noise(spec) => spec.lineage_digest(),
+    }
+}
+
+/// From so many bytes on it's worth the few milliseconds of launching a pass's kernels one by one, or of capturing a
+/// step's graph anew for the next request, that its working memory doesn't hold a second copy of them.
+const WORTH_HOLDING_ONCE: u64 = 512 << 20;
+
+fn held_once(graph: &OpGraph, vals: BTreeSet<ValId>) -> Option<BTreeSet<ValId>> {
+    let bytes = vals.iter().filter_map(|&val| graph.value_desc(val)?.byte_len().ok());
+    (bytes.sum::<u64>() >= WORTH_HOLDING_ONCE).then_some(vals)
+}
+
+/// What a pass makes for later ones and is done with before it ends, such as each block's keys and values.
+fn large_outputs_leave(graph: OpGraph) -> OpGraph {
+    // No merged step makes an output of these.
+    let own_step = |op: &OpKind| {
+        matches!(op, OpKind::QkNormRope { .. } | OpKind::Reshape { .. } | OpKind::Slice { .. } | OpKind::Permute { .. })
+    };
+    let read: BTreeSet<ValId> = graph.nodes.iter().flat_map(|node| node.inputs.iter().copied()).collect();
+    let made: BTreeSet<ValId> = graph
+        .nodes
+        .iter()
+        .filter(|node| own_step(&node.op))
+        .flat_map(|node| node.outputs.iter().copied())
+        .filter(|val| read.contains(val) && graph.outputs.contains(val))
+        .collect();
+    match held_once(&graph, made) {
+        Some(leaving) => graph.with_leaving(leaving).with_room_beside(),
+        None => graph,
     }
 }
 
@@ -7427,7 +7481,11 @@ impl RequestHost for SessionRequestHost<'_> {
         let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
         for (&val_id, &hid) in graph.inputs.iter().zip(input_handles) {
             let dev_id = self.lookup_device("run_graph_handles", hid)?.clone();
-            input_map.insert(val_id, ExecInput::Device(dev_id));
+            let input = match graph.in_place.contains(&val_id) {
+                true => ExecInput::DeviceDirect(dev_id),
+                false => ExecInput::Device(dev_id),
+            };
+            input_map.insert(val_id, input);
         }
         let mut output_bindings = BTreeMap::new();
         for out_val in graph.unique_outputs() {
@@ -7478,6 +7536,10 @@ impl RequestHost for SessionRequestHost<'_> {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.session.backend().engine().sync_compute()?;
         Ok(())
+    }
+
+    fn is_on_card(&self, handle_id: u64) -> bool {
+        self.lookup_device("is_on_card", handle_id).is_ok_and(|dev| self.session.tensor_store().is_cuda_device(dev))
     }
 
     fn is_cuda_host(&self) -> bool {
@@ -8741,7 +8803,7 @@ mod step_sync_tests {
             1,
             OperationId::new("test", "step_sync"),
             HardwareBudget {
-                usable_vram_bytes: 1 << 30,
+                usable_vram_bytes: 8 << 30,
                 vram_cap_bytes: None,
                 pcie_h2d_gbps: 25.0,
                 steps: 4,
@@ -8847,6 +8909,146 @@ mod step_sync_tests {
                 vec![(1, 4, 1), (2, 4, 2), (3, 4, 3), (4, 4, 4)]
             );
             assert_eq!(syncs.load(Ordering::SeqCst), 4);
+        }
+    }
+
+    /// Says that its tensors are on a GPU, but for the second step of each run: they went to host memory before it.
+    struct OnCardHost<'a> {
+        inner: SessionRequestHost<'a>,
+        /// How many inputs each step reads where they lie.
+        in_place: Vec<usize>,
+        /// How many outputs leave the working memory early.
+        leaving: Vec<usize>,
+    }
+
+    impl RequestHost for OnCardHost<'_> {
+        fn is_on_card(&self, _: u64) -> bool {
+            self.in_place.len() != 1
+        }
+        fn run_graph_handles(&mut self, graph: &OpGraph, inputs: &[u64]) -> AuthorResult<Vec<HandleRecord>> {
+            self.in_place.push(graph.in_place.len());
+            self.leaving.push(graph.leaving.len());
+            assert_eq!(graph.beside, graph.clone().with_room_beside().beside, "plans leave room for both");
+            // The CPU reads copies only.
+            self.inner.run_graph_handles(&graph.clone().with_in_place(BTreeSet::new()), inputs)
+        }
+        fn request_id(&self) -> u64 {
+            self.inner.request_id()
+        }
+        fn is_cancelled(&self) -> bool {
+            self.inner.is_cancelled()
+        }
+        fn cancel_token(&self) -> CancelToken {
+            self.inner.cancel_token()
+        }
+        fn next_child_id(&mut self) -> u64 {
+            self.inner.next_child_id()
+        }
+        fn weight_resolver(&self) -> &dyn WeightResolver {
+            self.inner.weight_resolver()
+        }
+        fn swap_lane(&mut self, lane: &mut LaneState) {
+            self.inner.swap_lane(lane);
+        }
+        fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
+            self.inner.import_host_tensor(tensor)
+        }
+        fn readback_handle(&mut self, handle: u64) -> AuthorResult<HostTensor> {
+            self.inner.readback_handle(handle)
+        }
+        fn release_handle(&mut self, handle: u64) {
+            self.inner.release_handle(handle);
+        }
+        fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord> {
+            self.inner.create_noise(spec)
+        }
+        fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> {
+            self.inner.create_scalar_f32(value)
+        }
+        fn create_state(&mut self, initial: u64) -> AuthorResult<(u64, u64, TensorDesc)> {
+            self.inner.create_state(initial)
+        }
+        fn state_handle(&self, state: u64, version: u64) -> AuthorResult<u64> {
+            self.inner.state_handle(state, version)
+        }
+        fn commit_state(&mut self, state: u64, version: u64, next: u64) -> AuthorResult<u64> {
+            self.inner.commit_state(state, version, next)
+        }
+        fn abort_state(&mut self, state: u64, tentative: &[u64]) {
+            self.inner.abort_state(state, tentative);
+        }
+    }
+
+    #[test]
+    fn a_passs_large_outputs_leave_when_later_steps_read_them() {
+        // Two of 256 MiB, and two of half that. The last output is small, and nothing reads it.
+        for (row, left) in [(1 << 26, 2), (1 << 25, 0)] {
+            let resolver = MemoryWeightResolver::new();
+            let mut session = test_session();
+            let inner = SessionRequestHost::new(&mut session).with_resolver(&resolver);
+            let mut host = OnCardHost { inner, in_place: Vec::new(), leaving: Vec::new() };
+            with_request(&mut host, |req| {
+                let x = req.zeros(TensorDesc::contiguous([1, row], DType::F32))?;
+                block_on(req.compute_many(&x, |o, x| {
+                    let key = o.reshape(x, [row, 1])?;
+                    let value = o.reshape(key, [1, row])?;
+                    Ok(vec![key, value, o.slice(value, 1, 0, 4)?])
+                }))
+                .map(|made| assert_eq!(made.len(), 3))
+            })
+            .unwrap();
+            assert_eq!(host.leaving, [left]);
+        }
+    }
+
+    #[test]
+    fn a_steps_large_inputs_are_read_where_they_lie_while_theyre_on_the_card() {
+        const STEPS: usize = 3;
+        let base = || {
+            let t = (0..=STEPS).map(|i| i as f32 / STEPS as f32).collect();
+            Sampler::new(SamplerKind::Euler, Grid::Times { t, increasing: true }, PredictionKind::Velocity).unwrap()
+        };
+        fn sum<'g>(o: &Ops<'g>, x: Value<'g>, keys: &[Value<'g>]) -> AuthorResult<Value<'g>> {
+            keys.iter().try_fold(x, |x, &key| o.add(x, o.slice(key, 1, 0, 4)?))
+        }
+        // 256 MiB each, and half of that together with a small one.
+        for (key, held) in [(1 << 26, 2), (1 << 25, 0)] {
+            for way in ["sample", "sample_streams", "advance"] {
+                let resolver = MemoryWeightResolver::new();
+                let mut session = test_session();
+                let mut host = OnCardHost {
+                    inner: SessionRequestHost::new(&mut session).with_resolver(&resolver),
+                    in_place: Vec::new(),
+                    leaving: Vec::new(),
+                };
+                with_request(&mut host, |req| {
+                    let f32s = |n| TensorDesc::contiguous([1, n], DType::F32);
+                    let x = req.zeros(f32s(4))?;
+                    let keys = vec![req.zeros(f32s(key))?, req.zeros(f32s(key))?];
+                    match way {
+                        "sample" => {
+                            block_on(req.sample(x, &base(), &keys, |o, x, _, keys| sum(o, x, &keys)))?;
+                        }
+                        "sample_streams" => {
+                            let dts = || StreamUpdateSchedule::from_dts(vec![0.5; STEPS]).unwrap();
+                            let sampler = MultiStreamSampler::from_base(base(), vec![dts(), dts()]).unwrap();
+                            let xs = vec![x, req.zeros(f32s(4))?];
+                            block_on(req.sample_streams(xs, &sampler, &keys, |o, xs, _, keys| {
+                                Ok(vec![Some(sum(o, xs[0], &keys)?), Some(xs[1])])
+                            }))?;
+                        }
+                        _ => {
+                            let mut state = block_on(req.state(x))?;
+                            for _ in 0..STEPS {
+                                block_on(req.advance(&mut state, &keys, |o, x, keys| sum(o, x, &keys)))?;
+                            }
+                        }
+                    }
+                    AuthorResult::Ok(())
+                })
+                .unwrap();
+                assert_eq!(host.in_place, [held, 0, held], "{way}");
+            }
         }
     }
 }
