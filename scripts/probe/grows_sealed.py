@@ -15,8 +15,7 @@ class Own:
     def __init__(s, h, name): s.h = h; s.dir = T / "projects" / name; o = h.cozy("new", s.dir, "--unencrypted", "--json"); check(f"{name}: created", o.code == 0, o)
 class Sealed(Project):
     """An encrypted one: its log is looked at in the open view."""
-    def __init__(s, h, name): super().__init__(h, name); s.real = s.dir; s.seen = s.view(); check(f"{name}: it's open", s.seen is not None)
-        s.page = CHROME.new_page(); s.page.goto(s.cozy("open", "--json").json()["url"]); s.page.wait_for_timeout(3000)
+    def __init__(s, h, name): super().__init__(h, name); s.real = s.dir; s.seen = s.view(); check(f"{name}: it's open", s.seen is not None); s.page = CHROME.new_page(); s.page.goto(s.cozy("open", "--json").json()["url"]); s.page.wait_for_timeout(3000)
 def note(p, name, size):
     o = subprocess.run([p.h.binary, "apply", "-f", "-"], cwd=p.dir, env=p.h.env(), input=f'{name}:\n  kind: text\n  text: "{name} {"x" * size}"\n', text=True, capture_output=True, timeout=90); return o.returncode, (o.stdout + o.stderr)[-400:]
 def index(p):
@@ -27,7 +26,7 @@ def index(p):
 def log(p): f = getattr(p, "seen", p.dir) / "project.db-wal"; return f.stat().st_size / 1e6 if f.exists() else 0
 most = {}
 from playwright.sync_api import sync_playwright
-CHROME = sync_playwright().start().chromium.launch()
+CHROME = sync_playwright().start().chromium.launch(channel="chrome")
 for h in HOMES.values(): h.start()
 for how, burst, pause in (("one after the other", 10, 0), ("bursts of three", 3, .3)):
     PS = {side: Sealed(h, f"{side}-{how}".replace(" ", "-")) for side, h in HOMES.items()}; began = time.time(); sizes = {side: [] for side in PS}; took = {side: [] for side in PS}; begun = {side: [] for side in PS}; n = 0
