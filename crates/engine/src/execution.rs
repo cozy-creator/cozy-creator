@@ -228,6 +228,8 @@ pub(crate) struct Engine {
     /// Projects whose folders were gone as a run of theirs was to be written, and whether a thread looks for each (`look_for_folders`):
     /// none of their runs is tried again until its folder is back.
     away: Mutex<HashMap<String, bool>>,
+    /// Cancels of runs whose records can't be read, by who asked (`cancel_unread`): written before the run starts or ends, if they can be.
+    cancels: Mutex<HashMap<RunKey, String>>,
     /// Hears of a project whose folder is gone, and of its runs that hadn't ended, once their records are erased.
     erased: OnceLock<Erased>,
     /// Projects currently draining async ops for retirement (`close_private_storage` / `erase_project`),
@@ -509,6 +511,7 @@ impl Engine {
             private_roots: Mutex::default(),
             gone: Mutex::default(),
             away: Mutex::default(),
+            cancels: Mutex::default(),
             erased: OnceLock::new(),
             retiring_projects: Mutex::default(),
             custody: Default::default(),
@@ -1136,7 +1139,7 @@ impl Engine {
             }
             preparations.insert(key.clone(), Preparation { stop: stop.clone(), canceled: false, committed: false, interrupted, halt: None });
         }
-        if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) {
+        if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) || self.canceled_unread(&key) {
             stop.cancel();
         }
         Stoppable { engine: self.clone(), key, stop }
@@ -1383,6 +1386,7 @@ impl Engine {
                 self.active.lock().unwrap().remove(run);
                 self.run_stops.lock().unwrap().remove(run);
                 self.faults.lock().unwrap().remove(run);
+                self.cancels.lock().unwrap().remove(run);
                 self.unwritten_ends.lock().unwrap().remove(run);
             }
             self.empty_wal();
@@ -1407,7 +1411,8 @@ impl Engine {
             }
         }
         match self.get(&key.id) {
-            Ok(record) if record.state.terminal() || record.state == State::Queued && record.waiting_reason.as_deref() != Some(crate::journal::PREPARING) => (),
+            Ok(record) if record.state.terminal() => drop(self.cancels.lock().unwrap().remove(key)),
+            Ok(record) if record.state == State::Queued && record.waiting_reason.as_deref() != Some(crate::journal::PREPARING) => (),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             _ => crate::private_io::opens_anew(self, &project),
         }
@@ -2369,7 +2374,10 @@ impl Engine {
             waiters.fire();
             return Ok(record);
         }
-        let record = self.write_preparation_end(id, outcome).inspect(|record| self.ended(record));
+        let record = match self.write_cancel(&key) {
+            Ok(Some(canceled)) => Ok(canceled),
+            _ => self.write_preparation_end(id, outcome).inspect(|record| self.ended(record)),
+        };
         self.end_observation(id);
         record
     }
@@ -2894,6 +2902,9 @@ impl Engine {
     {
         let active_scope = self.current_vault_scope();
         let key = RunKey::new(active_scope.clone(), id);
+        if self.write_cancel(&key)?.is_some() {
+            return Ok(false);
+        }
         let mut owned = self.owned.lock();
         if owned.contains(&key) {
             return Ok(false);
@@ -3093,6 +3104,27 @@ impl Engine {
         flushed.map(|()| record)
     }
 
+    /// `actor`'s cancel of its run `id` of project `project_id`, whose folder can't be read, so nor can the run's record. The run stops,
+    /// and is canceled in its record if that can be written before it ends (`write_cancel`). Answers the run and where it stood.
+    pub(crate) fn cancel_unread(&self, actor: &str, project_id: &str, id: &str) -> io::Result<(String, State)> {
+        let (run, state) = self.read_journal(|j| j.unread(actor, project_id, id))?;
+        if !state.terminal() {
+            let key = self.run_key(&run);
+            self.cancels.lock().unwrap().insert(key.clone(), actor.to_owned());
+            if let Err(refused) = self.stop(&key) {
+                self.cancels.lock().unwrap().remove(&key);
+                return Err(refused);
+            }
+            self.notify_activity();
+        }
+        Ok((run, state))
+    }
+
+    /// Whether run `key` was canceled while its record couldn't be read, and that isn't written yet.
+    pub(crate) fn canceled_unread(&self, key: &RunKey) -> bool {
+        self.cancels.lock().unwrap().contains_key(key)
+    }
+
     /// Stops run `key`, and says nothing of it in its record. Refused as a cancel is.
     fn stop(&self, key: &RunKey) -> io::Result<()> {
         let ((), prep_stop, halt) = stop_preparation(&mut self.preparations.lock().unwrap(), &self.unwritten_ends, key, || Ok(()))?;
@@ -3105,6 +3137,14 @@ impl Engine {
             let _ = self.stop(&RunKey::new(key.scope.clone(), child));
         }
         Ok(())
+    }
+
+    /// Writes the cancel that run `key`'s record couldn't take as it was asked for, if it can now. Answers the run as that left it.
+    pub(crate) fn write_cancel(&self, key: &RunKey) -> io::Result<Option<Execution>> {
+        let Some(actor) = self.cancels.lock().unwrap().get(key).cloned() else { return Ok(None) };
+        let canceled = self.cancel(&key.id, &actor)?;
+        self.cancels.lock().unwrap().remove(key);
+        Ok(Some(canceled))
     }
 
     /// Return a cooperative [`Cancel`] (`Stop`) for run `id` that triggers immediately if the run
@@ -3122,6 +3162,7 @@ impl Engine {
             .get(id)
             .ok()
             .is_some_and(|r| r.cancel_actor.is_some() || r.state == State::Canceled)
+            || self.canceled_unread(&key)
             || self.faults.lock().unwrap().contains_key(&key);
         if already_cancelled {
             stop.cancel();
@@ -3925,8 +3966,12 @@ impl Engine {
 
     /// How run `key` ended and its processes still to end: as it was kept, whatever failed after, else as given.
     fn ended_as(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>) -> (Outcome, Vec<Birth>) {
+        let canceled = matches!(self.write_cancel(key), Ok(Some(_)));
         let kept = self.unwritten_ends.lock().unwrap().get(key).cloned();
-        kept.unwrap_or_else(|| (self.of_a_folder(key, false, self.faulted(&key.id, outcome)), processes))
+        match kept.unwrap_or_else(|| (self.of_a_folder(key, false, self.faulted(&key.id, outcome)), processes)) {
+            (Outcome::Failed(_), processes) if canceled => (Outcome::Canceled, processes),
+            end => end,
+        }
     }
 
     /// `outcome`, but a GPU worker that couldn't write a project's files as its folder was gone says so. It writes them there itself, and
@@ -4285,10 +4330,10 @@ impl Engine {
         self.active
             .lock()
             .unwrap()
-            .insert(key, cancel.clone());
+            .insert(key.clone(), cancel.clone());
         self.notify_activity();
         let record = self.get(id)?;
-        if record.cancel_actor.is_some() {
+        if record.cancel_actor.is_some() || self.canceled_unread(&key) {
             let _ = cancel();
         }
         Ok(())
@@ -4534,6 +4579,11 @@ impl Engine {
     pub(crate) fn reconcile(&self) -> io::Result<Vec<Execution>> {
         self.flush_journal();
         let scope = self.current_vault_scope();
+        let canceled: Vec<RunKey> = self.cancels.lock().unwrap().keys().filter(|key| key.scope == scope).cloned().collect();
+        // One whose end is kept is canceled as that is written (`write_ends`).
+        for key in canceled.iter().filter(|key| !self.owns_key(key) && !self.unwritten_ends.lock().unwrap().contains_key(key)) {
+            let _ = self.write_cancel(key);
+        }
         let (mut changed, mut failed) = self.write_ends(true);
         let mut settled = vec![];
         let owned = self.owned.lock();
@@ -4599,6 +4649,11 @@ impl Engine {
                 continue;
             }
             let written = record.and_then(|record| match record.state {
+                // As `ended_as` does for one that had started.
+                State::Queued if matches!(self.write_cancel(&key), Ok(Some(_))) => {
+                    self.unwritten_ends.lock().unwrap().remove(&key);
+                    Ok(true)
+                }
                 State::Queued => self.write_preparation_end(&key.id, outcome).map(|record| { self.ended(&record); true }),
                 // One stuck in the kernel runs nothing again (`settle`).
                 _ if all_ended(&processes) || platform::contain::all_stuck(&processes) => self.finish(&key.id, outcome).map(|_| {
@@ -5542,6 +5597,45 @@ pub(crate) mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// A person cancels a run whose project's folder is away. It stops, whether it runs, prepares or waits in line. If the folder is back
+    /// before it ends, starts or is taken up again, it's canceled there too.
+    #[test]
+    fn a_cancel_stops_a_run_whose_folder_is_away() {
+        let (_dir, engine, project, was, now) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let [runs, ended] = ["runs", "ended"].map(|id| goes_in(&engine, id, &storage));
+        let accepted = |id: &str| engine.accept_runs("actor", vec![accepted_in(id, &storage)], true).unwrap().remove(0).unwrap().0.id;
+        let (prepares, prepared, uploads, waits) = (accepted("prepares"), accepted("prepared"), accepted("uploads"), waits_in(&engine, "waits", &storage));
+        let [preparation, stopped, upload] = [&prepares, &prepared, &uploads].map(|id| engine.stoppable(id));
+        assert!(upload.commit());
+        let stops = [&runs, &ended].map(|id| engine.run_stop(id));
+
+        fs::rename(&was, &now).unwrap();
+        let cancel = |actor: &str, id: &str| engine.cancel_unread(actor, &project, id);
+        assert_eq!(cancel("another", "runs").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(cancel("actor", "uploads").unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        assert!(!stops[0].is_cancelled() && !upload.stop.is_cancelled());
+        assert_eq!(cancel("actor", "runs").unwrap(), (runs.clone(), State::Starting));
+        for id in ["ended", "prepares", "prepared", "waits"] {
+            cancel("actor", id).unwrap();
+        }
+        assert!(stops.iter().chain([&preparation.stop, &stopped.stop]).all(|stop| stop.is_cancelled()));
+        ends_unwritten(&engine, &ended);
+        engine.end_preparation(&prepared, failed()).unwrap_err();
+
+        fs::rename(&now, &was).unwrap();
+        ends(&engine, &runs);
+        engine.end_preparation(&prepares, failed()).unwrap();
+        assert!(!engine.dispatch_managed(&waits, 0, |_, _| Ok(())).unwrap(), "it doesn't start");
+        is_found(&engine, &storage);
+        engine.reconcile().unwrap();
+        for id in [&runs, &prepares, &prepared, &waits, &ended] {
+            let run = engine.get(id).unwrap();
+            assert_eq!((run.state, run.cancel_actor.as_deref()), (State::Canceled, Some("actor")), "{id}");
+        }
+        assert!(engine.get(&uploads).unwrap().cancel_actor.is_none() && engine.cancels.lock().unwrap().is_empty());
     }
 
     /// Told that its folder is gone after it opened where it moved to, nothing having run there yet: refused, and its runs go on.

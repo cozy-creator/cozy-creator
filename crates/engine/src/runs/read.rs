@@ -286,6 +286,28 @@ impl Runs {
         self.state_of(&canceled)
     }
 
+    /// `cancel` of a run of `project`, whose folder can't be read (`private_io::unreadable`): the run stops, and is recorded canceled if
+    /// the folder is back as it ends. None if the folder can be read, or this isn't who opened the project here.
+    pub(crate) fn cancel_unread(&self, actor: VerifiedActor, project: &v1::LocalPrivateStorage, token: &str, id: &str) -> Result<Option<v1::RunState>, Error> {
+        let actor = actor_id(actor);
+        if !crate::private_io::unreadable(project, token, &actor) {
+            return Ok(None);
+        }
+        let (run, state) = self.service.engine.cancel_unread(&actor, &project.project_id, id).map_err(|error| match error.kind() {
+            io::ErrorKind::ResourceBusy => refusal("cancel_unavailable", error.to_string()),
+            _ => problem(error),
+        })?;
+        if let Some(calls) = self.service.calls() {
+            // One that goes gives up the rest as it ends (`Calls::ended`).
+            match state {
+                State::Queued => calls.let_go(&run),
+                _ => calls.end_fetches(&run),
+            }
+        }
+        let state = if state == State::Completed { "succeeded" } else { state.name() };
+        Ok(Some(v1::RunState { id: id.to_owned(), number: run.parse().unwrap_or_default(), state: state.into(), ..Default::default() }))
+    }
+
     /// Immediately purges all output/input blobs, result/staging/scratch dirs, in-memory triage,
     /// and journal rows for terminal run `id` owned by `actor`. Idempotent if already purged.
     pub(crate) fn purge_artifacts(&self, actor: VerifiedActor, id: &str) -> Result<(), Error> {

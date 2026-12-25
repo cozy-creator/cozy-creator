@@ -953,6 +953,12 @@ impl Service {
             for (key, sent) in tracked {
                 // Before its record is read: a claim is written before the run leaves the queue.
                 let left = sent.left();
+                // Canceled without its project's folder, and not started: no model is loaded for it any more.
+                if !left && self.engine.canceled_unread(&key) {
+                    pool.scheduler().cancel_job(sent.job, "canceled");
+                    to_remove.push(key);
+                    continue;
+                }
                 match self.engine.get_in_scope(&key) {
                     Ok(rec) => {
                         // Each word to the scheduler wakes dispatch, and an end that is held leaves nothing to cancel.
@@ -1037,6 +1043,11 @@ impl Service {
                         let why = "waiting for its project's folder, which isn't there. Check the drive it's on";
                         self.waits_for(&key, &record, why, false, &mut waiting);
                         self.engine.waiting(&record.id, Some(why.into()))?;
+                        return Ok(false);
+                    }
+                    if self.engine.canceled_unread(&key) {
+                        self.engine.write_cancel(&key)?;
+                        if let Some(calls) = &calls { calls.ended(&record.id); }
                         return Ok(false);
                     }
                     let ready = match calls.as_ref().and_then(|calls| calls.source_ready(&key)) {
