@@ -71,7 +71,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 │ Permanent Per-GPU Worker (Option B, 1/GPU)   │
 │  • cozy-runtime PluginHost (model packages)  │
 │  • Pure-Rust qwen-lm LLM & Native TE Service │
-│  • cozy-wasm-host (`cozy:plugin@0.2.0`)      │
+│  • cozy-wasm-host (`cozy:package@0.3.0`)     │
 │  • ONE varena::GpuMemoryManager per GPU      │
 │  • Digest-pinned libstrassen_kernels_sm*.so  │
 └──────────────────────────────────────────────┘
@@ -177,6 +177,8 @@ When a native wrapper runs segment functions inside the parent process, Engine b
 The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
 
 ### Character preparation
+
+The vision child uses constrained JSON for selecting source photos and locating the head. The package checks subject count, bounds and dimensions before cropping. Malformed replies report a failed analysis separately from an ambiguous photo.
 
 The Character workflow accepts original stills of one subject. It crops the head without upscaling, generates front and back views from the wide original and the crop, and draws neutral and smiling portraits independently from the best corresponding crops. The two inferred portraits occupy fixed panels. The description refers to the generated appearance. The only published assets are the two sheets. A new Look changes the body sheet while reusing the selected face sheet.
 
@@ -347,8 +349,8 @@ Cozy eliminated legacy separate `strassen-*` sidecar release channels in favor o
 
 Third-party extensions are strictly sandboxed and never load host native shared libraries (`.so`/`.dll`):
 
-- **Unified Wasmtime Component Host ([`crates/cozy-wasm-host`](../crates/cozy-wasm-host/), `cr-405` Wave 1):** Compiles guest `.wasm` components strictly via safe `Component::new` (`#![forbid(unsafe_code)]`; never `unsafe Component::deserialize`) against [`crates/cozy-wasm-host/wit/cozy.wit`](../crates/cozy-wasm-host/wit/cozy.wit):
-  - `package cozy:plugin@0.2.0`: Exposes bounded host functions `progress`, `log`, `call` (sub-calling built-in or `.wasm` tools), `llm-ask`, `read-input` (allowlisted handle-only, path-traversal-proof), `report-preview`, and `write-output` (returning RAII `artifact` handles bounded by `max_output_bytes`). Guests receive **zero** WASI filesystem, network, environment, or process capabilities.
+- **Unified Wasmtime Component Host ([`crates/cozy-wasm-host`](../crates/cozy-wasm-host/), `cl-1497`):** Compiles guest `.wasm` components strictly via safe `Component::new` (`#![forbid(unsafe_code)]`; never `unsafe Component::deserialize`) against [`crates/cozy-wasm-host/wit/cozy.wit`](../crates/cozy-wasm-host/wit/cozy.wit):
+  - `package cozy:package@0.3.0`: Single unified WIT world (`interface host` + `world guest` exporting `invoke(entrypoint, request-json)` and optional `describe()`) running exclusively on `/v1/runs`. Exposes bounded host functions `call`, `call-batch`, `llm-ask`, `memo-get`, `memo-put`, `get-input` (allowlisted handle-only, path-traversal-proof, returning RAII `artifact`), `write-output` (bounded by `max_output_bytes`, returning RAII `artifact`), `emit-output` (pinning an `artifact` as a standard run output), `progress`, `log`, `report-preview`, `discover`, and `guide`. Weightless `.wasm` packages (`accelerator: false` / zero GPU slots, without custom GPU kernels) execute in-process inside Engine with zero GPU lease and SHA-256 `CompiledPackage` caching; GPU / custom-kernel `.wasm` packages execute in `cozy-runtime` (with multi-module SHA-256 `CompiledPackage` caching) or isolated `cozy __cozy_wasm_gpu_worker`. Guests receive **zero** WASI filesystem, network, environment, or process capabilities.
   - `package cozy:media@0.2.0`: Exposes host-managed RAII `image` and `audio` resources backed by native `strassen-media` so pixel and audio buffers stay in host RAM at native speed with automatic drop cleanup.
 
 ---

@@ -63,7 +63,7 @@ test("ScopedArtifact disposes early on normal exit and throw, suppressed by pers
   assert.deepEqual(released, ["lease-normal", "lease-throw"]);
 });
 
-test("CozyClient joinAll, memo, askJson, typed models, RAII release, and /v1/workflows", async () => {
+test("CozyClient joinAll, memo, askJson, typed models, RAII release, and unified /v1/runs runWasm", async () => {
   const releasedRefs: string[] = [];
   const submittedBodies: Array<Record<string, unknown>> = [];
   let inFlight = 0;
@@ -161,71 +161,28 @@ test("CozyClient joinAll, memo, askJson, typed models, RAII release, and /v1/wor
       });
     }
 
-    if (method === "POST" && url.pathname === "/v1/workflows") {
-      return new Response(
-        JSON.stringify({
-          id: "wf-ts-1",
-          name: parsed.name ?? "demo.wasm",
-          status: "running",
-          wasm_sha256: parsed.wasm_sha256 ?? "a".repeat(64),
-          started_at_ms: 1000,
-          machine: "local",
-          outputs: [{ name: "final", artifact_ref: "attempt:r1/image/0" }],
-        }),
-        { status: 201, headers: { "Content-Type": "application/json" } },
-      );
+    if (
+      method === "POST" &&
+      url.pathname === "/v1/project-files/held" &&
+      url.searchParams.get("project") === "proj-1"
+    ) {
+      return new Response(JSON.stringify({ held: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
     }
 
-    if (method === "GET" && url.pathname === "/v1/workflows") {
+    const decodedPath = decodeURIComponent(url.pathname);
+    if (
+      method === "PUT" &&
+      decodedPath.startsWith("/v1/project-files/sha256:") &&
+      url.searchParams.get("project") === "proj-1"
+    ) {
+      const digest = decodedPath.split("/").pop() ?? "";
+      const rawBytes = init?.body instanceof Uint8Array ? init.body.byteLength : 0;
+      const contentType = new Headers(init?.headers).get("content-type") ?? "application/octet-stream";
       return new Response(
-        JSON.stringify({
-          workflows: [
-            {
-              id: "wf-ts-1",
-              status: "succeeded",
-              wasm_sha256: "a".repeat(64),
-              started_at_ms: 1000,
-            },
-          ],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
-
-    if (method === "GET" && url.pathname === "/v1/workflows/wf-ts-1") {
-      const accept = new Headers(init?.headers).get("accept") ?? "";
-      if (accept.includes("text/event-stream")) {
-        const sse =
-          `id: 1\ndata: ${JSON.stringify({ seq: 1, at_ms: 1001, event: "progress", stage: "gen", fraction: 0.5 })}\n\n` +
-          `id: 2\ndata: ${JSON.stringify({ seq: 2, at_ms: 1002, event: "done", state: { id: "wf-ts-1", status: "succeeded", wasm_sha256: "a".repeat(64), started_at_ms: 1000 } })}\n\n`;
-        return new Response(sse, {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream" },
-        });
-      }
-      return new Response(
-        JSON.stringify({
-          id: "wf-ts-1",
-          status: "succeeded",
-          wasm_sha256: "a".repeat(64),
-          started_at_ms: 1000,
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
-
-    if (method === "GET" && url.pathname === "/v1/workflows/wf-ts-1/outputs/final") {
-      return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
-    }
-
-    if (method === "DELETE" && url.pathname === "/v1/workflows/wf-ts-1") {
-      return new Response(
-        JSON.stringify({
-          id: "wf-ts-1",
-          status: "canceled",
-          wasm_sha256: "a".repeat(64),
-          started_at_ms: 1000,
-        }),
+        JSON.stringify({ digest, length: rawBytes, media_type: contentType }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
     }
@@ -294,24 +251,95 @@ test("CozyClient joinAll, memo, askJson, typed models, RAII release, and /v1/wor
   await runs[2][ASYNC_DISPOSE]();
   assert.deepEqual(releasedRefs, ["lease-seed-102", "lease-seed-103"]);
 
-  // 6. /v1/workflows client rejects raw non-WASM and handles launch/list/watch/output/cancel
+  // 6. Unified /v1/runs runWasm rejects raw non-WASM and uploads .wasm + tree manifest to /v1/runs
   await assert.rejects(
-    () => client.workflows.launch({ wasm: new TextEncoder().encode("#!/usr/bin/env python3\n") }),
+    () => client.runWasm({ wasm: new TextEncoder().encode("#!/usr/bin/env python3\n") }),
     /WebAssembly magic header/,
   );
   const wasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-  const launched = await client.workflows.launch({ wasm, name: "demo.wasm" });
-  assert.equal(launched.id, "wf-ts-1");
-  const listed = await client.workflows.list();
-  assert.equal(listed.length, 1);
-  const events: string[] = [];
-  const watched = await client.workflows.watch("wf-ts-1", {
-    onEvent: (ev) => events.push(ev.event),
+  const wasmRun = await client.runWasm({
+    wasm,
+    name: "demo.wasm",
+    input: { prompt: "hello" },
   });
-  assert.equal(watched.status, "succeeded");
-  assert.deepEqual(events, ["progress", "done"]);
-  const outBytes = await client.workflows.downloadOutput("wf-ts-1", "final");
-  assert.deepEqual(Array.from(outBytes), [1, 2, 3, 4]);
-  const canceled = await client.workflows.cancel("wf-ts-1");
-  assert.equal(canceled.status, "canceled");
+  assert.equal(wasmRun.run.status, "completed");
+  const lastSubmitted = submittedBodies[submittedBodies.length - 1];
+  assert.equal(lastSubmitted.target, "run");
+  assert.equal((lastSubmitted.code as { at?: string } | undefined)?.at, "demo.wasm");
+});
+
+test("runWasm auto-discovers project before uploading blobs and preserves mixed-case entrypoints", async () => {
+  const uploadedPaths: string[] = [];
+  const submittedBodies: Array<Record<string, unknown>> = [];
+
+  const mockFetch: typeof globalThis.fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input.toString());
+    const method = init?.method ?? "GET";
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+    const parsed = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+
+    if (method === "GET" && url.pathname === "/v1/projects") {
+      return new Response(JSON.stringify({ projects: [{ id: "proj-private-auto" }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (method === "POST" && url.pathname === "/v1/project-files/held") {
+      assert.equal(url.searchParams.get("project"), "proj-private-auto");
+      return new Response(JSON.stringify({ held: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    const decodedPath = decodeURIComponent(url.pathname);
+    if (method === "PUT") {
+      uploadedPaths.push(`${decodedPath}${url.search}`);
+      assert.ok(
+        decodedPath.startsWith("/v1/project-files/sha256:"),
+        `expected project-scoped upload, got ${decodedPath}`,
+      );
+      assert.equal(url.searchParams.get("project"), "proj-private-auto");
+      const digest = decodedPath.split("/").pop() ?? "";
+      return new Response(JSON.stringify({ digest, length: 8, media_type: "application/wasm" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (method === "POST" && url.pathname === "/v1/projects/proj-private-auto/runs/submit") {
+      submittedBodies.push(parsed);
+      return new Response(
+        JSON.stringify({
+          run: {
+            id: "run-auto-1",
+            status: "completed",
+            target: String(parsed.target ?? ""),
+            result: { ok: true },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(`unexpected ${method} ${url.pathname}`, { status: 404 });
+  };
+
+  // Note: NO explicit `project` configured; must auto-discover BEFORE uploading `.wasm` blobs.
+  const client = new CozyClient({
+    baseUrl: "http://127.0.0.1:9999",
+    fetch: mockFetch,
+  });
+  const wasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const res = await client.runWasm({
+    wasm,
+    name: "hero.wasm",
+    entrypoint: "heroShot",
+    input: { concept: "studio watch" },
+  });
+  assert.equal(res.run.status, "completed");
+  assert.equal(uploadedPaths.length, 2, "must upload both .wasm and tree manifest to project store");
+  assert.equal(submittedBodies.length, 1);
+  assert.equal(
+    submittedBodies[0].target,
+    "heroShot",
+    "mixed-case .wasm entrypoint must not be lowercased",
+  );
 });

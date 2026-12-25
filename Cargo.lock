@@ -461,6 +461,7 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
+ "cozy-wasm-host",
  "engine",
  "futures-util",
  "getrandom 0.4.3",
@@ -495,6 +496,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wat",
  "zip",
 ]
 

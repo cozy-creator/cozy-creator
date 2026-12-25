@@ -2378,6 +2378,33 @@ impl Journal {
             .map_err(db_error)
     }
 
+    /// Lists `(lease_id, actor)` rows whose lease id starts with `prefix` in the active scope.
+    pub(crate) fn list_artifact_leases_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> io::Result<Vec<(String, String)>> {
+        if let Some(scope) = crate::private_io::current() {
+            return crate::project_objects::on(&scope, |project| {
+                crate::project_objects::list_leases_by_prefix(project, prefix)
+            });
+        }
+        let mut stmt = self
+            .connection
+            .prepare("SELECT id, actor FROM artifact_leases")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(db_error)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, actor) = row.map_err(db_error)?;
+            if id.starts_with(prefix) {
+                out.push((id, actor));
+            }
+        }
+        Ok(out)
+    }
+
     /// Extends an unexpired lease `id` owned by `actor` to `expires_at_ms`.
     pub(crate) fn extend_artifact_lease(
         &mut self,
@@ -4370,6 +4397,9 @@ impl PendingCompletion {
         // Re-read groups as well: a member born after custody was recorded may outlive its
         // leader. Unknown identities never count as exit proof.
         for birth in &self.processes {
+            if Birth::own().is_ok_and(|own| own == *birth) {
+                continue;
+            }
             if !birth.ended()? {
                 return Ok(false);
             }
