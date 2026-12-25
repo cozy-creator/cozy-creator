@@ -16,6 +16,8 @@ use crate::author::session::AuthorSession;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::HardwareBudget;
 use crate::exec::cuda_backend::attention::ASKED;
+use crate::exec::kernels::ExecTarget;
+use crate::exec::planner::compile_plan_ladder_prepared;
 use crate::{Engine, SmArch};
 
 const VOCAB: usize = 32;
@@ -259,6 +261,14 @@ fn picture_rows<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>>
     })
 }
 
+const BUDGET: HardwareBudget = HardwareBudget {
+    usable_vram_bytes: 4 << 30,
+    vram_cap_bytes: None,
+    pcie_h2d_gbps: 25.0,
+    steps: 1,
+    block_compute_ms_hint: 1.0,
+};
+
 /// Runs `check` with both models on the CPU, and on the GPU too in a build for one.
 fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     let store = Arc::new(CheckpointWeightStore::new());
@@ -305,14 +315,7 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     #[cfg(feature = "cuda")]
     engines.push(Engine::cuda(crate::EngineConfig::default()).expect("a GPU to test on"));
     let each = |engine: Arc<Engine>, model| {
-        let budget = HardwareBudget {
-            usable_vram_bytes: 4 << 30,
-            vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
-            steps: 1,
-            block_compute_ms_hint: 1.0,
-        };
-        let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), budget);
+        let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), BUDGET);
         let mut session = AuthorSession::new(engine, spec);
         session.rebind_weights(Arc::clone(&store));
         session.backend_mut().set_retain_pinned_within_budget(true); // as the app does
@@ -907,4 +910,33 @@ fn a_prompt_that_ends_halfway_leaves_the_session_as_it_was() {
             });
         }
     }
+}
+
+#[test]
+fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
+    everywhere(|host, model| {
+        let mut sizes = |cap: usize| {
+            let mut s = Session::new("m", 0, 0);
+            let step = Step {
+                ids: &[2],
+                positions: &[0],
+                out_rows: &[0],
+                logits: true,
+                ..Step::default()
+            };
+            let step = record_step(host, &mut s, model, &step, cap, true, true).unwrap();
+            let kept = step.kept.iter().map(|k| k.desc.byte_len().unwrap());
+            let ladder =
+                compile_plan_ladder_prepared(&step.graph, ExecTarget::Sm120, &BUDGET, |_, _| Ok(0))
+                    .unwrap();
+            let plan = ladder.primary().unwrap();
+            plan.verify(&step.graph).unwrap();
+            (kept.sum::<u64>(), plan.arena.total_arena_bytes)
+        };
+        let ((few, small), (many, large)) = (sizes(256), sizes(8192));
+        // The model writes its own rows out (`Kv::rows`) and pads them. Nothing else grows.
+        let own = 2 * (8192 - 256) * (D * 4) as u64;
+        assert!(own < many - few);
+        assert!(large - small <= own, "{small} {large}, of {few} {many}");
+    });
 }

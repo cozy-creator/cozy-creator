@@ -566,6 +566,8 @@ let y = kv.recurrent(o, layer, "average", desc, |last| {
 })?;
 ```
 
+On a card the kernels read and write these buffers where they are. The recorded graph names them (`OpGraph::in_place`), and its plan has no room for them: bound any other way, a step is refused (`cr-529`).
+
 A buffer that a fork or a saved prompt also holds is copied before the next write. When part of a draft is rejected, a `recurrent` value is put back and the kept tokens are read again: right for any step, but slower than a kernel that leaves a copy after each token, as those of `history` and `delta_net` do.
 
 **A prompt is read in pieces (`cr-523`)** of `PROMPT_PIECE` tokens, for every language model, in the loop of `generate`; a model's crate has no part in it. All that a step computes has a row for each of its tokens, and a sparse attention's mask one for each pair, so a prompt read at once would take a card's memory by its length. A piece ends at a multiple of its size, so prompts of any length share their shapes, and never inside a picture; a video is one span, so it is still read in one step. The state gets its room up to the next place where it is saved, or to the prompt's end, before the first piece on the way there. A cancelled or failed prompt leaves the session as it was. cuDNN wants a plan for each number of tokens read so far: the next piece's is built while this one runs, since the loop knows how many tokens that will read. Text encoders don't go through this loop.
