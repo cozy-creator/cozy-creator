@@ -222,6 +222,8 @@ pub(crate) struct Engine {
     /// Processes whose exit is watched for.
     watched: Mutex<HashSet<Birth>>,
     owned: Watched<HashSet<RunKey>>,
+    /// Whether an update holds new runs back, once configured (`hold_while`).
+    held: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     progress: Watched<HashMap<RunKey, ProgressSnapshot>>,
     activity: Mutex<Cursor>,
     activity_changed: Condvar,
@@ -482,6 +484,7 @@ impl Engine {
             active: Mutex::new(HashMap::new()),
             watched: Mutex::default(),
             owned: Watched::default(),
+            held: OnceLock::new(),
             progress: Watched::default(),
             activity: Mutex::default(),
             activity_changed: Condvar::new(),
@@ -1015,11 +1018,40 @@ impl Engine {
             .map_or(self.root.as_path(), |vault| vault.scratch_root())
     }
 
-    /// Where the current scope's runs keep their files (`staging/`, `scratch/`, `results/`).
+    /// Where the current scope's runs keep their files (`staging/`, `scratch/`, `results/`): an encrypted project's in memory only, on a machine that isn't its own.
     pub(crate) fn run_root(&self) -> io::Result<PathBuf> {
         let Some(vault) = &self.backend.sealed_vault else { return Ok(self.root.clone()) };
         let scope = crate::sealed_vault::current_scope().ok_or_else(crate::sealed_vault::missing_scope_io_error)?;
-        Ok(vault.run_root(&scope))
+        vault.run_root(&scope)
+    }
+
+    /// The folder in memory that encrypted projects' files are in, if this machine has one.
+    pub(crate) fn memory_root(&self) -> Option<&Path> {
+        self.backend.sealed_vault.as_ref()?.memory_root()
+    }
+
+    /// Where a package that came with the current scope's run is installed: `shared`, or in memory with an encrypted project's files.
+    pub(crate) fn packages_root(&self, shared: &Path) -> io::Result<PathBuf> {
+        match self.backend.sealed_vault.as_ref().filter(|_| crate::sealed_vault::in_project()) {
+            Some(vault) => Ok(vault.need_memory()?.join("generations")),
+            None => Ok(shared.to_path_buf()),
+        }
+    }
+
+    /// Whether the current scope's working files are kept in memory only.
+    pub(crate) fn files_in_memory(&self) -> bool {
+        self.backend.sealed_vault.is_some() && crate::sealed_vault::in_project()
+    }
+
+    /// About what the files of run `id` of the current scope take in memory. 0: it has none, or they aren't kept there.
+    pub(crate) fn files_size(&self, id: &str, function: &Value, payload: &Value, inputs: &[crate::journal::InputFile]) -> io::Result<u64> {
+        if !self.files_in_memory() {
+            return Ok(0);
+        }
+        crate::output_capacity::files(function, payload, inputs, |tree| {
+            let list = tensorfs::format::ObjectRef { sha256: tree.digest.trim_start_matches("sha256:").into(), length: tree.length };
+            Ok(crate::trees::parse(&self.read_run_object(Some(id), &list)?)?.values().fold(0u64, |sum, file| sum.saturating_add(file.length)))
+        })
     }
 
     /// TensorFS store for per-run input/output objects. Separate from persistent model weights
@@ -2455,14 +2487,16 @@ impl Engine {
     /// Active (`Starting | Running`) runs across the machine for runtime-update draining
     /// (`Updates::running`).
     ///
-    /// - On unscoped engines: returns caller IDs from the local SQLite journal (where
-    ///   `local_private` runs are already stored as `p:<sha256>`) plus any active in-memory
-    ///   `RunTable` runs (`cl-1495`) not already covered by an active parent/root.
+    /// - On unscoped engines: returns caller IDs from the local SQLite journal plus any active
+    ///   in-memory `RunTable` runs (`cl-1495`) not already covered by an active parent/root; a
+    ///   project's run (`local_private`) is a placeholder too.
     /// - On sealed-vault engines (`zero_trace || encrypt_objects == Ephemeral`): aggregates active
     ///   runs across every unlocked vault scope's in-memory SQLite journal and `RunTable` without
     ///   ever reading or returning raw `request_id`s, `scope_id`s, `project_id`s, or package names,
     ///   emitting only opaque positional placeholders (`"sealed:1"`, `"sealed:2"`, ...).
     pub(crate) fn started_for_drain(&self) -> Vec<String> {
+        // A claim made before the hold on new runs (`held`) is in its journal once this lock is free.
+        drop(self.owned.lock());
         if let Some(vault) = &self.backend.sealed_vault {
             let mut active_by_scope: HashMap<Option<String>, HashSet<String>> = HashMap::new();
             for scope_id in vault.unlocked_scopes() {
@@ -2483,6 +2517,10 @@ impl Engine {
                             "update drain: unable to inspect active sealed runs: {}",
                             crate::private_io::kind(&err)
                         );
+                        // Those of it this process has in hand.
+                        let scope = Some(scope_id);
+                        let owned = self.owned.shown();
+                        active_by_scope.entry(scope.clone()).or_default().extend(owned.iter().filter(|key| key.scope == scope).map(|key| key.id.clone()));
                     }
                 }
             }
@@ -2507,12 +2545,15 @@ impl Engine {
         }
 
         let mut started_exec_ids: HashSet<String> = HashSet::new();
-        let mut out: Vec<String> = Vec::new();
-        if let Ok(rows) = self.read_journal(|journal| journal.started_ids()) {
-            for (exec_id, caller_id) in rows {
-                if started_exec_ids.insert(exec_id) {
-                    out.push(caller_id);
-                }
+        let mut out: Vec<Option<String>> = Vec::new();
+        let rows = self.read_journal(|journal| journal.started_ids()).unwrap_or_else(|err| {
+            tracing::warn!("update drain: unable to inspect active runs: {}", crate::private_io::kind(&err));
+            // Those this process has in hand.
+            self.owned.shown().iter().filter(|key| key.scope.is_none()).map(|key| (key.id.clone(), None)).collect()
+        });
+        for (exec_id, caller_id) in rows {
+            if started_exec_ids.insert(exec_id) {
+                out.push(caller_id);
             }
         }
         for (scope, rec) in self.run_table.active_all() {
@@ -2532,17 +2573,23 @@ impl Engine {
                 };
                 if started_exec_ids.insert(dedup_id) {
                     let caller_id = match rec.submission.as_ref() {
-                        Some(sub) if !sub.request_id.is_empty() => crate::journal::stored_id(
-                            rec.invocation.local_private.as_ref(),
-                            &sub.request_id,
-                        ),
-                        _ => rec.id.clone(),
+                        _ if rec.invocation.local_private.is_some() => None,
+                        Some(sub) if !sub.request_id.is_empty() => Some(sub.request_id.clone()),
+                        _ => Some(rec.id.clone()),
                     };
                     out.push(caller_id);
                 }
             }
         }
-        out
+        let mut sealed = 0;
+        out.into_iter()
+            .map(|id| {
+                id.unwrap_or_else(|| {
+                    sealed += 1;
+                    format!("sealed:{sealed}")
+                })
+            })
+            .collect()
     }
     fn select(
         &self,
@@ -2709,6 +2756,13 @@ impl Engine {
         self.custody_inline(id, output_root, value, paths, &[], &HashMap::new())
     }
 
+    /// While `held`, no run starts but one that a started run calls.
+    pub(crate) fn hold_while(&self, held: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.held.set(Box::new(held));
+    }
+    pub(crate) fn held(&self) -> bool {
+        self.held.get().is_some_and(|held| held())
+    }
     /// Trusted adapters share one claim, supervisor reservation and journal. They
     /// register the exact process birth before authorizing any authored code. It takes `width` GPUs.
     pub(crate) fn dispatch_managed<F>(self: &Arc<Self>, id: &str, width: u32, run: F) -> io::Result<bool>
@@ -2736,6 +2790,9 @@ impl Engine {
         })? {
             pending_waiters = waiters;
             ok
+        } else if self.held() && self.read_journal(|j| j.get(id))?.invocation.parent.is_empty() {
+            // It stays in line, and is sent again once the hold ends.
+            false
         } else {
             self.with_journal_coalesced(|j| j.claim(id, width))?
         };
@@ -6137,6 +6194,59 @@ mod tests {
         crate::reclaim::sweep(&crate::reclaim::Caches { engine: &engine, catalog: &catalog, bound: &HashSet::new(), kernels: None, memo: None, disk: &disk }).unwrap();
         let own = projects.map(|scope| tensorfs::sha256::hex_digest(scope.as_bytes()));
         assert_eq!((results, alpha.0.exists(), second.0.exists(), left.exists()), (own, true, true, false));
+    }
+
+    /// cl-1585: beside each other, each scope with a run "1".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_encrypted_projects_working_files_are_in_memory_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Engine::open_with_zero_trace(&dir.path().join("exec"), crate::storage::open(&dir.path().join("store")).unwrap(), true, false).unwrap();
+        let engine = open();
+        let marker = b"PROJECT-ALPHA-CANARY".as_slice();
+        let folders = ["project:alpha", "project:beta", "scratch:0123456789abcdef0123456789abcdef"].map(|scope| {
+            engine.sealed_vault().unwrap().unlock_scope(scope, [0x77; 32], "actor-a").unwrap();
+            crate::sealed_vault::within_scope(scope.into(), || {
+                let invocation = Invocation { package: "org/a".into(), entrypoint: "generate".into(), ..Invocation::default() };
+                let accepting = crate::journal::Accepting { id: "req-1", digest: "sha256:1", invocation, objects: &[], spec: b"{}" };
+                let (run, _) = engine.accept_runs("actor-a", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+                let (spool, scratch) = (engine.staging(&run.id).unwrap(), engine.scratch(&run.id).unwrap());
+                let sent_model = crate::private_io::check_model_source("object://sha256:ab/face.safetensors");
+                assert_eq!(sent_model.is_err(), scope.starts_with("project:"));
+                fs::create_dir(&scratch).unwrap();
+                if engine.files_in_memory() {
+                    for file in [spool.join("out.bin"), scratch.join("frames.rgb"), engine.memory_root().unwrap().join("executors/stderr.log")] { fs::write(file, marker).unwrap() }
+                    engine.custody(&run.id, &spool, serde_json::json!({}), vec!["out.bin".into()]).unwrap();
+                }
+                (spool, scratch)
+            })
+        });
+        let on_disk = |path: &PathBuf| path.starts_with(dir.path());
+        assert_eq!(folders.each_ref().map(|(spool, scratch)| (on_disk(spool), on_disk(scratch))), [(false, false), (false, false), (true, true)]);
+        assert_ne!(folders[0].0, folders[1].0);
+        assert_eq!(scan_dir_for_canaries(dir.path(), &[marker]).0, Vec::<PathBuf>::new());
+
+        // A package that came with the project's run.
+        let catalog = crate::catalog::Catalog::new(&dir.path().join("generations")).unwrap().with_private(engine.memory_root().map(|root| root.join("generations")));
+        let (own, identity) = (crate::sealed_vault::within_scope("project:alpha".into(), || engine.packages_root(catalog.root())).unwrap(), "0".repeat(32));
+        assert!(!on_disk(&own));
+        fs::create_dir_all(own.join(&identity)).unwrap();
+        assert_eq!(catalog.directory(&identity).unwrap(), own.join(&identity));
+
+        // A lock takes what is left of the project's own files, not what all share.
+        crate::sealed_vault::within_scope("project:alpha".into(), || engine.cancel("1", "actor-a")).unwrap();
+        for folder in [&folders[0].0, &folders[0].1] { fs::create_dir_all(folder).unwrap() }
+        engine.sealed_vault().unwrap().lock_scope("project:alpha").unwrap();
+        assert_eq!(folders.each_ref().map(|(spool, scratch)| (spool.exists(), scratch.exists())), [(false, false), (true, true), (true, true)]);
+        assert!(own.join(&identity).exists());
+
+        // Killed: what it left goes as the next one starts.
+        std::mem::forget(engine);
+        let next = open();
+        assert!(!folders[1].0.exists() && !own.exists());
+        let root = next.memory_root().unwrap().to_path_buf();
+        next.wipe_ephemeral();
+        assert!(!root.exists());
     }
 
     #[test]

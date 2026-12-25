@@ -161,6 +161,44 @@ pub(crate) fn validate_scope_id(scope: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether `scope` is an encrypted project's; `scratch:` holds what belongs to none.
+fn is_project(scope: &str) -> bool {
+    scope.starts_with("project:")
+}
+
+/// Whether the current scope is an encrypted project's, on a machine that isn't its own.
+pub(crate) fn in_project() -> bool {
+    current_scope().is_some_and(|scope| is_project(&scope))
+}
+
+/// An empty folder in memory for the engine at `engine_root`, open to its user only. None: this machine has no memory to keep files in.
+fn memory_root(engine_root: &Path) -> io::Result<Option<PathBuf>> {
+    let shm = Path::new("/dev/shm");
+    if !matches!(platform::durable::filesystem(shm).kind, "tmpfs" | "ramfs") {
+        return Ok(None);
+    }
+    let engine = platform::durable::canonical(engine_root)?;
+    let name = sha256::hex_digest(engine.as_os_str().as_encoded_bytes());
+    let root = shm.join(format!("cozy-runs-{}", &name[..32]));
+    remove_memory(&root)?; // what an engine that was killed left
+    fs::create_dir(&root)?;
+    platform::durable::make_private_dir(&root)?;
+    for sub in ["runs", "executors"] {
+        create_private_dir(&root.join(sub))?;
+    }
+    Ok(Some(root))
+}
+
+fn remove_memory(root: &Path) -> io::Result<()> {
+    loop {
+        match fs::remove_dir_all(root) {
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => (), // an ending executor just wrote there
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => return Ok(()),
+        }
+    }
+}
+
 /// Returns the explicitly selected vault scope on the current task or thread, if any.
 pub(crate) fn current_scope() -> Option<String> {
     if let Some(explicit) = THREAD_VAULT_SCOPE.with(|cell| cell.borrow().clone()) {
@@ -1295,11 +1333,12 @@ pub(crate) struct VaultLockHooks {
     pub after_unlock: Box<dyn Fn() + Send + Sync>,
 }
 
-/// Manages all encrypted worker vault scopes under `<engine_root>/vault-scopes/` plus a private
-/// ephemeral scratch directory for transient per-run working files.
+/// Manages all encrypted worker vault scopes under `<engine_root>/vault-scopes/`, and the folders of the runs' working files.
 pub(crate) struct SealedVaultManager {
     vault_root: PathBuf,
     scratch_root: PathBuf,
+    /// Where an encrypted project's working files are: none of them is ever on the disk. None: this machine can't keep any.
+    memory_root: Option<PathBuf>,
     store: Arc<crate::storage::Store>,
     scopes: RwLock<HashMap<String, Arc<ScopeEntry>>>,
     /// Maps stored public `request_id` -> `(run_actor_id, scope_id)` for currently unlocked
@@ -1330,6 +1369,10 @@ impl SealedVaultManager {
             create_private_dir(&scratch_root.join(sub))?;
         }
         let store = crate::storage::open(&scratch_root.join("objects"))?;
+        let memory_root = memory_root(engine_root).unwrap_or_else(|error| {
+            tracing::warn!("this machine can't keep an encrypted project's files in memory, and refuses its runs: {error}");
+            None
+        });
 
         let mut loaded_scopes: HashMap<String, Arc<ScopeEntry>> = HashMap::new();
         if let Ok(entries) = fs::read_dir(&vault_root) {
@@ -1380,6 +1423,7 @@ impl SealedVaultManager {
         let manager = Arc::new(Self {
             vault_root,
             scratch_root,
+            memory_root,
             store,
             scopes: RwLock::new(loaded_scopes),
             run_scopes: RwLock::new(HashMap::new()),
@@ -1471,9 +1515,26 @@ impl SealedVaultManager {
         &self.scratch_root
     }
 
+    pub(crate) fn memory_root(&self) -> Option<&Path> {
+        self.memory_root.as_deref()
+    }
+
+    fn clear_memory(&self) {
+        if let Some(Err(err)) = self.memory_root().map(remove_memory) {
+            tracing::warn!("the files in memory stay until this machine ends: {err}");
+        }
+    }
+
     /// Where `scope`'s runs keep their files. A folder for each scope: each counts its runs from 1.
-    pub(crate) fn run_root(&self, scope: &str) -> PathBuf {
-        self.scratch_root.join("runs").join(&scope_dir_hash(scope)[..16])
+    pub(crate) fn run_root(&self, scope: &str) -> io::Result<PathBuf> {
+        let root = if is_project(scope) { self.need_memory()? } else { &self.scratch_root };
+        Ok(root.join("runs").join(&scope_dir_hash(scope)[..16]))
+    }
+
+    pub(crate) fn need_memory(&self) -> io::Result<&Path> {
+        self.memory_root().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "this machine has no memory to keep an encrypted project's files in")
+        })
     }
 
     pub(crate) fn store(&self) -> &Arc<crate::storage::Store> {
@@ -1758,7 +1819,10 @@ impl SealedVaultManager {
             return Err(UnlockError::InvalidKey);
         }
         if state.unlocked.is_none() {
-            create_private_dir(&self.run_root(scope_id)).map_err(UnlockError::Io)?;
+            // Without memory to keep them in, a project still opens for what it has here: its runs are refused.
+            if let Ok(root) = self.run_root(scope_id) {
+                create_private_dir(&root).map_err(UnlockError::Io)?;
+            }
             let unlocked = UnlockedScope::open_or_create(
                 entry.dir.clone(),
                 scope_id.to_owned(),
@@ -1842,7 +1906,9 @@ impl SealedVaultManager {
             state.unlocked = None;
             state.authorized_actors.clear();
             self.unregister_scope_runs(scope_id);
-            let _ = fs::remove_dir_all(self.run_root(scope_id)); // none of its runs is going, and the next unlock makes it
+            if let Ok(root) = self.run_root(scope_id) {
+                let _ = fs::remove_dir_all(root); // none of its runs is going, and the next unlock makes it
+            }
             if let Some(hooks) = self.lock_hooks.get() {
                 (hooks.after_lock_purge)(scope_id);
             }
@@ -1934,6 +2000,7 @@ impl SealedVaultManager {
                 tracing::warn!("ephemeral scratch cleanup failed: {err}");
             }
         }
+        self.clear_memory();
         if self.register_global {
             let mut active = ACTIVE_VAULT
                 .lock()
@@ -1953,6 +2020,7 @@ impl Drop for SealedVaultManager {
         // Normal drop (e.g. simulated restart or graceful shutdown) flushes & zeroizes RAM
         // while preserving ciphertext on disk. True rental teardown calls `wipe_all()` explicitly.
         self.flush_and_lock_all();
+        self.clear_memory();
     }
 }
 
@@ -1965,6 +2033,7 @@ pub(crate) fn flush_and_lock_active() {
         .take();
     if let Some(vault) = entry {
         vault.flush_and_lock_all();
+        vault.clear_memory();
     }
 }
 

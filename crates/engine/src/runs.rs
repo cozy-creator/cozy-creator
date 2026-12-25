@@ -1803,6 +1803,9 @@ impl Runs {
             let models = self.warm_models(actor, id, &spec, &*observe, stoppable)?;
             return warm_result(json!({}), models);
         }
+        if self.service.engine.files_in_memory() && self.service.engine.memory_root().is_none() {
+            return Err(refused("machine_memory_small", crate::output_capacity::NO_ROOM));
+        }
         // A warm run naming no entrypoint installs its code, then makes its choices present.
         let install_only = spec.warm && spec.entrypoint.is_empty();
         let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
@@ -1885,6 +1888,10 @@ impl Runs {
                     &mut spec.input,
                     &spec.inputs,
                 )?;
+                let files = self.service.engine.files_size(id, entry, &spec.input, &spec.inputs)?;
+                if let Some(pool) = self.service.pool().filter(|_| files > 0) {
+                    pool.fits_in_memory(files).map_err(|why| refused("machine_memory_small", why))?;
+                }
             }
         }
         // A plugin may write its video's bytes itself; a model of Cozy's that it calls is a run of its own.
@@ -2687,7 +2694,7 @@ impl Runs {
         if self.objects.stat(actor, &digest)?.is_none() {
             return Ok(None);
         }
-        let dir = self.service.engine.run_data_root().join("tmp").join("wasm-objects");
+        let dir = self.service.engine.run_root()?.join("tmp").join("wasm-objects");
         std::fs::create_dir_all(&dir)?;
         let dest = dir.join(format!("{sha}.wasm"));
         Ok(self

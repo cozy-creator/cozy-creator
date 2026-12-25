@@ -35,11 +35,41 @@ fn project(at: &FsPath, id: &str) -> PathBuf {
 
 fn copy(from: &FsPath, to: &FsPath) -> PathBuf {
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-    // Held open, or closing the database elsewhere removes its log from under `cp`.
+    // Held open, or closing the database elsewhere empties its log under `cp`.
     let open = db::open(&from.join(db::DB)).unwrap();
     open.query_row("SELECT count(*) FROM meta", [], |row| row.get::<_, i64>(0)).unwrap();
     assert!(std::process::Command::new("cp").arg("-a").args([from, to]).status().unwrap().success());
     platform::durable::canonical(to).unwrap()
+}
+
+/// A copy made while the project was open has a log. One made over it once the project is closed has the newer project, whole.
+#[test]
+fn a_copy_over_an_earlier_one_has_the_newer_project() {
+    let home = tempfile::tempdir().unwrap();
+    let root = project(&home.path().join("film"), "copied-twice");
+    let records = |at: &FsPath| at.join("records.sqlite3");
+    let open = |at: &FsPath| [db::open(&at.join(db::DB)).unwrap(), platform::durable::sealed::open(&records(at), rusqlite::OpenFlags::default(), std::time::Duration::ZERO).unwrap()];
+    let over = || assert!(std::process::Command::new("cp").arg("-a").args([&root, &home.path().join("backup")]).status().unwrap().success());
+    std::fs::create_dir(home.path().join("backup")).unwrap();
+    let edit = |to: &[rusqlite::Connection; 2], said: &str| for conn in to { conn.execute_batch(&format!("INSERT INTO edits VALUES ('{said}')")).unwrap(); };
+    let conns = open(&root);
+    conns[1].execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    for conn in &conns { conn.execute_batch("CREATE TABLE edits (said TEXT)").unwrap(); }
+    edit(&conns, "early");
+    over();
+    for _ in 0..300 { edit(&conns, "late"); }
+    drop(conns);
+    // Opened and closed once more, it still has something to put in the log's place.
+    for conn in open(&root) { conn.query_row("SELECT COUNT(*) FROM edits", [], |row| row.get::<_, i64>(0)).unwrap(); }
+    over();
+    for conn in open(&home.path().join("backup/film")) {
+        let late: i64 = conn.query_row("SELECT COUNT(*) FROM edits WHERE said = 'late'", [], |row| row.get(0)).unwrap();
+        assert_eq!(late, 300, "{:?}", conn.path());
+    }
+    for database in [root.join(db::DB), records(&root)] {
+        let beside = |end: &str| std::fs::metadata(format!("{}{end}", database.display())).ok().map(|file| file.len());
+        assert_eq!((beside("-wal"), beside("-shm")), (Some(0), None), "{database:?}");
+    }
 }
 
 /// The project opened, and its files' place on this computer's machine, as a run of it is sent there.
