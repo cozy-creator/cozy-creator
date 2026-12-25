@@ -2896,7 +2896,7 @@ impl Journal {
                 message: "the machine restarted while this run was preparing; run it again".into(),
             };
             if let Err(error) = self.end_preparation(&id, Outcome::Failed(failure)) {
-                tracing::warn!(run = %id, "an interrupted preparation can't be read, and stays: {error}");
+                tracing::warn!(run = %id, "an interrupted preparation can't be read, and stays: {}", crate::private_io::kind(&error));
             }
         }
         Ok(())
@@ -2943,7 +2943,7 @@ impl Journal {
             let (id, actor, body) = row.map_err(db_error)?;
             match read_payload(&self.connection, &id, "spec", &body) {
                 Ok(body) => ready.push((id, actor, body)),
-                Err(error) => tracing::warn!(run = %id, "private or unreadable preparation remains deferred: {error}"),
+                Err(error) => tracing::warn!(run = %id, "private or unreadable preparation remains deferred: {}", crate::private_io::kind(&error)),
             }
         }
         Ok(ready)

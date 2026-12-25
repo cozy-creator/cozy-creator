@@ -120,7 +120,7 @@ pub(crate) fn adopt_files(project: &mut Connection, area: &Path) -> io::Result<(
         Ok(files) => files,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            tracing::warn!("{} stays as it is, and the runs it kept can't be read: {error}", journal.display());
+            tracing::warn!("a project's earlier journal stays as it is, and the runs it kept can't be read: {}", error.kind());
             return Ok(());
         }
     };
@@ -139,7 +139,7 @@ pub(crate) fn adopt_files(project: &mut Connection, area: &Path) -> io::Result<(
                 .map_err(failed)?;
                 moved.push(path);
             }
-            Err(error) => tracing::warn!("{} stays where it is, and the run it was of may not be readable: {error}", path.display()),
+            Err(error) => tracing::warn!("a project's earlier journal file stays where it is, and the run it was of may not be readable: {}", error.kind()),
         }
     }
     tx.commit().map_err(failed)?;
@@ -150,7 +150,7 @@ pub(crate) fn adopt_files(project: &mut Connection, area: &Path) -> io::Result<(
     }
     for path in &moved {
         if let Err(error) = fs::remove_file(path) {
-            tracing::warn!("{} moved in, and couldn't be removed: {error}", path.display());
+            tracing::warn!("a project's earlier journal file moved in, and couldn't be removed: {}", error.kind());
         }
     }
     // Only when nothing stays in it.

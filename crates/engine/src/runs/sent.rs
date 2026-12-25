@@ -407,8 +407,8 @@ impl Runs {
         let private = self.service.engine.private_storage(&run);
         let (mut spec, private) = match (spec, private) {
             (Ok(spec), Ok(private)) => (spec, private),
-            (Err(error), _) => return tracing::warn!(run = %run, "its item isn't planned again: {}", error.message),
-            (_, Err(error)) => return tracing::warn!(run = %run, "its item isn't planned again: {error}"),
+            (Err(error), _) => return crate::private_io::warning(&self.service.engine, &run, format_args!("its item isn't planned again: {}", error.message)),
+            (_, Err(error)) => return crate::private_io::failed(&self.service.engine, &run, "its item isn't planned again", &error),
         };
         spec.local_private.clone_from(&private);
         let this = self.clone();
@@ -420,7 +420,7 @@ impl Runs {
             let _serving = capability.map(|capability| capability.serves(&run, &this.service.engine));
             let stoppable = this.service.engine.stoppable(&run);
             if let Err(refused) = this.prepare(&signer, &run, spec, &stoppable) {
-                tracing::warn!(run = %run, "its item wasn't planned again: {}", refused.message);
+                crate::private_io::warning(&this.service.engine, &run, format_args!("its item wasn't planned again: {}", refused.message));
             }
         })));
         if let Err(error) = started {

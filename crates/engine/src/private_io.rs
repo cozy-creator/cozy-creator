@@ -307,7 +307,7 @@ pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str) 
     let fresh = register(descriptor, token, actor)?;
     let scope = VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
     if let Some(Err(error)) = scope.map(|scope| scope.records()) {
-        tracing::warn!("a project's records couldn't be opened: {error}");
+        tracing::warn!("a project's records couldn't be opened: {}", kind(&error));
     }
     Ok(fresh)
 }
@@ -512,10 +512,29 @@ pub(crate) fn generation_path(identity: &str) -> io::Result<Option<PathBuf>> {
     Ok(found)
 }
 
+/// What the machine's log says of `error` where a project may be concerned: its kind, without its text.
+pub(crate) fn kind(error: &io::Error) -> String {
+    crate::journal::waits_for(error).map_or_else(|| error.kind().to_string(), str::to_owned)
+}
+
+/// Whether the machine's log may hold what run `run`'s work says: a project's stays in that run's own history.
+fn said_openly(engine: &crate::execution::Engine, run: &str) -> bool {
+    !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None))
+}
+
+/// `what` of run `run` failed: the log has the error's text, or of a project's run its `kind`.
+pub(crate) fn failed(engine: &crate::execution::Engine, run: &str, what: &'static str, error: &io::Error) {
+    if said_openly(engine, run) {
+        tracing::warn!(run, "{what}: {error}");
+    } else {
+        tracing::warn!(run, "{what}: {}", kind(error));
+    }
+}
+
 /// Global machine logs keep only opaque run identity for protected (or unresolved)
 /// storage. Detailed failures remain in the authenticated run's private journal.
 pub(crate) fn warning(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {
-    if !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
+    if said_openly(engine, run) {
         tracing::warn!(run, "{detail}");
     } else {
         tracing::warn!(run, "execution warning; open the authorized run history for details");
@@ -524,7 +543,7 @@ pub(crate) fn warning(engine: &crate::execution::Engine, run: &str, detail: impl
 
 /// What a run's work says, kept out of the global subscriber the same way.
 pub(crate) fn info(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {
-    if !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
+    if said_openly(engine, run) {
         tracing::info!(run, "{detail}");
     }
 }

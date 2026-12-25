@@ -248,7 +248,7 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
             _ => Error::conflict("private_storage_busy", error.to_string()),
         })?;
         if let Some(pool) = runs.service.pool() {
-            if let Err(error) = pool.close_project_namespace(&project) { tracing::warn!("a project whose folder is gone: its executors: {error}"); }
+            if let Err(error) = pool.close_project_namespace(&project) { tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error)); }
         }
         runs.purge_private_wasm_memo(&project);
         Ok(())
@@ -273,7 +273,7 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
             // Its executors go first, so its stopped runs end; while they don't close, the clean-up isn't done and Calcifer asks again.
             if let Some(pool) = runs.service.pool() {
                 pool.close_project_namespace(&project).map_err(|error| {
-                    tracing::warn!("a vault view a lock ended: its executors: {error}");
+                    tracing::warn!("a vault view a lock ended: its executors: {}", crate::private_io::kind(&error));
                     Error::conflict("private_storage_busy", "the project's executors there didn't close; asked again")
                 })?;
             }

@@ -683,7 +683,7 @@ impl Service {
         let size = crate::reclaim::size;
         let warn = |text: String| {
             if let Err(error) = self.engine.append_warning(run, &text) {
-                tracing::warn!("run {run}: {text} ({error})");
+                crate::private_io::warning(&self.engine, run, format_args!("{text} ({error})"));
             }
         };
         let free = || crate::reclaim::measure(store.root()).map(|disk| disk.free());
@@ -1136,7 +1136,7 @@ impl Service {
                         });
                     self.waits_for(&key, &record, &why, private, &mut waiting);
                     if let Err(error) = self.engine.in_line(&record.id, place, why) {
-                        tracing::warn!("run {}: its place was not shown: {error}", record.id);
+                        crate::private_io::failed(&self.engine, &record.id, "its place was not shown", &error);
                     }
                 }
                 Ok(())

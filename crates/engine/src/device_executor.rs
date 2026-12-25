@@ -625,9 +625,8 @@ pub(crate) fn adjustments(id: &str, reply: &Frame) -> Vec<crate::journal::Adjust
     let rows = match &reply.adjustments {
         Value::Null => return vec![],
         Value::Array(rows) => rows,
-        other => {
-            let other = crate::triage::ends(&other.to_string(), 200);
-            tracing::warn!("run {id}: adjustments skipped: not a list: {other}");
+        _ => {
+            tracing::warn!("run {id}: adjustments skipped: not a list");
             return vec![];
         }
     };
@@ -637,16 +636,16 @@ pub(crate) fn adjustments(id: &str, reply: &Frame) -> Vec<crate::journal::Adjust
     let clip = |text: &mut String| *text = crate::triage::ends(text, MAX_ADJUSTMENT_TEXT);
     rows.iter()
         .take(MAX_ADJUSTMENTS)
-        .filter_map(|row| match crate::journal::Adjustment::deserialize(row) {
+        .enumerate()
+        .filter_map(|(index, row)| match crate::journal::Adjustment::deserialize(row) {
             Ok(mut row) => {
                 for text in [&mut row.field, &mut row.requested, &mut row.applied, &mut row.reason, &mut row.source] {
                     clip(text);
                 }
                 Some(row)
             }
-            Err(error) => {
-                let row = crate::triage::ends(&row.to_string(), 200);
-                tracing::warn!("run {id}: adjustment row skipped ({error}): {row}");
+            Err(_) => {
+                tracing::warn!("run {id}: adjustment row {index} is malformed: skipped");
                 None
             }
         })
