@@ -9,9 +9,16 @@ use crate::types::{AspectRatio, ImageFormat, MediaKind, PromptInput, StagedInput
 /// Single-source-of-truth contract for a typed unit Rust `enum` choice field on [`ModelInputs`]
 /// (`xs-292`).
 ///
-/// Implemented automatically by `#[derive(ModelChoice)]`. Compiles to the exact same
-/// `FieldType::String` + `FieldConstraint::ChoicesStr(Self::CHOICES)` (`{"literal": [...]}`) wire
-/// format as string `#[cozy(choices(...))]`, with zero wire breaking change.
+/// Implemented automatically by `#[derive(ModelChoice)]`, which also generates:
+/// - an inherent `const fn as_wire_str(self) -> &'static str` (enabling `const` defaults like
+///   `#[cozy(choice, default = Mode::Fast)]`),
+/// - [`InputFieldSchema`] (with `IS_MODEL_CHOICE = true`), and
+/// - canonical wire `serde::Serialize` and zero-copy `serde::Deserialize` implementations
+///   (do not also derive `Serialize` or `Deserialize` on the enum).
+///
+/// Compiles to the exact same `FieldType::String` + `FieldConstraint::ChoicesStr(Self::CHOICES)`
+/// (`{"literal": [...]}`) wire format as string `#[cozy(choices(...))]`, with zero wire breaking
+/// change.
 ///
 /// A typo in `#[cozy(choice, default = "...")]` is caught at compile time:
 ///
@@ -29,6 +36,70 @@ use crate::types::{AspectRatio, ImageFormat, MediaKind, PromptInput, StagedInput
 /// struct BadDefault {
 ///     #[cozy(choice, default = "ultra")]
 ///     mode: Mode,
+/// }
+/// ```
+///
+/// Forgetting `#[cozy(choice)]` on a `ModelChoice` field is also caught at compile time:
+///
+/// ```compile_fail
+/// use cozy_plugin_spec::{ModelChoice, ModelInputs};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, ModelChoice)]
+/// enum Mode {
+///     Fast,
+///     Full,
+/// }
+///
+/// #[derive(ModelInputs)]
+/// #[cozy(entrypoint = "run")]
+/// struct MissingChoiceAttr {
+///     mode: Mode,
+/// }
+/// ```
+///
+/// Using bare `#[cozy(choice, default)]` on a `ModelChoice` enum without a `#[default]` variant
+/// fails at compile time so `"default"` is never silently omitted from `cozy.package/1`:
+///
+/// ```compile_fail
+/// use cozy_plugin_spec::{ModelChoice, ModelInputs};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, ModelChoice)]
+/// enum Mode {
+///     Fast,
+///     Full,
+/// }
+///
+/// impl Default for Mode {
+///     fn default() -> Self {
+///         Self::Fast
+///     }
+/// }
+///
+/// #[derive(ModelInputs)]
+/// #[cozy(entrypoint = "run")]
+/// struct MissingDefaultAttr {
+///     #[cozy(choice, default)]
+///     mode: Mode,
+/// }
+/// ```
+///
+/// Non-null defaults on `Option<T>` `#[cozy(choice)]` fields are rejected at compile time (use a
+/// non-`Option` field when a non-null default variant is desired):
+///
+/// ```compile_fail
+/// use cozy_plugin_spec::{ModelChoice, ModelInputs};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, ModelChoice)]
+/// enum Mode {
+///     Fast,
+///     Full,
+/// }
+///
+/// #[derive(ModelInputs)]
+/// #[cozy(entrypoint = "run")]
+/// struct OptionWithNonNullDefault {
+///     #[cozy(choice, default = "fast")]
+///     mode: Option<Mode>,
 /// }
 /// ```
 pub trait ModelChoice: Copy + Sized + 'static {
@@ -75,6 +146,9 @@ pub struct RuntimeFieldSpec {
 /// wire schema, parsing, validation, and staged-media resolution through this trait rather than
 /// syntactic type-name matching in `cozy-inputs-derive`.
 pub trait InputFieldSchema: Sized {
+    /// Whether this type is a [`ModelChoice`] enum (set to `true` by `#[derive(ModelChoice)]`).
+    const IS_MODEL_CHOICE: bool = false;
+
     /// Canonical JSON wire type descriptor for this field type.
     fn field_type_json() -> serde_json::Value;
 
@@ -784,6 +858,46 @@ pub mod __private {
             Value::Null => Ok(None),
             other => parse_vec_model_choice::<T>(field, other).map(Some),
         }
+    }
+
+    /// Compile-time autoref guard catching `ModelInputs` fields whose leaf type implements
+    /// [`ModelChoice`] without `#[cozy(choice)]`, while allowing arbitrary non-`InputFieldSchema`
+    /// `DeserializeOwned` structs (e.g. `EditFrame`) cleanly.
+    pub struct NotModelChoiceProbe<T>(pub PhantomData<fn() -> T>);
+
+    /// Sentinel returned when a `ModelChoice` enum is used in `#[derive(ModelInputs)]` without
+    /// `#[cozy(choice)]`.
+    pub struct MissingCozyChoiceAttr;
+
+    #[diagnostic::on_unimplemented(
+        message = "field uses a `#[derive(ModelChoice)]` enum without `#[cozy(choice)]`",
+        note = "add `#[cozy(choice)]` so choices and schema metadata are emitted"
+    )]
+    pub trait RequiresCozyChoiceAttr {}
+
+    impl RequiresCozyChoiceAttr for () {}
+
+    #[inline(always)]
+    pub fn require_not_unannotated_model_choice<T: RequiresCozyChoiceAttr>(_: T) {}
+
+    pub trait RejectUnannotatedModelChoice {
+        fn check_not_model_choice(&self) -> MissingCozyChoiceAttr;
+    }
+
+    impl<T: ModelChoice> RejectUnannotatedModelChoice for &NotModelChoiceProbe<T> {
+        #[inline(always)]
+        fn check_not_model_choice(&self) -> MissingCozyChoiceAttr {
+            MissingCozyChoiceAttr
+        }
+    }
+
+    pub trait AllowNonModelChoice {
+        fn check_not_model_choice(&self);
+    }
+
+    impl<T> AllowNonModelChoice for NotModelChoiceProbe<T> {
+        #[inline(always)]
+        fn check_not_model_choice(&self) {}
     }
 
     /// Encode one typed input field into wire JSON (used by generated `ModelInputs::to_wire_value`).

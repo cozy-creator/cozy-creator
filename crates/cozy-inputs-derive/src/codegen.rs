@@ -274,29 +274,45 @@ pub(crate) fn expand_model_inputs(
         .map(|f| emit_runtime_field_spec(f, &crate_path))
         .collect();
 
-    // Compile-time validation of string literal defaults on `#[cozy(choice)]` fields.
+    // Compile-time validation of `#[cozy(choice)]` defaults (string literal membership and
+    // bare `#[cozy(choice, default)]` requiring `ModelChoice::DEFAULT_WIRE.is_some()`).
     let mut choice_default_asserts = Vec::new();
     for f in &direct_fields {
-        if f.args.choice.is_some()
-            && !f.classified.is_vec
-            && let Some((DefaultSpec::Expr(expr), _)) = &f.args.default
-            && let Some(lit) = extract_str_lit_expr(expr, f.classified.is_option)
-        {
+        if f.args.choice.is_some() && !f.classified.is_option && !f.classified.is_vec {
             let leaf_ty = &f.leaf_ty;
-            let lit_val = lit.value();
-            let err_msg = format!(
-                "default value {lit_val:?} on #[cozy(choice)] field `{}` is not a valid ModelChoice variant",
-                f.name
-            );
-            choice_default_asserts.push(quote! {
-                ::core::assert!(
-                    #crate_path::__private::const_choices_contain(
-                        <#leaf_ty as #crate_path::ModelChoice>::CHOICES,
-                        #lit_val,
-                    ),
-                    #err_msg,
-                );
-            });
+            match &f.args.default {
+                Some((DefaultSpec::Implicit, _)) => {
+                    let err_msg = format!(
+                        "#[cozy(choice, default)] on field `{}` requires a `#[default]` variant on the ModelChoice enum (DEFAULT_WIRE must be Some)",
+                        f.name
+                    );
+                    choice_default_asserts.push(quote! {
+                        ::core::assert!(
+                            <#leaf_ty as #crate_path::ModelChoice>::DEFAULT_WIRE.is_some(),
+                            #err_msg,
+                        );
+                    });
+                }
+                Some((DefaultSpec::Expr(expr), _)) => {
+                    if let Some(lit) = extract_str_lit_expr(expr) {
+                        let lit_val = lit.value();
+                        let err_msg = format!(
+                            "default value {lit_val:?} on #[cozy(choice)] field `{}` is not a valid ModelChoice variant",
+                            f.name
+                        );
+                        choice_default_asserts.push(quote! {
+                            ::core::assert!(
+                                #crate_path::__private::const_choices_contain(
+                                    <#leaf_ty as #crate_path::ModelChoice>::CHOICES,
+                                    #lit_val,
+                                ),
+                                #err_msg,
+                            );
+                        });
+                    }
+                }
+                None => {}
+            }
         }
     }
     let choice_assert_block = if choice_default_asserts.is_empty() {
@@ -602,6 +618,15 @@ fn validate_schema(
                     "`max_items`/`min_length`/`max_length` on a `choice` field require `Vec<T>` or `Option<Vec<T>>`",
                 ));
             }
+            if f.classified.is_option
+                && let Some((DefaultSpec::Expr(expr), default_span)) = &f.args.default
+                && !is_none_expr(expr)
+            {
+                return Err(syn::Error::new(
+                    *default_span,
+                    "`Option<...>` `choice` fields default to `None` automatically; use a non-`Option` field for a non-null default choice",
+                ));
+            }
         }
 
         // Validate max_items usage.
@@ -848,18 +873,13 @@ fn emit_field_type(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
 fn emit_default_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
     if f.args.choice.is_some() {
         let leaf_ty = &f.leaf_ty;
+        if f.classified.is_option {
+            return quote! { ::core::option::Option::Some(#crate_path::DefaultValue::Null) };
+        }
         return match &f.args.default {
-            None => {
-                if f.classified.is_option {
-                    quote! { ::core::option::Option::Some(#crate_path::DefaultValue::Null) }
-                } else {
-                    quote! { ::core::option::Option::None }
-                }
-            }
+            None => quote! { ::core::option::Option::None },
             Some((DefaultSpec::Implicit, _)) => {
-                if f.classified.is_option {
-                    quote! { ::core::option::Option::Some(#crate_path::DefaultValue::Null) }
-                } else if f.classified.is_vec {
+                if f.classified.is_vec {
                     quote! { ::core::option::Option::Some(#crate_path::DefaultValue::EmptyList) }
                 } else {
                     quote! {
@@ -874,23 +894,9 @@ fn emit_default_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStream 
             }
             Some((DefaultSpec::Expr(expr), _)) => {
                 if !f.classified.is_vec {
-                    if let Some(lit) = extract_str_lit_expr(expr, f.classified.is_option) {
+                    if let Some(lit) = extract_str_lit_expr(expr) {
                         let v = lit.value();
                         quote! { ::core::option::Option::Some(#crate_path::DefaultValue::Str(#v)) }
-                    } else if f.classified.is_option {
-                        quote! {
-                            match #expr {
-                                ::core::option::Option::Some(__v) => {
-                                    let __v: #leaf_ty = __v;
-                                    ::core::option::Option::Some(
-                                        #crate_path::DefaultValue::Str(__v.as_wire_str()),
-                                    )
-                                }
-                                ::core::option::Option::None => {
-                                    ::core::option::Option::Some(#crate_path::DefaultValue::Null)
-                                }
-                            }
-                        }
                     } else {
                         quote! {
                             {
@@ -1041,24 +1047,34 @@ fn expr_to_default_value(expr: &Expr, crate_path: &TokenStream) -> Option<TokenS
     }
 }
 
-fn extract_str_lit_expr(expr: &Expr, allow_some: bool) -> Option<&syn::LitStr> {
-    match expr {
+fn unwrap_expr_group(mut expr: &Expr) -> &Expr {
+    while let Expr::Group(g) = expr {
+        expr = &g.expr;
+    }
+    expr
+}
+
+fn extract_str_lit_expr(expr: &Expr) -> Option<&syn::LitStr> {
+    match unwrap_expr_group(expr) {
         Expr::Lit(el) => match &el.lit {
             Lit::Str(s) => Some(s),
             _ => None,
         },
-        Expr::Call(call) if allow_some => {
-            if let Expr::Path(p) = call.func.as_ref()
-                && p.path.segments.last().is_some_and(|s| s.ident == "Some")
-                && call.args.len() == 1
-            {
-                extract_str_lit_expr(&call.args[0], false)
-            } else {
-                None
-            }
-        }
         _ => None,
     }
+}
+
+fn is_none_expr(expr: &Expr) -> bool {
+    let Expr::Path(p) = unwrap_expr_group(expr) else {
+        return false;
+    };
+    p.qself.is_none()
+        && p.path.segments.last().is_some_and(|s| s.ident == "None")
+        && (p.path.segments.len() == 1
+            || p.path
+                .segments
+                .get(p.path.segments.len() - 2)
+                .is_some_and(|s| s.ident == "Option"))
 }
 
 fn emit_write_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
@@ -1355,20 +1371,15 @@ fn emit_missing_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStream 
         }
         Some((DefaultSpec::Implicit, _)) => quote! { ::core::default::Default::default() },
         Some((DefaultSpec::Expr(expr), _)) => {
-            if f.args.choice.is_some() && !f.classified.is_vec {
-                if let Some(lit) = extract_str_lit_expr(expr, f.classified.is_option) {
+            if f.args.choice.is_some() {
+                if !f.classified.is_option
+                    && !f.classified.is_vec
+                    && let Some(lit) = extract_str_lit_expr(expr)
+                {
                     let leaf_ty = &f.leaf_ty;
                     let s = lit.value();
-                    return if f.classified.is_option {
-                        quote! {
-                            ::core::option::Option::Some(
-                                <#leaf_ty as #crate_path::ModelChoice>::from_wire_str(#name, #s)?,
-                            )
-                        }
-                    } else {
-                        quote! {
-                            <#leaf_ty as #crate_path::ModelChoice>::from_wire_str(#name, #s)?
-                        }
+                    return quote! {
+                        <#leaf_ty as #crate_path::ModelChoice>::from_wire_str(#name, #s)?
                     };
                 }
                 return quote! { #expr };
@@ -1591,6 +1602,22 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
         }
     } else if f.classified.leaf == LeafType::Other && f.args.choice.is_none() {
         let ty = &f.ty;
+        let leaf_ty = &f.leaf_ty;
+        stmts.push(quote! {
+            {
+                #[allow(unused_imports)]
+                use #crate_path::__private::{
+                    AllowNonModelChoice as _,
+                    RejectUnannotatedModelChoice as _,
+                };
+                let __choice_guard = #crate_path::__private::NotModelChoiceProbe::<#leaf_ty>(
+                    ::core::marker::PhantomData,
+                );
+                #crate_path::__private::require_not_unannotated_model_choice(
+                    (&&__choice_guard).check_not_model_choice(),
+                );
+            }
+        });
         stmts.push(quote! {
             {
                 #[allow(unused_imports)]

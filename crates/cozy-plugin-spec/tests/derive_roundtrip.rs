@@ -891,14 +891,20 @@ struct ChoiceDemoInputs {
     required_mode: AudioModeChoice,
     #[cozy(choice, default)]
     default_mode: AudioModeChoice,
+    #[cozy(
+        choice,
+        default,
+        extra_json = r#"{"label":"Audio","options":{"original":{"words":"Source Audio"},"mute":{"words":"Silent"}}}"#
+    )]
+    merged_extra_mode: AudioModeChoice,
     #[cozy(choice, default = "2160p")]
     str_default_mode: AudioModeChoice,
     #[cozy(choice, default = AudioModeChoice::GenerateNew)]
     variant_default_mode: AudioModeChoice,
     #[cozy(choice)]
     opt_mode: Option<AudioModeChoice>,
-    #[cozy(choice, default = "mute")]
-    opt_default_mode: Option<AudioModeChoice>,
+    #[cozy(choice, default = None)]
+    opt_none_mode: Option<AudioModeChoice>,
     #[cozy(choice, default, max_items = 3)]
     modes: Vec<AudioModeChoice>,
     #[cozy(choice)]
@@ -937,6 +943,8 @@ fn model_choice_enum_roundtrip_rename_defaults_collections_and_wire_parity() {
         &["original", "generate_new", "2160p", "mute"]
     );
     assert_eq!(AudioModeChoice::DEFAULT_WIRE, Some("original"));
+    assert!(AudioModeChoice::IS_MODEL_CHOICE);
+    assert!(!String::IS_MODEL_CHOICE);
     assert_eq!(
         AudioModeChoice::OPTION_META,
         &[
@@ -982,7 +990,16 @@ fn model_choice_enum_roundtrip_rename_defaults_collections_and_wire_parity() {
         serde_json::from_value::<AudioModeChoice>(json!("2160p")).unwrap(),
         AudioModeChoice::Uhd4k
     );
+    assert_eq!(
+        serde_json::from_str::<AudioModeChoice>("\"generate_new\"").unwrap(),
+        AudioModeChoice::GenerateNew
+    );
+    assert_eq!(
+        serde_json::from_str::<AudioModeChoice>("\"\\u0032160p\"").unwrap(),
+        AudioModeChoice::Uhd4k
+    );
     assert!(serde_json::from_value::<AudioModeChoice>(json!("invalid")).is_err());
+    assert!(serde_json::from_value::<AudioModeChoice>(json!(42)).is_err());
     assert_eq!(
         AudioModeChoice::field_type_json(),
         json!({ "literal": ["original", "generate_new", "2160p", "mute"] })
@@ -992,7 +1009,7 @@ fn model_choice_enum_roundtrip_rename_defaults_collections_and_wire_parity() {
         AudioModeChoice::Mute
     );
 
-    // 2. Defaults & wire round-trip on ModelInputs with T, Option<T>, Vec<T>, Option<Vec<T>>.
+    // 2. Defaults & exact lossless wire round-trip on ModelInputs with T, Option<T>, Vec<T>, Option<Vec<T>>.
     let parsed_defaults = ChoiceDemoInputs::from_wire_value(json!({
         "required_mode": "generate_new"
     }))
@@ -1002,40 +1019,47 @@ fn model_choice_enum_roundtrip_rename_defaults_collections_and_wire_parity() {
         .expect("to_wire_value succeeds");
     assert_eq!(wire_back["required_mode"], json!("generate_new"));
     assert_eq!(wire_back["default_mode"], json!("original"));
+    assert_eq!(wire_back["merged_extra_mode"], json!("original"));
     assert_eq!(wire_back["str_default_mode"], json!("2160p"));
     assert_eq!(wire_back["variant_default_mode"], json!("generate_new"));
     assert!(wire_back.get("opt_mode").is_none());
-    assert_eq!(wire_back["opt_default_mode"], json!("mute"));
+    assert!(wire_back.get("opt_none_mode").is_none());
     assert_eq!(wire_back["modes"], json!([]));
     assert!(wire_back.get("opt_modes").is_none());
     assert_eq!(wire_back["quality"], json!("standard"));
 
+    let defaults_roundtrip = ChoiceDemoInputs::from_wire_value(wire_back)
+        .expect("defaults wire round-trip succeeds");
+    assert_eq!(defaults_roundtrip, parsed_defaults);
+
     let ChoiceDemoInputsFields {
         required_mode,
         default_mode,
+        merged_extra_mode,
         str_default_mode,
         variant_default_mode,
         opt_mode,
-        opt_default_mode,
+        opt_none_mode,
         modes,
         opt_modes,
         quality,
     } = parsed_defaults.into_fields();
     assert_eq!(required_mode, AudioModeChoice::GenerateNew);
     assert_eq!(default_mode, AudioModeChoice::Original);
+    assert_eq!(merged_extra_mode, AudioModeChoice::Original);
     assert_eq!(str_default_mode, AudioModeChoice::Uhd4k);
     assert_eq!(variant_default_mode, AudioModeChoice::GenerateNew);
     assert_eq!(opt_mode, None);
-    assert_eq!(opt_default_mode, Some(AudioModeChoice::Mute));
+    assert_eq!(opt_none_mode, None);
     assert!(modes.is_empty());
     assert_eq!(opt_modes, None);
     assert_eq!(quality, PlainQualityChoice::Standard);
 
-    // Explicit Option<T>, Vec<T>, and Option<Vec<T>> values round-trip cleanly.
+    // Explicit Option<T>, Vec<T>, and Option<Vec<T>> values round-trip identically.
     let parsed_full = ChoiceDemoInputs::from_wire_value(json!({
         "required_mode": "2160p",
         "opt_mode": "mute",
-        "opt_default_mode": null,
+        "opt_none_mode": null,
         "modes": ["original", "2160p"],
         "opt_modes": ["generate_new", "mute"],
         "quality": "full"
@@ -1043,7 +1067,7 @@ fn model_choice_enum_roundtrip_rename_defaults_collections_and_wire_parity() {
     .expect("full choice payload parses");
     assert_eq!(parsed_full.required_mode, AudioModeChoice::Uhd4k);
     assert_eq!(parsed_full.opt_mode, Some(AudioModeChoice::Mute));
-    assert_eq!(parsed_full.opt_default_mode, None);
+    assert_eq!(parsed_full.opt_none_mode, None);
     assert_eq!(
         parsed_full.modes,
         vec![AudioModeChoice::Original, AudioModeChoice::Uhd4k]
@@ -1055,9 +1079,7 @@ fn model_choice_enum_roundtrip_rename_defaults_collections_and_wire_parity() {
     assert_eq!(parsed_full.quality, PlainQualityChoice::Full);
     let roundtrip = ChoiceDemoInputs::from_wire_value(parsed_full.to_wire_value().unwrap())
         .expect("wire round-trip succeeds");
-    assert_eq!(roundtrip.required_mode, parsed_full.required_mode);
-    assert_eq!(roundtrip.modes, parsed_full.modes);
-    assert_eq!(roundtrip.opt_modes, parsed_full.opt_modes);
+    assert_eq!(roundtrip, parsed_full);
 
     // 3. Invalid choice rejection (scalar, Option<T>, Vec<T>), wrong JSON type, and max_items.
     assert_eq!(
@@ -1186,6 +1208,34 @@ fn model_choice_enum_roundtrip_rename_defaults_collections_and_wire_parity() {
             },
             "2160p": {
                 "words": "4K Audio Preset"
+            }
+        })
+    );
+
+    // Verify deep-merge between `ModelChoice::OPTION_META` and field `extra_json`:
+    // disjoint key (`label`) preserved, conflicting subkey (`original.words`) overridden,
+    // non-conflicting subkey (`original.description`) and sibling variants preserved, and
+    // new variant (`mute`) merged cleanly.
+    let merged_mode_json = demo_fields
+        .iter()
+        .find(|f| f["name"] == "merged_extra_mode")
+        .unwrap();
+    assert_eq!(merged_mode_json["extra"]["label"], json!("Audio"));
+    assert_eq!(
+        merged_mode_json["extra"]["options"],
+        json!({
+            "original": {
+                "words": "Source Audio",
+                "description": "Preserve source audio track"
+            },
+            "generate_new": {
+                "words": "Generate Audio"
+            },
+            "2160p": {
+                "words": "4K Audio Preset"
+            },
+            "mute": {
+                "words": "Silent"
             }
         })
     );

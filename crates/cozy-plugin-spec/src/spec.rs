@@ -1848,7 +1848,28 @@ impl ModelSpec {
             let parsed: Value = serde_json::from_str(raw_extra).expect("valid static extra_json");
             if let Value::Object(map) = parsed {
                 for (k, v) in map {
-                    extra.insert(k, v);
+                    if k == "options"
+                        && let Some(Value::Object(existing_opts)) = extra.get_mut("options")
+                        && let Value::Object(override_opts) = v
+                    {
+                        for (opt_key, opt_val) in override_opts {
+                            match (existing_opts.get_mut(&opt_key), opt_val) {
+                                (
+                                    Some(Value::Object(existing_entry)),
+                                    Value::Object(override_entry),
+                                ) => {
+                                    for (sub_k, sub_v) in override_entry {
+                                        existing_entry.insert(sub_k, sub_v);
+                                    }
+                                }
+                                (_, other) => {
+                                    existing_opts.insert(opt_key, other);
+                                }
+                            }
+                        }
+                    } else {
+                        extra.insert(k, v);
+                    }
                 }
             }
         }

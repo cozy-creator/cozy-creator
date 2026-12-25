@@ -210,11 +210,20 @@ pub(crate) fn expand_model_choice(
             ));
         }
 
-        if variant.attrs.iter().any(|a| a.path().is_ident("default")) {
+        for attr in &variant.attrs {
+            if !attr.path().is_ident("default") {
+                continue;
+            }
+            if !matches!(attr.meta, syn::Meta::Path(_)) {
+                return Err(syn::Error::new(
+                    attr.span(),
+                    "`#[default]` in #[derive(ModelChoice)] takes no arguments",
+                ));
+            }
             if default_wire.is_some() {
                 return Err(syn::Error::new(
-                    variant.ident.span(),
-                    "multiple `#[default]` variants in #[derive(ModelChoice)]",
+                    attr.span(),
+                    "duplicate `#[default]` attribute in #[derive(ModelChoice)]",
                 ));
             }
             default_wire = Some(wire.clone());
@@ -244,7 +253,9 @@ pub(crate) fn expand_model_choice(
 
     let ident = &input.ident;
     let vis = &input.vis;
-    let enum_wire_label = to_snake_case(&ident.to_string());
+    let raw_enum_ident = ident.to_string();
+    let enum_wire_label =
+        to_snake_case(raw_enum_ident.strip_prefix("r#").unwrap_or(&raw_enum_ident));
     let default_wire_tok = match default_wire {
         Some(s) => quote! { ::core::option::Option::Some(#s) },
         None => quote! { ::core::option::Option::None },
@@ -307,6 +318,8 @@ pub(crate) fn expand_model_choice(
         }
 
         impl #crate_path::InputFieldSchema for #ident {
+            const IS_MODEL_CHOICE: bool = true;
+
             fn field_type_json() -> #crate_path::__private::serde_json::Value {
                 #crate_path::__private::serde_json::json!({
                     "literal": <Self as #crate_path::ModelChoice>::CHOICES,
@@ -338,11 +351,28 @@ pub(crate) fn expand_model_choice(
             where
                 __D: #crate_path::__private::serde::Deserializer<'de>,
             {
-                let raw = <::std::string::String as #crate_path::__private::serde::Deserialize>::deserialize(
-                    deserializer,
-                )?;
-                <Self as #crate_path::ModelChoice>::from_wire_str(#enum_wire_label, &raw)
-                    .map_err(#crate_path::__private::serde::de::Error::custom)
+                struct __ChoiceVisitor;
+
+                impl<'__de> #crate_path::__private::serde::de::Visitor<'__de> for __ChoiceVisitor {
+                    type Value = #ident;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut ::core::fmt::Formatter<'_>,
+                    ) -> ::core::fmt::Result {
+                        ::core::fmt::Formatter::write_str(formatter, "a valid choice string")
+                    }
+
+                    fn visit_str<__E>(self, value: &str) -> ::core::result::Result<Self::Value, __E>
+                    where
+                        __E: #crate_path::__private::serde::de::Error,
+                    {
+                        <#ident as #crate_path::ModelChoice>::from_wire_str(#enum_wire_label, value)
+                            .map_err(__E::custom)
+                    }
+                }
+
+                deserializer.deserialize_str(__ChoiceVisitor)
             }
         }
 
