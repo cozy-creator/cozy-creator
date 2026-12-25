@@ -631,33 +631,36 @@ digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     }
 
     #[test]
-    fn field_builder_emits_canonical_wire_types_with_zero_unknown_and_schema_hash_parity() {
-        use crate::guest::{FieldBuilder, FunctionBuilder, PackageDescriptor};
+    fn a_described_function_keeps_its_fields_types_and_gets_the_interfaces_schema_hash() {
         use api::interface::{Interface, Type, Wire};
 
-        let desc = PackageDescriptor::new("acme/canonical-fields", "0.1.0")
-            .summary("Canonical wire field regression test")
-            .function(
-                FunctionBuilder::new("process")
-                    .label("Process")
-                    .summary("Exercise all FieldBuilder primitives")
-                    .accelerator(false)
-                    .field(
-                        FieldBuilder::string("title")
-                            .required()
-                            .description("Title text"),
-                    )
-                    .field(FieldBuilder::integer("steps").default(json!(20)))
-                    .field(FieldBuilder::number("strength").default(json!(0.75)))
-                    .field(FieldBuilder::boolean("flip").default(json!(false)))
-                    .field(FieldBuilder::null("marker"))
-                    .field(FieldBuilder::asset("source", "image").required())
-                    .field(FieldBuilder::prompt("prompt", json!(["image"])).required())
-                    .result_asset("image", "image")
-                    .result_field(FieldBuilder::string("caption").required()),
-            );
-
-        let described_json = desc.to_json_string();
+        let function = json!({
+            "name": "process",
+            "tool": { "label": "Process" },
+            "description": "Exercise every kind of field",
+            "accelerator": false,
+            "request": { "fields": [
+                { "name": "title", "type": "str", "wire": "required", "extra": { "doc": "Title text" } },
+                { "name": "steps", "type": "int", "wire": "optional", "default": 20 },
+                { "name": "strength", "type": "float", "wire": "optional", "default": 0.75 },
+                { "name": "flip", "type": "bool", "wire": "optional", "default": false },
+                { "name": "marker", "type": "null", "wire": "optional" },
+                { "name": "source", "type": { "asset": "image" }, "wire": "required" },
+                { "name": "prompt", "type": { "prompt": ["image"] }, "wire": "required" },
+            ] },
+            "result": { "fields": [
+                { "name": "image", "type": { "asset": "image" } },
+                { "name": "caption", "type": "str", "wire": "required" },
+            ] },
+        });
+        let described_json = json!({
+            "format": "cozy.package/1",
+            "package": "acme/canonical-fields",
+            "release": "0.1.0",
+            "summary": "Canonical wire field regression test",
+            "functions": [function.clone()],
+        })
+        .to_string();
         let wasm = b"\0asm\x01\x00\x00\x00payload".to_vec();
         let toml = r#"
 [package]
@@ -673,7 +676,7 @@ summary = "Canonical wire field regression test"
             module_wasm: Some(wasm),
             kernel_bytes: BTreeMap::new(),
         })
-        .expect("PackageDescriptor built with FieldBuilder must pass full publish validation");
+        .expect("the described package must pass full publish validation");
 
         let manifest_val: Value = serde_json::from_str(&built.manifest_json).unwrap();
         let iface = Interface::parse(&manifest_val).expect("Interface::parse");
@@ -681,7 +684,7 @@ summary = "Canonical wire field regression test"
         assert_eq!(iface.callables.len(), 1);
         let callable = &iface.callables[0];
         assert_eq!(callable.name, "process");
-        assert_eq!(callable.description, "Exercise all FieldBuilder primitives");
+        assert_eq!(callable.description, "Exercise every kind of field");
 
         let fields = &callable.request.fields;
         assert_eq!(fields.len(), 7);
@@ -714,7 +717,7 @@ summary = "Canonical wire field regression test"
             .expect("compiled manifest must stamp schema_hash");
         let raw_hash = api::interface::function_schema_hash(
             "acme/canonical-fields",
-            &desc.functions[0],
+            &function,
         )
         .expect("canonical schema_hash from describe()");
         assert_eq!(stamped, raw_hash);

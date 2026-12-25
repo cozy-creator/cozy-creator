@@ -1,5 +1,3 @@
-#![cfg(feature = "author")]
-
 use api::interface::{Interface, RECIPES};
 use cozy_package::author::{BuildError, BuildInput, BuildOutput, compile_cozy_toml};
 use serde_json::{Value, json};

@@ -8,16 +8,12 @@ repository.workspace = true
 homepage.workspace = true
 publish = false
 
-[features]
-default = ["author"]
-author = ["dep:api", "dep:needs", "dep:toml", "dep:sha2", "dep:hex", "dep:semver"]
-
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-api = { workspace = true, optional = true }
-needs = { workspace = true, optional = true }
-toml = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
-hex = { workspace = true, optional = true }
-semver = { workspace = true, optional = true }
+api.workspace = true
+needs.workspace = true
+toml.workspace = true
+sha2.workspace = true
+hex.workspace = true
+semver.workspace = true
