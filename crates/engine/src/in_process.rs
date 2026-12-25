@@ -3171,6 +3171,8 @@ mod tests {
         let next = InProcessMachine::boot_local(options()).await.expect("the next start");
         let machine = next.machine();
         let in_project = machine.with_private(project, token);
+        // Dispatch may take the kept runs up before the start does, which then doesn't wait for it.
+        comes(machine.clone(), "signed-in", "needs_access").await;
         // Its project is asked for several times at once, and each run is still taken up once; the canceled one isn't.
         let listed = futures_util::future::join_all([&machine, &in_project, &in_project, &in_project].map(|of| of.runs(0, 10))).await;
         let runs: Vec<_> = listed.into_iter().flat_map(|list| list.unwrap().runs).collect();
