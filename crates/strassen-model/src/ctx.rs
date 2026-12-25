@@ -41,6 +41,10 @@ pub trait RunProgressSink: Send {
         self.on_stage(stage);
     }
     fn on_progress(&mut self, step: usize, total: usize, sigma: Option<f64>);
+    /// A step of a loop that can pause after it (`RequestHost::on_step`).
+    fn on_step(&mut self, step: usize, total: usize) {
+        self.on_progress(step, total, None);
+    }
     fn on_preview(&mut self, _frame: PreviewFrame) {}
     /// Stream incremental visible text output for a text/VLM generation field (`cr-401`).
     fn on_text_delta(&mut self, _output: &str, _index: u32, _delta: &str) {}

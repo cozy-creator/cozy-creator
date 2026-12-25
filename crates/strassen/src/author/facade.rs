@@ -1709,6 +1709,11 @@ pub trait RequestHost {
 
     fn on_progress(&mut self, _step: usize, _total: usize, _message: &str) {}
 
+    /// A step of a loop that can pause after it: the only steps a machine's scheduler counts, so the loop says it, not its author.
+    fn on_step(&mut self, step: usize, total: usize, message: &str) {
+        self.on_progress(step, total, message);
+    }
+
     fn maybe_yield_step(&mut self, _step_idx: usize, _total_steps: usize) -> AuthorResult<bool> {
         Ok(false)
     }
@@ -5189,11 +5194,12 @@ impl<'r> Request<'r> {
                     let global_step = base.global_step_index(step_pos);
                     let global_total = base.global_total_steps();
                     if let Some(stage) = base.progress_stage() {
-                        self.host.borrow_mut().on_progress(
-                            global_step.saturating_add(1),
-                            global_total,
-                            stage,
-                        );
+                        let (mut host, done) = (self.host.borrow_mut(), global_step.saturating_add(1));
+                        if resumable {
+                            host.on_step(done, global_total, stage);
+                        } else {
+                            host.on_progress(done, global_total, stage);
+                        }
                     }
                     if resumable
                         && self.check_yield_at_step(global_step, global_total)?
@@ -5960,6 +5966,7 @@ pub struct SessionRequestHost<'a> {
     cancel_reusable_snapshot_after_readback: Option<usize>,
     stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
+    step_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
@@ -6039,6 +6046,7 @@ impl<'a> SessionRequestHost<'a> {
             cancel_reusable_snapshot_after_readback: None,
             stage_cb: None,
             progress_cb: None,
+            step_cb: None,
             preview_sink: None,
             text_delta_cb: None,
             logit_filter: None,
@@ -6370,6 +6378,15 @@ impl<'a> SessionRequestHost<'a> {
         F: FnMut(usize, usize, &str) + 'a,
     {
         self.progress_cb = Some(Box::new(f));
+        self
+    }
+
+    /// Hears a pausable loop's steps in place of the progress callback.
+    pub fn with_step_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(usize, usize, &str) + 'a,
+    {
+        self.step_cb = Some(Box::new(f));
         self
     }
 
@@ -7951,6 +7968,12 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn on_progress(&mut self, step: usize, total: usize, message: &str) {
         if let Some(cb) = self.progress_cb.as_mut() {
+            cb(step, total, message);
+        }
+    }
+
+    fn on_step(&mut self, step: usize, total: usize, message: &str) {
+        if let Some(cb) = self.step_cb.as_mut().or(self.progress_cb.as_mut()) {
             cb(step, total, message);
         }
     }

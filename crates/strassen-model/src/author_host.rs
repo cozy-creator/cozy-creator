@@ -1863,6 +1863,28 @@ impl HostAuthorSession {
                 Mutex::new((sink, 0usize, 0usize, String::new()));
             let sink_ref = &sink_mutex;
 
+            let progress = |pausable: bool| {
+                move |step: usize, total: usize, msg: &str| {
+                    vram_monitor.sample_now();
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        if !msg.is_empty() && guard.3 != msg {
+                            guard.0.on_stage(msg);
+                            guard.3.clear();
+                            guard.3.push_str(msg);
+                        }
+                        if total > 0 || step > 0 {
+                            guard.1 = step;
+                            guard.2 = total;
+                            if pausable {
+                                guard.0.on_step(step, total);
+                            } else {
+                                guard.0.on_progress(step, total, None);
+                            }
+                        }
+                    }
+                }
+            };
+
             let mut host = self
                 .core
                 .build_base_request_host(&mut sess_guard)
@@ -1909,21 +1931,8 @@ impl HostAuthorSession {
                         guard.3.push_str(stage);
                     }
                 })
-                .with_progress_cb(move |step, total, msg| {
-                    vram_monitor.sample_now();
-                    if let Ok(mut guard) = sink_ref.lock() {
-                        if !msg.is_empty() && guard.3 != msg {
-                            guard.0.on_stage(msg);
-                            guard.3.clear();
-                            guard.3.push_str(msg);
-                        }
-                        if total > 0 || step > 0 {
-                            guard.1 = step;
-                            guard.2 = total;
-                            guard.0.on_progress(step, total, None);
-                        }
-                    }
-                });
+                .with_progress_cb(progress(false))
+                .with_step_cb(progress(true));
             if let Some(dir) = work_dir {
                 host = host
                     .with_host_resource_any(
