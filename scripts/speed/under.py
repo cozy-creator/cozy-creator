@@ -2,7 +2,7 @@
 import base64, io, os, subprocess, sys
 from pathlib import Path
 from PIL import Image
-W = Path(os.environ["W"]); keep = W/"out"/f"under-{os.environ.get('PAGE', 'x')}"; probe = W/f"under-{os.environ.get('PAGE', 'x')}"
+W = Path(os.environ["W"]); name = "under-" + os.environ.get("PAGE", "x") + os.environ.get("AGAIN", ""); keep = W/"out"/name; probe = W/name
 for x in (keep, probe): x.mkdir(parents=True, exist_ok=True)
 subprocess.run([sys.executable, "-m", "pip", "-q", "install", "wasmtime"], check=True)
 code = subprocess.run([sys.executable, str(Path(__file__).parent/"under/takes.py")], env={**os.environ, "PROBE_DIR": str(probe), "COZY_MINE": str(W/"cozy"), "KEEP": str(keep)}).returncode
