@@ -14,11 +14,11 @@ for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTM
 Object.defineProperty(globalThis, "localStorage", { value: storage(), configurable: true })
 Object.defineProperty(globalThis, "sessionStorage", { value: storage(), configurable: true })
 
-let vite, CanvasStore, ApiError, edits, merge, nextProjectOrder
+let vite, CanvasStore, ApiError, carried, edits, merge, nextProjectOrder
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
-  ;({ edits, merge } = await vite.ssrLoadModule("/src/canvas/words.ts"))
+  ;({ carried, edits, merge } = await vite.ssrLoadModule("/src/canvas/words.ts"))
   ;({ nextProjectOrder } = await vite.ssrLoadModule("/src/api/projectOrder.ts"))
   ;({ ApiError } = await vite.ssrLoadModule("/src/api/client.ts"))
 })
@@ -123,6 +123,16 @@ it("has the edits of a change, and two changes together, as Calcifer has them", 
   const cases = JSON.parse(readFileSync(new URL("../../../crates/calcifer/src/project/edits.json", import.meta.url), "utf8"))
   for (const { from, to, edits: right } of cases.edits) assert.deepEqual(edits(from, to), right, `${from} -> ${to}`)
   for (const { from, one, other, merged } of cases.merged) assert.deepEqual([merge(from, one, other), merge(from, other, one)], [merged, merged])
+})
+
+it("keeps the caret where it was in the words when both ends change", () => {
+  const at = (from, to) => { const [was, right] = [from, to].map((text) => text.indexOf("|")); assert.equal(carried(from.replace("|", ""), to.replace("|", ""), was), right, `${from} -> ${to}`) }
+  at("a re|fox on a pier", "at dusk, a re|fox on a pier, in rain")
+  at("a fox on a pier|", "at dusk, a fox on a pier|, in rain")
+  at("🦊 a |fox", "🌙🌙 a |fox, in rain")
+  at("a red| fox", "a blue| fox")
+  at("a fo|x on a pier", "a fo|g on a pier")
+  at("a red fox| on a pier", "a red |on a pier")
 })
 
 for (const first of ["the news", "the save"]) {

@@ -93,8 +93,9 @@ impl Saves {
 /// same on all, each word is there once unless it was taken out, a word of its own, and in the order of each save.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_word_is_there_once_and_in_its_place() {
-    // In 5, 28 and 45 words ran together before a merge parted them.
-    const SEEDS: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 28, 45];
+    // In 5, 28 and 45 words ran together before a merge parted them. In the last four, words taken out came back or changed places while it put
+    // the words beside a space in anew.
+    const SEEDS: [u64; 10] = [1, 2, 3, 5, 28, 45, 324, 354, 455, 635];
     let mut wrong = vec![];
     for seed in SEEDS {
         let mut dice = Dice(seed.wrapping_mul(0xD134_2543_DE82_EF95) | 1);

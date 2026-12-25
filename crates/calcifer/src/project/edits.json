@@ -24,6 +24,10 @@
     {"from":"a red fox","one":"a red fox, in rain","other":"at dusk, a red fox","merged":"at dusk, a red fox, in rain"},
     {"from":"a fox on a pier at night","one":"a fox runs on the pier at night","other":"at dusk, a fox on a pier","merged":"at dusk, a fox runs on the pier"},
     {"from":"fox on a pier","one":"cat in a boat","other":"fox on a pier at night","merged":"cat in a boat at night"},
-    {"from":"一只狐狸","one":"黄昏，一只狐狸","other":"一只红狐狸在码头","merged":"黄昏，一只红狐狸在码头"}
+    {"from":"一只狐狸","one":"黄昏，一只狐狸","other":"一只红狐狸在码头","merged":"黄昏，一只红狐狸在码头"},
+    {"from":"a fox on a pier","one":"a fox on a long pier","other":"a fox on a","merged":"a fox on a long "},
+    {"from":"a fox on a pier","one":"a fox by a pier","other":"a fox","merged":"a fox by"},
+    {"from":"a fox, red","one":"a cat, red","other":"a red","merged":"a cat red"},
+    {"from":"一, 二","one":"一三, 二","other":"一二","merged":"一三二"}
   ]
 }

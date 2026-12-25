@@ -1547,7 +1547,6 @@ pub(super) fn apply_synced_merge(
     let before = doc.names();
     let crdt_changed = doc.merge_incremental(automerge_chunks)?;
     let sides = doc.doc.get_heads();
-    let words_parted = doc.part_words(&sides)?;
     let mut after_lock = before_lock.clone();
     let mut lock_changed = false;
     for (sha256, file) in remote_files {
@@ -1590,7 +1589,7 @@ pub(super) fn apply_synced_merge(
         false
     };
     let parted = doc.settle_names(&sides)?;
-    let settled = words_parted || parted.is_some();
+    let settled = doc.part_words(&sides)? || parted.is_some();
     let after = doc.names();
     let held: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
     // A box whose name another has now: what mentions it is worth a look.

@@ -6,6 +6,9 @@ const ANOTHER = 2000
 /** Where each word of a text is. In a script written without spaces each letter is one. */
 const WORDS = /(?:(?![\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u2e80-\ua4cf\uf900-\ufaff\u{20000}-\u{10ffff}])[\p{Alphabetic}\p{N}])+|[\p{Alphabetic}\p{N}]/gu
 
+/** What takes no space before or after it: a space, and a letter that is a word by itself. */
+const APART = /[\p{White_Space}\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u2e80-\ua4cf\uf900-\ufaff\u{20000}-\u{10ffff}]/u
+
 /** The words `was` and `is` have in common, by their places in each: as many as there are (Myers), or none if one isn't a change of the other. */
 function shared(was: string[], is: string[]): [number, number][] {
   // How far into `was` so many changes get, by how many of them take a word out; the others put one in.
@@ -80,17 +83,42 @@ function differing(from: string, to: string): Splice {
   return small.delete && small.insert && (from.match(WORDS)?.length ?? 0) > 1 ? trimmed((letter) => !letter.match(WORDS)) : small
 }
 
-/** `ours` and `theirs`, each made from `base`, as one: what either took out is gone and what each put in is there, as Automerge merges text. */
+/** Where `at`, in `from`, falls in `to`: moved by what changed before it, and to the end of a change it was in, unless that starts as the
+ *  words before it did. */
+export function carried(from: string, to: string, at: number): number {
+  const before = Array.from(from.slice(0, at))
+  let place = before.length
+  for (const { at, delete: cut, insert } of edits(from, to)) {
+    const put = Array.from(insert).length
+    if (before.length >= at + cut && before.length > at) place += put - cut
+    else if (before.length > at && !insert.startsWith(before.slice(at).join(""))) place += at + put - before.length
+  }
+  return Array.from(to).slice(0, place).join("").length
+}
+
+/** `ours` and `theirs`, each made from `base`, as one: what either took out is gone and what each put in is there, as Automerge merges text.
+ *  A word that ended where the next one began, on each side that has them, gets a space, as Calcifer puts it (crdt.rs `joined`). */
 export function merge(base: string, ours: string, theirs: string): string {
   if (ours === base) return theirs
   if (theirs === base || theirs === ours) return ours
-  const points = Array.from(base)
-  const before = Array.from({ length: points.length + 1 }, () => "")
-  for (const { at, delete: cut, insert } of [...edits(base, theirs), ...edits(base, ours)]) {
-    points.fill("", at, at + cut)
-    before[at] = insert + before[at]
-  }
-  return before.map((put, at) => put + (points[at] ?? "")).join("")
+  const sides = [ours, theirs].map((text) => ({ text: Array.from(text), next: 0, edits: edits(base, text).reverse() }))
+  // Each letter that's there, with its place on each side that has it.
+  const found: { letter: string; on: (number | undefined)[] }[] = []
+  Array.from(`${base}\n`).forEach((letter, at, { length }) => {
+    sides.forEach((side, which) => {
+      const put = Array.from(side.edits.find((edit) => edit.at === at)?.insert ?? "")
+      found.push(...put.map((letter) => ({ letter, on: sides.map((_, one) => (one === which ? side.next++ : undefined)) })))
+    })
+    if (at === length - 1) return
+    const on = sides.map((side) => (side.edits.some((edit) => edit.at <= at && at < edit.at + edit.delete) ? undefined : side.next++))
+    if (!on.includes(undefined)) found.push({ letter, on })
+  })
+  const ends = (side: number, at: number | undefined, step: number) => at === undefined || !sides[side].text[at + step]?.match(WORDS)
+  return found.map(({ letter, on }, at) => {
+    const last = found[at - 1]
+    const joined = last && !APART.test(last.letter) && !APART.test(letter) && sides.every((_, side) => ends(side, last.on[side], 1) && ends(side, on[side], -1))
+    return joined ? ` ${letter}` : letter
+  }).join("")
 }
 
 const isMap = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)

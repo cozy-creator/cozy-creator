@@ -51,15 +51,15 @@ async fn words_that_both_replaced_come_back_from_each() {
     }
     let words = || names::opened(&a.1).written.boxes[0].get("description").cloned().unwrap();
     let merged = words();
-    assert!([json!("AB"), json!("BA")].contains(&merged), "{merged}");
+    assert!([json!("A B"), json!("B A")].contains(&merged), "{merged}");
     let mut steps = vec![];
     for way in ["undo", "undo", "redo", "redo"] {
         assert_eq!(ask("POST", &a, &format!("history/{way}"), json!({})).await.0, 200);
         steps.push(words());
     }
     let [one, none, again, all] = &steps[..] else { unreachable!() };
-    assert!(["Ax", "xA", "Bx", "xB"].iter().any(|words| one == words), "{one}");
-    assert_eq!((none, again, all), (&json!("xx"), one, &merged));
+    assert!(["A x", "x A", "B x", "x B"].iter().any(|words| one == words), "{one}");
+    assert_eq!((none, again, all), (&json!("x x"), one, &merged));
 }
 
 /// B writes before and after the words that A changes. A's Undo gives A's old words back in their place, between B's.

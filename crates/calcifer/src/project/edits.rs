@@ -117,7 +117,7 @@ mod tests {
     use automerge::{AutoCommit, ObjType, ROOT, ReadDoc as _, transaction::Transactable as _};
     use serde_json::{Value, json};
 
-    /// What `edits.json` says: the edits of a change, and what two changes of one text make together, as Automerge merges them.
+    /// What `edits.json` says: the edits of a change, and what two changes of one text make together.
     #[test]
     fn edits_as_the_page_has_them() {
         let cases: Value = serde_json::from_str(include_str!("edits.json")).unwrap();
@@ -132,7 +132,7 @@ mod tests {
             let held = base.put_object(ROOT, "text", ObjType::Text).unwrap();
             let from = text(&case["from"]);
             base.splice_text(&held, 0, 0, &from).unwrap();
-            let [mut one, mut other] = ["one", "other"].map(|side| {
+            let [one, other] = ["one", "other"].map(|side| {
                 let (mut doc, to) = (base.fork(), text(&case[side]));
                 for edit in super::edits(&from, &to) {
                     doc.splice_text(&held, edit.at as usize, edit.delete as isize, &edit.insert).unwrap();
@@ -140,8 +140,7 @@ mod tests {
                 assert_eq!(doc.text(&held).unwrap(), to);
                 doc
             });
-            one.merge(&mut other).unwrap();
-            assert_eq!(one.text(&held).unwrap(), text(&case["merged"]));
+            assert_eq!(super::super::crdt::together(one, other, &held).unwrap(), text(&case["merged"]));
         }
     }
 }

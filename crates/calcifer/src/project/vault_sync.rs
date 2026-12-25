@@ -1663,8 +1663,6 @@ pub(crate) async fn materialize_cloned_view(
         }
         let mut doc = crdt::Document::from_automerge(am, &db_path)?;
         let (heads, sides) = (doc.heads(), doc.doc.get_heads());
-        // Copies nobody has merged yet are parted here as a sync parts them.
-        doc.part_words(&sides)?;
         let mut lock = folder::Lock {
             files: lock_files,
             ..Default::default()
@@ -1676,7 +1674,9 @@ pub(crate) async fn materialize_cloned_view(
         if doc.has_assets_namespace() {
             doc.coalesce_asset_conflicts()?;
         }
+        // Copies nobody has merged yet are parted here as a sync parts them.
         doc.settle_names(&sides)?;
+        doc.part_words(&sides)?;
         if doc.has_assets_namespace() {
             lock.assets = doc.project_assets(&BTreeMap::new())?;
         }

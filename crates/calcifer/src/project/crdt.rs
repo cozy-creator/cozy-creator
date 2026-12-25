@@ -314,11 +314,15 @@ impl Document {
                 self.doc.load_incremental(chunk).map_err(invalid)?;
             }
         }
-        let after_heads = self.doc.get_heads();
-        let after: BTreeSet<ChangeHash> = after_heads.iter().copied().collect();
+        let after: BTreeSet<ChangeHash> = self.doc.get_heads().into_iter().collect();
         if after == before {
             return Ok(false);
         }
+        self.read_again()?;
+        Ok(true)
+    }
+
+    fn read_again(&mut self) -> Result<(), Error> {
         let mut found = Vec::new();
         let projection = project(&self.doc, &mut found)?;
         if root_value(&projection, "schema").and_then(Value::as_u64) != Some(FORMAT as u64) {
@@ -326,10 +330,10 @@ impl Document {
                 "unsupported logical project schema; update cozy before opening this project",
             ));
         }
-        self.heads = Arc::new(after_heads);
+        self.heads = Arc::new(self.doc.get_heads());
         self.projection = Arc::new(projection);
         self.beside = Arc::new(OnceLock::from(found));
-        Ok(true)
+        Ok(())
     }
 
     /// Each box's name, by its id.
@@ -369,24 +373,32 @@ impl Document {
         Ok(Some(parted))
     }
 
-    /// Parts the words that ran together in a merge of `sides` (`parted`), so every computer that merges them writes the same. Whether any did.
+    /// Puts a space between words that ran together in a merge of `sides` (`joined`), and only that: a letter put in anew would lose its place
+    /// to what others write beside it. After `settle_names`, which knows two names of one box that ran together. Whether there were any.
     pub(super) fn part_words(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
-        let sides: Vec<_> = sides.iter().map(|side| vec![*side]).collect();
         let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)?.filter(|_| sides.len() > 1) else { return Ok(false) };
-        let mut next = (*self.projection).clone();
-        for (id, held) in records_mut(&mut next, "boxes") {
-            let mut row = (**held).clone();
-            if let Some((_, object)) = self.doc.get(&boxes, id.as_str()).map_err(invalid)? {
-                part_texts(&self.doc, &object, &mut row, &sides)?;
-            }
-            if row != **held {
-                *held = Arc::new(row);
+        let sides: Vec<_> = sides.iter().map(|side| vec![*side]).collect();
+        let mut texts = Vec::new();
+        texts_under(&self.doc, &boxes, &mut texts);
+        let mut found = Vec::new();
+        for text in texts {
+            let places = joined(&self.doc, &text, &sides)?;
+            if !places.is_empty() {
+                found.push((text, places));
             }
         }
-        if next == *self.projection {
+        if found.is_empty() {
             return Ok(false);
         }
-        self.write_alike(next)?;
+        self.alike(&format!("{found:?}"), |held| {
+            for (text, places) in &found {
+                for at in places.iter().rev() {
+                    held.doc.splice_text(text, *at, 0, " ").map_err(invalid)?;
+                }
+            }
+            held.doc.commit();
+            held.read_again()
+        })?;
         Ok(true)
     }
 
@@ -406,21 +418,28 @@ impl Document {
         Ok(false)
     }
 
-    /// `next`, which follows from the document alone. Computers that merge the same changes at once each write it, as one and the same change, which
-    /// the document holds once: as two, each would put its `_2` into the same words. So its writer is named by the build, where it starts from
-    /// and what it leaves.
+    /// `next`, which follows from the document alone (`alike`).
     fn write_alike(&mut self, next: Projection) -> Result<(), Error> {
+        let mut leaves = String::new();
+        for key in next.keys() {
+            root_value(&next, key).into_iter().for_each(|value| leaves.push_str(&value.to_string()));
+            record_entries(&next, key).for_each(|(id, row)| leaves.push_str(&format!("{id}{row}")));
+        }
+        self.alike(&leaves, |held| held.update_projection(next))
+    }
+
+    /// Writes what follows from the document alone. Computers that merge the same changes at once each write it, as one and the same change, which
+    /// the document holds once: as two, each would put its `_2` into the same words. So its writer is named by the build, where it starts from
+    /// and what it `leaves`.
+    fn alike(&mut self, leaves: &str, write: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
         let mut writer = Sha256::new_with_prefix(api::COMMIT);
         let mut heads = self.doc.get_heads();
         heads.sort_unstable();
         heads.iter().for_each(|head| writer.update(head));
-        for key in next.keys() {
-            root_value(&next, key).into_iter().for_each(|value| writer.update(value.to_string()));
-            record_entries(&next, key).for_each(|(id, row)| writer.update(format!("{id}{row}")));
-        }
+        writer.update(leaves);
         let own = self.doc.get_actor().clone();
         self.doc.set_actor(ActorId::from(writer.finalize().as_slice()));
-        self.update_projection(next)?;
+        write(self)?;
         self.doc.set_actor(own);
         Ok(())
     }
@@ -1753,15 +1772,28 @@ fn words_of(doc: &AutoCommit, id: &str, steps: &[String]) -> Result<String, Erro
 }
 
 /// What `text` says as `one` and `other` merge.
-fn together(mut one: AutoCommit, mut other: AutoCommit, text: &ObjId) -> Result<String, Error> {
+pub(super) fn together(mut one: AutoCommit, mut other: AutoCommit, text: &ObjId) -> Result<String, Error> {
     let sides = [one.get_heads(), other.get_heads()];
     one.merge(&mut other).map_err(invalid)?;
-    parted(&one, text, &sides)
+    for at in joined(&one, text, &sides)?.into_iter().rev() {
+        one.splice_text(text, at, 0, " ").map_err(invalid)?;
+    }
+    one.text(text).map_err(invalid)
 }
 
-/// What `text` says after a merge of `sides`, with a space between two words that ran together: where one ended and the next began on every
-/// side that had them. That happens if one side puts a word where another takes out what stood between, or both write in an empty text.
-fn parted(doc: &AutoCommit, text: &ObjId, sides: &[Vec<ChangeHash>]) -> Result<String, Error> {
+/// Every text in `object`.
+fn texts_under(doc: &AutoCommit, object: &ObjId, found: &mut Vec<ObjId>) {
+    match doc.object_type(object) {
+        Ok(ObjType::Text) => found.push(object.clone()),
+        Ok(ObjType::List) => doc.list_range(object, ..).filter(|item| matches!(item.value, ValueRef::Object(_))).for_each(|item| texts_under(doc, &item.id(), found)),
+        Ok(_) => doc.map_range(object, ..).filter(|item| matches!(item.value, ValueRef::Object(_))).for_each(|item| texts_under(doc, &item.id(), found)),
+        Err(_) => {}
+    }
+}
+
+/// Where in `text`, after a merge of `sides`, a space is missing between two words that ran together: one ended and the next began there on
+/// every side that had them. That happens if one side puts a word where another takes out what stood between, or both write in an empty text.
+fn joined(doc: &AutoCommit, text: &ObjId, sides: &[Vec<ChangeHash>]) -> Result<Vec<usize>, Error> {
     let now = doc.text(text).map_err(invalid)?;
     let sides: Vec<(String, &[ChangeHash])> = sides.iter().filter_map(|side| Some((doc.text_at(text, side).ok()?, &side[..]))).collect();
     let written: HashSet<&str> = sides.iter().flat_map(|(was, _)| was.split_whitespace()).collect();
@@ -1773,41 +1805,20 @@ fn parted(doc: &AutoCommit, text: &ObjId, sides: &[Vec<ChangeHash>]) -> Result<S
         (doc.get_cursor(text, was, Some(side)).ok()? == letter).then_some(was)
     };
     let edge = |beside: Option<&char>| beside.is_none_or(|letter| !letter.is_alphanumeric());
-    let (mut parted, mut at) = (String::with_capacity(now.len()), 0);
+    let (mut found, mut start) = (vec![], 0);
     for word in now.split_inclusive(char::is_whitespace) {
-        let whole = written.contains(word.trim_end());
-        let mut last = None;
-        for letter in word.chars() {
-            let runs = !whole && !letter.is_whitespace() && !alone(letter) && last.is_some_and(|last| !alone(last));
-            if runs && sides.iter().all(|(was, side)| {
-                place(at - 1, side).is_none_or(|end| edge(was.get(end + 1)))
-                    && place(at, side).is_none_or(|start| edge(start.checked_sub(1).and_then(|before| was.get(before))))
-            }) {
-                parted.push(' ');
-            }
-            parted.push(letter);
-            last = Some(letter);
-            at += 1;
+        let letters: Vec<char> = word.trim_end().chars().collect();
+        if !written.contains(word.trim_end()) {
+            found.extend((1..letters.len()).filter(|&at| !alone(letters[at - 1]) && !alone(letters[at])).map(|at| start + at).filter(|&at| {
+                let on: Vec<_> = sides.iter().map(|(was, side)| (was, place(at - 1, side), place(at, side))).collect();
+                on.iter().any(|(_, end, _)| end.is_some()) && on.iter().any(|(.., start)| start.is_some()) && on.iter().all(|(was, end, start)| {
+                    end.is_none_or(|end| edge(was.get(end + 1))) && start.is_none_or(|start| edge(start.checked_sub(1).and_then(|before| was.get(before))))
+                })
+            }));
         }
+        start += word.chars().count();
     }
-    Ok(parted)
-}
-
-/// Every text in `value`, which is what `object` holds, as `parted` has it.
-fn part_texts(doc: &AutoCommit, object: &ObjId, value: &mut Value, sides: &[Vec<ChangeHash>]) -> Result<(), Error> {
-    let mut within = |prop: Prop, value: &mut Value| match doc.get(object, prop).map_err(invalid)? {
-        Some((AmValue::Object(_), object)) => part_texts(doc, &object, value, sides),
-        _ => Ok(()),
-    };
-    match value {
-        Value::Object(held) => held.iter_mut().try_for_each(|(key, value)| within(Prop::Map(key.clone()), value)),
-        Value::Array(held) => held.iter_mut().enumerate().try_for_each(|(at, value)| within(Prop::Seq(at), value)),
-        Value::String(words) => {
-            *words = parted(doc, object, sides)?;
-            Ok(())
-        }
-        _ => Ok(()),
-    }
+    Ok(found)
 }
 
 /// `splice` on `text`, held to what's there.
