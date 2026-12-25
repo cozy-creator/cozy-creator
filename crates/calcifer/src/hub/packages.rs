@@ -161,6 +161,7 @@ pub(super) async fn delete(
 ) -> Result<Json<PackageDeleted>, Refusal> {
     let hub = origin(&api, query?.0.hub.as_deref())?;
     let deleted = (signed_in(&api, &hub)?.delete_package(&org, &name).await).map_err(|e| refusal(&hub, e))?;
+    api.releases.forget(&hub, &format!("{org}/{name}"));
     Ok(Json(PackageDeleted { package: deleted.package }))
 }
 
