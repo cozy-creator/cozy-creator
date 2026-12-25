@@ -231,8 +231,9 @@ pub(crate) async fn create(ctx: &Context, args: New) -> Result<ExitCode, Error> 
     if let Some(url) = &url { document["url"] = serde_json::json!(url); }
     if let Some(view) = view { document["view"] = serde_json::json!(view); }
     if ctx.json {
+        let has_recovery = recovery_secret.is_some();
         if let Some(secret) = recovery_secret { document["recovery_secret"] = secret.into(); }
-        output::document(ctx, &document)?;
+        vault::print_json(&document, has_recovery)?;
     } else {
         let mut browser = None;
         if should_auto_open(ctx, args.no_open)

@@ -521,6 +521,7 @@ impl Projects {
     /// one is owed. It stays open while the answer is held.
     fn open(&self, api: &Arc<Api>, dir: &FsPath) -> Result<Arc<Project>, Error> {
         let root = vault::logical(&vault::real(dir));
+        vault::recover_opening(&root)?;
         let mount_id = vault::mount_identity(&root);
         let physical = current_view(&root)?;
         let dir = physical.as_path();
@@ -686,7 +687,7 @@ pub(crate) fn named(api: &Api, text: &str) -> Result<PathBuf, Error> {
             let said = format!("{text} is a relative path, and Cozy can't tell which folder it starts from.");
             return Err(Error::new(Kind::Usage, "project_path", said).remedy("Use the project's name, id or code, or the absolute path of its folder."));
         }
-        vault::recover_conversion(path)?;
+        vault::recover_opening(path)?;
         let root = match path.ancestors().find(|root| vault::encrypted(root)) {
             Some(root) => { let root = vault::real(root); vault::end_moved(api, &root).err().unwrap_or(root) }
             None => holding(path)?,

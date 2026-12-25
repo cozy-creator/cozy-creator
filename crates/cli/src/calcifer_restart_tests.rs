@@ -414,15 +414,18 @@ async fn vault_failed_event_preserves_the_typed_refusal_without_retry() {
     assert_eq!(methods, ["PUT", "DELETE"]);
 }
 
+fn context(fixture: &Fixture, home: &std::path::Path, json: bool) -> Context {
+    let loaded = api::config::Loaded { config: Default::default(), home: Home::under(home), user_home: home.into(), warnings: vec![] };
+    Context::new(json, false, false, loaded, output::Term::detect()).with_calcifer(fixture.client.clone())
+}
+
 /// `cozy vault recovery`, with `more` on its line, against `fixture`'s Calcifer: what it comes to, and what it asked for but to read.
 async fn recovery(fixture: &Fixture, json: bool, more: &[&str]) -> (Result<std::process::ExitCode, Error>, Vec<String>) {
     #[derive(clap::Parser)]
     struct Vault { #[command(flatten)] args: crate::project::vault::Args }
     let home = tempfile::tempdir().unwrap();
-    let loaded = api::config::Loaded { config: Default::default(), home: Home::under(home.path()), user_home: home.path().into(), warnings: vec![] };
-    let ctx = Context::new(json, false, false, loaded, output::Term::detect()).with_calcifer(fixture.client.clone());
     let line = ["vault", "--directory", "/project", "recovery"].iter().chain(more);
-    let answer = crate::project::vault::exec(&ctx, <Vault as clap::Parser>::parse_from(line).args).await;
+    let answer = crate::project::vault::exec(&context(fixture, home.path(), json), <Vault as clap::Parser>::parse_from(line).args).await;
     let asked: Vec<_> = fixture.requests().into_iter().filter(|request| request.method != "GET").collect();
     assert!(asked.iter().all(|request| request.path == asked[0].path));
     (answer, asked.into_iter().map(|request| request.method).collect())
@@ -457,7 +460,8 @@ async fn a_new_recovery_secret_is_kept_until_it_was_shown_or_saved() {
     }
 }
 
-/// Nor is it told once the command's output is closed, which is said. In a process of its own, whose output closes as it runs.
+/// Nor is it told once the command's output is closed, which is said, also for a new project's. In a process of its own, whose output closes
+/// as it runs.
 #[tokio::test]
 async fn a_new_recovery_secret_is_kept_when_the_output_closed() {
     use std::io::{BufRead as _, Write as _};
@@ -470,12 +474,23 @@ async fn a_new_recovery_secret_is_kept_when_the_output_closed() {
         assert!(lines.any(|line| line.unwrap() == "closes"));
         drop(lines);
         ran.wait().unwrap();
-        return assert_eq!(std::fs::read_to_string(dir.path().join("said")).unwrap(), "vault_recovery_unshown PUT");
+        return assert_eq!(std::fs::read_to_string(dir.path().join("said")).unwrap(), "vault_recovery_unshown PUT, vault_recovery_unshown");
     };
     while writeln!(io::stdout(), "closes").is_ok() {}
     let fixture = Fixture::new(|_, _, _| Some(Reply::event(serde_json::json!({"type":"completed", "changed":vault_changed()}))));
     let (answer, asked) = recovery(&fixture, true, &[]).await;
-    std::fs::write(said, format!("{} {}", answer.map_or_else(|error| error.code.clone(), |_| "done".into()), asked.join(" "))).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (project, passphrase) = (home.path().join("film"), home.path().join("passphrase"));
+    std::fs::write(&passphrase, "a new project's passphrase").unwrap();
+    let opened = serde_json::json!({"id":"one", "code":"Proof1234", "key":"FI", "path":project, "name":"film", "recovery_secret":"terminal-secret"});
+    let fixture = Fixture::new(move |request, _, _| Some(Reply::json(if request.method == "POST" { opened.clone() } else { vault_changed()["vault"].clone() })));
+    #[derive(clap::Parser)]
+    struct Line { #[command(flatten)] args: crate::project::New }
+    let line = ["new", project.to_str().unwrap(), "--passphrase-file", passphrase.to_str().unwrap()];
+    let made = crate::project::create(&context(&fixture, home.path(), true), <Line as clap::Parser>::parse_from(line).args).await;
+    assert!(fixture.requests().iter().any(|request| request.method == "POST"));
+    let [answer, made] = [answer, made].map(|ended| ended.map_or_else(|error| error.code.clone(), |_| "done".into()));
+    std::fs::write(said, format!("{answer} {}, {made}", asked.join(" "))).unwrap();
 }
 
 // Legacy `POST /v1/projects/{id}/vault` fallback (`legacy_vault`) was removed in commit

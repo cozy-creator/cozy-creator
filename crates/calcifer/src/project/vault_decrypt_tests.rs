@@ -112,7 +112,7 @@ fn encrypted_cleanup_preserves_good_sources_and_recorded_policy() {
         native_project(&saved, &id);
         fs::write(saved.join("retained.txt"), b"sole good original").unwrap();
         let record = Conversion { root: root.clone(), staged: temp.path().join(format!(".cozy-vault-stage-{name}")),
-            saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source, source_id: Some(directory_id(&saved).unwrap()), root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None, copied: false };
+            saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source, source_id: Some(directory_id(&saved).unwrap()), root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None, source_files: vec![], target_files: vec![], copied: false, switched: None, settled: None };
         let mut wrong = record.clone();
         wrong.key_id.push_str("-mismatch");
         save_conversion(&wrong).unwrap();
@@ -150,7 +150,7 @@ fn encrypted_cleanup_preserves_good_sources_and_recorded_policy() {
     created.keybag.save(&staged.join(KEYBAG_FILE)).unwrap();
     fs::create_dir(staged.join(BACKING)).unwrap();
     save_conversion(&Conversion { root: root.clone(), staged: staged.clone(), saved: temp.path().join(".cozy-project-source-cancelled"),
-        key_id: created.keybag.info().key_id, remove_source: true, source_id: None, root_id: None, staged_id: Some(directory_id(&staged).unwrap()), ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None, copied: false }).unwrap();
+        key_id: created.keybag.info().key_id, remove_source: true, source_id: None, root_id: None, staged_id: Some(directory_id(&staged).unwrap()), ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None, source_files: vec![], target_files: vec![], copied: false, switched: None, settled: None }).unwrap();
     recover_conversion(&root).unwrap();
     assert_eq!(hash(&root.join(db::DB)).unwrap(), before);
     assert!(!staged.exists() && !receipt_path(&root).exists());
@@ -163,6 +163,7 @@ fn staged(root: &FsPath, name: &str, bag: &Keybag) -> Conversion {
     // No provider is mocked or invoked: this is the durable layout after the
     // original encrypted provider has closed, identified by its real keybag.
     fs::create_dir(directory.join(BACKING)).unwrap();
+    fs::write(directory.join(BACKING).join("sealed"), name).unwrap();
     let suffix = fresh();
     let stage = directory.join(format!(".cozy-vault-stage-{suffix}"));
     let saved = directory.join(format!(".cozy-project-source-{suffix}"));
@@ -192,7 +193,11 @@ fn staged(root: &FsPath, name: &str, bag: &Keybag) -> Conversion {
             staged_id: directory_id(&stage).unwrap(),
             cleanup_started: false,
         }),
+        source_files: encrypted_files(&directory).unwrap(),
+        target_files: vec![],
         copied: false,
+        switched: None,
+        settled: None,
     }
 }
 
@@ -317,7 +322,7 @@ async fn native_plain_recovery_fixture() {
     contender.join().unwrap().unwrap();
     assert_eq!(fs::read(receipt_path(&serial.root)).unwrap(), before);
     assert!(serial.staged.join("retained.txt").exists());
-    recover_under_guards(&serial.root).unwrap();
+    recover_under_guards(&serial.root, false).unwrap();
     assert!(!receipt_path(&serial.root).exists());
     let mut next_intent = serial.clone(); let suffix = fresh();
     next_intent.staged = serial.root.join(format!(".cozy-vault-stage-{suffix}"));
@@ -367,7 +372,7 @@ async fn native_plain_recovery_fixture() {
     save_conversion(&unfinished).unwrap();
     let operation_guard = operating(&unfinished.root);
     let custody = try_transition(&unfinished.root).unwrap();
-    recover_under_guards(&unfinished.root).unwrap();
+    recover_under_guards(&unfinished.root, false).unwrap();
     let before = fs::read(receipt_path(&unfinished.root)).unwrap();
     for action in ["encrypt", "rotate", "decrypt"] {
         assert_eq!(require_transition_ready(&unfinished.root, action).unwrap_err().code, "vault_cleanup_pending");
@@ -507,6 +512,8 @@ thread_local! {
     static STEPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// What happens before a step, after how many others.
     static BEFORE: std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
+    /// What happens before each.
+    static EACH: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn step() -> Result<(), Error> {
@@ -515,6 +522,7 @@ pub(super) fn step() -> Result<(), Error> {
         before.take()
     });
     if let Some((_, happens)) = now { happens(); }
+    EACH.with_borrow_mut(|each| if let Some(each) = each { each() });
     match STEPS.get() {
         Some(0) => Err(error("interrupted", "the test stopped here")),
         left => { STEPS.set(left.map(|left| left - 1)); Ok(()) }
@@ -541,6 +549,13 @@ static KEYS: LazyLock<[project_vault::CreatedKeybag; 2]> = LazyLock::new(|| {
     let second = first.keybag.new_generation(passphrase()).unwrap();
     [first, second]
 });
+
+fn listing(folder: &FsPath) -> Files {
+    let mut files = vec![];
+    snapshot_files(folder, folder, &mut files).unwrap();
+    files.sort();
+    files
+}
 
 /// A project whose replacement is copied and verified, just before it is switched in: encrypted, or under new keys.
 struct Replacing {
@@ -576,6 +591,7 @@ impl Replacing {
         if rekeyed {
             fs::create_dir_all(root.join(BACKING)).unwrap();
             fs::write(root.join(BACKING).join("sealed"), CLIP).unwrap();
+            fs::write(root.join(BACKING).join(".config.pb"), "the old keys'").unwrap();
             first.keybag.save(&root.join(KEYBAG_FILE)).unwrap();
         } else {
             native_project(&root, &id);
@@ -584,16 +600,20 @@ impl Replacing {
         native_project(&view, &id);
         fs::write(view.join("clip.mp4"), CLIP).unwrap();
         save_snapshot(&view).unwrap();
+        let source_files = if rekeyed { encrypted_files(&root).unwrap() } else { listing(&root) };
         let suffix = fresh();
         let (staged, saved) = (root.join(format!(".cozy-vault-stage-{suffix}")), root.join(format!(".cozy-project-source-{suffix}")));
         fs::create_dir_all(staged.join(BACKING)).unwrap();
         fs::create_dir(&saved).unwrap();
+        fs::write(staged.join(BACKING).join("sealed"), created.keybag.info().key_id).unwrap();
+        fs::write(staged.join(BACKING).join(".config.pb"), "the new keys'").unwrap();
         created.keybag.save(&staged.join(KEYBAG_FILE)).unwrap();
+        let target_files = encrypted_files(&staged).unwrap();
         let record = Conversion {
             root: root.clone(), staged: staged.clone(), saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source: true,
             source_id: Some(directory_id(&saved).unwrap()), root_id: Some(directory_id(&root).unwrap()), staged_id: Some(directory_id(&staged).unwrap()),
             ready: true, internal: true, source_key: rekeyed.then(|| first.keybag.info().key_id),
-            backing_id: Some(directory_id(&staged.join(BACKING)).unwrap()), verified: true, plain: None, copied: false,
+            backing_id: Some(directory_id(&staged.join(BACKING)).unwrap()), verified: true, plain: None, source_files, target_files, copied: false, switched: None, settled: None,
         };
         save_conversion(&record).unwrap();
         Self { _home: home, api, id, root, view, record, created, rekeyed }
@@ -899,45 +919,326 @@ fn contents(folder: &FsPath) -> BTreeMap<PathBuf, Option<[u8; 32]>> {
 /// A copy of a project's folder is a backup of it: made while a storage change was stopped at any step, it opens whole, finishes or
 /// undoes that change with its own files, and names the original in it until that's gone. The project it was copied from isn't touched.
 #[cfg(unix)]
+fn a_copy_finishes_or_undoes(rekeyed: bool) {
+    let (mut undone, mut finished) = (0, 0);
+    for after in 0.. {
+        let project = Replacing::new(rekeyed);
+        let cut = stopped(after, || {
+            switch_storage(&project.record)?;
+            project.open();
+            finish_conversion(&project.root)
+        });
+        if !cut { break; }
+        project.close();
+        let before = contents(&project.root);
+        let whole = Replacing::copied(&project);
+        // One whose copying missed a file of its encrypted data: nothing shows that it holds all its original did.
+        let partial = Replacing::copied(&project);
+        fs::remove_file(partial.view.join("clip.mp4")).unwrap();
+        for at in [&partial.root, &partial.record.staged].map(|at| at.join(BACKING).join("sealed")) {
+            if fs::read(&at).is_ok_and(|held| held == partial.created.keybag.info().key_id.as_bytes()) { fs::remove_file(at).unwrap(); }
+        }
+        // Of the folders its views are in, the mark whose they are.
+        for at in [&partial.root, &partial.record.staged, &partial.record.saved] {
+            if at.is_dir() { fs::create_dir_all(at.join(RUNTIME_DIR).join("one").join("view")).unwrap(); }
+        }
+        // One that has something the change didn't take over.
+        let edited = Replacing::copied(&project);
+        let added = edited.record.saved.join("added");
+        let listed = conversion(&edited.root).unwrap().is_some_and(|record| !record.source_files.is_empty());
+        if edited.record.saved.is_dir() && listed { fs::write(&added, CLIP).unwrap(); }
+        // One whose replacement was used since.
+        let used = Replacing::copied(&project);
+        let sealed = (has_keys(&used.root, &used.record.key_id) && !used.record.staged.join(BACKING).exists()).then(|| used.root.join(BACKING).join("sealed"));
+        if let Some(sealed) = &sealed {
+            fs::write(sealed, "used since").unwrap();
+            // Its use also removed one.
+            let mut record = conversion(&used.root).unwrap().unwrap();
+            record.target_files.push((FsPath::new(BACKING).join("removed"), [7; 32]));
+            save_conversion(&record).unwrap();
+        }
+        let kept_use = || assert!(sealed.as_ref().is_none_or(|at| fs::read(at).unwrap() == b"used since"), "step {after}");
+        for (copy, missed, in_use) in [(whole, false, false), (partial, true, false), (edited, false, false), (used, false, sealed.is_some())] {
+            let before = contents(&copy.root);
+            // Looked at by a list or a start, it stays as it is until someone opens it.
+            recover_conversion(&copy.root).unwrap();
+            assert_eq!(contents(&copy.root), before, "step {after}");
+            recover_opening(&copy.root).unwrap();
+            if !Keybag::load(&copy.root.join(KEYBAG_FILE)).is_ok_and(|bag| bag.info().key_id == copy.record.key_id) {
+                assert!(copy.original_is_whole(&copy.root) && copy.cleaned_up() && !in_use, "step {after}");
+                undone += 1;
+                continue;
+            }
+            let original = copy.original_is_whole(&copy.record.saved);
+            let more = copy.record.saved.join("added").exists();
+            if original { copy.names_its_original_inside(); }
+            copy.open();
+            let told = copy.unlock().unwrap().vault.kept;
+            assert!(copy.cleaned_up(), "step {after}");
+            assert_eq!(more, copy.aside().join("added").exists(), "step {after}: {told:?}");
+            if more { finished += 1; continue; }
+            if sealed.as_ref().is_some_and(|at| at.starts_with(&copy.root)) { kept_use(); }
+            let aside = missed && original;
+            assert_eq!((told.len(), copy.original_is_whole(&copy.aside())), (usize::from(aside) + usize::from(missed), aside), "step {after}: {told:?}");
+            assert!(!missed || told[0].contains("the copying missed clip.mp4"), "step {after}: {told:?}");
+            finished += 1;
+        }
+        assert_eq!(contents(&project.root), before, "step {after}: the original");
+    }
+    println!("rekeyed={rekeyed}: {undone} copies undone, {finished} finished");
+    assert!(undone >= 6 && finished >= 6);
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_copy_made_at_any_step_of_a_storage_change_finishes_or_undoes_it() {
+async fn a_copy_made_at_any_step_of_an_encryption_finishes_or_undoes_it() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    a_copy_finishes_or_undoes(false);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_made_at_any_step_of_a_rotation_finishes_or_undoes_it() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    a_copy_finishes_or_undoes(true);
+}
+
+/// Copies what is at `path` of `from` to `to`, if it's there.
+#[cfg(unix)]
+fn copy_all(from: &FsPath, to: &FsPath, path: &FsPath) {
+    let at = from.join(path);
+    if at.is_dir() {
+        fs::create_dir_all(to.join(path)).unwrap();
+        for entry in fs::read_dir(at).unwrap() { copy_all(from, to, &path.join(entry.unwrap().file_name())); }
+    } else if at.is_file() {
+        fs::create_dir_all(to.join(path).parent().unwrap()).unwrap();
+        fs::copy(at, to.join(path)).unwrap();
+    }
+}
+
+/// What a program leaves in `to` that listed a folder as `before`, and had copied the first `read` of what it listed as the folder became
+/// `after`. It lists a change's two folders with the rest (`ahead`), or as it gets to them.
+#[cfg(unix)]
+fn torn(before: &FsPath, after: &FsPath, to: &FsPath, read: usize, backwards: bool, ahead: bool) -> bool {
+    let list = |at: &FsPath| {
+        let mut names: Vec<_> = fs::read_dir(at).unwrap().map(|entry| PathBuf::from(entry.unwrap().file_name())).collect();
+        names.sort();
+        if backwards { names.reverse(); }
+        names
+    };
+    let mut listed = vec![];
+    for name in list(before) {
+        let inner = if ahead && name.to_string_lossy().starts_with(".cozy-") { list(&before.join(&name)) } else { vec![] };
+        listed.push((name.clone(), !inner.is_empty()));
+        listed.extend(inner.into_iter().map(|child| (name.join(child), false)));
+    }
+    for (at, (path, folder)) in listed.iter().enumerate() {
+        if *folder { fs::create_dir_all(to.join(path)).unwrap(); } else { copy_all(if at < read { before } else { after }, to, path); }
+    }
+    read < listed.len()
+}
+
+/// A storage change of a small project, and what copies of its folder made meanwhile are checked against.
+#[cfg(unix)]
+struct Changing { home: tempfile::TempDir, record: Conversion, replacing: Option<Replacing>, made: Files, target: Files }
+
+#[cfg(unix)]
+impl Changing {
+    /// `kind`, its replacement complete and yet to be switched in. The receipt is still the one from before that.
+    fn new(kind: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let replacing = (kind != "decrypt").then(|| Replacing::new(kind == "rotate"));
+        let record = replacing.as_ref().map_or_else(|| staged(&platform::durable::canonical(home.path()).unwrap(), "film", &KEYS[0].keybag), |project| project.record.clone());
+        let target = if kind == "decrypt" { listing(&record.staged) } else { record.target_files.clone() };
+        save_conversion(&Conversion { ready: false, verified: false, target_files: vec![], ..record.clone() }).unwrap();
+        Self { home, record, replacing, made: target.clone(), target }
+    }
+
+    fn finish(&self) {
+        let mut ready = Conversion { verified: true, ..self.record.clone() };
+        if let Some(plain) = &mut ready.plain { plain.ready = true; }
+        save_conversion(&ready).unwrap();
+        let Some(project) = &self.replacing else { return recover_internal(&ready).unwrap() };
+        switch_storage(&ready).unwrap();
+        project.open();
+        finish_conversion(&project.root).unwrap();
+        project.close();
+    }
+
+    /// Whether `places` together have each of `files`, as it was.
+    fn whole(places: &[&FsPath], files: &Files) -> bool {
+        files.iter().all(|(path, held)| places.iter().any(|at| hash(&at.join(path)).is_ok_and(|now| now == *held)))
+    }
+
+    /// What the project's files under `at` hold, but for Cozy's own records of a change.
+    fn held(at: &FsPath) -> std::collections::BTreeSet<[u8; 32]> {
+        contents(at).into_iter().filter(|(path, _)| {
+            ![TRANSITION_RECEIPT, TRANSITION_VERIFY, KEPT_COPIES, "owner", api::machine::LOCAL_PRIVATE_MARKER].contains(&path.file_name().unwrap().to_str().unwrap())
+        }).filter_map(|(_, held)| held).collect()
+    }
+
+    /// Opens the copy of its folder at `root`, alone in the folder it's in, stopped at `each_step` in turn if asked. Nothing it has is lost,
+    /// and what isn't the project is beside it and named, as is what's missing. Which way it went.
+    fn opens_with_nothing_lost(&self, root: &FsPath, each_step: bool, made: &str) -> &'static str {
+        use std::os::unix::fs::PermissionsExt as _;
+        let beside = root.parent().unwrap();
+        let [saved, stage] = [&self.record.saved, &self.record.staged].map(|path| root.join(path.file_name().unwrap()));
+        for at in [&saved, &stage] { if at.exists() { fs::set_permissions(at, fs::Permissions::from_mode(0o755)).unwrap(); } }
+        let (source, copied) = (&self.record.source_files, Self::held(root));
+        let replaced = Self::whole(&[root, &stage], &self.target);
+        let had_source = Self::whole(&[root, &saved], source);
+        let had_whole = replaced || had_source;
+        // The change may have ended before its receipt was copied: then nothing shows what's missing.
+        let known = receipt_path(root).exists();
+        // Of a decryption that wasn't done yet, nothing readable stays. Once it's in place, someone may have used it.
+        let used = root.join(db::DB).exists();
+        let unused = self.replacing.is_none() && known && !used && !conversion(root).unwrap().unwrap().plain.unwrap().ready;
+        let mut again = 0;
+        let opened = loop {
+            STEPS.set(each_step.then_some(again));
+            let opened = recover_opening(root);
+            STEPS.set(None);
+            match opened { Err(why) if why.code == "interrupted" => again += 1, opened => break opened }
+        };
+        if let Err(why) = opened {
+            assert!(why.code == "vault_copy_incomplete" && !had_whole && Self::held(root) == copied, "{made}: {}", why.message);
+            return "refused, all of it kept";
+        }
+        let mut missing = false;
+        if receipt_path(root).exists() {
+            // Under the replacement's keys, it's unlocked.
+            let project = self.replacing.as_ref().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let view = platform::durable::canonical(home.path()).unwrap().join("view");
+            copy_all(&project.view, &view, FsPath::new(""));
+            fs::write(view.join("clip.mp4"), CLIP).unwrap();
+            save_snapshot(&view).unwrap();
+            missing = !replaced;
+            if missing { fs::remove_file(view.join("clip.mp4")).unwrap(); }
+            locking_tests::hold(root, &view, project.created.keybag.clone(), project.created.secret.duplicate());
+            finish_or_set_aside(root).unwrap();
+            assert!(!missing || kept_copies(root)[0].contains("the copying missed clip.mp4"), "{made}: {:?}", kept_copies(root));
+            SESSIONS.lock().unwrap().remove(root);
+            ROOTS.lock().unwrap().retain(|_, at| at != root);
+            KEY_ROOTS.lock().unwrap().remove(&project.id);
+            TRUSTED_KEYS.lock().unwrap().remove(root);
+            fs::remove_dir_all(root.join(RUNTIME_DIR)).unwrap();
+        }
+        let (kept, places) = (kept_copies(root), fs::read_dir(beside).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>());
+        assert!(!receipt_path(root).exists() && listing(root).iter().all(|(path, _)| !path.to_string_lossy().starts_with(".cozy-")), "{made}: {kept:?}");
+        assert!(!known || stray_parts(root).is_empty(), "{made}: {kept:?}");
+        // Copied twice, it may have a file as it was made and as it was used: then the used one is beside it.
+        let target = if Self::whole(&[root], &self.made) { &self.made } else { &self.target };
+        let whole = |at: &FsPath| Self::whole(&[at], source) || Self::whole(&[at], target);
+        assert!(!unused || !had_source || places.len() == 1, "{made}: {kept:?}");
+        let there = Self::held(beside);
+        assert!(!used || self.replacing.is_some() || there == copied || self.target.iter().all(|(_, held)| there.contains(held)), "{made}: {kept:?}");
+        assert!(if known && had_whole { places.iter().any(|at| whole(at)) } else { Self::held(beside) == copied }, "{made}: {kept:?}");
+        assert!(whole(root) || !had_source || !known, "{made}: {kept:?}");
+        assert!(whole(root) || missing || !known || kept[0].contains("the copying "), "{made}: {kept:?}");
+        // Of an encrypted project, the replacement has no file of the source.
+        let theirs = |at: &FsPath| source.iter().any(|(path, _)| !target.iter().any(|(other, _)| other == path) && at.join(path).exists());
+        assert!(!known || !places.iter().any(|at| Self::whole(&[at], target) && theirs(at)), "{made}: {kept:?}");
+        // What may have the missing files isn't said to be safe to delete.
+        assert!(whole(root) || kept.iter().all(|line| !line.contains("then delete the copy")), "{made}: {kept:?}");
+        for aside in places.iter().filter(|at| *at != root) {
+            assert!(kept.iter().any(|line| line.contains(aside.to_str().unwrap())), "{made}: {aside:?} {kept:?}");
+            assert_eq!(fs::metadata(aside).unwrap().permissions().mode() & 0o777, 0o700, "{made}: {aside:?}");
+        }
+        match (whole(root), places.len()) {
+            (false, _) if !known => "missing files, and no receipt in it",
+            (true, 1) => "whole",
+            (true, _) => "whole, and the rest beside it",
+            (false, 1) => "missing files",
+            (false, _) if had_whole => "missing files, and a whole one beside it",
+            (false, _) => "missing files, and the rest beside it",
+        }
+    }
+}
+
+/// A copy made while a storage change went from any of its steps to any later one opens, or is refused, with nothing lost.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_made_while_a_storage_change_goes_on_loses_nothing() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for kind in ["encrypt", "rotate", "decrypt"] {
+        let mut changing = Changing::new(kind);
+        // The folder as each step finds it, the first one while the replacement is still being made.
+        let (states, copies) = (changing.home.path().join("states"), changing.home.path().join("copies"));
+        let taken = std::rc::Rc::new(std::cell::Cell::new(0));
+        let take = { let (root, states, taken) = (changing.record.root.clone(), states.clone(), taken.clone()); move || {
+            copy_all(&root, &states.join(taken.get().to_string()), FsPath::new(""));
+            taken.set(taken.get() + 1);
+        } };
+        EACH.set(Some(Box::new(take.clone())));
+        changing.finish();
+        EACH.set(None);
+        take();
+        let (mut seen, mut counts) = (std::collections::BTreeSet::new(), BTreeMap::<&str, usize>::new());
+        let steps = taken.get();
+        for (first, then) in (0..steps).flat_map(|first| (first..steps).map(move |then| (first, then))) {
+            for (backwards, ahead, over, again) in [(false, false, false, false), (false, true, false, false), (true, false, false, false), (true, true, false, false),
+                (false, true, true, false), (true, false, true, false), (false, false, false, true), (true, false, false, true)] {
+                for read in 0.. {
+                    let root = copies.join(seen.len().to_string()).join("film");
+                    fs::create_dir_all(&root).unwrap();
+                    // Over an earlier copy, of before one of its files was changed.
+                    if over {
+                        for (path, _) in &changing.record.source_files { copy_all(&states.join("0"), &root, path); }
+                        // Of encrypted files, once the one that has a name both sides use.
+                        let stale = if kind == "rotate" && backwards { FsPath::new(BACKING).join("sealed") } else { changing.record.source_files[0].0.clone() };
+                        fs::write(root.join(stale), "as it was before").unwrap();
+                    }
+                    let [first_state, then_state] = [first, then].map(|state| states.join(state.to_string()));
+                    let more = if again {
+                        // Copied whole once, and later again over that one, which stopped halfway.
+                        copy_all(&first_state, &root, FsPath::new(""));
+                        let mut names: Vec<_> = fs::read_dir(&then_state).unwrap().map(|entry| PathBuf::from(entry.unwrap().file_name())).collect();
+                        names.sort();
+                        if backwards { names.reverse(); }
+                        for name in names.iter().take(read) { copy_all(&then_state, &root, name); }
+                        read < names.len()
+                    } else { torn(&first_state, &then_state, &root, read, backwards, ahead) };
+                    // A decrypted one that was used since: with its database in place, it's a project.
+                    let retained = root.join("retained.txt");
+                    if again && kind == "decrypt" && root.join(db::DB).exists() && retained.exists() {
+                        fs::write(&retained, "used since").unwrap();
+                        for (path, held) in &mut changing.target { if *path == FsPath::new("retained.txt") { *held = hash(&retained).unwrap(); } }
+                    }
+                    if seen.insert(contents(&root)) {
+                        let way = changing.opens_with_nothing_lost(&root, seen.len() % 4 == 0, &format!("{kind} {first}-{then}, read {read}, backwards {backwards}, ahead {ahead}, over {over}, again {again}"));
+                        *counts.entry(way).or_default() += 1;
+                    } else { fs::remove_dir_all(root.parent().unwrap()).unwrap(); }
+                    changing.target = changing.made.clone();
+                    if !more { break; }
+                }
+            }
+        }
+        println!("{kind}: {steps} steps, {} copies: {counts:?}", seen.len());
+        assert!(seen.len() > 30 && counts.keys().any(|way| way.starts_with("missing")), "{kind}: {counts:?}");
+    }
+}
+
+/// Two copies of one project, each caught in the middle of the same change, and one of them opened twice: each is settled on its own.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_opened_at_once_are_settled_each_on_its_own() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
     for rekeyed in [false, true] {
-        let (mut undone, mut finished) = (0, 0);
-        for after in 0.. {
+        for after in 0..4 {
             let project = Replacing::new(rekeyed);
-            let cut = stopped(after, || {
-                switch_storage(&project.record)?;
-                project.open();
-                finish_conversion(&project.root)
+            assert!(stopped(after, || switch_storage(&project.record)));
+            let copies = [project.copied(), project.copied()];
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| for at in [0, 0, 1] {
+                let (root, start) = (&copies[at].root, &start);
+                scope.spawn(move || { start.wait(); recover_opening(root).unwrap(); });
             });
-            if !cut { break; }
-            project.close();
-            let before = contents(&project.root);
-            let whole = Replacing::copied(&project);
-            // One whose copying missed a file of its encrypted data: nothing shows that it holds all its original did.
-            let partial = Replacing::copied(&project);
-            fs::remove_file(partial.view.join("clip.mp4")).unwrap();
-            for (copy, missed) in [(whole, false), (partial, true)] {
-                recover_conversion(&copy.root).unwrap();
-                if !Keybag::load(&copy.root.join(KEYBAG_FILE)).is_ok_and(|bag| bag.info().key_id == copy.record.key_id) {
-                    assert!(copy.original_is_whole(&copy.root) && copy.cleaned_up(), "step {after}");
-                    undone += 1;
-                    continue;
-                }
-                let original = copy.original_is_whole(&copy.record.saved);
-                if original { copy.names_its_original_inside(); }
-                copy.open();
-                let told = copy.unlock().unwrap().vault.kept;
-                assert!(copy.cleaned_up(), "step {after}");
-                let aside = missed && original;
-                assert_eq!((told.len(), copy.original_is_whole(&copy.aside())), (usize::from(aside), aside), "step {after}: {told:?}");
-                finished += 1;
+            for copy in copies {
+                recover_opening(&copy.root).unwrap();
+                assert!(copy.original_is_whole(&copy.root) && copy.cleaned_up() && status(&copy.root).kept.is_empty(), "step {after}: {:?}", status(&copy.root).kept);
             }
-            assert_eq!(contents(&project.root), before, "step {after}: the original");
         }
-        println!("rekeyed={rekeyed}: {undone} copies undone, {finished} finished");
-        assert!(undone >= 6 && finished >= 6);
     }
 }
 
@@ -955,8 +1256,11 @@ async fn a_copy_of_an_open_project_has_its_open_files_moved_out() {
         native_project(&view, &project.id);
         fs::write(view.join("clip.mp4"), CLIP).unwrap();
         fs::set_permissions(&view, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(view.join(REMOTE_SCOPE_DIR)).unwrap();
+        fs::write(remote_scope_path(&view), b"{}").unwrap();
         view
     };
+    let as_locked = |at: &FsPath| { let mut held = contents(at); held.remove(&FsPath::new(REMOTE_SCOPE_DIR).join(REMOTE_SCOPE_FILE)); held };
     for after in 0.. {
         let project = Replacing::new(false);
         // Its change was going too.
@@ -968,7 +1272,9 @@ async fn a_copy_of_an_open_project_has_its_open_files_moved_out() {
         finish_conversion(&project.root).unwrap();
         project.close();
         let view = copied(&project, &project.root);
-        let held = contents(&view);
+        // Its lock owed a machine's clean-up.
+        if after % 2 == 1 { fs::write(view.with_file_name(OWED_MARK), b"").unwrap(); }
+        let held = as_locked(&view);
         let told = |at: &FsPath| { let kept = status(&project.root).kept; assert!(kept.len() == 1 && kept[0].contains(COPIED_OPEN) && kept[0].contains(at.to_str().unwrap()), "step {after}: {kept:?}"); };
         told(&view);
         let cut = stopped(after, || retire_orphaned_views(&project.root));
@@ -979,6 +1285,31 @@ async fn a_copy_of_an_open_project_has_its_open_files_moved_out() {
         assert_eq!(fs::metadata(project.aside()).unwrap().permissions().mode() & 0o777, 0o700);
         if !cut { assert!(after >= 2); break; }
     }
+    // Beside its original it doesn't open, but they're moved out all the same.
+    let project = Replacing::new(false);
+    switch_storage(&project.record).unwrap();
+    project.api.calcifer.store().project_opened(&project.id, "film", &project.root, None, None).unwrap();
+    let second = project.root.with_file_name("second");
+    fs::create_dir(&second).unwrap();
+    project.created.keybag.save(&second.join(KEYBAG_FILE)).unwrap();
+    let view = copied(&project, &second);
+    let held = as_locked(&view);
+    let mut ask = VaultAsk { action: "unlock".into(), passphrase: Some("switch passphrase".into()), recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    let refused = tokio::task::block_in_place(|| operate(&project.api, &second, &mut ask, &mut Progress::quiet())).map(drop).unwrap_err();
+    assert_eq!((refused.code.as_str(), contents(&project.root.with_file_name("second-unencrypted-copy")) == held), ("vault_project_copy", true), "{}", refused.message);
+
+    // Only what is in the project's own folder.
+    let elsewhere = project.root.with_file_name("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("note"), CLIP).unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = second.join(RUNTIME_DIR).join("two");
+    fs::create_dir(&runtime).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, runtime.join("view")).unwrap();
+    let kept = status(&second).kept;
+    retire_orphaned_views(&second).unwrap();
+    assert_eq!((status(&second).kept, runtime.exists()), (kept, false));
+    assert_eq!((fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777, fs::read(elsewhere.join("note")).unwrap().as_slice()), (0o755, CLIP));
 }
 
 /// The same, put back where the project was.
@@ -1085,7 +1416,7 @@ async fn a_change_under_way_is_left_alone_where_its_folder_moved() {
 fn recovered(root: &FsPath) {
     let _operation = operating(root);
     let _access = (0..).find_map(|_| { std::thread::yield_now(); try_transition(root) });
-    recover_under_guards(root).unwrap();
+    recover_under_guards(root, true).unwrap();
 }
 
 /// `root` moved to a folder beside its own, or its own folder renamed (`above`), with a link left in its place if `linked`: where it is.
@@ -1407,28 +1738,22 @@ async fn only_the_copy_cozy_moved_out_is_called_that() {
     assert!(told().is_empty());
 }
 
-/// Before copies were told apart by their folder's id, a record named only where each was put.
+/// The record of a project's copies comes with its folder, so it isn't told of just any folder that record names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_copy_in_an_earlier_build_s_record_is_told_of_until_it_is_gone() {
+async fn only_a_copy_known_by_its_folder_is_told_of() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
-    for rekeyed in [false, true] {
-        let project = Replacing::unverified(rekeyed);
-        project.used();
-        project.unlock().unwrap();
-        let aside = project.aside();
-        fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&serde_json::json!([{ "path": aside, "unencrypted": !rekeyed }])).unwrap()).unwrap();
-        let told = || status(&project.root).kept;
-        assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "{:?}", told());
-        if !rekeyed {
-            // Opened in Cozy, it's a project of its own.
-            let opened = super::super::address(State(project.api.clone()), Path(aside.to_str().unwrap().to_owned())).await.map_err(|why| why.0.message.clone()).unwrap();
-            assert_ne!(opened.0.id, project.id);
-        }
-        assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "{:?}", told());
-        assert_eq!(copies_left_by_deleting(&project.root).len(), 1);
-        fs::remove_dir_all(&aside).unwrap();
-        assert!(told().is_empty() && project.forgets_its_copies());
-    }
+    let project = Replacing::unverified(false);
+    project.used();
+    project.unlock().unwrap();
+    let (aside, other) = (project.aside(), project.root.with_file_name("other"));
+    fs::create_dir(&other).unwrap();
+    let mut records: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(project.root.join(KEPT_COPIES)).unwrap()).unwrap();
+    records.push(serde_json::json!({ "path": other, "unencrypted": true }));
+    records.push(serde_json::json!({ "path": other, "unencrypted": true, "id": [0, 0] }));
+    fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&records).unwrap()).unwrap();
+    let told = status(&project.root).kept;
+    assert!(told.len() == 1 && told[0].contains(aside.to_str().unwrap()), "{told:?}");
+    assert_eq!(copies_left_by_deleting(&project.root).len(), 1);
 }
 
 /// A project in a folder that is a package: the package is captured, as publishing does, without it and without what Cozy kept of it.
@@ -1488,7 +1813,7 @@ async fn what_was_kept_beside_a_project_outlives_its_storage_changes_and_moves()
     let folder = project.root.parent().unwrap();
     let aside = folder.join("film-old-keys-copy");
     fs::create_dir(&aside).unwrap();
-    fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&[KeptCopy { path: aside.clone(), unencrypted: false, opened: false, id: Some(directory_id(&aside).unwrap()) }]).unwrap()).unwrap();
+    fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&[KeptCopy { path: aside.clone(), unencrypted: false, opened: false, part: false, id: directory_id(&aside).unwrap() }]).unwrap()).unwrap();
     let copied = folder.join("copied");
     fs::create_dir(&copied).unwrap();
     copy_tree(&project.root, &copied).unwrap();
@@ -1539,6 +1864,8 @@ async fn a_decryption_stopped_at_any_step_finishes_after_its_files_are_used() {
         record.plain.as_mut().unwrap().ready = true;
         record.verified = true;
         save_conversion(&record).unwrap();
+        // It was a copy that lacks a file.
+        keep_lacks(&record.root, Some(Lacks { missed: vec![FsPath::new(BACKING).join("lost")], other: vec![] })).unwrap();
         let cut = stopped(after, || recover_internal(&record));
         #[cfg(unix)]
         if cut {
@@ -1548,8 +1875,10 @@ async fn a_decryption_stopped_at_any_step_finishes_after_its_files_are_used() {
             let place = |of: &str| KEY_ROOTS.lock().unwrap().get(of).cloned();
             let original = place(&created.keybag.info().project_id);
             let mut again = 0;
-            while stopped(again, || recover_conversion(&copy)) { again += 1; }
+            while stopped(again, || recover_opening(&copy)) { again += 1; }
             assert_eq!(plain_project_id(&copy), Some(created.keybag.info().project_id));
+            // Encrypted again, its keys come after those the original had.
+            assert_eq!(plain_generation_for_encrypt(&copy, &created.keybag.info().project_id).unwrap(), created.keybag.info().generation + 1, "step {after}");
             assert!(fs::read_dir(&copy).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with(".cozy-")) && !receipt_path(&copy).exists(), "step {after}");
             assert_eq!(fs::read(copy.join("retained.txt")).unwrap(), b"unchanged retained bytes");
             // One whose copying missed a file: its encrypted original isn't removed, unless it was gone already.
@@ -1559,8 +1888,9 @@ async fn a_decryption_stopped_at_any_step_finishes_after_its_files_are_used() {
             let (switched, kept) = (partial.join("retained.txt"), source.join(KEYBAG_FILE).is_file());
             if switched.is_file() {
                 fs::remove_file(&switched).unwrap();
-                let opened = recover_conversion(&partial);
-                assert_eq!((opened.is_err(), source.join(BACKING).is_dir()), (kept, kept), "step {after}: {opened:?}");
+                recover_opening(&partial).unwrap();
+                // Whole, that one is the project again, and the rest of the replacement is beside it.
+                assert_eq!((encrypted(&partial), !kept_copies(&partial).is_empty()), (kept, true), "step {after}: {:?}", kept_copies(&partial));
                 missed[usize::from(kept)] += 1;
             }
             assert_eq!((contents(&record.root), place(&created.keybag.info().project_id)), (before, original), "step {after}: the original");

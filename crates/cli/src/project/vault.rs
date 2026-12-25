@@ -334,6 +334,13 @@ pub(super) fn recovery_unshown() -> Error {
         .remedy("Replace it with another one").next("cozy vault recovery")
 }
 
+/// Prints `document`. If it `has_recovery`, a closed output is an error.
+pub(super) fn print_json<T: serde::Serialize>(document: &T, has_recovery: bool) -> Result<(), Error> {
+    let shown = output::try_json(document);
+    if has_recovery && !matches!(shown, Ok(output::StdoutState::Open)) { return Err(recovery_unshown()); }
+    shown.map(drop)
+}
+
 /// Whether it was shown.
 pub(super) fn show_recovery(ctx: &Context, secret: &str) -> bool {
     output::say(ctx, "Save this recovery secret on another device or in your password manager. TensorHub does not receive it:");
@@ -398,10 +405,9 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     }
     // Calcifer keeps a new recovery secret until it was shown here, or saved.
     if ctx.json {
-        let shown = output::try_json(&changed);
-        if changed.recovery_secret.is_some() && !matches!(shown, Ok(output::StdoutState::Open)) { return Err(recovery_unshown()); }
+        print_json(&changed, changed.recovery_secret.is_some())?;
         client.vault_read(&operation).await;
-        return shown.map(|_| ExitCode::SUCCESS);
+        return Ok(ExitCode::SUCCESS);
     }
     if !changed.ended.is_empty() {
         let runs: Vec<String> = changed.ended.iter().map(u64::to_string).collect();
