@@ -668,20 +668,20 @@ export class Client {
   }
 
   /** A new version of each of `names`, on these machines; none: Calcifer's to say (cl-894). A `pickup` goes with this one render of one box.
-   *  On `new[:sku]`, `agreed` is the price agreed to (`renderQuote`): Calcifer orders that one rental and renders there (cl-1066). */
+   *  On `new:<card>`, `gpus` of it, `agreed` is the price agreed to (`renderQuote`): Calcifer orders that one rental and renders there (cl-1066). */
   render(
     id: string,
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "agreed" | "question" | "returned"> = {},
+    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "returned"> = {},
     once?: AbortSignal,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
   }
 
-  /** What a render of `names` on `new[:sku]` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_span" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_span" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 

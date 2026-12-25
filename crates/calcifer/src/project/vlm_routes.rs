@@ -772,7 +772,7 @@ pub(super) async fn enhance_asset(
                 on: asked.on,
                 hub,
                 agreed: None,
-                rent_for_jobs: Vec::new(),
+                gpus: None,
                 speculative: asked.speculative,
                 force: asked.force,
                 hard_fail: false,

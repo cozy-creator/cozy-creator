@@ -991,28 +991,19 @@ pub(crate) async fn decode_and_finish_h3_image(
             })
             .free_vram_bytes;
     }
-    let chunk = match decode_h3_vit_image_rgb8(
-        req, VAE_DECODER_SLOT, spec.dec_cfg, latent, spec.latent_shape, spec.vae_decoder_dtype, true, cur_free,
+    let chunk = decode_h3_vit_image_rgb8(
+        req,
+        VAE_DECODER_SLOT,
+        spec.dec_cfg,
+        latent,
+        spec.latent_shape,
+        spec.vae_decoder_dtype,
+        true,
+        cur_free,
+        spec.relieve_bytes,
     )
     .await
-    .map_err(|e| e.into_author_error(spec.decode_op_name))
-    {
-        Ok(c) => c,
-        Err(err) if err.is_oom() && req.check_cancelled().is_ok() => {
-            let retry_free = req
-                .memory_phase(MemoryPhase::PreDecode {
-                    min_free_bytes: spec.relieve_bytes,
-                    aggressive: true,
-                })
-                .free_vram_bytes;
-            decode_h3_vit_image_rgb8(
-                req, VAE_DECODER_SLOT, spec.dec_cfg, latent, spec.latent_shape, spec.vae_decoder_dtype, true, retry_free,
-            )
-            .await
-            .map_err(|e| e.into_author_error(spec.decode_op_name))?
-        }
-        Err(other) => return Err(other),
-    };
+    .map_err(|e| e.into_author_error(spec.decode_op_name))?;
 
     let (out_w, out_h) = (chunk.width as u32, chunk.height as u32);
     let rgb = if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask) {

@@ -154,10 +154,7 @@ export function useViewportPersistence({
       onPlaced: fitOnce,
       askMachine: () => navigate(to("machines")),
       showWaited: (machine, on) => navigate(to(leadsTo({ machine, on }))),
-      rent: (pick) => {
-        const chosen = pick ? `?${new URLSearchParams({ rent: pick.sku, gpus: String(pick.gpus) })}` : ""
-        navigate(`${to("machines")}${chosen}`)
-      },
+      rent: () => navigate(to("machines")),
     })
     const stopDrawn = flow.subscribeDrawn(() => {
       if (flow.hasDrawn) {

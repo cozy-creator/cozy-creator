@@ -14,8 +14,8 @@ use platform::paths::Home;
 use api::{
     calcifer::{
         Agreed, Attempt, Ended, HubListing, HubProblem, Machine, MachineKind, MachineState, On,
-        Quote, Alternative, Reason, Rental, RentalHistory, RentalRow, RentalSku, RentalSkus,
-        RentalSum, Rented, Replaced, RunQuote, SubmitRun, Warning,
+        Quote, Reason, Rental, RentalHistory, RentalRow, RentalSku, RentalSkus,
+        RentalSum, Rented, Replaced, RunQuote, SubmitRun,
     },
     config,
     error::{Error, Kind, STOPPING},
@@ -62,15 +62,6 @@ pub(crate) struct OnItsWay {
     /// Its card (`RTX 4090`); empty where its Hub didn't say.
     pub card: String,
     pub gpus: u32,
-}
-
-/// What a `new` run would rent (`Machines::new_rental`).
-pub(crate) struct NewRental {
-    pub card: String,
-    pub gpus: u32,
-    /// From its order to serving: its Hub's recent boots of it, else a typical boot.
-    pub boot_ms: i64,
-    pub weight_bytes: u64,
 }
 
 /// A Hub's last word: its listing, and every rental read since by id.
@@ -426,11 +417,10 @@ impl Machines {
         self.rented(ask, fresh).await
     }
 
-    /// The one rental for every job of `jobs` at `hub` (a render's, cl-1066), placed as `rental_quote` quotes it, at most the price
-    /// `agreed`: what the render's ask keeps, for its walk to order once the ask is committed. Nothing is ordered here.
-    pub(crate) async fn render_order(&self, hub: &str, sku: Option<&str>, jobs: &[Placing], agreed: Agreed) -> Result<RenderOrder, Error> {
-        let placed = self.placed_for(hub, jobs, sku).await?;
-        Ok(RenderOrder { sku: placed.sku, gpus: placed.gpus, disk_gb: placed.disk_gb, fallbacks: placed.fallbacks, agreed })
+    /// The one rental of `gpus` of `sku` at `hub` for a render (cl-1066), as `rental_quote` quotes it, at most the price `agreed`: what
+    /// the render's ask keeps, for its walk to order once the ask is committed. Nothing is ordered here.
+    pub(crate) async fn render_order(&self, hub: &str, sku: &str, gpus: Option<u32>, agreed: Agreed) -> RenderOrder {
+        RenderOrder { sku: self.spelled_sku(hub, sku).await, gpus, agreed }
     }
 
     /// Render `order`'s rental under `key` (a render's walk asks it as it sends its first job: cl-1066), its machine once its Hub takes
@@ -440,7 +430,7 @@ impl Machines {
     pub(crate) async fn rent_for_render(self: &Arc<Self>, key: &str, hub: &str, order: &RenderOrder, over: Over) -> Result<String, Error> {
         lock(&self.renders).insert(key.to_owned(), over);
         let rented: Result<String, Error> = async {
-            let shape = Shape { gpus: order.gpus, disk_gb: order.disk_gb, agreed: Some(order.agreed), fallbacks: order.fallbacks.clone(), ..Shape::default() };
+            let shape = Shape { gpus: order.gpus, agreed: Some(order.agreed), ..Shape::default() };
             let (mut ask, _) = self.ask_rent(key, hub, &order.sku, shape, None, false).await?;
             while ask.state == AskState::Pending {
                 let (answer, answered) = tokio::sync::oneshot::channel();
@@ -1008,15 +998,13 @@ impl Machines {
         client.create_rental(&ask.key, &request).await.map_err(|e| hub_refusal(&ask.hub, e))
     }
 
-    /// Rents a machine for an unplaced run (`--on new[:<sku>]`) under a key the run names, so a
-    /// Calcifer that stops mid-ask asks again for the same rental. Unless the run names both the
-    /// product and its GPUs, the Hub places it (on the named product): the cheapest per run of the
-    /// machines fast enough, named on the run.
-    pub(crate) fn rent_for(self: &Arc<Self>, run: &RunRow, sku: Option<&str>) {
+    /// Rents `sku`, at the run's GPU count, for an unplaced run (`--on new:<sku>`) under a key the run names, so a Calcifer that stops
+    /// mid-ask asks again for the same rental.
+    pub(crate) fn rent_for(self: &Arc<Self>, run: &RunRow, sku: &str) {
         if !lock(&self.renting).insert(run.id.clone()) {
             return;
         }
-        let (me, run, sku) = (self.clone(), run.clone(), sku.map(str::to_owned));
+        let (me, run, sku) = (self.clone(), run.clone(), sku.to_owned());
         self.spawn(async move {
             // A project's run is named by a digest of its id (cl-1066): the same order across restarts, and nothing in Calcifer's own
             // store that names the run or its project (no traces once it locks). Calcifer's own run, by its id.
@@ -1032,33 +1020,18 @@ impl Machines {
                 if let Some(ask) = me.store().ask(&key).map_err(internal)? {
                     return Ok(ask);
                 }
+                ::api::calcifer::machine_set(&[On::New(sku.clone())])?;
                 let hub = run.hub.as_deref().unwrap_or_default();
-                // An auto request's routing run rents for the tool it chooses too (cl-1467).
-                let kept = me.calcifer.run_store(run.id.as_str()).and_then(|runs| crate::runs::kept_auto_jobs(&runs, run.id.as_str()));
-                let jobs = kept.map_err(internal)?.unwrap_or_else(|| vec![Placing::of(&run.spec)]);
-                let placed = me.placed_for(hub, &jobs, sku.as_deref()).await?;
-                // The Hub's placement is kept on the run as a warning naming the product, its price and why.
-                if !placed.why.is_empty() {
-                    let warning = Warning { code: "placement".into(), message: placed.why.clone() };
-                    me.calcifer.warn(&run.id, &warning).map_err(internal)?;
-                }
+                let sku = me.spelled_sku(hub, &sku).await;
+                let gpus = Some(run.spec.gpus).filter(|gpus| *gpus > 0);
                 // Until its machine is named, the run says what it rents.
-                let card = placed.sku.replace(['-', '_'], " ").to_uppercase();
-                me.calcifer.renting(&run.id, match placed.gpus {
+                let card = sku.replace(['-', '_'], " ").to_uppercase();
+                me.calcifer.renting(&run.id, match gpus {
                     Some(n) if n > 1 => format!("renting {n}× {card}"),
                     _ => format!("renting {card}"),
                 });
-                // The placement's disk is sized for the run's weights; a run whose price nobody agreed to gets at least the
-                // default. One agreed to a price keeps the disk that price was quoted at: more would be refused as dearer.
-                let disk_gb = placed.disk_gb.map(|gb| if run.agreed.is_none() { gb.max(DISK_GB) } else { gb });
-                let shape = Shape {
-                    gpus: placed.gpus,
-                    disk_gb,
-                    agreed: run.agreed,
-                    fallbacks: placed.fallbacks,
-                    ..Shape::default()
-                };
-                let asked = me.ask_rent(&key, hub, &placed.sku, shape, Some(run.id.clone()), false);
+                let shape = Shape { gpus, agreed: run.agreed, ..Shape::default() };
+                let asked = me.ask_rent(&key, hub, &sku, shape, Some(run.id.clone()), false);
                 Ok(asked.await?.0)
             };
             // The order's run, here and in this Calcifer alone for a project's. Join an already-running
@@ -1135,168 +1108,22 @@ impl Machines {
         });
     }
 
-    /// The one rental at `hub` for every job of `jobs` (a run sends one, a render several: cl-1066), on `sku` when named: the product
-    /// to rent, its GPU count and the machines the Hub may buy instead. A product and GPU count named are rented as named; else each
-    /// job is placed, and the pick with the most memory a GPU rents for all, with as many GPUs and as large a disk as any of them needs.
-    async fn placed_for(&self, hub: &str, jobs: &[Placing], sku: Option<&str>) -> Result<Placed, Error> {
-        let sku = match sku {
-            Some(sku) => Some(self.spelled_sku(hub, sku).await),
-            None => None,
-        };
-        let gpus = jobs.iter().map(|job| job.gpus).max().filter(|gpus| *gpus > 0);
-        if let (Some(sku), Some(_)) = (&sku, gpus) {
-            return Ok(Placed { sku: sku.clone(), gpus, ..Placed::default() });
-        }
-        let mut distinct: Vec<&Placing> = vec![];
-        jobs.iter().for_each(|job| if !distinct.contains(&job) { distinct.push(job) });
-        let each = futures_util::future::try_join_all(distinct.into_iter().map(|job| self.place(hub, job, sku.as_deref()))).await?;
-        let (most, disk_gb) = (each.iter().filter_map(|placed| placed.gpus).max(), each.iter().filter_map(|placed| placed.disk_gb).max());
-        let largest = each.into_iter().max_by_key(|placed| (placed.vram_gb, placed.gpus.unwrap_or(1)));
-        let placed = largest.ok_or_else(|| Error::new(Kind::Usage, "rent_nothing", "Nothing here needs a machine, so nothing was rented."))?;
-        // Another job's pick takes more GPUs: the rental has as many, and the Hub buys nothing smaller instead.
-        if most > placed.gpus {
-            let why = format!("{} With {} GPUs, as another of its jobs takes.", placed.why, most.unwrap_or(1)).trim_start().to_owned();
-            return Ok(Placed { gpus: most, disk_gb, fallbacks: vec![], why, ..placed });
-        }
-        Ok(Placed { gpus: placed.gpus.or(gpus), disk_gb, ..placed })
-    }
-
-    /// Where `hub` places `job`, on `sku` when named. A named product the Hub cannot place on (local
-    /// code, weights it does not hold) is rented as named, at one GPU.
-    async fn place(&self, hub: &str, job: &Placing, sku: Option<&str>) -> Result<Placed, Error> {
-        match (self.placement(hub, job, sku).await, sku) {
-            (Ok(placed), _) => Ok(placed),
-            (Err(e), Some(sku)) => Ok(Placed {
-                sku: sku.into(),
-                why: match e.code.as_str() {
-                    "placement_needs_release" => String::new(),
-                    _ => format!("{sku}, as you asked (the Hub couldn't pick one itself: {})", e.message.trim_end_matches('.')),
-                },
-                ..Placed::default()
-            }),
-            (Err(e), None) => Err(e),
-        }
-    }
-
-    /// What `hub` places `job` on: the pick, why in words, and the alternatives a quote shows (the
-    /// cheapest per run and the fastest, else the next machines in the Hub's order).
-    async fn placement(&self, hub: &str, job: &Placing, sku: Option<&str>) -> Result<Placed, Error> {
-        let Some((package, release)) = &job.release else {
-            return Err(Error::new(
-                Kind::Usage,
-                "placement_needs_release",
-                "The Hub can only pick a machine for a published package. Run your own code on a machine \
-                 you have, or name the GPU to rent.",
-            )
-            .next("cozy machine rent"));
-        };
-        let request = types::RentalPlacementRequest {
-            package: package.clone(),
-            release: Some(release.clone()).filter(|r| !r.is_empty()),
-            function: job.function.clone(),
-            lane: Some(job.lane.clone()).filter(|lane| !lane.is_empty()),
-            gpus: Some(job.gpus).filter(|gpus| *gpus > 0),
-            sku: sku.map(str::to_owned),
-        };
-        let client = self.hubs.client(hub)?;
-        let placement = client.place_rental(&request).await.map_err(|e| hub_refusal(hub, e))?;
-        let Some(top) = placement.machines.first() else {
-            let why: Vec<String> = placement
-                .excluded
-                .iter()
-                .map(|e| format!("{} ×{}: {}", e.name, e.accelerator_count, e.reason))
-                .collect();
-            return Err(Error::new(
-                Kind::Capacity,
-                "placement_none_fits",
-                format!(
-                    "No machine the Hub rents right now can run this: {}.",
-                    why.join("; ")
-                ),
-            )
-            .next("cozy machine rent"));
-        };
-        let fast = placement.machines.iter().filter(|m| m.fast == Some(true)).count();
-        let rule = match (top.fast, top.speed) {
-            (_, None) => format!("the cheapest of {} machines", placement.machines.len()),
-            (Some(true), _) => format!("the cheapest per run of the {fast} fast enough"),
-            _ => format!("the fastest of {}, though none is fast enough", placement.machines.len()),
-        };
-        let why = format!(
-            "The Hub picked {} ({}× {}, {}GB), {rule}, for {}GB of weights.",
-            top.name,
-            top.accelerator_count,
-            top.accelerator_model,
-            top.vram_gb,
-            placement.weight_bytes / 1_000_000_000,
-        );
-        // The Hub may buy the next machines down its order instead (as fast, when the pick is),
-        // never above the price agreed for the pick.
-        let others: Vec<_> = placement.machines[1..]
-            .iter()
-            .filter(|m| top.fast != Some(true) || m.fast == Some(true))
-            .collect();
-        let disk = others.iter().fold(top.container_disk_gb, |disk, m| disk.max(m.container_disk_gb));
-        let fallbacks = others
-            .iter()
-            .map(|m| types::RentalFallback {
-                sku: m.name.clone(),
-                accelerator_count: Some(m.accelerator_count),
-            })
-            .collect();
-        Ok(Placed {
-            sku: top.name.clone(),
-            card: top.accelerator_model.clone(),
-            boot_ms: top.boot_seconds.filter(|s| s.is_finite() && *s > 0.0).map(|s| (s * 1e3) as i64),
-            weight_bytes: u64::try_from(placement.weight_bytes).unwrap_or_default(),
-            gpus: u32::try_from(top.accelerator_count).ok(),
-            vram_gb: u32::try_from(top.vram_gb).unwrap_or_default(),
-            disk_gb: u32::try_from(disk).ok().filter(|d| *d > 0),
-            fallbacks,
-            why,
-            alternatives: alternatives(&placement.machines),
-            warnings: placement.warnings.clone(),
-        })
-    }
-
     /// What a `new` run would rent and its price, as `rent_for` would ask it: nothing is rented.
     pub(crate) async fn run_quote(&self, submit: &SubmitRun) -> Result<RunQuote, Error> {
         let On::New(sku) = &submit.on else {
             return Err(Error::new(Kind::Usage, "quote_needs_new", "Only a run on a new rental has a price."));
         };
-        self.rental_quote(&submit.hub, sku.as_deref(), &[Placing::of(&submit.spec)]).await
+        ::api::calcifer::machine_set(std::slice::from_ref(&submit.on))?;
+        self.rental_quote(&submit.hub, sku, Some(submit.spec.gpus).filter(|gpus| *gpus > 0)).await
     }
 
-    /// What one rental at `hub` for every job of `jobs` costs, on `sku` when named: a `new` run's (one job) and a render's (each job it
-    /// sends, cl-1066), as `rent_for` and `render_order` would ask it. Nothing is rented.
-    pub(crate) async fn rental_quote(&self, hub: &str, sku: Option<&str>, jobs: &[Placing]) -> Result<RunQuote, Error> {
-        let placed = self.placed_for(hub, jobs, sku).await?;
-        // A product named is honoured or refused, as `cozy machine rent` names it.
-        if sku.is_some() {
-            self.admit_sku(hub, &placed.sku, placed.gpus.unwrap_or(1)).await?;
-        }
-        let shape = Shape { gpus: placed.gpus, disk_gb: placed.disk_gb, ..Shape::default() };
-        let quote = self.quote(hub, &placed.sku, shape).await?;
-        Ok(RunQuote {
-            sku: placed.sku,
-            gpus: placed.gpus,
-            quote,
-            why: Some(placed.why).filter(|w| !w.is_empty()),
-            alternatives: placed.alternatives,
-            warnings: placed.warnings,
-        })
-    }
-
-    /// What a `new` run of `spec` would rent, as `rent_for` would ask the Hub to place it, for weighing against machines up or on their
-    /// way (cl-915): its product, card and GPUs, how long a rental of it takes to serve, and the weights it fetches. Nothing is rented.
-    pub(crate) async fn new_rental(&self, hub: &str, spec: &v1::RunSpec) -> Result<NewRental, Error> {
-        let placed = self.placement(hub, &Placing::of(spec), None).await?;
-        Ok(NewRental {
-            card: placed.card,
-            gpus: placed.gpus.unwrap_or(1).max(1),
-            boot_ms: placed.boot_ms.unwrap_or(BOOT_MS),
-            weight_bytes: placed.weight_bytes,
-        })
+    /// What a rental of `gpus` (none: one) of `sku` at `hub` costs, for a run or for all a render sends (cl-1066), as `rent_for` and
+    /// `render_order` would ask it. The product is honoured or refused, as `cozy machine rent` names it. Nothing is rented.
+    pub(crate) async fn rental_quote(&self, hub: &str, sku: &str, gpus: Option<u32>) -> Result<RunQuote, Error> {
+        let sku = self.spelled_sku(hub, sku).await;
+        self.admit_sku(hub, &sku, gpus.unwrap_or(1)).await?;
+        let quote = self.quote(hub, &sku, Shape { gpus, ..Shape::default() }).await?;
+        Ok(RunQuote { sku, gpus, quote, note: None })
     }
 
     /// Asks again what a Calcifer that stopped had asked a Hub and not heard back. A run asked
@@ -2047,89 +1874,6 @@ impl EndBody {
     }
 }
 
-/// One job a rental is placed for, as its Hub places it: a published function's `(package, release)` (none: local code, which the Hub
-/// can't place), its lane and GPUs (0: the Hub's pick). A run is one; a render sends several (cl-1066).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Placing {
-    pub release: Option<(String, String)>,
-    pub function: String,
-    pub lane: String,
-    pub gpus: u32,
-}
-
-impl Placing {
-    /// What a run of `spec` is placed by.
-    pub(crate) fn of(spec: &v1::RunSpec) -> Self {
-        let release = match &spec.source {
-            Some(v1::Source::Release(release)) => Some((release.package.clone(), release.release.clone())),
-            _ => None,
-        };
-        Self { release, function: spec.entrypoint.clone(), lane: spec.lane.clone(), gpus: spec.gpus }
-    }
-}
-
-/// Where a Hub places a run: the product, its GPU count, why in words, and other machines.
-#[derive(Default)]
-struct Placed {
-    sku: String,
-    /// Its card (`RTX 4090`), and how long a rental of it took to serve lately, by its Hub.
-    card: String,
-    boot_ms: Option<i64>,
-    /// The weights a run fetches there.
-    weight_bytes: u64,
-    gpus: Option<u32>,
-    /// Each of its GPUs' memory.
-    vram_gb: u32,
-    /// The disk the Hub priced the pick at (sized for the weights the run fetches), as large as
-    /// any fallback's: the rental asks for it.
-    disk_gb: Option<u32>,
-    fallbacks: Vec<types::RentalFallback>,
-    why: String,
-    alternatives: Vec<Alternative>,
-    /// What the Hub's placement said.
-    warnings: Vec<String>,
-}
-
-/// Two machines beside the pick, against it: the cheapest per run and the fastest, each when it
-/// is not the pick, filled from the Hub's order. None from a Hub that names no speeds.
-fn alternatives(machines: &[types::RentalPlacementMachine]) -> Vec<Alternative> {
-    let Some((top, rest)) = machines.split_first() else {
-        return vec![];
-    };
-    let (Some(speed), Some(_)) = (top.speed, top.run_cost) else {
-        return vec![];
-    };
-    let by = |key: fn(&types::RentalPlacementMachine) -> f64| {
-        rest.iter().enumerate().min_by(|a, b| key(a.1).total_cmp(&key(b.1))).map(|(i, _)| i)
-    };
-    let cheapest = by(|m| m.run_cost.unwrap_or(f64::MAX)).filter(|&i| rest[i].run_cost < top.run_cost);
-    let fastest = by(|m| -m.speed.unwrap_or(0.0)).filter(|&i| rest[i].speed > top.speed);
-    let mut picked: Vec<(usize, &str)> = vec![];
-    for (i, label) in [(cheapest, "cheaper per run"), (fastest, "faster")] {
-        if let Some(i) = i.filter(|i| !picked.iter().any(|(p, _)| p == i)) {
-            picked.push((i, label));
-        }
-    }
-    for i in 0..rest.len() {
-        if picked.len() < 2 && !picked.iter().any(|(p, _)| *p == i) {
-            picked.push((i, ""));
-        }
-    }
-    picked
-        .into_iter()
-        .map(|(i, label)| {
-            let m = &rest[i];
-            Alternative {
-                sku: m.name.clone(),
-                gpus: u32::try_from(m.accelerator_count).unwrap_or(1),
-                label: label.into(),
-                time: m.speed.filter(|s| *s > 0.0).map_or(0.0, |s| speed / s),
-                usd_micros_per_hour: m.price_usd_micros_per_hour,
-            }
-        })
-        .collect()
-}
-
 /// A rent ask as recorded: the exact request the Hub gets, and the quote it is held to.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RentBody {
@@ -2446,7 +2190,6 @@ fn hourly(rental: &types::Rental) -> i64 {
 
 fn view(rental: &types::Rental, sku: Option<String>) -> Rental {
     Rental {
-        // The Hub names the machine bought, which may be a fallback of the one asked.
         sku: rental.sku.clone().filter(|s| !s.is_empty()).or(sku)
             .unwrap_or_else(|| rental.requested_accelerator_model.clone()),
         accelerator: rental.requested_accelerator_model.clone(),
@@ -2470,16 +2213,12 @@ fn view(rental: &types::Rental, sku: Option<String>) -> Rental {
     }
 }
 
-/// A render's one rental (cl-1066), as its quote placed it: kept with the render's ask in its project's journal, and ordered by its walk.
+/// A render's one rental (cl-1066), as its quote priced it: kept with the render's ask in its project's journal, and ordered by its walk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RenderOrder {
     pub sku: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpus: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disk_gb: Option<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fallbacks: Vec<types::RentalFallback>,
     pub agreed: Agreed,
 }
 
@@ -2528,8 +2267,6 @@ pub(crate) struct Shape {
     /// The one provider to buy from: dev-only `--provider`.
     pub provider: Option<String>,
     pub agreed: Option<Agreed>,
-    /// Machines the Hub may buy instead, in order, at or below the asked one's price.
-    pub fallbacks: Vec<types::RentalFallback>,
     /// An OpenSSH public key root logs in with.
     pub ssh_key: Option<String>,
     /// Optional worker container image override (`--image` or `COZY_RENTAL_IMAGE`).
@@ -2553,7 +2290,6 @@ fn request(sku: &str, shape: Shape) -> (types::RentalRequest, String, MlDsa65Key
         accelerator_count: shape.gpus.map(i64::from),
         container_disk_gb: Some(i64::from(shape.disk_gb.unwrap_or(DISK_GB))),
         creator_public_key: URL_SAFE_NO_PAD.encode(signer.public_key()),
-        fallbacks: shape.fallbacks,
         // The Hub holds a media plane's token hash; machines serve bytes over Read instead.
         media_token_sha256: hex::encode(Sha256::digest(&random[4..36])),
         name: alias.clone(),
@@ -3023,7 +2759,6 @@ mod tests {
                     provider: None,
                     development: None,
                     image: None,
-                    fallbacks: vec![],
                 },
                 quote: types::RentalQuote {
                     price_usd_micros_per_hour: 100,

@@ -81,6 +81,7 @@ async fn plan(api: &Arc<Api>, key: &str, hub: &Origin, ask: &RunRequest) -> Resu
 }
 
 async fn plan_scoped(api: &Arc<Api>, key: &str, hub: &Origin, ask: &RunRequest) -> Result<Planned, Refusal> {
+    api::calcifer::machine_set(&ask.on).map_err(Refusal)?;
     if ask.project.is_none() { if let Some(code)=&ask.code { crate::maintenance_source::require(api,code).map_err(Refusal)?; } }
     // Unnamed, where it is made present: this computer's machine, else any rental there is.
     let on = match ask.on.as_slice() {

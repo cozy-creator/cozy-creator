@@ -88,7 +88,7 @@ impl UploadSource {
             detail,
         };
         match self {
-            Self::File(file, at) => crate::raw_weights::read_exact_at_file_ref(file, *at, buf)
+            Self::File(file, at) => cozytensors::direct::read_file_exact_at(file, buf, *at)
                 .map_err(|e| err(format!("read {} B at offset {at}: {e}", buf.len()))),
             Self::Bytes(bytes, at) => {
                 let src = (**bytes).as_ref();

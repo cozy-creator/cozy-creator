@@ -1990,6 +1990,19 @@ video.preview.on {
 .on-new .quoted p {
   margin: 2px 0 0;
 }
+/* Where a run goes, in a panel's width: the price it states is never cut off (cl-1548). */
+.onmachine > .row {
+  flex-wrap: wrap;
+}
+.onmachine > .row > .check {
+  min-width: 0;
+}
+.onmachine > .row > .field {
+  flex: none;
+}
+.onmachine > .row > .tb {
+  margin-left: auto;
+}
 .run {
   display: inline-flex;
   align-items: center;
@@ -2701,10 +2714,6 @@ button:disabled {
 }
 .sku:hover {
   background: var(--tint);
-}
-.sku.chosen {
-  background: var(--tint);
-  box-shadow: inset 0 0 0 1px var(--ember);
 }
 .sku b {
   font: var(--w-heading) var(--heading) var(--mono);

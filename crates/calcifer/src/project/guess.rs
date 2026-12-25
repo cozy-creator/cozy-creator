@@ -521,7 +521,7 @@ async fn staged(api: &Arc<Api>, project: &Arc<Project>, host: &Host, hub: &str, 
     };
     // Where its render would go, as a render's placement judges it (`super::well_placed`).
     let function = package.maker().ok().flatten().map(|renderer| renderer.function).unwrap_or_default();
-    let chosen = &super::well_placed(api, &up, chosen, hub, Some(&package), &function, &made, now);
+    let chosen = &super::well_placed(api, &up, chosen, Some(&package), &function, now);
     let On::Machine(machine) = &chosen.machine else { return Guessed::Nothing(Cow::Owned(format!("it would go to {}, no one machine", chosen.machine))) };
     // An encrypted project's guess goes only where its files and code may go ahead (`Calcifer::sealed_from`): to a computer added by
     // address nothing of it goes, its draft request included, until Paul rules such a computer trusted (cl-1123). Its render isn't held.

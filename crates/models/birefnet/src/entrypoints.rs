@@ -1,6 +1,5 @@
 //! Pure typed `#[entrypoint]` + `TypedEntrypointPackage` implementation of BiRefNet
-//! (`_/birefnet/remove_background`): ZERO raw request JSON parsing, ZERO legacy
-//! `ModelPlugin`/`ModelSession`, and ONE immutable [`BiRefNetResolvedRequest`] shared by
+//! (`_/birefnet/remove_background`): ZERO raw request JSON parsing and ONE immutable [`BiRefNetResolvedRequest`] shared by
 //! preparation and execution (`cr-455`).
 
 #![forbid(unsafe_code)]
@@ -301,7 +300,7 @@ fn birefnet_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering BiRefNet's `#[entrypoint]`
-/// (`remove_background`) with ZERO raw request JSON parsing and ZERO `ModelPlugin`/`ModelSession`.
+/// (`remove_background`) with ZERO raw request JSON parsing.
 pub fn package() -> TypedEntrypointPackage {
     TypedEntrypointPackage::new(&BIREFNET_SPEC)
         .with_entrypoint(&REMOVE_BACKGROUND_REGISTRATION, prepare_remove_background)
