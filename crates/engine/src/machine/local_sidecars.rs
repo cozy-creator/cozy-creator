@@ -314,7 +314,8 @@ impl Transport for HttpTransport<'_> {
         let moved = self.moved;
         self.run_async(async move {
             let network = |why: String| ProvisionError::new("network_error", why);
-            let total = tensorfs::fetch::length_pinned(url, None).await.map_err(|e| network(e.to_string()))?;
+            // Asked once: without a network the machine starts on what it has. The download itself is asked again.
+            let total = tensorfs::fetch::length_pinned_now(url).await.map_err(|e| network(e.to_string()))?;
             if total > MAX_DOWNLOAD_BYTES {
                 return Err(ProvisionError::new("download_too_large", format!("{url}: {total} of at most {MAX_DOWNLOAD_BYTES} bytes")));
             }
