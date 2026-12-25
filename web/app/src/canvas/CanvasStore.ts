@@ -4847,8 +4847,10 @@ export class CanvasStore {
         refused: (error) => {
           this.going.delete(id)
           const from = this.typedFrom.get(id)
-          for (const [field, base] of from ?? []) if (now || field in fields) base.sent = now ? base.value : undefined
           const cur = this.getById(id)
+          // The page still shows the old words of a field with nothing typed in it, until its news comes.
+          const typed = { ...draftsOf(cur), ...sentFieldsOf(cur) }
+          for (const [field, base] of from ?? []) if (field in fields || (now && field in typed)) base.sent = now ? base.value : undefined
           if (cur) {
             this.applyOverlayEvent(id, {
               type: "server_error",

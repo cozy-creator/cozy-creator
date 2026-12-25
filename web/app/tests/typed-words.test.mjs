@@ -172,6 +172,22 @@ it("puts nothing in twice when a choice is refused right after a save", async ()
   assert.deepEqual([calcifer.now.prompt, notes], ["p, a red fox in snow", ["refused"]])
 })
 
+it("keeps another window's words in a field with nothing typed in it, though their news comes after a refusal", async () => {
+  const calcifer = serving(), a = page(calcifer), b = page(calcifer)
+  a.type("prompt", "p one")
+  await a.settle()
+  for (const one of [a, b]) one.hear()
+  b.type("prompt", "p one, from B")
+  await b.settle()
+  a.typeRow(1, "it rains hard")
+  calcifer.remove(1)
+  await a.settle()
+  a.type("prompt", `${a.prompt()}!`)
+  await a.settle()
+  while (a.news.length) a.hear()
+  assert.deepEqual([...standing(calcifer), a.prompt(), a.notes], ["p one!, from B", ["a fox", "it rains hard", "the end"], "p one!, from B", ["words_moved"]])
+})
+
 it("keeps what's typed when the box can't be read after a refusal", async () => {
   const calcifer = serving(), { own, notes, hear, settle, type, typeRow, rows } = page(calcifer)
   own.unread = true
@@ -190,7 +206,7 @@ it("keeps what's typed when the box can't be read after a refusal", async () => 
 
 it("saves each letter once, in any order of typing, saving, refusals and news in two windows", async () => {
   // Only one window types in the rows: a page knows a row by its words, so one that both changed can come twice once another is removed.
-  const steps = ["row", "row", "prompt", "prompt", "go", "take", "answer", "answer", "hear", "hear", "hear", "remove", "choose"]
+  const steps = ["row", "row", "prompt", "prompt", "go", "take", "answer", "answer", "remove"]
   const wrong = []
   let refusals = 0
   for (let seed = 1; seed <= 1000; seed++) {
@@ -199,9 +215,19 @@ it("saves each letter once, in any order of typing, saving, refusals and news in
     const calcifer = serving(), windows = [page(calcifer), page(calcifer)]
     const log = [], typed = [], saved = new Set(), removed = new Set()
     const look = () => { for (const [letter] of JSON.stringify(standing(calcifer)).matchAll(/[A-Z]/g)) saved.add(letter) }
-    const hearAll = () => { for (const one of windows) while (one.news.length) one.hear() }
+    // In every other run the news comes late, to windows that have typed in both fields before: all at once at the end, as when a laptop wakes.
+    const late = seed % 2 === 0, next = [...steps, ...(late ? ["go", "take", "answer"] : ["hear", "hear", "hear", "choose"])]
+    const hearAll = () => { for (const one of windows) for (one.news.splice(0, late ? one.news.length - 1 : 0); one.news.length;) one.hear() }
+    if (late) {
+      windows[0].typeRow(0, "a fox.")
+      for (const one of windows) {
+        one.type("prompt", `${one.prompt()}.`)
+        await one.settle()
+        hearAll()
+      }
+    }
     for (let i = 0; i < 24; i++) {
-      const what = steps[below(steps.length)], w = below(2), one = windows[w], letter = String.fromCharCode(65 + typed.length)
+      const what = next[below(next.length)], w = below(2), one = windows[w], letter = String.fromCharCode(65 + typed.length)
       let more = ""
       one.own.unread = below(4) === 0
       if (what === "row") {
