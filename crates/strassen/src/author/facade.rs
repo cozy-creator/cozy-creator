@@ -1386,9 +1386,10 @@ pub trait RequestHost {
     fn model_ceiling_bytes(&self) -> Option<u64> {
         None
     }
-    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there,
-    /// but only the fewest experts, and with as few weights at a time as it can run with.
-    fn step_bytes(&self, _graph: &OpGraph) -> AuthorResult<(u64, u64)> {
+    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there and
+    /// those of the model's draft `head`, but only the fewest experts, and with as few weights at a
+    /// time as it can run with.
+    fn step_bytes(&self, _graph: &OpGraph, _head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
         Ok((0, 0))
     }
     /// How many tokens a conversation can have here, by the model that reads it: worked out once.
@@ -3426,7 +3427,9 @@ impl<'r> Request<'r> {
     /// what other models and conversations hold makes room. A longer one is refused
     /// ([`AuthorError::ContextLengthExceeded`]), unless its newest messages alone take most of that.
     pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<usize>> {
-        crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, s.consumed())
+        let wrap = |rec, lineage| self.wrap_tensor(rec, lineage);
+        let tokens = s.consumed();
+        crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, tokens, &wrap)
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this
@@ -7535,8 +7538,8 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.backend().engine().model_ceiling_bytes()
     }
 
-    fn step_bytes(&self, graph: &OpGraph) -> AuthorResult<(u64, u64)> {
-        self.session.step_bytes(graph)
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
+        self.session.step_bytes(graph, head)
     }
 
     #[allow(private_interfaces)]
