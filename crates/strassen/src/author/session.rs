@@ -1203,6 +1203,25 @@ impl AuthorSession {
         Ok(self.backend.alloc_zeroed_tensor(desc)?)
     }
 
+    /// [`Self::alloc_zeroed_tensor`] that [`Self::grow_tensor`] can make `reserve` bytes long.
+    pub fn alloc_zeroed_tensor_to_grow(
+        &mut self,
+        desc: TensorDesc,
+        reserve: u64,
+    ) -> AuthorResult<DeviceTensorId> {
+        Ok(self.backend.alloc_zeroed_tensor_to_grow(desc, reserve)?)
+    }
+
+    /// `handle`'s tensor with more rows along `axis`, zeros, where it lies; `None` if it can't.
+    pub fn grow_tensor(
+        &mut self,
+        handle: &DeviceTensorId,
+        desc: &TensorDesc,
+        axis: usize,
+    ) -> AuthorResult<Option<DeviceTensorId>> {
+        Ok(self.backend.grow_tensor(handle, desc, axis)?)
+    }
+
     pub fn readback_tensor(&mut self, handle: &DeviceTensorId) -> AuthorResult<Vec<u8>> {
         Ok(self.backend.readback_tensor(handle)?)
     }

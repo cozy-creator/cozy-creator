@@ -233,9 +233,10 @@ pub(super) fn collect_context_from_prompts(
                     Kind::Validation, "character_reference", format!("<{inner}>: {why}."),
                 );
                 let selected = asset.character_reference(&parsed, lock).map_err(invalid)?;
-                if let Some(previous) = characters.insert(j, selected.look) {
-                    if previous != selected.look {
-                        return Err(invalid("two Looks for the same Character require separate shots"));
+                let binding = (selected.look, selected.body.is_some());
+                if let Some(previous) = characters.insert(j, binding) {
+                    if previous != binding {
+                        return Err(invalid("use one Look and either Face or full references for each Character"));
                     }
                     continue;
                 }
@@ -255,11 +256,10 @@ pub(super) fn collect_context_from_prompts(
                         image_targets.push((digest, path));
                         Ok(())
                     };
-                    let separate_body = selected.face != selected.body;
                     add(&key, selected.face)?;
-                    if separate_body {
+                    if let Some(body) = selected.body {
                         let body_key = format!("@{key} body");
-                        add(&body_key, selected.body)?;
+                        add(&body_key, body)?;
                         // CLI reports one authored mention. Auto labels every
                         // image position, including the second view of one actor.
                         if own_asset.is_none() {
@@ -272,6 +272,9 @@ pub(super) fn collect_context_from_prompts(
                     }
                 }
                 continue;
+            }
+            if parsed.role.is_face() {
+                return Err(Error::new(Kind::Validation, "character_reference", format!("<{inner}> needs a Character with an approved Look.")));
             }
             let found_idx = found_idx.filter(|&j| {
                 parsed

@@ -1359,15 +1359,23 @@ fn owes_work(root: &FsPath) -> bool {
 /// Takes up what `store`'s project owed when the Calcifer before this one stopped.
 pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(), Error> {
     let project = store.project();
-    let mut walking = project.walking.lock().expect("walking lock");
-    if !*walking {
-        owe_unsent(store)?;
-    }
-    if project.folder.lock()?.owes() {
-        walk_under(api, project, &mut walking);
-    }
-    drop(walking);
+    carry_on(api, store, &mut project.walking.lock().expect("walking lock"))?;
     chat_work::go_on(api, project);
+    Ok(())
+}
+
+/// What `store`'s project owes goes on if no walk of it is going: its Calcifer was started since, or its last walk stopped with an error.
+/// The new walk takes each job in afresh, as nothing follows what the last one had begun.
+fn carry_on(api: &Arc<Api>, store: &journal::ProjectStore, walking: &mut bool) -> Result<(), Error> {
+    if *walking {
+        return Ok(());
+    }
+    let project = store.project();
+    owe_unsent(store)?;
+    *project.walker.lock().expect("walker lock") = Walker::default();
+    if project.folder.lock()?.owes() {
+        walk_under(api, project, walking);
+    }
     Ok(())
 }
 
@@ -3685,6 +3693,8 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     // The gate, then `walking`, then the writer: its read first, so the writes under `walking` are granted beside it and never queue.
     let _read = vault::read_gate_blocking(&project.root).map_err(Refusal)?;
     let mut walking = project.walking.lock().expect("walking lock");
+    let store = api.calcifer.project_store(&project.id)?;
+    carry_on(api, &store, &mut walking).map_err(Refusal)?;
     let joined = *walking;
     // Bind the receipt to concrete jobs under the admission lock. A new
     // same-name job on a later board must never be silently adopted.
@@ -3693,10 +3703,12 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     if receipt || join {
         let (mut walk, mut board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
         // A take told to stop answers nobody, whoever told it.
-        let store = api.calcifer.project_store(&project.id)?;
-        let stopping = |pending: &Pending| pending.run > 0 && store.run_by_number(pending.run).ok().flatten().is_none_or(|run| run.cancel_requested);
-        for (key, pending) in walk.pending.extract_if(.., |_, pending| stopping(pending)) {
-            board.jobs.retain(|job| job.id != pending.job_of(&key));
+        for (key, pending) in std::mem::take(&mut walk.pending) {
+            if pending.run > 0 && store.run_by_number(pending.run)?.is_none_or(|run| run.cancel_requested) {
+                board.jobs.retain(|job| job.id != pending.job_of(&key));
+            } else {
+                walk.pending.insert(key, pending);
+            }
         }
         takes = match receipt {
             true => actions::bind(&mut ask, &doc, &board, &walk, &mut lines).map_err(Refusal)?,

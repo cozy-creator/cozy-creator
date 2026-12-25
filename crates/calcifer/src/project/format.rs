@@ -1449,7 +1449,7 @@ impl Doc {
             if self.assets[j].character().is_some() {
                 // Report invalid selections in the binder rather than waiting
                 // for a tool-less node to render its missing take.
-                let files = self.assets[j].select_look(graph::mention(&read.said).and_then(|m| m.part))
+                let files = self.assets[j].select_look(graph::mention(&read.said))
                     .map(|view| view.files()).unwrap_or_default();
                 reads.push(ReadNow { name: read.said.clone(), asset: j, files, number: read.number });
                 continue;
@@ -1619,8 +1619,7 @@ impl Doc {
     fn read_signature(&self, i: usize, read: &ReadNow, tool: bool) -> Value {
         let of = &self.assets[read.asset];
         if of.character().is_some() {
-            let part = graph::mention(&read.name).and_then(|m| m.part);
-            return of.select_look(part).map_or(Value::Null, |view| view.signature(of));
+            return of.select_look(graph::mention(&read.name)).map_or(Value::Null, |view| view.signature(of));
         }
         let files: Vec<_> = read.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
         if tool || read.asset == i { json!({"files": files}) } else { json!({"description": of.description, "files": files}) }
