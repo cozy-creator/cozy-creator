@@ -59,6 +59,8 @@ struct Model {
     limits: Mutex<BTreeMap<&'static str, u64>>,
     /// The most its card has room for, which it finds out with more than 1,000.
     card: Mutex<Option<u64>>,
+    /// The longest it's best to let a chat get, if that's less than it reads.
+    target: Mutex<Option<u64>>,
     sums: Mutex<Sums>,
     /// It takes its time over a question that says HOLD.
     holds: Mutex<bool>,
@@ -86,7 +88,7 @@ fn facts<'a>(said: impl Iterator<Item = &'a str>) -> String {
 
 impl Model {
     fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), card: Mutex::default(), sums: Mutex::default(), holds: Mutex::new(true), heard: Mutex::default() })
+        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), card: Mutex::default(), target: Mutex::default(), sums: Mutex::default(), holds: Mutex::new(true), heard: Mutex::default() })
     }
 
     fn reads(&self, function: &'static str, limit: u64) {
@@ -133,7 +135,8 @@ impl Model {
             let message = format!("the conversation is {read} tokens and this model reads at most {limit}. Start a new one.");
             v1::Outcome { status: "failed".into(), reason: Some(v1::Reason { code: "context_length_exceeded".into(), message, origin: "request".into(), ..Default::default() }), ..Default::default() }
         } else {
-            let mut result = json!({"text": text, "finish_reason": finish, "context": {"tokens": read + tokens(&text), "limit": limit}});
+            let target = self.target.lock().unwrap().unwrap_or(limit);
+            let mut result = json!({"text": text, "finish_reason": finish, "context": {"tokens": read + tokens(&text), "limit": limit, "target": target}});
             if finish == "capacity" {
                 result["capacity_resource"] = json!("kv_cache");
             }
@@ -812,6 +815,36 @@ fn an_app_has_its_chat_summed_up_when_it_asks() {
         chat.model.sums(Sums::Empty);
         let unsummed = sends("responses", json!({"input": with(history(3), question("And?")), "context_management": managed})).await;
         assert_eq!((&unsummed["status"], kinds(&unsummed)), (&json!("completed"), vec!["message"]));
+        chat.down().await;
+    });
+}
+
+/// A chat is summed up before its target, though its model reads more: an app's too, unless it names a number, which counts up to what
+/// can be read. A summary reads all of it at once, and a question longer than the target is read.
+#[test]
+fn a_target_is_for_whoever_names_no_threshold() {
+    deep(async {
+        let chat = Chat::new(SMALL, 16_384).await;
+        *chat.model.target.lock().unwrap() = Some(4_096);
+        chat.talks_past(2).await;
+        assert!(chat.model.heard().iter().all(|heard| heard.summary || heard.all().iter().map(|message| tokens(words(&message["text"]))).sum::<u64>() < 4_096));
+        chat.asks(&format!("{} RECALL", "word ".repeat(5_000))).await;
+        let last = chat.shown("chat").await.pop().unwrap();
+        assert_eq!((last.2.as_str(), last.4), (FACTS, None));
+
+        let at = app(&chat).await;
+        for (turns, threshold, summed) in [(5, None, true), (5, Some(8_000), false), (9, Some(8_000), true), (13, Some(60_000), true)] {
+            let input: Vec<Value> = history(turns).into_iter().chain([json!({"role": "user", "content": "And?"})]).collect();
+            let mut managed = json!({"type": "compaction"});
+            if let Some(threshold) = threshold {
+                managed["compact_threshold"] = json!(threshold);
+            }
+            let body = json!({"model": SMALL, "input": input, "context_management": [managed]});
+            let response: Value = chat.http.post(format!("{at}/responses")).json(&body).send().await.unwrap().json().await.unwrap();
+            let last = chat.model.heard().pop().unwrap();
+            assert_eq!((kinds(&response).contains(&"compaction"), last.summary), (summed, summed), "{turns} turns, {threshold:?}: {response}");
+            assert_eq!(last.messages().len(), 2 * turns + if summed { 2 } else { 0 });
+        }
         chat.down().await;
     });
 }
