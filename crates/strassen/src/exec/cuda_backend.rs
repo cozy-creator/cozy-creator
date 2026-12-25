@@ -31351,6 +31351,74 @@ mod cr444_runtime_safety_tests {
         eprintln!("[pass] dense Q8_0 SwiGLU widths 1..=8 + 9/16 verified on live CUDA");
     }
 
+    /// Against the product in F64, for all rows `matvec_is_faster` takes, captured and replayed.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn dense_products_of_few_rows_are_right_to_a_rounding() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] dense_products_of_few_rows_are_right_to_a_rounding: no CUDA GPU");
+            return;
+        };
+        const K: usize = 1024;
+        let budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: Some(512 * 1024 * 1024),
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let value = |i: usize, seed: usize| (((i * 7919 + seed * 104_729) % 4001) as f32 - 2000.0) / 1000.0;
+        for (dtype, encoding) in [(DType::F32, WeightEncoding::F32), (DType::Bf16, WeightEncoding::Bf16)] {
+            let held = |v: f32| if dtype == DType::F32 { v } else { bf16_bits_to_f32(f32_to_bf16_bits(v)) };
+            let bytes = |v: &[f32]| -> Vec<u8> {
+                if dtype == DType::F32 {
+                    v.iter().flat_map(|v| v.to_le_bytes()).collect()
+                } else {
+                    v.iter().flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes()).collect()
+                }
+            };
+            for n in [16, 64, 256] {
+                assert!(matvec_is_faster(dtype, dtype, 3, n, K));
+                let w: Vec<f32> = (0..n * K).map(|i| held(value(i, 1))).collect();
+                let store = Arc::new(CheckpointWeightStore::new());
+                store.insert_bytes("model", "few.weight", vec![n, K], encoding, bytes(&w)).unwrap();
+                let config = LiveBackendConfig { enable_cuda_graphs: true, ..LiveBackendConfig::default() };
+                let mut be = LiveExecBackend::with_config(Arc::clone(&engine), config);
+                be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                for rows in (1..=9).filter(|rows| matvec_is_faster(dtype, dtype, *rows, n, K)) {
+                    let desc = TensorDesc::contiguous(vec![rows, K], dtype);
+                    let graph =
+                        Net::record(&[("x", desc)], store.as_ref(), |net, xs| net.linear("few", xs[0], n)).unwrap();
+                    let plan = compile_plan_for(&graph, &be, &budget).unwrap().plans.remove(0);
+                    for step in 0..4 {
+                        let x: Vec<f32> = (0..rows * K).map(|i| held(value(i, 2 + step))).collect();
+                        let inputs = BTreeMap::from([(graph.inputs[0], bytes(&x))]);
+                        let out = be.execute_plan_with_graph_capture(&graph, &plan, &inputs).unwrap();
+                        let got = &out.outputs[&graph.outputs[0]];
+                        assert_eq!(got.len(), rows * n * dtype.byte_size());
+                        for (i, got) in got.chunks_exact(dtype.byte_size()).enumerate() {
+                            let got = match *got {
+                                [a, b] => bf16_bits_to_f32(u16::from_le_bytes([a, b])),
+                                [a, b, c, d] => f32::from_le_bytes([a, b, c, d]),
+                                _ => unreachable!(),
+                            };
+                            let (x, w) = (&x[i / n * K..][..K], &w[i % n * K..][..K]);
+                            let terms = || x.iter().zip(w).map(|(x, w)| f64::from(*x) * f64::from(*w));
+                            let (want, size) = (terms().sum::<f64>(), terms().map(f64::abs).sum::<f64>());
+                            let rounding = if dtype == DType::F32 { 0.0 } else { want.abs() / 256.0 };
+                            assert!(
+                                (f64::from(got) - want).abs() <= rounding + size * 1e-6,
+                                "{dtype:?}, {rows} rows of {n}, step {step}, value {i}: {got}, not {want}"
+                            );
+                        }
+                    }
+                }
+                assert!(be.stats().cuda_graph_replays > 0);
+            }
+        }
+    }
+
     /// `cr-454` Blocker #1 regression guard: a Qwen3.5-style Q8_0 block (zero-center RMSNorm ->
     /// sibling Q8_0 projections + residual -> zero-center RMSNorm -> Q8_0 SwiGLU + down + residual
     /// -> final zero-center RMSNorm -> Q8_0 LM head) split into a prefix chunk followed by a short
