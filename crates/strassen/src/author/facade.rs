@@ -8371,7 +8371,7 @@ impl RequestHost for SessionRequestHost<'_> {
                 // Reclaim BOTH ephemeral arenas AND pinned weights + VMM/mempool VRAM back to
                 // CUDA/NVML so cross-process interactive borrowers see real freed VRAM on 24 GiB
                 // GPUs while live `Request` `DeviceBuf` tensors (`tensor_store`) stay intact and
-                // pinned weights re-upload cleanly from warm host RAM on resume (`M07`).
+                // pinned weights re-upload cleanly from warm host RAM on resume.
                 let engine = Arc::clone(sess.backend().engine());
                 let used_before = engine.mem_info().map_or(0, |(u, _)| u);
                 let pinned_before = sess.backend().resident_pinned_bytes();

@@ -41,7 +41,7 @@ fn paired_report_items(psnrs: &[f64]) -> EvalReport {
         .collect();
     let models = vec![rows[0].model.clone()];
     let agg = aggregate_report(&rows, &models, &Default::default());
-    let gate = evaluate_gate(&protocol, &agg, &GateThresholds::default(), None).unwrap();
+    let gate = evaluate_gate(&protocol, &agg, &GateThresholds::default()).unwrap();
     EvalReport::build(
         protocol,
         models,
@@ -107,7 +107,7 @@ fn partial_baseline_coverage_cannot_pass() {
     missing.paired_parity = None;
     rows.push(missing);
     let agg = aggregate_report(&rows, &report.models, &Default::default());
-    let gate = evaluate_gate(&report.protocol, &agg, &GateThresholds::default(), None).unwrap();
+    let gate = evaluate_gate(&report.protocol, &agg, &GateThresholds::default()).unwrap();
     assert_eq!(gate.verdict, Verdict::Fail);
 }
 

@@ -338,6 +338,10 @@ impl<T> From<String> for MediaOr<T> {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One media reference bound inside a structured [`PromptInput`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptReference {
@@ -347,6 +351,10 @@ pub struct PromptReference {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_owner: Option<String>,
 }
 
 /// Plain text prompt or structured prompt with ordered media references.

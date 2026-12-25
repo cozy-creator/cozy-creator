@@ -359,42 +359,6 @@ impl Dinov2Config {
         }
     }
 
-    /// `facebook/dinov2-large` (ViT-L/14, `hidden=1024`, `24` layers, `16` heads, `0` registers).
-    pub fn dinov2_large() -> Self {
-        Self {
-            image_size: DEFAULT_DINOV2_IMAGE_SIZE,
-            resize_shortest_edge: DEFAULT_DINOV2_RESIZE_SHORTEST_EDGE,
-            patch_size: 14,
-            num_channels: 3,
-            hidden_size: 1024,
-            intermediate_size: 4096,
-            num_hidden_layers: 24,
-            num_attention_heads: 16,
-            num_register_tokens: 0,
-            use_swiglu_ffn: false,
-            qkv_bias: true,
-            patch_bias: true,
-            pos_grid_size: 16,
-            layer_norm_eps: DINOV2_LAYER_NORM_EPS,
-        }
-    }
-
-    /// `facebook/dinov2-with-registers-base` (ViT-B/14 + 4 register tokens).
-    pub fn dinov2_with_registers_base() -> Self {
-        Self {
-            num_register_tokens: 4,
-            ..Self::dinov2_base()
-        }
-    }
-
-    /// `facebook/dinov2-with-registers-large` (ViT-L/14 + 4 register tokens).
-    pub fn dinov2_with_registers_large() -> Self {
-        Self {
-            num_register_tokens: 4,
-            ..Self::dinov2_large()
-        }
-    }
-
     /// Tiny deterministic DINOv2 config for fast CPU unit tests (`16x16`, patch `4`, `hidden=16`,
     /// `2` layers, `2` heads).
     pub fn tiny_test(num_register_tokens: usize, use_swiglu_ffn: bool) -> Self {
@@ -456,16 +420,6 @@ impl Dinov2Config {
     pub fn num_patches(&self) -> usize {
         let g = self.grid_size();
         g * g
-    }
-
-    #[inline]
-    pub fn num_tokens(&self) -> usize {
-        1 + self.num_register_tokens + self.num_patches()
-    }
-
-    #[inline]
-    pub fn head_dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
     }
 
     /// Auto-detect [`Dinov2Config`] directly from a normalized `.safetensors` tensor map (no
@@ -916,10 +870,6 @@ fn dinov2_video_consistency_from_unit_embs(embs: &[Vec<f64>]) -> f64 {
 }
 
 impl SubjectSimilarityScorer for NativeDinov2Scorer {
-    fn name(&self) -> &str {
-        &self.label
-    }
-
     fn score_subject_pair(&self, reference: &RgbImage, candidate: &RgbImage) -> Result<f64> {
         self.dinov2_i(reference, candidate)
     }

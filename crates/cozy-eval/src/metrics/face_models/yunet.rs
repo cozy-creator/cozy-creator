@@ -522,10 +522,6 @@ pub struct YuNetPreprocess {
     pub orig_w: usize,
     /// Original image height before any downscale or padding.
     pub orig_h: usize,
-    /// Resized image width before pad-to-32.
-    pub resized_w: usize,
-    /// Resized image height before pad-to-32.
-    pub resized_h: usize,
     /// Zero-padded width (multiple of `divisor`).
     pub pad_w: usize,
     /// Zero-padded height (multiple of `divisor`).
@@ -603,8 +599,6 @@ pub fn preprocess_yunet_input(
         nchw,
         orig_w,
         orig_h,
-        resized_w,
-        resized_h,
         pad_w,
         pad_h,
         inv_scale_x: (orig_w as f32) / (resized_w as f32),

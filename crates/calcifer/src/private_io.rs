@@ -46,19 +46,33 @@ pub(crate) fn cache(scope: Option<&Scope>, ordinary: PathBuf, name: &str) -> Res
     Ok(dir)
 }
 
+/// Calcifer's log says `what` happened to a project, never which one. `detail`, which may name something of it, goes to its own log.
+pub(crate) fn warn_of(storage: &Path, what: &str, detail: impl FnOnce() -> String) {
+    tracing::warn!("a project: {what}");
+    diagnose(storage, || format!("{what}: {}", detail()));
+}
+
 /// Tests only (`calcifer.diagnostics`): `line`, timed, at the end of its project's own log, `.vault-calcifer/diagnostics/walk.log` under
 /// `storage`, its folder's `dir` (a plain project's folder, an encrypted one's readable view). Never Calcifer's log, where a locked
-/// project leaves nothing of itself; a locked view takes nothing.
+/// project leaves nothing of itself.
 pub(crate) fn diagnose(storage: &Path, line: impl FnOnce() -> String) {
     use std::io::Write as _;
-    if !crate::health::diagnostics() || crate::project::vault::require_path(storage).is_err() {
-        return;
+    if !crate::health::diagnostics() { return; }
+    if let Some(mut log) = own_log(storage) {
+        let _ = log.write_all(format!("{:.3} {}\n", jiff::Timestamp::now(), line()).as_bytes());
     }
-    let dir = storage.join(".vault-calcifer").join("diagnostics");
-    let line = format!("{:.3} {}\n", jiff::Timestamp::now(), line());
-    let _ = fs::create_dir_all(&dir)
-        .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(dir.join("walk.log")))
-        .and_then(|mut file| file.write_all(line.as_bytes()));
+}
+
+/// The own log of the project at `storage`. A locked view has none, nor has an encrypted project's own folder, or one that's gone.
+pub(crate) fn own_log(storage: &Path) -> Option<fs::File> {
+    use crate::project::{Folder, vault};
+    if vault::require_path(storage).is_err() || vault::encrypted(storage) || !Folder::is_project(storage) { return None; }
+    let mut dir = storage.to_owned();
+    for part in [".vault-calcifer", "diagnostics"] {
+        dir.push(part);
+        let _ = fs::create_dir(&dir);
+    }
+    fs::OpenOptions::new().create(true).append(true).open(dir.join("walk.log")).ok()
 }
 
 #[derive(Clone)]
@@ -233,7 +247,7 @@ pub(crate) fn descriptor_for_mounted(
 pub(crate) fn left_copy(from: &Path, to: &Path) {
     let token = |view: &Path| read_marker(view).ok().map(|marker| marker.token);
     if token(to).is_some_and(|own| token(from) == Some(own)) && let Err(error) = fs::remove_file(from.join(LOCAL_PRIVATE_MARKER)) {
-        tracing::warn!("{}: its copy of {}'s execution marker stays: {error}", from.display(), to.display());
+        tracing::warn!("a project: a copy keeps the execution marker it came with: {error}");
     }
 }
 

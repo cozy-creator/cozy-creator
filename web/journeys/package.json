@@ -7,7 +7,6 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
-    "test:unit": "node --test video-verify.test.ts",
     "test:cpu": "playwright test --grep-invert @gpu",
     "test:gpu": "playwright test --grep @gpu",
     "smoke": "playwright test --config smoke.config.ts",

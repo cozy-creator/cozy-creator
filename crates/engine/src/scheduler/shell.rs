@@ -77,7 +77,7 @@ pub(crate) struct GpuOccupancy {
     pub(crate) worker_incarnation: u64,
 }
 
-/// Correlated `M07` yield/pause/resume lifecycle event emitted to `config::MACHINE` and optional
+/// Correlated yield/pause/resume lifecycle event emitted to `config::MACHINE` and optional
 /// run-log hooks (`cl-1445`, `cr-497`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PreemptionLogRecord {

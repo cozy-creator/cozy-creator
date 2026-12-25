@@ -23,6 +23,7 @@ pub(crate) enum Input<'a> {
 /// One component: its tensors as the import planned them, and as they are stored.
 pub(crate) struct Held<'a> {
     pub comp: Component,
+    pub arch: String,
     /// Neither its source nor the caller says what it is.
     pub unrecognized: bool,
     pub plan: plan::Plan,
@@ -68,6 +69,7 @@ pub(crate) fn hold<'a>(
             unrecognized: named.is_none() && detected.is_none(),
             inputs: inputs.remove(comp.name.as_str()).unwrap_or_default(),
             comp: comp.clone(),
+            arch: arch.to_owned(),
         });
     }
     Ok(held)
@@ -183,8 +185,30 @@ impl Held<'_> {
     }
 }
 
-/// Refuses a model some of whose parts are in encodings no kernel computes with.
-pub(crate) fn runnable(held: &[Held]) -> crate::err::Result<()> {
+/// The architectures a package's slot loads, by component; `*`: it takes any component that is one of these. One it doesn't name can be anything.
+pub type Archs = BTreeMap<String, Vec<String>>;
+
+/// Why a model with these `parts` (each one with weights, and its architecture) isn't one that `archs` load, when that's certain: what an
+/// import didn't recognize may be one of them.
+pub fn cant_load<'a>(archs: &Archs, parts: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String> {
+    let parts: Vec<_> = parts.collect();
+    let may_run = |loaded: &[String], arch: &str| arch == COZY_ARCH_UNRECOGNIZED || loaded.iter().any(|loaded| loaded == arch);
+    let named = parts.iter().find(|(part, arch)| archs.get(*part).is_some_and(|loaded| !may_run(loaded, arch)));
+    let none_runs = || archs.get("*").is_some_and(|loaded| !parts.iter().any(|(_, arch)| may_run(loaded, arch)));
+    match (named, parts.as_slice()) {
+        (Some((part, _)), _) => Some(format!("its {part} is of a kind that this version of Cozy can't run here.")),
+        (None, [(part, _)]) if none_runs() => Some(format!("its {part} is of a kind that this version of Cozy can't run here.")),
+        (None, [_, ..]) if none_runs() => Some("none of its parts is of a kind that this version of Cozy can run here.".into()),
+        _ => None,
+    }
+}
+
+/// Refuses a model of an architecture that `archs` rule out, or some of whose parts are in encodings no kernel computes with.
+pub(crate) fn runnable(held: &[Held], archs: &Archs) -> crate::err::Result<()> {
+    let parts = held.iter().filter(|h| !h.comp.tensors.is_empty()).map(|h| (h.comp.name.as_str(), h.arch.as_str()));
+    if let Some(why) = cant_load(archs, parts) {
+        return crate::err::refuse(crate::err::Code::ARCH_CANT_RUN, why);
+    }
     let foreign = held.iter().map(|h| (h.comp.name.clone(), h.foreign().map(ExecLayout::shown).collect::<BTreeSet<_>>()));
     let foreign: BTreeMap<_, _> = foreign.filter(|(_, encodings)| !encodings.is_empty()).collect();
     match foreign.is_empty() {

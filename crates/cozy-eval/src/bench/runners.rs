@@ -186,7 +186,6 @@ fn round3(v: f64) -> f64 {
 #[derive(Debug, Clone)]
 pub struct RewriteOutcome {
     pub rewritten_prompt: String,
-    pub profile_id: Option<String>,
     pub rewrite_s: f64,
 }
 
@@ -271,7 +270,7 @@ impl PromptRewriter {
         let deleted = self.project.delete("rewrite");
         let rewrite = rewrite?;
         deleted?;
-        Ok(RewriteOutcome { rewritten_prompt: rewrite.prompt, profile_id: rewrite.rewriter_label, rewrite_s: round3(rewrite.latency.as_secs_f64()) })
+        Ok(RewriteOutcome { rewritten_prompt: rewrite.prompt, rewrite_s: round3(rewrite.latency.as_secs_f64()) })
     }
 }
 
@@ -292,7 +291,6 @@ pub struct CozyRunnerConfig {
     /// Passed strictly via `cozy run --attention-kernel <kernel>` — zero env vars.
     pub kernel_setting: Option<String>,
     pub warm_runs: usize,
-    pub timeout_secs: u64,
     pub refresh: bool,
     pub dry_run: bool,
 }
@@ -308,7 +306,6 @@ impl Default for CozyRunnerConfig {
             lane: None,
             kernel_setting: None,
             warm_runs: 1,
-            timeout_secs: 600,
             refresh: false,
             dry_run: false,
         }
@@ -852,11 +849,6 @@ impl CozyRunner {
         };
         cache.put_record(&rec)?;
         Ok(rec)
-    }
-
-    /// Query `cozy run show <run_id> --full --json` (with `COZY_HOME` removed) and parse JSON.
-    pub fn fetch_run_show_json(&self, run_id: &str) -> Result<Value> {
-        self.fetch_run_show_in(run_id, None)
     }
 
     fn fetch_run_show_in(&self, run_id: &str, dir: Option<&Path>) -> Result<Value> {
@@ -1712,7 +1704,6 @@ pub enum PodRentOutcome {
 pub struct RentedPod {
     cozy_bin: PathBuf,
     pod_name: String,
-    gpu_sku: String,
     rented_sku: String,
     stop_keepalive: Arc<AtomicBool>,
     keepalive_handle: Option<JoinHandle<()>>,
@@ -1723,16 +1714,6 @@ impl RentedPod {
     /// Cozy machine/pod name (`--on <name>` / `cozy machine ssh <name>`).
     pub fn name(&self) -> &str {
         &self.pod_name
-    }
-
-    /// Canonical [`GpuProfile::id`] this pod represents.
-    pub fn gpu_sku(&self) -> &str {
-        &self.gpu_sku
-    }
-
-    /// Concrete GPU SKU rented (may be a fallback such as `h100-nvl`).
-    pub fn rented_sku(&self) -> &str {
-        &self.rented_sku
     }
 
     /// Explicitly tear down the pod now (idempotent; also called automatically on `Drop`).
@@ -1887,7 +1868,6 @@ impl PodManager {
                     let mut guard = RentedPod {
                         cozy_bin: self.cozy_bin.clone(),
                         pod_name: leaked_name,
-                        gpu_sku: canonical.clone(),
                         rented_sku: sku.clone(),
                         stop_keepalive: Arc::new(AtomicBool::new(true)),
                         keepalive_handle: None,
@@ -1921,7 +1901,6 @@ impl PodManager {
             let mut rented = RentedPod {
                 cozy_bin: self.cozy_bin.clone(),
                 pod_name: pod_name.clone(),
-                gpu_sku: canonical.clone(),
                 rented_sku: sku.clone(),
                 stop_keepalive: Arc::clone(&stop_flag),
                 keepalive_handle: None,
@@ -1991,13 +1970,6 @@ pub fn detect_machine_info(cozy_bin: &Path, pod_name: &str) -> Option<MachineBui
     }
     let val: Value = serde_json::from_slice(&out.stdout).ok()?;
     Some(extract_machine_info_from_json(&val))
-}
-
-/// Auto-detect the canonical GPU SKU slug for a Cozy machine/pod by calling
-/// `cozy machine show <pod> --json` and inspecting `rental.sku`, `rental.accelerator`,
-/// and `status.gpus[0].name`.
-pub fn detect_machine_gpu(cozy_bin: &Path, pod_name: &str) -> Option<String> {
-    detect_machine_info(cozy_bin, pod_name).and_then(|info| info.gpu_sku)
 }
 
 fn extract_sha_from_build_metadata(version: &str) -> Option<String> {

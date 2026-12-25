@@ -4,7 +4,7 @@ import { useNavigate, useSearchParams } from "react-router-dom"
 import { useConnection } from "../../app/Connection"
 import { useReloadHold } from "../../app/reload"
 import { useProjectId, useTo } from "../../app/Shell"
-import type { AskedPrompt, RunRequest, Submitted, Target } from "../../api/calcifer"
+import { RUNTIME_ENVELOPE_FIELDS, type AskedPrompt, type RunRequest, type Submitted, type Target } from "../../api/calcifer"
 import type { TargetInterface, TargetRequest } from "../../types"
 import { say } from "../../ui/notes"
 import { AsWritten, Failure, useRewriterSetting } from "../common"
@@ -69,7 +69,8 @@ function Asking({ target, resolved, id, startInput, asked }: { target: string; r
   const files = useFiles([], id)
   const iface = resolved.interface as TargetInterface
   const entry = (iface.functions ?? iface.entrypoints)?.find((candidate) => candidate.name === resolved.function)
-  const fields = useMemo(() => (resolved.request as TargetRequest | null | undefined)?.fields ?? [], [resolved])
+  const request = resolved.request as TargetRequest | null | undefined
+  const fields = useMemo(() => request?.fields ?? [], [request])
   const declared = useMemo(() => new Set(fields.map((field) => field.name)), [fields])
   const [values, setValues] = useState<Record<string, unknown>>(startInput ?? {})
   const [mode, setMode] = useState<"form" | "text">("form")
@@ -98,8 +99,8 @@ function Asking({ target, resolved, id, startInput, asked }: { target: string; r
     plain !== wasPlain
   useReloadHold(hasUnsentInput)
 
-  // What Run again brought that this release doesn't declare goes on being sent, and says so. `models` is what it chose, which `input` takes.
-  const extra = Object.keys(values).filter((name) => !declared.has(name) && name !== "models")
+  // What Run again brought that this release refuses: the person leaves it out. `models` is what it chose, which `input` takes.
+  const extra = request?.open ? [] : Object.keys(values).filter((name) => !declared.has(name) && name !== "models" && !RUNTIME_ENVELOPE_FIELDS.includes(name))
   const unreadable = Object.values(values).includes(UNREADABLE)
 
   const toText = () => {
@@ -177,9 +178,12 @@ function Asking({ target, resolved, id, startInput, asked }: { target: string; r
             return next
           })} />
           {extra.length > 0 && (
-            <p className="warn">
-              This release doesn't take {extra.join(", ")}. They're sent anyway, and Cozy drops what it can't use and tells you.
-            </p>
+            <div className="row center">
+              <p className="warn">This release doesn't take {extra.join(", ")}, so it refuses the run.</p>
+              <button type="button" className="tb" onClick={() => setValues((now) => Object.fromEntries(Object.entries(now).filter(([name]) => !extra.includes(name))))}>
+                Leave out
+              </button>
+            </div>
           )}
           {unreadable && <p className="warn">A field above isn't valid yet, so this can't run.</p>}
         </>
@@ -215,7 +219,6 @@ function Asking({ target, resolved, id, startInput, asked }: { target: string; r
                 <code>{label}</code> is a file from the earlier run.
               </p>
             ))}
-          <p className="muted">Fields the function doesn't take are dropped, with a warning on the run.</p>
         </>
       )}
       {rewritable && <AsWritten checked={rewriter === "off"} fixed={settingsOff} onChange={setPlain} />}

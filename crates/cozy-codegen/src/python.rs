@@ -66,6 +66,8 @@ class PromptReference(TypedDict, total=False):
     media: MediaInput
     role: str | None
     description: str | None
+    use_audio: bool
+    voice_owner: str | None
 
 
 class PromptObject(TypedDict, total=False):

@@ -2484,7 +2484,7 @@ mod tests {
             let lock = Lock::default();
             Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap().stand(&lock)[0].basis.clone().unwrap()
         };
-        assert_eq!(basis(vec![("duration_s", json!(8)), ("audio", json!("mute"))]), basis(vec![]));
+        assert_eq!(basis(vec![("duration_s", json!(8)), ("hear_source_audio", json!(true)), ("generate_audio", json!(false))]), basis(vec![]));
         assert_ne!(basis(vec![("aspect_ratio", json!("1:1"))]), basis(vec![]));
     }
 

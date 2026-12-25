@@ -492,6 +492,10 @@ pub struct SlotSpec {
     pub min_bits: Option<u8>,
     /// Optional encoded-leaves policy (`"accept"`, `"refuse"`).
     pub encoded_leaves: Option<&'static str>,
+    /// Optional: the architectures its loader runs, by component (`&[("model", &["cozy.qwen3.lm/1"])]`), or under `*` when it takes any
+    /// component that is one of them. A model of another one is refused before its weights are downloaded; a component not named here can
+    /// be anything.
+    pub archs: &'static [(&'static str, &'static [&'static str])],
     /// Optional placeable component list (`["text_encoder"]`).
     pub placeable: &'static [&'static str],
     /// Optional human-readable slot label for Canvas `ModelPicker` (e.g. `"Speed-up LoRA"`).
@@ -541,6 +545,7 @@ impl SlotSpec {
         phase: None,
         min_bits: None,
         encoded_leaves: None,
+        archs: &[],
         placeable: &[],
         label: None,
         primary: None,
@@ -2025,6 +2030,10 @@ fn emit_slot_json(fn_name: &str, slot: &SlotSpec) -> Value {
             "encoded_leaves".into(),
             Value::String(encoded_leaves.to_owned()),
         );
+    }
+    if !slot.archs.is_empty() {
+        let archs = slot.archs.iter().map(|&(component, archs)| (component.to_owned(), json!(archs)));
+        m.insert("archs".into(), Value::Object(archs.collect()));
     }
     if !slot.placeable.is_empty() {
         m.insert("placeable".into(), json!(slot.placeable));

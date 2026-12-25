@@ -688,10 +688,10 @@ mod tests {
         // An `edit_frame` says the shape itself.
         assert!(offered(&image, json!({"prompt": "zoom in", "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}})).is_empty());
 
-        let generate = marked("minimax-h3", "generate", &["duration_s", "audio"]);
-        assert_eq!(offered(&generate, json!({"prompt": "a sunset"})), ["duration_s", "audio"]);
+        let generate = marked("minimax-h3", "generate", &["duration_s", "generate_audio"]);
+        assert_eq!(offered(&generate, json!({"prompt": "a sunset"})), ["duration_s", "generate_audio"]);
         // `duration` is another name of `duration_s`.
-        assert_eq!(offered(&generate, json!({"prompt": "a sunset", "duration": 5.0})), ["audio"]);
+        assert_eq!(offered(&generate, json!({"prompt": "a sunset", "duration": 5.0})), ["generate_audio"]);
     }
 
     /// What the page shows is what's sent: it draws an unset field's default, and a shape's ratio beside "Auto" (xs-291).

@@ -32,5 +32,26 @@ Stay **strictly grounded** in what is visible in the attached media plus only th
 2. `summary:` — one concise overview line prefixed with `[reference generation]` (or `[video editing]` when editing a plate with `role: "edit"`).
 3. `retention_analysis:` — state `fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` for each defined media label according to the user's intent (use `partially_preserved` when a subject/edit-plate adapts into motion or receives requested changes; group multiple photos of the same person together and never invent `attribute_transfer` between them). Preserve untouched elements only where the user did not ask to change them.
 4. `detailed_description:` — concise shot description starting with `[Shot 1] ...` faithfully carrying out the user's requested action/edit (with consistent visible skin tone on character swaps where exposed) without inventing unrequested motion, outfits, or extra subjects.
-5. `overall_soundscape:` — `N/A` when editing a video plate with original audio preserved, when the clip is silent, or when no sound is implied; otherwise natural ambient/diegetic sound implied directly by the scene. Never invent unrequested speech or lip-syncing.
+5. `overall_soundscape:` — `N/A` only when silence was requested or the clip has no audio track (e.g., muted output or a silent plate with `generate_audio: false`); when keeping active source/`<Audio 1>` audio via Exact Audio Lock or generating audio, describe the natural ambient/diegetic sound or speech rhythm implied by the scene so the model preserves lip-sync and beat alignment. Never invent unrequested speech or lip-syncing.
 6. `non_diegetic_music:` — music only if the user explicitly asked for music; otherwise `N/A`.
+
+## Dialogue, Speaker Tags & Voice-Timbre Reference
+- Wrap explicit spoken lines in `<d>...</d>` directly inside `integrated_multimodal_description:` or `detailed_description:`. Never invent dialogue unless the user asked for speech.
+- Number speaking characters `(S1)`, `(S2)`, ... immediately after their subject label when introduced or speaking (e.g. `<Subject 1> (S1) says <d>Welcome aboard.</d>`).
+- Optional language tags (`<english>`, `<chinese>`, `<mandarin>`, `<cantonese>`, `<japanese>`, `<korean>`, `<spanish>`, `<french>`, `<german>`, etc.) may precede dialogue inside `<d>...</d>` when specifying a language explicitly (e.g. `<d><japanese>おはよう。</d>`).
+- When an attached `<Audio N>` is a **voice-timbre reference** for a character, define it in `subject_definitions:` as `<Audio 1> is the voice-timbre reference for <Subject 1> (S1).`, include `audio reference` in `summary:`'s bracketed task list (`[reference generation + audio reference]`), and attribute spoken lines to `<Subject 1> (S1)` using `<d>...</d>`.
+
+## Audio Reuse vs. Audio Reference & Orthogonal Audio Controls
+- In Ref2VA prompts with `<Audio N>` or a `<Video N>` soundtrack:
+  - Use **`audio reuse`** in `summary:` (`[... + audio reuse]`) and **`fully_copy`** or **`partially_copy`** in `retention_analysis:` when keeping or adapting a supplied track:
+    - `<Audio 1>: fully_copy - ...` keeps the supplied audio unchanged as the target track.
+    - `<Audio 1>: partially_copy - ...` adapts timing, acoustics, or ambience from `<Audio 1>` to match the edited video.
+  - Use **`audio reference`** in `summary:` (`[... + audio reference]`) when `<Audio 1>` guides voice timbre (`(S1)`), vocal style, or acoustic reference for newly synthesized sound.
+- MiniMax-H3 exposes two orthogonal audio booleans on both `generate` and `edit`:
+  - `hear_source_audio` (default `true` on `edit`, `false` on `generate`): feeds the source video's audio (or attached `<Audio 1>`) into the model at target `rotary_time` for Exact Audio Lock lip-sync and beat alignment, and copies it verbatim onto the output when `generate_audio` is `false`.
+  - `generate_audio` (default `false` on `edit`, `true` on `generate`): synthesizes new synchronized audio through the Audio VAE.
+  - **Four combinations:**
+    - `hear_source_audio: true, generate_audio: false` (default on `edit`) — Exact Audio Lock: preserve original / `<Audio 1>` audio verbatim while syncing lips and movement to it (describe the active speech/rhythm naturally when audio is present; `overall_soundscape: N/A` and `non_diegetic_music: N/A` only when the source is silent).
+    - `hear_source_audio: true, generate_audio: true` — re-synthesize or adapt synchronized audio conditioned on the source video or `<Audio 1>` (`partially_copy` / `audio reference`).
+    - `hear_source_audio: false, generate_audio: false` — mute / silent video with no audio track (`overall_soundscape: N/A`, `non_diegetic_music: N/A`).
+    - `hear_source_audio: false, generate_audio: true` (default on `generate`) — synthesize fresh synchronized audio from scratch (ignores source video audio, while still honoring any attached `<Audio 1>` voice-timbre or audio reference).

@@ -123,8 +123,9 @@ pub(crate) struct Calcifer {
     canceling: Mutex<HashSet<String>>,
     /// Queued runs told to cancel on their machine to go to another that finishes them sooner (cl-1073), by id: where each goes.
     moving: Mutex<HashMap<RunId, String>>,
-    /// The runs whose project's folder was moved as they went (`moved_from_under`).
-    left_behind: Mutex<HashSet<RunId>>,
+    /// The runs whose project's folder was moved as they went (`moved_from_under`), and when that was seen: one that leaves its machine's
+    /// line later has its files where the project is open now, as it waits there for the folder.
+    left_behind: Mutex<HashMap<RunId, i64>>,
     machines: Mutex<HashMap<String, Machine>>,
     tasks: Mutex<JoinSet<()>>,
     /// Orders staging a run's inputs against deleting a settled run's.
@@ -1204,7 +1205,8 @@ impl Calcifer {
 
     /// `project`'s folder isn't where its runs began (`moved_from_under`).
     pub(crate) fn folder_moved(&self, project: &str) {
-        lock(&self.left_behind).extend(self.routed(project));
+        let now = store::now_ms();
+        lock(&self.left_behind).extend(self.routed(project).into_iter().map(|id| (id, now)));
     }
 
     /// Refused once run `id`'s project isn't where it's open. Asked before its folder is: a copy on its way there takes nothing written into
@@ -1230,7 +1232,7 @@ impl Calcifer {
     /// Whether run `id`'s project was moved since `machine` took the run, and that's this computer's, which works in the folder where the
     /// run began. Told once.
     fn moved_from_under(&self, id: &RunId, machine: &str) -> bool {
-        lock(&self.left_behind).remove(id) && machine == "local"
+        lock(&self.left_behind).remove(id).is_some() && machine == "local"
     }
 
     /// Sends run `id` again, `moved_from_under`. False: it can't be.
@@ -1768,7 +1770,7 @@ impl Calcifer {
                     run.name, stalled.machine
                 ),
             };
-            warn!(run = %id, "{}", warning.message);
+            warn!(run = %id, "no progress for {minutes}m on {}{rate}", stalled.machine);
             if let Err(e) = self.warn(&id, &warning) {
                 warn!(run = %id, "{e}");
             }
@@ -3827,6 +3829,9 @@ impl Calcifer {
                     {
                         // What it waits for, kept with the run as its stages are: `cozy run watch --once` and its cells read when it began.
                         batch.logs.push((frame.at_ms, "stage".into(), reason));
+                    }
+                    if state.starting_at_ms > 0 && machine == "local" {
+                        lock(&self.left_behind).retain(|run, seen| run != id || *seen > state.starting_at_ms as i64);
                     }
                     if state.started_at_ms > 0 {
                         batch.started_at_ms = Some(state.started_at_ms as i64);
