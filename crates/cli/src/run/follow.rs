@@ -575,7 +575,8 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
             record = record.field("traceback", output::cut(ctx, &reason.detail, true));
         }
         if let Some(machine) = run.machine.as_deref().filter(|_| run.status == Status::Failed) {
-            record = record.field("full log", format!("cozy machine logs {machine} -n 0"));
+            let named = run.machine_number.map(|number| format!(" (it's run {number} there)")).unwrap_or_default();
+            record = record.field("full log", format!("cozy machine logs {machine} -n 0{named}"));
         }
     }
     for item in for_people(run) {

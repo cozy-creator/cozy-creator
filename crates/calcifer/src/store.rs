@@ -330,6 +330,8 @@ pub(crate) struct RunRow {
     pub cancel_requested: bool,
     /// The last machine sequence whose durable effect is recorded here.
     pub cursor: u64,
+    /// Its number on its machine, whose log names it so.
+    pub machine_number: Option<u64>,
     pub machine_state: Option<String>,
     pub status: Option<Status>,
     pub reason: Option<Reason>,
@@ -1572,7 +1574,7 @@ pub(crate) trait RunJournal {
                 _ => {
                     retried(tx, id, &text)?;
                     tx.execute(
-                        "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_state = NULL, accepted_at = NULL, started_at = NULL, machine = ?3
+                        "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL, machine = ?3
                          WHERE id = ?1",
                         params![id, row.attempt + 1, machine],
                     )?
@@ -2879,7 +2881,7 @@ fn put_machine_in(tx: &Transaction, machine: &MachineRow) -> Result<()> {
 
 const RUN_COLUMNS: &str = "id, number, kind, target, hub, machine, pinned, spec, out_dir, state, cancel_requested,
     cursor, machine_state, status, reason_code, reason, state_seq, created_at, accepted_at, settled_at, warnings,
-    inputs, outcome, wants, agreed, started_at, cozy_project_root(), owner, attempt";
+    inputs, outcome, wants, agreed, started_at, cozy_project_root(), owner, attempt, machine_number";
 
 const RUN_LIST_SCOPE: &str = "FROM runs WHERE number < ?1
     AND (?2 IS NULL OR CASE state WHEN 'accepted' THEN 'in_progress' WHEN 'settled' THEN status ELSE 'queued' END = ?2)
@@ -3016,6 +3018,7 @@ fn run_row(r: &Row) -> rusqlite::Result<Result<RunRow>> {
             },
             cancel_requested: r.get(10)?,
             cursor: r.get::<_, i64>(11)? as u64,
+            machine_number: r.get::<_, Option<i64>>(29)?.map(|number| number as u64),
             machine_state: r.get(12)?,
             status: match status.as_deref() {
                 None => None,
@@ -3331,7 +3334,7 @@ fn again(tx: &Transaction, row: &RunRow, elsewhere: bool, said: &str, why: &str)
     let id = row.id.as_str();
     retried(tx, id, why)?;
     tx.execute(
-        "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_state = NULL, accepted_at = NULL, started_at = NULL,
+        "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL,
             machine = CASE WHEN ?3 THEN NULL ELSE machine END, wants = CASE WHEN ?3 THEN 'any' ELSE wants END,
             pinned = CASE WHEN ?3 THEN 0 ELSE pinned END
          WHERE id = ?1",
@@ -3404,7 +3407,7 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Sai
         retried(tx, id, why)?;
     }
     tx.execute(
-        "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_state = NULL, accepted_at = NULL, started_at = NULL,
+        "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL,
             machine = NULL, wants = 'any', pinned = 0
          WHERE id = ?1",
         params![id, attempt],
@@ -3763,7 +3766,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
         id: row.id.clone(),
         number: row.number,
         name: run_name(conn, row),
-        machine_number: None,
+        machine_number: row.machine_number,
         kind: row.kind,
         target: row.target.clone(),
         display_label: String::new(),

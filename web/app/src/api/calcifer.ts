@@ -3185,8 +3185,7 @@ number: number,
  */
 name: string,
 /**
- * One another client of this account sent, as the machine it runs on numbers it: read there,
- * never held here.
+ * Its number on its machine, whose log names it so; none until the machine has taken it.
  */
 machine_number?: number | null, kind: RunKind, target: string,
 /**

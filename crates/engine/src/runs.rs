@@ -849,8 +849,8 @@ impl Runs {
         match self.service.engine.get(id) {
             Ok(record) if !record.invocation.parent.is_empty() => next(call_order(&record)),
             // A caller's guess goes at its item's place in its list, not at its run's acceptance (cl-1278).
-            Ok(_) if ahead && crate::ahead::guess(&self.service.engine.caller_id(id)) => {
-                priority::prepare(crate::ahead::place(&self.service.engine.caller_id(id)), false, rank)
+            Ok(_) if ahead && crate::ahead::guess(self.service.engine.run_name(id).sent_as()) => {
+                priority::prepare(crate::ahead::place(self.service.engine.run_name(id).sent_as()), false, rank)
             }
             Ok(record) if ahead => priority::ahead(record.root_seq(), rank),
             Ok(record) => next(record.root_seq()),
@@ -861,7 +861,7 @@ impl Runs {
     fn asker(&self, id: &str, spec: &Spec) -> Asker {
         // A caller's guess resolves ahead of every guess's weights, still behind every run (cl-1104): what a changed guess reads is
         // known at once, never once the guess before it has fetched all it wanted, and what that one wanted alone ends (`ahead::put`).
-        let order = match fetches_ahead(spec) && crate::ahead::guess(&self.service.engine.caller_id(id)) {
+        let order = match fetches_ahead(spec) && crate::ahead::guess(self.service.engine.run_name(id).sent_as()) {
             true => crate::origin::priority::prepare(0, false, 0),
             false => self.order(id, spec, 0),
         };
@@ -1207,7 +1207,7 @@ impl Runs {
                 }
             };
             // A list's item that ended wants nothing more: what its list dropped for it ends too (`ahead::put`).
-            crate::ahead::ended(&this, &this.service.engine.caller_id(&run));
+            crate::ahead::ended(&this, this.service.engine.run_name(&run).sent_as());
             if let Err(error) = ended {
                 crate::private_io::warning(&this.service.engine, &run, format_args!("preparation: {error}"));
             }
@@ -1580,7 +1580,7 @@ impl Runs {
                 Some(file) => crate::published::ModelSource::Written { file, object: &choice.source },
                 None => crate::published::ModelSource::Named(&choice.source),
             };
-            let import = crate::activity::Import::new(&choice.source, &self.service.engine.caller_id(id));
+            let import = crate::activity::Import::new(&choice.source, self.service.engine.run_name(id).sent_as());
             let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, &stoppable.stop, &|stage, done, total| {
                 import.moved(stage, done, total);
                 observe(stage, done, total)
@@ -1645,7 +1645,7 @@ impl Runs {
                 let now = if total >= 1 << 20 && done >= total { &saving } else { &stage };
                 let mut waits = waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if waits.is_empty() && done < total {
-                    waits.insert(choice.model.clone(), crate::activity::wait(crate::activity::Kind::Download, &choice.model, &engine.caller_id(id)));
+                    waits.insert(choice.model.clone(), crate::activity::wait(crate::activity::Kind::Download, &choice.model, engine.run_name(id).sent_as()));
                 }
                 if waits.is_empty() {
                     return;
@@ -1808,9 +1808,9 @@ impl Runs {
         // Its weights come at its place in the download line while its code installs (cl-966).
         let planning = std::time::Instant::now();
         let mut early = self.early(actor, id, &spec, hub.clone(), &stoppable.stop);
-        let caller = self.service.engine.caller_id(id);
+        let caller = self.service.engine.run_name(id);
         if early.is_some() {
-            crate::ahead::lined(self, &caller);
+            crate::ahead::lined(self, caller.sent_as());
         }
         let held = match &spec.source {
             Source::Release { .. } | Source::Models => None,
@@ -1924,7 +1924,7 @@ impl Runs {
         }
         let wants = needs::wants(&interface, &[], &spec.entrypoint, &ruled);
         // A list item's plan, said: which of its request's fields its rules read, and what they made of them (cl-1123).
-        if crate::ahead::hidden(&caller) {
+        if crate::ahead::hidden(caller.sent_as()) {
             let fields: Vec<&String> = spec.input.as_object().map(|input| input.keys().collect()).unwrap_or_default();
             let loras: Vec<String> = (spec.models.iter())
                 .flat_map(|choice| choice.adapters.iter().map(move |lora| format!("{} on {}", if lora.source.is_empty() { &lora.model } else { &lora.source }, choice.parameter)))
@@ -2073,13 +2073,13 @@ impl Runs {
                 let (sure, guess) = (|rank| self.order(id, &spec, rank), |rank| self.order_guess(id, rank));
                 // A caller's guess (cl-1104): what nothing of was here is its own to bring, the first to go on a short disk, and
                 // its download ends for a run's need that has to make room.
-                let guessed = crate::ahead::guess(&caller).then(|| {
+                let guessed = crate::ahead::guess(caller.sent_as()).then(|| {
                     crate::ahead::brought(self.publisher.store(), &all_of(&reads), true);
-                    crate::ahead::needs(self.publisher.store(), &caller, &reads.needed);
+                    crate::ahead::needs(self.publisher.store(), caller.sent_as(), &reads.needed);
                     self.record_reads(id, Some(&installation), &reads.needed);
                     crate::ahead::downloading(&stoppable.stop)
                 });
-                let downloaded = self.download(hub.clone(), &reads, (&sure, &guess), fits, stoppable, id, &|| crate::ahead::lined(self, &caller));
+                let downloaded = self.download(hub.clone(), &reads, (&sure, &guess), fits, stoppable, id, &|| crate::ahead::lined(self, caller.sent_as()));
                 // Ended, it holds nothing more before the need that ended it looks (`ahead::make_way`).
                 if downloaded.is_err() {
                     drop(early.take());
@@ -2089,7 +2089,7 @@ impl Runs {
             }
             // A predicted request's weights are here: its machine loads it as its call would, once a GPU is idle (cl-1123), the
             // on-demand models its rules say its request reads built ahead too.
-            if let (true, Some(plan), Some(pool)) = (crate::ahead::hidden(&caller), plan, self.service.pool()) {
+            if let (true, Some(plan), Some(pool)) = (crate::ahead::hidden(caller.sent_as()), plan, self.service.pool()) {
                 let build = (plan.slots.iter())
                     .filter(|slot| slot.on_demand && wants.needed.contains(&slot.binding.model_binding_path))
                     .map(|slot| slot.binding.model_parameter_name.clone())
@@ -2248,8 +2248,8 @@ impl Runs {
     fn download(&self, hub: Option<hub::Source>, reads: &crate::access::Needs, order: (&dyn Fn(u32) -> u64, &dyn Fn(u32) -> u64),
         room: impl FnOnce(u64) -> Result<(), Refused>, stoppable: &Stoppable, id: &str, wanted: &dyn Fn()) -> Result<tensorfs::fetch::Landed, Refused> {
         let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub, u64::MAX);
-        let (engine, caller) = (&self.service.engine, self.service.engine.caller_id(id));
-        crate::ahead::lines(&caller, &fetch, reads);
+        let (engine, caller) = (&self.service.engine, self.service.engine.run_name(id));
+        crate::ahead::lines(caller.sent_as(), &fetch, reads);
         let free = match reads.extras.is_empty() {
             true => 0,
             false => crate::reclaim::Disk::measure(self.publisher.store().root())?.free(),
@@ -2262,7 +2262,7 @@ impl Runs {
             }
         }
         // The machine's download of each repository it needs, waited on by its run (cl-1205): its run says so, never their bytes.
-        let waits = lined.waits(self.publisher.machine(), &caller);
+        let waits = lined.waits(self.publisher.machine(), caller.sent_as());
         let report = |done: u64, total: u64| {
             waits.values().for_each(crate::activity::Waiting::look);
             if let Err(error) = engine.observe_waits(id, crate::access::waits_of(&waits, total.saturating_sub(done))) {
@@ -2302,9 +2302,9 @@ impl Runs {
     /// (a prepare item) has no sure need: all it fetches goes behind every run's guesses too (cl-1104), its extras behind what
     /// every item of the lists needs (cl-1278).
     fn order_guess(&self, id: &str, rank: u32) -> u64 {
-        let caller = self.service.engine.caller_id(id);
-        match crate::ahead::guess(&caller) {
-            true => crate::origin::priority::prepare(crate::ahead::place(&caller), true, rank),
+        let caller = self.service.engine.run_name(id);
+        match crate::ahead::guess(caller.sent_as()) {
+            true => crate::origin::priority::prepare(crate::ahead::place(caller.sent_as()), true, rank),
             false => crate::origin::priority::guess(self.service.engine.get(id).map_or(u64::MAX, |record| record.root_seq()), rank),
         }
     }
@@ -2351,13 +2351,13 @@ impl Runs {
         // A caller's guess: what nothing of is here yet is its own to bring, the first to go on a short disk (`ahead::brought`). What
         // it needs is its function's, as a run's is (`record_reads`): a quote of the function here counts what of that is still
         // to come, so the machine a guess made ready is quoted nothing to download (cl-1104).
-        let caller = self.service.engine.caller_id(id);
-        if crate::ahead::guess(&caller) {
+        let caller = self.service.engine.run_name(id);
+        if crate::ahead::guess(caller.sent_as()) {
             crate::ahead::brought(self.publisher.store(), &all_of(reads), true);
-            crate::ahead::needs(self.publisher.store(), &caller, &reads.needed);
+            crate::ahead::needs(self.publisher.store(), caller.sent_as(), &reads.needed);
             self.record_reads(id, None, &reads.needed);
         }
-        crate::ahead::lines(&caller, fetch, reads);
+        crate::ahead::lines(caller.sent_as(), fetch, reads);
         let free = crate::reclaim::Disk::measure(self.publisher.store().root())?.free();
         // Preserve `priority::STARTED` when `fetch` belongs to an active GPU family (e.g.
         // `Runs::prefetch` with `family.is_some()`), rather than downgrading it into a queued-root
@@ -2383,7 +2383,7 @@ impl Runs {
         if listed && !ahead {
             self.account(id, lined.account);
         }
-        fetch.hint(lined, listed.then_some(caller.as_str())).map_err(Refused::from)
+        fetch.hint(lined, listed.then_some(caller.sent_as())).map_err(Refused::from)
     }
 
     /// A root gets the weights of the functions it calls on the way while it starts and imports (cl-905):
@@ -3689,7 +3689,7 @@ impl Runs {
                 }
             }
         }
-        crate::private_io::info(engine, id, format_args!("emergency: {model} is read now, before every other download: {bytes} bytes"));
+        crate::private_io::info(engine, id, format_args!("emergency: {model} is read now, before every other download: {}", crate::reclaim::size(bytes)));
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
         // edit's prompt enhancer, 10 GiB on demand, showed as its stage with no progress for 2 minutes).
         let progress_stop = Stop::default();
@@ -3701,7 +3701,7 @@ impl Runs {
                     crate::private_io::within(private, || {
                         let root = engine.get(id).ok().map(|record| record.invocation.root).filter(|root| !root.is_empty() && root.as_str() != id);
                         // The machine's download of it, waited on under its root, the run its caller knows (cl-1205).
-                        let wait = crate::activity::wait(crate::activity::Kind::Download, &model, &engine.caller_id(root.as_deref().unwrap_or(id)));
+                        let wait = crate::activity::wait(crate::activity::Kind::Download, &model, engine.run_name(root.as_deref().unwrap_or(id)).sent_as());
                         wait.objects(machine, &remote, &absent);
                         let waits = std::collections::BTreeMap::from([(model.clone(), wait)]);
                         let tell = |waits: Option<crate::journal::Waits>| {
@@ -3753,7 +3753,7 @@ impl Runs {
         });
         fetched.map_err(|(code, msg)| refused(code, format!("{model}: {msg}")))?;
         let seconds = began.elapsed().as_secs_f64();
-        crate::private_io::info(engine, id, format_args!("emergency: {model} is here: {bytes} bytes in {seconds:.1} s"));
+        crate::private_io::info(engine, id, format_args!("emergency: {model} is here: {} in {seconds:.1} s", crate::reclaim::size(bytes)));
         Ok((checkpoint, hold))
     }
 

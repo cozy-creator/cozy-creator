@@ -435,3 +435,35 @@ fn receipt_started_at_is_monotonic_with_accepted_at() {
     assert!(matches!(store.accept(id, "pod-skew", &state("needs_access", 0)).unwrap(), Acceptance::Fresh(_)));
     assert_eq!(started(), None);
 }
+
+#[test]
+fn a_run_says_its_number_on_the_machine_that_has_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    for name in ["pod-one", "pod-two"] {
+        store.put_machine(&MachineRow {
+            name: name.into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(),
+            rental_id: None, endpoint: None, key: dir.path().join(name),
+            state: MachineState::Ready, served: true, reason: None, tier: None,
+        }).unwrap();
+    }
+    let id = RunId::mint([41; 12]);
+    let id = id.as_str();
+    store.submit("key", "key", NewRun {
+        project: None, id: RunId::mint([41; 12]), kind: Kind::Call, target: "test/fn".into(), hub: None,
+        machine: None, pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join("out"),
+        warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
+        batch: String::new(), job: None, task: Task::None,
+    }).unwrap();
+    let number = || store.run(id).unwrap().unwrap().machine_number;
+    assert!(store.place(id, "pod-one").unwrap() && store.mark_sent(id, "pod-one").unwrap());
+    assert_eq!(number(), None);
+    let running = |number| v1::RunState { number, state: "running".into(), ..Default::default() };
+    store.accept(id, "pod-one", &running(17)).unwrap();
+    assert_eq!(number(), Some(17));
+    store.moved(id, "pod-two").unwrap().unwrap();
+    assert_eq!(number(), None);
+    assert!(store.mark_sent(id, "pod-two").unwrap());
+    store.accept(id, "pod-two", &running(3)).unwrap();
+    assert_eq!(number(), Some(3));
+}

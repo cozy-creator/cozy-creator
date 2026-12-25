@@ -1932,7 +1932,7 @@ async fn put_object(
         .into());
     }
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
-    let (objects, named) = (runs.clone(), digest.clone());
+    let objects = runs.clone();
     if start == 0 && end == length && runs.objects.should_stream_whole(client_sealed) {
         let stream_upload = blocking(&objects, move |runs| {
             runs.objects
@@ -2019,7 +2019,7 @@ async fn put_object(
         // What a guess carries ahead lands as a run's inputs do (cl-1123): said where it lands whole. A project's own on this
         // computer (`private`) leaves nothing of itself in this log, its digest and length least of all.
         if stored && said {
-            tracing::info!("objects: {named} landed whole in parts, {length} bytes");
+            tracing::info!("objects: one landed whole in parts, {} MiB", length.div_ceil(1 << 20));
         }
         wrote.map(|()| held)
     })));
@@ -2124,7 +2124,7 @@ async fn put_objects(State(m): State<Machine>, headers: HeaderMap, body: Body) -
         held.push(v1::HeldObject { digest: header.digest, ranges });
     }
     if crate::private_io::current().is_none() && !m.runs.service.engine.is_zero_trace() {
-        tracing::info!("objects: {} landed in one request, {landed} bytes in {} ms", held.len(), began.elapsed().as_millis());
+        tracing::info!("objects: {} landed in one request, {} MiB in {} ms", held.len(), landed.div_ceil(1 << 20), began.elapsed().as_millis());
     }
     Ok(json(StatusCode::OK, &v1::HeldAnswer { held }))
 }
