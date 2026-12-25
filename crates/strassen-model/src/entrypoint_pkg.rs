@@ -705,9 +705,6 @@ impl EntrypointPrepareHints {
         hints.set_feature("num_images", 1u32);
         hints.set_feature("turbo", summary.turbo);
         hints.set_feature("block_count", ctx.meta.block_count);
-        if let Some(pd) = summary.prompt_drafting {
-            hints.set_feature("prompt_drafting", pd);
-        }
         hints.set_feature("output_format", cozy_plugin_spec::ImageFormat::Webp.as_str());
         hints.set_feature("reference_count", summary.reference_count);
         if let Some(ref ar) = summary.aspect_ratio {
@@ -768,7 +765,6 @@ pub struct ImageDitPrepareSummary {
     pub reference_count: usize,
     pub aspect_ratio: Option<String>,
     pub guidance_scale: Option<f32>,
-    pub prompt_drafting: Option<bool>,
     pub upscale_denoise: Option<f64>,
     pub edit_preserve: bool,
     pub transparent: bool,

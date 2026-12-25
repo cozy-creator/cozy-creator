@@ -260,8 +260,6 @@ pub struct Flux3KleinGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<Flux3KleinGenerateRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_drafting: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
@@ -312,8 +310,6 @@ pub struct Flux3KleinGenerateTurboRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<Flux3KleinGenerateTurboRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_drafting: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinGenerateTurboEditFrame>,
 }
 
@@ -359,8 +355,6 @@ pub struct Flux3KleinImageRequest {
     pub boxes: Option<BTreeMap<String, Vec<f64>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<Flux3KleinImageRegionsItem>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_drafting: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinImageEditFrame>,
 }
