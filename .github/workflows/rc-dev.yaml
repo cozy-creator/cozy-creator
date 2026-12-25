@@ -21,9 +21,9 @@ on:
           - all
         default: linux-x86_64
 
-# Split job-level concurrency (xs-259): superseded `changed` / `build` jobs cancel immediately so
-# pushes never queue behind obsolete builds, while `publish` stays strictly serialized with
-# `cancel-in-progress: false` so release uploads and atomic `SHA256SUMS` swaps are never interrupted.
+# Job-level concurrency (xs-259): a newer push cancels a `changed`, but a running `build` finishes and only the last push to arrive waits for
+# it (cl-1593). Dev homes install these builds instead of compiling: with each push canceling the build before it, a busy evening left
+# them up to 73 minutes without one. `publish` stays strictly serialized, so an upload or a `SHA256SUMS` swap is never interrupted.
 
 permissions:
   contents: write
@@ -244,7 +244,7 @@ jobs:
     if: needs.changed.outputs.build != ''
     concurrency:
       group: rc-dev-build-${{ github.ref_name }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     uses: ./.github/workflows/dev-build.yaml
     with:
       ref: ${{ github.sha }}
