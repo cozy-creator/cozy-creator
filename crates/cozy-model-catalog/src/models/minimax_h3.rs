@@ -594,7 +594,7 @@ pub struct GenerateInput {
     #[cozy(choices(22, 39, 56), default = 22)]
     pub carried_frames: i64,
     pub seed: Option<u64>,
-    #[cozy(type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":17,\"first\":124,\"offset\":5}},\"name\":\"out_frame\",\"type\":\"int\"}]}}]}")]
+    #[cozy(type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":1,\"first\":22,\"offset\":0}},\"name\":\"out_frame\",\"type\":\"int\"}]}}]}")]
     pub pickup: Option<H3PickupInput>,
 }
 
@@ -937,7 +937,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)
-        .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s)"), ("steps", "request.steps != null ? double(request.steps) : (request.turbo ? 8.0 : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
+        .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0)"), ("steps", "request.steps != null ? double(request.steps) : (request.turbo ? 8.0 : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<Ref2vaSegmentInput>(OutputKind::Video)
         .with_slots(REF2VA_SEGMENT_SLOTS)

@@ -26,6 +26,10 @@ use ::api::{
     machine::RequestPriority,
     package_manifest::{NativeOutputUnwrapConfig, NativeRewriterConfig, NativeUserFormatConfig},
 };
+use futures_util::{
+    FutureExt as _,
+    future::{BoxFuture, Shared, WeakShared},
+};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
@@ -133,28 +137,23 @@ impl CacheState {
     }
 }
 
+/// A rewrite under way, `Shared` by all who wait for it: it goes on while one of them does, and is dropped, its run canceled, with the
+/// last. Failed, it says why, and what a render that goes on without it says.
+type Rewrite = BoxFuture<'static, Result<EnhancedResult, (Error, String)>>;
+
 /// Memoized, in-flight coalesced prompt enhancement service owned by [`Api`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct EnhancerService {
-    cache: Mutex<CacheState>,
-    in_flight: Mutex<HashMap<String, watch::Receiver<Option<EnhanceOutcome>>>>,
+    cache: Arc<Mutex<CacheState>>,
+    in_flight: Arc<Mutex<HashMap<String, WeakShared<Rewrite>>>>,
 }
 
-struct InFlightGuard<'a> {
-    map: &'a Mutex<HashMap<String, watch::Receiver<Option<EnhanceOutcome>>>>,
-    key: String,
-    tx: Option<watch::Sender<Option<EnhanceOutcome>>>,
-}
+/// A rewrite's place in `in_flight`, until it ends.
+struct InFlight(EnhancerService, String);
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for InFlight {
     fn drop(&mut self) {
-        self.map
-            .lock()
-            .expect("enhancer in_flight lock")
-            .remove(&self.key);
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(None);
-        }
+        self.0.in_flight.lock().expect("enhancer in_flight lock").remove(&self.1);
     }
 }
 
@@ -174,127 +173,60 @@ impl EnhancerService {
     ) -> Result<EnhanceOutcome, Error>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<String, Error>>,
+        Fut: Future<Output = Result<String, Error>> + Send + 'static,
     {
         if mode == EnhancerMode::Off {
             return Ok(EnhanceOutcome::Off);
         }
 
-        if !force
-            && let Some(hit) = self
-                .cache
-                .lock()
-                .expect("enhancer cache lock")
-                .get(&cache_key)
-                .cloned()
-        {
-            return Ok(EnhanceOutcome::Enhanced(EnhancedResult {
-                reused: true,
-                timing_ms: 0,
-                ..hit
-            }));
+        let reused = |hit: EnhancedResult| EnhanceOutcome::Enhanced(EnhancedResult { reused: true, timing_ms: 0, ..hit });
+        let hit = self.cache.lock().expect("enhancer cache lock").get(&cache_key).cloned();
+        if let Some(hit) = hit.filter(|_| !force) {
+            return Ok(reused(hit));
         }
 
         // Join an existing in-flight call for the same cache key (e.g. Render arriving while
         // speculative blur/idle pre-enhance is already running) so zero duplicate GPU work runs.
-        let mut guard = {
-            let existing = if !force {
-                self.in_flight
-                    .lock()
-                    .expect("enhancer in_flight lock")
-                    .get(&cache_key)
-                    .cloned()
-            } else {
-                None
-            };
-            if let Some(mut rx) = existing {
-                if rx.wait_for(|v| v.is_some()).await.is_ok()
-                    && let Some(outcome) = rx.borrow().clone()
-                {
-                    return Ok(match outcome {
-                        EnhanceOutcome::Enhanced(res) => EnhanceOutcome::Enhanced(EnhancedResult {
-                            reused: true,
-                            timing_ms: 0,
-                            ..res
-                        }),
-                        other => other,
-                    });
+        let (rewrite, joined) = {
+            let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
+            match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
+                Some(going) => (going, true),
+                None => {
+                    let rewrite = self.rewrite(cache_key.clone(), canonical.clone(), mode, rewriter_label, checkpoint, run_llm());
+                    in_flight.insert(cache_key, rewrite.downgrade().expect("not polled yet"));
+                    (rewrite, false)
                 }
             }
-            let (tx, rx) = watch::channel(None);
-            self.in_flight
-                .lock()
-                .expect("enhancer in_flight lock")
-                .insert(cache_key.clone(), rx);
-            InFlightGuard {
-                map: &self.in_flight,
-                key: cache_key.clone(),
-                tx: Some(tx),
-            }
         };
-
-        let started_ms = crate::store::now_ms();
-        let llm_result = run_llm().await;
-        let timing_ms = crate::store::now_ms().saturating_sub(started_ms).max(0) as u64;
-
-        let final_result: Result<EnhanceOutcome, Error> = match llm_result {
-            Err(err) => {
-                if hard_fail {
-                    Err(err)
-                } else {
-                    Ok(EnhanceOutcome::Skipped {
-                        note: format!(
-                            "Prompt enhancement ({rewriter_label}) skipped ({}); using raw prompt.",
-                            err.message
-                        ),
-                    })
-                }
-            }
-            Ok(raw_text) => match validate_enhanced_output(canonical, &raw_text) {
-                Ok(prompt) => {
-                    let result = EnhancedResult {
-                        prompt,
-                        rewriter: mode.as_str().to_owned(),
-                        rewriter_label: rewriter_label.clone(),
-                        checkpoint,
-                        reused: false,
-                        timing_ms,
-                    };
-                    self.cache
-                        .lock()
-                        .expect("enhancer cache lock")
-                        .insert(cache_key.clone(), result.clone());
-                    Ok(EnhanceOutcome::Enhanced(result))
-                }
-                Err(why) => {
-                    if hard_fail {
-                        Err(Error::new(
-                            Kind::Unavailable,
-                            "enhance_invalid",
-                            format!("Prompt enhancement ({rewriter_label}) failed validation: {why}"),
-                        ))
-                    } else {
-                        Ok(EnhanceOutcome::Skipped {
-                            note: format!(
-                                "Prompt enhancement ({rewriter_label}) output rejected ({why}); using raw prompt."
-                            ),
-                        })
-                    }
-                }
-            },
-        };
-
-        let broadcast = match &final_result {
-            Ok(outcome) => outcome.clone(),
-            Err(err) => EnhanceOutcome::Skipped {
-                note: err.message.clone(),
-            },
-        };
-        if let Some(tx) = guard.tx.take() {
-            let _ = tx.send(Some(broadcast));
+        match rewrite.await {
+            Ok(done) if joined => Ok(reused(done)),
+            Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
+            Err((error, _)) if hard_fail => Err(error),
+            Err((_, note)) => Ok(EnhanceOutcome::Skipped { note }),
         }
-        drop(guard);
-        final_result
+    }
+
+    /// The rewrite `run_llm` makes, kept in the cache if it can be used.
+    fn rewrite(&self, key: String, canonical: CanonicalPrompt, mode: EnhancerMode, label: String, checkpoint: String, run_llm: impl Future<Output = Result<String, Error>> + Send + 'static) -> Shared<Rewrite> {
+        let place = InFlight(self.clone(), key);
+        let scope = crate::private_io::current();
+        crate::private_io::context(scope, async move {
+            let InFlight(service, key) = &place;
+            let started_ms = crate::store::now_ms();
+            let raw_text = run_llm.await.map_err(|err| {
+                let note = format!("Prompt enhancement ({label}) skipped ({}); using raw prompt.", err.message);
+                (err, note)
+            })?;
+            let timing_ms = crate::store::now_ms().saturating_sub(started_ms).max(0) as u64;
+            let prompt = validate_enhanced_output(&canonical, &raw_text).map_err(|why| {
+                let failed = format!("Prompt enhancement ({label}) failed validation: {why}");
+                let note = format!("Prompt enhancement ({label}) output rejected ({why}); using raw prompt.");
+                (Error::new(Kind::Unavailable, "enhance_invalid", failed), note)
+            })?;
+            let done = EnhancedResult { prompt, rewriter: mode.as_str().to_owned(), rewriter_label: label, checkpoint, reused: false, timing_ms };
+            service.cache.lock().expect("enhancer cache lock").insert(key.clone(), done.clone());
+            Ok(done)
+        }).boxed().shared()
     }
 
     /// Runs Layer 2 enhancement against `_/qwen4/ask` (with `PROMPT_GUIDE.md`) or the model's
@@ -1150,6 +1082,34 @@ mod tests {
             }
             other => panic!("expected both callers to receive Enhanced, got {other:?}"),
         }
+    }
+
+    /// Two boxes wait for one rewrite: it lasts as long as one of them does, and no longer.
+    #[tokio::test]
+    async fn a_shared_rewrite_lasts_while_one_waits_for_it() {
+        let (svc, canonical) = (EnhancerService::default(), sample_canonical());
+        let (calls, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(tokio::sync::Notify::new()));
+        let asks = || {
+            let (calls, gate) = (calls.clone(), gate.clone());
+            svc.enhance_with("key".into(), &canonical, EnhancerMode::Qwen4, "Qwen-4".into(), "ckpt".into(), false, false, || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                gate.notified().await;
+                Ok("Edit <Picture 1> with <Picture 2> and <Picture 3>.".to_owned())
+            })
+        };
+        for both_leave in [true, false] {
+            let (mut first, mut second) = (Box::pin(asks()), Box::pin(asks()));
+            assert!((&mut first).now_or_never().is_none() && (&mut second).now_or_never().is_none());
+            drop(first);
+            if both_leave {
+                drop(second);
+                assert_eq!(Arc::strong_count(&gate), 1, "dropped, as its run is canceled");
+            } else {
+                gate.notify_one();
+                assert!(matches!(second.await.unwrap(), EnhanceOutcome::Enhanced(rewritten) if rewritten.reused));
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one for each two");
     }
 
     #[test]
