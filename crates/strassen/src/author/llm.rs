@@ -6362,6 +6362,26 @@ fn ready_state<'r>(
     Ok(fresh)
 }
 
+/// The graph of a step that reads `rows` tokens of a prompt with room for `room` tokens, as a card runs it.
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(private_interfaces)]
+pub fn recorded_step(
+    host: &mut (dyn RequestHost + '_),
+    role: &str,
+    model: &'static Lm,
+    rows: usize,
+    room: usize,
+) -> AuthorResult<OpGraph> {
+    let step = Step {
+        ids: &vec![0; rows],
+        positions: &vec![0; rows],
+        out_rows: &[(rows - 1) as i32],
+        logits: true,
+        ..Step::default()
+    };
+    Ok(record_step(host, &mut Session::new(role, 0, 0), model, &step, room, true, false)?.graph.clone())
+}
+
 /// The graph of a step of this shape with room for `cap` tokens, recorded once. `direct` is for
 /// kernels that write kept values in place, `copies` for those to leave copies of them.
 fn record_step<'r>(

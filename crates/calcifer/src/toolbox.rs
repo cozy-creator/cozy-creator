@@ -238,6 +238,19 @@ fn entry_matches_kind(
     })
 }
 
+/// The built-in tools with the family of Klein's checkpoints, as `checkpoints::families` reads it from their headers:
+/// the package's name isn't it.
+#[cfg(test)]
+pub(crate) fn builtin_tools_with_families() -> Vec<Tool> {
+    let mut tools = builtins::tools();
+    for tool in tools.iter_mut().filter(|tool| tool.package == "flux.3-klein") {
+        for model in tool.models.iter_mut().chain(tool.model.iter_mut()) {
+            model.family = Some("flux-3-klein".into());
+        }
+    }
+    tools
+}
+
 /// Assembles a [`ToolCatalog`] from installed `tools` and cached Hub `entries`, optionally
 /// filtered to a single media `kind` (`image`, `video`, `audio`, `text`, or `edit`).
 pub(crate) fn build_tool_catalog(
@@ -1163,7 +1176,7 @@ mod tests {
         assert!(tools.iter().any(|t| t.id == "qwen3/write"));
 
         // Legacy uninstalled / deleted packages must NEVER appear in GET /v1/tools.
-        for legacy in ["ideogram-4", "qwen-image", "seedvr2", "flux-2", "sdxl"] {
+        for legacy in ["ideogram-4", "qwen-image", "flux-2", "sdxl"] {
             assert!(
                 !tools.iter().any(|t| t.package == legacy),
                 "uninstalled legacy package {legacy} leaked into GET /v1/tools"
@@ -1376,7 +1389,7 @@ mod tests {
 
     #[test]
     fn build_tool_catalog_filters_by_kind_and_joins_expert_metadata() {
-        let mut tools = builtins::tools();
+        let mut tools = builtin_tools_with_families();
         tools.push(tool::edit());
         let klein_default = tools
             .iter()

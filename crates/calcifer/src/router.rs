@@ -1858,10 +1858,7 @@ pub(crate) async fn route_with_api_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use api::{
-        builtins,
-        calcifer::hub::{ModelExpert, ModelExpertPrompting, ModelExpertRecommended},
-    };
+    use api::calcifer::hub::{ModelExpert, ModelExpertPrompting, ModelExpertRecommended};
     use crate::hub::models::CatalogModelEntry;
 
     fn sample_entries() -> Vec<CatalogModelEntry> {
@@ -1934,7 +1931,7 @@ mod tests {
     }
 
     fn builtin_tools_with_cozy() -> Vec<Tool> {
-        let mut tools = builtins::tools();
+        let mut tools = crate::toolbox::builtin_tools_with_families();
         tools.push(tool::edit());
         tools.push(tool::auto_tool("image"));
         tools

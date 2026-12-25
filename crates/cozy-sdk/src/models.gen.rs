@@ -55,6 +55,8 @@ pub const ALL_TARGETS: &[&str] = &[
     "qwen4/quantize",
     "qwen4/write",
     "relayvsr/upscale",
+    "seedvr2/upscale",
+    "seedvr2/upscale_image",
     "upscale-models/upscale_image",
 ];
 
@@ -141,6 +143,12 @@ pub mod targets {
     pub mod relayvsr {
         pub const PACKAGE: &str = "relayvsr";
         pub const UPSCALE: &str = "relayvsr/upscale";
+    }
+    /// Canonical endpoint targets for `_/seedvr2`.
+    pub mod seedvr2 {
+        pub const PACKAGE: &str = "seedvr2";
+        pub const UPSCALE: &str = "seedvr2/upscale";
+        pub const UPSCALE_IMAGE: &str = "seedvr2/upscale_image";
     }
     /// Canonical endpoint targets for `_/upscale-models`.
     pub mod upscale_models {
@@ -1534,6 +1542,56 @@ impl ModelRequest for RelayvsrUpscaleRequest {
     const TARGET: &'static str = "relayvsr/upscale";
 }
 
+/// Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Seedvr2UpscaleRequest {
+    pub video: MediaInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uniform_batch_size: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_overlap: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepend_frames: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_correction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_noise_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_noise_scale: Option<f64>,
+}
+
+impl ModelRequest for Seedvr2UpscaleRequest {
+    const TARGET: &'static str = "seedvr2/upscale";
+}
+
+/// Request payload for `seedvr2/upscale_image`: A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Seedvr2UpscaleImageRequest {
+    pub image: MediaInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_correction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_noise_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_noise_scale: Option<f64>,
+}
+
+impl ModelRequest for Seedvr2UpscaleImageRequest {
+    const TARGET: &'static str = "seedvr2/upscale_image";
+}
+
 /// Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpscaleModelsUpscaleImageRequest {
@@ -1610,6 +1668,11 @@ impl<'a> CozyModels<'a> {
     /// Typed entrypoints for `_/relayvsr`.
     pub fn relayvsr(&self) -> RelayvsrModels<'a> {
         RelayvsrModels { ctx: self.ctx }
+    }
+
+    /// Typed entrypoints for `_/seedvr2`.
+    pub fn seedvr2(&self) -> Seedvr2Models<'a> {
+        Seedvr2Models { ctx: self.ctx }
     }
 
     /// Typed entrypoints for `_/upscale-models`.
@@ -2055,6 +2118,33 @@ impl<'a> RelayvsrModels<'a> {
 
     /// Build a [`CallSpec`] for `relayvsr/upscale` (for `CozyCtx::join_all` or memoized calls).
     pub fn upscale_spec(&self, req: &RelayvsrUpscaleRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/seedvr2`.
+#[derive(Clone, Copy)]
+pub struct Seedvr2Models<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> Seedvr2Models<'a> {
+    /// Invoke `seedvr2/upscale`.
+    pub async fn upscale(&self, req: Seedvr2UpscaleRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `seedvr2/upscale` (for `CozyCtx::join_all` or memoized calls).
+    pub fn upscale_spec(&self, req: &Seedvr2UpscaleRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `seedvr2/upscale_image`.
+    pub async fn upscale_image(&self, req: Seedvr2UpscaleImageRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `seedvr2/upscale_image` (for `CozyCtx::join_all` or memoized calls).
+    pub fn upscale_image_spec(&self, req: &Seedvr2UpscaleImageRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

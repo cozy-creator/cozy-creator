@@ -24,6 +24,7 @@ packages! {
     p_h3_image,
     qwen_image_2,
     relayvsr,
+    seedvr2,
     upscale_models,
     qwen3,
     qwen3_5,
