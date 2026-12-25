@@ -79,12 +79,17 @@ fn assemble(sources: &[&Header], taken: Vec<Taken<'_>>) -> Result<(Vec<ObjectRef
     Ok((chunks, components))
 }
 
-/// `own`'s config for the tensors of `from`: each field `arch` reads off tensors (FLUX.3 Klein's `flow_map`) is as those
-/// have it, the others are as `own` states them.
+/// `own`'s config for the tensors of `from`: what it says of which tensors there are is as those have it, the others are as
+/// `own` states them, so that no guess (a model's layers counted, a missing output head taken for a tied one) replaces them.
 fn refit(arch: &str, own: &Component, from: &Component) -> Config {
+    let mut stated = own.config.clone();
+    // Whether FLUX.3 Klein has its target-time embedding, and a language model its draft head: a stated value wins over the tensors.
+    for field in ["flow_map", "has_mtp_draft"] {
+        stated.remove(field);
+    }
     let read = |c: &Component| {
-        let tensors = Component { name: c.name.clone(), tensors: c.tensors.clone(), ..Component::default() };
-        synthesize_config_for_arch(arch, &tensors, &Config::new()).ok()
+        let c = Component { name: c.name.clone(), config: stated.clone(), tensors: c.tensors.clone(), ..Component::default() };
+        synthesize_config_for_arch(arch, &c, &stated).ok()
     };
     let mut config = own.config.clone();
     if let (Some(was), Some(is)) = (read(own), read(from)) {
@@ -334,6 +339,7 @@ pub fn with_assets(header: &Header, added: &[(String, String, ObjectRef)]) -> Re
 #[cfg(test)]
 mod v2_preserve_tests {
     use super::*;
+    use serde_json::json;
     use crate::family::Adapter;
     use crate::format::{ClassRef, Config, Dtype, GroupKind, GroupMeta, Location, Tensor, GROUP_PINNED_SHARED, SLAB_ALIGN};
     use crate::import::base::only;
@@ -368,39 +374,62 @@ mod v2_preserve_tests {
         Header::new_v2(vec![chunk], None, vec![comp], Metadata::new()).unwrap()
     }
 
-    /// FLUX.3 Klein's loader reads `flow_map` before it looks for the tensors of it: a distilled transformer on the undistilled
-    /// base would run without them, and the other way round it would ask for tensors that aren't there.
+    /// The config of a component of `arch` with the tensors `own`, stating `stated`, once those of `from` replace them.
+    fn composed(arch: &str, stated: serde_json::Value, own: &[&str], from: &[&str]) -> Config {
+        let model = |keys: &[&str], stated: Config, tag: u8| {
+            let mut held = components(&make_v2_header("part", arch, keys[0], tag)).unwrap();
+            let first = held[0].component.tensors[0].clone();
+            held[0].component.tensors = (keys.iter().enumerate())
+                .map(|(i, key)| Tensor {
+                    key: (*key).into(),
+                    body: Body::Data(Location { chunk: 0, offset: i as u64 * SLAB_ALIGN, length: 32 }),
+                    ..first.clone()
+                })
+                .collect();
+            held[0].tensor_groups = vec![GROUP_PINNED_SHARED; keys.len()];
+            held[0].groups.get_mut(&GROUP_PINNED_SHARED).unwrap().aligned_bytes = keys.len() as u64 * SLAB_ALIGN;
+            held[0].component.config = synthesize_config_for_arch(arch, &Component { config: stated.clone(), ..held[0].component.clone() }, &stated).unwrap();
+            let chunk = ObjectRef::of(&vec![tag; keys.len() * SLAB_ALIGN as usize]);
+            Header::new_v2(vec![chunk], None, held, Metadata::new()).unwrap()
+        };
+        let (base, fine_tune) = (model(own, serde_json::from_value(stated).unwrap(), 1), model(from, Config::new(), 2));
+        let supply = Supply { name: "part".into(), header: &fine_tune, component: "part".into() };
+        compose(&base, &[supply], Metadata::new()).unwrap().component("part").unwrap().config.clone()
+    }
+
+    /// FLUX.3 Klein's loader reads `flow_map`, and MiniMax H3's `cozy_h3.modulation`, before they look for the tensors of it: a distilled
+    /// Klein on the undistilled base would run without them, and the other way round it would ask for tensors that aren't there.
     #[test]
     fn a_composed_transformers_config_says_what_its_own_tensors_are() {
         const KLEIN: &str = "cozy.flux_3_klein.dit/1";
-        let model = |distilled: bool, tag: u8| {
-            let mut header = make_v2_header("transformer", KLEIN, "x_embedders.image.weight", tag);
-            if distilled {
-                let mut held = components(&header).unwrap();
-                let mut more = held[0].component.tensors[0].clone();
-                more.key = "target_timestep_embedder.linear_1.weight".into();
-                let Body::Data(at) = &mut more.body else { unreachable!() };
-                at.offset = SLAB_ALIGN;
-                held[0].component.tensors.push(more);
-                held[0].tensor_groups.push(GROUP_PINNED_SHARED);
-                held[0].groups.get_mut(&GROUP_PINNED_SHARED).unwrap().aligned_bytes = 2 * SLAB_ALIGN;
-                let chunk = ObjectRef::of(&vec![tag; 2 * SLAB_ALIGN as usize]);
-                header = Header::new_v2(vec![chunk], None, held, Metadata::new()).unwrap();
-            }
-            let mut held = components(&header).unwrap();
-            held[0].component.config = synthesize_config_for_arch(KLEIN, &held[0].component, &Config::new()).unwrap();
-            assert_eq!(held[0].component.config["flow_map"], distilled);
-            // A field no tensor says stays the base's.
-            held[0].component.config.insert("rope_theta".into(), 1234.into());
-            Header::new_v2(header.chunks.clone(), None, held, Metadata::new()).unwrap()
-        };
-        for distilled in [true, false] {
-            let (base, fine_tune) = (model(!distilled, 1), model(distilled, 2));
-            let supply = Supply { name: "transformer".into(), header: &fine_tune, component: "transformer".into() };
-            let composed = compose(&base, &[supply], Metadata::new()).unwrap();
-            let config = &composed.component("transformer").unwrap().config;
-            assert_eq!((&config["flow_map"], &config["rope_theta"]), (&distilled.into(), &1234.into()));
+        let (plain, distilled) = (["x_embedders.image.weight"], ["x_embedders.image.weight", "target_timestep_embedder.linear_1.weight"]);
+        for (own, from, flow_map) in [(&plain[..], &distilled[..], true), (&distilled[..], &plain[..], false)] {
+            let config = composed(KLEIN, json!({"rope_theta": 1234.0}), own, from);
+            // The second is what no tensor says.
+            assert_eq!((&config["flow_map"], &config["rope_theta"]), (&json!(flow_map), &json!(1234.0)));
         }
+        let (pruned, full) = (["transformer_blocks.0.adaln_proj.table"], ["transformer_blocks.0.adaln_proj.linear.weight"]);
+        for (own, was, from, is) in [(pruned, "adaln-pruned", full, "full"), (full, "full", pruned, "adaln-pruned")] {
+            let config = composed("cozy.minimax_h3.dit/1", json!({"cozy_h3": {"modulation": was, "variant": "fl2va"}}), &own, &from);
+            assert_eq!((&config["modulation"], &config["cozy_h3"]), (&json!(is), &json!({"modulation": is, "variant": "fl2va"})));
+        }
+    }
+
+    /// A language model without its output head isn't a tied one, or a text encoder would chat nonsense; and the block that holds
+    /// a draft head is no layer of the model.
+    #[test]
+    fn a_composed_language_models_config_keeps_what_its_tensors_only_suggest() {
+        const LM: &str = "cozy.qwen3_5.lm/1";
+        let trunk = ["token_embd.weight", "blk.0.attn_norm.weight", "blk.1.attn_norm.weight"];
+        let head = ["blk.2.attn_norm.weight", "blk.2.nextn.enorm.weight", "blk.2.nextn.eh_proj.weight"];
+        let (untied, drafting) = ([&trunk[..], &["output.weight"][..]].concat(), [&trunk[..], &head[..]].concat());
+        let stated = json!({"num_hidden_layers": 2, "tie_word_embeddings": false});
+        let config = composed(LM, stated.clone(), &untied, &trunk);
+        assert_eq!((&config["tie_word_embeddings"], config.get("has_mtp_draft")), (&json!(false), None));
+        let config = composed(LM, stated, &untied, &drafting);
+        assert_eq!((&config["num_hidden_layers"], &config["has_mtp_draft"]), (&json!(2), &json!(true)));
+        let config = composed(LM, json!({"num_hidden_layers": 2}), &drafting, &trunk);
+        assert_eq!((&config["num_hidden_layers"], config.get("has_mtp_draft")), (&json!(2), None));
     }
 
     #[test]

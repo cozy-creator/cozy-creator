@@ -477,6 +477,10 @@ pub(super) fn synth_minimax_h3_dit_config(comp: &Component, is_image_only: bool)
         json!(cfg_f64(&comp.config, &["final_norm_eps"]).unwrap_or(1e-5)),
     );
     out.insert("modulation".into(), json!(modulation));
+    // The runtime reads it here.
+    if let Some(stated) = out.get_mut("cozy_h3").and_then(|own| own.get_mut("modulation")) {
+        *stated = json!(modulation);
+    }
     if is_image_only {
         out.insert(
             "num_pdd_heads".into(),
