@@ -21,6 +21,12 @@ tar -xzf "$dir/about.tar.gz" -C "$dir" --strip-components=1
 cargo fetch --locked
 "$dir/cargo-about" generate --frozen --fail -m crates/cozy/Cargo.toml -c scripts/notices/about.toml -o "$dir/crates.txt" scripts/notices/crates.hbs
 
+# What some crates add to their license.
+grep -oE '^  [A-Za-z][A-Za-z0-9_-]* [0-9][^ ]*' "$dir/crates.txt" | sort -u | while read -r name version; do
+  find "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$name-$version" -maxdepth 1 -type f \( -name 'NOTICE*' -o -name 'COPYRIGHT*' -o -name 'THIRD_PARTY*' \) \
+    -printf "\n$name $version, %f\n\n" -exec cat {} \;
+done > "$dir/crates-notices.txt"
+
 part() { printf '\n%s\n%s\n%s\n\n' "$bar" "$1" "$bar"; shift; cat "$@"; }
 bar=$(printf '=%.0s' {1..80})
 kernels=crates/strassen-kernels helper=crates/project-mount/helper
@@ -35,6 +41,8 @@ kernels=crates/strassen-kernels helper=crates/project-mount/helper
   part "The encrypted filesystem" "$helper/NOTICE.md" "$helper/LICENSE.securefs.md"
   for file in "$helper"/licenses/*.txt; do part "The encrypted filesystem: $(basename "$file" .txt)" "$file"; done
   part "Rust crates" "$dir/crates.txt"
+  part "Rust crates: their notices" "$dir/crates-notices.txt"
+  echo "Rust's standard library, which is in Cozy too, is licensed under MIT or Apache-2.0: https://github.com/rust-lang/rust"
 } > "$dir/notices.txt"
 install -m 0644 "$dir/notices.txt" "$out"
-echo "$out: $(wc -c < "$out") bytes, $(grep -c '^  [a-z].* [0-9][0-9.]*' "$dir/crates.txt") uses of crates"
+echo "$out: $(wc -c < "$out") bytes, $(grep -oE '^  [A-Za-z][A-Za-z0-9_-]* [0-9][^ ]*' "$dir/crates.txt" | sort -u | wc -l) crates"

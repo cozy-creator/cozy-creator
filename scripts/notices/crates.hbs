@@ -3,7 +3,7 @@
 --------------------------------------------------------------------------------
 {{{name}}}
 {{#each used_by}}
-  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}{{#each crate.authors}}{{#if @first}}  by {{else}}, {{/if}}{{{this}}}{{/each}}
 {{/each}}
 --------------------------------------------------------------------------------
 {{{text}}}
