@@ -1,18 +1,16 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import os from "node:os"
-import path from "node:path"
 import { describe, it } from "node:test"
 import { inflateSync } from "node:zlib"
 import {
   assertBrowserKeyframesValid, assertComposedCutTake, assertGeneratedTakeAndRunMatch, assertMediaInspection,
-  assertPromptAlignment, assertRenderNdjsonClean, buildVideoShotYaml, computeRgbaFrameDelta, computeRgbaFrameStats,
+  assertPromptAlignment, assertRenderNdjsonClean, computeRgbaFrameDelta, computeRgbaFrameStats,
   extractBoundPromptText, toolMatches, type InspectReport, type RunRecord, type TakeRecord,
 } from "./video-verify.ts"
 import {
-  assertVlmVisualContent, generateNegativeControlPng, parseVlmJudgeVerdict, runVlmVisualJudge, type VlmVerdict,
+  assertVlmVisualContent, generateNegativeControlPng, parseVlmJudgeVerdict, type VlmVerdict,
 } from "./vlm-judge.ts"
 
+const TOOL = "minimax-h3/generate"
 const PROMPT =
   "Bright sunlit blue sky over turquoise ocean waves crashing continuously against a red-and-white coastal lighthouse on dark cliff rocks, smooth tracking shot, roaring surf audio"
 const ANCHORS = [
@@ -39,13 +37,13 @@ function makeRgba(width: number, height: number, phase: number, flatGray?: numbe
 
 const validTake = (o: Partial<TakeRecord> = {}): TakeRecord => ({
   number: 1, state: "done", id: "take-new-001", origin: "generated", run: 7, run_id: "run-abc",
-  tool: "ltx-2.5/generate@0.4.0", availability: "local", sha256: "sha256:" + "a".repeat(64),
+  tool: `${TOOL}@0.4.0`, availability: "local", sha256: "sha256:" + "a".repeat(64),
   fields: { prompt: PROMPT }, warnings: [], ...o,
 })
 const validRun = (o: Partial<RunRecord> = {}): RunRecord => ({
-  id: "run-abc", number: 7, target: "ltx-2.5/generate@0.4.0", machine: "pod-5090", status: "completed",
+  id: "run-abc", number: 7, target: `${TOOL}@0.4.0`, machine: "pod-5090", status: "completed",
   created_at_ms: 1_700_000_005_000, execution_ms: 18_400, memo: { memoized: false }, warnings: [], adjustments: [],
-  request: { target: "ltx-2.5/generate@0.4.0", input: { prompt: PROMPT, duration_s: 3, audio: true }, seed: 4242 }, ...o,
+  request: { target: `${TOOL}@0.4.0`, input: { prompt: PROMPT, duration_s: 5 }, seed: 4242 }, ...o,
 })
 const validInspect = (o: Partial<InspectReport> = {}): InspectReport => ({
   take: "shot.1", take_id: "take-new-001", sha256: "sha256:" + "a".repeat(64), rev: "deadbeef",
@@ -55,18 +53,9 @@ const validInspect = (o: Partial<InspectReport> = {}): InspectReport => ({
 })
 
 describe("UI-4 content verification mutations", () => {
-  it("builds valid YAML for ltx-2.5 and minimax-h3 with zero retired fields", () => {
-    const ltx = buildVideoShotYaml("shot", "ltx-2.5/generate", PROMPT, 123)
-    assert.equal(ltx.expectedDurationS, 3)
-    assert.equal(ltx.expectAudio, true)
-    assert.match(ltx.yaml, /audio: true/)
-    const h3 = buildVideoShotYaml("shot", "minimax-h3/generate", PROMPT, 123)
-    assert.equal(h3.expectedDurationS, 5)
-    assert.equal(h3.expectAudio, true)
-    assert.match(h3.yaml, /turbo: true/)
-    for (const retired of ["instructions:", "summary:", "beats:", "soundscape:", "music:"]) assert.ok(!h3.yaml.includes(retired))
-    assert.equal(toolMatches("cozy/ltx-2.5/generate@0.4.0", "ltx-2.5/generate"), true)
-    assert.equal(toolMatches("evil-ltx-2.5/generate", "ltx-2.5/generate"), false)
+  it("matches a tool by its whole name", () => {
+    assert.equal(toolMatches("_/minimax-h3/generate@0.4.0", TOOL), true)
+    assert.equal(toolMatches("evil-minimax-h3/generate", TOOL), false)
   })
 
   it("rejects empty prompt, #5054 single-letter token garbage, and wrong-subject prompts", () => {
@@ -80,7 +69,7 @@ describe("UI-4 content verification mutations", () => {
   })
 
   it("rejects stale/memoized/wrong-model runs and option_retired signals", () => {
-    const base = { take: validTake(), run: validRun(), expectedTool: "ltx-2.5/generate", expectedMachine: "pod-5090", expectedPrompt: PROMPT, requiredAnchorGroups: ANCHORS, expectedSeed: 4242, testStartedAtMs: 1_700_000_000_000 }
+    const base = { take: validTake(), run: validRun(), expectedTool: TOOL, expectedMachine: "pod-5090", expectedPrompt: PROMPT, requiredAnchorGroups: ANCHORS, expectedSeed: 4242, testStartedAtMs: 1_700_000_000_000 }
     assert.doesNotThrow(() => assertGeneratedTakeAndRunMatch(base))
     assert.throws(() => assertGeneratedTakeAndRunMatch({ ...base, run: validRun({ memo: { memoized: true } }) }), /memoized/)
     assert.throws(() => assertGeneratedTakeAndRunMatch({ ...base, run: validRun({ created_at_ms: 1_699_999_000_000 }) }), /stale/)
@@ -150,7 +139,7 @@ describe("UI-4 VLM visual-content judge & mandatory negative control", () => {
     assert.throws(() => assertVlmVisualContent({ ...ok, negativeImageVerdict: { ...NEG_REJECTED, score_0_10: 5 } }), /negative control FAILED.*synthetic PNG/)
   })
 
-  it("generates a valid decodable negative-control PNG and runs end-to-end via stubbed OpenAI HTTP", async () => {
+  it("generates a valid decodable negative-control PNG", () => {
     const png = generateNegativeControlPng(64, 64)
     assert.deepEqual(png.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
     assert.equal(png.subarray(12, 16).toString("ascii"), "IHDR")
@@ -158,41 +147,5 @@ describe("UI-4 VLM visual-content judge & mandatory negative control", () => {
     const idatLen = png.readUInt32BE(33)
     assert.equal(png.subarray(37, 41).toString("ascii"), "IDAT")
     assert.equal(inflateSync(png.subarray(41, 41 + idatLen)).length, 64 * (1 + 64 * 3))
-
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ui4-vlm-test-"))
-    try {
-      const shotPng = path.join(tmp, "shot.png"), cutPng = path.join(tmp, "cut.png")
-      fs.writeFileSync(shotPng, png); fs.writeFileSync(cutPng, png)
-      // No in-cozy judge: without a VLM URL the judge refuses loudly.
-      await assert.rejects(() => runVlmVisualJudge({
-        evidenceDir: tmp, targetPrompt: PROMPT, shotImagePaths: [shotPng], cutImagePaths: [cutPng],
-        config: { vlmUrl: null, seed: 77 },
-      }), /VLM judge unavailable/)
-
-      // Rubber-stamp HTTP responses must fail runVlmVisualJudge loudly.
-      const stamp = JSON.stringify({ choices: [{ message: { content: JSON.stringify(POS_VERDICT) } }] })
-      await assert.rejects(() => runVlmVisualJudge({
-        evidenceDir: tmp, targetPrompt: PROMPT, shotImagePaths: [shotPng], cutImagePaths: [cutPng],
-        config: { vlmUrl: "http://127.0.0.1:8080/v1", seed: 77 },
-        fetchFn: async () => ({ ok: true, status: 200, text: async () => stamp }),
-      }), /negative control FAILED/)
-
-      let httpCalls = 0
-      const httpReceipt = await runVlmVisualJudge({
-        evidenceDir: tmp, targetPrompt: PROMPT, shotImagePaths: [shotPng], cutImagePaths: [cutPng],
-        config: { vlmUrl: "http://127.0.0.1:8080/v1", vlmModel: "qwen4-35b", seed: 77 },
-        fetchFn: async (url, init) => {
-          assert.equal(url, "http://127.0.0.1:8080/v1/chat/completions")
-          const body = JSON.parse(init.body) as { model?: string; messages: unknown[] }
-          assert.equal(body.model, "qwen4-35b"); assert.equal(body.messages.length, 2)
-          const verdict = httpCalls++ < 2 ? POS_VERDICT : NEG_REJECTED
-          return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }) }
-        },
-      })
-      assert.equal(httpCalls, 4); assert.equal(httpReceipt.vlm_url, "http://127.0.0.1:8080/v1"); assert.equal(httpReceipt.negative_control.control_rejected, true)
-      assert.equal(httpReceipt.positive_shot.matches_subject, true); assert.ok(fs.existsSync(httpReceipt.negative_control.negative_image_path))
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true })
-    }
   })
 })

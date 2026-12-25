@@ -72,9 +72,6 @@ pub(crate) struct Invocation {
     /// Scheduling priority class (`xs-262`, Owner decision 2026-12-17).
     #[serde(default, skip_serializing_if = "api::machine::RequestPriority::is_default")]
     pub priority: api::machine::RequestPriority,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,

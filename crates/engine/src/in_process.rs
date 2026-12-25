@@ -298,7 +298,6 @@ impl InProcessHost {
                 logs,
                 gpu_samples,
                 dev,
-                cuda_graph_replay_audit,
                 vault_enabled,
                 vault_quota_bytes,
                 encrypt_objects,
@@ -511,7 +510,6 @@ impl InProcessHost {
                     "host": {"mode": mode.name()},
                     "gpu_samples": gpu_samples,
                     "dev": dev,
-                    "cuda_graph_replay_audit": cuda_graph_replay_audit,
                     "broken": broken.as_ref().map(|b| format!("broken: {}", b.message)),
                 });
                 let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(gpu_cfg)

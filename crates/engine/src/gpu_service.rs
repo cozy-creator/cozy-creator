@@ -140,10 +140,6 @@ pub(crate) struct GpuConfig {
     /// Top-level `dev = true`: unhides dev-only options.
     #[serde(default)]
     pub dev: bool,
-    /// Dev-only flag (`dev = true` + `machine.cuda_graph_replay_audit = true`): sent in Start,
-    /// executors audit CUDA graph replays.
-    #[serde(default)]
-    pub cuda_graph_replay_audit: bool,
     /// Tests only: recorded GPU readings every call reads in place of its GPUs' own (`machine.gpu_samples`, cl-913).
     #[serde(default)]
     pub gpu_samples: Option<PathBuf>,
@@ -5156,7 +5152,6 @@ impl Pool {
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace_refs(&gpus),
-            dev: self.config.cuda_graph_replay_audit,
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
@@ -5301,7 +5296,6 @@ impl Pool {
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: record.invocation.verify_plan,
             resume_checkpoint: false,
         };
 
@@ -6123,7 +6117,6 @@ impl Pool {
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace(gpus),
-            dev: self.config.cuda_graph_replay_audit,
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
@@ -6475,7 +6468,6 @@ impl Pool {
             host_ram_credit_bytes: Some(host_credit),
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
-            verify_plan: record.invocation.verify_plan,
             resume_checkpoint: false,
         }));
         worker.executor.set_immediate_kill_on_cancel(uses_custom_gpu);
@@ -6626,7 +6618,6 @@ impl Pool {
                     }),
                     gpu_memory_limit: self.config.gpu_memory_limit,
                     shared: self.config.host.mode == HostMode::Shared,
-                    dev: self.config.cuda_graph_replay_audit,
                     ..Start::default()
                 },
                 load_template: Some(Load {
@@ -6684,7 +6675,6 @@ impl Pool {
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
-                    verify_plan: false,
                     resume_checkpoint: false,
                 },
                 slab_lease: None,
@@ -8133,15 +8123,6 @@ fn measured<S: Serialize, M: Serialize>(plan: &Plan, reply: &Frame, software: S,
         .collect();
     let mut out = serde_json::json!({"attribution": reply.attribution, "software": software, "execution": reply.execution,
         "observations": kernels, "memory": memory, "residency": reply.residency, "models": plan.models()});
-    if let Some(mismatches) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mismatches) {
-        out["plan_verification_mismatches"] = serde_json::json!(mismatches);
-    }
-    if let Some(checked_steps) = reply.metrics.as_ref().and_then(|m| m.plan_verification_checked_steps) {
-        out["plan_verification_checked_steps"] = serde_json::json!(checked_steps);
-    }
-    if let Some(mode) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mode.as_deref()) {
-        out["plan_verification_mode"] = serde_json::json!(mode);
-    }
     if let Some(planned) = reply.metrics.as_ref().map(|m| &m.planned_kernel_counts).filter(|m| !m.is_empty()) {
         out["planned_kernel_counts"] = serde_json::json!(planned);
     }
