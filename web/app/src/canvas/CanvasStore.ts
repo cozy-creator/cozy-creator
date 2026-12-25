@@ -412,6 +412,8 @@ interface HeldDrafts {
   heard: Draft[]
   kept: Draft[]
   owed: { id: string; draft: Draft | null }[]
+  /** When the box refused a draft's words: which draft it says is known once it's read after that. */
+  refusedAt?: MutationSeq
 }
 
 const asKept = ({ id, number, createdAt, tool, fields }: DraftTake, active: boolean): Draft => ({ id, number, at_ms: createdAt, active, tool, fields: fields as Draft["fields"] })
@@ -1166,6 +1168,7 @@ export class CanvasStore {
         held.owed.splice(held.owed.indexOf(sent), 1)
         this.hearDrafts(id, answer)
         if (answer && !held.owed.length) this.takeDrafts(id)
+        if (held.refusedAt !== undefined && !held.owed.length) this.readAfter([id])
         ended(Boolean(answer))
       }
       this.act(id, {
@@ -1183,33 +1186,34 @@ export class CanvasStore {
 
   /**
    * Makes the box say what its draft `to` does. What's left goes first, none active, then the box's words, then which draft those are of:
-   * stopped anywhere, each draft keeps its words. If the box doesn't take them, none is kept as the one it says.
+   * stopped anywhere, each draft keeps its words. If the box doesn't take them, none is kept as the one it says until it's read again.
    */
   private switchTo(id: NodeId, to: DraftTake) {
     void this.keepDrafts(id, null)
-    let refused = false
     this.applyDraftSnapshot(id, to, () => {
-      refused = true
-      for (const sent of this.heldDrafts(id).owed) if (sent.draft) sent.draft = { ...sent.draft, active: false }
+      const held = this.heldDrafts(id)
+      held.refusedAt = nextProjectOrder()
+      for (const sent of held.owed) if (sent.draft) sent.draft = { ...sent.draft, active: false }
       const cur = this.draftTakes.get(id)
       if (cur) this.draftTakes.set(id, { ...cur, activeDraftId: null })
     })
-    void this.keepDrafts(id).then(() => {
-      if (refused && this.getById(id)?.ui.hereWords && !this.heldDrafts(id).owed.length) this.ensureDraftForId(id)
-    })
+    void this.keepDrafts(id)
   }
 
   /** What an earlier build kept of this project's drafts in the browser goes into the project, and out of the browser once it's there. */
   private async takeOverDrafts() {
     const project = this.projectId
     const stored = Object.entries(loadProjectDraftTakes(project))
-    const left: string[] = []
+    const left: { name: string; words: string }[] = []
     const kept = stored.map(async ([name, state]) => {
       const rec = this.get(name)
       // Its card isn't laid out yet: the next time, then.
       if (!rec && this.state?.assets.some((asset) => asset.name === name)) return [false]
       if (!rec?.asset || !canDraftNewTake(rec.asset)) {
-        left.push(...state.drafts.map(() => name))
+        left.push(...state.drafts.map(({ number, fields }) => ({
+          name,
+          words: [`${name} v${number}`, ...Object.entries(fields).map(([field, value]) => `${field}: ${typeof value === "string" ? value : JSON.stringify(value)}`)].join("\n"),
+        })))
         return []
       }
       const cur = this.draftTakes.get(rec.id) ?? EMPTY_NODE_DRAFTS
@@ -1228,7 +1232,12 @@ export class CanvasStore {
     })
     if (!(await Promise.all(kept)).flat().every(Boolean)) return
     forgetProjectDraftTakes(project)
-    if (left.length) this.note(`${left.length === 1 ? "1 draft" : `${left.length} drafts`} kept in this browser couldn't move into the project, as no box there can hold ${left.length === 1 ? "it" : "them"}, and ${left.length === 1 ? "is" : "are"} gone: ${[...new Set(left)].join(", ")}`)
+    if (!left.length) return
+    const [drafts, it, are] = left.length === 1 ? ["1 draft", "it", "is"] : [`${left.length} drafts`, "them", "are"]
+    const boxes = [...new Set(left.map(({ name }) => name))].join(", ")
+    this.note(`${drafts} kept in this browser couldn't move into the project, as no box there can hold ${it}, and ${are} gone: ${boxes}. Details has the words to copy, until this page is reloaded.`, undefined, {
+      technical: left.map(({ words }) => words).join("\n\n"),
+    })
   }
 
   draftStateOf(name: string): NodeDraftState {
@@ -1277,10 +1286,12 @@ export class CanvasStore {
     return projectNodeTakes(rec, this.draftTakes.get(rec.id)?.drafts ?? []).highestNumber
   }
 
+  /** Unless a switch is next (`keep` false), a box that refused a draft's words is read again first. */
   private ensureDraftForId(id: NodeId, keep = true): DraftTake | null {
     const rec = this.getById(id)
     if (!rec?.asset || !canDraftNewTake(rec.asset)) return null
     const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+    if (keep && !cur.activeDraftId && this.heldDrafts(id).refusedAt !== undefined) return null
     const ensured = ensureActiveDraft(cur, this.liveSeedFor(rec), undefined, undefined, this.highestTakeNumberOf(rec))
     if (ensured.state !== cur) {
       this.draftTakes.set(id, ensured.state)
@@ -2472,10 +2483,15 @@ export class CanvasStore {
     }
 
     this.hearDrafts(id, asset.drafts ?? undefined)
+    const held = this.heldDrafts(id)
+    if (held.refusedAt !== undefined && !held.owed.length && !((snapshot.beganOf?.[asset.name] ?? snapshot.wholeBegan) <= held.refusedAt)) {
+      held.refusedAt = undefined
+      if (this.getById(id)?.ui.hereWords) this.ensureDraftForId(id)
+    }
     const drafts = this.draftTakes.get(id)
     const now = this.getById(id)
     if (drafts?.activeDraftId && now) {
-      const followed = followBox(drafts, this.liveSeedFor(now), this.heldDrafts(id).kept.find((draft) => draft.id === drafts.activeDraftId))
+      const followed = followBox(drafts, this.liveSeedFor(now), held.kept.find((draft) => draft.id === drafts.activeDraftId))
       if (followed !== drafts) {
         this.draftTakes.set(id, followed)
         if (followed.activeDraftId !== drafts.activeDraftId) void this.keepDrafts(id)

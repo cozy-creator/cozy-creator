@@ -26,7 +26,7 @@ const ID = "e1"
 const text = (id, number, prompt, active = false, tool = "a/paint") => ({ id, number, at_ms: number, active, tool, fields: { prompt } })
 const settled = () => new Promise((done) => setImmediate(done))
 
-/** A page on card `hero`, which has a take, over a Calcifer that keeps drafts as the real one does and `refuses` what it's told to: `turn` answers the next write owed. */
+/** A page on card `hero`, which has a take, over a Calcifer that keeps drafts as the real one does and `refuses` what it's told to: `turn` answers the next write owed, and what's read again for it. */
 const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } }) => {
   const queue = []
   const outbox = { add: (action) => queue.push(action) }
@@ -54,10 +54,14 @@ const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } })
     if (!action) return false
     await action.send(new AbortController().signal, "a").then((said) => action.done(said), (error) => action.refused(error))
     await settled()
+    if (asked && !queue.length) reread()
     return true
   }
+  let asked = false
+  store.ports = { ...store.ports, readAgain: () => { asked = true } }
   /** The box as Calcifer has it now is read again. */
   const reread = () => {
+    asked = false
     const prev = store.getById(ID)
     store.commitRecord({ ...prev, asset: asset(), serverAsset: asset(), overlay: { kind: "idle" } })
     store.applyReconciledAsset(ID, prev, asset(), false, false, { began: Number.MAX_SAFE_INTEGER, queued: new Set(), noRoom: new Map(), noGpu: new Map(), warnings: new Map() })
@@ -167,6 +171,21 @@ it("a switch the box refuses leaves each draft its words, and the one the box st
   }
 })
 
+it("a refused switch right after another one leaves every draft its words", async () => {
+  for (const tool of ["a/paint", "b/paint"]) for (const typed of ["three", "typed"]) {
+    const start = two(tool)
+    start.takes.push(text("c", 4, "three"))
+    const { store, calcifer, all } = await page({ ...start, refuses: (body) => body.tool === "b/paint" || body.fields?.prompt === "two" })
+    store.selectDraftTake("hero", "c")
+    if (typed === "typed") store.setDraft("hero", "prompt", typed)
+    store.selectDraftTake("hero", "b")
+    await all()
+    const now = typed === "typed" ? ["a a/paint one", `b ${tool} two`, "c a/paint typed", "new* a/paint three"] : ["a a/paint one", `b ${tool} two`, "c* a/paint three"]
+    assert.deepEqual(shown(store), now)
+    assert.deepEqual(await opened(calcifer), now)
+  }
+})
+
 it("Undo of a switch gives the box back to the draft before it, and Undo of typing doesn't", async () => {
   const { store, calcifer, all, reread } = await page(two())
   store.selectDraftTake("hero", "b")
@@ -193,6 +212,23 @@ it("words no draft has yet become one before a switch", async () => {
   store.selectDraftTake("hero", "b")
   await all()
   assert.deepEqual(await opened(calcifer), ["b* a/paint two", "new a/paint from elsewhere"])
+})
+
+it("the words of drafts from the browser that no box can hold can still be copied", async () => {
+  const drafts = [{ id: "g", number: 3, tool: null, fields: { prompt: "a red boat", steps: 20 }, createdAt: 1 }, { id: "h", number: 2, tool: null, fields: { prompt: "a\nblue one" }, createdAt: 1 }]
+  localStorage.setItem(KEY, JSON.stringify({ gone: { nextNumber: 4, activeDraftId: "g", drafts } }))
+  const { past } = await vite.ssrLoadModule("/src/ui/notes.ts")
+  const { store, all } = await page()
+  const before = past.get().length
+  store.takeOverDrafts()
+  await all()
+  await settled()
+  const said = past.get().slice(before)
+  assert.equal(said.length, 1)
+  assert.match(said[0].message, /^2 drafts .* are gone: gone\./)
+  assert.equal(said[0].copy, "gone v3\nprompt: a red boat\nsteps: 20\n\ngone v2\nprompt: a\nblue one")
+  assert.equal(said[0].technical, said[0].copy)
+  assert.equal(localStorage.kept.size + sessionStorage.kept.size, 0)
 })
 
 it("a draft from the browser keeps its words when the box says something else by now", async () => {
