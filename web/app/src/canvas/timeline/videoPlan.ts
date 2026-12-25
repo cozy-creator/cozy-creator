@@ -1,5 +1,5 @@
 import type { MainFile } from "../../api/calcifer"
-import { FPS } from "../ranges"
+import { FPS, framesIn } from "../ranges"
 import { hexOf } from "../shown"
 
 /** The same half-open frame intervals as Calcifer's video_timeline field. */
@@ -59,12 +59,13 @@ function frameRate(measured?: number | null) {
 export const digestOf = (file: MainFile) => "sha256:" + hexOf(file.sha256)
 export const rateOf = (plan: VideoPlan) => plan.fps.num / plan.fps.den
 
-/** Resolve a video source's frame count once, preferring the exact container frame count when available. */
+/** Resolve a video source's frame count via shared `framesIn`, preferring container frames when available. */
 export function sourceFrames(take: SourceTake | undefined, seconds = 0): number {
   const file = take?.file
-  if (file?.frames && Number.isInteger(file.frames) && file.frames > 0) return file.frames
   const fps = frameRate(file?.fps)
-  return Math.max(1, Math.round(((file?.duration_ms ?? seconds * 1000) / 1000) * fps.num / fps.den))
+  const rate = fps.num / fps.den
+  if (!file) return framesIn(seconds * 1000, rate)
+  return framesIn({ frames: file.frames, fps: file.fps, duration_ms: file.duration_ms ?? seconds * 1000 }, rate)
 }
 
 /** The implied draft is never written merely because the user opened Timeline. */

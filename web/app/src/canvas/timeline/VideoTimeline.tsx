@@ -8,16 +8,15 @@ import { useCanvasStore } from "../context"
 import { FocusFrame } from "../FocusFrame"
 import { deepEqualDraftValue } from "../draftTakes"
 import { MentionText } from "../MentionText"
-import { orbitOf } from "../Orbit"
-import { FPS } from "../ranges"
-import { shownOf, takingOf, valueIn, viewedFailedVersion, watched } from "../shown"
+import { FPS, framesIn } from "../ranges"
+import { orbitOf, shownOf, takingOf, valueIn, viewedFailedVersion, watched } from "../shown"
 import { isRenderAsked } from "../state"
 import { mentionsIn } from "../text"
 import { lay, type Layout, timecode } from "./model"
+import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport, type Playback } from "./Player"
 import { Preview } from "./Preview"
-import { Monitor, Strip } from "./VideoEditor"
-import { digestOf, initialPlan, rateOf, sourceFrames, spanAt, splitAt, validPlan, type GenerationSpan, type SourceTake, type VideoPlan } from "./videoPlan"
+import { digestOf, initialPlan, rateOf, spanAt, splitAt, validPlan, type GenerationSpan, type SourceTake, type VideoPlan } from "./videoPlan"
 import "./VideoTimeline.css"
 
 const FIELD = "video_timeline"
@@ -99,7 +98,7 @@ function track(plan: VideoPlan, file?: SourceTake) {
       field: "video",
       in: s.in,
       out: s.out,
-      holds: sourceFrames(file),
+      holds: framesIn(file.file, rateOf(plan)),
     })
     gap(plan.frames - s.at - (s.out - s.in))
   } else gap(plan.frames)
@@ -458,7 +457,7 @@ function Timeline({
                 <>
                   <Frames label="Source offset" value={s.at} min={0} set={(at) => trim({ at })} />
                   <Frames label="Source in" value={s.in} min={0} max={s.out - 1} set={(start) => trim({ in: start })} />
-                  <Frames label="Source out" value={s.out} min={s.in + 1} max={sourceFrames(src)} set={(out) => trim({ out })} />
+                  <Frames label="Source out" value={s.out} min={s.in + 1} max={framesIn(src.file, fps)} set={(out) => trim({ out })} />
                 </>
               )}
               <Frames
@@ -641,7 +640,7 @@ function Tracks({ plan, playback, selected, select, source, commit, add, onSourc
       ? range.end - 1
       : item
         ? plan.generate[i + 1]?.start ?? plan.frames
-        : Math.min(plan.frames, pin!.at - pin!.in + sourceFrames(source))
+        : Math.min(plan.frames, pin!.at - pin!.in + framesIn(source!.file, fps))
     const change = (n: number) => {
       const at = Math.max(min, Math.min(max, n))
       playback.seek(start ? at : at - 1)

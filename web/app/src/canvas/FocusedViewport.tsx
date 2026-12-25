@@ -12,12 +12,11 @@ import { downloadable } from "./Media"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
-import { isDraftMode, makingRun, shownOf, takeScope, takingOf, valueIn, viewedFailedVersion, watched } from "./shown"
+import { isDraftMode, makingRun, orbitOf, shownOf, takeScope, takingOf, valueIn, viewedFailedVersion, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
 import { useSignal } from "../ui/signal"
-import { orbitOf } from "./Orbit"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
