@@ -7,17 +7,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen_media::timeline::{Rate, Source, Span, Timeline};
 
-use crate::brief::{CastSlot, ExplicitRole, ParsedBrief, Scope, collapse_ws, normalize_cue_key};
+use crate::brief::{
+    CastSlot, ExplicitRole, ParsedBrief, Scope, collapse_ws, contains_forbidden_h3_header,
+    normalize_cue_key,
+};
 use crate::cuts::{format_timestamp_mmss_mmm, round_ms_secs};
 use crate::h3_prompt::{
     BeatObservation, BystanderObservation, H3PromptOptions, PromptFormat, SceneDetails,
     compose_direct_h3_prompt, compose_timeline_h3_prompt, trim_sentence, with_definite_article,
 };
 
-/// Maximum sampled stills sent in a single batched `_/qwen4/ask` call before automatically
-/// chunking into bounded multi-shot batches (keeps single-shot 15s = 7 stills and 3-shot 18s = 15 stills
-/// in ONE call while bounding context on long 30–60s multi-shot videos).
-pub(crate) const DEFAULT_MAX_BATCH_STILLS: usize = 18;
+/// Maximum sampled stills sent in a single batched `_/qwen4/ask` call, matching
+/// `AskInput::images` `max_items = 16` (covers single-shot 15s = 7 stills and 3-shot 18s Trilogy =
+/// 15 stills in ONE call while bounding context on long 30–60s multi-shot videos).
+pub(crate) const MAX_QWEN4_BATCH_STILLS: usize = 16;
+pub(crate) const DEFAULT_MAX_BATCH_STILLS: usize = MAX_QWEN4_BATCH_STILLS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct BoundRole {
@@ -517,8 +521,11 @@ pub(crate) fn validate_brief_extraction(
     let mut review_notes = Vec::new();
 
     let global_edit_raw = collapse_ws(&parsed.global_edit);
-    if global_edit_raw.contains(['<', '>']) {
-        return Err("Brief extraction `global_edit` cannot contain angle brackets.".into());
+    if global_edit_raw.contains(['<', '>']) || contains_forbidden_h3_header(&global_edit_raw) {
+        return Err(
+            "Brief extraction `global_edit` cannot contain angle brackets or H3 section headers."
+                .into(),
+        );
     }
     let global_edit = (!global_edit_raw.is_empty()).then_some(global_edit_raw);
 
@@ -537,9 +544,9 @@ pub(crate) fn validate_brief_extraction(
             .ok_or_else(|| format!("Missing {} in brief extraction report.", slot.id))?;
         let cue = collapse_ws(&row.source_cue);
         let exceptions_raw = collapse_ws(&row.exceptions);
-        if exceptions_raw.contains(['<', '>']) {
+        if exceptions_raw.contains(['<', '>']) || contains_forbidden_h3_header(&exceptions_raw) {
             return Err(format!(
-                "Brief extraction `exceptions` for {} cannot contain angle brackets.",
+                "Brief extraction `exceptions` for {} cannot contain angle brackets or H3 section headers.",
                 slot.id
             ));
         }
@@ -558,10 +565,10 @@ pub(crate) fn validate_brief_extraction(
                 "No clear source performer cue was found for {} ({}).",
                 slot.id, slot.tag
             ));
-        } else if cue.contains(['<', '>']) {
+        } else if cue.contains(['<', '>']) || contains_forbidden_h3_header(&cue) {
             ambiguous = true;
             reason = Some(format!(
-                "Source cue for {} ({}) contained angle brackets and was rejected.",
+                "Source cue for {} ({}) contained angle brackets or an H3 section header and was rejected.",
                 slot.id, slot.tag
             ));
         }
@@ -633,8 +640,10 @@ pub(crate) fn from_explicit_roles(
     let global_edit = match global_edit {
         Some(raw) => {
             let clean = collapse_ws(&raw);
-            if clean.contains(['<', '>']) {
-                return Err("`--global-edit` cannot contain angle brackets.".into());
+            if clean.contains(['<', '>']) || contains_forbidden_h3_header(&clean) {
+                return Err(
+                    "`--global-edit` cannot contain angle brackets or H3 section headers.".into(),
+                );
             }
             (!clean.is_empty()).then_some(clean)
         }
@@ -724,24 +733,88 @@ pub(crate) fn compose_shot_prompt(
     sentences.join(" ")
 }
 
-/// Normalize a timestamp returned by Qwen4 into `(video_time_s, shot_local_time_s)`.
+/// Normalize a timestamp returned by Qwen4 into `(video_time_s, shot_local_time_s, out_of_range)`.
 /// Gracefully handles both video-absolute seconds (`[shot.start_s, shot.end_s]`) and
-/// shot-relative seconds (`[0, shot_dur]`).
-fn normalize_shot_time(raw_s: f64, shot: &ShotSpec) -> (f64, f64) {
+/// shot-relative seconds (`[0, shot_dur]`), and signals `out_of_range = true` when the raw
+/// value lies outside both valid windows rather than silently clamping bogus values.
+fn normalize_shot_time(raw_s: f64, shot: &ShotSpec) -> (f64, f64, bool) {
     let shot_dur = (shot.end_s - shot.start_s).max(0.0);
     if !raw_s.is_finite() {
-        return (round_ms_secs(shot.start_s), 0.0);
+        return (round_ms_secs(shot.start_s), 0.0, true);
     }
-    let local_s = if raw_s >= shot.start_s - 0.25 && raw_s <= shot.end_s + 0.25 {
-        (raw_s - shot.start_s).clamp(0.0, shot_dur)
+    let (local_s, out_of_range) = if raw_s >= shot.start_s - 0.25 && raw_s <= shot.end_s + 0.25 {
+        ((raw_s - shot.start_s).clamp(0.0, shot_dur), false)
     } else if shot.start_s > 0.25 && raw_s >= -0.25 && raw_s <= shot_dur + 0.25 {
-        raw_s.clamp(0.0, shot_dur)
+        (raw_s.clamp(0.0, shot_dur), false)
     } else {
-        (raw_s - shot.start_s).clamp(0.0, shot_dur)
+        ((raw_s - shot.start_s).clamp(0.0, shot_dur), true)
     };
     let local_rounded = round_ms_secs(local_s);
     let abs_rounded = round_ms_secs(shot.start_s + local_rounded);
-    (abs_rounded, local_rounded)
+    (abs_rounded, local_rounded, out_of_range)
+}
+
+fn replace_bracketed_ci(text: &str, needle_inner: &str, replacement: &str) -> String {
+    if needle_inner.is_empty() {
+        return text.to_owned();
+    }
+    let needle = format!("[{}]", needle_inner.to_ascii_lowercase());
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(&needle) {
+        let pos = cursor + rel;
+        out.push_str(&text[cursor..pos]);
+        out.push_str(replacement);
+        cursor = pos + needle.len();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn contains_bracketed_ci(text: &str, needle_inner: &str) -> bool {
+    if needle_inner.is_empty() {
+        return false;
+    }
+    let needle = format!("[{}]", needle_inner.to_ascii_lowercase());
+    text.to_ascii_lowercase().contains(&needle)
+}
+
+/// Find any `[slot_...]` or `[bystander_...]` placeholder (or any known brief `[slot_N]` for an
+/// absent actor) that is NOT in `resolved_inners` (all lowercased).
+fn find_unresolved_placeholders(
+    text: &str,
+    resolved_inners: &BTreeSet<String>,
+    all_slot_ids: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut unresolved = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            while j < bytes.len() && !matches!(bytes[j], b']' | b'[' | b'\n') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b']' && j > i + 1 {
+                let raw_inner = &text[i + 1..j];
+                let norm = raw_inner.trim().to_ascii_lowercase();
+                let is_placeholder = norm.starts_with("slot_")
+                    || norm.starts_with("bystander_")
+                    || all_slot_ids.contains(&norm);
+                if is_placeholder && !resolved_inners.contains(&norm) {
+                    let token = format!("[{raw_inner}]");
+                    if !unresolved.contains(&token) {
+                        unresolved.push(token);
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    unresolved
 }
 
 fn evaluate_shot(
@@ -826,20 +899,21 @@ fn evaluate_shot(
         color_grade: collapse_ws(&parsed.scene.color_grade),
         setting: collapse_ws(&parsed.scene.setting),
     };
-    let (scene_opt, scene_details_opt) = if scene_details.has_angle_brackets() {
-        uncertain = true;
-        review_warnings.push(format!(
-            "Shot {}: scene description contained angle brackets and requires review.",
-            shot.shot
-        ));
-        (None, None)
-    } else if scene_details.is_empty() {
-        (None, None)
-    } else {
-        let summary = scene_details.summary_line();
-        let line = (!summary.is_empty()).then_some(summary);
-        (line, Some(scene_details))
-    };
+    let (scene_opt, scene_details_opt) =
+        if scene_details.has_angle_brackets() || scene_details.has_forbidden_h3_header() {
+            uncertain = true;
+            review_warnings.push(format!(
+                "Shot {}: scene description contained angle brackets or an H3 section header and requires review.",
+                shot.shot
+            ));
+            (None, None)
+        } else if scene_details.is_empty() {
+            (None, None)
+        } else {
+            let summary = scene_details.summary_line();
+            let line = (!summary.is_empty()).then_some(summary);
+            (line, Some(scene_details))
+        };
 
     // Index character rows by slot, enforcing exact 1-to-1 coverage with zero duplicates/unknowns.
     let mut by_slot: BTreeMap<String, CharacterReport> = BTreeMap::new();
@@ -855,7 +929,7 @@ fn evaluate_shot(
     let mut observations = Vec::with_capacity(brief.roles.len());
     let mut visible: Vec<(&BoundRole, String)> = Vec::new();
     let mut seen_cues: BTreeSet<String> = BTreeSet::new();
-    let mut swapped_cue_keys: BTreeSet<String> = BTreeSet::new();
+    let mut swapped_cue_to_slot: BTreeMap<String, String> = BTreeMap::new();
 
     for role in &brief.roles {
         let row = by_slot
@@ -882,6 +956,8 @@ fn evaluate_shot(
                     || norm_cue.is_empty()
                     || cue_clean.contains(['<', '>'])
                     || action_clean.contains(['<', '>'])
+                    || contains_forbidden_h3_header(&cue_clean)
+                    || contains_forbidden_h3_header(&action_clean)
                 {
                     uncertain = true;
                     review_warnings.push(format!(
@@ -895,11 +971,13 @@ fn evaluate_shot(
                         shot.shot
                     ));
                 } else {
-                    swapped_cue_keys.insert(norm_cue);
+                    swapped_cue_to_slot.insert(norm_cue, role.slot.id.clone());
                     if let Some(src) = role.source_cue.as_deref() {
                         let k = normalize_cue_key(src);
                         if !k.is_empty() {
-                            swapped_cue_keys.insert(k);
+                            swapped_cue_to_slot
+                                .entry(k)
+                                .or_insert_with(|| role.slot.id.clone());
                         }
                     }
                 }
@@ -952,9 +1030,26 @@ fn evaluate_shot(
         ));
     }
 
-    // Validate and deduplicate untouched bystanders.
-    let mut raw_bystanders: Vec<(String, String, f64, f64, String)> = Vec::new();
+    // Validate, deduplicate (preserving aliases & mapping swapped-actor echoes to their slot),
+    // and disambiguate labels across distinct untouched bystanders.
+    struct PendingBystander {
+        label: String,
+        aliases: Vec<String>,
+        visual_cue: String,
+        abs_s: f64,
+        local_s: f64,
+        action: String,
+    }
+    let mut raw_bystanders: Vec<PendingBystander> = Vec::new();
     let mut seen_bystander_cues: BTreeMap<String, usize> = BTreeMap::new();
+    let mut used_labels: BTreeSet<String> = brief
+        .roles
+        .iter()
+        .map(|r| r.slot.id.to_ascii_lowercase())
+        .collect();
+    let mut ambiguous_dup_labels: BTreeSet<String> = BTreeSet::new();
+    let mut swapped_label_aliases: BTreeMap<String, String> = BTreeMap::new();
+
     for (idx, b) in parsed.bystanders.into_iter().enumerate() {
         let label = collapse_ws(&b.label);
         let visual_cue = collapse_ws(&b.visual_cue);
@@ -962,62 +1057,152 @@ fn evaluate_shot(
         if label.contains(['<', '>'])
             || visual_cue.contains(['<', '>'])
             || action.contains(['<', '>'])
+            || contains_forbidden_h3_header(&label)
+            || contains_forbidden_h3_header(&visual_cue)
+            || contains_forbidden_h3_header(&action)
         {
             uncertain = true;
             review_warnings.push(format!(
-                "Shot {}: bystander entry contained angle brackets and requires review.",
+                "Shot {}: bystander entry contained angle brackets or an H3 section header and requires review.",
                 shot.shot
             ));
             continue;
         }
         let cue_key = normalize_cue_key(&visual_cue);
-        if visual_cue.is_empty() || cue_key.is_empty() || swapped_cue_keys.contains(&cue_key) {
+        if visual_cue.is_empty() || cue_key.is_empty() {
             continue;
         }
-        let (abs_s, local_s) = normalize_shot_time(b.first_seen_s, shot);
-        let safe_label = if label.is_empty() {
-            format!("bystander_{}", idx + 1)
-        } else {
-            label
-        };
+        if let Some(slot_id) = swapped_cue_to_slot.get(&cue_key) {
+            if !label.is_empty() {
+                let norm = label.to_ascii_lowercase();
+                if used_labels.insert(norm.clone()) {
+                    swapped_label_aliases.insert(norm, slot_id.clone());
+                } else {
+                    swapped_label_aliases.remove(&norm);
+                    ambiguous_dup_labels.insert(norm);
+                }
+            }
+            continue;
+        }
+        let (abs_s, local_s, out_of_range) = normalize_shot_time(b.first_seen_s, shot);
+        if out_of_range {
+            review_warnings.push(format!(
+                "Shot {}: bystander `{}` `first_seen_s` ({:.3}s) fell outside shot bounds [{:.3}s, {:.3}s] and was clamped; verify entrance timing before rendering.",
+                shot.shot,
+                if label.is_empty() { &visual_cue } else { &label },
+                b.first_seen_s,
+                shot.start_s,
+                shot.end_s,
+            ));
+        }
+
         if let Some(&existing_idx) = seen_bystander_cues.get(&cue_key) {
-            if local_s < raw_bystanders[existing_idx].3 {
-                raw_bystanders[existing_idx].2 = abs_s;
-                raw_bystanders[existing_idx].3 = local_s;
+            let existing = &mut raw_bystanders[existing_idx];
+            if local_s < existing.local_s {
+                existing.abs_s = abs_s;
+                existing.local_s = local_s;
+            }
+            if !label.is_empty()
+                && !existing.label.eq_ignore_ascii_case(&label)
+                && !existing
+                    .aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(&label))
+            {
+                let norm = label.to_ascii_lowercase();
+                if used_labels.insert(norm.clone()) {
+                    existing.aliases.push(label);
+                } else {
+                    swapped_label_aliases.remove(&norm);
+                    ambiguous_dup_labels.insert(norm);
+                }
             }
         } else {
+            let safe_label = if label.is_empty() {
+                let mut n = idx + 1;
+                loop {
+                    let cand = format!("bystander_{n}");
+                    if used_labels.insert(cand.to_ascii_lowercase()) {
+                        break cand;
+                    }
+                    n += 1;
+                }
+            } else if !used_labels.insert(label.to_ascii_lowercase()) {
+                // Distinct bystanders (or a swapped-actor echo) shared the same non-empty label —
+                // disambiguate and record so any beat referencing `[<label>]` flags Review instead of guessing.
+                let norm = label.to_ascii_lowercase();
+                swapped_label_aliases.remove(&norm);
+                ambiguous_dup_labels.insert(norm);
+                let mut suffix = 2usize;
+                loop {
+                    let cand = format!("{label}_{suffix}");
+                    if used_labels.insert(cand.to_ascii_lowercase()) {
+                        break cand;
+                    }
+                    suffix += 1;
+                }
+            } else {
+                label
+            };
             seen_bystander_cues.insert(cue_key, raw_bystanders.len());
-            raw_bystanders.push((safe_label, visual_cue, abs_s, local_s, action));
+            raw_bystanders.push(PendingBystander {
+                label: safe_label,
+                aliases: Vec::new(),
+                visual_cue,
+                abs_s,
+                local_s,
+                action,
+            });
         }
     }
-    raw_bystanders.sort_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.0.cmp(&b.0)));
+    raw_bystanders.sort_by(|a, b| a.local_s.total_cmp(&b.local_s).then_with(|| a.label.cmp(&b.label)));
 
     let bystanders: Vec<BystanderObservation> = raw_bystanders
         .into_iter()
         .enumerate()
-        .map(
-            |(idx, (label, visual_cue, abs_s, local_s, action))| BystanderObservation {
-                subject_label: format!("<Subject {}>", visible.len() + idx + 1),
-                label,
-                visual_cue,
-                first_seen_s: abs_s,
-                first_seen_timestamp: format_timestamp_mmss_mmm(abs_s),
-                shot_first_seen_s: local_s,
-                shot_first_seen_timestamp: format_timestamp_mmss_mmm(local_s),
-                action,
-            },
-        )
+        .map(|(idx, b)| BystanderObservation {
+            subject_label: format!("<Subject {}>", visible.len() + idx + 1),
+            label: b.label,
+            aliases: b.aliases,
+            visual_cue: b.visual_cue,
+            first_seen_s: b.abs_s,
+            first_seen_timestamp: format_timestamp_mmss_mmm(b.abs_s),
+            shot_first_seen_s: b.local_s,
+            shot_first_seen_timestamp: format_timestamp_mmss_mmm(b.local_s),
+            action: b.action,
+        })
         .collect();
 
-    // Validate and sort chronological timestamped beats.
+    // Build the exact set of valid resolvable placeholders for this shot.
+    let mut resolved_placeholders: BTreeSet<String> = visible
+        .iter()
+        .map(|(r, _)| r.slot.id.to_ascii_lowercase())
+        .collect();
+    for b in &bystanders {
+        resolved_placeholders.insert(b.label.to_ascii_lowercase());
+        for alias in &b.aliases {
+            resolved_placeholders.insert(alias.to_ascii_lowercase());
+        }
+    }
+    let all_slot_ids: BTreeSet<String> = brief
+        .roles
+        .iter()
+        .map(|r| r.slot.id.to_ascii_lowercase())
+        .collect();
+
+    // Validate, rewrite swapped-bystander aliases, check placeholder resolution, and sort beats.
     let mut beats: Vec<BeatObservation> = Vec::new();
     for beat in parsed.beats {
-        let desc = collapse_ws(&beat.description);
+        let mut desc = collapse_ws(&beat.description);
         let ts_raw = collapse_ws(&beat.timestamp);
-        if desc.contains(['<', '>']) || ts_raw.contains(['<', '>']) {
+        if desc.contains(['<', '>'])
+            || ts_raw.contains(['<', '>'])
+            || contains_forbidden_h3_header(&desc)
+            || contains_forbidden_h3_header(&ts_raw)
+        {
             uncertain = true;
             review_warnings.push(format!(
-                "Shot {}: beat description contained angle brackets and requires review.",
+                "Shot {}: beat description contained angle brackets or an H3 section header and requires review.",
                 shot.shot
             ));
             continue;
@@ -1025,12 +1210,41 @@ fn evaluate_shot(
         if desc.is_empty() {
             continue;
         }
-        let (abs_s, local_s) = normalize_shot_time(beat.time_s, shot);
+        for (alias_label, slot_id) in &swapped_label_aliases {
+            desc = replace_bracketed_ci(&desc, alias_label, &format!("[{slot_id}]"));
+        }
+        for dup_label in &ambiguous_dup_labels {
+            if contains_bracketed_ci(&desc, dup_label) {
+                uncertain = true;
+                review_warnings.push(format!(
+                    "Shot {}: multiple distinct bystanders shared label `{dup_label}` referenced in beats; review required.",
+                    shot.shot
+                ));
+            }
+        }
+        let (abs_s, local_s, out_of_range) = normalize_shot_time(beat.time_s, shot);
+        let shot_ts = format_timestamp_mmss_mmm(local_s);
+        if out_of_range {
+            review_warnings.push(format!(
+                "Shot {}: beat timestamp ({:.3}s) fell outside shot bounds [{:.3}s, {:.3}s] and was clamped; verify timing before rendering.",
+                shot.shot, beat.time_s, shot.start_s, shot.end_s,
+            ));
+        }
+        let unresolved =
+            find_unresolved_placeholders(&desc, &resolved_placeholders, &all_slot_ids);
+        if !unresolved.is_empty() {
+            uncertain = true;
+            review_warnings.push(format!(
+                "Shot {}: beat at {shot_ts} referenced unresolved placeholder(s) {} and requires review.",
+                shot.shot,
+                unresolved.join(", ")
+            ));
+        }
         beats.push(BeatObservation {
             time_s: abs_s,
             timestamp: format_timestamp_mmss_mmm(abs_s),
             shot_time_s: local_s,
-            shot_timestamp: format_timestamp_mmss_mmm(local_s),
+            shot_timestamp: shot_ts,
             description: desc,
         });
     }

@@ -2,17 +2,18 @@
 //!
 //! Produces both:
 //! - Direct standalone H3 6-section prompts (`<Subject 1>` + `<Picture 1>`/`<Picture 2>` +
-//!   `<Edit:Video>` for Alissonerdx `--mode edit` OR `<Video 1>` for Akatz `--mode reference`),
+//!   plain-prose `"the guide plate"` for Alissonerdx `--mode edit`, OR `<Video 1>` + `<Audio 1>`
+//!   + `audio reuse` strictly for Akatz `--mode reference`),
 //! - Cozy `video_timeline` span 6-section prompts using verified `<Character>` / `<Face:Character>`
-//!   tags (omitting `<Edit:...>` because `video_timeline` binds the pinned source plate directly)
-//!   so Calcifer's binder resolves approved Character sheets and `cozy render --video-span` passes
-//!   the full timestamped 6-section prompt straight to H3 with `no_enhance = true`.
+//!   tags and plain-prose `"the guide plate"` (emitting zero `<Edit:Video>`, `<Video 1>`, or
+//!   `<Audio 1>` tags because `--video-span` always executes `_/minimax-h3/edit` with `plate`)
+//!   so Calcifer's binder resolves approved Character sheets and runs with `no_enhance = true`.
 
 use clap::ValueEnum;
 use serde::Serialize;
 use strassen_media::timeline::Rate;
 
-use crate::brief::{Scope, collapse_ws};
+use crate::brief::{Scope, collapse_ws, contains_forbidden_h3_header};
 use crate::cuts::format_timestamp_mmss_mmm;
 use crate::plan::BoundRole;
 
@@ -22,10 +23,10 @@ const LATE_BYSTANDER_THRESHOLD_S: f64 = 1.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum VideoMode {
-    /// Alissonerdx aligned guide-plate editing (`_/minimax-h3/edit`, `<Edit:Video>` / guide plate).
+    /// Alissonerdx aligned guide-plate editing (`_/minimax-h3/edit`, plain-prose guide plate).
     #[default]
     Edit,
-    /// Akatz video-reference editing (`_/minimax-h3/generate` + LoRA, `<Video 1>`).
+    /// Akatz video-reference editing (`_/minimax-h3/generate` + LoRA, `<Video 1>` + `<Audio 1>`).
     Reference,
 }
 
@@ -77,6 +78,18 @@ impl SceneDetails {
         .any(|s| s.contains(['<', '>']))
     }
 
+    pub(crate) fn has_forbidden_h3_header(&self) -> bool {
+        [
+            self.camera.as_str(),
+            self.framing.as_str(),
+            self.lighting.as_str(),
+            self.color_grade.as_str(),
+            self.setting.as_str(),
+        ]
+        .iter()
+        .any(|s| contains_forbidden_h3_header(s))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.camera.is_empty()
             && self.framing.is_empty()
@@ -116,6 +129,8 @@ impl SceneDetails {
 pub(crate) struct BystanderObservation {
     pub(crate) subject_label: String,
     pub(crate) label: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) aliases: Vec<String>,
     pub(crate) visual_cue: String,
     pub(crate) first_seen_s: f64,
     pub(crate) first_seen_timestamp: String,
@@ -308,31 +323,44 @@ fn replace_first_token_ci(
     (out, anchored)
 }
 
+fn join_english_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [init @ .., last] => format!("{}, and {last}", init.join(", ")),
+    }
+}
+
+/// Only standalone Akatz video-reference calls attach `<Video 1>` / `<Audio 1>` media slots.
+/// Both `--mode edit` (`_/minimax-h3/edit`) and ALL `video_timeline` spans (`--video-span`,
+/// which always executes `_/minimax-h3/edit` with `plate`) refer to the guide plate and its
+/// soundtrack in plain prose with zero dangling `<Edit:Video>`, `<Video 1>`, or `<Audio 1>` tags.
+fn uses_reference_video_media(mode: VideoMode, target: PromptTarget) -> bool {
+    matches!((mode, target), (VideoMode::Reference, PromptTarget::DirectH3))
+}
+
 fn source_video_label(mode: VideoMode, target: PromptTarget) -> &'static str {
-    match (mode, target) {
-        (VideoMode::Reference, _) => "<Video 1>",
-        (VideoMode::Edit, PromptTarget::DirectH3) => "<Edit:Video>",
-        (VideoMode::Edit, PromptTarget::TimelineSpan) => "the guide plate",
+    if uses_reference_video_media(mode, target) {
+        "<Video 1>"
+    } else {
+        "the guide plate"
     }
 }
 
 fn source_video_definition_prefix(mode: VideoMode, target: PromptTarget) -> &'static str {
-    match (mode, target) {
-        (VideoMode::Reference, _) => "<Video 1> is the source video for the target video edit",
-        (VideoMode::Edit, PromptTarget::DirectH3) => {
-            "<Edit:Video> is the aligned guide plate for the target video edit"
-        }
-        (VideoMode::Edit, PromptTarget::TimelineSpan) => {
-            "The guide plate is the aligned source video for the target video edit"
-        }
+    if uses_reference_video_media(mode, target) {
+        "<Video 1> is the source video for the target video edit"
+    } else {
+        "The guide plate is the aligned source video for the target video edit"
     }
 }
 
 fn source_video_retention_label(mode: VideoMode, target: PromptTarget) -> &'static str {
-    match (mode, target) {
-        (VideoMode::Reference, _) => "<Video 1>",
-        (VideoMode::Edit, PromptTarget::DirectH3) => "<Edit:Video>",
-        (VideoMode::Edit, PromptTarget::TimelineSpan) => "The guide plate",
+    if uses_reference_video_media(mode, target) {
+        "<Video 1>"
+    } else {
+        "The guide plate"
     }
 }
 
@@ -440,6 +468,7 @@ fn compose_six_section(
     options: H3PromptOptions,
 ) -> String {
     let actors = build_actor_bindings(visible, target, options);
+    let uses_ref_media = uses_reference_video_media(options.mode, target);
     let source_label = source_video_label(options.mode, target);
     let source_def_prefix = source_video_definition_prefix(options.mode, target);
     let source_ret_label = source_video_retention_label(options.mode, target);
@@ -574,15 +603,27 @@ fn compose_six_section(
     subject_defs.push(format!(
         "{source_def_prefix}, a {dur_s:.2}-second section at {fps_str} fps. It provides the exact camera framing, camera movement, cuts, timing, body movement, gestures, gaze, expressions, lip movement and choreography."
     ));
-    subject_defs.push(format!(
-        "<Audio 1> is the synchronized soundtrack of {source_label} and is reused unchanged."
-    ));
+    if uses_ref_media {
+        subject_defs.push(
+            "<Audio 1> is the synchronized soundtrack of <Video 1> and is reused unchanged."
+                .to_owned(),
+        );
+    } else {
+        subject_defs.push(
+            "The synchronized soundtrack of the guide plate is reused unchanged.".to_owned(),
+        );
+    }
 
     // ------------------------------------------------------------------------
     // 2. summary:
     // ------------------------------------------------------------------------
+    let task_list = if uses_ref_media {
+        "video editing + reference generation + audio reuse"
+    } else {
+        "video editing + reference generation"
+    };
     let mut summary_sentences = vec![format!(
-        "[video editing + reference generation + audio reuse] The target video is an edited version of {source_label}."
+        "[{task_list}] The target video is an edited version of {source_label}."
     )];
     for actor in &actors {
         let cue = with_definite_article(
@@ -614,16 +655,19 @@ fn compose_six_section(
     if let Some(ge) = &global_clean {
         summary_sentences.push(format!("Global edit applied across the shot: {ge}."));
     }
-    if global_clean.is_some() {
-        summary_sentences.push(
-            "The camera framing, camera movement, cuts, timing, performance, gestures, unaltered people, and the <Audio 1> soundtrack are preserved unless explicitly altered by the global edit."
-                .to_owned(),
-        );
+    let audio_summary_ref = if uses_ref_media {
+        "the <Audio 1> soundtrack"
     } else {
-        summary_sentences.push(
-            "The camera framing, camera movement, cuts, timing, performance, gestures, setting, lighting, color grade, all other people, and the <Audio 1> soundtrack are preserved exactly."
-                .to_owned(),
-        );
+        "the guide plate's soundtrack"
+    };
+    if global_clean.is_some() {
+        summary_sentences.push(format!(
+            "The camera framing, camera movement, cuts, timing, performance, gestures, unaltered people, and {audio_summary_ref} are preserved unless explicitly altered by the global edit."
+        ));
+    } else {
+        summary_sentences.push(format!(
+            "The camera framing, camera movement, cuts, timing, performance, gestures, setting, lighting, color grade, all other people, and {audio_summary_ref} are preserved exactly."
+        ));
     }
     let summary_text = summary_sentences.join(" ");
 
@@ -724,10 +768,17 @@ fn compose_six_section(
     retention_lines.push(format!(
         "{source_ret_label} (camera, cuts, timing and performance): partially_preserved - preserve every camera move, cut, pose, gesture, gaze, expression, lip movement and timing; {video_excl}"
     ));
-    retention_lines.push(
-        "<Audio 1>: fully_copy - <Audio 1> is reused 1:1 as the target video's complete final audio track."
-            .to_owned(),
-    );
+    if uses_ref_media {
+        retention_lines.push(
+            "<Audio 1>: fully_copy - <Audio 1> is reused 1:1 as the target video's complete final audio track."
+                .to_owned(),
+        );
+    } else {
+        retention_lines.push(
+            "Soundtrack of the guide plate: fully_copy - the guide plate's synchronized soundtrack is preserved unchanged."
+                .to_owned(),
+        );
+    }
 
     // ------------------------------------------------------------------------
     // 4. detailed_description:
@@ -764,20 +815,39 @@ fn compose_six_section(
         .filter(|b| b.shot_first_seen_s > LATE_BYSTANDER_THRESHOLD_S)
         .collect();
     if !late_bystanders.is_empty() {
-        let names: Vec<&str> = late_bystanders
+        let first_ts = late_bystanders[0].shot_first_seen_timestamp.as_str();
+        let all_same_ts = late_bystanders
             .iter()
-            .map(|b| b.subject_label.as_str())
-            .collect();
-        let earliest_ts = late_bystanders
-            .iter()
-            .min_by(|a, b| a.shot_first_seen_s.total_cmp(&b.shot_first_seen_s))
-            .map(|b| b.shot_first_seen_timestamp.as_str())
-            .unwrap_or("00:00.000");
-        let verb = if names.len() == 1 { "is" } else { "are" };
-        shot_parts.push(format!(
-            "[Shot 1] {framing_lead} in {setting_label}. At 00:00.000, {} {verb} not yet in frame (entering at {earliest_ts}).",
-            names.join(" and ")
-        ));
+            .all(|b| b.shot_first_seen_timestamp == first_ts);
+        let verb = if late_bystanders.len() == 1 {
+            "is"
+        } else {
+            "are"
+        };
+        if all_same_ts {
+            let names: Vec<String> = late_bystanders
+                .iter()
+                .map(|b| b.subject_label.clone())
+                .collect();
+            shot_parts.push(format!(
+                "[Shot 1] {framing_lead} in {setting_label}. At 00:00.000, {} {verb} not yet in frame (entering at {first_ts}).",
+                join_english_list(&names)
+            ));
+        } else {
+            let entries: Vec<String> = late_bystanders
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{} (entering at {})",
+                        b.subject_label, b.shot_first_seen_timestamp
+                    )
+                })
+                .collect();
+            shot_parts.push(format!(
+                "[Shot 1] {framing_lead} in {setting_label}. At 00:00.000, {} {verb} not yet in frame.",
+                join_english_list(&entries)
+            ));
+        }
     } else {
         shot_parts.push(format!("[Shot 1] {framing_lead} in {setting_label}."));
     }
@@ -789,11 +859,15 @@ fn compose_six_section(
             let is_last = b_idx + 1 == beats.len();
             let mut desc = trim_sentence(&beat.description);
 
-            // Substitute untouched bystander labels first (`[bystander_1]` -> `<Subject 2>`).
+            // Substitute untouched bystander labels AND deduplicated aliases (`[bystander_1]` -> `<Subject 2>`).
             for bystander in bystanders {
-                let bracketed = format!("[{}]", bystander.label);
-                let (next, _) = replace_token_ci(&desc, &bracketed, &bystander.subject_label);
-                desc = next;
+                for tok_label in std::iter::once(bystander.label.as_str())
+                    .chain(bystander.aliases.iter().map(String::as_str))
+                {
+                    let bracketed = format!("[{tok_label}]");
+                    let (next, _) = replace_token_ci(&desc, &bracketed, &bystander.subject_label);
+                    desc = next;
+                }
             }
 
             // Substitute replaced character slots (`[slot_1]` -> `<Subject 1>` or `<Character1>`)
@@ -834,12 +908,12 @@ fn compose_six_section(
                 if desc.is_empty() {
                     desc = format!(
                         "{} remains clearly visible",
-                        unmentioned_anchors.join(" and ")
+                        join_english_list(&unmentioned_anchors)
                     );
                 } else {
                     desc.push_str(&format!(
                         ", with {} clearly visible",
-                        unmentioned_anchors.join(" and ")
+                        join_english_list(&unmentioned_anchors)
                     ));
                 }
             }
@@ -898,8 +972,13 @@ fn compose_six_section(
     // ------------------------------------------------------------------------
     // 5. overall_soundscape: & 6. non_diegetic_music:
     // ------------------------------------------------------------------------
+    let soundscape = if uses_ref_media {
+        "The soundtrack <Audio 1> is copied in full."
+    } else {
+        "Preserve the original synchronized soundtrack from the guide plate."
+    };
     format!(
-        "subject_definitions:\n{}\n\nsummary:\n{summary_text}\n\nretention_analysis:\n{}\n\ndetailed_description:\n{detailed}\n\noverall_soundscape:\nThe soundtrack <Audio 1> is copied in full.\n\nnon_diegetic_music:\nN/A",
+        "subject_definitions:\n{}\n\nsummary:\n{summary_text}\n\nretention_analysis:\n{}\n\ndetailed_description:\n{detailed}\n\noverall_soundscape:\n{soundscape}\n\nnon_diegetic_music:\nN/A",
         subject_defs.join("\n"),
         retention_lines.join("\n"),
     )
@@ -932,8 +1011,8 @@ fn strip_leading_timestamp(text: &str) -> &str {
     }
 }
 
-/// Build the standalone canonical MiniMax-H3 6-section prompt (`<Subject 1>` + `<Picture N>` +
-/// `<Edit:Video>` for `--mode edit` or `<Video 1>` for `--mode reference`).
+/// Build the standalone canonical MiniMax-H3 6-section prompt (`<Subject 1>` + `<Picture N>`,
+/// using plain-prose guide plate for `--mode edit` or `<Video 1>` + `<Audio 1>` for `--mode reference`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compose_direct_h3_prompt(
     visible: &[(&BoundRole, String)],
@@ -959,8 +1038,9 @@ pub(crate) fn compose_direct_h3_prompt(
 }
 
 /// Build the Cozy `video_timeline` span 6-section prompt using verified `<Character>` /
-/// `<Face:Character>` tags (never `<Edit:...>`) so Calcifer binds Character sheets cleanly
-/// and executes with `no_enhance = true`.
+/// `<Face:Character>` tags and plain-prose guide plate (never `<Edit:...>`, `<Video 1>`, or
+/// `<Audio 1>`) so Calcifer binds Character sheets cleanly and executes `--video-span` on
+/// `_/minimax-h3/edit` with `no_enhance = true`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compose_timeline_h3_prompt(
     visible: &[(&BoundRole, String)],

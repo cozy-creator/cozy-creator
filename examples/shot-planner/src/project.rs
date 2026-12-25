@@ -11,17 +11,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use strassen_media::timeline::Timeline;
 
-use crate::brief::{collapse_ws, is_name, name_key};
-
-const FORBIDDEN_DESC_HEADERS: [&str; 7] = [
-    "subject_definitions:",
-    "summary:",
-    "retention_analysis:",
-    "detailed_description:",
-    "integrated_multimodal_description:",
-    "overall_soundscape:",
-    "non_diegetic_music:",
-];
+use crate::brief::{collapse_ws, contains_forbidden_h3_header, is_name, name_key};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedVideoNode {
@@ -75,22 +65,19 @@ fn find_node_entry<'a>(
 /// break downstream 6-section prompt structure.
 pub(crate) fn sanitize_character_description(raw: &str) -> Option<String> {
     let clean = collapse_ws(raw);
-    if clean.is_empty() || clean.contains(['<', '>', '[', ']']) {
-        return None;
-    }
-    let lower = clean.to_ascii_lowercase();
-    if FORBIDDEN_DESC_HEADERS.iter().any(|h| lower.contains(h)) {
+    if clean.is_empty() || clean.contains(['<', '>', '[', ']']) || contains_forbidden_h3_header(&clean) {
         return None;
     }
     Some(clean)
 }
 
 /// Extract a verified Character description from `cozy get <Character> --json` output.
-/// Precedence mirrors Calcifer's `format/character.rs`:
-/// 1. Matching Look's `description` field (`character.looks[].description`),
-/// 2. Matching Look's approved take `description`,
-/// 3. Matching Look's latest take `description` (when no take is approved yet),
-/// 4. Top-level node `description` fallback.
+/// Strictly mirrors Calcifer's `format/character.rs`:
+/// - For a Character node (`character` object present): requires the requested Look (or Default)
+///   to exist with a non-empty `approved` take ID matching a unique take, then inspects ONLY
+///   `look.description` followed by that approved take's `description`. Never leaks unapproved
+///   draft takes, other Looks, or top-level `node.description`.
+/// - For a non-Character image node with `look_name.is_none()`: falls back to `node.description`.
 /// Returns `None` gracefully when absent or invalid.
 pub(crate) fn parse_character_description_json(
     root: &Value,
@@ -98,14 +85,11 @@ pub(crate) fn parse_character_description_json(
     look_name: Option<&str>,
 ) -> Option<String> {
     let (_, node) = find_node_entry(root, character_name).ok()?;
-    let wanted = name_key(look_name.unwrap_or("Default"));
-
-    if let Some(looks) = node
-        .get("character")
-        .and_then(|c| c.get("looks"))
-        .and_then(Value::as_array)
-    {
-        let matched = looks.iter().find(|look| {
+    if let Some(character) = node.get("character").filter(|v| !v.is_null()) {
+        let looks = character.get("looks").and_then(Value::as_array)?;
+        let wanted = name_key(look_name.unwrap_or("Default"));
+        let is_default_req = look_name.is_none() || wanted == "default";
+        let look = looks.iter().find(|look| {
             let by_name = look
                 .get("name")
                 .and_then(Value::as_str)
@@ -120,43 +104,39 @@ pub(crate) fn parse_character_description_json(
                         .any(|a| name_key(a) == wanted)
                 });
             let by_default_id =
-                look_name.is_none() && look.get("id").and_then(Value::as_str) == Some("default");
+                is_default_req && look.get("id").and_then(Value::as_str) == Some("default");
             by_name || by_alias || by_default_id
-        });
-        if let Some(look) = matched {
-            if let Some(desc) = look
-                .get("description")
-                .and_then(Value::as_str)
-                .and_then(sanitize_character_description)
-            {
-                return Some(desc);
-            }
-            if let Some(takes) = look.get("takes").and_then(Value::as_array) {
-                if let Some(approved_id) = look
-                    .get("approved")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    && let Some(desc) = takes
-                        .iter()
-                        .find(|t| t.get("id").and_then(Value::as_str) == Some(approved_id))
-                        .and_then(|t| t.get("description"))
-                        .and_then(Value::as_str)
-                        .and_then(sanitize_character_description)
-                {
-                    return Some(desc);
-                }
-                if let Some(desc) = takes
-                    .iter()
-                    .rev()
-                    .filter_map(|t| t.get("description").and_then(Value::as_str))
-                    .find_map(sanitize_character_description)
-                {
-                    return Some(desc);
-                }
-            }
+        })?;
+
+        let approved_id = look
+            .get("approved")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let takes = look.get("takes").and_then(Value::as_array)?;
+        let mut approved_takes = takes
+            .iter()
+            .filter(|t| t.get("id").and_then(Value::as_str) == Some(approved_id));
+        let approved_take = approved_takes.next()?;
+        if approved_takes.next().is_some() {
+            return None;
         }
+
+        return look
+            .get("description")
+            .and_then(Value::as_str)
+            .and_then(sanitize_character_description)
+            .or_else(|| {
+                approved_take
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_character_description)
+            });
     }
 
+    if look_name.is_some() {
+        return None;
+    }
     node.get("description")
         .and_then(Value::as_str)
         .and_then(sanitize_character_description)

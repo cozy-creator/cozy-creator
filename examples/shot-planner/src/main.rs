@@ -12,6 +12,7 @@ mod plan;
 mod project;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -23,8 +24,9 @@ use strassen_media::timeline::{Source, Timeline};
 use brief::{Scope, SourceRef, name_key, parse_brief, parse_explicit_roles, parse_video_node_arg};
 use h3_prompt::{H3PromptOptions, PromptFormat, RefLayout, VideoMode};
 use plan::{
-    DEFAULT_MAX_BATCH_STILLS, PlanBuildOptions, ShotSpec, ValidatedBrief, batched_plan_request,
-    build_timeline_plan, from_explicit_roles, parse_batched_response, plan_shot_batches,
+    DEFAULT_MAX_BATCH_STILLS, MAX_QWEN4_BATCH_STILLS, PlanBuildOptions, ShotSpec, ValidatedBrief,
+    batched_plan_request, build_timeline_plan, from_explicit_roles, parse_batched_response,
+    plan_shot_batches,
 };
 use project::{
     apply_timeline_draft, fetch_character_description, fetch_target_video_node_rev,
@@ -57,8 +59,8 @@ struct Args {
     /// Optional video-wide edit description (applies to every shot even when named actors are absent).
     #[arg(long, value_name = "TEXT", conflicts_with = "brief")]
     global_edit: Option<String>,
-    /// Target MiniMax-H3 video conditioning mode: `edit` (Alissonerdx `<Edit:Video>` plate)
-    /// or `reference` (Akatz `<Video 1>` reference).
+    /// Target MiniMax-H3 video conditioning mode: `edit` (Alissonerdx plain-prose guide plate)
+    /// or `reference` (Akatz `<Video 1>` + `<Audio 1>` reference).
     #[arg(long, value_enum, default_value_t = VideoMode::Edit)]
     mode: VideoMode,
     /// Prompt format written into `video_timeline.generate[].prompt` (`h3-six-section` or `concise`).
@@ -71,7 +73,7 @@ struct Args {
     /// Optional verified Character description override (`Character[.Look]=description`) for standalone runs.
     #[arg(long = "character-desc", value_name = "CHARACTER=DESCRIPTION")]
     character_descs: Vec<String>,
-    /// Maximum sampled stills sent per batched `_/qwen4/ask` call before chunking (default: 18).
+    /// Maximum sampled stills sent per batched `_/qwen4/ask` call before chunking (`1..=16`, matching `_/qwen4/ask` `images` limit).
     #[arg(long, default_value_t = DEFAULT_MAX_BATCH_STILLS)]
     max_batch_stills: usize,
     /// Locate cuts and print source metadata without submitting any model calls.
@@ -154,7 +156,9 @@ fn run_qwen4_ask(
     ]);
     cmd.arg(format!("max_tokens={max_tokens}"));
     for path in stills {
-        cmd.arg("--file").arg(format!("images={}", path.display()));
+        let mut arg = OsString::from("images=");
+        arg.push(path.as_os_str());
+        cmd.arg("--file").arg(arg);
     }
     let response = cmd
         .arg(format!("system={}", system.trim()))
@@ -273,6 +277,43 @@ fn resolve_source(
     })
 }
 
+fn canonical_look_key(look: Option<&str>) -> String {
+    look.map(name_key)
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+fn validate_max_batch_stills(n: usize) -> Result<usize, String> {
+    if !(1..=MAX_QWEN4_BATCH_STILLS).contains(&n) {
+        return Err(format!(
+            "`--max-batch-stills` must be between 1 and {MAX_QWEN4_BATCH_STILLS} (matching `_/qwen4/ask` `images` limit)."
+        ));
+    }
+    Ok(n)
+}
+
+fn resolve_character_desc_override(
+    role: &plan::BoundRole,
+    cli_overrides: &[(String, Option<String>, String)],
+) -> Option<String> {
+    if role.slot.scope == Scope::FaceOnly {
+        return None;
+    }
+    let actor_key = name_key(&role.slot.character);
+    let target_look_key = canonical_look_key(role.slot.look.as_deref());
+    cli_overrides
+        .iter()
+        .find(|(actor, look, _)| {
+            name_key(actor) == actor_key && canonical_look_key(look.as_deref()) == target_look_key
+        })
+        .or_else(|| {
+            cli_overrides
+                .iter()
+                .find(|(actor, look, _)| name_key(actor) == actor_key && look.is_none())
+        })
+        .map(|(_, _, d)| d.clone())
+}
+
 fn populate_character_descriptions(
     brief: &mut ValidatedBrief,
     cli_overrides: &[(String, Option<String>, String)],
@@ -284,20 +325,7 @@ fn populate_character_descriptions(
             role.description = None;
             continue;
         }
-        let actor_key = name_key(&role.slot.character);
-        let look_key = role.slot.look.as_deref().map(name_key);
-        let override_desc = cli_overrides
-            .iter()
-            .find(|(actor, look, _)| {
-                name_key(actor) == actor_key && look.as_deref().map(name_key) == look_key
-            })
-            .or_else(|| {
-                cli_overrides
-                    .iter()
-                    .find(|(actor, look, _)| name_key(actor) == actor_key && look.is_none())
-            })
-            .map(|(_, _, d)| d.clone());
-        role.description = override_desc.or_else(|| {
+        role.description = resolve_character_desc_override(role, cli_overrides).or_else(|| {
             fetch_character_description(&role.slot.character, role.slot.look.as_deref())
         });
     }
@@ -324,9 +352,7 @@ fn build_applied_next_commands(canonical_target: &str, planned: &plan::TimelineP
 
 fn run(args: Args) -> Result<Value, String> {
     let total_started = Instant::now();
-    if args.max_batch_stills == 0 {
-        return Err("`--max-batch-stills` must be at least 1.".into());
-    }
+    let max_batch_stills = validate_max_batch_stills(args.max_batch_stills)?;
     let parsed_brief = args.brief.as_deref().map(parse_brief).transpose()?;
     let explicit_roles = if !args.cast.is_empty() {
         Some(parse_explicit_roles(&args.cast)?)
@@ -469,7 +495,7 @@ fn run(args: Args) -> Result<Value, String> {
         })
         .collect();
 
-    let batches = plan_shot_batches(&shot_specs, args.max_batch_stills);
+    let batches = plan_shot_batches(&shot_specs, max_batch_stills);
     let mut qwen4_calls = 0usize;
     let mut qwen4_wall_ms = 0u64;
     let mut qwen4_execution_ms = 0u64;
@@ -492,7 +518,7 @@ fn run(args: Args) -> Result<Value, String> {
                 .iter()
                 .flat_map(|&i| media.shots[i].stills.iter().cloned())
                 .collect();
-            let max_tokens = (768 + batch_specs.len() * 768).min(4096);
+            let max_tokens = (768 + batch_specs.len() * 1024).min(8192);
 
             let (payload, schema) = if b_idx == 0 {
                 batched_plan_request(Some(&pb), None, &batch_specs)?
@@ -568,7 +594,7 @@ fn run(args: Args) -> Result<Value, String> {
                 .iter()
                 .flat_map(|&i| media.shots[i].stills.iter().cloned())
                 .collect();
-            let max_tokens = (768 + batch_specs.len() * 768).min(4096);
+            let max_tokens = (768 + batch_specs.len() * 1024).min(8192);
             let (payload, schema) =
                 batched_plan_request(None, Some(&validated.roles), &batch_specs)?;
             let call = run_qwen4_ask(
@@ -815,7 +841,12 @@ mod tests {
     }
 
     #[test]
-    fn batched_request_builds_single_call_redacts_angle_brackets_and_chunks_over_18_stills() {
+    fn batched_request_builds_single_call_redacts_angle_brackets_and_chunks_over_16_stills() {
+        assert_eq!(DEFAULT_MAX_BATCH_STILLS, 16);
+        assert!(validate_max_batch_stills(16).is_ok());
+        assert!(validate_max_batch_stills(0).is_err());
+        assert!(validate_max_batch_stills(17).is_err());
+
         // 15s single shot samples 7 stills starting at exact frame 0 (00:00.000) -> 1 batch.
         let studio_15s = vec![make_shot_24fps(1, 0, 362)];
         assert_eq!(studio_15s[0].sample_frames.len(), 7);
@@ -825,7 +856,7 @@ mod tests {
             vec![vec![0]]
         );
 
-        // 3-shot Trilogy (3 x 6s = 15 stills <= 18) collapses into ONE single batched call.
+        // 3-shot Trilogy (3 x 6s = 15 stills <= 16) collapses into ONE single batched call.
         let trilogy = three_shots_24fps();
         assert_eq!(trilogy[0].sample_frames, vec![14, 43, 72, 100, 129]);
         assert_eq!(cuts::sample_indices(0, 72, 3.0), vec![10, 36, 61]);
@@ -834,7 +865,7 @@ mod tests {
             vec![vec![0, 1, 2]]
         );
 
-        // Long 5-shot clip (5 x 5 = 25 stills > 18) chunks into bounded batches <= 18 stills.
+        // Long 5-shot clip (5 x 5 = 25 stills > 16) chunks into bounded batches <= 16 stills.
         let five_shots: Vec<ShotSpec> = (0..5)
             .map(|i| make_shot_24fps(i + 1, (i as u32) * 144, ((i + 1) as u32) * 144))
             .collect();
@@ -842,7 +873,7 @@ mod tests {
         assert_eq!(chunks, vec![vec![0, 1, 2], vec![3, 4]]);
         for batch in &chunks {
             let total_stills: usize = batch.iter().map(|&i| five_shots[i].sample_frames.len()).sum();
-            assert!(total_stills <= DEFAULT_MAX_BATCH_STILLS);
+            assert!(total_stills <= MAX_QWEN4_BATCH_STILLS);
         }
 
         // Batched brief+shots request strips ALL `<` and `>` and labels every frame as `Shot N @ MM:SS.mmm`.
@@ -1153,7 +1184,8 @@ mod tests {
             })),
         )];
 
-        // 1. `--mode reference` (Akatz `<Video 1>`)
+        // 1. `--mode reference` (Akatz `<Video 1>` + `<Audio 1>` + `audio reuse` in direct h3_prompt;
+        //    `video_timeline` span STILL targets `_/minimax-h3/edit`, so ZERO `<Video 1>`/`<Audio 1>`/`<Edit:Video>`!)
         let ref_plan = build_timeline_plan(
             Rate { num: 24, den: 1 },
             362,
@@ -1183,9 +1215,19 @@ mod tests {
             assert!(ref_h3.contains(header), "missing {header} in:\n{ref_h3}");
         }
         assert!(ref_h3.contains("<Video 1>"));
+        assert!(ref_h3.contains("<Audio 1>: fully_copy"));
+        assert!(ref_h3.contains("[video editing + reference generation + audio reuse]"));
         assert!(!ref_h3.contains("<Edit:Video>"));
         assert!(ref_h3.contains("<Picture 1>") && ref_h3.contains("<Picture 2>"));
-        assert!(ref_h3.contains("<Audio 1>: fully_copy"));
+
+        let ref_span = &ref_plan.video_timeline.generate[0].prompt;
+        assert!(!ref_span.contains("<Video 1>"));
+        assert!(!ref_span.contains("<Audio 1>"));
+        assert!(!ref_span.contains("<Edit:"));
+        assert!(!ref_span.contains("audio reuse"));
+        assert!(ref_span.contains("[video editing + reference generation]"));
+        assert!(ref_span.contains("the guide plate"));
+
         // Deduplicated bystander list has ONLY the 2 untouched dancers (`<Subject 2>`, `<Subject 3>`), setting `<Subject 4>`.
         assert_eq!(ref_plan.shots[0].bystanders.len(), 2);
         assert!(ref_h3.contains("<Subject 2> (enters at 00:05.167 in [Shot 1]): fully_preserved - not present before 00:05.167"));
@@ -1202,7 +1244,7 @@ mod tests {
         );
         assert!(detailed_part.contains("At 00:14.583, <Subject 1>, middle-aged woman with short, layered salt-and-pepper hair"));
 
-        // 2. `--mode edit` (Alissonerdx `<Edit:Video>`, zero `<Video 1>`)
+        // 2. `--mode edit` (Alissonerdx plain-prose guide plate: ZERO `<Edit:Video>`, `<Video 1>`, `<Audio 1>`, or `audio reuse`)
         let edit_plan = build_timeline_plan(
             Rate { num: 24, den: 1 },
             362,
@@ -1221,18 +1263,80 @@ mod tests {
         )
         .unwrap();
         let edit_h3 = edit_plan.shots[0].h3_prompt.as_deref().unwrap();
-        assert!(edit_h3.contains("<Edit:Video>"));
+        assert!(edit_h3.contains("The guide plate is the aligned source video"));
+        assert!(edit_h3.contains("[video editing + reference generation]"));
+        assert!(!edit_h3.contains("<Edit:Video>"));
         assert!(!edit_h3.contains("<Video 1>"));
+        assert!(!edit_h3.contains("<Audio 1>"));
+        assert!(!edit_h3.contains("audio reuse"));
         assert!(edit_h3.contains("<Picture 1>"));
         assert!(!edit_h3.contains("<Picture 2>"));
-        // Timeline span prompt never contains `<Edit:...>` so Calcifer `plate` binding stays conflict-free.
         let edit_span = &edit_plan.video_timeline.generate[0].prompt;
         assert!(!edit_span.contains("<Edit:"));
         assert!(!edit_span.contains("<Video 1>"));
+        assert!(!edit_span.contains("<Audio 1>"));
+        assert!(!edit_span.contains("audio reuse"));
         assert!(edit_span.contains("<Eve>"));
         assert!(edit_span.contains("the guide plate"));
 
-        // 3. `Scope::FaceOnly` strictly preserves source hair & outfit and never leaks turnaround clothing.
+        // 3. Differing late-bystander entrance timestamps (3 bystanders) + alias deduplication + swapped-actor alias rewrite + out-of-range warning!
+        let staggered_report = vec![(
+            Some("QSPP-2".into()),
+            Some(json!({
+                "shot_index": 1,
+                "scene": simple_scene("medium shot", "dance room"),
+                "characters": [
+                    {
+                        "slot": "slot_1",
+                        "status": "seen",
+                        "visible_cue": "man in the plaid shirt",
+                        "action": "dances in center"
+                    }
+                ],
+                "bystanders": [
+                    { "label": "bystander_dup", "visual_cue": "the man in the plaid shirt", "first_seen_s": 0.0, "action": "dances" },
+                    { "label": "bystander_1", "visual_cue": "dancer in pink top", "first_seen_s": 4.0, "action": "enters left" },
+                    { "label": "bystander_1_alias", "visual_cue": "the dancer in pink top", "first_seen_s": 5.0, "action": "enters left" },
+                    { "label": "bystander_2", "visual_cue": "dancer in white top", "first_seen_s": 8.5, "action": "enters right" },
+                    { "label": "bystander_3", "visual_cue": "dancer in black hoodie", "first_seen_s": 11.25, "action": "enters rear" }
+                ],
+                "beats": [
+                    { "time_s": 0.0, "timestamp": "00:00.000", "description": "[bystander_dup] dances alone in the center" },
+                    { "time_s": 4.0, "timestamp": "00:04.000", "description": "[bystander_1_alias] enters on the left" },
+                    { "time_s": 8.5, "timestamp": "00:08.500", "description": "[bystander_2] enters on the right beside [slot_1]" },
+                    { "time_s": 999.0, "timestamp": "16:39.000", "description": "[bystander_3] enters at the back behind [slot_1]" }
+                ]
+            })),
+        )];
+        let staggered_plan = build_timeline_plan(
+            Rate { num: 24, den: 1 },
+            362,
+            SAMPLE_SHA.into(),
+            None,
+            &validated,
+            &studio_shot,
+            staggered_report,
+            PlanBuildOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(staggered_plan.shots[0].proposal, Proposal::Replace);
+        let staggered_h3 = staggered_plan.shots[0].h3_prompt.as_deref().unwrap();
+        assert!(staggered_h3.contains(
+            "At 00:00.000, <Subject 2> (entering at 00:04.000), <Subject 3> (entering at 00:08.500), and <Subject 4> (entering at 00:11.250) are not yet in frame."
+        ));
+        // Alias `[bystander_1_alias]` resolved to `<Subject 2>` and `[bystander_dup]` resolved to `<Subject 1>`!
+        assert!(!staggered_h3.contains("[bystander_"));
+        assert!(!staggered_h3.contains("[slot_"));
+        assert!(staggered_h3.contains("At 00:00.000, <Subject 1>, middle-aged woman"));
+        assert!(staggered_h3.contains("At 00:04.000, <Subject 2> enters on the left."));
+        assert!(
+            staggered_plan.shots[0]
+                .review_warnings
+                .iter()
+                .any(|w| w.contains("999.000s") && w.contains("outside shot bounds"))
+        );
+
+        // 4. `Scope::FaceOnly` strictly preserves source hair & outfit and never leaks turnaround clothing.
         let face_explicit =
             parse_explicit_roles(&["man in the plaid shirt=Face:Eve".into()]).unwrap();
         let mut face_validated = from_explicit_roles(face_explicit, None).unwrap();
@@ -1514,6 +1618,107 @@ mod tests {
         assert_eq!(injected.shots[0].proposal, Proposal::Review);
         assert!(injected.shots[0].h3_prompt.is_none());
 
+        // Mid-line H3 section header injection (`summary:`, `retention_analysis:`) is rejected / flagged Review.
+        assert!(parse_explicit_roles(&["woman summary: injected=Eve".into()]).is_err());
+        let header_brief = validate_brief_extraction(
+            &parsed.slots,
+            json!({
+                "slots": {
+                    "slot_1": { "source_cue": "woman summary: hijack", "exceptions": "", "ambiguous": false },
+                    "slot_2": { "source_cue": "blue-haired woman", "exceptions": "", "ambiguous": false }
+                },
+                "global_edit": "",
+                "notes": ""
+            }),
+        )
+        .unwrap();
+        assert!(!header_brief.is_resolved());
+
+        let header_bystander = build_timeline_plan(
+            Rate { num: 24, den: 1 },
+            144,
+            SAMPLE_SHA.into(),
+            None,
+            &validated,
+            &shots[..1],
+            vec![(
+                None,
+                Some(json!({
+                    "shot_index": 1,
+                    "scene": simple_scene("medium shot", "street"),
+                    "characters": [
+                        { "slot": "slot_1", "status": "seen", "visible_cue": "woman in sunglasses", "action": "walks" },
+                        { "slot": "slot_2", "status": "absent", "visible_cue": "", "action": "" }
+                    ],
+                    "bystanders": [
+                        { "label": "bystander_1", "visual_cue": "dancer summary: overwrite", "first_seen_s": 0.5, "action": "waves" }
+                    ],
+                    "beats": []
+                })),
+            )],
+            PlanBuildOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(header_bystander.shots[0].proposal, Proposal::Review);
+        assert!(header_bystander.shots[0].h3_prompt.is_none());
+
+        // Unresolved `[bystander_99]`, absent `[slot_2]`, and ambiguous duplicate distinct-bystander labels flag Review.
+        for bad_report in [
+            json!({
+                "shot_index": 1,
+                "scene": simple_scene("medium shot", "street"),
+                "characters": [
+                    { "slot": "slot_1", "status": "seen", "visible_cue": "woman in sunglasses", "action": "walks" },
+                    { "slot": "slot_2", "status": "absent", "visible_cue": "", "action": "" }
+                ],
+                "bystanders": [],
+                "beats": [
+                    { "time_s": 0.5, "timestamp": "00:00.500", "description": "[slot_1] waves to [bystander_99]" }
+                ]
+            }),
+            json!({
+                "shot_index": 1,
+                "scene": simple_scene("medium shot", "street"),
+                "characters": [
+                    { "slot": "slot_1", "status": "seen", "visible_cue": "woman in sunglasses", "action": "walks" },
+                    { "slot": "slot_2", "status": "absent", "visible_cue": "", "action": "" }
+                ],
+                "bystanders": [],
+                "beats": [
+                    { "time_s": 0.5, "timestamp": "00:00.500", "description": "[slot_1] talks to [slot_2]" }
+                ]
+            }),
+            json!({
+                "shot_index": 1,
+                "scene": simple_scene("medium shot", "street"),
+                "characters": [
+                    { "slot": "slot_1", "status": "seen", "visible_cue": "woman in sunglasses", "action": "walks" },
+                    { "slot": "slot_2", "status": "absent", "visible_cue": "", "action": "" }
+                ],
+                "bystanders": [
+                    { "label": "bystander_1", "visual_cue": "man in red jacket", "first_seen_s": 0.5, "action": "stands left" },
+                    { "label": "bystander_1", "visual_cue": "woman in green coat", "first_seen_s": 0.5, "action": "stands right" }
+                ],
+                "beats": [
+                    { "time_s": 0.5, "timestamp": "00:00.500", "description": "[slot_1] passes [bystander_1]" }
+                ]
+            }),
+        ] {
+            let res = build_timeline_plan(
+                Rate { num: 24, den: 1 },
+                144,
+                SAMPLE_SHA.into(),
+                None,
+                &validated,
+                &shots[..1],
+                vec![(None, Some(bad_report))],
+                PlanBuildOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(res.shots[0].proposal, Proposal::Review);
+            assert!(res.shots[0].h3_prompt.is_none());
+        }
+
         // Unexpected performer key fails validation strictly.
         let extra = build_timeline_plan(
             Rate { num: 24, den: 1 },
@@ -1589,9 +1794,31 @@ mod tests {
                                 "takes": [
                                     { "id": "take-w1", "description": "Take winter description" }
                                 ]
+                            },
+                            {
+                                "id": "draft_look",
+                                "name": "DraftLook",
+                                "description": "Unapproved look description",
+                                "approved": null,
+                                "takes": [
+                                    { "id": "take-d1", "description": "Unapproved draft take" }
+                                ]
+                            },
+                            {
+                                "id": "empty_approved",
+                                "name": "EmptyApproved",
+                                "approved": "take-e2",
+                                "takes": [
+                                    { "id": "take-e1", "description": "Unapproved older take" },
+                                    { "id": "take-e2", "description": "" }
+                                ]
                             }
                         ]
                     }
+                },
+                "PlainImage": {
+                    "kind": "image",
+                    "description": "Standalone image description"
                 }
             },
             "rev": "a1b2c3d4"
@@ -1615,8 +1842,48 @@ mod tests {
             project::parse_character_description_json(&nodes_json, "Eve", Some("cold")).as_deref(),
             Some("Wool coat and burgundy scarf")
         );
+        // Never leak unapproved draft takes, missing Looks, or Character node.description!
+        assert_eq!(
+            project::parse_character_description_json(&nodes_json, "Eve", Some("DraftLook")),
+            None
+        );
+        assert_eq!(
+            project::parse_character_description_json(&nodes_json, "Eve", Some("EmptyApproved")),
+            None
+        );
+        assert_eq!(
+            project::parse_character_description_json(&nodes_json, "Eve", Some("MissingLook")),
+            None
+        );
+        // Non-Character image node falls back to node.description ONLY when look_name is None.
+        assert_eq!(
+            project::parse_character_description_json(&nodes_json, "PlainImage", None).as_deref(),
+            Some("Standalone image description")
+        );
+        assert_eq!(
+            project::parse_character_description_json(&nodes_json, "PlainImage", Some("Winter")),
+            None
+        );
         assert!(project::sanitize_character_description("bad <Picture 1> tag").is_none());
         assert!(project::sanitize_character_description("summary: injected").is_none());
+
+        // `--character-desc Eve.Default=...` normalizes to default `<Eve>` and does NOT leak onto `<Eve.Winter>`.
+        let explicit_default = parse_explicit_roles(&["dancer=Eve".into()]).unwrap();
+        let brief_default = from_explicit_roles(explicit_default, None).unwrap();
+        let overrides = vec![project::parse_character_desc_override(
+            "Eve.Default=Green sweater default",
+        )
+        .unwrap()];
+        assert_eq!(
+            resolve_character_desc_override(&brief_default.roles[0], &overrides).as_deref(),
+            Some("Green sweater default")
+        );
+        let explicit_winter = parse_explicit_roles(&["dancer=Eve.Winter".into()]).unwrap();
+        let brief_winter = from_explicit_roles(explicit_winter, None).unwrap();
+        assert_eq!(
+            resolve_character_desc_override(&brief_winter.roles[0], &overrides),
+            None
+        );
 
         let tl = Timeline {
             version: 1,
