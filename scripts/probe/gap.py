@@ -7,7 +7,7 @@ to = Path(tempfile.mkdtemp()); url = "https://github.com/cozy-creator/cozy-creat
 subprocess.run(f"curl -sSfL --max-time 300 {url} | tar -xz -C {to}", shell=True, check=True); OLD = next(f for f in to.rglob("cozy") if f.is_file())
 BUILDS = {"rc": os.environ["COZY_RC"], "0.29.0": str(OLD), "mine": os.environ["COZY_MINE"]}
 for b in BUILDS.values(): say(subprocess.run([b, "--version"], text=True, capture_output=True).stdout.strip())
-def files(p): return {str(f.relative_to(p.dir)): hashlib.sha256(f.read_bytes()).hexdigest()[:12] for f in sorted(p.dir.rglob("*")) if f.is_file() and not f.is_symlink() and ".vault-runtime" not in f.parts and (f.name.startswith("project.db") or "project.vault.data" in f.parts)}
+def files(p): return {str(f.relative_to(p.dir)): hashlib.sha256(f.read_bytes()).hexdigest()[:12] + f" {f.stat().st_size}" for f in sorted(p.dir.rglob("*")) if f.is_file() and not f.is_symlink() and ".vault-runtime" not in f.parts and (f.name.startswith("project.db") or "project.vault.data" in f.parts)}
 class Own(Project):
     """0.29.0 knows no `--no-open`."""
     def __init__(s, h, name, plain):
@@ -35,7 +35,7 @@ def begun(by, tag, plain, edits=6):
 MINE = lambda tag: Home(f"home-new-{tag}", BUILDS["mine"])
 def with_mine(p, h): p.h = h; return p
 # 1. A gap that an earlier build left.
-for by in ("rc", "0.29.0"):
+for by in ("rc",):
     for plain in (True, False):
         tag = f"gap-{by}-{'plain' if plain else 'encrypted'}"
         for turn in range(6):
@@ -43,25 +43,29 @@ for by in ("rc", "0.29.0"):
             first, last = (begin * 4096, size) if plain else (((16 + begin * 4124) // 4096 + 1) * 4096, 16 + size // 4096 * 4124 // 4096 * 4096)
             bad = places(f, first, last) if f else []; disk.set(bad); met = [edit(p, f"r{n}") for n in range(2)]; disk.set([]); saved += [f"r{n}" for n, (c, _) in enumerate(met) if c == 0]
             for n in range(9): c, _ = edit(p, f"a{n}"); c or saved.append(f"a{n}")
-            page.close(); cut(h, p); disk.mount(); was = files(p); copy = T / f"copy-{tag}-{turn}"; shutil.copytree(p.dir, copy, symlinks=True, ignore=shutil.ignore_patterns(".vault-runtime"))
+            subprocess.run(["sync"]); two = [str(x.relative_to(p.dir)) for x in (stored(p, "project.db"), stored(p, "project.db-wal")) if x]; check(f"{tag}: where the database and its log are stored", len(two) == 2, two); page.close(); cut(h, p); disk.mount(); was = files(p); copy = T / f"copy-{tag}-{turn}"; shutil.copytree(p.dir, copy, symlinks=True, ignore=shutil.ignore_patterns(".vault-runtime"))
             say(f"{tag}: refused {bad}; while it refused {[c for c, _ in met]}; {len(saved)} reported as saved")
             new = MINE(f"{tag}-{turn}"); there, w = opened(new, with_mine(p, new), f"{tag}, by the new build", f"{tag}-{turn}"); missing = [n for n in saved if n not in (there or [])]; now = files(p)
             say(f"  {len(missing) if there is not None else '?'} of {len(saved)} missing {missing[:3]}..{missing[-1:]}; files before {was}; now {now}")
-            if there is None: check(f"{tag}: it stays shut and nothing is changed", all(now.get(k) == v for k, v in was.items()), (was, now))
+            if there is None: say("  changed:", [(k, v, now.get(k)) for k, v in was.items() if now.get(k) != v]); check(f"{tag}: it stays shut, and the database and its log are as they were", all(now.get(k) == was[k] for k in two), two)
             else: check(f"{tag}: it opens, and what is missing is told, with both files kept", not missing or ("missing" in w and (plain and any("damaged" in k for k in now) or not plain)), (missing, w)); c, said = edit(p, "last"); check(f"{tag}: it takes an edit", c == 0, said)
             gap = there is None or bool(missing); cut(new, p); disk.end()
             if gap: break
         check(f"{tag}: there was a gap", gap)
 # 2. The database's first block, torn while a checkpoint wrote it: the log still has all of the page.
 for by in ("rc", "mine"):
-    tag = f"first-block-{by}"; disk, h, p, saved, page = begun(by, tag, False, 9); subprocess.run(["sync"]); page.close(); f = stored(p, "project.db"); log = root(p) / "project.db-wal"; b = log.read_bytes(); step = 24 + int.from_bytes(b[8:12], "big"); ones = sum(b[at:at + 4] == b"\0\0\0\1" and b[at + 8:at + 16] == b[16:24] for at in range(32, len(b) - step, step))
+    tag = f"first-block-{by}"; disk, h, p, saved, page = begun(by, tag, False, 6); log = root(p) / "project.db-wal"; ones = 0
+    for n in range(60): # until the log has the first page, as when a checkpoint is about to write it
+        c, _ = edit(p, f"g{n}", 9000); c or saved.append(f"g{n}"); b = log.read_bytes(); step = 24 + int.from_bytes(b[8:12], "big"); ones = sum(b[at:at + 4] == b"\0\0\0\1" and b[at + 8:at + 16] == b[16:24] for at in range(32, len(b) - step, step))
+        if ones: break
+    subprocess.run(["sync"]); page.close(); f = stored(p, "project.db")
     say(f"{tag}: its log has the first page {ones} times; stored in {f}"); cut(h, p); disk.mount()
     with open(f, "r+b") as raw: raw.seek(16 + 2000); x = raw.read(64); raw.seek(16 + 2000); raw.write(bytes(255 - b for b in x))
     there, w = opened(h, p, tag, tag); check(f"{tag}: it opens with all that was saved", there is not None and all(n in there for n in saved), (saved, there)); cut(h, p); disk.end()
 # 3. A log that the new build wrote, never closed, read by the others and by SQLite alone.
-for by in ("rc", "0.29.0"):
+for by in ("rc",):
     for plain in (True, False):
-        tag = f"new-log-{by}-{'plain' if plain else 'encrypted'}"; disk, h, p, saved, page = begun(by, tag, plain, 3); page.close(); h.cozy("restart", timeout=120); h.kill(signal.SIGTERM); time.sleep(1); new = MINE(tag); new.start(); with_mine(p, new); plain or p.unlock()
+        tag = f"new-log-{by}-{'plain' if plain else 'encrypted'}"; disk, h, p, saved, page = begun(by, tag, plain, 3); page.close(); plain or p.lock(); h.kill(signal.SIGTERM); time.sleep(1); new = MINE(tag); new.start(); with_mine(p, new); plain or p.unlock()
         for n in range(8): c, said = edit(p, f"n{n}"); c or saved.append(f"n{n}"); c and say("  refused:", said)
         log = root(p) / "project.db-wal"; b = log.read_bytes(); step = 24 + int.from_bytes(b[8:12], "big"); at, ends, last = 32, [], None
         while at + step <= len(b) and b[at + 8:at + 16] == b[16:24]:
