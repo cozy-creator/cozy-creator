@@ -188,7 +188,7 @@ pub(super) fn anew(database: &Alone, path: &Path) -> io::Result<Option<u64>> {
     };
     // SQLite reads it up to there, and says nothing of whole saves behind that. None of them was reported as saved, unless an earlier build
     // wrote them.
-    if behind > 0 && !log.is_ours() {
+    if behind > 0 && !log.is_ours(PAGE_HEADER + log.word(8) as usize) {
         keep_both(database, path, &log.bytes, behind).map_err(io::Error::other)?;
     }
     let index = beside(path, "-shm");
