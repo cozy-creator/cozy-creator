@@ -1455,7 +1455,7 @@ impl OomStepDownRunner {
                     fit.room_bytes = backend.room().unwrap_or(u64::MAX);
                     if fit.rung > first {
                         let seemed = fit.room_bytes.min(room).saturating_sub(kept);
-                        fit.lacked_bytes = seemed.saturating_sub(ladder.peak(fit.rung));
+                        fit.lacked_bytes = seemed.saturating_sub(ladder.taken(fit.rung));
                     }
                     attempts.push(StepDownAttempt {
                         tier_index: rung,

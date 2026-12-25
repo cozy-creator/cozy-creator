@@ -943,6 +943,12 @@ impl PlanLadder {
         self.rungs[at].0.peak_total
     }
 
+    /// Its peak without what weights and merged steps round up to whole pages. How much that really is,
+    /// [`ExecBackend::room`](super::executor::ExecBackend::room) leaves out already.
+    pub(crate) fn taken(&self, at: usize) -> u64 {
+        self.rungs[at].0.taken
+    }
+
     pub(crate) fn last(&self) -> usize {
         self.rungs.len() - 1
     }
@@ -960,10 +966,8 @@ impl PlanLadder {
     /// Where to begin with `room` bytes if the plan at `last` ran before. One block more isn't worth another
     /// plan: what the driver takes for a plan's graph alone can cost it that block again.
     pub(crate) fn start(&self, room: u64, last: Option<usize>) -> usize {
-        match (self.largest_within(room), last) {
-            (best, Some(last)) if best > 0 && best + 1 == last && last < self.rungs.len() => last,
-            (best, _) => best,
-        }
+        let best = self.rungs.iter().position(|(rung, _)| rung.taken <= room).unwrap_or(self.last());
+        last.filter(|&last| best > 0 && best + 1 == last && last < self.rungs.len()).unwrap_or(best)
     }
 
     pub(crate) fn plan(&self, at: usize) -> Result<&CompiledPlan, PlanError> {
@@ -1662,6 +1666,9 @@ pub fn plan_residency_ladder_with_policy(
 
     let num_blocks = graph.blocks.len();
     let staying_vmm = staying_order(&block_vmm_bytes);
+    let rounding: Vec<u64> = (leaving_order(&block_vmm_bytes).into_iter().rev())
+        .map(|at| block_vmm_bytes[at].saturating_sub(graph.blocks[at].weight_bytes))
+        .collect();
     let base_fixed_unstriped = checked_add_u64(
         checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?,
         fixed_extra_vmm,
@@ -1729,11 +1736,17 @@ pub fn plan_residency_ladder_with_policy(
             } else {
                 (0, 0, base_peak)
             };
+        let mut rounding = rounding[..resident].iter().sum::<u64>() + pinned_non_block_vmm - graph.pinned_weight_bytes;
         // Paid for by the plan: from leftovers, a merged step could find its room gone and round otherwise.
         // Without that room the plan merges none of them, and as the second one it leaves it out.
         let decode_scratch_vmm = if mode == ResidencyMode::FullResident && tiers.is_empty() {
-            let need = round_vmm_window(full_resident_decode_scratch(graph, tier_arena).total_bytes())?;
-            (checked_add_u64(peak_total, need, "peak + decode scratch")? <= cap).then_some(need)
+            let bytes = full_resident_decode_scratch(graph, tier_arena).total_bytes();
+            let need = round_vmm_window(bytes)?;
+            let fits = checked_add_u64(peak_total, need, "peak + decode scratch")? <= cap;
+            if fits {
+                rounding += need - bytes;
+            }
+            fits.then_some(need)
         } else {
             None
         };
@@ -1753,6 +1766,7 @@ pub fn plan_residency_ladder_with_policy(
             ring_slots: effective_ring_slots,
             largest_streamed_vmm,
             peak_total,
+            taken: peak_total - rounding,
             quant_scratch_bytes: tier_quant_scratch_bytes,
             quant_scratch_vmm: tier_quant_scratch_vmm,
             decode_scratch_vmm,
@@ -1976,6 +1990,7 @@ struct Rung {
     striped: Option<usize>,
     largest_streamed_vmm: u64,
     peak_total: u64,
+    taken: u64,
     quant_scratch_bytes: u64,
     quant_scratch_vmm: u64,
     decode_scratch_vmm: Option<u64>,

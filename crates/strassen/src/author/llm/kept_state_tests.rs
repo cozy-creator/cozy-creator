@@ -927,23 +927,47 @@ fn a_draft_head_without_room_pushes_no_weights_out() {
     }
 }
 
-/// Once blocks took all the room, the draft head never got any, and a forced answer went on undrafted.
-#[test]
-fn a_forced_draft_head_keeps_its_room() {
+/// An answer of twelve words by [`STACKED`] under a limit, whether any were drafted, and how many warnings came with it.
+fn stacked() -> (Arc<CheckpointWeightStore>, impl Fn(&mut AuthorSession, Option<u64>, DraftPolicy) -> (Vec<u32>, bool, usize)) {
     let (store, names) = weights();
     let layers = (0..LAYERS).map(|i| format!("layers.{i}.heavy"));
     for weight in layers.chain(["heavy_layer".to_owned()]) {
         store.insert_f32("m", &weight, [LAYER], &vec![0.0; LAYER]).unwrap();
     }
-    let ask = |session: &mut AuthorSession, limit: Option<u64>, policy| {
-        session.backend_mut().config_mut().oom_limit_bytes = limit;
-        let mut host = host_of(session, &store, &names);
-        let answer = with_request(&mut host, |req| {
-            let mut s = req.session("m");
-            say(&STACKED, req, &mut s, [2, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12], 12, policy).unwrap()
-        });
-        (answer.tokens, answer.usage.drafted > 0, host.take_warnings().len())
+    let ask = {
+        let store = Arc::clone(&store);
+        move |session: &mut AuthorSession, limit, policy| {
+            session.backend_mut().config_mut().oom_limit_bytes = limit;
+            let mut host = host_of(session, &store, &names);
+            let answer = with_request(&mut host, |req| {
+                let mut s = req.session("m");
+                say(&STACKED, req, &mut s, [2, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12], 12, policy).unwrap()
+            });
+            (answer.tokens, answer.usage.drafted > 0, host.take_warnings().len())
+        }
     };
+    (store, ask)
+}
+
+/// Fails if an answer changes where its largest plan finds no room, or if each word tries that plan again.
+#[test]
+fn only_the_first_word_tries_a_plan_that_finds_no_room() {
+    let (store, ask) = stacked();
+    for engine in engines() {
+        let mut session = session_with(engine, &store);
+        let (said, ..) = ask(&mut session, None, DraftPolicy::Off);
+        let every_layer = session.peak_plan_vram_bytes() - LAYER_BYTES;
+        session.backend_mut().inject_oom_above = Some((every_layer, 99, crate::Memory::Gpu));
+        assert_eq!(ask(&mut session, Some(1 << 30), DraftPolicy::Off).0, said);
+        // Once for the prompt, which is a step of its own.
+        assert_eq!(session.backend_mut().inject_oom_above.unwrap().1, 97);
+    }
+}
+
+/// Once blocks took all the room, the draft head never got any, and a forced answer went on undrafted.
+#[test]
+fn a_forced_draft_head_keeps_its_room() {
+    let (store, ask) = stacked();
     for engine in engines() {
         let mut session = session_with(engine, &store);
         let (said, drafted, _) = ask(&mut session, None, DraftPolicy::Auto);

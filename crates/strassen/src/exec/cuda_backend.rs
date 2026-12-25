@@ -29421,7 +29421,7 @@ mod cr444_runtime_safety_tests {
     use crate::exec::executor::{Fit, OomStepDownRunner};
     use crate::exec::graph::{GraphBuilder, PrecisionReq};
     use crate::exec::planner::{
-        PlanSearchPolicy, compile_plan_ladder, compile_plan_ladder_prepared_with_policy,
+        PlanLadder, PlanSearchPolicy, compile_plan_ladder, compile_plan_ladder_prepared_with_policy,
     };
 
     struct LegacyUnverifiedSource;
@@ -29788,12 +29788,9 @@ mod cr444_runtime_safety_tests {
         assert!(be.tensor_store.is_in_host_ram_tier(&warm).unwrap());
     }
 
-    /// `cr-575`: the plan of a step was chosen for the whole grant, failed by what the step's own tensors take,
-    /// and went on with a fifth of the blocks less.
-    #[test]
-    fn a_step_keeps_every_block_that_fits_beside_its_tensors() {
-        const BLOCK: u64 = 2 << 20;
-        let (blocks, dim) = (12usize, 1024usize);
+    /// A model of twelve blocks, each a BF16 matrix of `dim` by `dim`, its plans, and a step's input on the device.
+    fn twelve_blocks(dim: usize) -> (OpGraph, LiveExecBackend, PlanLadder, DeviceTensorId) {
+        let blocks = 12;
         let mut weights = MemoryWeightResolver::new();
         for i in 0..blocks {
             weights.insert_bf16("model", format!("blocks.{i}.proj.weight"), vec![dim, dim]).unwrap();
@@ -29815,7 +29812,17 @@ mod cr444_runtime_safety_tests {
             block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_for(&g, &be, &budget).unwrap();
-        let state = be.import_tensor(desc, &[0; 2048]).unwrap();
+        let state = be.import_tensor(desc, &vec![0; 2 * dim]).unwrap();
+        (g, be, ladder, state)
+    }
+
+    /// `cr-575`: the plan of a step was chosen for the whole grant, failed by what the step's own tensors take,
+    /// and went on with a fifth of the blocks less.
+    #[test]
+    fn a_step_keeps_every_block_that_fits_beside_its_tensors() {
+        const BLOCK: u64 = 2 << 20;
+        let (g, mut be, ladder, state) = twelve_blocks(1024);
+        let blocks = g.blocks.len();
         let ins = BTreeMap::from([(g.inputs[0], ExecInput::Device(state.clone()))]);
         let whole = ladder.peak(0);
         let mut run = |limit: u64, last: Option<Fit>, fail: Option<NodeId>| {
@@ -29863,6 +29870,35 @@ mod cr444_runtime_safety_tests {
         let runner = OomStepDownRunner::new().after(Some(receipt.fit));
         let (_, next) = runner.run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new()).unwrap();
         assert_eq!((next.step_downs, next.winning_tier_index, next.fit), (0, 3, receipt.fit));
+    }
+
+    /// The model stayed whole for its first step. Then what its weights round up to counted twice, and three blocks were
+    /// copied at each further one.
+    #[test]
+    fn a_step_that_fits_but_for_rounding_keeps_every_block() {
+        let (g, mut be, ladder, state) = twelve_blocks(1000);
+        let blocks = g.blocks.len();
+        let ins = BTreeMap::from([(g.inputs[0], ExecInput::Device(state.clone()))]);
+        let whole = ladder.peak(0);
+        assert!(ladder.taken(0) + state.byte_len() < whole);
+        let mut run = |limit: u64, last: Option<Fit>| {
+            be.config_mut().oom_limit_bytes = Some(limit);
+            let runner = OomStepDownRunner::new().after(last);
+            let (said, receipt) = runner.run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new()).unwrap();
+            let kept = ladder.plan(receipt.winning_tier_index).unwrap().resident_blocks(&g).count();
+            (kept, receipt.step_downs, receipt.fit, said.host_outputs)
+        };
+        let (kept, step_downs, fit, said) = run(whole, None);
+        assert_eq!((kept, step_downs), (blocks, 0));
+        assert_eq!(run(whole, Some(fit)), (blocks, 0, fit, said.clone()));
+
+        // A plan that finds no room after all: the step goes on with the next one, and the steps after it begin there.
+        let (kept, step_downs, lacked, same) = run(whole - 1, Some(fit));
+        assert_eq!((kept, step_downs, &same), (blocks - 3, 1, &said));
+        for _ in 0..3 {
+            assert_eq!(run(whole - 1, Some(lacked)), (blocks - 3, 0, lacked, said.clone()));
+        }
+        assert_eq!(run(whole + lacked.lacked_bytes, Some(lacked)).0, blocks);
     }
 
     /// `cr-491`: a step's in-place state left the GPU to make room for that same step, on the path
