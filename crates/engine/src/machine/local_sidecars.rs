@@ -1563,6 +1563,10 @@ pub(crate) fn ensure_on_boot(
         updates.invalidate_strassen_sha256();
     }
 
+    if let Some(part) = missing_cudnn_part(&dirs.all_lib_dirs(), release::TARGET) {
+        return Err(incomplete_cudnn(part, runtime_err.as_ref()));
+    }
+
     // Fail closed: NEVER return a sidecar directory containing a missing, digest-mismatched,
     // or unverified pinned kernel sidecar when replacement failed.
     if let Some(err) = kernel_provision_err {
@@ -1588,10 +1592,6 @@ pub(crate) fn ensure_on_boot(
             dirs.lib_dir.display()
         );
         return Ok(None);
-    }
-
-    if let Some(part) = missing_cudnn_part(&dirs.all_lib_dirs(), release::TARGET) {
-        return Err(incomplete_cudnn(part, runtime_err.as_ref()));
     }
 
     let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
@@ -1932,9 +1932,7 @@ impl SidecarHealer {
             return (Ok(Some(env)), false);
         }
 
-        if let Some(failed_at) = guard.last_failed
-            && failed_at.elapsed() < ON_DEMAND_FAILURE_COOLDOWN
-        {
+        if guard.last_failed.is_some_and(|failed_at| failed_at.elapsed() < ON_DEMAND_FAILURE_COOLDOWN) {
             return (guard.refused.clone().map_or_else(|| Ok(guard.last_env.clone()), Err), false);
         }
 
@@ -2502,6 +2500,38 @@ mod tests {
         assert_eq!(fs::read(own.join("libcudnn.so.9")).unwrap(), b"new");
         // With none in Cozy's own folders the system's counts, as before.
         assert_eq!(missing_cudnn_part(&[tmp.path()], target), None);
+    }
+
+    /// Through the start and the executor's own check. A test's build has no pins, so the download fails as it does offline.
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn no_executor_starts_on_a_runtime_without_cudnns_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (engine_dir, own) = (tmp.path().join("engine"), tmp.path().join("own"));
+        for dir in [&engine_dir.join("update"), &own] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let (cudnn, part) = match cfg!(windows) {
+            true => ("cudnn64_9.dll", "cudnn_engines_tensor_ir64_9.dll"),
+            false => ("libcudnn.so.9", "libcudnn_engines_tensor_ir.so.9"),
+        };
+        fs::write(own.join(cudnn), b"earlier").unwrap();
+        let engine = crate::execution::Engine::open(&engine_dir, crate::storage::open(&tmp.path().join("store")).unwrap()).unwrap();
+        let paths = Paths::new(&engine_dir, tmp.path()).with_strassen_dirs(own.clone(), own.clone());
+        let updates = Updates::open(paths.clone(), engine, None, None).unwrap();
+        let (home, gpus) = (Home::at(tmp.path().join("home")), vec![fake_gpu("8.9")]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let downloads: Downloads = Arc::new(|_| {});
+
+        let start = ensure_on_boot(&paths, &home, &updates, &gpus, runtime.handle(), false, false, false, &downloads);
+        let refused = start.unwrap_err();
+        assert!(refused.contains(part) && refused.contains("downloading them failed") && refused.contains("cozy doctor --install-gpu"), "{refused}");
+        let healer = SidecarHealer::new(paths, home, updates, gpus, runtime.handle().clone(), false, false, downloads, Some(refused.clone())).unwrap();
+        assert_eq!(healer.ensure_ready().unwrap_err(), refused);
+        // With the part it isn't refused any more. The card's kernels are missing here still.
+        fs::write(own.join(part), b"now").unwrap();
+        assert!(!healer.heal_after_error("libstrassen_kernels_sm89: missing"));
+        assert_eq!(healer.ensure_ready(), Ok(None));
     }
 
     #[test]
