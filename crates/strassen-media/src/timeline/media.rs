@@ -10,7 +10,7 @@ use crate::{MediaError, Mp4Probe, Mp4Reader, Result, ffmpeg_input_args, ffmpeg_p
 struct Clip {
     path: PathBuf,
     meta: Mp4Probe,
-    pts: Vec<f64>, // seconds from first picture, including a sentinel at end
+    pts: Vec<f64>, // seconds from first picture
 }
 
 impl Clip {
@@ -19,15 +19,10 @@ impl Clip {
             return Err(MediaError::Config(format!("No local video at {}", path.display())));
         }
         let meta = Mp4Reader::probe(path)?;
-        let mut pts = Mp4Reader::video_frame_times(path)?;
-        let duration = meta
-            .duration_secs
-            .filter(|d| d.is_finite() && *d > 0.0)
-            .ok_or_else(|| MediaError::Geometry("The video duration is unknown.".into()))?;
+        let pts = Mp4Reader::video_frame_times(path)?;
         if pts.is_empty() || pts.len() > i32::MAX as usize {
             return Err(MediaError::Geometry("Invalid video frame count.".into()));
         }
-        pts.push(duration);
         if !pts.windows(2).all(|t| t[0] < t[1]) {
             return Err(MediaError::Geometry("Expected increasing video timestamps.".into()));
         }
@@ -35,7 +30,7 @@ impl Clip {
     }
 
     fn frames(&self) -> u32 {
-        (self.pts.len() - 1) as u32
+        self.pts.len() as u32
     }
 
     fn check(&self, fps: Rate, end: u32) -> Result<()> {
@@ -46,12 +41,18 @@ impl Clip {
                 self.frames()
             )));
         }
+        let duration = self
+            .meta
+            .duration_secs
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .ok_or_else(|| MediaError::Geometry("The video duration is unknown.".into()))?;
         let seconds = f64::from(fps.den) / f64::from(fps.num);
         let tick = f64::from(self.meta.time_base.0) / f64::from(self.meta.time_base.1.max(1));
         let tolerance = tick.min(seconds / 4.0) + 0.000_002;
         if self
             .pts
             .iter()
+            .chain([&duration])
             .enumerate()
             .any(|(n, &time)| (time - n as f64 * seconds).abs() > tolerance)
         {
@@ -137,7 +138,9 @@ impl Prepared {
     /// Bypass both the model and the encoder when the original take is the result.
     pub fn original(&self) -> Option<&Path> {
         let source = self.source.as_ref()?;
-        let [w] = self.plan.windows.as_slice() else { return None };
+        let [w] = self.plan.windows.as_slice() else {
+            return None;
+        };
         (w.kind == Kind::Keep && w.result_start == 0 && w.result_end == source.frames())
             .then_some(source.path.as_path())
     }
@@ -332,10 +335,20 @@ fn encode(
     args.extend(map.into_iter().map(OsString::from));
     args.extend(ffmpeg_passthrough_args().map(OsString::from));
     let crf = if lossless { "0" } else { "14" };
-    let rate = format!("{}/{}", fps.num, fps.den);
     args.extend(
-        ["-r", &rate, "-threads", "2", "-c:v", "libx264", "-preset", "veryfast", "-crf", crf]
-            .map(OsString::from),
+        [
+            "-enc_time_base:v",
+            &tick,
+            "-threads",
+            "2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            crf,
+        ]
+        .map(OsString::from),
     );
     for (flag, tag) in [
         ("-colorspace", &canvas.color_space),
