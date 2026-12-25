@@ -8,6 +8,23 @@ use serde::Serialize;
 
 pub(crate) const MAX_CAST: usize = 4;
 
+const FORBIDDEN_H3_HEADERS: [&str; 7] = [
+    "subject_definitions:",
+    "summary:",
+    "retention_analysis:",
+    "detailed_description:",
+    "integrated_multimodal_description:",
+    "overall_soundscape:",
+    "non_diegetic_music:",
+];
+
+/// Returns true if `text` contains a MiniMax-H3 section header (case-insensitive) that could
+/// break `six_section::render`'s `split_once("summary:")` or corrupt 6-section prompt structure.
+pub(crate) fn contains_forbidden_h3_header(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    FORBIDDEN_H3_HEADERS.iter().any(|h| lower.contains(h))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Scope {
@@ -361,9 +378,14 @@ pub(crate) fn parse_explicit_roles(specs: &[String]) -> Result<Vec<ExplicitRole>
             .split_once('=')
             .ok_or("Use --replace 'source cue=Character.Look' or 'source cue=Face:Character'")?;
         let cue = collapse_ws(raw_cue);
-        if cue.is_empty() || cue.len() > 256 || cue.contains(['<', '>']) {
+        if cue.is_empty()
+            || cue.len() > 256
+            || cue.contains(['<', '>'])
+            || contains_forbidden_h3_header(&cue)
+        {
             return Err(
-                "Use plain source cues (1–256 chars, no `<` or `>`) on the left of `=`.".into(),
+                "Use plain source cues (1–256 chars, no `<`, `>`, or H3 section headers) on the left of `=`."
+                    .into(),
             );
         }
         let target = raw_target
