@@ -6,8 +6,6 @@ const ANOTHER = 2000
 /** Where each word of a text is. In a script written without spaces each letter is one. */
 const WORDS = /(?:(?![\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u2e80-\ua4cf\uf900-\ufaff\u{20000}-\u{10ffff}])[\p{Alphabetic}\p{N}])+|[\p{Alphabetic}\p{N}]/gu
 
-const SPACE = /\p{White_Space}/u
-
 /** The words `was` and `is` have in common, by their places in each: as many as there are (Myers), or none if one isn't a change of the other. */
 function shared(was: string[], is: string[]): [number, number][] {
   // How far into `was` so many changes get, by how many of them take a word out; the others put one in.
@@ -68,28 +66,18 @@ export function edits(from: string, to: string): Splice[] {
   return found.reverse()
 }
 
-/** The one replacement that turns `from` into `to`, in code points. It cuts a word only where that's all the change is: `fox` to `foxes`.
- *  Other words it puts in bring the space on each side with them: they'd run into the next word if another took out one beside them, space and all. */
+/** The one replacement that turns `from` into `to`, in code points. It cuts a word only where that's all the change is: `fox` to `foxes`. */
 function differing(from: string, to: string): Splice {
-  const [was, is] = [Array.from(from), Array.from(to)]
-  const letter = (held?: string) => !!held?.match(WORDS)
-  const same = (cut: (held: string) => boolean): [number, number] => {
+  const [a, b] = [Array.from(from), Array.from(to)]
+  const trimmed = (cut: (letter: string) => boolean): Splice => {
     let start = 0
-    while (start < was.length && start < is.length && was[start] === is[start] && cut(was[start])) start++
+    while (start < a.length && start < b.length && a[start] === b[start] && cut(a[start])) start++
     let end = 0
-    while (end < was.length - start && end < is.length - start && was[was.length - 1 - end] === is[is.length - 1 - end] && cut(was[was.length - 1 - end])) end++
-    return [start, end]
+    while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end] && cut(a[a.length - 1 - end])) end++
+    return { at: start, delete: a.length - start - end, insert: b.slice(start, b.length - end).join("") }
   }
-  let [start, end] = same(() => true)
-  if (start + end < Math.min(was.length, is.length) && (from.match(WORDS)?.length ?? 0) > 1) [start, end] = same((held) => !letter(held))
-  const put = is.slice(start, is.length - end)
-  const [first, last] = [letter(put[0]), letter(put[put.length - 1])]
-  const [before, after] = [was[start - 1], was[was.length - end]]
-  if (!(first && letter(before)) && !(last && letter(after))) {
-    if (first && SPACE.test(before ?? "")) start--
-    if (last && SPACE.test(after ?? "")) end--
-  }
-  return { at: start, delete: was.length - start - end, insert: is.slice(start, is.length - end).join("") }
+  const small = trimmed(() => true)
+  return small.delete && small.insert && (from.match(WORDS)?.length ?? 0) > 1 ? trimmed((letter) => !letter.match(WORDS)) : small
 }
 
 /** `ours` and `theirs`, each made from `base`, as one: what either took out is gone and what each put in is there, as Automerge merges text. */

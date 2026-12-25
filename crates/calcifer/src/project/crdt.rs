@@ -2,7 +2,7 @@
 //! atomically with local execution bookkeeping and disposable query projections. Media stays outside.
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::packages_store::PackagesStore;
 use super::{
     db::{CardRow, OpRow, Stored},
-    edits::edits,
+    edits::{alone, edits},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
     graph::{mention, mention_moved, mentions_in, name_key, strip_role},
@@ -367,6 +367,27 @@ impl Document {
         }
         self.write_alike(next)?;
         Ok(Some(parted))
+    }
+
+    /// Parts the words that ran together in a merge of `sides` (`parted`), so every computer that merges them writes the same. Whether any did.
+    pub(super) fn part_words(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
+        let sides: Vec<_> = sides.iter().map(|side| vec![*side]).collect();
+        let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)?.filter(|_| sides.len() > 1) else { return Ok(false) };
+        let mut next = (*self.projection).clone();
+        for (id, held) in records_mut(&mut next, "boxes") {
+            let mut row = (**held).clone();
+            if let Some((_, object)) = self.doc.get(&boxes, id.as_str()).map_err(invalid)? {
+                part_texts(&self.doc, &object, &mut row, &sides)?;
+            }
+            if row != **held {
+                *held = Arc::new(row);
+            }
+        }
+        if next == *self.projection {
+            return Ok(false);
+        }
+        self.write_alike(next)?;
+        Ok(true)
     }
 
     /// Whether any of `sides` has a box's name from another edit than the rest.
@@ -719,8 +740,7 @@ impl Document {
             for splice in splices {
                 splice_in(&mut then, text, splice)?;
             }
-            now.merge(&mut then).map_err(invalid)?;
-            return Ok(Some((place, now.text(text).map_err(invalid)?)));
+            return Ok(Some((place, together(now, then, text)?)));
         }
         let base = words_of(&then, id, &steps)?;
         let mut scratch = AutoCommit::new();
@@ -733,8 +753,7 @@ impl Document {
         for splice in splices {
             splice_in(&mut scratch, &text, splice)?;
         }
-        scratch.merge(&mut theirs).map_err(invalid)?;
-        Ok(Some((place, scratch.text(&text).map_err(invalid)?)))
+        Ok(Some((place, together(scratch, theirs, &text)?)))
     }
 
     /// The words at `path` of box `id`, as the projection holds them: "" for none or for what isn't words.
@@ -1731,6 +1750,64 @@ fn words_of(doc: &AutoCommit, id: &str, steps: &[String]) -> Result<String, Erro
         Some((value, _)) => value.into_string().unwrap_or_default(),
         None => String::new(),
     })
+}
+
+/// What `text` says as `one` and `other` merge.
+fn together(mut one: AutoCommit, mut other: AutoCommit, text: &ObjId) -> Result<String, Error> {
+    let sides = [one.get_heads(), other.get_heads()];
+    one.merge(&mut other).map_err(invalid)?;
+    parted(&one, text, &sides)
+}
+
+/// What `text` says after a merge of `sides`, with a space between two words that ran together: where one ended and the next began on every
+/// side that had them. That happens if one side puts a word where another takes out what stood between, or both write in an empty text.
+fn parted(doc: &AutoCommit, text: &ObjId, sides: &[Vec<ChangeHash>]) -> Result<String, Error> {
+    let now = doc.text(text).map_err(invalid)?;
+    let sides: Vec<(String, &[ChangeHash])> = sides.iter().filter_map(|side| Some((doc.text_at(text, side).ok()?, &side[..]))).collect();
+    let written: HashSet<&str> = sides.iter().flat_map(|(was, _)| was.split_whitespace()).collect();
+    let sides: Vec<(Vec<char>, &[ChangeHash])> = sides.iter().map(|(was, side)| (was.chars().collect(), *side)).collect();
+    // Where `side` has the letter that's at `at` now.
+    let place = |at: usize, side: &[ChangeHash]| {
+        let letter = doc.get_cursor(text, at, None).ok()?;
+        let was = doc.get_cursor_position(text, &letter, Some(side)).ok()?;
+        (doc.get_cursor(text, was, Some(side)).ok()? == letter).then_some(was)
+    };
+    let edge = |beside: Option<&char>| beside.is_none_or(|letter| !letter.is_alphanumeric());
+    let (mut parted, mut at) = (String::with_capacity(now.len()), 0);
+    for word in now.split_inclusive(char::is_whitespace) {
+        let whole = written.contains(word.trim_end());
+        let mut last = None;
+        for letter in word.chars() {
+            let runs = !whole && !letter.is_whitespace() && !alone(letter) && last.is_some_and(|last| !alone(last));
+            if runs && sides.iter().all(|(was, side)| {
+                place(at - 1, side).is_none_or(|end| edge(was.get(end + 1)))
+                    && place(at, side).is_none_or(|start| edge(start.checked_sub(1).and_then(|before| was.get(before))))
+            }) {
+                parted.push(' ');
+            }
+            parted.push(letter);
+            last = Some(letter);
+            at += 1;
+        }
+    }
+    Ok(parted)
+}
+
+/// Every text in `value`, which is what `object` holds, as `parted` has it.
+fn part_texts(doc: &AutoCommit, object: &ObjId, value: &mut Value, sides: &[Vec<ChangeHash>]) -> Result<(), Error> {
+    let mut within = |prop: Prop, value: &mut Value| match doc.get(object, prop).map_err(invalid)? {
+        Some((AmValue::Object(_), object)) => part_texts(doc, &object, value, sides),
+        _ => Ok(()),
+    };
+    match value {
+        Value::Object(held) => held.iter_mut().try_for_each(|(key, value)| within(Prop::Map(key.clone()), value)),
+        Value::Array(held) => held.iter_mut().enumerate().try_for_each(|(at, value)| within(Prop::Seq(at), value)),
+        Value::String(words) => {
+            *words = parted(doc, object, sides)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `splice` on `text`, held to what's there.

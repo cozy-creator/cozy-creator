@@ -24,6 +24,13 @@ async fn two_saves_of_a_text_merge() {
         ("around", "a fox".into(), "at dusk, a fox, in rain".into(), "wide shot: a fox".into(), vec!["at dusk, wide shot: a fox, in rain".into(), "wide shot: at dusk, a fox, in rain".into()]),
         ("around_by_both", "一二".into(), "三一二四".into(), "五一二六".into(), ["三五一二四六", "三五一二六四", "五三一二四六", "五三一二六四"].map(String::from).to_vec()),
         ("replaced", "a red fox on a long pier".into(), "a blue fox on a short pier".into(), "a red fox sits on a long pier".into(), vec!["a blue fox sits on a short pier".into()]),
+        // One takes out a word and the space beside it, and the other puts words right there: they stay words of their own.
+        ("end_cut", "a fox on a pier".into(), "a fox on a long pier".into(), "a fox on a".into(), vec!["a fox on a long ".into()]),
+        ("end_cut_replaced", "a fox on a pier".into(), "a fox by a pier".into(), "a fox".into(), vec!["a fox by".into()]),
+        ("start_cut", "a fox on a pier".into(), "a red fox on a pier".into(), "fox on a pier".into(), vec!["red fox on a pier".into()]),
+        ("same_word", "a fox on a pier".into(), "a cat on a pier".into(), "a on a pier".into(), vec!["a cat on a pier".into()]),
+        ("comma_cut", "a fox, red".into(), "a cat, red".into(), "a red".into(), vec!["a cat red".into()]),
+        ("both_anew", "a fox".into(), "red boat".into(), "blue car".into(), vec!["red boat blue car".into(), "blue car red boat".into()]),
         ("long", long.clone(), around(&long), long.replace("word1500 ", ""), vec![around(&long.replace("word1500 ", ""))]),
     ];
     let f = Fixture::new().await;
@@ -83,12 +90,13 @@ impl Saves {
 }
 
 /// Three computers write in one text, whole as a chat or the CLI does, or as the page does, on the words it read last: at the end it's the
-/// same on all, each word is there once unless it was taken out, and in the order of each save.
+/// same on all, each word is there once unless it was taken out, a word of its own, and in the order of each save.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_word_is_there_once_and_in_its_place() {
-    const RUNS: u64 = 8;
+    // In 5, 28 and 45 words ran together before a merge parted them.
+    const SEEDS: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 28, 45];
     let mut wrong = vec![];
-    for seed in 1..=RUNS {
+    for seed in SEEDS {
         let mut dice = Dice(seed.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
         let f = Fixture::new().await;
         let mut saves = Saves::default();
@@ -137,9 +145,10 @@ async fn each_word_is_there_once_and_in_its_place() {
             let places: Vec<_> = saved.iter().filter_map(|word| is.iter().position(|is| is == word)).collect();
             !places.is_sorted()
         });
-        if there != wanted || moved || texts.iter().any(|text| *text != texts[0]) {
-            wrong.push(format!("run {seed}: moved {moved}, wanted {wanted:?}\n{texts:#?}\n{}", trail.join("\n")));
+        let joined = texts[0].split_whitespace().any(|word| letters(word).len() > 1);
+        if there != wanted || moved || joined || texts.iter().any(|text| *text != texts[0]) {
+            wrong.push(format!("run {seed}: moved {moved}, joined {joined}, wanted {wanted:?}\n{texts:#?}\n{}", trail.join("\n")));
         }
     }
-    assert!(wrong.is_empty(), "{} of {RUNS} runs\n{}", wrong.len(), wrong[0]);
+    assert!(wrong.is_empty(), "{} of {} runs\n{}", wrong.len(), SEEDS.len(), wrong[0]);
 }
