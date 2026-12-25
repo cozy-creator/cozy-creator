@@ -3356,7 +3356,9 @@ impl LiveExecBackend {
         let check_receipt = plan.verify(graph)?;
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
+        let evicted_before = self.stats.pinned_weights_evicted_total;
         self.prepare(graph, plan)?;
+        let evicted_during_prepare = self.stats.pinned_weights_evicted_total > evicted_before;
         self.prepare_device_outputs(graph, plan, output_bindings)?;
 
         // Sample Ready baseline BEFORE any input copy so the witness covers inputs -> export (`review-5400-exec` S4).
@@ -3390,7 +3392,11 @@ impl LiveExecBackend {
         }
 
         let compute_t0 = self.cost_tracker.is_enabled().then(Instant::now);
-        if !capture_enabled {
+        // If `prepare_cuda` had to evict pinned weights to fit this `FullResident` plan (e.g.
+        // per-block DiT graphs streaming under a tight 6–12 GiB VRAM cap), skip futile CUDA Graph
+        // capture that the very next block would immediately retire and destroy (`cr-612`).
+        let effective_capture = capture_enabled && !evicted_during_prepare;
+        if !effective_capture {
             super::cancel::check()?;
             self.run_schedule_compute_only(graph, plan)?;
             let cuda = self

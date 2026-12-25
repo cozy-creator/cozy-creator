@@ -1,11 +1,18 @@
-//! Pure stateless `strassen::prelude::Ops<'g>` forward passes for Qwen-Image 2.1
-//! (`QwenImage21Transformer2DModel`).
+//! Pure stateless per-block `strassen::prelude::Ops<'g>` forward passes for Qwen-Image 2.1
+//! (`QwenImage21Transformer2DModel`) streaming per-layer `(k_prefix, v_prefix)` through
+//! `strassen::KvCache` (`cr-612`, fixes `FIR-549` 31.42 GiB monolithic prefix KV OOM).
 //!
-//! Zero runtime plumbing: all per-layer `(k_prefix, v_prefix)` stay 100% on device across
-//! denoising steps, AdaLN modulation & tanh residual gating run in exact F32 registers via
-//! fused `adaln_layer_norm_bf16` / `fused_tanh_gate_residual_bf16`, Q/K/V and MLP gate/up
-//! linears are emitted back-to-back to share a single `int8_rotate_quantize` FWHT256 pass,
-//! and the 297-tensor manifest is derived directly by recording `forward_prefix` + `forward_step`.
+//! Zero runtime plumbing:
+//! - Prefix encoding runs per-block (`forward_prefix_embed` + `forward_prefix_block`), writing
+//!   each layer's `(k_prefix, v_prefix)` directly into 3-tier FP8/BF16 `strassen::KvCache` and
+//!   freeing temporary activations immediately between blocks.
+//! - Target denoising runs per-block (`forward_step_embed` + `forward_step_block` +
+//!   `forward_step_out_and_euler`) with overlapped `kv.prefetch_layer(idx + 1)` /
+//!   `kv.read_layer(idx)` and `DenseAttention::apply_with_kv_prefix`.
+//! - AdaLN modulation & tanh residual gating run in exact F32 registers via fused
+//!   `adaln_layer_norm_bf16` / `fused_tanh_gate_residual_bf16`, Q/K/V and MLP gate/up linears
+//!   are emitted back-to-back to share a single `int8_rotate_quantize` FWHT256 pass, and the
+//!   297-tensor manifest is derived directly by recording the per-block graphs.
 
 #![forbid(unsafe_code)]
 
@@ -20,7 +27,7 @@ use strassen_model::PDD_SLOT;
 
 #[cfg(test)]
 use crate::is_quantizable_block_linear;
-use crate::{PrefixScatterRun, PrefixSegment, QwenImage2Config};
+use crate::{PrefixScatterRun, PrefixSegment, QWEN2_ROPE_THETA, QwenImage2Config};
 
 #[derive(Clone, Copy)]
 struct BlockMods<'g> {
@@ -28,28 +35,36 @@ struct BlockMods<'g> {
     gate1: Value<'g>,
     scale2: Value<'g>,
     gate2: Value<'g>,
-    norm_out_scale: Option<Value<'g>>,
 }
 
-fn compute_mods<'g>(
+fn compute_mods_flat<'g>(
     ops: &Ops<'g>,
     t_sin: Value<'g>,
     cfg: &QwenImage2Config,
     include_norm_out: bool,
-) -> AuthorResult<BlockMods<'g>> {
+) -> AuthorResult<(Value<'g>, Option<Value<'g>>)> {
     let d = cfg.hidden_dim() as usize;
     let te = ops.sub("time_text_embed.timestep_embedder");
     let t1 = ops.silu(te.linear("linear_1", t_sin, d)?)?;
     let t2 = ops.silu(te.linear("linear_2", t1, d)?)?;
-    let mods = ops.sub("modulation").linear("1", t2, 4 * d)?;
+    let mods_flat = ops.sub("modulation").linear("1", t2, 4 * d)?;
+    let norm_out_scale = include_norm_out
+        .then(|| ops.sub("norm_out").linear("linear", t2, d))
+        .transpose()?;
+    Ok((mods_flat, norm_out_scale))
+}
+
+fn slice_block_mods<'g>(
+    ops: &Ops<'g>,
+    mods_flat: Value<'g>,
+    cfg: &QwenImage2Config,
+) -> AuthorResult<BlockMods<'g>> {
+    let d = cfg.hidden_dim() as usize;
     Ok(BlockMods {
-        scale1: ops.slice(mods, 1, 0, d)?,
-        gate1: ops.slice(mods, 1, d, d)?,
-        scale2: ops.slice(mods, 1, 2 * d, d)?,
-        gate2: ops.slice(mods, 1, 3 * d, d)?,
-        norm_out_scale: include_norm_out
-            .then(|| ops.sub("norm_out").linear("linear", t2, d))
-            .transpose()?,
+        scale1: ops.slice(mods_flat, 1, 0, d)?,
+        gate1: ops.slice(mods_flat, 1, d, d)?,
+        scale2: ops.slice(mods_flat, 1, 2 * d, d)?,
+        gate2: ops.slice(mods_flat, 1, 3 * d, d)?,
     })
 }
 
@@ -90,6 +105,43 @@ fn block_qkv_rope<'g>(
     Ok((q, k, v))
 }
 
+fn block_kv_rope<'g>(
+    blk: &Ops<'g>,
+    h: Value<'g>,
+    mods: BlockMods<'g>,
+    cos: Value<'g>,
+    sin: Value<'g>,
+    seq_len: usize,
+    cfg: &QwenImage2Config,
+) -> AuthorResult<(Value<'g>, Value<'g>)> {
+    let (d, heads, hd, eps) = (
+        cfg.hidden_dim() as usize,
+        cfg.num_attention_heads as usize,
+        cfg.attention_head_dim as usize,
+        cfg.eps,
+    );
+    let n1 = blk.modulate(
+        h,
+        &Mod {
+            shift: None,
+            scale: mods.scale1,
+            rows: Rows::PerBatch,
+        },
+        Norm::LAYER,
+        eps,
+    )?;
+    let attn = blk.sub("attn");
+    // Emit K/V linears back-to-back on `n1` so `LiveExecBackend` quantizes `n1` once while
+    // skipping unused `to_q`, `norm_q`, and Q RoPE on the final prefix block.
+    let k_flat = attn.linear("to_k", n1, d)?;
+    let v_flat = attn.linear("to_v", n1, d)?;
+    let k = blk.reshape(k_flat, [1, seq_len, heads, hd])?;
+    let v = blk.reshape(v_flat, [1, seq_len, heads, hd])?;
+    let k_normed = attn.rms_norm_weighted("norm_k", k, eps)?;
+    let k_rope = blk.rope(k_normed, cos, sin, true, QWEN2_ROPE_THETA as f32)?;
+    Ok((k_rope, v))
+}
+
 fn block_out_and_mlp<'g>(
     blk: &Ops<'g>,
     h: Value<'g>,
@@ -125,26 +177,19 @@ fn block_out_and_mlp<'g>(
     blk.gate_residual(h_mid, mlp_out, mods.gate2, Rows::PerBatch, GateMode::Tanh)
 }
 
-/// Step-invariant block-causal prefix pass producing per-layer `(k_prefix, v_prefix)` tensors
-/// (`[k_0, v_0, ..., k_{L-1}, v_{L-1}]`) kept 100% on device across all denoising steps.
-#[allow(clippy::too_many_arguments)]
-pub fn forward_prefix<'g>(
+/// Step-invariant prefix embedding + timestep modulation prologue.
+///
+/// Returns `[h0, mods_flat]` where `h0: [1, prefix_len, D]` (BF16) and `mods_flat: [1, 4 * D]`
+/// (BF16), consumed sequentially by [`forward_prefix_block`] (`0..cfg.num_layers`).
+pub fn forward_prefix_embed<'g>(
     ops: &Ops<'g>,
     prompt_embeds: Value<'g>,
     ref_latents: Option<Value<'g>>,
     t_zero_sin: Value<'g>,
-    cos_prefix: Value<'g>,
-    sin_prefix: Value<'g>,
     prefix_runs: &[PrefixScatterRun],
-    prefix_segments: &[PrefixSegment],
     cfg: &QwenImage2Config,
 ) -> AuthorResult<Vec<Value<'g>>> {
-    let (d, heads, hd, eps) = (
-        cfg.hidden_dim() as usize,
-        cfg.num_attention_heads as usize,
-        cfg.attention_head_dim as usize,
-        cfg.eps,
-    );
+    let (d, eps) = (cfg.hidden_dim() as usize, cfg.eps);
 
     let p_shape = ops.shape(prompt_embeds)?;
     let (prompt_len, ctx_dim) = match p_shape.as_slice() {
@@ -152,7 +197,7 @@ pub fn forward_prefix<'g>(
         &[1, s, c] => (s, c),
         other => {
             return Err(AuthorError::InvalidShape {
-                op: "forward_prefix".into(),
+                op: "forward_prefix_embed".into(),
                 detail: format!("expected prompt_embeds [S, C] or [1, S, C], got {other:?}"),
             });
         }
@@ -166,7 +211,7 @@ pub fn forward_prefix<'g>(
         prompt_3d = ops.cast(prompt_3d, DType::Bf16)?;
     }
 
-    let mods = compute_mods(ops, t_zero_sin, cfg, false)?;
+    let (mods_flat, _) = compute_mods_flat(ops, t_zero_sin, cfg, false)?;
 
     // Exact zero-center RMSNorm: (x / rms) * (1 + w) = rms_norm(x) + rms_norm_weighted(x, w).
     let txt = ops.sub("txt_in");
@@ -190,7 +235,7 @@ pub fn forward_prefix<'g>(
         })
         .transpose()?;
 
-    let mut h = if prefix_runs.len() == 1
+    let h0 = if prefix_runs.len() == 1
         && matches!(prefix_runs[0], PrefixScatterRun::Text { src_start: 0, len } if len == prompt_len)
     {
         txt_proj
@@ -203,7 +248,7 @@ pub fn forward_prefix<'g>(
                 }
                 PrefixScatterRun::ReferenceImage { src_start, len } => {
                     let rp = ref_proj.ok_or_else(|| AuthorError::InvalidOp {
-                        op: "forward_prefix".into(),
+                        op: "forward_prefix_embed".into(),
                         detail: "reference scatter run requires ref_latents input".into(),
                     })?;
                     slices.push(ops.slice(rp, 1, src_start, len)?);
@@ -212,107 +257,143 @@ pub fn forward_prefix<'g>(
         }
         ops.concat(&slices, 1)?
     };
-
-    let prefix_len = ops.shape(h)?[1];
-    let mut kv_outputs = Vec::with_capacity(cfg.num_layers * 2);
-
-    for idx in 0..cfg.num_layers {
-        let (h_next, k_out, v_out) = ops.block(idx, "transformer_blocks", |blk| {
-            let (q, k, v) = block_qkv_rope(blk, h, mods, cos_prefix, sin_prefix, prefix_len, cfg)?;
-
-            let mut seg_outs = Vec::with_capacity(prefix_segments.len());
-            for &seg in prefix_segments {
-                let seg_len = seg.end.saturating_sub(seg.start);
-                if seg_len == 0 {
-                    continue;
-                }
-                let q_seg = if seg.start == 0 && seg_len == prefix_len {
-                    q
-                } else {
-                    blk.slice(q, 1, seg.start, seg_len)?
-                };
-                let (k_seg, v_seg) = if seg.end == prefix_len {
-                    (k, v)
-                } else {
-                    (blk.slice(k, 1, 0, seg.end)?, blk.slice(v, 1, 0, seg.end)?)
-                };
-                let mut attn = Attn::new(heads, heads, hd);
-                attn.causal = if seg.is_text {
-                    Causal::BottomRight
-                } else {
-                    Causal::None
-                };
-                seg_outs.push(blk.attention(q_seg, &[(k_seg, v_seg)], &attn)?);
-            }
-            let attn_p = if seg_outs.len() == 1 {
-                seg_outs[0]
-            } else {
-                blk.concat(&seg_outs, 1)?
-            };
-            let h_next = block_out_and_mlp(blk, h, attn_p, mods, prefix_len, cfg)?;
-            Ok((h_next, k, v))
-        })?;
-        h = h_next;
-        kv_outputs.push(k_out);
-        kv_outputs.push(v_out);
-    }
-    Ok(kv_outputs)
+    Ok(vec![h0, mods_flat])
 }
 
-/// Per-step target denoising pass consuming device-resident `prefix_kv` (`2 * num_layers` tensors)
-/// and projecting through base `proj_out` or Fun-Acc PDD per-step head `pdd:pdd_head.{step}`.
+/// Single-block block-causal prefix encoder emitting `(k_prefix, v_prefix)` for layer `idx`
+/// (and `h_next` when `compute_next_h == true`, skipping the unused final-layer attention + MLP
+/// when `idx + 1 == cfg.num_layers`).
+///
+/// Preserves exact Qwen-Image 2.1 block-causal prefix semantics: causal (`Causal::BottomRight`)
+/// for text segments and bidirectional (`Causal::None`) within each reference image segment over
+/// `[0..seg.end)`.
+///
+/// Returns `[h_next, k_prefix, v_prefix]` when `compute_next_h == true`, or `[k_prefix, v_prefix]`
+/// when `compute_next_h == false`.
 #[allow(clippy::too_many_arguments)]
-pub fn forward_step<'g>(
+pub fn forward_prefix_block<'g>(
+    ops: &Ops<'g>,
+    idx: usize,
+    h: Value<'g>,
+    mods_flat: Value<'g>,
+    cos_prefix: Value<'g>,
+    sin_prefix: Value<'g>,
+    prefix_segments: &[PrefixSegment],
+    compute_next_h: bool,
+    cfg: &QwenImage2Config,
+) -> AuthorResult<Vec<Value<'g>>> {
+    let (heads, hd) = (
+        cfg.num_attention_heads as usize,
+        cfg.attention_head_dim as usize,
+    );
+    let prefix_len = ops.shape(h)?[1];
+
+    ops.block(idx, "transformer_blocks", |blk| {
+        let mods = slice_block_mods(blk, mods_flat, cfg)?;
+        if !compute_next_h {
+            let (k, v) = block_kv_rope(blk, h, mods, cos_prefix, sin_prefix, prefix_len, cfg)?;
+            return Ok(vec![k, v]);
+        }
+        let (q, k, v) = block_qkv_rope(blk, h, mods, cos_prefix, sin_prefix, prefix_len, cfg)?;
+
+        let mut seg_outs = Vec::with_capacity(prefix_segments.len());
+        for &seg in prefix_segments {
+            let seg_len = seg.end.saturating_sub(seg.start);
+            if seg_len == 0 {
+                continue;
+            }
+            let q_seg = if seg.start == 0 && seg_len == prefix_len {
+                q
+            } else {
+                blk.slice(q, 1, seg.start, seg_len)?
+            };
+            let (k_seg, v_seg) = if seg.end == prefix_len {
+                (k, v)
+            } else {
+                (blk.slice(k, 1, 0, seg.end)?, blk.slice(v, 1, 0, seg.end)?)
+            };
+            let mut attn = Attn::new(heads, heads, hd);
+            attn.causal = if seg.is_text {
+                Causal::BottomRight
+            } else {
+                Causal::None
+            };
+            seg_outs.push(blk.attention(q_seg, &[(k_seg, v_seg)], &attn)?);
+        }
+        let attn_p = if seg_outs.len() == 1 {
+            seg_outs[0]
+        } else {
+            blk.concat(&seg_outs, 1)?
+        };
+        let h_next = block_out_and_mlp(blk, h, attn_p, mods, prefix_len, cfg)?;
+        Ok(vec![h_next, k, v])
+    })
+}
+
+/// Per-step target latent embedding + timestep modulation prologue.
+///
+/// Returns `[h0, mods_flat, norm_out_scale]` where `h0: [1, target_len, D]`,
+/// `mods_flat: [1, 4 * D]`, and `norm_out_scale: [1, D]` (all BF16).
+pub fn forward_step_embed<'g>(
     ops: &Ops<'g>,
     latents: Value<'g>,
     t_sin: Value<'g>,
-    cos_target: Value<'g>,
-    sin_target: Value<'g>,
-    prefix_kv: &[Value<'g>],
     cfg: &QwenImage2Config,
-    pdd_step: Option<usize>,
-    attention: &DenseAttention,
-) -> AuthorResult<Value<'g>> {
-    if prefix_kv.len() != cfg.num_layers * 2 {
-        return Err(AuthorError::InvalidShape {
-            op: "forward_step".into(),
-            detail: format!(
-                "expected {} prefix_kv tensors, got {}",
-                cfg.num_layers * 2,
-                prefix_kv.len()
-            ),
-        });
-    }
-    let (d, out_c, eps) = (
-        cfg.hidden_dim() as usize,
-        cfg.packed_out_channels() as usize,
-        cfg.eps,
-    );
+) -> AuthorResult<Vec<Value<'g>>> {
+    let d = cfg.hidden_dim() as usize;
     let x_bf16 = if ops.dtype(latents)? == DType::Bf16 {
         latents
     } else {
         ops.cast(latents, DType::Bf16)?
     };
-    let mods = compute_mods(ops, t_sin, cfg, true)?;
-    let mut h = ops.linear("img_in", x_bf16, d)?;
+    let (mods_flat, norm_out_scale) = compute_mods_flat(ops, t_sin, cfg, true)?;
+    let norm_out_scale = norm_out_scale.expect("include_norm_out = true");
+    let h0 = ops.linear("img_in", x_bf16, d)?;
+    Ok(vec![h0, mods_flat, norm_out_scale])
+}
+
+/// Single-block target denoising pass consuming layer `idx`'s `(k_prefix, v_prefix)` streamed
+/// from 3-tier [`strassen::KvCache`] via [`DenseAttention::apply_with_kv_prefix`].
+#[allow(clippy::too_many_arguments)]
+pub fn forward_step_block<'g>(
+    ops: &Ops<'g>,
+    idx: usize,
+    h: Value<'g>,
+    mods_flat: Value<'g>,
+    cos_target: Value<'g>,
+    sin_target: Value<'g>,
+    kv_prefix: Option<(Value<'g>, Value<'g>)>,
+    cfg: &QwenImage2Config,
+    attention: &DenseAttention,
+) -> AuthorResult<Value<'g>> {
     let target_len = ops.shape(h)?[1];
+    ops.block(idx, "transformer_blocks", |blk| {
+        let mods = slice_block_mods(blk, mods_flat, cfg)?;
+        let (q, k, v) = block_qkv_rope(blk, h, mods, cos_target, sin_target, target_len, cfg)?;
+        let attn = attention.apply_with_kv_prefix(blk, idx, q, kv_prefix, (k, v))?;
+        block_out_and_mlp(blk, h, attn, mods, target_len, cfg)
+    })
+}
 
-    for idx in 0..cfg.num_layers {
-        let (k_prefix, v_prefix) = (prefix_kv[2 * idx], prefix_kv[2 * idx + 1]);
-        h = ops.block(idx, "transformer_blocks", |blk| {
-            let (q, k, v) = block_qkv_rope(blk, h, mods, cos_target, sin_target, target_len, cfg)?;
-            let attn = attention.apply(blk, idx, q, &[(k_prefix, v_prefix), (k, v)])?;
-            block_out_and_mlp(blk, h, attn, mods, target_len, cfg)
-        })?;
-    }
-
-    let norm_out_scale = mods.norm_out_scale.expect("include_norm_out = true");
+/// Per-step output projection (`proj_out` or Fun-Acc PDD head `pdd:pdd_head.{step}`) fused with
+/// the exact FP32 Euler velocity update `latents_f32 + v_pred_f32 * dt_f32`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_step_out_and_euler<'g>(
+    ops: &Ops<'g>,
+    latents_f32: Value<'g>,
+    h: Value<'g>,
+    norm_out_scale: Value<'g>,
+    dt_f32: Value<'g>,
+    cfg: &QwenImage2Config,
+    pdd_step: Option<usize>,
+) -> AuthorResult<Value<'g>> {
+    let (out_c, eps) = (cfg.packed_out_channels() as usize, cfg.eps);
     let out_mod = Mod {
         shift: None,
         scale: norm_out_scale,
         rows: Rows::PerBatch,
     };
-    match pdd_step {
+    let v_pred = match pdd_step {
         Some(step) => ops.slot(PDD_SLOT)?.modulate_linear(
             &format!("pdd_head.{step}"),
             h,
@@ -320,9 +401,16 @@ pub fn forward_step<'g>(
             Norm::LAYER,
             eps,
             out_c,
-        ),
-        None => ops.modulate_linear("proj_out", h, &out_mod, Norm::LAYER, eps, out_c),
-    }
+        )?,
+        None => ops.modulate_linear("proj_out", h, &out_mod, Norm::LAYER, eps, out_c)?,
+    };
+    let v_f32 = if ops.dtype(v_pred)? == DType::F32 {
+        v_pred
+    } else {
+        ops.cast(v_pred, DType::F32)?
+    };
+    let delta = ops.scale_by(v_f32, dt_f32)?;
+    ops.add(latents_f32, delta)
 }
 
 #[cfg(test)]
@@ -339,11 +427,12 @@ impl WeightResolver for Qwen2ManifestProbe {
     }
 }
 
-/// Derive the canonical 297-tensor [`WeightManifest`] directly from recording [`forward_prefix`]
-/// and [`forward_step`] via [`derive_manifest_from_graphs`].
+/// Derive the canonical 297-tensor [`WeightManifest`] directly from recording the per-block
+/// prefix and step forward passes via [`derive_manifest_from_graphs`].
 #[cfg(test)]
 pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightManifest> {
-    let (heads, hd, in_c, ctx_c, t_c) = (
+    let (d, heads, hd, in_c, ctx_c, t_c) = (
+        cfg.hidden_dim() as usize,
         cfg.num_attention_heads as usize,
         cfg.attention_head_dim as usize,
         cfg.packed_in_channels() as usize,
@@ -351,55 +440,77 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
         cfg.timestep_embed_dim as usize,
     );
     let probe = Qwen2ManifestProbe;
-    let p_descs = [
+    let mut graphs = Vec::with_capacity(3 + cfg.num_layers * 2);
+
+    let pe_descs = [
         ("p", TensorDesc::contiguous(vec![1, 2, ctx_c], DType::Bf16)),
         ("t0", TensorDesc::contiguous(vec![1, t_c], DType::Bf16)),
-        ("cp", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
-        ("sp", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
     ];
-    let prefix_g = Ops::record_multi(&p_descs, &probe, |ops, i| {
-        forward_prefix(
+    graphs.push(Ops::record_multi(&pe_descs, &probe, |ops, i| {
+        forward_prefix_embed(
             ops,
             i[0],
             None,
             i[1],
-            i[2],
-            i[3],
             &[PrefixScatterRun::Text {
                 src_start: 0,
                 len: 2,
             }],
-            &[PrefixSegment {
-                start: 0,
-                end: 2,
-                is_text: true,
-            }],
             cfg,
         )
-    })?;
+    })?);
 
-    let mut s_names: Vec<String> = vec!["x".into(), "t".into(), "ct".into(), "st".into()];
-    let mut s_descs = vec![
-        TensorDesc::contiguous(vec![1, 2, in_c], DType::F32),
-        TensorDesc::contiguous(vec![1, t_c], DType::Bf16),
-        TensorDesc::contiguous(vec![2, hd / 2], DType::F32),
-        TensorDesc::contiguous(vec![2, hd / 2], DType::F32),
+    let pb_descs = [
+        ("h", TensorDesc::contiguous(vec![1, 2, d], DType::Bf16)),
+        ("m", TensorDesc::contiguous(vec![1, 4 * d], DType::Bf16)),
+        ("cp", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
+        ("sp", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
     ];
+    let segs = [PrefixSegment {
+        start: 0,
+        end: 2,
+        is_text: true,
+    }];
     for idx in 0..cfg.num_layers {
-        s_names.push(format!("k{idx}"));
-        s_descs.push(TensorDesc::contiguous(vec![1, 2, heads, hd], DType::Bf16));
-        s_names.push(format!("v{idx}"));
-        s_descs.push(TensorDesc::contiguous(vec![1, 2, heads, hd], DType::Bf16));
+        let compute_next_h = idx + 1 < cfg.num_layers;
+        graphs.push(Ops::record_multi(&pb_descs, &probe, |ops, i| {
+            forward_prefix_block(ops, idx, i[0], i[1], i[2], i[3], &segs, compute_next_h, cfg)
+        })?);
     }
-    let s_pairs: Vec<(&str, TensorDesc)> =
-        s_names.iter().map(String::as_str).zip(s_descs).collect();
-    let step_g = Ops::record(&s_pairs, &probe, |ops, i| {
-        forward_step(ops, i[0], i[1], i[2], i[3], &i[4..], cfg, None, &DenseAttention::default())
-    })?;
 
-    derive_manifest_from_graphs(
-        &[&prefix_g, &step_g],
-        Some(WeightSlot::DEFAULT),
-        is_quantizable_block_linear,
-    )
+    let se_descs = [
+        ("x", TensorDesc::contiguous(vec![1, 2, in_c], DType::F32)),
+        ("t", TensorDesc::contiguous(vec![1, t_c], DType::Bf16)),
+    ];
+    graphs.push(Ops::record_multi(&se_descs, &probe, |ops, i| {
+        forward_step_embed(ops, i[0], i[1], cfg)
+    })?);
+
+    let sb_descs = [
+        ("h", TensorDesc::contiguous(vec![1, 2, d], DType::Bf16)),
+        ("m", TensorDesc::contiguous(vec![1, 4 * d], DType::Bf16)),
+        ("ct", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
+        ("st", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
+        ("kp", TensorDesc::contiguous(vec![1, 2, heads, hd], DType::Bf16)),
+        ("vp", TensorDesc::contiguous(vec![1, 2, heads, hd], DType::Bf16)),
+    ];
+    let attn = DenseAttention::default();
+    for idx in 0..cfg.num_layers {
+        graphs.push(Ops::record(&sb_descs, &probe, |ops, i| {
+            forward_step_block(ops, idx, i[0], i[1], i[2], i[3], Some((i[4], i[5])), cfg, &attn)
+        })?);
+    }
+
+    let out_descs = [
+        ("x", TensorDesc::contiguous(vec![1, 2, in_c], DType::F32)),
+        ("h", TensorDesc::contiguous(vec![1, 2, d], DType::Bf16)),
+        ("nos", TensorDesc::contiguous(vec![1, d], DType::Bf16)),
+        ("dt", TensorDesc::contiguous(vec![1], DType::F32)),
+    ];
+    graphs.push(Ops::record(&out_descs, &probe, |ops, i| {
+        forward_step_out_and_euler(ops, i[0], i[1], i[2], i[3], cfg, None)
+    })?);
+
+    let refs: Vec<&_> = graphs.iter().collect();
+    derive_manifest_from_graphs(&refs, Some(WeightSlot::DEFAULT), is_quantizable_block_linear)
 }

@@ -1844,6 +1844,10 @@ pub trait RequestHost {
         DenseAttention::default()
     }
 
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        crate::adapter::InferenceProfile::Quality
+    }
+
     fn set_output_meta(&mut self, _key: &str, _value: serde_json::Value) {}
 
     fn push_warning(&mut self, _warning: serde_json::Value) {}
@@ -2720,6 +2724,32 @@ impl<'r> Request<'r> {
     #[inline]
     pub fn dense_attention(&self) -> DenseAttention {
         self.host.borrow().dense_attention()
+    }
+
+    /// Active [`crate::adapter::InferenceProfile`] (`Exact`, `Quality`, `Fast`, `Aggressive`)
+    /// configured on this request.
+    #[inline]
+    pub fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.host.borrow().inference_profile()
+    }
+
+    /// Wait for previously enqueued device compute work (such as async CUDA Graph replays) to
+    /// complete before measuring elapsed stage time, emitting step progress, or checking
+    /// step-boundary pause/yield gates (`cr-497`, `cr-612`). No-op on CPU hosts.
+    pub fn sync_compute(&mut self) -> AuthorResult<()> {
+        self.check_cancelled()?;
+        self.host.borrow_mut().sync_compute()
+    }
+
+    /// Query the encoded device byte footprint of weight `key` in `slot` (or the request's
+    /// default weight slot when `slot` is `None`), returning `None` if absent.
+    pub fn weight_bytes(&self, slot: Option<&str>, key: &str) -> Option<u64> {
+        let h = self.host.borrow();
+        let resolved_slot = slot.unwrap_or_else(|| h.default_weight_slot());
+        h.weight_resolver()
+            .resolve(resolved_slot, key)
+            .ok()
+            .map(|meta| meta.bytes)
     }
 
     /// Attach structured JSON output metadata to the active request receipt.
@@ -8395,6 +8425,10 @@ impl RequestHost for SessionRequestHost<'_> {
         self.dense_attention.clone()
     }
 
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.inference_profile
+    }
+
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value) {
         self.lane.output_meta.insert(key.to_owned(), value);
     }
@@ -8489,7 +8523,17 @@ impl RequestHost for SessionRequestHost<'_> {
             }
         };
         let eng = self.session.backend().engine();
-        let vram_budget_bytes = eng.vram_budget_bytes();
+        let cap_from_eng = Some(eng.vram_budget_bytes()).filter(|&b| b > 0);
+        let cap_from_hw = self
+            .session
+            .request_spec()
+            .hw_budget
+            .vram_cap_bytes
+            .filter(|&b| b > 0);
+        let vram_budget_bytes = match (cap_from_eng, cap_from_hw) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b).unwrap_or(0),
+        };
         let free_vram_bytes = eng.mem_info().map_or(0, |(used, total)| {
             let ceiling = if vram_budget_bytes > 0 {
                 total.min(vram_budget_bytes)
