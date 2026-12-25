@@ -5,7 +5,7 @@ use serde_json::Value;
 use strassen_media::timeline::Timeline;
 
 use super::{
-    folder::{Folder, Lock},
+    folder::{self, Folder, Lock},
     format::{VIDEO_TIMELINE, invalid},
 };
 
@@ -121,14 +121,17 @@ pub(super) fn snapshot(
     let [name] = asked.names.as_slice() else {
         return Err(bad("Choose one video for an interval edit."));
     };
-    if asked.n != 1
+    if asked.approve
+        || asked.n != 1
         || asked.pickup.is_some()
         || asked.seeds.len() > 1
         || asked.character_look.is_some()
         || asked.question.is_some()
         || !asked.returned.is_empty()
     {
-        return Err(bad("Render one video interval without a pickup or chat."));
+        return Err(bad(
+            "Render one video interval without automatic approval, a pickup or chat.",
+        ));
     }
     let held = written.get_mut(name)?;
     let value = held

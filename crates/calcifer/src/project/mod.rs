@@ -3953,7 +3953,15 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
                 orders.push(order_key(&project.id, &ask.id));
             }
         }
-        running = walk.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))).map(|(_, pending)| pending.run).collect();
+        for (key, pending) in &mut walk.pending {
+            if pending.run > 0 && wanted(&pending.asset, pending.job_of(key)) {
+                // The worker may have settled while Calcifer still owes local assembly.
+                if pending.take.as_ref().is_some_and(|take| take.video_span.is_some()) {
+                    pending.stopped = true;
+                }
+                running.push(pending.run);
+            }
+        }
     })?;
     for key in &orders {
         api.machines.stop_render_order(key)?;
@@ -6919,7 +6927,7 @@ impl Walk {
             let mut bound = binder::bind(&call)?;
             // Keep the selected plate alive through upload. The project source itself never
             // enters the list of staged media for this request.
-            let _plate = if let Some(span) = interval {
+            let plate = if let Some(span) = interval {
                 let timeline = asset.video_timeline.as_ref().ok_or_else(|| cannot(&name, "Missing saved interval.".into()))?;
                 let expected = bound.payload.get("plate").and_then(Value::as_str)
                     .ok_or_else(|| cannot(&name, "Missing source plate.".into()))?;
@@ -6929,7 +6937,6 @@ impl Walk {
                     video_timeline::clip(self.folder(), timeline, span, expected)
                 })?;
                 bound.payload.insert("plate".into(), json!(plate.digest));
-                self.clips.lock().expect("clips lock").insert(plate.digest.clone(), plate.file.clone());
                 bound.warnings.extend(plate.warnings.iter().cloned());
                 Some(plate)
             } else { None };
@@ -7113,7 +7120,7 @@ impl Walk {
                 })?;
             }
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
-            self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused).await
+            self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
         };
         let sent = tokio::select! {
             sent = sent => sent,
@@ -7223,7 +7230,7 @@ impl Walk {
     /// (with `settle`: what it settles of the walk) in one write before it is sent. The seed and the asset's `models` and `lora`, as
     /// `cozy run --input` takes them, go on top.
     #[allow(clippy::too_many_arguments)]
-    async fn submit(&self, key: &str, mut payload: Map<String, Value>, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused]) -> Result<(), Error> {
+    async fn submit(&self, key: &str, mut payload: Map<String, Value>, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
         let (on, hub) = (pending.target.on.clone(), pending.target.hub.clone());
         let name = asset.name.clone();
@@ -7263,7 +7270,11 @@ impl Walk {
         let payload = Value::Object(payload);
         let lock = self.folder().lock()?;
         let (mut inputs, mut staged, mut held, mut holder) = (vec![], vec![], vec![], None);
-        let clips = self.clips.lock().expect("clips lock").clone();
+        let mut clips = self.clips.lock().expect("clips lock").clone();
+        // Each interval owns its temporary file, even when a concurrent edit has identical bytes.
+        if let Some(plate) = plate {
+            clips.insert(plate.digest.clone(), plate.file.clone());
+        }
         for (field, path, digest) in tools::files_in(&payload, self.folder(), &lock, &clips) {
             // What stays on a machine: read there by its hash, else fetched now that a run needs it.
             let mut on_machine = false;
@@ -8196,6 +8207,12 @@ impl Walk {
         let listed = self.folder().act(|| {
             // Under the transaction a delete commits in, as `land` checks a failed run's.
             if key.map_or_else(|| Ok(self.gone(name)), |key| self.gone_since(key, name))? {
+                return Ok(false);
+            }
+            if version.fields.as_ref().is_some_and(|fields| fields.contains_key("video_span"))
+                && let Some(key) = key
+                && self.folder().walk_now()?.pending.get(key).is_none_or(|pending| pending.stopped)
+            {
                 return Ok(false);
             }
             let mut character_look = None;
