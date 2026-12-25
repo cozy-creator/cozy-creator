@@ -1355,6 +1355,10 @@ pub trait RequestHost {
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
+    /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
+    fn is_only_handle(&self, _handle_id: u64) -> bool {
+        false
+    }
     fn is_handle_cuda_resident(&self, _handle_id: u64) -> bool {
         false
     }
@@ -1418,7 +1422,7 @@ pub trait RequestHost {
     }
     /// What the expert slots were chosen for.
     #[allow(private_interfaces)]
-    fn expert_fit(&self, _step: GraphFingerprint) -> ExpertFitted {
+    fn expert_fit(&mut self, _step: GraphFingerprint) -> ExpertFitted {
         ExpertFitted { step: true, draft_head: true }
     }
     /// Chooses the expert slots anew if `steps`, each with whether it is the draft head's, and `more` bytes of state don't
@@ -7111,6 +7115,11 @@ impl RequestHost for SessionRequestHost<'_> {
             .is_ok_and(|rc| rc <= max_refs)
     }
 
+    fn is_only_handle(&self, handle_id: u64) -> bool {
+        let Some(dev_id) = self.handles.get(&handle_id) else { return false };
+        self.handles.values().filter(|other| other.id() == dev_id.id()).count() == 1
+    }
+
     fn is_handle_cuda_resident(&self, handle_id: u64) -> bool {
         let Some(dev_id) = self.handles.get(&handle_id) else {
             return false;
@@ -7164,7 +7173,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     #[allow(private_interfaces)]
-    fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted {
+    fn expert_fit(&mut self, step: GraphFingerprint) -> ExpertFitted {
         self.session.expert_fitted(step)
     }
 
