@@ -789,6 +789,11 @@ fn qwen_image_vae_mount() -> CustomSlotMountFn {
             .ok_or_else(|| {
                 ModelError::Weights(format!("missing required Qwen-Image VAE checkpoint slot `{VAE_SLOT}`"))
             })?;
+        if !ckpt.header().is_v2() {
+            return Err(ModelError::Weights(
+                tensorfs::format::V2_REQUIRED_ERROR.into(),
+            ));
+        }
         let comp_name = if ckpt.header().component(VAE_SLOT).is_some() {
             VAE_SLOT
         } else {
@@ -800,7 +805,7 @@ fn qwen_image_vae_mount() -> CustomSlotMountFn {
         let vae_cfg = ckpt
             .component(comp_name)
             .ok()
-            .and_then(|c| QwenImage21VaeConfig::from_component(c).ok())
+            .and_then(|c| QwenImage21VaeConfig::from_config(c).ok())
             .unwrap_or_else(QwenImage21VaeConfig::qwen_image_21);
         mount_qwen_image_vae_bf16(store, VAE_SLOT, Arc::clone(ckpt), comp_name).map_err(|e| {
             ModelError::Weights(format!("mount Qwen-Image VAE slot `{VAE_SLOT}`: {e}"))
@@ -819,7 +824,7 @@ pub fn package() -> TypedEntrypointPackage {
         &QWEN_IMAGE_2_SPEC,
         BoundaryWirePolicy::image_dit(),
         qwen_image_vae_mount(),
-        QwenImage2Config::from_component,
+        QwenImage2Config::from_config,
         None,
         Some((|| qwen_image_2_text_encode_request("", Vec::new(), 0, Some(QwenImage2Config::base_21().context_in_dim as usize))) as fn() -> TextEncodeRequest),
         true,

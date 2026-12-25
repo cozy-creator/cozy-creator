@@ -3008,7 +3008,26 @@ mod tests {
             assets,
             config_file: None,
         };
-        let hdr = Header::new(vec![chunk_ref], None, vec![te_comp], Metadata::new()).unwrap();
+        let tensor_groups = vec![tensorfs::format::GROUP_PINNED_SHARED; te_comp.tensors.len()];
+        let groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: chunk_ref.length,
+            },
+        )]);
+        let hdr = Header::new_v2(
+            vec![chunk_ref],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: te_comp,
+                arch: "test.tiny_te/1".into(),
+                groups,
+                tensor_groups,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
         let href = store_fs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
         let ckpt = Arc::new(store_fs.checkpoint(&href).unwrap());
 

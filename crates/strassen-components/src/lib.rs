@@ -3,8 +3,6 @@
 //!
 //! Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`:
 //! - [`budgets`]: Shared token/context budget defaults for image/multimodal text encoders.
-//! - [`manifest`]: `cozytensors/1` [`manifest::ComponentInspector`] config/shape inspection and
-//!   unified [`manifest::parse_quant_policy`] lane parsing.
 //! - [`fixture`]: Deterministic xorshift64* / SplitMix64+Box-Muller fixture generators, IEEE-754
 //!   `f16`/`bf16`/`f32` byte converters, and rectified-flow start-latent noising helpers.
 //! - Diffusion schedules, sinusoidal timestep embeddings, and masked ancestral Euler live in
@@ -20,7 +18,6 @@
 
 pub mod budgets;
 pub mod fixture;
-pub mod manifest;
 pub mod media;
 pub mod vae;
 

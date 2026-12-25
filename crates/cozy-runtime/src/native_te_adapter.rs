@@ -2589,12 +2589,19 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
+        let arch = match model_type {
+            "qwen3" => tensorfs::format::COZY_ARCH_QWEN3_LM,
+            "qwen3_vl" => tensorfs::format::COZY_ARCH_QWEN3_VL_LM,
+            "qwen3_5" => tensorfs::format::COZY_ARCH_QWEN3_5_LM,
+            "qwen4" | "qwen4exp" => tensorfs::format::COZY_ARCH_QWEN4_LM,
+            _ => "cozy.other_lm/1",
+        };
         let comp = Component {
             name: "text_encoder".into(),
             class: ClassRef::new("transformers", "4.57.0", architecture_class),
             config: cfg_map,
             tensors: vec![CozyTensor {
-                key: "model.embed_tokens.weight".into(),
+                key: "token_embd.weight".into(),
                 dtype: CozyDtype::F32,
                 shape: vec![2, 4],
                 body: Body::Data(Location {
@@ -2606,7 +2613,24 @@ mod tests {
             assets: BTreeMap::new(),
             config_file: None,
         };
-        let hdr = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();
+        let hdr = Header::new_v2(
+            vec![chunk_ref.clone()],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: comp,
+                arch: arch.into(),
+                groups: BTreeMap::from([(
+                    tensorfs::format::GROUP_PINNED_SHARED,
+                    tensorfs::format::GroupMeta {
+                        kind: tensorfs::format::GroupKind::PinnedShared,
+                        aligned_bytes: chunk_ref.length,
+                    },
+                )]),
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
         let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
         Arc::new(store.checkpoint(&href).unwrap())
     }

@@ -902,7 +902,7 @@ pub fn package() -> TypedEntrypointPackage {
         &FLUX3_KLEIN_SPEC,
         BoundaryWirePolicy::image_dit_single(),
         flux2_vae_mount(),
-        Flux3KleinConfig::from_component,
+        Flux3KleinConfig::from_config,
         Some(FLUX3_TEXT_MAX_LAYER),
         Some((|| flux3_klein_text_encode_request("", Some(Flux3KleinConfig::distilled().joint_attention_dim))) as fn() -> TextEncodeRequest),
         false,
@@ -1077,12 +1077,12 @@ mod tests {
         let rope = flux3_rope_tables(4, 4, 80, &[(2, 2)], &cfg).unwrap();
         assert_eq!(rope.cos_host_tensor(DType::F32).unwrap().shape(), &[16 + 80 + 4, 64]);
 
-        let (dist_tensors, _) =
+        let dist_manifest =
             derive_manifest_from_author_forward(&Flux3KleinConfig::distilled()).unwrap();
-        let (base_tensors, _) =
+        let base_manifest =
             derive_manifest_from_author_forward(&Flux3KleinConfig::base()).unwrap();
-        assert_eq!(dist_tensors.len(), 359);
-        assert_eq!(base_tensors.len(), 357);
+        assert_eq!(dist_manifest.weights.len(), 359);
+        assert_eq!(base_manifest.weights.len(), 357);
     }
 
     #[test]

@@ -642,12 +642,12 @@ fn mount_h3_image_vae_and_meta(
         resolve_h3_image_vae_components(primary_ck, weights.checkpoint("vae"), weights.checkpoint_by_leaf("vae_encoder"))?;
 
     let dit_comp = primary_ck.component("transformer").map_err(|e| ModelError::Weights(e.to_string()))?;
-    let mut cfg = MinimaxH3ImageConfig::from_component(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let mut cfg = MinimaxH3ImageConfig::from_config(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let pruned_layout = (cfg.dit.modulation == MinimaxH3Modulation::AdalnPruned)
         .then(|| cfg.effective_adaln_table_layout().map_err(|e| ModelError::InvalidInput(e.to_string())))
         .transpose()?;
     let dec_comp = dec_ck.component(&dec_comp_name).map_err(|e| ModelError::Weights(e.to_string()))?;
-    cfg.vae_decoder = H3ViTDecoderConfig::from_component(dec_comp, H3DecoderMode::Image2d)
+    cfg.vae_decoder = H3ViTDecoderConfig::from_config(dec_comp, H3DecoderMode::Image2d)
         .map_err(|e| ModelError::InvalidInput(format!("minimax-h3-image VAE 2D decoder config: {e}")))?;
 
     let (dit_lane, static_adaln_source, outlier_key_blocks, block_norm_weights) =
@@ -732,7 +732,7 @@ pub fn image_package() -> TypedEntrypointPackage {
             Arc::new(|engine, store, w, _slot_cfgs, resources| {
                 mount_h3_image_vae_and_meta(engine, store, w, resources)
             }),
-            MinimaxH3ImageConfig::from_component,
+            MinimaxH3ImageConfig::from_config,
             None,
             None,
             false,

@@ -6,7 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -179,201 +178,119 @@ impl VaeConfig {
         self.latent_channels * ((self.patch_size * self.patch_size) as u64)
     }
 
-    /// Infer exact [`VaeConfig`] from a `tensorfs::format::Component` (`component = "vae"`).
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let json: serde_json::Value = component
-            .config_as()
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-        Self::from_manifest(
-            Some(component.class.name.as_str()),
-            Some(&json),
-            component
-                .tensors
-                .iter()
-                .map(|t| (t.key.as_str(), t.shape.as_slice())),
-        )
-    }
-
-    /// Infer exact [`VaeConfig`] from any `(key, shape)` tensor manifest plus optional class name
-    /// and Diffusers JSON config. Automatically detects asymmetric `decoder_block_out_channels`.
-    pub fn from_manifest<'a>(
-        class_name: Option<&str>,
-        config_json: Option<&serde_json::Value>,
-        tensors: impl IntoIterator<Item = (&'a str, &'a [u64])>,
-    ) -> Result<Self> {
-        let mut has_bn = false;
-        let mut has_quant = false;
-        let mut has_post_quant = false;
-        let mut has_encoder_tensors = false;
-        let mut enc_in_c: Option<u64> = None;
-        let mut dec_out_c: Option<u64> = None;
-        let mut dec_conv_in_z: Option<u64> = None;
-        let mut enc_conv_out_2z: Option<u64> = None;
-        let mut enc_down_ch: BTreeMap<usize, u64> = BTreeMap::new();
-        let mut dec_up_ch: BTreeMap<usize, u64> = BTreeMap::new();
-        let mut enc_max_resnet: Option<usize> = None;
-        let mut dec_max_resnet: Option<usize> = None;
-
-        for (key, shape) in tensors {
-            if key == "bn.running_mean" || key == "bn.running_var" {
-                has_bn = true;
-            }
-            if key == "quant_conv.weight" {
-                has_quant = true;
-            }
-            if key == "post_quant_conv.weight" {
-                has_post_quant = true;
-            }
-            if key.starts_with("encoder.") {
-                has_encoder_tensors = true;
-            }
-            match (key, shape) {
-                ("encoder.conv_in.weight", &[_, ic, _, _]) => enc_in_c = Some(ic),
-                ("encoder.conv_out.weight", &[two_z, _, _, _]) => enc_conv_out_2z = Some(two_z),
-                ("decoder.conv_in.weight", &[_, z, _, _]) => dec_conv_in_z = Some(z),
-                ("decoder.conv_out.weight", &[oc, _, _, _]) => dec_out_c = Some(oc),
-                _ => {}
-            }
-            if let Some(rest) = key.strip_prefix("encoder.down_blocks.")
-                && let Some((stage_s, tail)) = rest.split_once(".resnets.")
-                && let Ok(stage) = stage_s.parse::<usize>()
-                && let Some((res_s, leaf)) = tail.split_once('.')
-                && let Ok(res_idx) = res_s.parse::<usize>()
-                && leaf == "conv1.weight"
-                && shape.len() == 4
-            {
-                if res_idx == 0 {
-                    enc_down_ch.insert(stage, shape[0]);
-                }
-                if stage == 0 {
-                    enc_max_resnet = Some(enc_max_resnet.map_or(res_idx, |m| m.max(res_idx)));
-                }
-            }
-            if let Some(rest) = key.strip_prefix("decoder.up_blocks.")
-                && let Some((stage_s, tail)) = rest.split_once(".resnets.")
-                && let Ok(stage) = stage_s.parse::<usize>()
-                && let Some((res_s, leaf)) = tail.split_once('.')
-                && let Ok(res_idx) = res_s.parse::<usize>()
-                && leaf == "conv1.weight"
-                && shape.len() == 4
-            {
-                if res_idx == 0 {
-                    dec_up_ch.insert(stage, shape[0]);
-                }
-                if stage == 0 {
-                    dec_max_resnet = Some(dec_max_resnet.map_or(res_idx, |m| m.max(res_idx)));
-                }
-            }
-        }
-
-        let inferred_z = dec_conv_in_z.or_else(|| enc_conv_out_2z.map(|v| v / 2));
-        let is_flux2 = class_name == Some("AutoencoderKLFlux2") || has_bn || inferred_z == Some(32);
+    /// Parse [`VaeConfig`] directly from a `cozytensors/2` `"vae"` component's typed `config`
+    /// map (zero tensor-shape or key-prefix heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        let json: serde_json::Value = component.config_as().map_err(|e| {
+            Error::Config(format!(
+                "invalid AutoencoderKL config JSON in component {:?}: {e}",
+                component.name
+            ))
+        })?;
+        let class_name = json
+            .get("_class_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(component.class.name.as_str());
+        let is_flux2 = class_name == "AutoencoderKLFlux2"
+            || json.get("has_batch_norm").and_then(serde_json::Value::as_bool) == Some(true)
+            || json.get("latent_channels").and_then(serde_json::Value::as_u64) == Some(32);
         let mut cfg = if is_flux2 { Self::flux2() } else { Self::sdxl() };
-        cfg.has_batch_norm = has_bn;
-        cfg.has_post_quant_conv = has_post_quant;
-        if has_encoder_tensors || has_quant {
-            cfg.has_quant_conv = has_quant;
+
+        if let Some(v) = json.get("in_channels").and_then(serde_json::Value::as_u64) {
+            cfg.in_channels = v;
         }
-        if let Some(ic) = enc_in_c {
-            cfg.in_channels = ic;
+        if let Some(v) = json.get("latent_channels").and_then(serde_json::Value::as_u64) {
+            cfg.latent_channels = v;
         }
-        if let Some(oc) = dec_out_c {
-            cfg.out_channels = oc;
+        if let Some(v) = json.get("out_channels").and_then(serde_json::Value::as_u64) {
+            cfg.out_channels = v;
         }
-        if let Some(z) = inferred_z {
-            cfg.latent_channels = z;
-        }
-        if let Some(max_r) = enc_max_resnet {
-            cfg.layers_per_block = max_r + 1;
-        } else if let Some(max_r) = dec_max_resnet
-            && max_r >= 1
+        if let Some(arr) = json
+            .get("block_out_channels")
+            .and_then(serde_json::Value::as_array)
         {
-            cfg.layers_per_block = max_r;
-        }
-
-        let enc_ch: Vec<u64> = enc_down_ch.into_values().collect();
-        let dec_ch: Vec<u64> = dec_up_ch.into_values().rev().collect();
-        if !enc_ch.is_empty() {
-            cfg.block_out_channels = enc_ch;
-        }
-        if !dec_ch.is_empty() {
-            if dec_ch != cfg.block_out_channels {
-                cfg.decoder_block_out_channels = Some(dec_ch);
-            } else {
-                cfg.decoder_block_out_channels = None;
-            }
-        }
-
-        if let Some(json) = config_json {
-            if enc_in_c.is_none()
-                && let Some(v) = json.get("in_channels").and_then(serde_json::Value::as_u64)
-            {
-                cfg.in_channels = v;
-            }
-            if let Some(z) = json
-                .get("latent_channels")
-                .and_then(serde_json::Value::as_u64)
-            {
-                cfg.latent_channels = z;
-            }
-            if dec_out_c.is_none()
-                && let Some(v) = json.get("out_channels").and_then(serde_json::Value::as_u64)
-            {
-                cfg.out_channels = v;
-            }
-            if let Some(arr) = json
-                .get("block_out_channels")
-                .and_then(serde_json::Value::as_array)
-            {
-                let parsed: Vec<u64> = arr.iter().filter_map(serde_json::Value::as_u64).collect();
-                if !parsed.is_empty() {
-                    cfg.block_out_channels = parsed;
-                    if cfg.decoder_block_out_channels.as_deref()
-                        == Some(cfg.block_out_channels.as_slice())
-                    {
-                        cfg.decoder_block_out_channels = None;
-                    }
+            let parsed: Vec<u64> = arr.iter().filter_map(serde_json::Value::as_u64).collect();
+            if !parsed.is_empty() {
+                cfg.block_out_channels = parsed;
+                if cfg.decoder_block_out_channels.as_deref()
+                    == Some(cfg.block_out_channels.as_slice())
+                {
+                    cfg.decoder_block_out_channels = None;
                 }
             }
-            if let Some(arr) = json
-                .get("decoder_block_out_channels")
-                .and_then(serde_json::Value::as_array)
-            {
-                let parsed: Vec<u64> = arr.iter().filter_map(serde_json::Value::as_u64).collect();
-                if !parsed.is_empty() {
-                    cfg.decoder_block_out_channels = if parsed == cfg.block_out_channels {
-                        None
-                    } else {
-                        Some(parsed)
-                    };
-                }
+        }
+        if let Some(arr) = json
+            .get("decoder_block_out_channels")
+            .and_then(serde_json::Value::as_array)
+        {
+            let parsed: Vec<u64> = arr.iter().filter_map(serde_json::Value::as_u64).collect();
+            if !parsed.is_empty() {
+                cfg.decoder_block_out_channels = if parsed == cfg.block_out_channels {
+                    None
+                } else {
+                    Some(parsed)
+                };
             }
-            if let Some(v) = json
-                .get("layers_per_block")
+        }
+        if let Some(v) = json
+            .get("layers_per_block")
+            .and_then(serde_json::Value::as_u64)
+        {
+            cfg.layers_per_block = v as usize;
+        }
+        if let Some(v) = json
+            .get("norm_num_groups")
+            .and_then(serde_json::Value::as_u64)
+        {
+            cfg.norm_num_groups = v as usize;
+        }
+        if let Some(v) = json.get("norm_eps").and_then(serde_json::Value::as_f64) {
+            cfg.norm_eps = v as f32;
+        }
+        if let Some(v) = json
+            .get("scaling_factor")
+            .and_then(serde_json::Value::as_f64)
+        {
+            cfg.scaling_factor = v;
+        }
+        if let Some(v) = json.get("shift_factor").and_then(serde_json::Value::as_f64) {
+            cfg.shift_factor = v;
+        }
+        if let Some(v) = json
+            .get("has_quant_conv")
+            .or_else(|| json.get("use_quant_conv"))
+            .and_then(serde_json::Value::as_bool)
+        {
+            cfg.has_quant_conv = v;
+        }
+        if let Some(v) = json
+            .get("has_post_quant_conv")
+            .or_else(|| json.get("use_post_quant_conv"))
+            .and_then(serde_json::Value::as_bool)
+        {
+            cfg.has_post_quant_conv = v;
+        }
+        if let Some(v) = json
+            .get("has_batch_norm")
+            .and_then(serde_json::Value::as_bool)
+        {
+            cfg.has_batch_norm = v;
+        }
+        if let Some(v) = json
+            .get("batch_norm_eps")
+            .and_then(serde_json::Value::as_f64)
+        {
+            cfg.batch_norm_eps = v as f32;
+        }
+        if let Some(v) = json.get("patch_size") {
+            if let Some(n) = v.as_u64() {
+                cfg.patch_size = n as usize;
+            } else if let Some(n) = v
+                .as_array()
+                .and_then(|a| a.first())
                 .and_then(serde_json::Value::as_u64)
             {
-                cfg.layers_per_block = v as usize;
-            }
-            if let Some(v) = json
-                .get("norm_num_groups")
-                .and_then(serde_json::Value::as_u64)
-            {
-                cfg.norm_num_groups = v as usize;
-            }
-            if let Some(v) = json
-                .get("scaling_factor")
-                .and_then(serde_json::Value::as_f64)
-            {
-                cfg.scaling_factor = v;
-            }
-            if let Some(v) = json.get("shift_factor").and_then(serde_json::Value::as_f64) {
-                cfg.shift_factor = v;
-            }
-            if let Some(v) = json
-                .get("batch_norm_eps")
-                .and_then(serde_json::Value::as_f64)
-            {
-                cfg.batch_norm_eps = v as f32;
+                cfg.patch_size = n as usize;
             }
         }
 
@@ -384,9 +301,10 @@ impl VaeConfig {
             || cfg.latent_channels == 0
             || cfg.in_channels == 0
             || cfg.out_channels == 0
+            || cfg.patch_size == 0
         {
             return Err(Error::Config(
-                "invalid AutoencoderKL dimensions in VAE manifest".into(),
+                "invalid AutoencoderKL dimensions in VAE component config".into(),
             ));
         }
         Ok(cfg)
@@ -483,10 +401,11 @@ impl AutoencoderKlConfig {
         }
     }
 
-    /// Infer [`AutoencoderKlConfig`] directly from a `cozytensors/1` `"vae"` [`Component`].
-    pub fn from_component(component: &Component) -> AuthorResult<Self> {
-        let vae_cfg = VaeConfig::from_component(component).map_err(|e| AuthorError::InvalidOp {
-            op: "AutoencoderKlConfig::from_component".into(),
+    /// Parse [`AutoencoderKlConfig`] directly from a `cozytensors/2` `"vae"` [`Component`]'s
+    /// typed config map (zero tensor-shape heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> AuthorResult<Self> {
+        let vae_cfg = VaeConfig::from_config(component).map_err(|e| AuthorError::InvalidOp {
+            op: "AutoencoderKlConfig::from_config".into(),
             detail: e.to_string(),
         })?;
         Self::try_from(&vae_cfg)
@@ -620,6 +539,12 @@ pub fn mount_autoencoder_kl_slot(
     checkpoint: Arc<Checkpoint>,
     component: &str,
 ) -> AuthorResult<AutoencoderKlConfig> {
+    if !checkpoint.header().is_v2() {
+        return Err(AuthorError::InvalidOp {
+            op: "mount_autoencoder_kl_slot".into(),
+            detail: tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        });
+    }
     let comp = checkpoint
         .component(component)
         .ok()
@@ -627,9 +552,8 @@ pub fn mount_autoencoder_kl_slot(
         .or_else(|| checkpoint.header().component("model"))
         .or_else(|| {
             checkpoint.components().iter().find(|c| {
-                c.tensors
-                    .iter()
-                    .any(|t| t.key == "decoder.conv_out.weight")
+                checkpoint.header().component_arch(&c.name)
+                    == Some(tensorfs::format::COZY_ARCH_AUTOENCODER_KL)
             })
         })
         .ok_or_else(|| AuthorError::InvalidOp {
@@ -637,7 +561,7 @@ pub fn mount_autoencoder_kl_slot(
             detail: format!("checkpoint missing '{component}' VAE component"),
         })?;
     let comp_name = comp.name.clone();
-    let cfg = AutoencoderKlConfig::from_component(comp)?;
+    let cfg = AutoencoderKlConfig::from_config(comp)?;
     store.mount(CheckpointMount::new(slot, Arc::clone(&checkpoint), &comp_name))?;
 
     // CUDA `group_norm` supports BF16/FP16 only: non-BN VAE weights stored in F32 are converted once
@@ -1426,7 +1350,8 @@ mod tests {
         use strassen::author::WeightResolver;
         use strassen::exec::WeightByteSource;
         use tensorfs::format::{
-            CHUNKS_DIR, ClassRef, Config, HEADER_PATH, Header, Metadata, ObjectRef,
+            CHUNKS_DIR, COZY_ARCH_AUTOENCODER_KL, ClassRef, ComponentV2, Config,
+            GROUP_PINNED_SHARED, GroupKind, GroupMeta, HEADER_PATH, Header, Metadata, ObjectRef,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -1469,6 +1394,8 @@ mod tests {
         let loc_mean = push_aligned(&bn_mean);
         let loc_var = push_aligned(&bn_var);
 
+        let chunk_len = chunk.len().div_ceil(align) * align;
+        chunk.resize(chunk_len, 0);
         let chunk_ref = ObjectRef::of(&chunk);
         std::fs::write(dir.path().join(CHUNKS_DIR).join(&chunk_ref.sha256), &chunk).unwrap();
 
@@ -1520,7 +1447,26 @@ mod tests {
             assets: BTreeMap::new(),
             config_file: None,
         };
-        let header = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();
+        let tensor_groups = vec![GROUP_PINNED_SHARED; comp.tensors.len()];
+        let groups = BTreeMap::from([(
+            GROUP_PINNED_SHARED,
+            GroupMeta {
+                kind: GroupKind::PinnedShared,
+                aligned_bytes: chunk_ref.length,
+            },
+        )]);
+        let header = Header::new_v2(
+            vec![chunk_ref],
+            None,
+            vec![ComponentV2 {
+                component: comp,
+                arch: COZY_ARCH_AUTOENCODER_KL.into(),
+                groups,
+                tensor_groups,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
         std::fs::write(dir.path().join(HEADER_PATH), header.to_cbor().unwrap()).unwrap();
 
         let ck = Arc::new(Checkpoint::folder(dir.path(), None).unwrap());
@@ -1557,45 +1503,42 @@ mod tests {
     }
 
     #[test]
-    fn alphavae_config_infers_four_channels_from_component_and_binds_on_sm120() {
+    fn alphavae_config_parses_four_channels_from_v2_config_and_binds_on_sm120() {
         use std::collections::BTreeMap;
-        use tensorfs::format::{ClassRef, Config};
+        use tensorfs::format::ClassRef;
 
-        let mk = |key: &str, shape: Vec<u64>| CozyTensor {
-            key: key.into(),
-            dtype: CozyDtype::BF16,
-            shape,
-            body: Body::Data(Location { chunk: 0, offset: 0, length: 0 }),
+        let comp = Component {
+            name: "vae".into(),
+            class: ClassRef::new("diffusers", "0.35.0", "AutoencoderKLFlux2"),
+            config: serde_json::json!({
+                "in_channels": 4,
+                "out_channels": 4,
+                "latent_channels": 32,
+                "block_out_channels": [128, 256, 512, 512],
+                "layers_per_block": 2,
+                "has_batch_norm": true,
+                "has_quant_conv": true,
+                "has_post_quant_conv": true,
+                "patch_size": 2
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            tensors: Vec::new(),
+            assets: BTreeMap::new(),
+            config_file: None,
         };
-        let tensors = vec![
-            mk("encoder.conv_in.weight", vec![128, 4, 3, 3]),
-            mk("encoder.down_blocks.0.resnets.0.conv1.weight", vec![128, 128, 3, 3]),
-            mk("encoder.down_blocks.1.resnets.0.conv1.weight", vec![256, 128, 3, 3]),
-            mk("encoder.down_blocks.2.resnets.0.conv1.weight", vec![512, 256, 3, 3]),
-            mk("encoder.down_blocks.3.resnets.0.conv1.weight", vec![512, 512, 3, 3]),
-            mk("decoder.conv_in.weight", vec![512, 32, 3, 3]),
-            mk("decoder.conv_out.weight", vec![4, 128, 3, 3]),
-            mk("quant_conv.weight", vec![64, 64, 1, 1]),
-            mk("post_quant_conv.weight", vec![32, 32, 1, 1]),
-            mk("bn.running_mean", vec![128]),
-            mk("bn.running_var", vec![128]),
-        ];
-        let mut stale_cfg = Config::new();
-        stale_cfg.insert("in_channels".into(), serde_json::json!(3));
-        stale_cfg.insert("out_channels".into(), serde_json::json!(3));
-        for cfg_map in [Config::new(), stale_cfg] {
-            let comp = Component {
-                name: "vae".into(),
-                class: ClassRef::new("diffusers", "0.35.0", "AutoencoderKLFlux2"),
-                config: cfg_map,
-                tensors: tensors.clone(),
-                assets: BTreeMap::new(),
-                config_file: None,
-            };
-            let inferred = AutoencoderKlConfig::from_component(&comp).unwrap();
-            assert_eq!((inferred.in_channels, inferred.out_channels, inferred.latent_channels, inferred.patch_size), (4, 4, 32, 2));
-            assert!(inferred.has_batch_norm);
-        }
+        let inferred = AutoencoderKlConfig::from_config(&comp).unwrap();
+        assert_eq!(
+            (
+                inferred.in_channels,
+                inferred.out_channels,
+                inferred.latent_channels,
+                inferred.patch_size
+            ),
+            (4, 4, 32, 2)
+        );
+        assert!(inferred.has_batch_norm);
 
         // 4-channel Flux2 encode + decode graphs record & bind cleanly on sm_120.
         let cfg = AutoencoderKlConfig {

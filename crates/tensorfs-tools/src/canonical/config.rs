@@ -829,6 +829,23 @@ pub(super) fn synth_relayvsr_wan_config(comp: &Component, effective_cfg: &Config
     cfg.insert("patch_size".into(), json!(patch_size));
     cfg.insert("lq_proj_hidden_dim1".into(), json!(lq_proj_hidden_dim1));
     cfg.insert("lq_proj_hidden_dim2".into(), json!(lq_proj_hidden_dim2));
+    cfg.entry("eps".into()).or_insert_with(|| json!(1e-6_f32));
+    cfg.entry("rope_spans".into()).or_insert_with(|| {
+        if head_dim == 128 {
+            json!([44, 42, 42])
+        } else {
+            let s = (head_dim / 6) * 2;
+            json!([head_dim - 2 * s, s, s])
+        }
+    });
+    cfg.entry("window_size".into())
+        .or_insert_with(|| json!([22, 40]));
+    cfg.entry("ring_keyframes".into())
+        .or_insert_with(|| json!(4));
+    cfg.entry("temporal_rope_training_frames".into())
+        .or_insert_with(|| json!(8));
+    cfg.entry("fixed_timestep".into())
+        .or_insert_with(|| json!(1000.0_f64));
     Ok(cfg)
 }
 
@@ -870,8 +887,19 @@ pub(super) fn synth_relayvsr_flash_config(comp: &Component, effective_cfg: &Conf
     let shuffle_factor = ((res_out / 3) as f64).sqrt().round() as u64;
     let upscale_factor = (shuffle_factor / 4).max(1);
 
+    let variant = match (depth, dim, heads, kv_heads) {
+        (7, 512, 8, 2) => "HalfS",
+        (10, 512, 8, 2) => "S",
+        (11, 640, 10, 2) => "M",
+        (12, 768, 12, 3) => "B",
+        (14, 1024, 16, 4) => "L",
+        (14, 1536, 24, 3) => "Xl",
+        _ => "Custom",
+    };
+
     let mut cfg = effective_cfg.clone();
     cfg.insert("architecture".into(), json!("RelayVSR"));
+    cfg.insert("variant".into(), json!(variant));
     cfg.insert("depth".into(), json!(depth));
     cfg.insert("dim".into(), json!(dim));
     cfg.insert("heads".into(), json!(heads));
@@ -882,6 +910,24 @@ pub(super) fn synth_relayvsr_flash_config(comp: &Component, effective_cfg: &Conf
     cfg.insert("encoder_channels".into(), json!([enc0, enc1, enc2]));
     cfg.insert("spatial_head_dim".into(), json!(spatial_head_dim));
     cfg.insert("upscale_factor".into(), json!(upscale_factor));
+    cfg.entry("rope_theta".into())
+        .or_insert_with(|| json!(10_000.0_f64));
+    cfg.entry("norm_eps".into())
+        .or_insert_with(|| json!(1e-5_f32));
+    cfg.entry("rope_spans".into()).or_insert_with(|| {
+        if head_dim == 64 {
+            json!([16, 24, 24])
+        } else {
+            let s = (head_dim / 6) * 2;
+            json!([head_dim - 2 * s, s, s])
+        }
+    });
+    cfg.entry("cond_window".into())
+        .or_insert_with(|| json!([48, 48]));
+    cfg.entry("video_window".into())
+        .or_insert_with(|| json!([24, 24]));
+    cfg.entry("history_frames".into())
+        .or_insert_with(|| json!(1));
     Ok(cfg)
 }
 
@@ -935,13 +981,20 @@ pub(super) fn synth_seedvr2_dit_config(comp: &Component, effective_cfg: &Config)
     cfg.insert("heads".into(), json!(heads));
     cfg.insert("head_dim".into(), json!(head_dim));
     cfg.insert("expand_ratio".into(), json!(mlp_h / vid_dim.max(1)));
-    cfg.insert("norm_eps".into(), json!(1e-5_f32));
-    cfg.insert("patch_size".into(), json!([1, 2, 2]));
+    cfg.insert(
+        "norm_eps".into(),
+        json!(cfg_f64(effective_cfg, &["norm_eps"]).unwrap_or(1e-5)),
+    );
+    cfg.entry("patch_size".into())
+        .or_insert_with(|| json!([1, 2, 2]));
     cfg.insert("num_layers".into(), json!(num_layers));
-    cfg.insert("window".into(), json!([4, 3, 3]));
-    cfg.insert("text_tokens".into(), json!(58));
+    cfg.entry("window".into())
+        .or_insert_with(|| json!([4, 3, 3]));
+    cfg.entry("text_tokens".into())
+        .or_insert_with(|| json!(58));
     cfg.insert("rope_freq_count".into(), json!(rope_freq_count));
-    cfg.insert("rope_max_freq".into(), json!(256.0_f32));
+    cfg.entry("rope_max_freq".into())
+        .or_insert_with(|| json!(256.0_f32));
     Ok(cfg)
 }
 
@@ -975,14 +1028,22 @@ pub(super) fn synth_seedvr2_vae_config(comp: &Component, effective_cfg: &Config)
     cfg.insert("latent_channels".into(), json!(latent_channels));
     cfg.insert("block_out_channels".into(), json!(block_out_channels));
     cfg.insert("layers_per_block".into(), json!(layers_per_block));
-    cfg.insert("norm_num_groups".into(), json!(32));
-    cfg.insert("norm_eps".into(), json!(1e-6_f32));
-    cfg.insert("temporal_scale_num".into(), json!(2));
-    cfg.insert("spatial_downsample_factor".into(), json!(8));
-    cfg.insert("temporal_downsample_factor".into(), json!(4));
-    cfg.insert("slicing_sample_min_size".into(), json!(4));
-    cfg.insert("slicing_latent_min_size".into(), json!(1));
-    cfg.insert("scaling_factor".into(), json!(0.9152));
+    cfg.entry("norm_num_groups".into())
+        .or_insert_with(|| json!(32));
+    cfg.entry("norm_eps".into())
+        .or_insert_with(|| json!(1e-6_f32));
+    cfg.entry("temporal_scale_num".into())
+        .or_insert_with(|| json!(2));
+    cfg.entry("spatial_downsample_factor".into())
+        .or_insert_with(|| json!(8));
+    cfg.entry("temporal_downsample_factor".into())
+        .or_insert_with(|| json!(4));
+    cfg.entry("slicing_sample_min_size".into())
+        .or_insert_with(|| json!(4));
+    cfg.entry("slicing_latent_min_size".into())
+        .or_insert_with(|| json!(1));
+    cfg.entry("scaling_factor".into())
+        .or_insert_with(|| json!(0.9152));
     Ok(cfg)
 }
 

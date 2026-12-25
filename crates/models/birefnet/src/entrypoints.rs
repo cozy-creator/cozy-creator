@@ -23,10 +23,7 @@ use strassen_model::{
     TypedEntrypointPackage, TypedPrepareCtx, WeightSlots, resolve_prepared_or,
 };
 
-use crate::config::{
-    BiRefNetConfig, COMPONENT_NAME, infer_birefnet_config_from_component,
-    looks_like_birefnet_component,
-};
+use crate::config::BiRefNetConfig;
 use crate::model::{birefnet_alpha_forward, mount_birefnet_checkpoint, preprocess_rgb_imagenet};
 
 fn media_author_err(err: strassen_media::MediaError) -> AuthorError {
@@ -278,19 +275,26 @@ fn birefnet_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
             let ckpt = slots.primary_model_checkpoint().ok_or_else(|| {
                 ModelError::Weights("birefnet requires a bound `model` checkpoint".into())
             })?;
+            if !ckpt.header().is_v2() {
+                return Err(ModelError::Weights(
+                    tensorfs::format::V2_REQUIRED_ERROR.into(),
+                ));
+            }
             let comp = ckpt
                 .header()
                 .components()
                 .iter()
-                .find(|c| looks_like_birefnet_component(c))
-                .or_else(|| ckpt.header().component(COMPONENT_NAME))
+                .find(|c| {
+                    ckpt.header().component_arch(&c.name)
+                        == Some(tensorfs::format::COZY_ARCH_BIREFNET)
+                })
                 .ok_or_else(|| {
                     ModelError::Weights(
-                        "birefnet checkpoint does not contain a BiRefNet model component".into(),
+                        "birefnet checkpoint does not contain a cozy.birefnet component".into(),
                     )
                 })?;
-            let (cfg, key_prefix) = infer_birefnet_config_from_component(comp)?;
-            mount_birefnet_checkpoint(store, MODEL_SLOT, Arc::clone(ckpt), &comp.name, &key_prefix, &cfg)?;
+            let cfg = BiRefNetConfig::from_config(comp)?;
+            mount_birefnet_checkpoint(store, MODEL_SLOT, Arc::clone(ckpt), &comp.name, "", &cfg)?;
             let cfg_json = serde_json::to_value(&cfg)
                 .map_err(|e| ModelError::Weights(format!("serialize BiRefNetConfig: {e}")))?;
             slot_configs.insert(MODEL_SLOT.to_owned(), cfg_json);
