@@ -1,6 +1,7 @@
 # What must hold of a dropped file, by real mouse and keyboard, in a plain and an encrypted project. KIND=plain|sealed.
 from lib import *
-import re, signal
+import mmap, re, signal
+from pathlib import Path
 h = Home(); kind = os.environ["KIND"]; proj = W/"projects"/("plainp" if kind == "plain" else "sealed"); d = W/"media"; names = "window.__i().names()"; profile = W/f"profile-{kind}"
 FAILS = []
 def check(what, ok, *more):
@@ -235,10 +236,42 @@ with sync_playwright() as pw:
         full(); g.drop(found("old"), fresh("drop1k.png", "i2")); g.wait(2500); g.shot(f"{kind}-6-take-failed"); check("a take that can't be saved goes", asset("old")["versions"] == 1 and "ran out of disk space" in text())
     def reloaded():
         hold(); before = ns(); g.drop(g.spot(), fresh("drop4k.jpg", "j")); g.wait(800); g.p.keyboard.press("Enter"); g.wait(300); at = g.at("draft_1"); g.p.mouse.click(at["x"], at["y"]); g.p.keyboard.press("Delete"); g.wait(1500); g.p.reload(); g.ready(); g.wait(2500); check("a reload meanwhile leaves no card without its file, and keeps what was done since", sorted(ns()) == sorted(x for x in before if x != "draft_1"), set(ns()) ^ set(before)); g.shot(f"{kind}-7-reloaded")
+    def traces(marks):
+        """The files on this computer's disk that hold any of these bytes in the clear, the person's own aside."""
+        roots = [W, Path.home(), Path("/tmp"), Path("/dev/shm"), Path("/var/tmp")]; seen = set(); found = set()
+        for root in roots:
+            for at, dirs, files in os.walk(root, onerror=lambda e: None):
+                dirs[:] = [x for x in dirs if not os.path.ismount(os.path.join(at, x)) and os.path.join(at, x) not in (str(d), str(W/"venv"))]
+                for f in files:
+                    path = os.path.join(at, f)
+                    if path in seen or os.path.islink(path) or (at == str(W) and re.search(r"-(long|big\w*)\.mp4$", f)): continue
+                    seen.add(path)
+                    try:
+                        with open(path, "rb") as h_:
+                            if os.fstat(h_.fileno()).st_size < 64: continue
+                            with mmap.mmap(h_.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                                if any(m.find(x) >= 0 for x in marks): found.add(path)
+                    except (OSError, ValueError): pass
+        return found, len(seen)
+    def missed():
+        """How many files the page says the project never got."""
+        said = []; soon(lambda: said.extend(re.findall(r"(A|\d+) files? w\S+ saved before this project was locked", text())) or said, 20000); return {"A": 1}.get(said[0], int(said[0]) if said[0] != "A" else 1) if said else 0
     def restarted():
-        g.drop(g.spot(), fresh("long.mp4", "k")); named(); subprocess.run(["pkill", "-9", "-f", str(W/"cozy")]); g.wait(1500); print("opened", h.cozy("open", "--port", "18818", "--json", cwd=proj if kind == "plain" else W/"projects"/"small").stdout[-200:])
-        if kind == "sealed": g.wait(3000); g.shot(f"{kind}-8-locked-by-the-restart"); say("page says", text()[:300].replace("\n", " | ")); o = h.cozy("vault", "unlock", "--passphrase-file", W/"sealed.pass", cwd=proj); print("unlock", o.returncode, (o.stdout + o.stderr)[-200:])
+        """Calcifer killed while a video is going, and a picture dropped on a card waits."""
+        source = (d/"long.mp4").read_bytes(); marks = [source[at:at + 48] for at in (200_000, 4_000_000, 20_000_000, 100_000_000)]; old, _ = traces(marks) if kind == "sealed" else (set(), 0)
+        if kind == "sealed": print("before, in the clear", sorted(old)[:9]); make(cup={"kind": "image", "takes": [{"file": str(d/"set_2.png")}]}); g.wait(2500)
+        takes = lambda: [(asset("cup") or {}).get(x) for x in ("last_number", "sha256", "fields")]
+        was = takes() if kind == "sealed" else None
+        g.drop(g.spot(), fresh("long.mp4", "k")); named()
+        if kind == "sealed": hold(); g.drop(found("cup"), fresh("drop1k.png", "late")); g.wait(700)
+        subprocess.run(["pkill", "-9", "-f", str(W/"cozy")]); g.wait(1500); print("opened", h.cozy("open", "--port", "18818", "--json", cwd=proj if kind == "plain" else W/"projects"/"small").stdout[-200:])
+        if kind == "sealed":
+            g.wait(3000); g.shot(f"{kind}-8-locked-by-the-restart"); say("page says", text()[:300].replace("\n", " | ")); now, n = traces(marks); check("locked by the restart, nothing of the file is on the disk in the clear", not now - old, n, sorted(now - old)[:9]); let_go()
+            o = h.cozy("vault", "unlock", "--passphrase-file", W/"sealed.pass", cwd=proj); print("unlock", o.returncode, (o.stdout + o.stderr)[-200:]); told = missed(); g.shot(f"{kind}-8-unlocked-says"); g.ready(); left = [(p.name, p.stat().st_size) for v in [json.loads(h.cozy("vault", "status", "--json", cwd=proj).stdout or "{}").get("view")] if v for p in Path(v).rglob("partial-*")]; print("kept of a cut upload, encrypted", left)
         soon(lambda: any("k-long" in x["name"] and x.get("sha256") for x in server().get("assets", [])), 300000 if kind == "plain" else 15000); g.wait(3000); g.shot(f"{kind}-8-restarted"); say("page says", text()[:300].replace("\n", " | ")); lands = [x for x in ns() if "long" in x]; a = server().get("assets", []); there = [x["name"] for x in a if "k-long" in x["name"]]; print("the file is there", there); check("Calcifer killed and started again meanwhile: the file gets there; a project that locked has it whole or not at all", (there or kind == "sealed") and [x for x in lands if "k-long" in x] == there, lands, there)
+        if kind == "sealed":
+            check("unlocked, the page says how many files are to be added again", told == 2 - len(there), told, there); check("a card that was to get one is as it was", takes() == was and "page:" not in json.dumps(card("cup")), was, takes()); dbl("cup"); g.wait(1500); g.shot(f"{kind}-8-card-unlocked"); check("and shows its own picture, done", g.js("() => { const i = [...document.querySelectorAll('.focus-viewport .buffered-image img')]; return i.length > 0 && i.every((x) => x.complete && x.naturalWidth > 0) && !document.querySelector('.focus-viewport [class*=spin]') }"), text(".focus-viewport")[:200], g.js("() => [...document.querySelectorAll('.focus-viewport .buffered-image *')].map((x) => x.outerHTML.slice(0, 160))")); esc()
+            g.drop(g.spot(), fresh("long.mp4", "k")); named(); check("dropped again, it's saved", soon(lambda: any("k-long" in x["name"] and x.get("sha256") for x in server().get("assets", [])), 120000)); g.wait(2000)
     def pasted():
         g.ctx.grant_permissions(["clipboard-read", "clipboard-write"]); before = ns(); urls = set(g.js("() => [...window.__urls]")); g.js("async (b) => { const bytes = Uint8Array.from(atob(b), (c) => c.charCodeAt(0)); await navigator.clipboard.write([new ClipboardItem({ 'image/png': new Blob([bytes], { type: 'image/png' }) })]) }", base64.b64encode((d/"drop1k.png").read_bytes()).decode()); g.p.mouse.click(*g.spot().values()); g.p.keyboard.press("Control+v"); seen = []
         for _ in range(50): seen.append(json.dumps([(c["rendered"] or {}).get("media") for c in map(card, set(ns()) - set(before)) if c])); g.wait(80)
@@ -264,7 +297,7 @@ with sync_playwright() as pw:
         if kind == "plain": let_go(); return
         make(lamp="a lamp"); g.drop(found("lamp"), fresh("drop1k.png", "lock")); g.wait(900); render("lamp"); types("lamp", " by the window"); check("words typed after a render that waits for its file wait with it", said("lamp") == "a lamp", said("lamp"))
         o = h.cozy("lock", cwd=proj); say("lock", o.returncode, (o.stdout + o.stderr)[-300:]); g.wait(3000); g.shot(f"{kind}-10-locked"); left = g.js("() => [...window.__urls]"); check("locked, every address is given back", not left, left[:3]); n = len(g.bad); gone = g.js("async (urls) => Promise.all(urls.map((u) => new Promise((done) => { const i = new Image(); i.onload = () => done('drawn'); i.onerror = () => done('gone'); i.src = u })))", urls); g.wait(300); del g.bad[n:]; check("and draws nothing any more", all(x == "gone" for x in gone), gone); check("the page names none of it", "drop4k" not in text() and "hero" not in text(), text()[:300]); let_go()
-        o = h.cozy("vault", "unlock", "--passphrase-file", W/"sealed.pass", cwd=proj); print("unlock", o.returncode); g.ready(); g.wait(3000); check("unlocked, the card has the words typed before the lock, and names no file that never came", said("lamp").strip() == "a lamp by the window", said("lamp")); check("which has no card", not any("drop4k" in x and "-m-" in x or "-lock-" in x for x in ns()), ns()); g.shot(f"{kind}-10-unlocked")
+        o = h.cozy("vault", "unlock", "--passphrase-file", W/"sealed.pass", cwd=proj); print("unlock", o.returncode); told = missed(); g.shot(f"{kind}-10-says"); check("unlocked, the page says that two files are to be added again", told == 2, told); g.ready(); g.wait(3000); check("unlocked, the card has the words typed before the lock, and names no file that never came", said("lamp").strip() == "a lamp by the window", said("lamp")); check("which has no card", not any("drop4k" in x and "-m-" in x or "-lock-" in x for x in ns()), ns()); g.shot(f"{kind}-10-unlocked")
     start()
     for f in (*((opened_after, how_long) if os.environ.get("ONLY") else ()), on_canvas, renamed_later, escaped, renamed_going, renamed_meanwhile, onto_card, onto_open, cropped, onto_open_prompt, while_going, words_first, render_refused, other_name, canceled, in_text, renamed_after, two_of_a_name, asked_chat, asks_first, unnamed, reloaded_mention, left_draft, undone, refused, reloaded, pasted, remembered, on_timeline, restarted, onto_prompt, locked, first_file):
         if not os.environ.get("ONLY") or f.__name__ in os.environ["ONLY"].split("+"): part(f)
