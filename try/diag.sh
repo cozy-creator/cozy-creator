@@ -1,5 +1,7 @@
 curl -fsSL -o /tmp/real "$1"; sudo useradd -m -s /bin/bash pairs; sudo mkdir -p /srv/b; sudo install -m755 /tmp/real /srv/b/cozy
-echo "== own user"; ( cd ~; time timeout 40 /srv/b/cozy new ~/first --unencrypted --no-open < /dev/null ); echo "rc $?"
-echo "== su"; sudo su - pairs -c 'cd ~; time timeout 40 /srv/b/cozy new ~/first --unencrypted --no-open < /dev/null'; echo "rc $?"
+echo "== own user"; ( cd ~; time timeout 20 /srv/b/cozy new ~/first --unencrypted --no-open < /dev/null ); echo "rc $?"
+echo "== su, no session"; sudo su - pairs -c "unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; cd ~; time timeout 20 /srv/b/cozy new ~/zero --unencrypted --no-open < /dev/null"; echo "rc $?"; sudo pkill -u pairs; sleep 2; sudo rm -rf /home/pairs/.cozy; echo "== su"; sudo su - pairs -c 'cd ~; time timeout 20 /srv/b/cozy new ~/first --unencrypted --no-open < /dev/null'; echo "rc $?"
 sudo sh -c 'for u in /home/runner /home/pairs; do f=$u/.cozy/run/calcifer.lock.holder; ls -la $u/.cozy/run; a=$(jq -r .address $f); t=$(jq -r .token $f); echo "$u $a"; ss -ltnp | grep "${a##*:}"; curl -sS -m 8 -o /dev/null -w "status %{http_code} %{time_total}\n" -H "Authorization: Bearer $t" http://$a/v1/status; done'
 env | grep -i proxy; ps -eo user,pid,args | grep -i '[c]ozy\|[c]alcifer\|[e]ngine' | cut -c1-150; sudo su - pairs -c 'env' | cut -c1-120
+sudo su - pairs -c 'systemctl --user is-system-running; systemctl --user status cozy-calcifer --no-pager | head -12; grep -v -i token ~/.cozy/services/cozy-calcifer.service | cut -c1-200; systemctl --user show-environment | grep -i "home\|xdg" ; ls -la ~/.cozy ~/.cozy/calcifer; RUST_LOG=debug timeout 6 /srv/b/cozy machine ls 2>&1 | grep -vi bearer | tail -20'
+sudo cat /home/pairs/.cozy/run/calcifer.lock.holder | jq -c 'keys'

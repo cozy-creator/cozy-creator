@@ -2,7 +2,7 @@
 # on-card.sh <command> …: small.sh's side on the rental, as root. /srv/small has the builds and scripts; `pairs` runs #5867, cr-607 and line 16, `refs` runs #5875.
 set -euo pipefail
 S=/srv/small; say() { echo "$(date -u +%T) $*"; }
-as() { local u=$1 b=$2; shift 2; su - "$u" -c "export PATH=$S/$b/bin:\$PATH NO_COLOR=1; cd ~; $*" < /dev/null; }
+as() { local u=$1 b=$2; shift 2; su - "$u" -c "unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; export PATH=$S/$b/bin:\$PATH NO_COLOR=1; cd ~; $*" < /dev/null; }
 stop() { local u; for u in "${@:-pairs refs}"; do for u in $u; do pkill -u "$u" || true; for _ in $(seq 50); do pgrep -r S,R,D,T -u "$u" > /dev/null || break; sleep .2; done; pkill -9 -u "$u" || true; done; done; sleep 1; }
 is() { say "$2: $("$S/$2/bin/cozy" --version), $(as "$1" "$2" "python3 -I $S/running.py $S/$2/bin/cozy" 2>&1 || true)"; }
 card() { nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1; }
