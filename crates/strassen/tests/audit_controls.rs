@@ -1765,6 +1765,7 @@ const TINY_ENCODE_LM: Lm = Lm {
     forward: tiny_encode_lm_forward,
     media: None,
     draft: None,
+    chat_dialect: None,
 };
 
 #[test]

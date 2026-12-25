@@ -1449,13 +1449,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = PackagesStore::new(dir.path().join("packages"));
 
-        let err = store.uninstall("_", "flux-2").unwrap_err();
+        let err = store.uninstall("_", "flux.3-klein").unwrap_err();
         assert_eq!(err.kind, Kind::Conflict);
         assert_eq!(err.code, "builtin_package_cannot_uninstall");
 
         let err = store
             .install(InstallInput {
-                package: "_/flux-2".into(),
+                package: "_/flux.3-klein".into(),
                 version: "1.0.0".into(),
                 summary: "Spoof".into(),
                 wasm_bytes: sample_wasm(),

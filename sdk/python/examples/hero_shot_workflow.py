@@ -6,7 +6,7 @@ Demonstrates:
 3. Parallel candidate fan-out with `join_all` + typed `client.models.flux_3_klein.image(...)`
 4. Structured-JSON VLM judging (`ask_json`)
 5. Automatic RAII cleanup via `ScopedArtifact` (`with`) — host owns final cleanup
-6. Optional face refinement (`face-identity/refine_faces`) + 4K upscale (`upscale-models/upscale_image`)
+6. Final 4K upscale (`upscale-models/upscale_image`)
 """
 
 from __future__ import annotations
@@ -31,13 +31,12 @@ JUDGE_SCHEMA: cozy.JsonObject = {
 def generate_hero_shot(
     concept: str,
     *,
-    reference_face: Path | None = None,
     output_path: Path = Path("hero_shot.png"),
     candidates: int = 3,
     project: str | None = None,
     client: cozy.CozyClient | None = None,
 ) -> Path:
-    """Run the full rewrite -> parallel generate -> judge -> refine -> upscale pipeline."""
+    """Run the full rewrite -> parallel generate -> judge -> upscale pipeline."""
     ctx = client if client is not None else cozy.CozyClient(project=project)
     candidate_count = max(1, min(8, candidates))
 
@@ -45,7 +44,6 @@ def generate_hero_shot(
         [
             cozy.models.FLUX_3_KLEIN_IMAGE,
             cozy.models.QWEN4_ASK,
-            cozy.models.FACE_IDENTITY_REFINE_FACES,
             cozy.models.UPSCALE_MODELS_UPSCALE_IMAGE,
         ]
     )
@@ -94,17 +92,8 @@ def generate_hero_shot(
     if winning_ref is None:
         raise RuntimeError("Hero shot workflow produced no candidate drafts.")
 
-    pre_upscale: cozy.ArtifactRef = winning_ref
-    if reference_face is not None:
-        refine_req: cozy.models.FaceIdentityRefineFacesRequest = {
-            "image": winning_ref,
-            "references": [reference_face],
-        }
-        with ctx.models.face_identity.refine_faces(refine_req, project=project).artifact as refined:
-            pre_upscale = refined.take_handle()
-
     upscale_req: cozy.models.UpscaleModelsUpscaleImageRequest = {
-        "image": pre_upscale,
+        "image": winning_ref,
         "resolution": "2160p",
     }
     with ctx.models.upscale_models.upscale_image(upscale_req, project=project) as final:
@@ -113,9 +102,8 @@ def generate_hero_shot(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate a judged & refined hero shot via Cozy.")
+    parser = argparse.ArgumentParser(description="Generate a judged & upscaled hero shot via Cozy.")
     parser.add_argument("concept", help="Short creative brief for the hero shot.")
-    parser.add_argument("--face", type=Path, default=None, help="Optional reference face image.")
     parser.add_argument("--out", type=Path, default=Path("hero_shot.png"), help="Output image path.")
     parser.add_argument("--candidates", type=int, default=3, help="Parallel candidate drafts.")
     parser.add_argument("--project", type=str, default=None, help="Optional Cozy project id/name.")
@@ -123,7 +111,6 @@ def main() -> None:
 
     saved = generate_hero_shot(
         args.concept,
-        reference_face=args.face,
         output_path=args.out,
         candidates=args.candidates,
         project=args.project,

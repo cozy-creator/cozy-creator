@@ -46,7 +46,7 @@ use crate::author::session::ReusableResultKey;
 use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, Tap, Template, TextEncode, TextMeta, TokenKind,
 };
-use crate::author::tool_calls::{self, CALL, CALL_END, CallForm, CallReader, Calls, Function, ToolChoice, Tools};
+use crate::author::tool_calls::{self, CALL, CALL_END, CallForm, CallReader, Calls, ToolChoice, Tools};
 use crate::exec::graph::{
     AttentionMask, CanonicalF32, DType, GraphFingerprint, Layout, OpGraph, PrecisionReq,
     TensorDesc, WeightEncoding,
@@ -118,11 +118,17 @@ impl std::fmt::Debug for Draft {
     }
 }
 
+/// Pure function pointer building flat `[4 * n_patches]` 4D patch position IDs for a vision tower.
+pub type MediaPositionsFn = fn(PatchGrid, u32) -> AuthorResult<Vec<i32>>;
+
 /// Optional multimodal layout + encoder tower exported on [`Lm`].
 #[derive(Clone, Copy)]
 pub struct MediaModel {
     pub layout: MediaLayoutFn,
     pub encode: MediaFn,
+    /// Optional 4D patch-position builder (`[4, n_patches]` flat `I32`).
+    /// When `None`, zero-filled `[4, n_patches]` positions are supplied to `encode`.
+    pub positions: Option<MediaPositionsFn>,
 }
 
 impl std::fmt::Debug for MediaModel {
@@ -130,18 +136,51 @@ impl std::fmt::Debug for MediaModel {
         f.debug_struct("MediaModel")
             .field("layout", &(self.layout as usize))
             .field("encode", &(self.encode as usize))
+            .field("positions", &self.positions.map(|p| p as usize))
+            .finish()
+    }
+}
+
+/// Function pointer rendering a structured [`Chat`] into a [`PromptBuilder`].
+pub type ChatRenderFn =
+    fn(&Chat<'_>, Option<CallForm>, &mut PromptBuilder<'_>) -> AuthorResult<()>;
+
+/// Function pointer returning the forced early-termination string injected when a model's
+/// thinking budget reaches zero, given the prompt's `generation_prefix`.
+pub type ThinkingCutoffFn = fn(&str) -> String;
+
+/// Function pointer sniffing the tool-call wire syntax ([`CallForm`]) from the checkpoint's
+/// optional chat template (`Tokenizer::chat_template()`).
+pub type CallFormFn = fn(Option<&str>) -> Option<CallForm>;
+
+/// Optional model-family chat templating, tool-call sniffing, and thinking-cutoff dialect
+/// exported on [`Lm`].
+#[derive(Clone, Copy)]
+pub struct ChatDialectSpec {
+    pub render: ChatRenderFn,
+    pub thinking_cutoff: ThinkingCutoffFn,
+    pub call_form: CallFormFn,
+}
+
+impl std::fmt::Debug for ChatDialectSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatDialectSpec")
+            .field("render", &(self.render as usize))
+            .field("thinking_cutoff", &(self.thinking_cutoff as usize))
+            .field("call_form", &(self.call_form as usize))
             .finish()
     }
 }
 
 /// Linked native language model exported by an LLM crate (`pub const MODEL: Lm = ...`).
 ///
-/// Carries pure math function pointers only — no request, allocator, or backend capability.
+/// Carries pure math & dialect function pointers only — no request, allocator, or backend capability.
 #[derive(Clone, Copy)]
 pub struct Lm {
     pub forward: ForwardFn,
     pub media: Option<MediaModel>,
     pub draft: Option<Draft>,
+    pub chat_dialect: Option<ChatDialectSpec>,
 }
 
 impl std::fmt::Debug for Lm {
@@ -150,6 +189,7 @@ impl std::fmt::Debug for Lm {
             .field("forward", &(self.forward as usize))
             .field("media", &self.media)
             .field("draft", &self.draft)
+            .field("chat_dialect", &self.chat_dialect)
             .finish()
     }
 }
@@ -157,29 +197,46 @@ impl std::fmt::Debug for Lm {
 impl PartialEq for Lm {
     fn eq(&self, other: &Self) -> bool {
         (self.forward as usize) == (other.forward as usize)
-            && self.media.map(|m| (m.layout as usize, m.encode as usize))
-                == other.media.map(|m| (m.layout as usize, m.encode as usize))
+            && self
+                .media
+                .map(|m| (m.layout as usize, m.encode as usize, m.positions.map(|p| p as usize)))
+                == other
+                    .media
+                    .map(|m| (m.layout as usize, m.encode as usize, m.positions.map(|p| p as usize)))
             && self.draft.map(|d| (d.run as usize, d.mode))
                 == other.draft.map(|d| (d.run as usize, d.mode))
+            && self.chat_dialect.map(|d| {
+                (d.render as usize, d.thinking_cutoff as usize, d.call_form as usize)
+            }) == other.chat_dialect.map(|d| {
+                (d.render as usize, d.thinking_cutoff as usize, d.call_form as usize)
+            })
     }
 }
 
 impl Eq for Lm {}
 
 impl Lm {
-    /// Full implementation identity hashing `forward`, `media` (`layout` + `encode`), and `draft`
-    /// (`run` + `mode`) so two declarations sharing text forward math with different vision towers
-    /// or draft heads never collide (`cr-445` / Codex P2).
+    /// Full implementation identity hashing `forward`, `media` (`layout` + `encode` + `positions`),
+    /// `draft` (`run` + `mode`), and `chat_dialect` (`render` + `thinking_cutoff` + `call_form`)
+    /// so two declarations sharing text forward math with different towers, drafts, or dialects
+    /// never collide (`cr-445` / Codex P2).
     #[inline]
     pub(crate) fn semantic_id(&self) -> usize {
         let mut h = Sha256::new();
-        h.update(b"strassen.llm.semantic_id/2:");
+        h.update(b"strassen.llm.semantic_id/3:");
         h.update(&(self.forward as usize as u64).to_le_bytes());
         match self.media {
             Some(m) => {
                 h.update(&[1]);
                 h.update(&(m.layout as usize as u64).to_le_bytes());
                 h.update(&(m.encode as usize as u64).to_le_bytes());
+                match m.positions {
+                    Some(p) => {
+                        h.update(&[1]);
+                        h.update(&(p as usize as u64).to_le_bytes());
+                    }
+                    None => h.update(&[0]),
+                }
             }
             None => h.update(&[0]),
         }
@@ -192,6 +249,15 @@ impl Lm {
                     DraftMode::FixedPositionSharedKv => 2,
                 };
                 h.update(&[mode_tag]);
+            }
+            None => h.update(&[0]),
+        }
+        match self.chat_dialect {
+            Some(d) => {
+                h.update(&[1]);
+                h.update(&(d.render as usize as u64).to_le_bytes());
+                h.update(&(d.thinking_cutoff as usize as u64).to_le_bytes());
+                h.update(&(d.call_form as usize as u64).to_le_bytes());
             }
             None => h.update(&[0]),
         }
@@ -271,118 +337,89 @@ pub struct DeltaNet<'g> {
     pub beta: Value<'g>,
 }
 
-/// Host-resident n-gram Per-Layer Embedding specification for [`Toks::ple_embed`] (`Qwen4Exp`).
-///
-/// A step's rows are read from their file together (`WeightResolver::load_weight_rows_f32`),
-/// keeping multi-GB n-gram tables (e.g. Qwen4-35B-A3B's 14.08 GB `Q5_0` table) completely out of
-/// GPU VRAM while streaming only `[seq_len, n_heads * embd_dim]` activations (`~4 KB/token`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PleEmbedSpec {
-    pub table: String,
-    pub scale_key: Option<String>,
-    pub ngram_size: usize,
-    pub heads_per_ngram: usize,
-    pub embd_dim: usize,
-    pub eos_token_id: u32,
-    pub layer_multipliers: Vec<u64>,
-    pub head_offsets: Vec<u64>,
-    pub head_vocab_sizes: Vec<u64>,
+/// Read-only context handed to a [`HostTableGatherFn`] when materializing a host-resident table
+/// input declared via [`Toks::host_table`] (0 B GPU VRAM for multi-GB tables).
+pub struct HostTableCtx<'a> {
+    pub resolver: &'a dyn crate::author::net::WeightResolver,
+    pub role: &'a str,
+    pub slot_config: Option<&'a serde_json::Value>,
+    /// Optional model-owned pre-parsed config/state attached to [`HostTableSpec::payload`] so
+    /// hot-path decode gathers avoid per-token JSON deserialization.
+    pub payload: Option<&'a (dyn std::any::Any + Send + Sync)>,
+    pub tag: &'a str,
+    pub cols: usize,
     pub dtype: DType,
+    pub history_ids: &'a [u32],
+    pub cursor: usize,
+    pub token_ids: &'a [u32],
+    pub valid_rows: usize,
 }
 
-impl PleEmbedSpec {
-    #[inline]
-    pub fn num_heads(&self) -> usize {
-        self.ngram_size.saturating_sub(1) * self.heads_per_ngram
-    }
+/// Pure function pointer gathering `[token_ids.len(), cols]` bytes of `dtype` for a host-resident
+/// table input declared via [`Toks::host_table`].
+pub type HostTableGatherFn = fn(&HostTableCtx<'_>) -> AuthorResult<Vec<u8>>;
 
-    #[inline]
-    pub fn concat_dim(&self) -> usize {
-        self.num_heads() * self.embd_dim
+/// Generic host-resident per-token table lookup specification for [`Toks::host_table`].
+///
+/// A step's rows are read from host storage together (e.g. via
+/// `WeightResolver::load_weight_rows_f32`, keeping multi-GB tables completely out of GPU VRAM)
+/// while streaming only `[seq_len, cols]` bytes per step as a `FastGraphInput::Host` input
+/// (preserving warm CUDA-graph decode replay).
+#[derive(Clone)]
+pub struct HostTableSpec {
+    pub tag: String,
+    pub cols: usize,
+    pub dtype: DType,
+    pub gather: HostTableGatherFn,
+    /// Optional opaque pre-parsed payload forwarded to [`HostTableCtx::payload`] on every gather.
+    pub payload: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for HostTableSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostTableSpec")
+            .field("tag", &self.tag)
+            .field("cols", &self.cols)
+            .field("dtype", &self.dtype)
+            .field("gather", &(self.gather as usize))
+            .field("has_payload", &self.payload.is_some())
+            .finish()
     }
 }
 
-/// Exact 64-bit unsigned prime-multiplier n-gram hash matching upstream `llama.cpp`
-/// `qwen4exp.cpp:1465-1492`: current EOS does NOT erase own context, while any earlier EOS
-/// or missing predecessor cuts all older slots to `eos_token_id`.
-pub fn ple_ngram_hash_exact_u64(
-    window: &[u32],
-    ngram_size: usize,
-    heads_per_ngram: usize,
-    eos_token_id: u32,
-    layer_multipliers: &[u64],
-    head_offsets: &[u64],
-    head_vocab_sizes: &[u64],
-) -> Vec<usize> {
-    let n_heads = ngram_size.saturating_sub(1) * heads_per_ngram;
-    if n_heads == 0
-        || window.is_empty()
-        || layer_multipliers.len() < ngram_size
-        || head_offsets.len() < n_heads
-        || head_vocab_sizes.len() < n_heads
-    {
-        return vec![0; n_heads];
+impl PartialEq for HostTableSpec {
+    fn eq(&self, other: &Self) -> bool {
+        let same_payload = match (&self.payload, &other.payload) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        self.tag == other.tag
+            && self.cols == other.cols
+            && self.dtype == other.dtype
+            && (self.gather as usize) == (other.gather as usize)
+            && same_payload
     }
-    let mut ctx = vec![eos_token_id; ngram_size];
-    ctx[0] = *window.last().expect("window non-empty");
-    let mut cut = false;
-    for s in 1..ngram_size {
-        if !cut {
-            if s >= window.len() {
-                cut = true;
-            } else {
-                let t = window[window.len() - 1 - s];
-                if t == eos_token_id {
-                    cut = true;
-                } else {
-                    ctx[s] = t;
-                }
-            }
-        }
-        if cut {
-            ctx[s] = eos_token_id;
-        }
-    }
-    let mut out = vec![0usize; n_heads];
-    for n in 2..=ngram_size {
-        let mut mixed = u64::from(ctx[0]).wrapping_mul(layer_multipliers[0]);
-        for j in 1..n {
-            mixed ^= u64::from(ctx[j]).wrapping_mul(layer_multipliers[j]);
-        }
-        let base = (n - 2) * heads_per_ngram;
-        for g in 0..heads_per_ngram {
-            let h_i = base + g;
-            let vocab = head_vocab_sizes[h_i].max(1);
-            out[h_i] = (mixed % vocab + head_offsets[h_i]) as usize;
-        }
-    }
-    out
 }
 
-/// Input operands and geometry for [`Kv::qsa_mask`] (Qwen4Exp QSA sparse lightning indexer).
+impl Eq for HostTableSpec {}
+
+/// Step-local cursor exposed by [`Kv::step_cursor`] for stateful kernels that read and update
+/// row-indexed buffers declared via [`Kv::declare_in_place_rows`].
 #[derive(Debug, Clone, Copy)]
-pub struct QsaSpec<'g> {
-    pub idx_q: Value<'g>,
-    pub idx_k_raw: Value<'g>,
-    pub pos_ids: Value<'g>,
-    pub k_norm_weight: &'g str,
-    pub n_idx_heads: usize,
-    pub idx_dim: usize,
-    pub kpool: usize,
-    pub top_k_blocks: usize,
-    pub rope_dim: usize,
-    pub rope_interleaved: bool,
-    pub rope_theta: f32,
-    pub mrope_sections: [i32; 4],
-    pub eps: f32,
-    pub zero_centered_k_norm: bool,
-    pub mask_dtype: DType,
+pub struct InPlaceCursor<'g> {
+    pub stateless: bool,
+    pub kv_cap: usize,
+    pub prefix_len: Option<Value<'g>>,
+    pub valid_q_len: Value<'g>,
+    pub scatter_pos: Option<Value<'g>>,
+    pub scatter_into_prefix: bool,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RecordedPleEmbedSpec {
+pub(crate) struct RecordedHostTableSpec {
     pub(crate) name: String,
-    pub(crate) spec: PleEmbedSpec,
+    pub(crate) spec: HostTableSpec,
 }
 
 // ============================================================================
@@ -527,7 +564,7 @@ pub struct Toks<'g> {
     text_mask: Option<Value<'g>>,
     deepstack: BTreeMap<usize, Value<'g>>,
     window_requests: std::cell::RefCell<Vec<(usize, u32, Value<'g>)>>,
-    ple_requests: std::cell::RefCell<Vec<(RecordedPleEmbedSpec, Value<'g>)>>,
+    host_table_requests: std::cell::RefCell<Vec<(RecordedHostTableSpec, Value<'g>)>>,
     recorder: crate::author::net::InputRecorder<'g>,
     _brand: Brand<'g>,
 }
@@ -548,7 +585,7 @@ impl<'g> Toks<'g> {
             text_mask: None,
             deepstack,
             window_requests: std::cell::RefCell::new(Vec::new()),
-            ple_requests: std::cell::RefCell::new(Vec::new()),
+            host_table_requests: std::cell::RefCell::new(Vec::new()),
             recorder,
             _brand: PhantomData,
         }
@@ -571,7 +608,7 @@ impl<'g> Toks<'g> {
             text_mask,
             deepstack,
             window_requests: std::cell::RefCell::new(Vec::new()),
-            ple_requests: std::cell::RefCell::new(Vec::new()),
+            host_table_requests: std::cell::RefCell::new(Vec::new()),
             recorder,
             _brand: PhantomData,
         }
@@ -627,30 +664,30 @@ impl<'g> Toks<'g> {
         Ok(emb)
     }
 
-    /// Host-resident multi-head n-gram Per-Layer Embedding lookup (`[n, num_heads * embd_dim]`).
+    /// Host-resident per-token table lookup (`[n, spec.cols]`, 0 B GPU VRAM).
     ///
-    /// Keeps the backing table on host storage (0 B GPU VRAM) and streams only the gathered rows
-    /// for the current step as a dynamic graph input.
-    pub fn ple_embed(&self, spec: &PleEmbedSpec) -> AuthorResult<Value<'g>> {
-        let concat_dim = spec.concat_dim();
-        if concat_dim == 0 {
+    /// Keeps the backing table on host storage and streams only the gathered rows for the current
+    /// step via `spec.gather` as a `FastGraphInput::Host` dynamic input (compatible with warm
+    /// CUDA-graph decode replay).
+    pub fn host_table(&self, spec: &HostTableSpec) -> AuthorResult<Value<'g>> {
+        if spec.cols == 0 {
             return Err(AuthorError::InvalidShape {
-                op: "Toks::ple_embed".into(),
-                detail: "PLE concat_dim must be > 0".into(),
+                op: "Toks::host_table".into(),
+                detail: format!("host table '{}' cols must be > 0", spec.tag),
             });
         }
-        let mut reqs = self.ple_requests.borrow_mut();
+        let mut reqs = self.host_table_requests.borrow_mut();
         if let Some((_, v)) = reqs.iter().find(|(s, _)| s.spec == *spec) {
             return Ok(*v);
         }
         let idx = reqs.len();
-        let name = format!("ple_emb_{idx}");
+        let name = format!("host_tbl_{idx}");
         let v = self.recorder.add_input(
             &name,
-            TensorDesc::contiguous(vec![self.seq_len, concat_dim], spec.dtype),
+            TensorDesc::contiguous(vec![self.seq_len, spec.cols], spec.dtype),
         );
         reqs.push((
-            RecordedPleEmbedSpec {
+            RecordedHostTableSpec {
                 name,
                 spec: spec.clone(),
             },
@@ -659,7 +696,7 @@ impl<'g> Toks<'g> {
         Ok(v)
     }
 
-    /// Optional DeepStack residual tensor targeting layer `i` (Qwen3-VL).
+    /// Optional DeepStack residual tensor targeting layer `i`.
     #[inline]
     pub fn deepstack(&self, i: usize) -> Option<Value<'g>> {
         self.deepstack.get(&i).copied()
@@ -673,8 +710,8 @@ impl<'g> Toks<'g> {
             .collect()
     }
 
-    pub(crate) fn ple_requests(&self) -> Vec<RecordedPleEmbedSpec> {
-        self.ple_requests
+    pub(crate) fn host_table_requests(&self) -> Vec<RecordedHostTableSpec> {
+        self.host_table_requests
             .borrow()
             .iter()
             .map(|(spec, _)| spec.clone())
@@ -885,10 +922,11 @@ struct Declared<'g> {
 
 /// Recording-scoped handle to everything a forward keeps from one step to the next.
 ///
-/// [`attend`](Self::attend), [`history`](Self::history), [`delta_net`](Self::delta_net) and
-/// [`qsa_mask`](Self::qsa_mask) keep what their kernels need. State of your own goes through
-/// [`rows`](Self::rows) or [`recurrent`](Self::recurrent). All of it is saved with a prompt, forked,
-/// and taken back when a draft is rejected, with nothing more to declare.
+/// [`attend`](Self::attend), [`history`](Self::history), [`delta_net`](Self::delta_net), and
+/// [`declare_in_place_rows`](Self::declare_in_place_rows) keep what their kernels need. State of
+/// your own goes through [`rows`](Self::rows) or [`recurrent`](Self::recurrent). All of it is
+/// saved with a prompt, forked, and taken back when a draft is rejected, with nothing more to
+/// declare.
 pub struct Kv<'g> {
     stateless: bool,
     kv_cap: usize,
@@ -1362,85 +1400,84 @@ impl<'g> Kv<'g> {
         }
     }
 
-    /// Qwen4Exp QSA sparse lightning-indexer cache update + additive top-k attention mask builder.
-    pub fn qsa_mask(
+    /// Inspect the current step's KV capacity, valid query length, prefix cursor, and in-place
+    /// scatter state for custom stateful kernels backed by [`Self::declare_in_place_rows`].
+    #[inline]
+    pub fn step_cursor(&self) -> InPlaceCursor<'g> {
+        InPlaceCursor {
+            stateless: self.stateless,
+            kv_cap: self.kv_cap,
+            prefix_len: self.prefix_len,
+            valid_q_len: self.valid_q_len,
+            scatter_pos: self.scatter_pos,
+            scatter_into_prefix: self.scatter_into_prefix,
+        }
+    }
+
+    /// Declare a row-indexed stateful buffer (`Keep::Rows`, eligible for `DeviceDirect` in-place
+    /// CUDA-graph replay when `step_cursor().scatter_into_prefix` is true and automatic rollback
+    /// on speculative draft rejection).
+    ///
+    /// Callers using out-of-place kernels (`!step_cursor().scatter_into_prefix`) MUST pass the
+    /// returned updated buffer to [`Self::commit_in_place_rows`].
+    pub fn declare_in_place_rows(
         &mut self,
-        ops: &Ops<'g>,
         layer: usize,
-        spec: &QsaSpec<'g>,
+        name: &'static str,
+        desc: TensorDesc,
     ) -> AuthorResult<Value<'g>> {
-        if spec.kpool == 0 || spec.idx_dim == 0 || spec.n_idx_heads == 0 || spec.top_k_blocks == 0
-        {
-            return Err(AuthorError::InvalidShape {
-                op: "Kv::qsa_mask".into(),
+        if self.stateless {
+            return Err(AuthorError::InvalidOp {
+                op: "Kv::declare_in_place_rows".into(),
                 detail: format!(
-                    "layer {layer} invalid QSA dims heads={}, idx_dim={}, kpool={}, top_k_blocks={}",
-                    spec.n_idx_heads, spec.idx_dim, spec.kpool, spec.top_k_blocks
+                    "layer {layer} '{name}': cannot declare in-place rows during stateless recording"
                 ),
             });
         }
-        if self.stateless {
-            let (mask, _) = ops.qsa_index_mask(
-                "qsa_mask",
-                spec.idx_q,
-                spec.idx_k_raw,
-                spec.pos_ids,
-                None,
-                self.valid_q_len,
-                None,
-                None,
-                None,
-                spec.k_norm_weight,
-                spec.n_idx_heads,
-                spec.idx_dim,
-                spec.kpool,
-                spec.top_k_blocks,
-                spec.rope_dim,
-                spec.rope_interleaved,
-                spec.rope_theta,
-                spec.mrope_sections,
-                spec.eps,
-                spec.zero_centered_k_norm,
-                false,
-                spec.mask_dtype,
-            )?;
-            Ok(mask)
-        } else {
-            let max_pools = (self.kv_cap / spec.kpool).max(1);
-            let rows = |n| TensorDesc::contiguous(vec![n, spec.idx_dim], DType::F32);
-            let kc_in = self.declare(layer, "qsa_keys", Keep::Rows, rows(self.kv_cap))?;
-            let pk_in = self.declare(layer, "qsa_pools", Keep::Rows, rows(max_pools))?;
-            let pl = self.earlier_tokens("Kv::qsa_mask")?;
-            let (mask, updated) = ops.qsa_index_mask(
-                "qsa_mask",
-                spec.idx_q,
-                spec.idx_k_raw,
-                spec.pos_ids,
-                Some(pl),
-                self.valid_q_len,
-                Some(kc_in),
-                Some(pk_in),
-                self.scatter_pos,
-                spec.k_norm_weight,
-                spec.n_idx_heads,
-                spec.idx_dim,
-                spec.kpool,
-                spec.top_k_blocks,
-                spec.rope_dim,
-                spec.rope_interleaved,
-                spec.rope_theta,
-                spec.mrope_sections,
-                spec.eps,
-                spec.zero_centered_k_norm,
-                self.scatter_into_prefix,
-                spec.mask_dtype,
-            )?;
-            if let Some((keys, pools)) = updated.filter(|_| !self.scatter_into_prefix) {
-                self.leave(layer, "qsa_keys", Left::Whole, keys);
-                self.leave(layer, "qsa_pools", Left::Whole, pools);
-            }
-            Ok(mask)
+        if desc.shape.is_empty() || desc.shape.iter().any(|&d| d == 0) {
+            return Err(AuthorError::InvalidShape {
+                op: "Kv::declare_in_place_rows".into(),
+                detail: format!("layer {layer} '{name}': invalid shape {:?}", desc.shape),
+            });
         }
+        self.declare_own(layer, name, Keep::Rows, desc)
+    }
+
+    /// Record the out-of-place updated tensor for a buffer declared via
+    /// [`Self::declare_in_place_rows`] when `step_cursor().scatter_into_prefix` is `false`.
+    pub fn commit_in_place_rows(
+        &mut self,
+        ops: &Ops<'g>,
+        layer: usize,
+        name: &'static str,
+        updated: Value<'g>,
+    ) -> AuthorResult<()> {
+        let Some(d) = self.declared.get(&(layer, name)) else {
+            return Err(AuthorError::InvalidOp {
+                op: "Kv::commit_in_place_rows".into(),
+                detail: format!("layer {layer} has no declared rows buffer named {name:?}"),
+            });
+        };
+        if d.kept.keep != Keep::Rows {
+            return Err(AuthorError::InvalidOp {
+                op: "Kv::commit_in_place_rows".into(),
+                detail: format!("layer {layer} {name:?} was not declared with Keep::Rows"),
+            });
+        }
+        let left = ops.desc(updated)?;
+        if (&left.shape, left.dtype) != (&d.kept.desc.shape, d.kept.desc.dtype) {
+            return Err(AuthorError::InvalidShape {
+                op: "Kv::commit_in_place_rows".into(),
+                detail: format!(
+                    "layer {layer} {name:?} was {:?} and leaves {left:?}",
+                    d.kept.desc
+                ),
+            });
+        }
+        if !self.scatter_into_prefix {
+            self.leave(layer, name, Left::Whole, updated);
+        }
+        Ok(())
     }
 
     /// State of your own with a row for each token: `x` is `[n, ..]`, one row for each token of this
@@ -1513,9 +1550,21 @@ impl<'g> Kv<'g> {
 
     /// What was declared, what the step returns for it in the same order, and whether every kernel
     /// that writes in place can.
-    pub(crate) fn into_recorded(self) -> (Vec<Kept>, Vec<Value<'g>>, bool) {
+    pub(crate) fn into_recorded(self) -> AuthorResult<(Vec<Kept>, Vec<Value<'g>>, bool)> {
+        if !self.scatter_into_prefix {
+            for (&(layer, name), d) in &self.declared {
+                if d.next.is_none() {
+                    return Err(AuthorError::InvalidOp {
+                        op: "Kv::into_recorded".into(),
+                        detail: format!(
+                            "layer {layer} {name:?} was declared for stateful recording without committing an out-of-place update"
+                        ),
+                    });
+                }
+            }
+        }
         let next = self.declared.values().filter_map(|d| d.next).collect();
-        (self.declared.into_values().map(|d| d.kept).collect(), next, self.in_place)
+        Ok((self.declared.into_values().map(|d| d.kept).collect(), next, self.in_place))
     }
 }
 
@@ -1733,12 +1782,12 @@ impl Tokens {
     }
 
     #[inline]
-    pub(crate) fn generation_prefix(&self) -> &str {
+    pub fn generation_prefix(&self) -> &str {
         &self.generation_prefix
     }
 
     #[inline]
-    pub(crate) fn effective_prompt(&self) -> &str {
+    pub fn effective_prompt(&self) -> &str {
         &self.effective_prompt
     }
 
@@ -2333,7 +2382,7 @@ pub(crate) struct LmBucketKey {
 enum Bound {
     Kept(usize),
     Copies(usize),
-    Ple(usize),
+    HostTable(usize),
     Window(usize),
 }
 
@@ -2343,7 +2392,7 @@ pub(crate) struct RecordedLmGraph {
     kept: Vec<Kept>,
     /// One for each input after the fixed ones.
     bound: Vec<Bound>,
-    ple_specs: Vec<RecordedPleEmbedSpec>,
+    host_table_specs: Vec<RecordedHostTableSpec>,
     /// Whether the kernels that write kept values in place can.
     in_place: bool,
     has_hidden: bool,
@@ -3127,105 +3176,17 @@ impl LlmPrefixCache {
 // Chat Templating (`Request::template`)
 // ============================================================================
 
-/// Qwen3.8 states the reasoning effort in the system turn (its `chat_template.jinja`, verbatim).
-const EFFORT_XHIGH: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
-const EFFORT_LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
-
-/// How a checkpoint's chat template announces reasoning effort in the system turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EffortStyle {
-    None,
-    /// Qwen3.8: verbose effort guidance merged into the first system turn when thinking is enabled.
-    Verbose,
-    /// Qwen4: dedicated first system turn `Reasoning effort is set to {xhigh|high|low|off}.`.
-    CompactTurn,
-}
-
-/// How Qwen ends a thought early (<https://qwen.readthedocs.io/en/latest/getting_started/thinking_budget.html>, verbatim).
-pub(crate) const THOUGHT_CUT: &str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n";
-
-/// Where the Qwen chat templates differ, read from the checkpoint's own template.
-#[derive(Debug, Clone, Copy)]
-struct TemplateDialect {
-    /// Qwen3.5 and Qwen3.8 strip the outer whitespace of every turn (`render_content(...)|trim`).
-    trims: bool,
-    /// Qwen3.8 and Qwen4 keep the thinking of earlier turns, and write an empty block where there was none.
-    keeps_thinking: bool,
-    /// How the template announces reasoning effort in the system turn.
-    effort_style: EffortStyle,
-    /// Qwen3.5 and later open the thinking block themselves; Qwen3 leaves that to the model.
-    opens_thinking: bool,
-    /// Models that can think are told not to by an empty block; the others never see one.
-    closes_thinking: bool,
-    /// Qwen4 uses compact `<think>...</think>` with no surrounding newlines; Qwen3/3.5/3.8 use
-    /// `<think>\n...\n</think>\n\n`.
-    compact_thinking: bool,
-    /// How it writes functions and calls to them, if it does.
-    calls: Option<CallForm>,
-}
-
-impl TemplateDialect {
-    fn of(template: Option<&str>) -> Self {
-        let has = |needle: &str| template.is_some_and(|t| t.contains(needle));
-        let has_think_pair = has("<think>") && has("</think>");
-        let has_spaced_think = has(r"<think>\n") || has("<think>\n");
-        let compact_thinking = has_think_pair
-            && !has_spaced_think
-            && (has("'<think>'") || has("\"<think>\"") || has("<think></think>"));
-        let effort_style = if has("Please think carefully through the task") {
-            EffortStyle::Verbose
-        } else if has("Reasoning effort is set to") {
-            if has("effort == 'off'") || has("Supported efforts are") || compact_thinking {
-                EffortStyle::CompactTurn
-            } else {
-                EffortStyle::Verbose
-            }
-        } else {
-            EffortStyle::None
-        };
-        let opens_thinking = template.is_none()
-            || has(r"{{- '<think>\n' }}")
-            || has(r"<|im_start|>assistant\n<think>\n")
-            || has("{{- '<think>' -}}")
-            || has("{{- '<think>' }}")
-            || (compact_thinking && has("add_generation_prompt"));
-        let closes_thinking = template.is_none() || has_think_pair;
-        Self {
-            trims: has("render_content(") && effort_style != EffortStyle::CompactTurn,
-            keeps_thinking: has("preserve_thinking is undefined")
-                || has("preserve_thinking | default(true)"),
-            effort_style,
-            opens_thinking,
-            closes_thinking,
-            compact_thinking,
-            calls: template.map_or(Some(CallForm::Json), CallForm::of),
-        }
-    }
-
-    fn effort(self, reasoning: Reasoning) -> &'static str {
-        match self.effort_style {
-            EffortStyle::None => "",
-            EffortStyle::Verbose => match reasoning {
-                Reasoning::On | Reasoning::High | Reasoning::XHigh => EFFORT_XHIGH,
-                Reasoning::Low | Reasoning::Minimal => EFFORT_LOW,
-                _ => "",
-            },
-            EffortStyle::CompactTurn => match reasoning {
-                Reasoning::Off => "Reasoning effort is set to off.",
-                Reasoning::Low | Reasoning::Minimal => "Reasoning effort is set to low.",
-                Reasoning::XHigh => "Reasoning effort is set to xhigh.",
-                Reasoning::On | Reasoning::Medium | Reasoning::High | Reasoning::Default => {
-                    "Reasoning effort is set to high."
-                }
-            },
-        }
-    }
-}
+/// Default forced early-termination string when a model provides no custom [`ChatDialectSpec`].
+const DEFAULT_THOUGHT_CUT: &str = "\n</think>\n\n";
 
 /// A prompt being rendered. Neighbouring words are joined before they are encoded, so their tokens
-/// are those of the whole rendered string; only [`Self::control`] can write a control token.
-pub(crate) struct PromptBuilder<'t> {
+/// are those of the whole rendered string; only [`Self::control`] / [`Self::push_special`] can
+/// emit control or special tokens.
+pub struct PromptBuilder<'t> {
     tok: &'t Tokenizer,
+    role: &'t str,
+    media: Option<MediaModel>,
+    slot_config: Option<&'t serde_json::Value>,
     ids: Vec<u32>,
     kinds: Vec<TokenKind>,
     positions: Vec<i32>,
@@ -3237,13 +3198,29 @@ pub(crate) struct PromptBuilder<'t> {
     media_spans: Vec<MediaSpan>,
     media_layouts: Vec<MediaLayout>,
     unencoded: String,
-    pub(crate) rendered: String,
+    rendered: String,
+    system_prefix_len: usize,
+    generation_prefix: String,
+    template_id: Option<String>,
 }
 
 impl<'t> PromptBuilder<'t> {
-    pub(crate) fn new(tok: &'t Tokenizer) -> Self {
+    /// Construct a standalone [`PromptBuilder`] over `tok` (without media resolution context).
+    pub fn new(tok: &'t Tokenizer) -> Self {
+        Self::new_for_role(tok, "", None, None)
+    }
+
+    pub(crate) fn new_for_role(
+        tok: &'t Tokenizer,
+        role: &'t str,
+        media: Option<MediaModel>,
+        slot_config: Option<&'t serde_json::Value>,
+    ) -> Self {
         Self {
             tok,
+            role,
+            media,
+            slot_config,
             ids: Vec::new(),
             kinds: Vec::new(),
             positions: Vec::new(),
@@ -3256,7 +3233,28 @@ impl<'t> PromptBuilder<'t> {
             media_layouts: Vec::new(),
             unencoded: String::new(),
             rendered: String::new(),
+            system_prefix_len: 0,
+            generation_prefix: String::new(),
+            template_id: None,
         }
+    }
+
+    /// Borrow the active tokenizer (e.g. to inspect `chat_template()` or look up token IDs).
+    #[inline]
+    pub fn tokenizer(&self) -> &'t Tokenizer {
+        self.tok
+    }
+
+    /// Role name being rendered (e.g. `"llm"`).
+    #[inline]
+    pub fn role(&self) -> &'t str {
+        self.role
+    }
+
+    /// Human-readable rendered prompt text accumulated so far.
+    #[inline]
+    pub fn rendered(&self) -> &str {
+        &self.rendered
     }
 
     fn push(&mut self, id: u32, kind: TokenKind) {
@@ -3270,13 +3268,13 @@ impl<'t> PromptBuilder<'t> {
     }
 
     /// Words, which can never become a control token whatever they say.
-    pub(crate) fn text(&mut self, s: &str) {
+    pub fn text(&mut self, s: &str) {
         self.unencoded.push_str(s);
         self.rendered.push_str(s);
     }
 
     /// The tokens written so far, every pending word encoded.
-    pub(crate) fn len(&mut self) -> usize {
+    pub fn len(&mut self) -> usize {
         if !self.unencoded.is_empty() {
             let words = std::mem::take(&mut self.unencoded);
             for id in self.tok.encode_with_special_parsing(&words, false) {
@@ -3286,7 +3284,13 @@ impl<'t> PromptBuilder<'t> {
         self.ids.len()
     }
 
-    pub(crate) fn control(&mut self, s: &str) {
+    /// True if no tokens have been written yet (after flushing any pending words).
+    pub fn is_empty(&mut self) -> bool {
+        self.len() == 0
+    }
+
+    /// Emit a control token (or special-parsed token sequence) flushed cleanly against surrounding text.
+    pub fn control(&mut self, s: &str) {
         self.len();
         self.rendered.push_str(s);
         if let Some(id) = self.tok.token_to_id(s) {
@@ -3298,82 +3302,96 @@ impl<'t> PromptBuilder<'t> {
         }
     }
 
-    /// Open a turn, at a place a later prompt can be resumed from.
-    pub(crate) fn open(&mut self, role: &str) {
+    /// Emit one raw special token ID (e.g. a media delimiter token) without appending text.
+    pub fn push_special(&mut self, id: u32) {
+        self.len();
+        self.push(id, TokenKind::Special);
+    }
+
+    /// Record the current token offset as a resumable conversation turn boundary.
+    pub fn mark_turn_boundary(&mut self) {
+        let at = self.len();
+        self.turn_boundaries.push(at);
+    }
+
+    /// Open a ChatML turn (`<|im_start|>{role}\n`) at a resumable turn boundary.
+    pub fn open(&mut self, role: &str) {
         self.open_bare(role);
         self.text("\n");
     }
 
-    pub(crate) fn open_bare(&mut self, role: &str) {
-        let at = self.len();
-        self.turn_boundaries.push(at);
+    /// Open a ChatML turn without trailing newline (`<|im_start|>{role}`) at a turn boundary.
+    pub fn open_bare(&mut self, role: &str) {
+        self.mark_turn_boundary();
         self.control("<|im_start|>");
         self.text(role);
     }
 
-    pub(crate) fn close(&mut self) {
+    /// Close a ChatML turn (`<|im_end|>\n`).
+    pub fn close(&mut self) {
         self.control("<|im_end|>");
         self.text("\n");
     }
 
-    fn thinking(&mut self, thought: &str, compact: bool) {
-        self.control("<think>");
-        if compact {
-            self.text(thought);
-            self.control("</think>");
-        } else {
-            self.text("\n");
-            self.text(thought);
-            self.text("\n");
-            self.control("</think>");
-            self.text("\n\n");
-        }
+    /// Record the token offset where the system prefix ends (used by headless text encoders).
+    pub fn set_system_prefix_len(&mut self, len: usize) {
+        self.system_prefix_len = len;
     }
 
-    fn media(&mut self, media: &Media, layout: MediaLayout) {
-        let span_start = self.len();
-        let is_video = matches!(media, Media::Video { .. });
-        let mut rows_total = 0usize;
-        for (piece_idx, piece) in layout.pieces.iter().enumerate() {
-            if is_video
-                && matches!(piece, MediaPiece::Delimiter(_))
-                && let Some(MediaPiece::Span { source, .. }) = layout.pieces.get(piece_idx + 1)
-                && source.times.len() >= 2
-            {
-                let mid = (source.times[0] + source.times[1]) * 0.5;
-                let mid = if mid == 0.0 { 0.0 } else { mid };
-                self.text(&format!("<{mid:.1} seconds>"));
-            }
-            match piece {
-                MediaPiece::Delimiter(delims) => {
-                    self.len();
-                    for &d in delims {
-                        self.push(d, TokenKind::Special);
-                    }
-                }
-                MediaPiece::Span { positions: mp, rows, .. } => {
-                    let names = if is_video {
-                        ["<|video_pad|>", "<|image_pad|>"]
-                    } else {
-                        ["<|image_pad|>", "<|video_pad|>"]
-                    };
-                    let pad = names.iter().find_map(|n| self.tok.token_to_id(n)).unwrap_or(0);
-                    let rows = *rows as usize;
-                    for r in 0..rows {
-                        let at = |axis: &[i32]| self.next_pos + axis.get(r).copied().unwrap_or(0);
-                        let (t, h, w) = (at(&mp.temporal), at(&mp.height), at(&mp.width));
-                        self.ids.push(pad);
-                        self.kinds.push(TokenKind::Vision);
-                        self.positions.push(t);
-                        self.mrope_t.push(t);
-                        self.mrope_h.push(h);
-                        self.mrope_w.push(w);
-                    }
-                    self.next_pos += mp.dims[0].max(mp.dims[1]).max(mp.dims[2]).max(1) as i32;
-                    rows_total += rows;
-                }
-            }
+    /// Record the trailing generation prefix (e.g. `"<think>\n"` or `"<think></think>"`).
+    pub fn set_generation_prefix(&mut self, prefix: impl Into<String>) {
+        self.generation_prefix = prefix.into();
+    }
+
+    /// Override the template identifier prefix hashed with `Tokenizer::chat_template()` on finish
+    /// (e.g. `"chatml-qwen3/1"` -> `"chatml-qwen3/1:<8-hex>"`).
+    pub fn set_template_id_prefix(&mut self, prefix: impl Into<String>) {
+        self.template_id = Some(prefix.into());
+    }
+
+    /// Resolve a [`MediaLayout`] for `media` through the active model's [`MediaModel`].
+    pub fn resolve_media_layout(&self, media: &Media) -> AuthorResult<MediaLayout> {
+        let Some(mm) = self.media else {
+            return Err(AuthorError::Unsupported {
+                op: "Request::template".into(),
+                detail: format!(
+                    "role '{}' model has no MediaModel tower to accept multimodal input",
+                    self.role
+                ),
+            });
+        };
+        let facts = SlotFacts::new(
+            self.role,
+            self.slot_config.cloned().unwrap_or(serde_json::Value::Null),
+        );
+        (mm.layout)(&facts, &media_to_info(media))
+    }
+
+    /// Emit `rows` vision placeholder tokens with 3D M-RoPE coordinates and advance `next_pos`.
+    pub fn push_media_rows(&mut self, pad_token_id: u32, mp: &MediaPositions, rows: u32) {
+        self.len();
+        let rows = rows as usize;
+        for r in 0..rows {
+            let at = |axis: &[i32]| self.next_pos + axis.get(r).copied().unwrap_or(0);
+            let (t, h, w) = (at(&mp.temporal), at(&mp.height), at(&mp.width));
+            self.ids.push(pad_token_id);
+            self.kinds.push(TokenKind::Vision);
+            self.positions.push(t);
+            self.mrope_t.push(t);
+            self.mrope_h.push(h);
+            self.mrope_w.push(w);
         }
+        self.next_pos += mp.dims[0].max(mp.dims[1]).max(mp.dims[2]).max(1) as i32;
+    }
+
+    /// Record a completed media span and layout onto the prompt metadata.
+    pub fn record_media(
+        &mut self,
+        media: &Media,
+        layout: MediaLayout,
+        span_start: usize,
+        rows_total: usize,
+    ) {
         self.media_spans.push(MediaSpan {
             media_index: self.media_spans.len(),
             media: media.clone(),
@@ -3384,266 +3402,199 @@ impl<'t> PromptBuilder<'t> {
         self.media_layouts.push(layout);
         self.rendered.push_str(&format!("<|media:{rows_total}|>"));
     }
+
+    /// Generic media emission helper: resolves layout via [`Self::resolve_media_layout`], emits
+    /// special delimiters and media placeholder rows without dialect-specific text annotations.
+    pub fn media(&mut self, media: &Media) -> AuthorResult<()> {
+        let layout = self.resolve_media_layout(media)?;
+        let span_start = self.len();
+        let is_video = matches!(media, Media::Video { .. });
+        let mut rows_total = 0usize;
+        for piece in &layout.pieces {
+            match piece {
+                MediaPiece::Delimiter(delims) => {
+                    self.len();
+                    for &d in delims {
+                        self.push_special(d);
+                    }
+                }
+                MediaPiece::Span { positions: mp, rows, .. } => {
+                    let names = if is_video {
+                        ["<|video_pad|>", "<|image_pad|>"]
+                    } else {
+                        ["<|image_pad|>", "<|video_pad|>"]
+                    };
+                    let pad = names.iter().find_map(|n| self.tok.token_to_id(n)).unwrap_or(0);
+                    self.push_media_rows(pad, mp, *rows);
+                    rows_total += *rows as usize;
+                }
+            }
+        }
+        self.record_media(media, layout, span_start, rows_total);
+        Ok(())
+    }
+
+    fn finish(mut self, role: &str, calls: Option<Calls>) -> AuthorResult<Tokens> {
+        self.len();
+        let prefix = self.template_id.as_deref().unwrap_or("chatml/1");
+        let template_id = match self.tok.chat_template() {
+            Some(tmpl) => {
+                let mut h = Sha256::new();
+                h.update(b"strassen.chat_template/1:");
+                h.update(tmpl.as_bytes());
+                let d = h.finish();
+                format!("{prefix}:{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
+            }
+            None => prefix.to_owned(),
+        };
+        let mrope_positions = (!self.media_spans.is_empty())
+            .then(|| pack_mrope_planes(&self.mrope_t, &self.mrope_h, &self.mrope_w));
+        let toks = Tokens::from_parts(
+            self.ids,
+            self.media_spans,
+            self.kinds,
+            self.positions,
+            self.turn_boundaries,
+            Some(role.to_owned()),
+            Some(self.tok.vocab_size()),
+            Some(template_id),
+            self.generation_prefix,
+            self.rendered,
+            self.system_prefix_len,
+        )
+        .with_media_mrope(self.media_layouts, mrope_positions, self.next_pos);
+        toks.validate_vocab(self.tok.vocab_size())?;
+        Ok(Tokens { calls: calls.map(Arc::new), ..toks })
+    }
 }
 
-/// Render `chat` as the checkpoint's own ChatML template does (Qwen3 through Qwen4), recording
-/// where each turn starts so the next prompt of the conversation can resume there.
-pub(crate) fn render_chat_template(
-    role: &str,
-    model: &'static Lm,
-    tok: &Tokenizer,
-    slot_config: Option<&serde_json::Value>,
+/// Minimal architecture-neutral ChatML fallback used when `Lm::chat_dialect` is `None`.
+fn render_generic_chatml(
     chat: &Chat<'_>,
-) -> AuthorResult<Tokens> {
-    let dialect = TemplateDialect::of(tok.chat_template());
-    let tools = chat.tools.filter(|tools| !tools.functions.is_empty());
-    let calls_used = chat.turns.iter().any(|turn| match turn {
-        Turn::Tool { .. } => true,
-        Turn::Assistant(parts) => parts.iter().any(|part| matches!(part, Part::ToolCall { .. })),
-        _ => false,
-    });
-    let form = match dialect.calls {
-        None if tools.is_some() || calls_used => {
-            return Err(AuthorError::Unsupported {
-                op: "Request::template".into(),
-                detail: format!("role '{role}': this checkpoint's chat template has no functions"),
-            });
-        }
-        form => form.unwrap_or(CallForm::Json),
-    };
-    let calls = tools.map(|tools| Calls::new(tools, form)).transpose()?;
-    // Told of functions it may not call, a model writes a call all the same, as words.
-    let functions = tools.filter(|tools| tools.choice != ToolChoice::None).map(|tools| tools.functions.as_slice());
-    let trimmed = |s: &'_ str| -> String {
-        if dialect.trims { s.trim().to_owned() } else { s.to_owned() }
-    };
-    let effort = dialect.effort(chat.reasoning);
-    let last_user_idx = chat.turns.iter().rposition(|t| matches!(t, Turn::User(_)));
-    let mut out = PromptBuilder::new(tok);
-    let mut system_prefix_len = 0usize;
-    let results = results_in_order(chat.turns);
+    form: Option<CallForm>,
+    out: &mut PromptBuilder<'_>,
+) -> AuthorResult<()> {
+    let form = form.unwrap_or(CallForm::Json);
+    let functions = chat
+        .tools
+        .filter(|tools| !tools.functions.is_empty() && tools.choice != ToolChoice::None)
+        .map(|tools| tools.functions.as_slice());
     let write_parts = |out: &mut PromptBuilder<'_>, parts: &[UserPart<'_>]| -> AuthorResult<()> {
-        for (i, part) in parts.iter().enumerate() {
+        for part in parts {
             match part {
-                UserPart::Text(txt) => {
-                    let mut txt: &str = txt;
-                    if dialect.trims && i == 0 {
-                        txt = txt.trim_start();
-                    }
-                    if dialect.trims && i + 1 == parts.len() {
-                        txt = txt.trim_end();
-                    }
-                    out.text(txt);
-                }
-                UserPart::Media(media) => {
-                    let Some(mm) = model.media else {
-                        return Err(AuthorError::Unsupported {
-                            op: "Request::template".into(),
-                            detail: format!("role '{role}' model has no MediaModel tower to accept multimodal input"),
-                        });
-                    };
-                    let facts = SlotFacts::new(role, slot_config.cloned().unwrap_or(serde_json::Value::Null));
-                    let layout = (mm.layout)(&facts, &media_to_info(media))?;
-                    out.media(media, layout);
-                }
+                UserPart::Text(txt) => out.text(txt),
+                UserPart::Media(media) => out.media(media)?,
             }
         }
         Ok(())
     };
 
-    if dialect.effort_style == EffortStyle::CompactTurn {
-        // Qwen4 emits a dedicated effort system turn first (`Reasoning effort is set to ...`),
-        // followed by any caller system turn as its own `<|im_start|>system` block.
+    if let Some(functions) = functions
+        && !matches!(chat.turns.first(), Some(Turn::System(_)))
+    {
         out.control("<|im_start|>");
         out.text("system\n");
-        out.text(effort);
-        if let Some(functions) = functions {
-            out.len();
-            out.text("\n\n");
-            out.len();
-            form.write_functions(functions, &mut out);
-        }
+        form.write_functions(functions, out);
         out.close();
-        system_prefix_len = out.len();
-    } else if (functions.is_some() || !effort.is_empty()) && !matches!(chat.turns.first(), Some(Turn::System(_))) {
-        out.control("<|im_start|>");
-        out.text("system\n");
-        write_system(form, effort, functions, "", &mut out);
-        out.close();
-        system_prefix_len = out.len();
+        let len = out.len();
+        out.set_system_prefix_len(len);
     }
+
     for (turn_idx, turn) in chat.turns.iter().enumerate() {
         match turn {
             Turn::System(sys) => {
                 out.control("<|im_start|>");
                 out.text("system\n");
-                let sys = trimmed(sys);
-                if dialect.effort_style != EffortStyle::CompactTurn && turn_idx == 0 {
-                    write_system(form, effort, functions, &sys, &mut out);
-                } else {
-                    out.text(&sys);
+                out.text(sys);
+                if turn_idx == 0
+                    && let Some(functions) = functions
+                {
+                    if !sys.is_empty() {
+                        out.text("\n\n");
+                    }
+                    form.write_functions(functions, out);
                 }
                 out.close();
                 if turn_idx == 0 {
-                    system_prefix_len = out.len();
+                    let len = out.len();
+                    out.set_system_prefix_len(len);
                 }
             }
             Turn::User(parts) => {
                 out.open("user");
-                write_parts(&mut out, parts)?;
+                write_parts(out, parts)?;
                 out.close();
             }
             Turn::Assistant(parts) => {
                 out.open("assistant");
-                let thought: String = parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        Part::Thinking(t) => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                let thought = thought.trim();
-                let after_question = last_user_idx.is_none_or(|lu| turn_idx > lu);
-                if dialect.keeps_thinking
-                    || (after_question && (dialect.trims || !thought.is_empty()))
-                {
-                    out.thinking(thought, dialect.compact_thinking);
-                }
                 let (mut words, mut made) = (false, 0);
                 for part in *parts {
                     match part {
                         Part::Thinking(_) => {}
-                        Part::Text(txt) if txt.trim().is_empty() && (dialect.trims || dialect.compact_thinking) => {}
                         Part::Text(txt) => {
                             words |= !txt.is_empty();
-                            if dialect.trims || dialect.compact_thinking {
-                                out.text(txt.trim());
-                            } else {
-                                out.text(txt);
-                            }
+                            out.text(txt);
                         }
                         Part::ToolCall { name, arguments, .. } => {
-                            form.write_call(made, words, name, arguments, &mut out)?;
+                            form.write_call(made, words, name, arguments, out)?;
                             made += 1;
                         }
                     }
                 }
                 out.close();
             }
-            Turn::Tool { .. } => {
+            Turn::Tool { content, .. } => {
                 let is_result = |at: usize| matches!(chat.turns.get(at), Some(Turn::Tool { .. }));
-                form.open_result(turn_idx == 0 || !is_result(turn_idx - 1), &mut out);
-                write_parts(&mut out, results[turn_idx])?;
-                form.close_result(!is_result(turn_idx + 1), &mut out);
+                form.open_result(turn_idx == 0 || !is_result(turn_idx - 1), out);
+                write_parts(out, content)?;
+                form.close_result(!is_result(turn_idx + 1), out);
             }
         }
     }
 
-    let mut generation_prefix = String::new();
     if chat.generation_prompt {
         out.open("assistant");
-        match chat.reasoning {
-            Reasoning::Off if dialect.closes_thinking => {
-                out.thinking("", dialect.compact_thinking);
-                if dialect.compact_thinking {
-                    generation_prefix.push_str("<think></think>");
-                } else {
-                    generation_prefix.push_str("<think>\n\n</think>\n\n");
-                }
-            }
-            Reasoning::Off | Reasoning::Default => {}
-            _ if dialect.opens_thinking => {
-                out.control("<think>");
-                if dialect.compact_thinking {
-                    generation_prefix.push_str("<think>");
-                } else {
-                    out.text("\n");
-                    generation_prefix.push_str("<think>\n");
-                }
-            }
-            _ => {}
-        }
     }
-    out.len();
+    Ok(())
+}
 
-    let template_id = match tok.chat_template() {
-        Some(tmpl) => {
-            let mut h = Sha256::new();
-            h.update(b"strassen.chat_template/1:");
-            h.update(tmpl.as_bytes());
-            let d = h.finish();
-            format!(
-                "chatml-qwen3/1:{:02x}{:02x}{:02x}{:02x}",
-                d[0], d[1], d[2], d[3]
-            )
-        }
-        None => "chatml-qwen3/1".to_owned(),
+/// Render `chat` through `model.chat_dialect` (or the minimal generic ChatML fallback when `None`),
+/// recording turn boundaries and tool-call grammar metadata on the returned [`Tokens`].
+pub fn render_chat_template(
+    role: &str,
+    model: &'static Lm,
+    tok: &Tokenizer,
+    slot_config: Option<&serde_json::Value>,
+    chat: &Chat<'_>,
+) -> AuthorResult<Tokens> {
+    let tools = chat.tools.filter(|tools| !tools.functions.is_empty());
+    let calls_used = chat.turns.iter().any(|turn| match turn {
+        Turn::Tool { .. } => true,
+        Turn::Assistant(parts) => parts.iter().any(|part| matches!(part, Part::ToolCall { .. })),
+        _ => false,
+    });
+    let detected_form = match model.chat_dialect {
+        Some(d) => (d.call_form)(tok.chat_template()),
+        None => Some(CallForm::Json),
     };
-    let mrope_positions = (!out.media_spans.is_empty())
-        .then(|| pack_mrope_planes(&out.mrope_t, &out.mrope_h, &out.mrope_w));
-    let toks = Tokens::from_parts(
-        out.ids,
-        out.media_spans,
-        out.kinds,
-        out.positions,
-        out.turn_boundaries,
-        Some(role.to_owned()),
-        Some(tok.vocab_size()),
-        Some(template_id),
-        generation_prefix,
-        out.rendered,
-        system_prefix_len,
-    )
-    .with_media_mrope(out.media_layouts, mrope_positions, out.next_pos);
-    toks.validate_vocab(tok.vocab_size())?;
-    Ok(Tokens { calls: calls.map(Arc::new), ..toks })
-}
-
-/// What a system turn says: the effort, what the app says and `functions`, in the order its template has them.
-fn write_system(form: CallForm, effort: &str, functions: Option<&[Function]>, says: &str, out: &mut PromptBuilder<'_>) {
-    out.text(effort);
-    let apart = |out: &mut PromptBuilder<'_>, before: bool| if before { out.text("\n\n") };
-    if let Some(functions) = functions.filter(|_| form.before_system()) {
-        apart(out, !effort.is_empty());
-        form.write_functions(functions, out);
-        apart(out, !says.is_empty());
-        out.text(says);
-    } else {
-        apart(out, !effort.is_empty() && !says.is_empty());
-        out.text(says);
-        if let Some(functions) = functions {
-            apart(out, !(effort.is_empty() && says.is_empty()));
-            form.write_functions(functions, out);
+    let form = match detected_form {
+        None if tools.is_some() || calls_used => {
+            return Err(AuthorError::Unsupported {
+                op: "Request::template".into(),
+                detail: format!("role '{role}': this checkpoint's chat template has no functions"),
+            });
         }
+        other => other,
+    };
+    let calls = tools
+        .map(|tools| Calls::new(tools, form.unwrap_or(CallForm::Json)))
+        .transpose()?;
+    let mut out = PromptBuilder::new_for_role(tok, role, model.media, slot_config);
+    match model.chat_dialect {
+        Some(d) => (d.render)(chat, form, &mut out)?,
+        None => render_generic_chatml(chat, form, &mut out)?,
     }
-}
-
-/// What each [`Turn::Tool`] holds, in the order of the calls before them where each is one of theirs: a prompt names no
-/// call beside its result, so a model takes the first for the first call's.
-fn results_in_order<'a>(turns: &[Turn<'a>]) -> Vec<&'a [UserPart<'a>]> {
-    let mut results: Vec<&'a [UserPart<'a>]> = turns
-        .iter()
-        .map(|turn| match turn {
-            Turn::Tool { content, .. } => *content,
-            _ => &[],
-        })
-        .collect();
-    let mut calls: Vec<&str> = Vec::new();
-    let mut at = 0;
-    while at < turns.len() {
-        if let Turn::Assistant(parts) = &turns[at] {
-            calls = parts.iter().filter_map(|part| if let Part::ToolCall { id, .. } = part { Some(id.as_str()) } else { None }).collect();
-        }
-        let ids: Vec<&str> = turns[at..].iter().map_while(|turn| if let Turn::Tool { id, .. } = turn { Some(*id) } else { None }).collect();
-        let places: Option<Vec<usize>> = ids.iter().map(|id| calls.iter().position(|call| call == id)).collect();
-        if let Some(places) = places {
-            let mut run: Vec<_> = places.into_iter().zip(results[at..].iter().copied()).collect();
-            run.sort_by_key(|(place, _)| *place);
-            results[at..].iter_mut().zip(run).for_each(|(result, (_, content))| *result = content);
-        }
-        at += ids.len().max(1);
-    }
-    results
+    out.finish(role, calls)
 }
 
 fn media_to_info(media: &Media) -> MediaInfo {
@@ -4766,166 +4717,6 @@ fn probe_slot_activation_dtype(host: &dyn RequestHost, role: &str) -> DType {
     DType::Bf16
 }
 
-/// Catmull-Rom cubic kernel (`a = -0.5`, matching `PIL.Image.BICUBIC` / PyTorch bicubic).
-#[inline]
-fn cubic_weight(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < 1.0 {
-        (1.5 * ax - 2.5) * ax * ax + 1.0
-    } else if ax < 2.0 {
-        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
-    } else {
-        0.0
-    }
-}
-
-/// Separable bicubic RGB8 resize + `(px / 255.0 - mean) / std` normalization into `[3, out_h, out_w]` F32.
-fn resize_rgb8_bicubic_nchw_f32(
-    rgb8: &[u8],
-    src_w: usize,
-    src_h: usize,
-    dst_w: usize,
-    dst_h: usize,
-    mean: [f32; 3],
-    std: [f32; 3],
-) -> AuthorResult<Vec<f32>> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgb8.len() < src_w * src_h * 3 {
-        return Err(AuthorError::InvalidShape {
-            op: "llm::resize_rgb8_bicubic".into(),
-            detail: format!(
-                "invalid image dims src={}x{} dst={}x{} bytes={}",
-                src_w,
-                src_h,
-                dst_w,
-                dst_h,
-                rgb8.len()
-            ),
-        });
-    }
-    if src_w == dst_w && src_h == dst_h {
-        let plane = dst_h * dst_w;
-        let mut out = vec![0.0_f32; 3 * plane];
-        for idx in 0..plane {
-            let p = idx * 3;
-            for c in 0..3 {
-                let px = f32::from(rgb8[p + c]) / 255.0;
-                out[c * plane + idx] = (px - mean[c]) / std[c];
-            }
-        }
-        return Ok(out);
-    }
-    // Match PIL `Image.BICUBIC` (`ImagingResample`): truncate filter support to `[0, src_len)`
-    // and renormalize over in-bounds taps, clamping the intermediate horizontal pass to [0, 255].
-    let sample_1d = |src_len: usize, dst_len: usize| -> Vec<Vec<(usize, f64)>> {
-        let scale = (src_len as f64) / (dst_len as f64);
-        let support = if scale > 1.0 { 2.0 * scale } else { 2.0 };
-        let inv_scale = if scale > 1.0 { 1.0 / scale } else { 1.0 };
-        let mut table = Vec::with_capacity(dst_len);
-        for d in 0..dst_len {
-            let center = (d as f64 + 0.5) * scale - 0.5;
-            let lo = ((center - support).floor() as isize).max(0);
-            let hi = ((center + support).ceil() as isize).min((src_len as isize) - 1);
-            let mut taps = Vec::new();
-            let mut sum = 0.0_f64;
-            for i in lo..=hi {
-                let w = cubic_weight((i as f64 - center) * inv_scale);
-                if w != 0.0 {
-                    taps.push((i as usize, w));
-                    sum += w;
-                }
-            }
-            if sum != 0.0 {
-                for (_, w) in &mut taps {
-                    *w /= sum;
-                }
-            }
-            table.push(taps);
-        }
-        table
-    };
-
-    let x_taps = sample_1d(src_w, dst_w);
-    let y_taps = sample_1d(src_h, dst_h);
-
-    // Horizontal pass: [src_h, dst_w, 3]
-    let mut tmp = vec![0.0_f64; src_h * dst_w * 3];
-    for sy in 0..src_h {
-        let row_base = sy * src_w * 3;
-        for (dx, taps) in x_taps.iter().enumerate() {
-            let mut acc = [0.0_f64; 3];
-            for &(sx, w) in taps {
-                let p = row_base + sx * 3;
-                acc[0] += f64::from(rgb8[p]) * w;
-                acc[1] += f64::from(rgb8[p + 1]) * w;
-                acc[2] += f64::from(rgb8[p + 2]) * w;
-            }
-            let out_p = (sy * dst_w + dx) * 3;
-            tmp[out_p] = acc[0].clamp(0.0, 255.0);
-            tmp[out_p + 1] = acc[1].clamp(0.0, 255.0);
-            tmp[out_p + 2] = acc[2].clamp(0.0, 255.0);
-        }
-    }
-
-    // Vertical pass + rescale/normalize into NCHW [3, dst_h, dst_w]
-    let plane = dst_h * dst_w;
-    let mut out = vec![0.0_f32; 3 * plane];
-    for (dy, taps) in y_taps.iter().enumerate() {
-        for dx in 0..dst_w {
-            let mut acc = [0.0_f64; 3];
-            for &(sy, w) in taps {
-                let p = (sy * dst_w + dx) * 3;
-                acc[0] += tmp[p] * w;
-                acc[1] += tmp[p + 1] * w;
-                acc[2] += tmp[p + 2] * w;
-            }
-            let dst_idx = dy * dst_w + dx;
-            for c in 0..3 {
-                let px = (acc[c] / 255.0).clamp(0.0, 1.0) as f32;
-                out[c * plane + dst_idx] = (px - mean[c]) / std[c];
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn build_vision_tower_positions_4d(grid: PatchGrid, merge_size: u32) -> AuthorResult<Vec<i32>> {
-    if grid.temporal == 0
-        || grid.height == 0
-        || grid.width == 0
-        || merge_size == 0
-        || !grid.height.is_multiple_of(merge_size)
-        || !grid.width.is_multiple_of(merge_size)
-    {
-        return Err(AuthorError::InvalidShape {
-            op: "llm::build_vision_tower_positions_4d".into(),
-            detail: format!("invalid PatchGrid {grid:?} for merge_size={merge_size}"),
-        });
-    }
-    let hm = grid.height / merge_size;
-    let wm = grid.width / merge_size;
-    let n_patches = (grid.temporal * grid.height * grid.width) as usize;
-    let mut ys = Vec::with_capacity(n_patches);
-    let mut xs = Vec::with_capacity(n_patches);
-    for _t in 0..grid.temporal {
-        for bh in 0..hm {
-            for bw in 0..wm {
-                for mh in 0..merge_size {
-                    for mw in 0..merge_size {
-                        ys.push((bh * merge_size + mh) as i32);
-                        xs.push((bw * merge_size + mw) as i32);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(4 * n_patches);
-    out.extend_from_slice(&ys);
-    out.extend_from_slice(&xs);
-    out.extend_from_slice(&ys);
-    out.extend_from_slice(&xs);
-    Ok(out)
-}
-
 /// Device-resident vision tower outputs ready to be spliced into a text backbone graph with 0 D2H!
 struct EncodedMediaDevice {
     primary_handle: u64,
@@ -4967,7 +4758,7 @@ fn concat_device_rows_axis0(
         .zip(items.iter())
         .map(|(n, (_, d))| (n.as_str(), d.clone()))
         .collect();
-    let slot_configs_owned = host.slot_configs_map().cloned();
+    let slot_configs_owned = host.slot_configs_map().map(std::borrow::Cow::into_owned);
     let graph = Ops::record_multi_with_context(
         role,
         host.ulysses_rank(),
@@ -5081,7 +4872,7 @@ fn encode_media_spans_on_device(
     };
     let act_dtype = probe_slot_activation_dtype(host, role);
     let store_arc = host.artifact_store()?;
-    let slot_configs_owned = host.slot_configs_map().cloned();
+    let slot_configs_owned = host.slot_configs_map().map(std::borrow::Cow::into_owned);
 
     let mut primary_parts: Vec<(u64, TensorDesc)> = Vec::new();
     let mut ds_parts: BTreeMap<usize, Vec<(u64, TensorDesc)>> = BTreeMap::new();
@@ -5156,7 +4947,7 @@ fn encode_media_spans_on_device(
                     let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
                     store.resolve_image(img)?.to_rgb8()?
                 };
-                let nchw = resize_rgb8_bicubic_nchw_f32(
+                let nchw = strassen_media::resize::resize_rgb8_bicubic_pillow_nchw_f32(
                     &rgb8,
                     img.width() as usize,
                     img.height() as usize,
@@ -5164,7 +4955,11 @@ fn encode_media_spans_on_device(
                     out_h,
                     first_tf.mean,
                     first_tf.std,
-                )?;
+                )
+                .map_err(|e| AuthorError::InvalidShape {
+                    op: "llm::resize_rgb8_bicubic".into(),
+                    detail: e.to_string(),
+                })?;
                 VisionPairSource::Still {
                     shape: vec![1, 3, out_h, out_w],
                     nchw: Some(nchw),
@@ -5193,12 +4988,29 @@ fn encode_media_spans_on_device(
                 release_parts(host, &primary_parts, &ds_parts);
                 return Err(AuthorError::Unsupported {
                     op: "llm::encode_media_spans_on_device".into(),
-                    detail: "Audio media encoding is not supported by Qwen3-VL vision tower".into(),
+                    detail: "Audio media encoding is not supported by this vision tower".into(),
                 });
             }
         };
 
-        let tower_pos = build_vision_tower_positions_4d(grid, merge_sz)?;
+        let tower_pos = match mm.positions {
+            Some(build_pos) => {
+                let pos = build_pos(grid, merge_sz)?;
+                if pos.len() != 4 * n_patches {
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(AuthorError::InvalidShape {
+                        op: "MediaModel::positions".into(),
+                        detail: format!(
+                            "expected {} position entries for {grid:?}, got {}",
+                            4 * n_patches,
+                            pos.len()
+                        ),
+                    });
+                }
+                pos
+            }
+            None => vec![0i32; 4 * n_patches],
+        };
         let (batch_frame_shape, total_pairs) = match &pair_source {
             VisionPairSource::Still { shape, .. } => (shape.clone(), 1usize),
             VisionPairSource::Video { pairs, .. } => (vec![2, 3, out_h, out_w], pairs.len()),
@@ -5308,9 +5120,13 @@ fn encode_media_spans_on_device(
                                 return Err(e);
                             }
                         };
-                        let nchw = match resize_rgb8_bicubic_nchw_f32(
+                        let nchw = match strassen_media::resize::resize_rgb8_bicubic_pillow_nchw_f32(
                             &rgb8, fw, fh, out_w, out_h, mean, std,
-                        ) {
+                        )
+                        .map_err(|e| AuthorError::InvalidShape {
+                            op: "llm::resize_rgb8_bicubic".into(),
+                            detail: e.to_string(),
+                        }) {
                             Ok(v) => v,
                             Err(e) => {
                                 host.release_handle(pos_rec.0);
@@ -5948,9 +5764,9 @@ where
         .collect();
 
     let mut window_reqs: Vec<(usize, u32)> = Vec::new();
-    let mut ple_reqs: Vec<RecordedPleEmbedSpec> = Vec::new();
+    let mut host_table_reqs: Vec<RecordedHostTableSpec> = Vec::new();
     let seq_layout = SeqLayout::new().seg("text", graph_len, SegKind::Causal);
-    let slot_configs_owned = host.slot_configs_map().cloned();
+    let slot_configs_owned = host.slot_configs_map().map(std::borrow::Cow::into_owned);
     let graph_res = Ops::record_multi_with_context(
         role,
         host.ulysses_rank(),
@@ -6003,7 +5819,7 @@ where
                 });
             }
             window_reqs = toks.window_requests();
-            ple_reqs = toks.ple_requests();
+            host_table_reqs = toks.host_table_requests();
             let recorded = ops.recorded_taps();
             let mut selected_layers = Vec::with_capacity(spec.taps.ordered.len());
             let mut cached_row_mask: Option<(Vec<usize>, DType, Value<'_>)> = None;
@@ -6102,7 +5918,8 @@ where
     let ord_i32: Vec<i32> = (0..graph_len as i32).collect();
 
     let mut ephemeral = Vec::new();
-    let mut in_handles = Vec::with_capacity(base_descs.len() + window_reqs.len() + ple_reqs.len());
+    let mut in_handles =
+        Vec::with_capacity(base_descs.len() + window_reqs.len() + host_table_reqs.len());
     let prep_res: AuthorResult<()> = (|| {
         for (shape, data) in [
             (vec![graph_len], ids_i32.as_slice()),
@@ -6170,19 +5987,20 @@ where
                 let (whid, _, _) = import_i32_vec(host, vec![graph_len, k], &win)?;
                 ephemeral.push(whid);
                 in_handles.push(whid);
-            } else if let Some(ps) = ple_reqs.iter().find(|p| p.name == name) {
+            } else if let Some(hs) = host_table_reqs.iter().find(|p| p.name == name) {
                 let tok_u32: Vec<u32> = ids_i32.iter().map(|&x| x.max(0) as u32).collect();
-                let raw = gather_ple_embed_bytes(
+                let raw = gather_host_table_bytes(
                     host.weight_resolver(),
                     role,
-                    &ps.spec,
+                    slot_configs_owned.as_ref().and_then(|m| m.get(role)),
+                    &hs.spec,
                     &[],
                     0,
                     &tok_u32,
                     valid_len,
                 )?;
                 let ht = HostTensor::from_raw(
-                    TensorDesc::contiguous(vec![graph_len, ps.spec.concat_dim()], ps.spec.dtype),
+                    TensorDesc::contiguous(vec![graph_len, hs.spec.cols], hs.spec.dtype),
                     raw,
                 )?;
                 let (phid, _, _) = host.import_host_tensor(ht)?;
@@ -6288,68 +6106,51 @@ where
     ))
 }
 
-/// Host-resident PLE n-gram table lookup (0 B GPU VRAM): computes exact 64-bit prime n-gram
-/// row indices over `history_ids[..cursor] ++ token_ids`, gathers only the needed rows via
-/// `WeightResolver::load_weight_rows_f32`, applies optional scalar scale, and packs into
-/// `[seq_len, n_heads * embd_dim]` bytes of `spec.dtype`.
-fn gather_ple_embed_bytes(
+/// Invoke a model-supplied [`HostTableSpec::gather`] function and validate its output byte length
+/// (`[token_ids.len(), spec.cols]` of `spec.dtype`).
+#[allow(clippy::too_many_arguments)]
+fn gather_host_table_bytes(
     resolver: &dyn crate::author::net::WeightResolver,
     role: &str,
-    spec: &PleEmbedSpec,
+    slot_config: Option<&serde_json::Value>,
+    spec: &HostTableSpec,
     history_ids: &[u32],
     cursor: usize,
     token_ids: &[u32],
     valid_rows: usize,
 ) -> AuthorResult<Vec<u8>> {
-    let seq_len = token_ids.len();
-    let n_heads = spec.num_heads();
-    let concat_dim = spec.concat_dim();
-    let tail_keep = spec.ngram_size.saturating_sub(1);
-    let prefix_len = cursor.min(history_ids.len());
-    let tail_start = prefix_len.saturating_sub(tail_keep);
-    let mut scratch = history_ids[tail_start..prefix_len].to_vec();
-    let mut flat_rows: Vec<usize> = Vec::with_capacity(seq_len * n_heads);
-    for (idx, &tok) in token_ids.iter().enumerate() {
-        let eff_tok = if idx < valid_rows {
-            tok
-        } else {
-            spec.eos_token_id
-        };
-        scratch.push(eff_tok);
-        let rows = ple_ngram_hash_exact_u64(
-            &scratch,
-            spec.ngram_size,
-            spec.heads_per_ngram,
-            spec.eos_token_id,
-            &spec.layer_multipliers,
-            &spec.head_offsets,
-            &spec.head_vocab_sizes,
-        );
-        flat_rows.extend_from_slice(&rows);
-    }
-    let mut vals = resolver.load_weight_rows_f32(role, &spec.table, &flat_rows, spec.embd_dim)?;
-    if vals.len() != seq_len * concat_dim {
+    let raw = (spec.gather)(&HostTableCtx {
+        resolver,
+        role,
+        slot_config,
+        payload: spec.payload.as_deref(),
+        tag: &spec.tag,
+        cols: spec.cols,
+        dtype: spec.dtype,
+        history_ids,
+        cursor,
+        token_ids,
+        valid_rows,
+    })?;
+    let expected = token_ids
+        .len()
+        .saturating_mul(spec.cols)
+        .saturating_mul(spec.dtype.byte_size());
+    if raw.len() != expected {
         return Err(AuthorError::InvalidShape {
-            op: "Toks::ple_embed".into(),
+            op: "Toks::host_table".into(),
             detail: format!(
-                "PLE table '{}' returned {} elems for seq_len={seq_len}, concat_dim={concat_dim}",
-                spec.table,
-                vals.len()
+                "host table '{}' returned {} bytes, expected {} ({}x{} {:?})",
+                spec.tag,
+                raw.len(),
+                expected,
+                token_ids.len(),
+                spec.cols,
+                spec.dtype
             ),
         });
     }
-    if let Some(scale_key) = spec.scale_key.as_deref()
-        && let Some(scale) = resolver.load_weight_scalar_f32(role, scale_key)?
-        && (scale - 1.0_f32).abs() > 1e-7
-    {
-        for v in &mut vals {
-            *v *= scale;
-        }
-    }
-    if valid_rows < seq_len {
-        vals[valid_rows * concat_dim..].fill(0.0);
-    }
-    f32_to_dtype_bytes(&vals, spec.dtype)
+    Ok(raw)
 }
 
 #[inline]
@@ -6598,8 +6399,8 @@ fn record_step<'r>(
         inputs.iter().map(|(name, desc)| (name.as_str(), desc.clone())).collect();
 
     let seq_layout = SeqLayout::new().seg("text", n, SegKind::Causal);
-    let slot_configs = host.slot_configs_map().cloned();
-    let (mut kept, mut ple_specs, mut windows) = (Vec::new(), Vec::new(), Vec::new());
+    let slot_configs = host.slot_configs_map().map(std::borrow::Cow::into_owned);
+    let (mut kept, mut host_table_specs, mut windows) = (Vec::new(), Vec::new(), Vec::new());
     let (mut in_place, mut has_hidden) = (false, false);
     let (mut logits_dtype, mut vocab) = (DType::I32, 0);
     let graph = Ops::record_multi_with_context(
@@ -6647,7 +6448,7 @@ fn record_step<'r>(
                     });
                 }
             };
-            ple_specs = toks.ple_requests();
+            host_table_specs = toks.host_table_requests();
             windows = toks.window_requests();
             let mut outs = Vec::new();
             if step.logits {
@@ -6664,7 +6465,7 @@ fn record_step<'r>(
                 outs.push(hidden);
             }
             let next;
-            (kept, next, in_place) = kv.into_recorded();
+            (kept, next, in_place) = kv.into_recorded()?;
             outs.extend(next);
             Ok(outs)
         },
@@ -6676,7 +6477,12 @@ fn record_step<'r>(
         let of = |prefix| kept.iter().position(|k: &Kept| named(prefix, k) == name);
         (of(STATE_INPUT).map(Bound::Kept))
             .or_else(|| of(COPIES_INPUT).map(Bound::Copies))
-            .or_else(|| ple_specs.iter().position(|p| p.name == name).map(Bound::Ple))
+            .or_else(|| {
+                host_table_specs
+                    .iter()
+                    .position(|p| p.name == name)
+                    .map(Bound::HostTable)
+            })
             .or_else(|| {
                 let window = windows.iter().find(|(k, id)| name == format!("tok_window_{k}_{id}"));
                 window.map(|&(k, _)| Bound::Window(k))
@@ -6691,7 +6497,7 @@ fn record_step<'r>(
         graph,
         kept,
         bound,
-        ple_specs,
+        host_table_specs,
         in_place,
         has_hidden,
         logits_dtype,
@@ -6810,15 +6616,19 @@ fn keep_step<'r>(
     for bound in &recorded.bound {
         let text = session.history.ids();
         match *bound {
-            Bound::Ple(i) => looked_up.push(gather_ple_embed_bytes(
-                host.weight_resolver(),
-                &session.role,
-                &recorded.ple_specs[i].spec,
-                text,
-                cursor,
-                step.ids,
-                n,
-            )?),
+            Bound::HostTable(i) => {
+                let slot_configs = host.slot_configs_map();
+                looked_up.push(gather_host_table_bytes(
+                    host.weight_resolver(),
+                    &session.role,
+                    slot_configs.as_deref().and_then(|m| m.get(&session.role)),
+                    &recorded.host_table_specs[i].spec,
+                    text,
+                    cursor,
+                    step.ids,
+                    n,
+                )?)
+            }
             Bound::Window(k) => {
                 let token = |at: usize| match at.checked_sub(cursor) {
                     Some(r) => ids[r],
@@ -6863,7 +6673,7 @@ fn keep_step<'r>(
             Bound::Copies(i) => {
                 FastGraphInput::DeviceDirect(copies[&recorded.kept[i].key].handle_id())
             }
-            Bound::Ple(_) | Bound::Window(_) => {
+            Bound::HostTable(_) | Bound::Window(_) => {
                 FastGraphInput::Host(looked_up.next().map_or(&[], Vec::as_slice))
             }
         });
@@ -7984,10 +7794,12 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                 let mut switch_to_lockstep = false;
                 let thought_left = st.thought_left();
                 if thought_left == 0 && st.forced.is_empty() && st.at_a_place_to_cut() {
-                    // Qwen4 writes no newlines around its tags.
-                    let cut = match self.prompt.generation_prefix() {
-                        "<think>" => THOUGHT_CUT.replace("\n</think>\n\n", "</think>"),
-                        _ => THOUGHT_CUT.to_owned(),
+                    let cut = match model.chat_dialect {
+                        Some(d) => (d.thinking_cutoff)(self.prompt.generation_prefix()),
+                        None => match self.prompt.generation_prefix() {
+                            "<think>" => "</think>".to_owned(),
+                            _ => DEFAULT_THOUGHT_CUT.to_owned(),
+                        },
                     };
                     st.forced = st.tok.encode_with_special_parsing(&cut, true).into();
                 }
@@ -8960,8 +8772,10 @@ mod video_encoding_tests {
             media: Some(MediaModel {
                 layout: two_pair_layout,
                 encode: cross_patch_attn_pair,
+                positions: None,
             }),
             draft: None,
+            chat_dialect: None,
         };
 
         let encode_with_pair1 = |pair1_val: u8| -> Vec<f32> {
@@ -9184,6 +8998,7 @@ mod mtp_auto_tests {
             run: tiny_draft_forward,
             mode: DraftMode::ShiftedOwnKv,
         }),
+        chat_dialect: None,
     };
 
     fn make_weights(lm_head: Vec<f32>, draft_head: Vec<f32>) -> Arc<CheckpointWeightStore> {
@@ -9580,7 +9395,33 @@ mod mtp_auto_tests {
     fn a_thought_ends_at_its_limit_with_room_left_for_the_answer() {
         const SAID: u32 = 5;
         const CLOSE: u32 = 6;
-        // Byte level, as Qwen's: newlines follow `</think>`. Letters it doesn't know are left out.
+        const CUSTOM_CUT: &str = "\n\nw\n</think>\n\n";
+        fn custom_cutoff(prefix: &str) -> String {
+            match prefix {
+                "<think>" => CUSTOM_CUT.replace("\n</think>\n\n", "</think>"),
+                _ => CUSTOM_CUT.to_owned(),
+            }
+        }
+        fn noop_render(_: &Chat<'_>, _: Option<CallForm>, _: &mut PromptBuilder<'_>) -> AuthorResult<()> {
+            Ok(())
+        }
+        fn default_call_form(_: Option<&str>) -> Option<CallForm> {
+            Some(CallForm::Json)
+        }
+        static CUT_MTP_LM: Lm = Lm {
+            forward: tiny_forward,
+            media: None,
+            draft: Some(Draft {
+                run: tiny_draft_forward,
+                mode: DraftMode::ShiftedOwnKv,
+            }),
+            chat_dialect: Some(ChatDialectSpec {
+                render: noop_render,
+                thinking_cutoff: custom_cutoff,
+                call_form: default_call_form,
+            }),
+        };
+        // Byte level: newlines follow `</think>`. Letters it doesn't know are left out.
         let tok = Tokenizer::from_json_value(&serde_json::json!({
             "added_tokens": [
                 {"id": 1, "content": "<|endoftext|>", "special": true},
@@ -9597,7 +9438,7 @@ mod mtp_auto_tests {
             },
         }))
         .unwrap();
-        let cut = tok.encode_with_special_parsing(THOUGHT_CUT, true);
+        let cut = tok.encode_with_special_parsing(CUSTOM_CUT, true);
         assert_eq!(cut, [7, 7, SAID, 7, CLOSE, 7, 7]);
         let all = 2 * cut.len() + 24;
         // The answer to a prompt that opens the thought, from a model that only ever says `says`;
@@ -9623,7 +9464,7 @@ mod mtp_auto_tests {
                 );
                 with_request(&mut host, |req| {
                     let mut s = req.session("m").reusable();
-                    block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, opts))
+                    block_on(req.generate(&mut s, &prompt, &CUT_MTP_LM, opts))
                 })
             };
             let first = ask(vec![2, 3, 4]).unwrap();
@@ -10019,49 +9860,86 @@ mod mtp_auto_tests {
 #[cfg(test)]
 mod template_dialect_tests {
     use super::*;
+    use crate::author::tool_calls::Function;
 
     fn dummy_forward<'g>(_o: &Ops<'g>, _t: &Toks<'g>, _p: &Pos<'g>, _kv: &mut Kv<'g>) -> AuthorResult<LmOut<'g>> {
         Err(AuthorError::Unsupported { op: "dummy".into(), detail: "template test".into() })
     }
 
-    static DUMMY_LM: Lm = Lm { forward: dummy_forward, media: None, draft: None };
+    static DUMMY_LM: Lm = Lm { forward: dummy_forward, media: None, draft: None, chat_dialect: None };
 
-    fn test_tokenizer(template: Option<&str>) -> Tokenizer {
-        let tok = Tokenizer::from_whitespace_vocab(&[
+    fn test_tokenizer() -> Tokenizer {
+        Tokenizer::from_whitespace_vocab(&[
             "<unk>", "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>",
-            "system", "user", "assistant", "guide", "hello", "plan", "reply", "followup",
-            "Reasoning", "effort", "is", "set", "to", "off.", "high.", "low.", "xhigh.",
-        ]);
-        match template {
-            Some(t) => tok.with_chat_template(t),
-            None => tok,
+            "system", "user", "assistant", "guide", "hello", "reply", "followup",
+        ])
+    }
+
+    #[test]
+    fn generic_chatml_fallback_renders_clean_turns_and_hashes_dialect_and_positions_in_semantic_id() {
+        let tok = test_tokenizer();
+        let u1 = [UserPart::Text("hello")];
+        let a1 = [Part::Text("reply".to_owned())];
+        let u2 = [UserPart::Text("followup")];
+        let turns = [Turn::System("guide"), Turn::User(&u1), Turn::Assistant(&a1), Turn::User(&u2)];
+        let chat = Chat { turns: &turns, generation_prompt: true, reasoning: Reasoning::Off, tools: None };
+        let rendered = render_chat_template("llm", &DUMMY_LM, &tok, None, &chat).unwrap();
+        assert_eq!(
+            rendered.effective_prompt(),
+            "<|im_start|>system\nguide<|im_end|>\n\
+             <|im_start|>user\nhello<|im_end|>\n\
+             <|im_start|>assistant\nreply<|im_end|>\n\
+             <|im_start|>user\nfollowup<|im_end|>\n\
+             <|im_start|>assistant\n"
+        );
+        assert_eq!(rendered.generation_prefix(), "");
+
+        // StreamAccumulator sees a closed compact think prefix so it will not open a thinking block.
+        let acc = StreamAccumulator::new(0, "<think></think>", Vec::new(), false);
+        assert!(!acc.in_thinking && !acc.allow_thinking_open);
+
+        fn alt_render(_: &Chat<'_>, _: Option<CallForm>, out: &mut PromptBuilder<'_>) -> AuthorResult<()> {
+            out.text("custom");
+            Ok(())
         }
+        fn alt_cut(_: &str) -> String {
+            "</think>".into()
+        }
+        fn alt_call(_: Option<&str>) -> Option<CallForm> {
+            None
+        }
+        fn dummy_layout(_: &SlotFacts, _: &MediaInfo) -> AuthorResult<MediaLayout> {
+            Ok(MediaLayout { pieces: Vec::new() })
+        }
+        fn dummy_encode<'g>(_: &Ops<'g>, _: &Patches<'g>) -> AuthorResult<MediaRows<'g>> {
+            Err(AuthorError::Unsupported { op: "dummy".into(), detail: "test".into() })
+        }
+        fn dummy_pos(_: PatchGrid, _: u32) -> AuthorResult<Vec<i32>> {
+            Ok(Vec::new())
+        }
+
+        let with_dialect = Lm {
+            chat_dialect: Some(ChatDialectSpec {
+                render: alt_render,
+                thinking_cutoff: alt_cut,
+                call_form: alt_call,
+            }),
+            ..DUMMY_LM
+        };
+        assert_ne!(DUMMY_LM.semantic_id(), with_dialect.semantic_id());
+        assert_ne!(DUMMY_LM, with_dialect);
+
+        let with_media_none = Lm {
+            media: Some(MediaModel { layout: dummy_layout, encode: dummy_encode, positions: None }),
+            ..DUMMY_LM
+        };
+        let with_media_pos = Lm {
+            media: Some(MediaModel { layout: dummy_layout, encode: dummy_encode, positions: Some(dummy_pos) }),
+            ..DUMMY_LM
+        };
+        assert_ne!(with_media_none.semantic_id(), with_media_pos.semantic_id());
+        assert_ne!(with_media_none, with_media_pos);
     }
-
-    fn render(tok: &Tokenizer, turns: &[Turn<'_>], reasoning: Reasoning) -> Tokens {
-        let chat = Chat { turns, generation_prompt: true, reasoning, tools: None };
-        render_chat_template("llm", &DUMMY_LM, tok, None, &chat).expect("render chat template")
-    }
-
-    /// Excerpt of `Qwen4-35B-A3B.jinja`: compact `<think>...</think>`, `preserve_thinking | default(true)`,
-    /// and dedicated `Reasoning effort is set to` system turn with `effort == 'off'`.
-    const QWEN4_TEMPLATE: &str = r#"{%- macro render_content(content) -%}{{- content -}}{%- endmacro -%}
-{%- set effort = 'off' if enable_thinking is false else 'high' -%}
-{%- set preserve_thinking = preserve_thinking | default(true) -%}
-{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}{{- '<|im_end|>\n' -}}
-{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{{- '<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}"#;
-
-    const QWEN35_TEMPLATE: &str = r#"{%- macro render_content(c, v) -%}{{- c -}}{%- endmacro -%}
-{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- else %}{{- '<think>\n' }}{%- endif %}{%- endif %}"#;
-
-    const QWEN3_TEMPLATE: &str = r#"{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}{%- endif %}"#;
-
-    const QWEN38_TEMPLATE: &str = r#"{%- macro render_content(c) -%}{{- c -}}{%- endmacro -%}
-{%- if preserve_thinking is undefined %}{%- endif -%}
-Reasoning effort is set to xhigh. Please think carefully through the task
-{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- else %}{{- '<think>\n' }}{%- endif %}{%- endif %}"#;
-
-    const QWEN25_NON_THINKING_TEMPLATE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
 
     /// Whatever a schema lets through right after a thought, the answer can still go on from.
     #[test]
@@ -10092,79 +9970,6 @@ Reasoning effort is set to xhigh. Please think carefully through the task
                 }
             }
         }
-    }
-
-    #[test]
-    fn qwen4_reasoning_off_emits_effort_off_and_closed_compact_think_block() {
-        let dialect = TemplateDialect::of(Some(QWEN4_TEMPLATE));
-        assert!(dialect.closes_thinking && dialect.opens_thinking && dialect.compact_thinking && dialect.keeps_thinking);
-        assert_eq!(dialect.effort_style, EffortStyle::CompactTurn);
-
-        let tok = test_tokenizer(Some(QWEN4_TEMPLATE));
-        let u1 = [UserPart::Text("hello")];
-        let turns = [Turn::System("guide"), Turn::User(&u1)];
-
-        let off = render(&tok, &turns, Reasoning::Off);
-        assert_eq!(
-            off.effective_prompt(),
-            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
-             <|im_start|>system\nguide<|im_end|>\n\
-             <|im_start|>user\nhello<|im_end|>\n\
-             <|im_start|>assistant\n<think></think>"
-        );
-        assert_eq!(off.generation_prefix(), "<think></think>");
-
-        // StreamAccumulator sees thinking already closed so it will not open a thinking block.
-        let acc = StreamAccumulator::new(0, off.generation_prefix(), Vec::new(), false);
-        assert!(!acc.in_thinking && !acc.allow_thinking_open);
-
-        let on = render(&tok, &turns, Reasoning::On);
-        assert_eq!(
-            on.effective_prompt(),
-            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
-             <|im_start|>system\nguide<|im_end|>\n\
-             <|im_start|>user\nhello<|im_end|>\n\
-             <|im_start|>assistant\n<think>"
-        );
-        assert_eq!(on.generation_prefix(), "<think>");
-
-        // Multi-turn history keeps compact `<think>plan</think>reply` across user turns.
-        let a1 = [Part::Thinking("plan".to_owned()), Part::Text("reply".to_owned())];
-        let u2 = [UserPart::Text("followup")];
-        let multi = render(&tok, &[Turn::User(&u1), Turn::Assistant(&a1), Turn::User(&u2)], Reasoning::Off);
-        assert!(multi.effective_prompt().contains("<|im_start|>assistant\n<think>plan</think>reply<|im_end|>\n"));
-        assert!(multi.effective_prompt().ends_with("<|im_start|>assistant\n<think></think>"));
-    }
-
-    #[test]
-    fn template_dialect_handles_qwen3_qwen35_qwen38_multiline_and_non_thinking_models() {
-        let u1 = [UserPart::Text("hello")];
-        let turns = [Turn::User(&u1)];
-
-        // Qwen3.5: opens `<think>\n` when On, closes `<think>\n\n</think>\n\n` when Off.
-        let off35 = render(&test_tokenizer(Some(QWEN35_TEMPLATE)), &turns, Reasoning::Off);
-        assert!(off35.effective_prompt().ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
-        assert_eq!(off35.generation_prefix(), "<think>\n\n</think>\n\n");
-
-        // Qwen3: leaves `<think>` to model when On, closes `<think>\n\n</think>\n\n` when Off.
-        let tok3 = test_tokenizer(Some(QWEN3_TEMPLATE));
-        assert!(render(&tok3, &turns, Reasoning::On).effective_prompt().ends_with("<|im_start|>assistant\n"));
-        assert!(render(&tok3, &turns, Reasoning::Off).effective_prompt().ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
-
-        // Community template using real newlines inside `<think>\n\n</think>` (no `\n` escape).
-        let d_nl = TemplateDialect::of(Some("{% if enable_thinking is false %}<think>\n\n</think>\n\n{% else %}<think>\n{% endif %}"));
-        assert!(d_nl.closes_thinking && !d_nl.compact_thinking);
-
-        // Qwen3.8 verbose effort stays Verbose and merges EFFORT_XHIGH on Reasoning::On.
-        let d38 = TemplateDialect::of(Some(QWEN38_TEMPLATE));
-        assert_eq!(d38.effort_style, EffortStyle::Verbose);
-        assert!(d38.keeps_thinking && d38.closes_thinking);
-        assert_eq!((d38.effort(Reasoning::Off), d38.effort(Reasoning::On)), ("", EFFORT_XHIGH));
-
-        // Non-thinking Qwen2.5-Instruct template emits bare `<|im_start|>assistant\n`.
-        let off25 = render(&test_tokenizer(Some(QWEN25_NON_THINKING_TEMPLATE)), &turns, Reasoning::Off);
-        assert!(off25.effective_prompt().ends_with("<|im_start|>assistant\n"));
-        assert_eq!(off25.generation_prefix(), "");
     }
 
     #[test]
@@ -10270,11 +10075,11 @@ Reasoning effort is set to xhigh. Please think carefully through the task
         let (nowhere, begins, ends) = ([false; 2], [true, false], [false, true]);
         let page = format!("\n</parameter>\n</function>\n{CALL_END}");
         for (spelled, expected) in [(page.clone(), [false, false, true]), (format!("{page}a\n</parameter>\n</function>\n"), [false, true, true])] {
-            assert_eq!(after("So</think>", ToolChoice::Auto, CallForm::Qwen4, None, &format!("{CALL}\n<function=f>\n<parameter=s>\na"), &spelled), expected);
+            assert_eq!(after("So</think>", ToolChoice::Auto, CallForm::XmlCompact, None, &format!("{CALL}\n<function=f>\n<parameter=s>\na"), &spelled), expected);
         }
         for (form, value, whole) in [
             (CallForm::Json, "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"s\": \"a", "\"}}\n"),
-            (CallForm::Qwen4, "<tool_call>\n<function=f>\n<parameter=s>\na", "\n</parameter>\n</function>\n"),
+            (CallForm::XmlCompact, "<tool_call>\n<function=f>\n<parameter=s>\na", "\n</parameter>\n</function>\n"),
         ] {
             for (choice, answer, written, expected) in [
                 (ToolChoice::Auto, None, "a", begins),
@@ -10287,7 +10092,7 @@ Reasoning effort is set to xhigh. Please think carefully through the task
                 (ToolChoice::Auto, Some(&parameters), "{\"s\": \"a", nowhere),
             ] {
                 // The thought ended by itself, or at its limit.
-                for thought in ["So.\n</think>\n\n", &format!("So{THOUGHT_CUT}"), "So</think>"] {
+                for thought in ["So.\n</think>\n\n", &format!("So{DEFAULT_THOUGHT_CUT}"), "So</think>"] {
                     let [opens, closes, _] = after(thought, choice, form, answer, written, "");
                     assert_eq!([opens, closes], expected, "{form:?} {choice:?} {thought:?} {written:?}");
                 }

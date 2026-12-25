@@ -1017,24 +1017,24 @@ mod wasm_target_tests {
     fn builtin_fallback_for_matches_version_aliases_and_rejects_mismatch() {
         // Unpinned and alias resolution succeed and carry explicit builtin reference.
         let (pkg, fn_name, found, builtin) =
-            builtin_fallback_for("_/ideogram-4.6", Some("image".into()), None)
-                .expect("alias _/ideogram-4.6 resolves");
-        assert_eq!(pkg, "_/ideogram-4-6");
-        assert_eq!(fn_name.as_deref(), Some("image"));
-        assert_eq!(found.card.release, "0.1.0");
+            builtin_fallback_for("_/ph3-image", Some("generate".into()), None)
+                .expect("alias _/ph3-image resolves");
+        assert_eq!(pkg, "_/p-h3-image");
+        assert_eq!(fn_name.as_deref(), Some("generate"));
+        assert_eq!(found.card.release, "0.6.1");
         assert_eq!(found.card.digest(), None);
-        assert_eq!(builtin.package, "_/ideogram-4-6");
+        assert_eq!(builtin.package, "_/p-h3-image");
         assert!(
             found.card.interface.callables.iter().any(|c| c.name == "quantize"),
-            "ideogram-4-6 builtin card must expose quantize entrypoint"
+            "p-h3-image builtin card must expose quantize entrypoint"
         );
 
         // Exact release and `v`-prefixed release both succeed.
-        assert!(builtin_fallback_for("_/ideogram-4-6", None, Some("0.1.0")).is_some());
-        assert!(builtin_fallback_for("_/ideogram-4-6", None, Some("v0.1.0")).is_some());
+        assert!(builtin_fallback_for("_/p-h3-image", None, Some("0.6.1")).is_some());
+        assert!(builtin_fallback_for("_/p-h3-image", None, Some("v0.6.1")).is_some());
 
         // Mismatched release and non-builtin packages must return None.
-        assert!(builtin_fallback_for("_/ideogram-4-6", None, Some("9.9.9")).is_none());
+        assert!(builtin_fallback_for("_/p-h3-image", None, Some("9.9.9")).is_none());
         assert!(builtin_fallback_for("alice/custom-pkg", None, None).is_none());
     }
 

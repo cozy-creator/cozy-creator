@@ -885,7 +885,7 @@ fn canonical_package_name(package_or_tool: &str) -> &str {
 
 /// Actionable user-facing remedy when instruction-based editing (`<edit:name>`) is requested on a
 /// model family that does not support it (such as base SDXL / Pony / Illustrious checkpoints).
-pub const INSTRUCTION_EDIT_UNSUPPORTED_REMEDY: &str = "Use an instruction-editing model such as Qwen-Image 2.1, Fibo-2, MiniMax H3 Image, or P-Image instead, or pass a reference with `<name>` or an explicit `image` / ControlNet `inpaint` input on SDXL.";
+pub const INSTRUCTION_EDIT_UNSUPPORTED_REMEDY: &str = "Use an instruction-editing model such as Qwen-Image 2.1, FLUX.3 Klein, MiniMax H3 Image, or P-H3-Image instead, or pass a reference with `<name>` or an explicit `image` / ControlNet `inpaint` input on SDXL.";
 
 /// Whether `package_or_tool` supports instruction-based image editing (`<edit:name>` / `role: "edit"`),
 /// derived declaratively from the package's `cozy.package/1` manifest (`Callable::supports_instruction_edit`).
@@ -924,8 +924,8 @@ pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<Strin
     if field == "face_identity" {
         return Some(
             "The universal `face_identity` option has been removed. \
-             Call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) \
-             explicitly in a client workflow script instead."
+             Pass portrait references directly in `prompt` (e.g. `<portrait>`) on a \
+             reference-capable model such as Qwen-Image 2.1, FLUX.3 Klein, MiniMax H3 Image, or P-H3-Image instead."
                 .to_owned(),
         );
     }
@@ -942,7 +942,7 @@ pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<Strin
             | "qwen_image2"
             | "qwen-image-2-turbo"
             | "qwen_image_2_turbo" => Some("qwen-image-2"),
-            "ideogram_4_6" | "ideogram-4.6" => Some("ideogram-4-6"),
+            "flux_3_klein" | "flux3_klein" => Some("flux.3-klein"),
             _ => None,
         };
         if let Some(alias) = canonical_alias
@@ -958,7 +958,7 @@ pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<Strin
 pub fn retired_option_remedy(field: &str) -> &'static str {
     match field {
         "face_identity" => {
-            "Remove `face_identity` and call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) explicitly in a client workflow script."
+            "Remove `face_identity` and pass portrait references directly in `prompt` (e.g. `<portrait>`) on a reference-capable model."
         }
         "transparent" => {
             "Remove `transparent` and use `_/birefnet/remove_background` for transparent cutouts."
@@ -1818,14 +1818,9 @@ mod tests {
     fn native_rewriter_metadata_derives_declaratively_from_builtin_manifests() {
         for (tool_id, expected_label, expected_slot) in [
             ("minimax-h3-image/generate", "MiniMax-H3-Image PE", "expander"),
-            ("fibo-2/image", "Fibo-2 VLM", "upsampler"),
             ("qwen-image-2/image", "Qwen-Image 2.1 Enhancer", "expander_t2i"),
             ("flux.3-klein/image", "FLUX.3 Klein Upsampler", "expander"),
             ("p-h3-image/generate", "P-H3-Image Upsampler", "expander"),
-            ("ideogram-4-6/image", "Ideogram 4.6 Magic Prompt", "magic_prompt_lora"),
-            ("ltx-2.5/generate", "LTX-2.5 Gemma-4 Upsampler", "expander"),
-            ("kandinsky-6/generate", "Kandinsky 6.0 Expander", "text_encoder"),
-            ("hunyuan-image-3/image", "HunyuanImage 3.0 Think", "model"),
         ] {
             let tool = crate::builtins::tool_of(tool_id)
                 .unwrap_or_else(|| panic!("expected built-in tool {tool_id}"));
@@ -1843,12 +1838,10 @@ mod tests {
         }
 
         for tool_id in [
-            "sdxl/image",
-            "anima/image",
-            "flux-2/image",
+            "minimax-h3/generate",
             "qwen-image-2/upscale",
             "flux.3-klein/upscale",
-            "ltx-2.5/retake",
+            "birefnet/remove_background",
         ] {
             let tool = crate::builtins::tool_of(tool_id)
                 .unwrap_or_else(|| panic!("expected built-in tool {tool_id}"));
@@ -1889,7 +1882,7 @@ mod tests {
         // Legacy underscore/turbo aliases retain retired-option rejection.
         assert!(retired_option_reason("qwen_image_2", "keep_unchanged").is_some());
         assert!(retired_option_reason("qwen-image-2-turbo", "transparent").is_some());
-        assert!(retired_option_reason("ideogram_4_6", "snapback").is_some());
+        assert!(retired_option_reason("flux_3_klein", "keep_unchanged").is_some());
 
         // Non-generation/non-edit tools (Upscale, PostProcess, LLM) do not advertise supports_edit = Some(true).
         for tool_id in ["qwen-image-2/upscale", "minimax-h3/upscale", "minimax-h3/retake", "qwen4/write"] {
@@ -1904,7 +1897,7 @@ mod tests {
         }
 
         // NativeLlm quantize entrypoints emit ToolRole::Utility (not Llm), and caption is never ephemeral.
-        for pkg in ["qwen3", "qwen3.5", "qwen3.6", "qwen4"] {
+        for pkg in ["qwen3", "qwen3.5", "qwen4"] {
             let iface = crate::builtins::find(pkg).expect(pkg).interface();
             let quantize = iface.callables.iter().find(|c| c.name == "quantize").expect("quantize");
             assert_eq!(quantize.effective_role(), ToolRole::Utility, "{pkg}/quantize role");

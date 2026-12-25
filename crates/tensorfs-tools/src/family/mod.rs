@@ -17,30 +17,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::{Component, Config, Header, Metadata, Value};
 
+#[cfg(feature = "import")]
 macro_rules! family {
     ($name:literal) => {
         include_str!(concat!("../../families/", $name, ".json"))
     };
 }
 
-/// The built-in families.
+/// Canonical built-in family names recognized by TensorFS (available without linking the
+/// `import` JSON key/shape tables so `calcifer` and `cozy-runtime` stay slim).
+pub const FAMILY_NAMES: &[&str] = &["minimax-h3", "qwen-image-2", "flux-3-klein"];
+
+/// Canonical built-in family names recognized by TensorFS.
+pub fn family_names() -> &'static [&'static str] {
+    FAMILY_NAMES
+}
+
+/// The built-in families (embedded only when the `import` feature is enabled).
+#[cfg(feature = "import")]
 pub(crate) const FAMILIES: &[&str] = &[
     family!("minimax-h3"),
-    family!("sdxl"),
-    family!("anima"),
     family!("qwen-image-2"),
-    family!("krea-2"),
-    family!("moss"),
-    family!("ideogram-4-6"),
-    family!("hy-nomas"),
-    family!("flux-2"),
     family!("flux-3-klein"),
-    family!("fibo-2"),
-    family!("hunyuan-image-3"),
-    family!("hidream-o1"),
-    family!("ltx-2-5"),
-    family!("kandinsky-6"),
 ];
+
+#[cfg(not(feature = "import"))]
+pub(crate) const FAMILIES: &[&str] = &[];
 
 /// The form a family's reference is in.
 pub(crate) const CANONICAL: &str = "canonical";
@@ -184,6 +186,7 @@ pub fn same_family(a: &str, b: &str) -> bool {
 }
 
 /// Look up a built-in [`Family`] by either its canonical TensorFS name or its catalog runtime slug.
+#[cfg(feature = "import")]
 pub(crate) fn named(name: &str) -> Option<&'static Family> {
     let canonical = canonical_name(name);
     families().iter().find(|f| f.name == canonical)
@@ -741,25 +744,40 @@ pub fn reverify(metadata: &mut Metadata, components: &[Component]) {
         metadata.remove(FAMILY);
         return;
     };
-    let Some(family) = named(&record.name) else {
-        metadata.remove(FAMILY);
-        return;
-    };
-    let stored: Vec<Stored> = (bases.iter())
-        .map(|c| Stored { name: &c.name, keys: c.tensors.iter().map(|t| (t.key.as_str(), t.shape.as_slice())).collect() })
-        .collect();
-    match family.form_of(&stored) {
-        Ok(form) => {
-            record.form = form;
-            record.components.retain(|c, _| bases.iter().any(|b| &b.name == c));
-            for b in &bases {
-                record.components.entry(b.name.clone()).or_insert_with(|| b.name.clone());
-            }
+    #[cfg(not(feature = "import"))]
+    {
+        // Standalone runtime builds (`cozy-runtime` without `import`) do not link family key/shape
+        // JSON tables; keep `family.components` truthful when components are dropped/emptied and
+        // strip the family claim if none of the recorded components survive.
+        record.components.retain(|c, _| bases.iter().any(|b| &b.name == c));
+        if record.components.is_empty() {
+            metadata.remove(FAMILY);
+        } else {
             metadata.insert(FAMILY.into(), record.value());
         }
-        Err(why) => {
-            tracing::info!("no {} family on this checkpoint: {why}", record.name);
+    }
+    #[cfg(feature = "import")]
+    {
+        let Some(family) = named(&record.name) else {
             metadata.remove(FAMILY);
+            return;
+        };
+        let stored: Vec<Stored> = (bases.iter())
+            .map(|c| Stored { name: &c.name, keys: c.tensors.iter().map(|t| (t.key.as_str(), t.shape.as_slice())).collect() })
+            .collect();
+        match family.form_of(&stored) {
+            Ok(form) => {
+                record.form = form;
+                record.components.retain(|c, _| bases.iter().any(|b| &b.name == c));
+                for b in &bases {
+                    record.components.entry(b.name.clone()).or_insert_with(|| b.name.clone());
+                }
+                metadata.insert(FAMILY.into(), record.value());
+            }
+            Err(why) => {
+                tracing::info!("no {} family on this checkpoint: {why}", record.name);
+                metadata.remove(FAMILY);
+            }
         }
     }
 }
@@ -843,7 +861,7 @@ impl Adapter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "import"))]
 mod tests {
     use super::*;
     use crate::format::{Body, ClassRef, Dtype, Location, ObjectRef, Pipeline, Tensor};
@@ -890,380 +908,41 @@ mod tests {
         .expect("valid synthetic header")
     }
 
-    fn flux2_klein_transformer_keys(hidden: u64, context_in: u64, double_blocks: u64, single_blocks: u64) -> Vec<(String, Vec<u64>)> {
-        let mut keys = vec![
-            ("context_embedder.weight".into(), vec![hidden, context_in]),
-            ("double_stream_modulation_img.linear.weight".into(), vec![hidden * 6, hidden]),
-            ("double_stream_modulation_txt.linear.weight".into(), vec![hidden * 6, hidden]),
-            ("norm_out.linear.weight".into(), vec![hidden * 2, hidden]),
-            ("proj_out.weight".into(), vec![128, hidden]),
-            ("single_stream_modulation.linear.weight".into(), vec![hidden * 3, hidden]),
-            ("time_guidance_embed.timestep_embedder.linear_1.weight".into(), vec![hidden, 256]),
-            ("time_guidance_embed.timestep_embedder.linear_2.weight".into(), vec![hidden, hidden]),
-            ("x_embedder.weight".into(), vec![hidden, 128]),
-        ];
-        for i in 0..double_blocks {
-            for suffix in [
-                "attn.add_k_proj.weight",
-                "attn.add_q_proj.weight",
-                "attn.add_v_proj.weight",
-                "attn.to_add_out.weight",
-                "attn.to_k.weight",
-                "attn.to_out.0.weight",
-                "attn.to_q.weight",
-                "attn.to_v.weight",
-            ] {
-                keys.push((format!("transformer_blocks.{i}.{suffix}"), vec![hidden, hidden]));
-            }
-            for suffix in ["attn.norm_added_k.weight", "attn.norm_added_q.weight", "attn.norm_k.weight", "attn.norm_q.weight"] {
-                keys.push((format!("transformer_blocks.{i}.{suffix}"), vec![128]));
-            }
-            for ff in ["ff", "ff_context"] {
-                keys.push((format!("transformer_blocks.{i}.{ff}.linear_in.weight"), vec![hidden * 6, hidden]));
-                keys.push((format!("transformer_blocks.{i}.{ff}.linear_out.weight"), vec![hidden, hidden * 3]));
-            }
-        }
-        for i in 0..single_blocks {
-            keys.push((format!("single_transformer_blocks.{i}.attn.norm_k.weight"), vec![128]));
-            keys.push((format!("single_transformer_blocks.{i}.attn.norm_q.weight"), vec![128]));
-            keys.push((format!("single_transformer_blocks.{i}.attn.to_out.weight"), vec![hidden, hidden * 4]));
-            keys.push((format!("single_transformer_blocks.{i}.attn.to_qkv_mlp_proj.weight"), vec![hidden * 9, hidden]));
-        }
-        keys
-    }
-
-    fn qwen3_text_encoder_keys(hidden: u64, intermediate: u64, q_dim: u64, kv_dim: u64, has_lm_head: bool) -> Vec<(String, Vec<u64>)> {
-        let mut keys = vec![
-            ("model.embed_tokens.weight".into(), vec![151936, hidden]),
-            ("model.norm.weight".into(), vec![hidden]),
-        ];
-        if has_lm_head {
-            keys.push(("lm_head.weight".into(), vec![151936, hidden]));
-        }
-        for i in 0..36 {
-            keys.push((format!("model.layers.{i}.input_layernorm.weight"), vec![hidden]));
-            keys.push((format!("model.layers.{i}.post_attention_layernorm.weight"), vec![hidden]));
-            keys.push((format!("model.layers.{i}.mlp.down_proj.weight"), vec![hidden, intermediate]));
-            keys.push((format!("model.layers.{i}.mlp.gate_proj.weight"), vec![intermediate, hidden]));
-            keys.push((format!("model.layers.{i}.mlp.up_proj.weight"), vec![intermediate, hidden]));
-            keys.push((format!("model.layers.{i}.self_attn.k_norm.weight"), vec![128]));
-            keys.push((format!("model.layers.{i}.self_attn.q_norm.weight"), vec![128]));
-            keys.push((format!("model.layers.{i}.self_attn.k_proj.weight"), vec![kv_dim, hidden]));
-            keys.push((format!("model.layers.{i}.self_attn.v_proj.weight"), vec![kv_dim, hidden]));
-            keys.push((format!("model.layers.{i}.self_attn.q_proj.weight"), vec![q_dim, hidden]));
-            keys.push((format!("model.layers.{i}.self_attn.o_proj.weight"), vec![hidden, q_dim]));
-        }
-        keys
-    }
-
-    fn flux2_vae_keys() -> Vec<(String, Vec<u64>)> {
-        named("flux-2").unwrap().components["vae"].keys.clone()
-    }
-
     #[test]
-    fn all_builtin_families_parse() {
+    fn all_builtin_families_parse_and_match_family_names() {
         assert_eq!(families().len(), FAMILIES.len());
-        let flux2 = named("flux-2").expect("flux-2 family");
-        assert!(flux2.forms.contains_key("klein-9b"));
-        assert!(flux2.forms.contains_key("klein-4b"));
+        assert_eq!(families().len(), 3);
+        let parsed_names: Vec<&str> = families().iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(parsed_names.as_slice(), family_names());
         assert!(named("minimax-h3").expect("minimax-h3").forms.contains_key("curve"));
-        assert!(named("ideogram-4-6").expect("ideogram-4-6").forms.contains_key("fused"));
-        let k6 = named("kandinsky-6").expect("kandinsky-6 family");
-        assert!(k6.forms.contains_key("pro"));
-        assert!(k6.forms.contains_key("lite"));
-        assert!(k6.forms.contains_key("lite-distill"));
+        assert!(named("qwen-image-2").is_some());
+        assert!(named("flux-3-klein").is_some());
     }
 
     #[test]
-    fn ideogram_4_6_detects_canonical_529_and_fused_461_forms() {
-        let fam = named("ideogram-4-6").expect("ideogram-4-6 family");
-        let canonical_keys = fam.components["transformer"].keys.clone();
-        assert_eq!(canonical_keys.len(), 529);
-
+    fn flux_3_klein_detects_canonical_and_reverify_preserves_family() {
+        let fam = named("flux-3-klein").expect("flux-3-klein family");
         let header = make_header(
-            ("diffusers", "0.41.0", "Ideogram46Pipeline"),
+            ("diffusers", "0.37.0", "Flux3DistilledModularPipeline"),
             vec![
-                make_component(
-                    "transformer",
-                    ("diffusers", "0.41.0", "Ideogram46Transformer2DModel"),
-                    canonical_keys,
-                ),
-                make_component(
-                    "text_encoder",
-                    ("transformers", "4.57.0", "Qwen3VLModel"),
-                    fam.components["text_encoder"].keys.clone(),
-                ),
-                make_component(
-                    "vae",
-                    ("diffusers", "0.41.0", "AutoencoderKLFlux2"),
-                    fam.components["vae"].keys.clone(),
-                ),
+                make_component("transformer", ("diffusers", "0.37.0", "Flux3Transformer2DModel"), fam.components["transformer"].keys.clone()),
+                make_component("text_encoder", ("transformers", "4.56.1", "Qwen3VLForConditionalGeneration"), fam.components["text_encoder"].keys.clone()),
+                make_component("vae", ("diffusers", "0.37.0", "AutoencoderKLFlux2"), fam.components["vae"].keys.clone()),
             ],
         );
-        let facts = Facts::of(&header).expect("ideogram-4-6 canonical facts");
+        let facts = Facts::of(&header).expect("flux-3-klein facts");
         assert!(!facts.lora);
-        assert_eq!(facts.family.as_deref(), Some("ideogram-4-6"));
-        let record = Record::of(&header).expect("ideogram-4-6 canonical record");
-        assert_eq!(record.name, "ideogram-4-6");
+        assert_eq!(facts.family.as_deref(), Some("flux-3-klein"));
+        let record = Record::of(&header).expect("flux-3-klein record");
+        assert_eq!(record.name, "flux-3-klein");
         assert_eq!(record.form, CANONICAL);
-
-        let fused_expected = fam.expected("transformer", "fused").expect("fused form");
-        assert_eq!(fused_expected.len(), 461);
-        let fused_keys: Vec<(String, Vec<u64>)> = fused_expected
-            .into_iter()
-            .map(|(k, s)| (k, s.into_iter().map(|d| d.expect("concrete dim")).collect()))
-            .collect();
-        let fused_header = make_header(
-            ("ideogram4", "0.1.0", "Ideogram4_6Pipeline"),
-            vec![make_component(
-                "transformer",
-                ("ideogram4", "0.1.0", "Ideogram4_6Transformer"),
-                fused_keys,
-            )],
-        );
-        let fused_record = Record::of(&fused_header).expect("ideogram-4-6 fused record");
-        assert_eq!(fused_record.name, "ideogram-4-6");
-        assert_eq!(fused_record.form, "fused");
-    }
-
-    #[test]
-    fn hy_nomas_detects_canonical_2268_dit_dcae_v_and_opt_in_pixelumm() {
-        let fam = named("hy-nomas").expect("hy-nomas family");
-        let dit_keys = fam.components["transformer"].keys.clone();
-        let vae_keys = fam.components["vae"].keys.clone();
-        let te_keys = fam.components["text_encoder"].keys.clone();
-        let px_keys = fam.components["decoder"].keys.clone();
-        assert_eq!(dit_keys.len(), 2268);
-        assert_eq!(vae_keys.len(), 340);
-        assert_eq!(te_keys.len(), 338);
-        assert_eq!(px_keys.len(), 476);
-
-        let clean_header = make_header(
-            ("diffusers", "0.42.0.dev0", "HyNomasPipeline"),
-            vec![
-                make_component(
-                    "transformer",
-                    ("diffusers", "0.42.0.dev0", "HyNomasTransformer3DModel"),
-                    dit_keys.clone(),
-                ),
-                make_component("vae", ("hy_nomas", "1.0.0", "AutoencoderDCAEV"), vae_keys),
-                make_component(
-                    "text_encoder",
-                    ("transformers", "5.20.2", "Qwen2_5_VLTextModel"),
-                    te_keys.clone(),
-                ),
-            ],
-        );
-        let clean_facts = Facts::of(&clean_header).expect("hy-nomas clean facts");
-        assert!(!clean_facts.lora);
-        assert_eq!(clean_facts.family.as_deref(), Some("hy-nomas"));
-        let clean_record = Record::of(&clean_header).expect("hy-nomas clean record");
-        assert_eq!(clean_record.name, "hy-nomas");
-        assert_eq!(clean_record.form, CANONICAL);
-
-        let px_header = make_header(
-            ("diffusers", "0.42.0.dev0", "HyNomasPipeline"),
-            vec![
-                make_component(
-                    "transformer",
-                    ("diffusers", "0.42.0.dev0", "HyNomasTransformer3DModel"),
-                    dit_keys,
-                ),
-                make_component(
-                    "decoder",
-                    ("diffusers", "0.42.0.dev0", "PixelUMMDecoder"),
-                    px_keys,
-                ),
-                make_component(
-                    "text_encoder",
-                    ("transformers", "5.20.2", "Qwen2_5_VLTextModel"),
-                    te_keys,
-                ),
-            ],
-        );
-        let px_record = Record::of(&px_header).expect("hy-nomas pixelumm record");
-        assert_eq!(px_record.name, "hy-nomas");
-        assert_eq!(px_record.form, CANONICAL);
-    }
-
-    #[test]
-    fn kandinsky6_verifies_pro_distill_pro_lite_and_lite_distill_forms() {
-        let k6 = named("kandinsky-6").expect("kandinsky-6 family");
-        assert_eq!(k6.components["transformer"].keys.len(), 4471);
-        assert_eq!(k6.components["vae"].keys.len(), 248);
-        assert_eq!(k6.components["audio_vae"].keys.len(), 726);
-        assert_eq!(k6.components["vocoder"].keys.len(), 667);
-        assert_eq!(k6.components["text_encoder"].keys.len(), 729);
-        assert_eq!(k6.components["text_encoder_2"].keys.len(), 196);
-
-        // Verify expected key counts & output head shapes for all 4 forms.
-        let pro_distill = k6.expected("transformer", CANONICAL).expect("canonical pro-distill");
-        assert_eq!(pro_distill.len(), 4471);
-        assert_eq!(pro_distill["out_layer.out_layer.weight"], vec![Some(640), Some(4096)]);
-        assert_eq!(pro_distill["audio_out_layer.out_layer.weight"], vec![Some(400), Some(2048)]);
-
-        let pro_base = k6.expected("transformer", "pro").expect("pro base");
-        assert_eq!(pro_base.len(), 4471);
-        assert_eq!(pro_base["out_layer.out_layer.weight"], vec![Some(64), Some(4096)]);
-        assert_eq!(pro_base["audio_out_layer.out_layer.weight"], vec![Some(40), Some(2048)]);
-
-        let lite_base = k6.expected("transformer", "lite").expect("lite base");
-        assert_eq!(lite_base.len(), 2399);
-        assert_eq!(lite_base["out_layer.out_layer.weight"], vec![Some(64), Some(1792)]);
-        assert_eq!(lite_base["audio_out_layer.out_layer.weight"], vec![Some(40), Some(896)]);
-        assert_eq!(
-            lite_base["visual_transformer_blocks.31.va_modulation.out_layer.weight"],
-            vec![Some(4480), Some(512)]
-        );
-        assert!(!lite_base.contains_key("visual_transformer_blocks.32.va_modulation.out_layer.weight"));
-
-        let lite_distill = k6.expected("transformer", "lite-distill").expect("lite distill");
-        assert_eq!(lite_distill.len(), 2399);
-        assert_eq!(lite_distill["out_layer.out_layer.weight"], vec![Some(640), Some(1792)]);
-        assert_eq!(lite_distill["audio_out_layer.out_layer.weight"], vec![Some(400), Some(896)]);
-
-        // End-to-end header detection for Lite-distill across all 6 components.
-        let lite_distill_keys: Vec<(String, Vec<u64>)> = lite_distill
-            .iter()
-            .map(|(k, s)| (k.clone(), s.iter().map(|d| d.unwrap()).collect()))
-            .collect();
-        let header = make_header(
-            ("diffusers", "0.40.0.dev0", "Kandinsky6TI2VAPipeline"),
-            vec![
-                make_component("transformer", ("diffusers", "0.40.0.dev0", "Kandinsky6Transformer3DModel"), lite_distill_keys),
-                make_component("vae", ("diffusers", "0.32.0.dev0", "AutoencoderKLHunyuanVideo"), k6.components["vae"].keys.clone()),
-                make_component("audio_vae", ("diffusers", "0.41.0.dev0", "MMAudioVAE"), k6.components["audio_vae"].keys.clone()),
-                make_component("vocoder", ("diffusers", "0.40.0.dev0", "MMAudioVocoder"), k6.components["vocoder"].keys.clone()),
-                make_component("text_encoder", ("transformers", "4.41.2", "Qwen2_5_VLForConditionalGeneration"), k6.components["text_encoder"].keys.clone()),
-                make_component("text_encoder_2", ("transformers", "5.14.1", "CLIPTextModel"), k6.components["text_encoder_2"].keys.clone()),
-            ],
-        );
-        let facts = Facts::of(&header).expect("kandinsky-6 facts");
-        assert!(!facts.lora);
-        assert_eq!(facts.family.as_deref(), Some("kandinsky-6"));
-        let record = Record::of(&header).expect("kandinsky-6 record");
-        assert_eq!(record.name, "kandinsky-6");
-        assert_eq!(record.form, "lite-distill");
-    }
-
-    #[test]
-    fn flux2_dev_canonical_still_detects_flux2() {
-        let flux2 = named("flux-2").unwrap();
-        let header = make_header(
-            ("diffusers", "0.37.0", "Flux2Pipeline"),
-            vec![
-                make_component("transformer", ("diffusers", "0.37.0", "Flux2Transformer2DModel"), flux2.components["transformer"].keys.clone()),
-                make_component("text_encoder", ("transformers", "4.56.1", "Mistral3ForConditionalGeneration"), flux2.components["text_encoder"].keys.clone()),
-                make_component("vae", ("diffusers", "0.37.0", "AutoencoderKLFlux2"), flux2_vae_keys()),
-            ],
-        );
-        let facts = Facts::of(&header).expect("facts");
-        assert!(!facts.lora);
-        assert_eq!(facts.family.as_deref(), Some("flux-2"));
-        let record = Record::of(&header).expect("record");
-        assert_eq!(record.name, "flux-2");
-        assert_eq!(record.form, CANONICAL);
-    }
-
-    #[test]
-    fn flux2_klein_9b_auto_detects_flux2_across_all_components() {
-        let tr = flux2_klein_transformer_keys(4096, 12288, 8, 24);
-        let te = qwen3_text_encoder_keys(4096, 12288, 4096, 1024, true);
-        let vae = flux2_vae_keys();
-        assert_eq!(tr.len(), 233);
-        assert_eq!(te.len(), 399);
-        assert_eq!(vae.len(), 251);
-
-        let header = make_header(
-            ("diffusers", "0.37.0.dev0", "Flux2KleinPipeline"),
-            vec![
-                make_component("text_encoder", ("transformers", "4.56.1", "Qwen3ForCausalLM"), te),
-                make_component("transformer", ("diffusers", "0.37.0.dev0", "Flux2Transformer2DModel"), tr),
-                make_component("vae", ("diffusers", "0.37.0.dev0", "AutoencoderKLFlux2"), vae),
-            ],
-        );
-
-        let facts = Facts::of(&header).expect("facts");
-        assert!(!facts.lora);
-        assert_eq!(facts.family.as_deref(), Some("flux-2"));
-
-        let record = Record::of(&header).expect("record");
-        assert_eq!(record.name, "flux-2");
-        assert_eq!(record.form, "klein-9b");
-
-        // Full multi-component form verification (used by ingest verify & reverify).
-        let flux2 = named("flux-2").unwrap();
-        let stored: Vec<Stored> = header
-            .components()
-            .iter()
-            .map(|c| Stored { name: &c.name, keys: c.tensors.iter().map(|t| (t.key.as_str(), t.shape.as_slice())).collect() })
-            .collect();
-        assert_eq!(flux2.form_of(&stored).as_deref(), Ok("klein-9b"));
-
-        // reverify preserves flux-2 klein-9b across derived lanes (e.g. int8 quantization).
-        let mut metadata = Metadata::new();
-        metadata.insert(FAMILY.into(), record.value());
-        reverify(&mut metadata, header.components());
-        let reverified = Record::read(&metadata).expect("reverified family");
-        assert_eq!(reverified.name, "flux-2");
-        assert_eq!(reverified.form, "klein-9b");
-    }
-
-    #[test]
-    fn flux2_klein_4b_auto_detects_flux2_across_all_components() {
-        let tr = flux2_klein_transformer_keys(3072, 7680, 5, 20);
-        let te = qwen3_text_encoder_keys(2560, 9728, 4096, 1024, false);
-        let vae = flux2_vae_keys();
-        assert_eq!(tr.len(), 169);
-        assert_eq!(te.len(), 398);
-        assert_eq!(vae.len(), 251);
-
-        let header = make_header(
-            ("diffusers", "0.37.0.dev0", "Flux2KleinPipeline"),
-            vec![
-                make_component("text_encoder", ("transformers", "4.56.1", "Qwen3ForCausalLM"), te),
-                make_component("transformer", ("diffusers", "0.37.0.dev0", "Flux2Transformer2DModel"), tr),
-                make_component("vae", ("diffusers", "0.37.0.dev0", "AutoencoderKLFlux2"), vae),
-            ],
-        );
-
-        let facts = Facts::of(&header).expect("facts");
-        assert!(!facts.lora);
-        assert_eq!(facts.family.as_deref(), Some("flux-2"));
-
-        let record = Record::of(&header).expect("record");
-        assert_eq!(record.name, "flux-2");
-        assert_eq!(record.form, "klein-4b");
-
-        let flux2 = named("flux-2").unwrap();
-        let stored: Vec<Stored> = header
-            .components()
-            .iter()
-            .map(|c| Stored { name: &c.name, keys: c.tensors.iter().map(|t| (t.key.as_str(), t.shape.as_slice())).collect() })
-            .collect();
-        assert_eq!(flux2.form_of(&stored).as_deref(), Ok("klein-4b"));
 
         let mut metadata = Metadata::new();
         metadata.insert(FAMILY.into(), record.value());
         reverify(&mut metadata, header.components());
         let reverified = Record::read(&metadata).expect("reverified family");
-        assert_eq!(reverified.name, "flux-2");
-        assert_eq!(reverified.form, "klein-4b");
-    }
-
-    #[test]
-    fn mismatched_klein_shapes_do_not_falsely_match_flux2() {
-        let mut tr = flux2_klein_transformer_keys(4096, 12288, 8, 24);
-        tr.pop();
-        let header = make_header(
-            ("diffusers", "0.37.0.dev0", "Flux2KleinPipeline"),
-            vec![
-                make_component("transformer", ("diffusers", "0.37.0.dev0", "Flux2Transformer2DModel"), tr),
-                make_component("text_encoder", ("transformers", "4.56.1", "Qwen3ForCausalLM"), qwen3_text_encoder_keys(4096, 12288, 4096, 1024, true)),
-                make_component("vae", ("diffusers", "0.37.0.dev0", "AutoencoderKLFlux2"), flux2_vae_keys()),
-            ],
-        );
-        assert_eq!(Facts::of(&header).and_then(|f| f.family), None);
+        assert_eq!(reverified.name, "flux-3-klein");
+        assert_eq!(reverified.form, CANONICAL);
     }
 
     #[test]
@@ -1279,25 +958,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_family_slugs_reconcile_all_five_drifting_pairs() {
-        let pairs = [
-            ("flux2", "flux-2"),
-            ("flux3-klein", "flux-3-klein"),
-            ("krea2", "krea-2"),
-            ("ltx25", "ltx-2-5"),
-            ("moss-image", "moss"),
-        ];
-        for (catalog_slug, tfs_slug) in pairs {
-            assert_eq!(canonical_name(catalog_slug), tfs_slug);
-            assert_eq!(canonical_name(tfs_slug), tfs_slug);
-            assert!(same_family(catalog_slug, tfs_slug));
-            assert!(same_family(tfs_slug, catalog_slug));
-            let a = named(catalog_slug).unwrap_or_else(|| panic!("missing family for {catalog_slug}"));
-            let b = named(tfs_slug).unwrap_or_else(|| panic!("missing family for {tfs_slug}"));
-            assert_eq!(a.name, b.name);
-            assert_eq!(a.name, tfs_slug);
-        }
-        assert!(!same_family("flux2", "krea2"));
-        assert!(!same_family("moss-image", "ltx25"));
+    fn canonical_family_slugs_reconcile_active_and_historical_pairs() {
+        assert_eq!(canonical_name("flux3-klein"), "flux-3-klein");
+        assert_eq!(canonical_name("flux-3-klein"), "flux-3-klein");
+        assert!(same_family("flux3-klein", "flux-3-klein"));
+        assert!(same_family("flux-3-klein", "flux3-klein"));
+        assert_eq!(named("flux3-klein").unwrap().name, "flux-3-klein");
+        assert_eq!(named("flux-3-klein").unwrap().name, "flux-3-klein");
+        assert!(!same_family("flux3-klein", "minimax-h3"));
     }
 }

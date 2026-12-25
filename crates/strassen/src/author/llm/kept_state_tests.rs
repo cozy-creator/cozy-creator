@@ -10,6 +10,7 @@ use crate::author::ops::Bias;
 use crate::author::pending::block_on;
 use crate::author::pipeline::{OperationId, RequestSpec};
 use crate::author::session::AuthorSession;
+use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::HardwareBudget;
 use crate::{Engine, SmArch};
@@ -109,27 +110,68 @@ fn block<'g>(
     let last = last(o, x, kv)?;
     let x = o.add(x, o.add(o.scale(lagged, 0.4)?, o.scale(last, 0.3)?)?)?;
 
-    let mask = kv.qsa_mask(
-        o,
-        0,
-        &QsaSpec {
-            idx_q: o.reshape(x, [1, n, 1, D])?,
-            idx_k_raw: x,
-            pos_ids: p.ids(),
-            k_norm_weight: "idx_norm.weight",
-            n_idx_heads: 1,
-            idx_dim: D,
-            kpool: POOL,
-            top_k_blocks: 1,
-            rope_dim: 0,
-            rope_interleaved: false,
-            rope_theta: 10_000.0,
-            mrope_sections: [0; 4],
-            eps: 1e-6,
-            zero_centered_k_norm: false,
-            mask_dtype: DType::Fp16,
-        },
-    )?;
+    let cursor = kv.step_cursor();
+    let mask = if cursor.stateless {
+        o.qsa_index_mask(
+            "qsa_mask",
+            o.reshape(x, [1, n, 1, D])?,
+            x,
+            p.ids(),
+            None,
+            cursor.valid_q_len,
+            None,
+            None,
+            None,
+            "idx_norm.weight",
+            1,
+            D,
+            POOL,
+            1,
+            0,
+            false,
+            10_000.0,
+            [0; 4],
+            1e-6,
+            false,
+            false,
+            DType::Fp16,
+        )?
+        .0
+    } else {
+        let max_pools = (cursor.kv_cap / POOL).max(1);
+        let rows_desc = |r| TensorDesc::contiguous(vec![r, D], DType::F32);
+        let kc_in = kv.declare_in_place_rows(0, "qsa_keys", rows_desc(cursor.kv_cap))?;
+        let pk_in = kv.declare_in_place_rows(0, "qsa_pools", rows_desc(max_pools))?;
+        let (mask, updated) = o.qsa_index_mask(
+            "qsa_mask",
+            o.reshape(x, [1, n, 1, D])?,
+            x,
+            p.ids(),
+            cursor.prefix_len,
+            cursor.valid_q_len,
+            Some(kc_in),
+            Some(pk_in),
+            cursor.scatter_pos,
+            "idx_norm.weight",
+            1,
+            D,
+            POOL,
+            1,
+            0,
+            false,
+            10_000.0,
+            [0; 4],
+            1e-6,
+            false,
+            cursor.scatter_into_prefix,
+            DType::Fp16,
+        )?;
+        if let Some((keys, pools)) = updated.filter(|_| !cursor.scatter_into_prefix) {
+            kv.commit_in_place_rows(o, 0, "qsa_keys", keys)?;
+            kv.commit_in_place_rows(o, 0, "qsa_pools", pools)?;
+        }
+        mask
+    };
     // Two query heads, of which one asks for the opposite, share each of two heads of keys and values.
     let (minus, other) = (o.scale(x, -1.0)?, o.scale(x, -0.7)?);
     let heads = |rows: &[Value<'g>]| {
@@ -182,6 +224,7 @@ macro_rules! model {
             media: Some(MediaModel {
                 layout: picture_layout,
                 encode: picture_rows,
+                positions: None,
             }),
             draft: Some(Draft {
                 run: |o, t, target, p, kv| {
@@ -191,6 +234,7 @@ macro_rules! model {
                 },
                 mode: DraftMode::ShiftedOwnKv,
             }),
+            chat_dialect: None,
         }
     };
 }
@@ -878,6 +922,7 @@ fn state_of_ones_own_cannot_take_the_names_of_attends_rows() {
         },
         media: None,
         draft: None,
+        chat_dialect: None,
     };
     everywhere(|host, _| {
         with_request(host, |req| {

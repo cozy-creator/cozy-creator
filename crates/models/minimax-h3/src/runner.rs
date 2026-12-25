@@ -2252,13 +2252,13 @@ mod tests {
 
     fn run_static_proj_for_test(
         host: &mut HostAuthorSession,
-        ctx: &mut strassen_model::RunCtx<'_>,
+        env: &mut strassen_model::InvocationEnv<'_>,
         cfg: &MinimaxH3Config,
         runs: &[H3StaticRun],
         text_in: &Option<HostTensor>,
     ) -> strassen_model::Result<HostTensor> {
-        let env = (cfg, runs, text_in);
-        host.run_request_with(ctx, 1, &env, |r, (c, sr, th)| {
+        let arg = (cfg, runs, text_in);
+        host.run_request_with(env, 1, &arg, |r, (c, sr, th)| {
             Box::pin(async move {
                 let t_dev = match th {
                     Some(x) => Some(r.import(x.clone()).await?),
@@ -2301,15 +2301,15 @@ mod tests {
             cold_host_b.store().lora_epoch()
         );
         let cold_a = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut cold_host_a, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut cold_host_a, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let cold_b = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut cold_host_b, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut cold_host_b, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
@@ -2333,22 +2333,22 @@ mod tests {
         );
 
         let warm_a1 = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut warm_host_a, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut warm_host_a, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let warm_b = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut warm_host_b, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut warm_host_b, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let warm_a2 = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut warm_host_a, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut warm_host_a, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
@@ -2413,20 +2413,20 @@ mod tests {
             Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
         let mut harness = LocalRunHarness::new();
         let out_a1 = {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora_a));
-            run_static_proj_for_test(&mut host, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(Arc::clone(&lora_a));
+            run_static_proj_for_test(&mut host, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let bad_res = {
-            let mut ctx = harness.ctx().unwrap().with_loras(bad_lora_b);
-            run_static_proj_for_test(&mut host, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(bad_lora_b);
+            run_static_proj_for_test(&mut host, &mut env, &cfg, &runs, &text_in)
         };
         assert!(bad_res.is_err(), "malformed LoRA must fail loudly");
         let out_a2 = {
-            let mut ctx = harness.ctx().unwrap().with_loras(lora_a);
-            run_static_proj_for_test(&mut host, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(lora_a);
+            run_static_proj_for_test(&mut host, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
@@ -2716,18 +2716,18 @@ mod tests {
             Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
         let mut harness = LocalRunHarness::new();
 
-        // Warm session first calls `sync_loras`, then runs `run_request_with` with `ctx.loras() == lora`.
+        // Warm session first calls `sync_loras`, then runs `run_request_with` with `env.loras() == lora`.
         assert!(host_warm.sync_loras(&lora).unwrap());
         let out_warm = {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora));
-            run_static_proj_for_test(&mut host_warm, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(Arc::clone(&lora));
+            run_static_proj_for_test(&mut host_warm, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let out_cold = {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora));
-            run_static_proj_for_test(&mut host_cold, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(Arc::clone(&lora));
+            run_static_proj_for_test(&mut host_cold, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
