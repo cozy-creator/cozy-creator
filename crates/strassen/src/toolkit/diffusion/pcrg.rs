@@ -36,8 +36,10 @@ pub struct PcrgPruneConfig {
     /// patches with the largest relative L2 deltas are promoted (breaking ties deterministically
     /// by ascending token index `(frame * patches_per_frame + patch)`).
     pub min_keep_ratio: f32,
-    /// Always keep 100% of frame `0` (defaults to `true`). Note: frame `0` also establishes the
-    /// initial temporal reference for every spatial patch `p`.
+    /// Always keep 100% of frame `0` (defaults to `true`). When `false`, frame `0` still
+    /// establishes the initial temporal reference baseline for frames `1..num_frames` unless a
+    /// later frame is kept, but frame `0` patches themselves may be pruned (unless protected or
+    /// preserved via `preserve_last_frame` on a 1-frame clip).
     #[serde(default = "default_true")]
     pub preserve_first_frame: bool,
     /// Always keep 100% of the final frame `num_frames - 1` (defaults to `false`).
@@ -153,6 +155,11 @@ pub fn prune_static_video_tokens(
         )));
     }
 
+    if patch_dim == 0 {
+        return Err(Error::Config(
+            "patch_dim must be >= 1 for prune_static_video_tokens".into(),
+        ));
+    }
     let total_tokens = num_frames
         .checked_mul(patches_per_frame)
         .ok_or_else(|| Error::Config("num_frames * patches_per_frame overflows usize".into()))?;
@@ -187,25 +194,33 @@ pub fn prune_static_video_tokens(
     let threshold = f64::from(cfg.l2_rel_threshold);
     let mut keep_mask = vec![false; total_tokens];
     let mut kept_tokens = 0usize;
-    let mut last_kept_frame: Vec<Option<usize>> = vec![None; patches_per_frame];
+    // Frame 0 always serves as the initial temporal reference baseline for every spatial patch `p`;
+    // whenever a patch `(t, p)` is retained, `last_ref` advances to `t` so slow drift accumulates
+    // against the last emitted token rather than `t - 1`.
+    let mut last_kept_frame: Vec<usize> = vec![0; patches_per_frame];
     let mut pruned_candidates: Vec<(usize, f64)> = Vec::new();
 
     for t in 0..num_frames {
         let is_first = t == 0;
-        let is_anchor = cfg.anchor_every_frames > 0 && t % cfg.anchor_every_frames == 0;
+        let is_anchor = cfg.anchor_every_frames > 0 && t > 0 && t % cfg.anchor_every_frames == 0;
         let is_last = cfg.preserve_last_frame && t + 1 == num_frames;
         let frame_base = t * patches_per_frame;
 
         for (p, last_ref) in last_kept_frame.iter_mut().enumerate() {
             let idx = frame_base + p;
             let is_protected = protected_patches.is_some_and(|m| m[idx]);
-            // Frame 0 is always retained (establishing each spatial patch's temporal reference).
             let force_keep =
                 (is_first && cfg.preserve_first_frame) || is_anchor || is_last || is_protected;
 
             let keep = if force_keep {
                 true
-            } else if let Some(ref_t) = *last_ref {
+            } else if is_first {
+                // `preserve_first_frame == false`: frame 0 establishes the baseline reference for
+                // subsequent frames while remaining eligible for pruning (delta = 0.0).
+                pruned_candidates.push((idx, 0.0));
+                false
+            } else {
+                let ref_t = *last_ref;
                 let cur_off = idx * patch_dim;
                 let ref_off = (ref_t * patches_per_frame + p) * patch_dim;
                 let delta = relative_l2_delta(
@@ -218,21 +233,34 @@ pub fn prune_static_video_tokens(
                     pruned_candidates.push((idx, delta));
                     false
                 }
-            } else {
-                true
             };
 
             if keep {
                 keep_mask[idx] = true;
                 kept_tokens += 1;
-                *last_ref = Some(t);
+                *last_ref = t;
             }
         }
     }
 
-    let min_keep = ((total_tokens as f64) * f64::from(cfg.min_keep_ratio))
-        .ceil()
-        .clamp(0.0, total_tokens as f64) as usize;
+    // Avoid IEEE-754 binary32 representation overshoot when ceiling `total_tokens * min_keep_ratio`
+    // (e.g. `0.3_f32` is `0.3000000119...`, so `100 * 0.3_f32 = 30.00000119` would overshoot to 31
+    // under raw `.ceil()`). Snap values within 1 `f32` ULP above an exact integer down to that
+    // integer before applying `.ceil()`.
+    let min_keep = if cfg.min_keep_ratio <= 0.0 {
+        0
+    } else if cfg.min_keep_ratio >= 1.0 {
+        total_tokens
+    } else {
+        let raw = (total_tokens as f64) * f64::from(cfg.min_keep_ratio);
+        let nearest = raw.round();
+        let snapped = if raw > nearest && (raw - nearest) <= f64::from(f32::EPSILON) * nearest.max(1.0) {
+            nearest
+        } else {
+            raw
+        };
+        snapped.ceil().clamp(0.0, total_tokens as f64) as usize
+    };
 
     if kept_tokens < min_keep && !pruned_candidates.is_empty() {
         // Highest relative L2 delta first; deterministic ascending token-index tie-break.
@@ -499,7 +527,9 @@ mod tests {
         .unwrap();
         assert_eq!(rnan.keep_mask, vec![true, true]);
 
-        // Invalid lengths & invalid config fail loudly.
+        // Invalid lengths, patch_dim == 0, & invalid config fail loudly.
+        assert!(prune_static_video_tokens(&[], 1, 2, 0, None, &cfg).is_err());
+        assert!(prune_static_video_tokens(&[], 0, 0, 0, None, &cfg).is_err());
         assert!(prune_static_video_tokens(&[0.0; 3], 1, 2, 2, None, &cfg).is_err());
         assert!(prune_static_video_tokens(&[0.0; 4], 1, 2, 2, Some(&[true]), &cfg).is_err());
         assert!(
@@ -530,5 +560,40 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn min_keep_ratio_avoids_f32_to_f64_ceil_overshoot_and_preserve_first_frame_false_prunes_frame0() {
+        // 1. `100 * 0.3_f32` must yield exact `30` (NOT `31` from f32->f64 promotion overshoot).
+        let latents = make_latents(10, 10, 2, |_t, _p, d| if d == 0 { 1.0 } else { 0.0 });
+        let cfg_exact = PcrgPruneConfig {
+            anchor_every_frames: 0,
+            l2_rel_threshold: 0.5,
+            min_keep_ratio: 0.3_f32,
+            preserve_first_frame: true,
+            preserve_last_frame: false,
+        };
+        let res_exact = prune_static_video_tokens(&latents, 10, 10, 2, None, &cfg_exact).unwrap();
+        assert_eq!(res_exact.total_tokens, 100);
+        assert_eq!(res_exact.kept_tokens, 30);
+
+        // 2. `preserve_first_frame = false` allows frame 0 patches to be pruned while still using
+        //    frame 0 as the temporal reference baseline for change detection on frames >= 1.
+        let mut latents_f0 = make_latents(4, 2, 2, |_t, _p, d| if d == 0 { 1.0 } else { 0.0 });
+        // Mutate patch 1 on frame 2 -> only (t=2, p=1) exceeds threshold.
+        let off = (2 * 2 + 1) * 2;
+        latents_f0[off] = 2.0;
+        let cfg_no_first = PcrgPruneConfig {
+            anchor_every_frames: 0,
+            l2_rel_threshold: 0.1,
+            min_keep_ratio: 0.0,
+            preserve_first_frame: false,
+            preserve_last_frame: false,
+        };
+        let res_no_first =
+            prune_static_video_tokens(&latents_f0, 4, 2, 2, None, &cfg_no_first).unwrap();
+        assert_eq!(res_no_first.kept_indices(), vec![2 * 2 + 1, 3 * 2 + 1]);
+        assert!(!res_no_first.keep_mask[0]);
+        assert!(!res_no_first.keep_mask[1]);
     }
 }

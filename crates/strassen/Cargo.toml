@@ -58,6 +58,9 @@ varena = { workspace = true }
 
 libloading = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 executor-api.workspace = true
 tempfile.workspace = true

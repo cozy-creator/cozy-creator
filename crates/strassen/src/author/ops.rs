@@ -496,9 +496,12 @@ pub struct Attn<'g> {
     pub query_rows: Option<Value<'g>>,
     pub select: Option<Value<'g>>,
     pub approx: Approx,
-    /// Explicit global unpadded sequence length for pre-sharded Ulysses Sequence Parallelism
+    /// Explicit global unpadded query sequence length for pre-sharded Ulysses Sequence Parallelism
     /// (`None` on single-GPU or when inputs are partitioned in-graph via `shard_sequence`).
     pub sequence_parallel_global_seq: Option<usize>,
+    /// Optional explicit global unpadded K/V sequence length when `sequence_parallel_global_seq`
+    /// is set and `seq_q != seq_k` (e.g., cached KV prefix attention via `sdpa_with_kv_prefix`).
+    pub sequence_parallel_global_kv_seq: Option<usize>,
 }
 
 impl<'g> Attn<'g> {
@@ -516,7 +519,20 @@ impl<'g> Attn<'g> {
             select: None,
             approx: Approx::Exact,
             sequence_parallel_global_seq: None,
+            sequence_parallel_global_kv_seq: None,
         }
+    }
+
+    /// Configure explicit pre-sharded Ulysses global sequence lengths for asymmetric `seq_q != seq_k`.
+    #[inline]
+    pub const fn with_sequence_parallel_kv(
+        mut self,
+        global_seq_q: usize,
+        global_seq_kv: usize,
+    ) -> Self {
+        self.sequence_parallel_global_seq = Some(global_seq_q);
+        self.sequence_parallel_global_kv_seq = Some(global_seq_kv);
+        self
     }
 
     #[inline]
@@ -940,8 +956,45 @@ impl<'g> Ops<'g> {
                 kv_seq.host_segments(),
             ),
             None => {
-                if let Some(gseq) = p.sequence_parallel_global_seq {
-                    (Some(gseq), Some(gseq), Vec::new(), Vec::new())
+                if let Some(gseq_q) = p.sequence_parallel_global_seq {
+                    let gseq_kv = if let Some(explicit_kv) = p.sequence_parallel_global_kv_seq {
+                        explicit_kv
+                    } else if k_desc.shape[1] == q_desc.shape[1] {
+                        gseq_q
+                    } else if kv.len() > 1 {
+                        let last_k = self.net.desc(trimmed_ks[trimmed_ks.len() - 1])?;
+                        if last_k.shape[1] == q_desc.shape[1] {
+                            let last_valid = self
+                                .net
+                                .value_partition(trimmed_ks[trimmed_ks.len() - 1])
+                                .filter(|pt| pt.axis == 1)
+                                .map_or(last_k.shape[1], |pt| pt.global_len);
+                            let prefix_valid = sum_kv_valid.saturating_sub(last_valid);
+                            prefix_valid.checked_add(gseq_q).ok_or_else(|| {
+                                AuthorError::InvalidShape {
+                                    op: "attention".into(),
+                                    detail: "sequence-parallel global KV length overflow".into(),
+                                }
+                            })?
+                        } else {
+                            return Err(AuthorError::InvalidOp {
+                                op: "attention".into(),
+                                detail: format!(
+                                    "Attn.sequence_parallel_global_seq={gseq_q} with asymmetric q_len={} != k_len={} requires Attn.sequence_parallel_global_kv_seq",
+                                    q_desc.shape[1], k_desc.shape[1]
+                                ),
+                            });
+                        }
+                    } else {
+                        return Err(AuthorError::InvalidOp {
+                            op: "attention".into(),
+                            detail: format!(
+                                "Attn.sequence_parallel_global_seq={gseq_q} with asymmetric q_len={} != k_len={} requires Attn.sequence_parallel_global_kv_seq",
+                                q_desc.shape[1], k_desc.shape[1]
+                            ),
+                        });
+                    };
+                    (Some(gseq_q), Some(gseq_kv), Vec::new(), Vec::new())
                 } else if q_part.is_some() || any_kv_part || sum_kv_valid != k_desc.shape[1] {
                     (Some(q_valid), Some(sum_kv_valid), Vec::new(), Vec::new())
                 } else {
@@ -1096,6 +1149,9 @@ impl<'g> Ops<'g> {
     ///   `q` over `concat([k_cached, k_live], axis=1)` and `concat([v_cached, v_live], axis=1)`
     ///   while preserving exact valid sequence lengths, head counts, causal/Sol-sparse masks, and
     ///   precision contracts in `p`.
+    /// - **Positional encoding contract:** `k_cached` MUST already be **post-RoPE with absolute
+    ///   token positions** consistent with the RoPE positions applied to `q` and `kv_live.0` (this
+    ///   helper performs pure KV concatenation + SDPA and does not re-apply RoPE).
     /// - When `kv_prefix` is `None` (e.g. step-0 clean-condition pass or empty LLM cache) or has
     ///   zero cached tokens, attends directly over `(k_live, v_live)` with zero extra concat ops.
     pub fn sdpa_with_kv_prefix(

@@ -1122,6 +1122,11 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
+    pub fn has_kv_fp8(&self) -> bool {
+        self.quant.kv_quantize_fp8_e4m3.is_some() && self.quant.kv_dequantize_fp8_e4m3.is_some()
+    }
+
+    #[inline]
     pub fn has_fp8_gemm(&self) -> bool {
         self.quant.fp8_quantize.is_some() && self.quant.fp8_gemm.is_some()
     }

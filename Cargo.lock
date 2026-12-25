@@ -4133,6 +4133,7 @@ dependencies = [
  "cozytensors",
  "executor-api",
  "hashbrown 0.17.1",
+ "libc",
  "libloading 0.9.0",
  "platform",
  "serde",

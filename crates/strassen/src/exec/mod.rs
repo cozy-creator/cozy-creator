@@ -88,6 +88,7 @@ pub use kv_cache::{
     KvCacheConfig, KvCacheStats, KvEncodedTensor, KvExecContext, KvLayerInfo, KvResidencyPolicy,
     KvScaleGranularity, KvStorageDType, KvTier, StagingSlotState, TieredKvStore,
     decode_kv_from_bf16, dequantize_kv_from_fp8_e4m3, encode_kv_to_bf16, quantize_kv_to_fp8_e4m3,
+    quantize_kv_to_fp8_e4m3_with_seq_axis,
 };
 pub use metric::{NumericDiff, checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32};
 pub use planner::{

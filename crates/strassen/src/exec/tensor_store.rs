@@ -523,15 +523,20 @@ impl DeviceTensorStore {
                 if bytes > limit {
                     break;
                 }
-                let deficit = self
+                let budget_deficit = self
                     .host_ram_budget
                     .used_bytes()
                     .saturating_add(bytes)
                     .saturating_sub(limit);
-                if deficit == 0 {
-                    return try_once();
-                }
-                let freed = reclaim(deficit);
+                // When live RS-10 admission rejects while `budget_deficit == 0` (system RAM below
+                // the safety floor despite local budget headroom), still ask the reclaim hook to
+                // evict `bytes.max(1)` of idle/reclaimable host pages before giving up.
+                let ask = if budget_deficit > 0 {
+                    budget_deficit
+                } else {
+                    bytes.max(1)
+                };
+                let freed = reclaim(ask);
                 if let Some(got) = try_once() {
                     return Some(got);
                 }
@@ -541,12 +546,6 @@ impl DeviceTensorStore {
             }
         }
         None
-    }
-
-    #[cfg(feature = "cuda")]
-    #[inline]
-    pub(crate) fn uses_live_host_admission(&self) -> bool {
-        self.use_live_host_admission
     }
 
     pub(crate) fn snapshot_admission_allows(&self, bytes: usize) -> bool {
@@ -1208,6 +1207,28 @@ impl DeviceTensorStore {
             TensorBacking::CudaDevice(_) => Err(ExecError::Backend {
                 context: "read_cpu_resident".to_owned(),
                 detail: "CUDA device tensor cannot be consumed on CPU path".to_owned(),
+            }),
+        }
+    }
+
+    /// Borrow the live resident CUDA [`DeviceBuf`] of `handle` with zero copy.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn cuda_device_buf(
+        &self,
+        handle: &DeviceTensorId,
+        context: &str,
+    ) -> Result<&DeviceBuf, ExecError> {
+        self.validate_handle(handle, None, None, context)?;
+        let entry = self.entries.get(&handle.id).expect("validated");
+        match &entry.backing {
+            TensorBacking::CudaDevice(buf) => Ok(buf),
+            TensorBacking::HostRamTier { .. } => Err(ExecError::Backend {
+                context: context.to_owned(),
+                detail: "HostRamTier tensor has no live CUDA DeviceBuf".to_owned(),
+            }),
+            TensorBacking::CpuResident(_) => Err(ExecError::Unsupported {
+                context: context.to_owned(),
+                detail: "CPU-resident tensor has no live CUDA DeviceBuf".to_owned(),
             }),
         }
     }

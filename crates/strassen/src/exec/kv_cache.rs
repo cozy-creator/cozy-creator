@@ -4,18 +4,23 @@
 //!
 //! Single-authority invariants:
 //! - **Tier 0 (`Vram`):** Backed directly by [`DeviceTensorStore`] (and `varena::GpuMemoryManager`
-//!   on CUDA). Native `Bf16` layers retain handles zero-copy and are `ExecInput::DeviceDirect`
-//!   compatible for CUDA Graph decode.
+//!   on CUDA). Native `Bf16` layers retain device-resident handles zero-copy (`DeviceDirect`
+//!   eligible, requiring `0` additional VRAM bytes against live headroom). `Fp8E4m3` (and
+//!   non-BF16 casts) quantize/dequantize directly on GPU (`compute_stream`) with zero D2H/H2D
+//!   bounce and zero CPU codec overhead.
 //! - **Tier 1 (`PinnedHost`):** Strictly governed by [`varena::PinnedHostBudget`] + cross-process
-//!   host ledger (`RS-10`), using real page-locked `PinnedHostBuf` on CUDA and double-buffered
-//!   rotating VRAM staging slots (`>= 2`) with async `copy_stream` H2D + `SyncEvent` cross-stream
-//!   fencing (`ready_event`: `copy -> compute`, `free_event`: `compute -> copy`).
-//! - **Tier 2 (`Disk`):** Request-scoped ephemeral scratch files in a private per-cache directory
-//!   deleted unconditionally on [`Drop`] (including on error or panic unwind). When
-//!   `encrypt_disk == true`, every layer slab is sealed with **AES-256-GCM via `aws-lc-rs`** using
-//!   an ephemeral CSPRNG 256-bit key, strictly unique 96-bit nonces per layer write, and
-//!   domain-separated AAD `(cache_id, layer, write_seq)`. Any tampering, truncation, or layer
-//!   swapping fails loudly with [`ExecError::ValueLost`].
+//!   host ledger (`RS-10`) + `host_ram_reclaim`, ALWAYS backed by real page-locked `PinnedHostBuf`
+//!   on CUDA (never silently falling back to pageable `Vec<u8>`). On CUDA, `Fp8E4m3` quantizes on
+//!   GPU before DMAing the half-size FP8+scale slab D2H/H2D asynchronously on `copy_stream` into
+//!   double-buffered rotating VRAM staging slots (`>= 2`), fenced with `SyncEvent` (`ready_event`
+//!   + `free_event`) and `record_stream(compute_stream)` with zero redundant D2D copies.
+//! - **Tier 2 (`Disk`):** Request-scoped ephemeral scratch files in a private atomic `0o700`
+//!   per-cache directory opened with `O_NOFOLLOW` on Unix and deleted unconditionally on [`Drop`]
+//!   (including on error or panic unwind). When `encrypt_disk == true`, every layer slab is sealed
+//!   with **AES-256-GCM via `aws-lc-rs`** using an ephemeral CSPRNG 256-bit key, strictly unique
+//!   96-bit nonces per layer write, and AAD binding `(cache_id, layer, write_seq, storage_dtype,
+//!   granularity, seq_axis, k_desc, v_desc)`. Any tampering, truncation, or layer swapping fails
+//!   loudly with [`ExecError::ValueLost`].
 //!
 //! Strictly `#![forbid(unsafe_code)]`.
 
@@ -41,7 +46,7 @@ use crate::exec::tensor_store::{DeviceTensorId, DeviceTensorStore};
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::{DeviceBuf, PinnedHostBuf, SyncEvent};
+use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, PinnedHostBuf, SyncEvent};
 #[cfg(feature = "cuda")]
 use crate::engine::CudaEngineInner;
 
@@ -49,10 +54,12 @@ use crate::engine::CudaEngineInner;
 const FP8_E4M3_MAX: f32 = 448.0;
 /// Safe positive scale floor preventing `1.0 / scale` overflow to infinity on tiny/zero tensors.
 const FP8_SCALE_FLOOR: f32 = 1e-30;
-/// Plaintext KV disk slab magic (`SKV1`).
-const DISK_PLAIN_MAGIC: [u8; 4] = *b"SKV1";
+/// Plaintext KV disk slab magic (`SKV2` — 16-byte aligned packed layout with `seq_axis`).
+const DISK_PLAIN_MAGIC: [u8; 4] = *b"SKV2";
 /// Plaintext KV disk slab format version.
-const DISK_PLAIN_VERSION: u8 = 1;
+const DISK_PLAIN_VERSION: u8 = 2;
+/// Plaintext header byte length (`magic(4) + ver(1) + storage(1) + gran(1) + seq_axis(1) + packed_len(8)`).
+const DISK_PLAIN_HEADER_LEN: usize = 16;
 /// Encrypted KV disk slab envelope magic (`SKVE`).
 const DISK_ENC_MAGIC: [u8; 4] = *b"SKVE";
 /// AES-256-GCM nonce length (96 bits).
@@ -60,7 +67,7 @@ const GCM_NONCE_LEN: usize = 12;
 /// AES-256-GCM authentication tag length (128 bits).
 const GCM_TAG_LEN: usize = 16;
 /// Domain separation prefix bound as AAD for every encrypted Tier 2 slab.
-const DISK_AAD_DOMAIN: &[u8; 24] = b"strassen.kv_cache.diskv1";
+const DISK_AAD_DOMAIN: &[u8; 24] = b"strassen.kv_cache.diskv2";
 /// Bounded background worker count for async Tier 2 disk prefetch & decryption.
 const DISK_PREFETCH_WORKERS: usize = 4;
 
@@ -69,6 +76,15 @@ static NEXT_KV_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 #[inline]
 fn next_kv_cache_id() -> u64 {
     NEXT_KV_CACHE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+const fn align_up_16(n: usize) -> usize {
+    (n + 15) & !15
+}
+
+const fn default_seq_axis() -> usize {
+    1
 }
 
 /// Storage precision for cached K/V tensors inside a 3-tier KV cache.
@@ -87,8 +103,10 @@ pub enum KvStorageDType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvScaleGranularity {
-    /// One `f32` scale per `(batch, head)` slice for 4D `[B, S, H_kv, D]` tensors (or per head
-    /// for 3D `[S, H_kv, D]`; falls back to 1 per-tensor scale for other ranks).
+    /// One `f32` scale per `(batch, head)` slice respecting [`KvCacheConfig::seq_axis`]
+    /// (`[B, S, H, D]` for `seq_axis == 1`, `[B, H, S, D]` for `seq_axis == 2`, `[S, H, D]` for
+    /// `seq_axis == 0`, `[H, S, D]` for `seq_axis == 1`; falls back to 1 per-tensor scale for
+    /// other ranks).
     PerHead,
     /// Single `f32` scale shared across the entire K or V tensor.
     PerTensor,
@@ -131,11 +149,16 @@ pub struct KvCacheConfig {
     pub storage_dtype: KvStorageDType,
     /// Scale granularity for `Fp8E4m3` quantization.
     pub scale_granularity: KvScaleGranularity,
+    /// Sequence axis of cached K/V tensors (defaults to `1` for `[B, S, H, D]`; set `2` for
+    /// `[B, H, S, D]` so `PerHead` FP8 scaling selects the true head dimension).
+    #[serde(default = "default_seq_axis")]
+    pub seq_axis: usize,
     /// Residency placement policy (`Auto`, `ForceVram`, `ForceHost`, `ForceDisk`).
     pub policy: KvResidencyPolicy,
     /// Optional explicit VRAM cap in bytes for Tier 0 slabs (applied in addition to live `varena` headroom).
     pub vram_budget_bytes: Option<u64>,
-    /// Optional explicit host-RAM cap in bytes for Tier 1 slabs (applied in addition to `varena::PinnedHostBudget`).
+    /// Optional explicit host-RAM cap in bytes for Tier 1 slabs + pinned staging buffers (applied
+    /// in addition to `varena::PinnedHostBudget`).
     pub host_budget_bytes: Option<u64>,
     /// Whether `KvResidencyPolicy::Auto` may spill cold slabs to Tier 2 ephemeral disk when Tier 0
     /// and Tier 1 are full. When `false`, exhaustion fails loudly with [`ExecError::OutOfMemory`].
@@ -151,13 +174,14 @@ pub struct KvCacheConfig {
 }
 
 impl KvCacheConfig {
-    /// Default configuration for `num_layers` (`Bf16`, `PerHead`, `Auto`, disk spill enabled,
-    /// 2 rotating staging slots).
+    /// Default configuration for `num_layers` (`Bf16`, `PerHead`, `seq_axis = 1`, `Auto`, disk
+    /// spill enabled, 2 rotating staging slots).
     pub fn new(num_layers: usize) -> Self {
         Self {
             num_layers,
             storage_dtype: KvStorageDType::Bf16,
             scale_granularity: KvScaleGranularity::PerHead,
+            seq_axis: 1,
             policy: KvResidencyPolicy::Auto,
             vram_budget_bytes: None,
             host_budget_bytes: None,
@@ -182,6 +206,12 @@ impl KvCacheConfig {
     #[inline]
     pub fn with_scale_granularity(mut self, scale_granularity: KvScaleGranularity) -> Self {
         self.scale_granularity = scale_granularity;
+        self
+    }
+
+    #[inline]
+    pub fn with_seq_axis(mut self, seq_axis: usize) -> Self {
+        self.seq_axis = seq_axis;
         self
     }
 
@@ -236,7 +266,7 @@ pub struct KvLayerInfo {
     pub storage_dtype: KvStorageDType,
     pub k_desc: TensorDesc,
     pub v_desc: TensorDesc,
-    /// Actual stored payload bytes across K + V (including FP8 scales or disk AEAD overhead).
+    /// Actual stored payload bytes across K + V (including FP8 scales + alignment or disk AEAD overhead).
     pub stored_bytes: u64,
     /// Logical uncompressed K + V compute bytes (`k_desc.byte_len() + v_desc.byte_len()`).
     pub logical_bytes: u64,
@@ -256,6 +286,7 @@ pub struct KvCacheStats {
     pub host_layers: usize,
     pub disk_layers: usize,
     pub vram_bytes: u64,
+    /// Total pinned host RAM bytes held across Tier 1 layers AND active pinned staging buffers.
     pub host_bytes: u64,
     pub disk_bytes: u64,
     pub prefetch_hits: u64,
@@ -288,15 +319,16 @@ pub enum StagingSlotState {
 }
 
 // ============================================================================
-// Pure BF16 / OCP FP8 E4M3FN K/V Codec (Zero Intermediate Vec<f32> Allocations)
+// Pure BF16 / OCP FP8 E4M3FN K/V Codec + Unified 16-Byte Aligned Packed Layout
 // ============================================================================
 
-/// Encoded single-tensor (`K` or `V`) payload for Tier 0/1/2 storage.
+/// Encoded single-tensor (`K` or `V`) payload.
 #[derive(Debug, Clone)]
 pub struct KvEncodedTensor {
     pub desc: TensorDesc,
     pub storage_dtype: KvStorageDType,
     pub scale_granularity: KvScaleGranularity,
+    pub seq_axis: usize,
     pub data: Vec<u8>,
     pub scales: Vec<f32>,
 }
@@ -309,6 +341,135 @@ impl KvEncodedTensor {
             .len()
             .saturating_add(self.scales.len().saturating_mul(4))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fp8ScaleLayout {
+    num_scales: usize,
+    outer_count: usize,
+    seq_len: usize,
+    heads: usize,
+    head_dim: usize,
+    /// `false`: `[outer, seq, heads, head_dim]` (`BSHD`); `true`: `[outer, heads, seq, head_dim]` (`BHSD`).
+    layout_bhsd: bool,
+}
+
+/// 16-byte-aligned single-slab layout for a `(K, V)` pair shared identically across Tier 0
+/// `EncodedCuda`, Tier 1 `PinnedHost`, Tier 2 `Disk`, and CUDA async staging slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackedKvLayout {
+    k_data_off: usize,
+    k_data_len: usize,
+    v_data_off: usize,
+    v_data_len: usize,
+    k_scales_off: usize,
+    k_scales_len: usize,
+    v_scales_off: usize,
+    v_scales_len: usize,
+    total_bytes: usize,
+}
+
+impl PackedKvLayout {
+    fn compute(
+        k_desc: &TensorDesc,
+        v_desc: &TensorDesc,
+        storage_dtype: KvStorageDType,
+        granularity: KvScaleGranularity,
+        seq_axis: usize,
+    ) -> Result<Self, ExecError> {
+        let (k_numel, _) = validate_float_kv_desc(k_desc, "PackedKvLayout(k)")?;
+        let (v_numel, _) = validate_float_kv_desc(v_desc, "PackedKvLayout(v)")?;
+        let (k_data_len, v_data_len, k_scales_len, v_scales_len) = match storage_dtype {
+            KvStorageDType::Bf16 => (k_numel.saturating_mul(2), v_numel.saturating_mul(2), 0, 0),
+            KvStorageDType::Fp8E4m3 => {
+                let ks = if k_numel == 0 {
+                    0
+                } else {
+                    fp8_scale_layout(&k_desc.shape, granularity, seq_axis)
+                        .num_scales
+                        .saturating_mul(4)
+                };
+                let vs = if v_numel == 0 {
+                    0
+                } else {
+                    fp8_scale_layout(&v_desc.shape, granularity, seq_axis)
+                        .num_scales
+                        .saturating_mul(4)
+                };
+                (k_numel, v_numel, ks, vs)
+            }
+        };
+        let k_data_off = 0usize;
+        let v_data_off = align_up_16(k_data_off.saturating_add(k_data_len));
+        let k_scales_off = align_up_16(v_data_off.saturating_add(v_data_len));
+        let v_scales_off = align_up_16(k_scales_off.saturating_add(k_scales_len));
+        let total_bytes = v_scales_off.saturating_add(v_scales_len);
+        Ok(Self {
+            k_data_off,
+            k_data_len,
+            v_data_off,
+            v_data_len,
+            k_scales_off,
+            k_scales_len,
+            v_scales_off,
+            v_scales_len,
+            total_bytes,
+        })
+    }
+
+    fn pack_encoded(&self, k: &KvEncodedTensor, v: &KvEncodedTensor) -> Vec<u8> {
+        let mut out = vec![0u8; self.total_bytes];
+        self.write_encoded_into(&mut out, k, v);
+        out
+    }
+
+    fn write_encoded_into(&self, dst: &mut [u8], k: &KvEncodedTensor, v: &KvEncodedTensor) {
+        debug_assert!(dst.len() >= self.total_bytes);
+        dst[self.k_data_off..self.k_data_off + self.k_data_len].copy_from_slice(&k.data);
+        dst[self.v_data_off..self.v_data_off + self.v_data_len].copy_from_slice(&v.data);
+        for (i, &s) in k.scales.iter().enumerate() {
+            let off = self.k_scales_off + i * 4;
+            dst[off..off + 4].copy_from_slice(&s.to_le_bytes());
+        }
+        for (i, &s) in v.scales.iter().enumerate() {
+            let off = self.v_scales_off + i * 4;
+            dst[off..off + 4].copy_from_slice(&s.to_le_bytes());
+        }
+    }
+
+    fn decode_pair(
+        &self,
+        packed: &[u8],
+        storage_dtype: KvStorageDType,
+        granularity: KvScaleGranularity,
+        seq_axis: usize,
+        k_desc: &TensorDesc,
+        v_desc: &TensorDesc,
+    ) -> Result<(Vec<u8>, Vec<u8>), ExecError> {
+        if packed.len() < self.total_bytes {
+            return Err(ExecError::ByteLengthMismatch {
+                context: "PackedKvLayout::decode_pair".to_owned(),
+                expected: self.total_bytes,
+                actual: packed.len(),
+            });
+        }
+        let k_data = &packed[self.k_data_off..self.k_data_off + self.k_data_len];
+        let v_data = &packed[self.v_data_off..self.v_data_off + self.v_data_len];
+        let k_scales = read_f32_le_slice(&packed[self.k_scales_off..self.k_scales_off + self.k_scales_len]);
+        let v_scales = read_f32_le_slice(&packed[self.v_scales_off..self.v_scales_off + self.v_scales_len]);
+        let k = decode_kv_payload(storage_dtype, granularity, seq_axis, k_data, &k_scales, k_desc)?;
+        let v = decode_kv_payload(storage_dtype, granularity, seq_axis, v_data, &v_scales, v_desc)?;
+        Ok((k, v))
+    }
+}
+
+fn read_f32_le_slice(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
 }
 
 #[inline]
@@ -338,22 +499,112 @@ fn validate_float_kv_desc(desc: &TensorDesc, context: &str) -> Result<(usize, us
     Ok((numel, byte_len))
 }
 
-/// Compute `(num_scales, head_count, head_dim, seq_len)` mapping for `granularity` over `shape`.
-///
-/// - `PerTensor`: `(1, 1, numel, 1)`
-/// - `PerHead`:
-///   - 4D `[B, S, H, D]`: `num_scales = B * H`, scale index for flat element `i` is `b * H + h`
-///   - 3D `[S, H, D]`: `num_scales = H`, scale index for flat element `i` is `h`
-///   - Any other rank: falls back cleanly to 1 per-tensor scale.
+#[cfg(feature = "cuda")]
 #[inline]
-fn fp8_scale_layout(shape: &[usize], granularity: KvScaleGranularity) -> (usize, usize, usize, usize) {
+fn dtype_to_cuda_code(dtype: DType, context: &str) -> Result<i32, ExecError> {
+    match dtype {
+        DType::F32 => Ok(0),
+        DType::Bf16 => Ok(1),
+        DType::Fp16 => Ok(2),
+        other => Err(ExecError::InvalidTensorBinding {
+            context: context.to_owned(),
+            detail: format!("unsupported KV float dtype {other}"),
+        }),
+    }
+}
+
+#[inline]
+fn dtype_tag_u8(dtype: DType) -> u8 {
+    match dtype {
+        DType::F32 => 0,
+        DType::Bf16 => 1,
+        DType::Fp16 => 2,
+        DType::Fp8E4m3 => 3,
+        DType::I8 => 4,
+        DType::I32 => 5,
+        DType::I64 => 6,
+        DType::U8 => 7,
+    }
+}
+
+/// Compute scale-group layout for `granularity` over `shape` respecting `seq_axis`.
+///
+/// - `PerTensor`: 1 scale over all elements.
+/// - `PerHead`:
+///   - 4D `[B, S, H, D]` (`seq_axis == 1`): `B * H` scales (`layout_bhsd = false`)
+///   - 4D `[B, H, S, D]` (`seq_axis == 2`): `B * H` scales (`layout_bhsd = true`)
+///   - 3D `[S, H, D]` (`seq_axis == 0`): `H` scales (`layout_bhsd = false`)
+///   - 3D `[H, S, D]` (`seq_axis == 1`): `H` scales (`layout_bhsd = true`)
+///   - Any other rank or axis: falls back cleanly to 1 per-tensor scale.
+#[inline]
+fn fp8_scale_layout(
+    shape: &[usize],
+    granularity: KvScaleGranularity,
+    seq_axis: usize,
+) -> Fp8ScaleLayout {
+    let total: usize = shape.iter().copied().product();
+    let per_tensor = Fp8ScaleLayout {
+        num_scales: 1,
+        outer_count: 1,
+        seq_len: total,
+        heads: 1,
+        head_dim: 1,
+        layout_bhsd: true,
+    };
     match granularity {
-        KvScaleGranularity::PerTensor => (1, 1, 1, 1),
+        KvScaleGranularity::PerTensor => per_tensor,
         KvScaleGranularity::PerHead => match *shape {
-            [b, s, h, d] if b > 0 && s > 0 && h > 0 && d > 0 => (b * h, s, h, d),
-            [s, h, d] if s > 0 && h > 0 && d > 0 => (h, s, h, d),
-            _ => (1, 1, 1, 1),
+            [b, s, h, d] if seq_axis == 1 && b > 0 && s > 0 && h > 0 && d > 0 => Fp8ScaleLayout {
+                num_scales: b * h,
+                outer_count: b,
+                seq_len: s,
+                heads: h,
+                head_dim: d,
+                layout_bhsd: false,
+            },
+            [b, h, s, d] if seq_axis == 2 && b > 0 && s > 0 && h > 0 && d > 0 => Fp8ScaleLayout {
+                num_scales: b * h,
+                outer_count: b,
+                seq_len: s,
+                heads: h,
+                head_dim: d,
+                layout_bhsd: true,
+            },
+            [s, h, d] if seq_axis == 0 && s > 0 && h > 0 && d > 0 => Fp8ScaleLayout {
+                num_scales: h,
+                outer_count: 1,
+                seq_len: s,
+                heads: h,
+                head_dim: d,
+                layout_bhsd: false,
+            },
+            [h, s, d] if seq_axis == 1 && s > 0 && h > 0 && d > 0 => Fp8ScaleLayout {
+                num_scales: h,
+                outer_count: 1,
+                seq_len: s,
+                heads: h,
+                head_dim: d,
+                layout_bhsd: true,
+            },
+            _ => per_tensor,
         },
+    }
+}
+
+#[inline]
+fn scale_group_index(layout: Fp8ScaleLayout, flat_idx: usize) -> usize {
+    if layout.num_scales == 1 {
+        0
+    } else if layout.layout_bhsd {
+        let group_elems = layout.seq_len * layout.head_dim;
+        flat_idx / group_elems
+    } else {
+        let shd = layout.seq_len * layout.heads * layout.head_dim;
+        let hd = layout.heads * layout.head_dim;
+        let b = flat_idx / shd;
+        let rem = flat_idx - b * shd;
+        let h = (rem % hd) / layout.head_dim;
+        b * layout.heads + h
     }
 }
 
@@ -401,11 +652,23 @@ fn write_elem_f32(out: &mut [u8], dtype: DType, idx: usize, val: f32) {
 }
 
 /// Quantize a contiguous `Bf16` / `F32` / `Fp16` K or V tensor into OCP FP8 E4M3FN bytes
-/// paired with per-head or per-tensor `f32` dequantization scales.
+/// paired with per-head (`seq_axis = 1`, `[B, S, H, D]`) or per-tensor `f32` scales.
 pub fn quantize_kv_to_fp8_e4m3(
     bytes: &[u8],
     desc: &TensorDesc,
     granularity: KvScaleGranularity,
+) -> Result<KvEncodedTensor, ExecError> {
+    quantize_kv_to_fp8_e4m3_with_seq_axis(bytes, desc, granularity, 1)
+}
+
+/// Quantize a contiguous `Bf16` / `F32` / `Fp16` K or V tensor into OCP FP8 E4M3FN bytes
+/// paired with per-head or per-tensor `f32` scales respecting an explicit `seq_axis`
+/// (`1` for `[B, S, H, D]`, `2` for `[B, H, S, D]`, etc.).
+pub fn quantize_kv_to_fp8_e4m3_with_seq_axis(
+    bytes: &[u8],
+    desc: &TensorDesc,
+    granularity: KvScaleGranularity,
+    seq_axis: usize,
 ) -> Result<KvEncodedTensor, ExecError> {
     let (numel, expected_bytes) = validate_float_kv_desc(desc, "quantize_kv_to_fp8_e4m3")?;
     if bytes.len() != expected_bytes {
@@ -415,35 +678,19 @@ pub fn quantize_kv_to_fp8_e4m3(
             actual: bytes.len(),
         });
     }
-    let (num_scales, seq_len, heads, head_dim) = fp8_scale_layout(&desc.shape, granularity);
-    let mut amax = vec![0.0_f32; num_scales];
+    let layout = fp8_scale_layout(&desc.shape, granularity, seq_axis);
+    let mut amax = vec![0.0_f32; layout.num_scales];
 
-    if num_scales == 1 {
-        let mut m = 0.0_f32;
-        for i in 0..numel {
-            let v = read_elem_f32(bytes, desc.dtype, i).abs();
-            if v.is_finite() && v > m {
-                m = v;
-            }
-        }
-        amax[0] = m;
-    } else {
-        let shd = seq_len * heads * head_dim;
-        let hd = heads * head_dim;
-        for i in 0..numel {
-            let b = i / shd;
-            let rem = i - b * shd;
-            let h = (rem % hd) / head_dim;
-            let g = b * heads + h;
-            let v = read_elem_f32(bytes, desc.dtype, i).abs();
-            if v.is_finite() && v > amax[g] {
-                amax[g] = v;
-            }
+    for i in 0..numel {
+        let g = scale_group_index(layout, i);
+        let v = read_elem_f32(bytes, desc.dtype, i).abs();
+        if v.is_finite() && v > amax[g] {
+            amax[g] = v;
         }
     }
 
-    let mut scales = Vec::with_capacity(num_scales);
-    let mut inv_scales = Vec::with_capacity(num_scales);
+    let mut scales = Vec::with_capacity(layout.num_scales);
+    let mut inv_scales = Vec::with_capacity(layout.num_scales);
     for &m in &amax {
         let s = if m == 0.0 || !m.is_finite() {
             1.0_f32
@@ -455,29 +702,17 @@ pub fn quantize_kv_to_fp8_e4m3(
     }
 
     let mut data = vec![0u8; numel];
-    if num_scales == 1 {
-        let inv = inv_scales[0];
-        for (i, dst) in data.iter_mut().enumerate() {
-            let v = read_elem_f32(bytes, desc.dtype, i);
-            *dst = encode_e4m3_nearest(v * inv);
-        }
-    } else {
-        let shd = seq_len * heads * head_dim;
-        let hd = heads * head_dim;
-        for (i, dst) in data.iter_mut().enumerate() {
-            let b = i / shd;
-            let rem = i - b * shd;
-            let h = (rem % hd) / head_dim;
-            let inv = inv_scales[b * heads + h];
-            let v = read_elem_f32(bytes, desc.dtype, i);
-            *dst = encode_e4m3_nearest(v * inv);
-        }
+    for (i, dst) in data.iter_mut().enumerate() {
+        let inv = inv_scales[scale_group_index(layout, i)];
+        let v = read_elem_f32(bytes, desc.dtype, i);
+        *dst = encode_e4m3_nearest(v * inv);
     }
 
     Ok(KvEncodedTensor {
         desc: desc.clone(),
         storage_dtype: KvStorageDType::Fp8E4m3,
         scale_granularity: granularity,
+        seq_axis,
         data,
         scales,
     })
@@ -497,6 +732,7 @@ pub fn dequantize_kv_from_fp8_e4m3(encoded: &KvEncodedTensor) -> Result<Vec<u8>,
         &encoded.scales,
         &encoded.desc,
         encoded.scale_granularity,
+        encoded.seq_axis,
     )
 }
 
@@ -505,6 +741,7 @@ fn dequantize_fp8_raw(
     scales: &[f32],
     desc: &TensorDesc,
     granularity: KvScaleGranularity,
+    seq_axis: usize,
 ) -> Result<Vec<u8>, ExecError> {
     let (numel, out_bytes) = validate_float_kv_desc(desc, "dequantize_fp8_raw")?;
     if data.len() != numel {
@@ -514,13 +751,14 @@ fn dequantize_fp8_raw(
             actual: data.len(),
         });
     }
-    let (num_scales, seq_len, heads, head_dim) = fp8_scale_layout(&desc.shape, granularity);
-    if scales.len() != num_scales {
+    let layout = fp8_scale_layout(&desc.shape, granularity, seq_axis);
+    if scales.len() != layout.num_scales {
         return Err(ExecError::InvalidTensorBinding {
             context: "dequantize_fp8_raw".to_owned(),
             detail: format!(
-                "FP8 scale count {} != expected {num_scales} for shape {:?} ({granularity:?})",
+                "FP8 scale count {} != expected {} for shape {:?} ({granularity:?}, seq_axis={seq_axis})",
                 scales.len(),
+                layout.num_scales,
                 desc.shape
             ),
         });
@@ -535,21 +773,9 @@ fn dequantize_fp8_raw(
     }
 
     let mut out = vec![0u8; out_bytes];
-    if num_scales == 1 {
-        let s = scales[0];
-        for (i, &code) in data.iter().enumerate() {
-            write_elem_f32(&mut out, desc.dtype, i, decode_e4m3_f32(code) * s);
-        }
-    } else {
-        let shd = seq_len * heads * head_dim;
-        let hd = heads * head_dim;
-        for (i, &code) in data.iter().enumerate() {
-            let b = i / shd;
-            let rem = i - b * shd;
-            let h = (rem % hd) / head_dim;
-            let s = scales[b * heads + h];
-            write_elem_f32(&mut out, desc.dtype, i, decode_e4m3_f32(code) * s);
-        }
+    for (i, &code) in data.iter().enumerate() {
+        let s = scales[scale_group_index(layout, i)];
+        write_elem_f32(&mut out, desc.dtype, i, decode_e4m3_f32(code) * s);
     }
     Ok(out)
 }
@@ -578,6 +804,7 @@ pub fn encode_kv_to_bf16(bytes: &[u8], desc: &TensorDesc) -> Result<KvEncodedTen
         desc: desc.clone(),
         storage_dtype: KvStorageDType::Bf16,
         scale_granularity: KvScaleGranularity::PerTensor,
+        seq_axis: 1,
         data,
         scales: Vec::new(),
     })
@@ -614,48 +841,49 @@ fn decode_bf16_raw(data: &[u8], desc: &TensorDesc) -> Result<Vec<u8>, ExecError>
     Ok(out)
 }
 
-fn encode_kv_pair(
+fn encode_kv_pair_packed(
     k_bytes: &[u8],
     k_desc: &TensorDesc,
     v_bytes: &[u8],
     v_desc: &TensorDesc,
     storage_dtype: KvStorageDType,
     granularity: KvScaleGranularity,
-) -> Result<(KvEncodedTensor, KvEncodedTensor), ExecError> {
-    match storage_dtype {
-        KvStorageDType::Bf16 => Ok((
+    seq_axis: usize,
+) -> Result<(PackedKvLayout, Vec<u8>), ExecError> {
+    let layout = PackedKvLayout::compute(k_desc, v_desc, storage_dtype, granularity, seq_axis)?;
+    let (k_enc, v_enc) = match storage_dtype {
+        KvStorageDType::Bf16 => (
             encode_kv_to_bf16(k_bytes, k_desc)?,
             encode_kv_to_bf16(v_bytes, v_desc)?,
-        )),
-        KvStorageDType::Fp8E4m3 => Ok((
-            quantize_kv_to_fp8_e4m3(k_bytes, k_desc, granularity)?,
-            quantize_kv_to_fp8_e4m3(v_bytes, v_desc, granularity)?,
-        )),
-    }
+        ),
+        KvStorageDType::Fp8E4m3 => (
+            quantize_kv_to_fp8_e4m3_with_seq_axis(k_bytes, k_desc, granularity, seq_axis)?,
+            quantize_kv_to_fp8_e4m3_with_seq_axis(v_bytes, v_desc, granularity, seq_axis)?,
+        ),
+    };
+    let packed = layout.pack_encoded(&k_enc, &v_enc);
+    Ok((layout, packed))
 }
 
 fn decode_kv_payload(
     storage_dtype: KvStorageDType,
     granularity: KvScaleGranularity,
+    seq_axis: usize,
     data: &[u8],
     scales: &[f32],
     desc: &TensorDesc,
 ) -> Result<Vec<u8>, ExecError> {
     match storage_dtype {
         KvStorageDType::Bf16 => decode_bf16_raw(data, desc),
-        KvStorageDType::Fp8E4m3 => dequantize_fp8_raw(data, scales, desc, granularity),
+        KvStorageDType::Fp8E4m3 => dequantize_fp8_raw(data, scales, desc, granularity, seq_axis),
     }
 }
 
-/// Concatenate two contiguous tensors `a` and `b` along `axis` (same rank, dtype, and all
-/// non-`axis` dimensions).
-fn concat_contiguous_bytes(
-    a_bytes: &[u8],
+fn validate_concat_descs(
     a_desc: &TensorDesc,
-    b_bytes: &[u8],
     b_desc: &TensorDesc,
     axis: usize,
-) -> Result<(TensorDesc, Vec<u8>), ExecError> {
+) -> Result<(TensorDesc, usize, usize, usize), ExecError> {
     if a_desc.dtype != b_desc.dtype {
         return Err(ExecError::InvalidTensorBinding {
             context: "kv_append_concat".to_owned(),
@@ -695,7 +923,18 @@ fn concat_contiguous_bytes(
     let inner_elems: usize = a_desc.shape[axis + 1..].iter().product();
     let a_chunk = a_desc.shape[axis] * inner_elems * elem_bytes;
     let b_chunk = b_desc.shape[axis] * inner_elems * elem_bytes;
+    Ok((out_desc, outer, a_chunk, b_chunk))
+}
 
+/// Concatenate two contiguous tensors `a` and `b` along `axis` on host.
+fn concat_contiguous_bytes(
+    a_bytes: &[u8],
+    a_desc: &TensorDesc,
+    b_bytes: &[u8],
+    b_desc: &TensorDesc,
+    axis: usize,
+) -> Result<(TensorDesc, Vec<u8>), ExecError> {
+    let (out_desc, outer, a_chunk, b_chunk) = validate_concat_descs(a_desc, b_desc, axis)?;
     let mut out = Vec::with_capacity(a_bytes.len().saturating_add(b_bytes.len()));
     for o in 0..outer {
         let a_off = o * a_chunk;
@@ -707,7 +946,242 @@ fn concat_contiguous_bytes(
 }
 
 // ============================================================================
-// Tier 2 Ephemeral Disk Spill + `aws-lc-rs` AES-256-GCM AEAD
+// CUDA On-Device FP8 Quant/Dequant, Cast, & Concat Helpers (Zero CPU Bounce)
+// ============================================================================
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cuda_encode_packed_on_gpu(
+    cuda: &CudaEngineInner,
+    k_buf: &DeviceBuf,
+    k_desc: &TensorDesc,
+    v_buf: &DeviceBuf,
+    v_desc: &TensorDesc,
+    storage_dtype: KvStorageDType,
+    granularity: KvScaleGranularity,
+    seq_axis: usize,
+    layout: PackedKvLayout,
+) -> Result<DeviceBuf, ExecError> {
+    let stream = cuda.compute_stream();
+    let alloc_len = if layout.total_bytes == 0 {
+        0
+    } else {
+        layout.total_bytes.max(256)
+    };
+    let dst = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), alloc_len, stream)
+        .map_err(|e| map_cuda_kv_err("kv_gpu_encode_alloc", alloc_len as u64, e))?;
+    if layout.total_bytes == 0 {
+        return Ok(dst);
+    }
+
+    match storage_dtype {
+        KvStorageDType::Fp8E4m3 => {
+            if !cuda.ops().has_kv_fp8() {
+                return Err(ExecError::Backend {
+                    context: "kv_gpu_fp8_quantize".to_owned(),
+                    detail: "loaded CUDA sidecar lacks kv_quantize_fp8_e4m3; rebuild strassen-kernels sidecar"
+                        .to_owned(),
+                });
+            }
+            let k_code = dtype_to_cuda_code(k_desc.dtype, "kv_gpu_fp8_quantize(k)")?;
+            let v_code = dtype_to_cuda_code(v_desc.dtype, "kv_gpu_fp8_quantize(v)")?;
+            let kl = fp8_scale_layout(&k_desc.shape, granularity, seq_axis);
+            let vl = fp8_scale_layout(&v_desc.shape, granularity, seq_axis);
+            cuda.ops()
+                .kv_quantize_fp8_e4m3(
+                    k_buf.ptr(),
+                    dst.ptr() + layout.k_data_off as u64,
+                    dst.ptr() + layout.k_scales_off as u64,
+                    k_code,
+                    kl.outer_count as i64,
+                    kl.seq_len as i64,
+                    kl.heads as i64,
+                    kl.head_dim as i64,
+                    kl.layout_bhsd,
+                    stream,
+                )
+                .map_err(|e| map_cuda_kv_err("kv_gpu_fp8_quantize_k", layout.k_data_len as u64, e))?;
+            cuda.ops()
+                .kv_quantize_fp8_e4m3(
+                    v_buf.ptr(),
+                    dst.ptr() + layout.v_data_off as u64,
+                    dst.ptr() + layout.v_scales_off as u64,
+                    v_code,
+                    vl.outer_count as i64,
+                    vl.seq_len as i64,
+                    vl.heads as i64,
+                    vl.head_dim as i64,
+                    vl.layout_bhsd,
+                    stream,
+                )
+                .map_err(|e| map_cuda_kv_err("kv_gpu_fp8_quantize_v", layout.v_data_len as u64, e))?;
+        }
+        KvStorageDType::Bf16 => {
+            if k_desc.dtype == DType::Bf16 {
+                if layout.k_data_len > 0 {
+                    cuda.dtod_async(dst.ptr() + layout.k_data_off as u64, k_buf.ptr(), layout.k_data_len)
+                        .map_err(|e| map_cuda_kv_err("kv_gpu_pack_bf16_k", layout.k_data_len as u64, e))?;
+                }
+                if layout.v_data_len > 0 {
+                    cuda.dtod_async(dst.ptr() + layout.v_data_off as u64, v_buf.ptr(), layout.v_data_len)
+                        .map_err(|e| map_cuda_kv_err("kv_gpu_pack_bf16_v", layout.v_data_len as u64, e))?;
+                }
+            } else {
+                let k_code = dtype_to_cuda_code(k_desc.dtype, "kv_gpu_cast_to_bf16(k)")?;
+                let v_code = dtype_to_cuda_code(v_desc.dtype, "kv_gpu_cast_to_bf16(v)")?;
+                let k_numel = k_desc.numel().unwrap_or(0) as i64;
+                let v_numel = v_desc.numel().unwrap_or(0) as i64;
+                cuda.ops()
+                    .cast_dtype(k_buf.ptr(), dst.ptr() + layout.k_data_off as u64, k_numel, k_code, 1, stream)
+                    .map_err(|e| map_cuda_kv_err("kv_gpu_cast_to_bf16_k", layout.k_data_len as u64, e))?;
+                cuda.ops()
+                    .cast_dtype(v_buf.ptr(), dst.ptr() + layout.v_data_off as u64, v_numel, v_code, 1, stream)
+                    .map_err(|e| map_cuda_kv_err("kv_gpu_cast_to_bf16_v", layout.v_data_len as u64, e))?;
+            }
+        }
+    }
+    Ok(dst)
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cuda_decode_packed_on_gpu(
+    cuda: &CudaEngineInner,
+    src_ptr: CuDevicePtr,
+    k_desc: &TensorDesc,
+    v_desc: &TensorDesc,
+    storage_dtype: KvStorageDType,
+    granularity: KvScaleGranularity,
+    seq_axis: usize,
+    layout: PackedKvLayout,
+) -> Result<(DeviceBuf, DeviceBuf), ExecError> {
+    let stream = cuda.compute_stream();
+    let (k_numel, k_byte_len) = validate_float_kv_desc(k_desc, "kv_gpu_decode(k)")?;
+    let (v_numel, v_byte_len) = validate_float_kv_desc(v_desc, "kv_gpu_decode(v)")?;
+    let k_alloc = if k_byte_len == 0 { 0 } else { k_byte_len.max(256) };
+    let v_alloc = if v_byte_len == 0 { 0 } else { v_byte_len.max(256) };
+    let k_out = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), k_alloc, stream)
+        .map_err(|e| map_cuda_kv_err("kv_gpu_decode_alloc_k", k_alloc as u64, e))?;
+    let v_out = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), v_alloc, stream)
+        .map_err(|e| map_cuda_kv_err("kv_gpu_decode_alloc_v", v_alloc as u64, e))?;
+    if k_byte_len == 0 && v_byte_len == 0 {
+        return Ok((k_out, v_out));
+    }
+
+    match storage_dtype {
+        KvStorageDType::Fp8E4m3 => {
+            if !cuda.ops().has_kv_fp8() {
+                return Err(ExecError::Backend {
+                    context: "kv_gpu_fp8_dequantize".to_owned(),
+                    detail: "loaded CUDA sidecar lacks kv_dequantize_fp8_e4m3; rebuild strassen-kernels sidecar"
+                        .to_owned(),
+                });
+            }
+            let k_code = dtype_to_cuda_code(k_desc.dtype, "kv_gpu_fp8_dequantize(k)")?;
+            let v_code = dtype_to_cuda_code(v_desc.dtype, "kv_gpu_fp8_dequantize(v)")?;
+            let kl = fp8_scale_layout(&k_desc.shape, granularity, seq_axis);
+            let vl = fp8_scale_layout(&v_desc.shape, granularity, seq_axis);
+            cuda.ops()
+                .kv_dequantize_fp8_e4m3(
+                    src_ptr + layout.k_data_off as u64,
+                    src_ptr + layout.k_scales_off as u64,
+                    k_out.ptr(),
+                    k_code,
+                    kl.outer_count as i64,
+                    kl.seq_len as i64,
+                    kl.heads as i64,
+                    kl.head_dim as i64,
+                    kl.layout_bhsd,
+                    stream,
+                )
+                .map_err(|e| map_cuda_kv_err("kv_gpu_fp8_dequantize_k", k_byte_len as u64, e))?;
+            cuda.ops()
+                .kv_dequantize_fp8_e4m3(
+                    src_ptr + layout.v_data_off as u64,
+                    src_ptr + layout.v_scales_off as u64,
+                    v_out.ptr(),
+                    v_code,
+                    vl.outer_count as i64,
+                    vl.seq_len as i64,
+                    vl.heads as i64,
+                    vl.head_dim as i64,
+                    vl.layout_bhsd,
+                    stream,
+                )
+                .map_err(|e| map_cuda_kv_err("kv_gpu_fp8_dequantize_v", v_byte_len as u64, e))?;
+        }
+        KvStorageDType::Bf16 => {
+            if k_desc.dtype == DType::Bf16 {
+                if k_byte_len > 0 {
+                    cuda.dtod_async(k_out.ptr(), src_ptr + layout.k_data_off as u64, k_byte_len)
+                        .map_err(|e| map_cuda_kv_err("kv_gpu_unpack_bf16_k", k_byte_len as u64, e))?;
+                }
+                if v_byte_len > 0 {
+                    cuda.dtod_async(v_out.ptr(), src_ptr + layout.v_data_off as u64, v_byte_len)
+                        .map_err(|e| map_cuda_kv_err("kv_gpu_unpack_bf16_v", v_byte_len as u64, e))?;
+                }
+            } else {
+                let k_code = dtype_to_cuda_code(k_desc.dtype, "kv_gpu_cast_from_bf16(k)")?;
+                let v_code = dtype_to_cuda_code(v_desc.dtype, "kv_gpu_cast_from_bf16(v)")?;
+                cuda.ops()
+                    .cast_dtype(src_ptr + layout.k_data_off as u64, k_out.ptr(), k_numel as i64, 1, k_code, stream)
+                    .map_err(|e| map_cuda_kv_err("kv_gpu_cast_from_bf16_k", k_byte_len as u64, e))?;
+                cuda.ops()
+                    .cast_dtype(src_ptr + layout.v_data_off as u64, v_out.ptr(), v_numel as i64, 1, v_code, stream)
+                    .map_err(|e| map_cuda_kv_err("kv_gpu_cast_from_bf16_v", v_byte_len as u64, e))?;
+            }
+        }
+    }
+    Ok((k_out, v_out))
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_concat_on_gpu(
+    cuda: &CudaEngineInner,
+    a_ptr: CuDevicePtr,
+    a_desc: &TensorDesc,
+    b_ptr: CuDevicePtr,
+    b_desc: &TensorDesc,
+    axis: usize,
+) -> Result<(TensorDesc, DeviceBuf, usize), ExecError> {
+    let (out_desc, outer, a_chunk, b_chunk) = validate_concat_descs(a_desc, b_desc, axis)?;
+    let out_row = a_chunk.saturating_add(b_chunk);
+    let out_bytes = outer.saturating_mul(out_row);
+    let alloc_len = if out_bytes == 0 { 0 } else { out_bytes.max(256) };
+    let out = DeviceBuf::alloc_on_stream(
+        cuda.driver_arc(),
+        cuda.device(),
+        alloc_len,
+        cuda.compute_stream(),
+    )
+    .map_err(|e| map_cuda_kv_err("kv_gpu_concat_alloc", alloc_len as u64, e))?;
+    if out_bytes == 0 {
+        return Ok((out_desc, out, 0));
+    }
+    if outer == 1 {
+        if a_chunk > 0 {
+            cuda.dtod_async(out.ptr(), a_ptr, a_chunk)
+                .map_err(|e| map_cuda_kv_err("kv_gpu_concat_a", a_chunk as u64, e))?;
+        }
+        if b_chunk > 0 {
+            cuda.dtod_async(out.ptr() + a_chunk as u64, b_ptr, b_chunk)
+                .map_err(|e| map_cuda_kv_err("kv_gpu_concat_b", b_chunk as u64, e))?;
+        }
+    } else {
+        if a_chunk > 0 {
+            cuda.memcpy_2d_dtod_async(out.ptr(), out_row, 0, a_ptr, a_chunk, 0, a_chunk, outer)
+                .map_err(|e| map_cuda_kv_err("kv_gpu_concat_2d_a", (a_chunk * outer) as u64, e))?;
+        }
+        if b_chunk > 0 {
+            cuda.memcpy_2d_dtod_async(out.ptr(), out_row, a_chunk, b_ptr, b_chunk, 0, b_chunk, outer)
+                .map_err(|e| map_cuda_kv_err("kv_gpu_concat_2d_b", (b_chunk * outer) as u64, e))?;
+        }
+    }
+    Ok((out_desc, out, out_bytes))
+}
+
+// ============================================================================
+// Tier 2 Ephemeral Disk Spill + `aws-lc-rs` AES-256-GCM AEAD + Unix O_NOFOLLOW
 // ============================================================================
 
 struct DiskEncryptionState {
@@ -756,26 +1230,59 @@ impl DiskEncryptionState {
     }
 }
 
-#[inline]
-fn build_disk_aad(cache_id: u64, layer: usize, write_seq: u64) -> [u8; 48] {
-    let mut aad = [0u8; 48];
-    aad[..24].copy_from_slice(DISK_AAD_DOMAIN);
-    aad[24..32].copy_from_slice(&cache_id.to_le_bytes());
-    aad[32..40].copy_from_slice(&(layer as u64).to_le_bytes());
-    aad[40..48].copy_from_slice(&write_seq.to_le_bytes());
+/// Build authenticated AAD binding cache/layer/write identity, storage encoding, `seq_axis`,
+/// and exact `k_desc` + `v_desc` dtype and shape into the AES-256-GCM tag.
+#[allow(clippy::too_many_arguments)]
+fn build_disk_aad(
+    cache_id: u64,
+    layer: usize,
+    write_seq: u64,
+    storage_dtype: KvStorageDType,
+    granularity: KvScaleGranularity,
+    seq_axis: usize,
+    k_desc: &TensorDesc,
+    v_desc: &TensorDesc,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        DISK_AAD_DOMAIN.len()
+            + 24
+            + 4
+            + 10
+            + (k_desc.shape.len() + v_desc.shape.len()) * 8,
+    );
+    aad.extend_from_slice(DISK_AAD_DOMAIN);
+    aad.extend_from_slice(&cache_id.to_le_bytes());
+    aad.extend_from_slice(&(layer as u64).to_le_bytes());
+    aad.extend_from_slice(&write_seq.to_le_bytes());
+    aad.push(match storage_dtype {
+        KvStorageDType::Bf16 => 0,
+        KvStorageDType::Fp8E4m3 => 1,
+    });
+    aad.push(match granularity {
+        KvScaleGranularity::PerHead => 0,
+        KvScaleGranularity::PerTensor => 1,
+    });
+    aad.push(u8::try_from(seq_axis).unwrap_or(255));
+    aad.push(dtype_tag_u8(k_desc.dtype));
+    aad.extend_from_slice(&(k_desc.shape.len() as u32).to_le_bytes());
+    for &d in &k_desc.shape {
+        aad.extend_from_slice(&(d as u64).to_le_bytes());
+    }
+    aad.push(dtype_tag_u8(v_desc.dtype));
+    aad.extend_from_slice(&(v_desc.shape.len() as u32).to_le_bytes());
+    for &d in &v_desc.shape {
+        aad.extend_from_slice(&(d as u64).to_le_bytes());
+    }
     aad
 }
 
-fn serialize_plain_slab(
+fn serialize_plain_packed_slab(
     storage_dtype: KvStorageDType,
     granularity: KvScaleGranularity,
-    k: &KvEncodedTensor,
-    v: &KvEncodedTensor,
+    seq_axis: usize,
+    packed: &[u8],
 ) -> Vec<u8> {
-    let header_len = 4 + 4 + 8 + 8 + 4 + 4;
-    let scales_bytes = (k.scales.len() + v.scales.len()) * 4;
-    let total = header_len + scales_bytes + k.data.len() + v.data.len();
-    let mut buf = Vec::with_capacity(total + GCM_TAG_LEN);
+    let mut buf = Vec::with_capacity(DISK_PLAIN_HEADER_LEN + packed.len() + GCM_TAG_LEN);
     buf.extend_from_slice(&DISK_PLAIN_MAGIC);
     buf.push(DISK_PLAIN_VERSION);
     buf.push(match storage_dtype {
@@ -786,51 +1293,108 @@ fn serialize_plain_slab(
         KvScaleGranularity::PerHead => 0,
         KvScaleGranularity::PerTensor => 1,
     });
-    buf.push(0u8);
-    buf.extend_from_slice(&(k.data.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&(v.data.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&(k.scales.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(v.scales.len() as u32).to_le_bytes());
-    for &s in &k.scales {
-        buf.extend_from_slice(&s.to_le_bytes());
-    }
-    for &s in &v.scales {
-        buf.extend_from_slice(&s.to_le_bytes());
-    }
-    buf.extend_from_slice(&k.data);
-    buf.extend_from_slice(&v.data);
+    buf.push(u8::try_from(seq_axis).unwrap_or(255));
+    buf.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+    buf.extend_from_slice(packed);
     buf
 }
 
+fn open_disk_slab_readonly(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn deserialize_plain_slab(
-    raw: &[u8],
+fn read_and_authenticate_disk_packed_slab<'a>(
+    path: &Path,
+    cache_id: u64,
     layer: usize,
     write_seq: u64,
     expected_storage: KvStorageDType,
     expected_granularity: KvScaleGranularity,
+    expected_seq_axis: usize,
     k_desc: &TensorDesc,
     v_desc: &TensorDesc,
-) -> Result<(Vec<u8>, Vec<u8>), ExecError> {
+    expected_packed_len: usize,
+    encryption: Option<(Arc<LessSafeKey>, [u8; GCM_NONCE_LEN])>,
+    storage_buf: &'a mut Vec<u8>,
+) -> Result<(&'a [u8], u64), ExecError> {
     let lost = |reason: String| ExecError::ValueLost {
         tensor_id: layer as u64,
         handle_generation: write_seq,
         live_generation: write_seq,
         reason,
     };
-    const HEADER_LEN: usize = 32;
-    if raw.len() < HEADER_LEN {
+    let mut file = open_disk_slab_readonly(path)
+        .map_err(|e| lost(format!("failed to open disk KV slab for layer {layer}: {e}")))?;
+    storage_buf.clear();
+    file.read_to_end(storage_buf)
+        .map_err(|e| lost(format!("failed to read disk KV slab for layer {layer}: {e}")))?;
+    let read_bytes = storage_buf.len() as u64;
+
+    let plaintext: &[u8] = if let Some((key, expected_nonce)) = encryption {
+        let min_len = DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + GCM_TAG_LEN;
+        if storage_buf.len() < min_len {
+            return Err(lost(format!(
+                "encrypted disk KV slab for layer {layer} truncated ({} B < {min_len} B)",
+                storage_buf.len()
+            )));
+        }
+        if storage_buf[..4] != DISK_ENC_MAGIC {
+            return Err(lost(format!(
+                "encrypted disk KV slab for layer {layer} has invalid envelope magic"
+            )));
+        }
+        let stored_nonce: [u8; GCM_NONCE_LEN] = storage_buf[4..4 + GCM_NONCE_LEN]
+            .try_into()
+            .expect("12-byte slice");
+        if stored_nonce != expected_nonce {
+            return Err(lost(format!(
+                "encrypted disk KV slab for layer {layer} nonce mismatch (possible replay or swap)"
+            )));
+        }
+        let aad = build_disk_aad(
+            cache_id,
+            layer,
+            write_seq,
+            expected_storage,
+            expected_granularity,
+            expected_seq_axis,
+            k_desc,
+            v_desc,
+        );
+        key.open_in_place(
+            Nonce::assume_unique_for_key(stored_nonce),
+            Aad::from(aad.as_slice()),
+            &mut storage_buf[4 + GCM_NONCE_LEN..],
+        )
+        .map_err(|_| {
+            lost(format!(
+                "encrypted disk KV slab for layer {layer} failed AES-256-GCM authentication (corrupted or tampered)"
+            ))
+        })?
+    } else {
+        storage_buf.as_slice()
+    };
+
+    if plaintext.len() < DISK_PLAIN_HEADER_LEN {
         return Err(lost(format!(
-            "disk KV slab for layer {layer} truncated: {} B < {HEADER_LEN} B header",
-            raw.len()
+            "disk KV slab for layer {layer} truncated: {} B < {DISK_PLAIN_HEADER_LEN} B header",
+            plaintext.len()
         )));
     }
-    if raw[0..4] != DISK_PLAIN_MAGIC || raw[4] != DISK_PLAIN_VERSION {
+    if plaintext[0..4] != DISK_PLAIN_MAGIC || plaintext[4] != DISK_PLAIN_VERSION {
         return Err(lost(format!(
             "disk KV slab for layer {layer} has invalid magic/version"
         )));
     }
-    let storage = match raw[5] {
+    let storage = match plaintext[5] {
         0 => KvStorageDType::Bf16,
         1 => KvStorageDType::Fp8E4m3,
         other => {
@@ -839,7 +1403,7 @@ fn deserialize_plain_slab(
             )));
         }
     };
-    let granularity = match raw[6] {
+    let granularity = match plaintext[6] {
         0 => KvScaleGranularity::PerHead,
         1 => KvScaleGranularity::PerTensor,
         other => {
@@ -848,131 +1412,69 @@ fn deserialize_plain_slab(
             )));
         }
     };
-    if storage != expected_storage || granularity != expected_granularity {
+    let seq_axis = plaintext[7] as usize;
+    if storage != expected_storage
+        || granularity != expected_granularity
+        || seq_axis != expected_seq_axis
+    {
         return Err(lost(format!(
             "disk KV slab for layer {layer} metadata mismatch"
         )));
     }
-    let k_data_len = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap()))
-        .map_err(|_| lost("k_data_len overflow".into()))?;
-    let v_data_len = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap()))
-        .map_err(|_| lost("v_data_len overflow".into()))?;
-    let k_scales_len = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
-    let v_scales_len = u32::from_le_bytes(raw[28..32].try_into().unwrap()) as usize;
-
-    let scales_bytes = k_scales_len
-        .checked_add(v_scales_len)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| lost("scales length overflow".into()))?;
-    let expected_total = HEADER_LEN
-        .checked_add(scales_bytes)
-        .and_then(|n| n.checked_add(k_data_len))
-        .and_then(|n| n.checked_add(v_data_len))
-        .ok_or_else(|| lost("slab length overflow".into()))?;
-    if raw.len() != expected_total {
+    let packed_len = usize::try_from(u64::from_le_bytes(plaintext[8..16].try_into().unwrap()))
+        .map_err(|_| lost("packed_len overflow".into()))?;
+    if packed_len != expected_packed_len || plaintext.len() != DISK_PLAIN_HEADER_LEN + packed_len {
         return Err(lost(format!(
-            "disk KV slab for layer {layer} length mismatch: expected {expected_total} B, got {} B",
-            raw.len()
+            "disk KV slab for layer {layer} length mismatch: expected {expected_packed_len} B payload, got {} B",
+            plaintext.len().saturating_sub(DISK_PLAIN_HEADER_LEN)
         )));
     }
-
-    let mut pos = HEADER_LEN;
-    let mut k_scales = Vec::with_capacity(k_scales_len);
-    for _ in 0..k_scales_len {
-        k_scales.push(f32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()));
-        pos += 4;
-    }
-    let mut v_scales = Vec::with_capacity(v_scales_len);
-    for _ in 0..v_scales_len {
-        v_scales.push(f32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()));
-        pos += 4;
-    }
-    let k_data = &raw[pos..pos + k_data_len];
-    pos += k_data_len;
-    let v_data = &raw[pos..pos + v_data_len];
-
-    let k_out = decode_kv_payload(storage, granularity, k_data, &k_scales, k_desc)
-        .map_err(|e| lost(format!("layer {layer} K decode failed: {e}")))?;
-    let v_out = decode_kv_payload(storage, granularity, v_data, &v_scales, v_desc)
-        .map_err(|e| lost(format!("layer {layer} V decode failed: {e}")))?;
-    Ok((k_out, v_out))
+    Ok((&plaintext[DISK_PLAIN_HEADER_LEN..], read_bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_and_decode_disk_slab(
+fn read_and_decode_disk_slab_cpu(
     path: &Path,
     cache_id: u64,
     layer: usize,
     write_seq: u64,
     storage_dtype: KvStorageDType,
     granularity: KvScaleGranularity,
+    seq_axis: usize,
     k_desc: &TensorDesc,
     v_desc: &TensorDesc,
+    layout: PackedKvLayout,
     encryption: Option<(Arc<LessSafeKey>, [u8; GCM_NONCE_LEN])>,
 ) -> Result<(Vec<u8>, Vec<u8>, u64), ExecError> {
-    let lost = |reason: String| ExecError::ValueLost {
-        tensor_id: layer as u64,
-        handle_generation: write_seq,
-        live_generation: write_seq,
-        reason,
-    };
-    let mut file = File::open(path)
-        .map_err(|e| lost(format!("failed to open disk KV slab for layer {layer}: {e}")))?;
-    let mut on_disk = Vec::new();
-    file.read_to_end(&mut on_disk)
-        .map_err(|e| lost(format!("failed to read disk KV slab for layer {layer}: {e}")))?;
-    let read_bytes = on_disk.len() as u64;
-
-    let plaintext: &[u8] = if let Some((key, expected_nonce)) = encryption {
-        let min_len = DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + GCM_TAG_LEN;
-        if on_disk.len() < min_len {
-            return Err(lost(format!(
-                "encrypted disk KV slab for layer {layer} truncated ({} B < {min_len} B)",
-                on_disk.len()
-            )));
-        }
-        if on_disk[..4] != DISK_ENC_MAGIC {
-            return Err(lost(format!(
-                "encrypted disk KV slab for layer {layer} has invalid envelope magic"
-            )));
-        }
-        let stored_nonce: [u8; GCM_NONCE_LEN] = on_disk[4..4 + GCM_NONCE_LEN]
-            .try_into()
-            .expect("12-byte slice");
-        if stored_nonce != expected_nonce {
-            return Err(lost(format!(
-                "encrypted disk KV slab for layer {layer} nonce mismatch (possible replay or swap)"
-            )));
-        }
-        let aad = build_disk_aad(cache_id, layer, write_seq);
-        key.open_in_place(
-            Nonce::assume_unique_for_key(stored_nonce),
-            Aad::from(&aad),
-            &mut on_disk[4 + GCM_NONCE_LEN..],
-        )
-        .map_err(|_| {
-            lost(format!(
-                "encrypted disk KV slab for layer {layer} failed AES-256-GCM authentication (corrupted or tampered)"
-            ))
-        })?
-    } else {
-        &on_disk
-    };
-
-    let (k_bytes, v_bytes) = deserialize_plain_slab(
-        plaintext,
+    let mut raw = Vec::new();
+    let (packed, read_bytes) = read_and_authenticate_disk_packed_slab(
+        path,
+        cache_id,
         layer,
         write_seq,
         storage_dtype,
         granularity,
+        seq_axis,
         k_desc,
         v_desc,
+        layout.total_bytes,
+        encryption,
+        &mut raw,
     )?;
+    let (k_bytes, v_bytes) = layout
+        .decode_pair(packed, storage_dtype, granularity, seq_axis, k_desc, v_desc)
+        .map_err(|e| ExecError::ValueLost {
+            tensor_id: layer as u64,
+            handle_generation: write_seq,
+            live_generation: write_seq,
+            reason: format!("layer {layer} decode failed: {e}"),
+        })?;
     Ok((k_bytes, v_bytes, read_bytes))
 }
 
 /// RAII owner of a request-scoped private ephemeral directory for Tier 2 KV disk spills.
-/// Deletes every created slab file AND the directory unconditionally on [`Drop`].
+/// Creates the directory atomically with mode `0o700` on Unix and deletes every created slab file
+/// AND the directory unconditionally on [`Drop`].
 struct EphemeralDiskDir {
     dir: PathBuf,
     files: BTreeSet<PathBuf>,
@@ -1000,14 +1502,23 @@ impl EphemeralDiskDir {
             std::process::id()
         );
         let dir = parent.join(dir_name);
-        fs::create_dir(&dir).map_err(|e| ExecError::Backend {
-            context: "kv_disk_dir".to_owned(),
-            detail: format!("failed to create scratch dir '{}': {e}", dir.display()),
-        })?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| ExecError::Backend {
+                    context: "kv_disk_dir".to_owned(),
+                    detail: format!("failed to create private scratch dir '{}': {e}", dir.display()),
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(&dir).map_err(|e| ExecError::Backend {
+                context: "kv_disk_dir".to_owned(),
+                detail: format!("failed to create scratch dir '{}': {e}", dir.display()),
+            })?;
         }
         Ok(Self {
             dir,
@@ -1015,14 +1526,19 @@ impl EphemeralDiskDir {
         })
     }
 
-    fn write_slab_file(&mut self, layer: usize, write_seq: u64, bytes: &[u8]) -> Result<PathBuf, ExecError> {
+    fn write_slab_file(
+        &mut self,
+        layer: usize,
+        write_seq: u64,
+        bytes: &[u8],
+    ) -> Result<PathBuf, ExecError> {
         let path = self.dir.join(format!("layer_{layer:04}_seq_{write_seq}.kv"));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts.open(&path).map_err(|e| ExecError::Backend {
             context: "kv_disk_write".to_owned(),
@@ -1103,22 +1619,32 @@ enum VramBacking {
         k: DeviceTensorId,
         v: DeviceTensorId,
     },
-    /// Compact encoded (`Fp8E4m3` or converted `Bf16`) handles in [`DeviceTensorStore`].
-    Encoded {
-        k_data: DeviceTensorId,
-        v_data: DeviceTensorId,
-        k_scales: Vec<f32>,
-        v_scales: Vec<f32>,
+    /// On-device compact packed (`Fp8E4m3` or cast `Bf16`) single `DeviceTensorId` quantized and
+    /// dequantized strictly on GPU (`compute_stream`, zero CPU bounce).
+    #[cfg(feature = "cuda")]
+    EncodedCuda {
+        packed: DeviceTensorId,
+        layout: PackedKvLayout,
+    },
+    /// CPU-engine compact packed encoded handle in [`DeviceTensorStore`].
+    EncodedCpu {
+        packed: DeviceTensorId,
+        layout: PackedKvLayout,
     },
 }
 
 enum PinnedHostPayload {
     #[cfg(feature = "cuda")]
-    CudaPinned(PinnedHostBuf),
+    CudaPinned {
+        buf: PinnedHostBuf,
+        _host_pin: Option<varena::ledger::host::HostPinReservation>,
+    },
     BudgetedHost {
         bytes: Vec<u8>,
         _reservation: varena::PinnedHostReservation,
+        _host_pin: Option<varena::ledger::host::HostPinReservation>,
     },
+    Empty,
 }
 
 impl PinnedHostPayload {
@@ -1126,22 +1652,21 @@ impl PinnedHostPayload {
     fn as_slice(&self) -> &[u8] {
         match self {
             #[cfg(feature = "cuda")]
-            Self::CudaPinned(buf) => buf.as_slice(),
+            Self::CudaPinned { buf, .. } => buf.as_slice(),
             Self::BudgetedHost { bytes, .. } => bytes.as_slice(),
+            Self::Empty => &[],
         }
     }
 }
 
 struct HostBacking {
     payload: PinnedHostPayload,
-    k_len: usize,
-    v_len: usize,
-    k_scales: Vec<f32>,
-    v_scales: Vec<f32>,
+    layout: PackedKvLayout,
 }
 
 struct DiskBacking {
     path: PathBuf,
+    layout: PackedKvLayout,
     expected_nonce: Option<[u8; GCM_NONCE_LEN]>,
 }
 
@@ -1156,6 +1681,7 @@ struct LayerEntry {
     v_desc: TensorDesc,
     storage_dtype: KvStorageDType,
     scale_granularity: KvScaleGranularity,
+    seq_axis: usize,
     stored_bytes: u64,
     logical_bytes: u64,
     write_seq: u64,
@@ -1192,28 +1718,57 @@ impl LayerEntry {
     }
 }
 
-type DiskPrefetchResult = Result<(Vec<u8>, Vec<u8>, u64), ExecError>;
+type CpuDiskPrefetchResult = Result<(Vec<u8>, Vec<u8>, u64), ExecError>;
+
+#[cfg(feature = "cuda")]
+struct CudaDiskPrefetchDone {
+    pinned: Option<(PinnedHostBuf, Option<varena::ledger::host::HostPinReservation>)>,
+    fallback_packed: Option<Vec<u8>>,
+    read_bytes: u64,
+}
+
+#[cfg(feature = "cuda")]
+struct CudaDiskPrefetchPacket {
+    result: Result<CudaDiskPrefetchDone, ExecError>,
+    /// On error, still return any lent `PinnedHostBuf` so the slot reclaims or drops it cleanly.
+    returned_on_err: Option<(PinnedHostBuf, Option<varena::ledger::host::HostPinReservation>)>,
+}
 
 enum SlotPayload {
     Empty,
-    PendingDisk {
+    PendingDiskCpu {
         layer: usize,
         write_seq: u64,
         k_desc: TensorDesc,
         v_desc: TensorDesc,
-        rx: mpsc::Receiver<DiskPrefetchResult>,
+        rx: mpsc::Receiver<CpuDiskPrefetchResult>,
+    },
+    #[cfg(feature = "cuda")]
+    PendingDiskCuda {
+        layer: usize,
+        write_seq: u64,
+        k_desc: TensorDesc,
+        v_desc: TensorDesc,
+        storage_dtype: KvStorageDType,
+        granularity: KvScaleGranularity,
+        seq_axis: usize,
+        layout: PackedKvLayout,
+        lent_pinned_bytes: u64,
+        rx: mpsc::Receiver<CudaDiskPrefetchPacket>,
     },
     StagedCpu {
         layer: usize,
         write_seq: u64,
         k_desc: TensorDesc,
         v_desc: TensorDesc,
-        k_bytes: Vec<u8>,
-        v_bytes: Vec<u8>,
+        /// Moved out zero-copy on `consume_staged_slot` (`None` once consumed).
+        buffers: Option<(Vec<u8>, Vec<u8>)>,
         consumed_seq: Option<u64>,
     },
+    /// Native `Bf16` async H2D directly into `(slot.cuda_k_buf, slot.cuda_v_buf)` which are
+    /// moved zero-copy into `DeviceTensorStore` on `read_layer` (zero D2D copy!).
     #[cfg(feature = "cuda")]
-    StagedCuda {
+    StagedCudaDirect {
         layer: usize,
         write_seq: u64,
         k_desc: TensorDesc,
@@ -1222,15 +1777,35 @@ enum SlotPayload {
         v_len: usize,
         consumed_seq: Option<u64>,
     },
+    /// Compact `Fp8E4m3` (or cast `Bf16`) async H2D into `slot.cuda_packed_buf`, decoded on GPU
+    /// (`compute_stream`) straight into returned `(k_out, v_out)` behind `ready_event`/`free_event`.
+    #[cfg(feature = "cuda")]
+    StagedCudaPacked {
+        layer: usize,
+        write_seq: u64,
+        k_desc: TensorDesc,
+        v_desc: TensorDesc,
+        storage_dtype: KvStorageDType,
+        granularity: KvScaleGranularity,
+        seq_axis: usize,
+        layout: PackedKvLayout,
+        consumed_seq: Option<u64>,
+    },
 }
 
 struct StagingSlot {
     generation: u64,
     payload: SlotPayload,
     #[cfg(feature = "cuda")]
-    cuda_buf: Option<DeviceBuf>,
+    cuda_packed_buf: Option<DeviceBuf>,
+    #[cfg(feature = "cuda")]
+    cuda_k_buf: Option<DeviceBuf>,
+    #[cfg(feature = "cuda")]
+    cuda_v_buf: Option<DeviceBuf>,
     #[cfg(feature = "cuda")]
     cuda_pinned_stage: Option<PinnedHostBuf>,
+    #[cfg(feature = "cuda")]
+    cuda_pinned_stage_pin: Option<varena::ledger::host::HostPinReservation>,
     #[cfg(feature = "cuda")]
     ready_event: Option<SyncEvent>,
     #[cfg(feature = "cuda")]
@@ -1245,9 +1820,15 @@ impl StagingSlot {
             generation: 0,
             payload: SlotPayload::Empty,
             #[cfg(feature = "cuda")]
-            cuda_buf: None,
+            cuda_packed_buf: None,
+            #[cfg(feature = "cuda")]
+            cuda_k_buf: None,
+            #[cfg(feature = "cuda")]
+            cuda_v_buf: None,
             #[cfg(feature = "cuda")]
             cuda_pinned_stage: None,
+            #[cfg(feature = "cuda")]
+            cuda_pinned_stage_pin: None,
             #[cfg(feature = "cuda")]
             ready_event: None,
             #[cfg(feature = "cuda")]
@@ -1257,10 +1838,36 @@ impl StagingSlot {
         }
     }
 
+    fn pinned_host_bytes(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        {
+            let resident = self.cuda_pinned_stage.as_ref().map_or(0, |b| b.len() as u64);
+            let lent = match &self.payload {
+                SlotPayload::PendingDiskCuda {
+                    lent_pinned_bytes, ..
+                } => *lent_pinned_bytes,
+                _ => 0,
+            };
+            resident.saturating_add(lent)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            0
+        }
+    }
+
     fn observable_state(&self) -> StagingSlotState {
         match &self.payload {
             SlotPayload::Empty => StagingSlotState::Empty,
-            SlotPayload::PendingDisk {
+            SlotPayload::PendingDiskCpu {
+                layer, write_seq, ..
+            } => StagingSlotState::Prefetching {
+                layer: *layer,
+                write_seq: *write_seq,
+                generation: self.generation,
+            },
+            #[cfg(feature = "cuda")]
+            SlotPayload::PendingDiskCuda {
                 layer, write_seq, ..
             } => StagingSlotState::Prefetching {
                 layer: *layer,
@@ -1285,7 +1892,13 @@ impl StagingSlot {
                 },
             },
             #[cfg(feature = "cuda")]
-            SlotPayload::StagedCuda {
+            SlotPayload::StagedCudaDirect {
+                layer,
+                write_seq,
+                consumed_seq,
+                ..
+            }
+            | SlotPayload::StagedCudaPacked {
                 layer,
                 write_seq,
                 consumed_seq,
@@ -1305,44 +1918,78 @@ impl StagingSlot {
         }
     }
 
-    fn matches(&self, layer: usize, write_seq: u64) -> bool {
+    fn matches_live(&self, layer: usize, write_seq: u64) -> bool {
         match &self.payload {
             SlotPayload::Empty => false,
-            SlotPayload::PendingDisk {
-                layer: l,
-                write_seq: s,
-                ..
-            }
-            | SlotPayload::StagedCpu {
+            SlotPayload::PendingDiskCpu {
                 layer: l,
                 write_seq: s,
                 ..
             } => *l == layer && *s == write_seq,
             #[cfg(feature = "cuda")]
-            SlotPayload::StagedCuda {
+            SlotPayload::PendingDiskCuda {
                 layer: l,
                 write_seq: s,
                 ..
             } => *l == layer && *s == write_seq,
+            SlotPayload::StagedCpu {
+                layer: l,
+                write_seq: s,
+                buffers,
+                ..
+            } => *l == layer && *s == write_seq && buffers.is_some(),
+            #[cfg(feature = "cuda")]
+            SlotPayload::StagedCudaDirect {
+                layer: l,
+                write_seq: s,
+                consumed_seq,
+                ..
+            } => *l == layer && *s == write_seq && consumed_seq.is_none(),
+            #[cfg(feature = "cuda")]
+            SlotPayload::StagedCudaPacked {
+                layer: l,
+                write_seq: s,
+                ..
+            } => *l == layer && *s == write_seq && self.cuda_packed_buf.is_some(),
         }
     }
 
     fn cached_layer(&self) -> Option<usize> {
         match &self.payload {
             SlotPayload::Empty => None,
-            SlotPayload::PendingDisk { layer, .. } | SlotPayload::StagedCpu { layer, .. } => {
+            SlotPayload::PendingDiskCpu { layer, .. } | SlotPayload::StagedCpu { layer, .. } => {
                 Some(*layer)
             }
             #[cfg(feature = "cuda")]
-            SlotPayload::StagedCuda { layer, .. } => Some(*layer),
+            SlotPayload::PendingDiskCuda { layer, .. }
+            | SlotPayload::StagedCudaDirect { layer, .. }
+            | SlotPayload::StagedCudaPacked { layer, .. } => Some(*layer),
         }
     }
 
-    /// Synchronize any in-flight async I/O or CUDA `copy_stream` transfer and clear this slot.
+    /// Synchronize any in-flight async I/O or CUDA `copy_stream`/`compute_stream` work and clear
+    /// this slot's payload (retaining reusable staging buffers for subsequent layers).
     fn drain_and_clear(&mut self) {
         let prev = std::mem::replace(&mut self.payload, SlotPayload::Empty);
-        if let SlotPayload::PendingDisk { rx, .. } = prev {
-            let _ = rx.recv();
+        match prev {
+            SlotPayload::PendingDiskCpu { rx, .. } => {
+                let _ = rx.recv();
+            }
+            #[cfg(feature = "cuda")]
+            SlotPayload::PendingDiskCuda { rx, .. } => {
+                if let Ok(pkt) = rx.recv() {
+                    if let Ok(done) = pkt.result {
+                        if let Some((buf, pin)) = done.pinned {
+                            self.cuda_pinned_stage = Some(buf);
+                            self.cuda_pinned_stage_pin = pin;
+                        }
+                    } else if let Some((buf, pin)) = pkt.returned_on_err {
+                        self.cuda_pinned_stage = Some(buf);
+                        self.cuda_pinned_stage_pin = pin;
+                    }
+                }
+            }
+            _ => {}
         }
         #[cfg(feature = "cuda")]
         {
@@ -1355,6 +2002,22 @@ impl StagingSlot {
                 let _ = ev.synchronize();
             }
             self.free_event_recorded = false;
+            self.cuda_k_buf = None;
+            self.cuda_v_buf = None;
+        }
+    }
+
+    /// Drain all in-flight async work AND free every CUDA device & pinned host staging buffer
+    /// immediately (B5 + B11).
+    fn release_buffers(&mut self) {
+        self.drain_and_clear();
+        #[cfg(feature = "cuda")]
+        {
+            self.cuda_packed_buf = None;
+            self.cuda_k_buf = None;
+            self.cuda_v_buf = None;
+            self.cuda_pinned_stage = None;
+            self.cuda_pinned_stage_pin = None;
         }
     }
 }
@@ -1378,14 +2041,19 @@ impl StagingSlotRing {
     fn find_matching(&self, layer: usize, write_seq: u64) -> Option<usize> {
         self.slots
             .iter()
-            .position(|s| s.matches(layer, write_seq))
+            .position(|s| s.matches_live(layer, write_seq))
+    }
+
+    fn pinned_host_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.pinned_host_bytes()))
     }
 
     /// Pick a rotating slot without clobbering an unconsumed prefetched layer when an `Empty` or
     /// already-`Consumed` slot exists.
     fn pick_victim_slot(&mut self) -> usize {
         let n = self.slots.len();
-        // 1. Prefer an Empty slot in round-robin order.
         for offset in 0..n {
             let idx = (self.next_rr + offset) % n;
             if matches!(self.slots[idx].payload, SlotPayload::Empty) {
@@ -1393,7 +2061,6 @@ impl StagingSlotRing {
                 return idx;
             }
         }
-        // 2. Prefer the oldest already-Consumed slot (already handed to compute_stream behind `free_event`).
         let mut best_consumed: Option<(u64, usize)> = None;
         for (idx, slot) in self.slots.iter().enumerate() {
             let seq = match &slot.payload {
@@ -1402,7 +2069,11 @@ impl StagingSlotRing {
                     ..
                 } => Some(*seq),
                 #[cfg(feature = "cuda")]
-                SlotPayload::StagedCuda {
+                SlotPayload::StagedCudaDirect {
+                    consumed_seq: Some(seq),
+                    ..
+                }
+                | SlotPayload::StagedCudaPacked {
                     consumed_seq: Some(seq),
                     ..
                 } => Some(*seq),
@@ -1418,7 +2089,6 @@ impl StagingSlotRing {
             self.next_rr = (idx + 1) % n;
             return idx;
         }
-        // 3. Fallback (caller prefetched > staging_slots layers without reading): evict oldest round-robin slot.
         let idx = self.next_rr;
         self.next_rr = (idx + 1) % n;
         idx
@@ -1432,9 +2102,9 @@ impl StagingSlotRing {
         }
     }
 
-    fn drain_all(&mut self) {
+    fn release_all_buffers(&mut self) {
         for slot in &mut self.slots {
-            slot.drain_and_clear();
+            slot.release_buffers();
         }
     }
 
@@ -1450,7 +2120,7 @@ impl StagingSlotRing {
 
 impl Drop for StagingSlotRing {
     fn drop(&mut self) {
-        self.drain_all();
+        self.release_all_buffers();
     }
 }
 
@@ -1522,6 +2192,16 @@ impl<'a> KvExecContext<'a> {
         self.vram_headroom_bytes
     }
 
+    /// True when `handle` is currently resident in device VRAM (on CUDA: `CudaDevice`, NOT
+    /// `HostRamTier` or `CpuResident`; on CPU: `CpuResident`, NOT `HostRamTier`).
+    fn is_vram_resident(&self, handle: &DeviceTensorId) -> bool {
+        #[cfg(feature = "cuda")]
+        if self.cuda.is_some() {
+            return self.store.is_cuda_device(handle);
+        }
+        !self.store.is_in_host_ram_tier(handle).unwrap_or(true)
+    }
+
     fn readback_bytes(&self, handle: &DeviceTensorId) -> Result<Vec<u8>, ExecError> {
         #[cfg(feature = "cuda")]
         if let Some(cuda) = self.cuda
@@ -1587,13 +2267,15 @@ fn map_cuda_kv_err(location: &str, requested_bytes: u64, err: crate::Error) -> E
 
 /// General-purpose 3-tier per-layer KV cache engine (`VRAM` → `PinnedHost` → ephemeral `Disk`).
 pub struct TieredKvStore {
+    // CRITICAL (B5): `staging` is declared FIRST (before `layers` and `disk_dir`) AND explicitly
+    // drained in `Drop::drop` so every in-flight CUDA `copy_stream` event and background disk
+    // prefetch thread completes BEFORE any `PinnedHostBuf` in `layers` or file in `disk_dir`
+    // is freed!
+    staging: StagingSlotRing,
     cache_id: u64,
     config: KvCacheConfig,
     layers: Vec<Option<LayerEntry>>,
     layer_write_seqs: Vec<u64>,
-    // Field drop order matters: drain `staging` (in-flight disk threads & CUDA events) BEFORE
-    // dropping `layers` (`PinnedHostBuf`s) and BEFORE dropping `disk_dir` (`EphemeralDiskDir`)!
-    staging: StagingSlotRing,
     disk_crypto: Option<DiskEncryptionState>,
     disk_dir: Option<EphemeralDiskDir>,
     vram_bytes: u64,
@@ -1604,6 +2286,14 @@ pub struct TieredKvStore {
     host_to_device_bytes: u64,
     disk_read_bytes: u64,
     disk_write_bytes: u64,
+}
+
+impl Drop for TieredKvStore {
+    fn drop(&mut self) {
+        // B5: Guarantee every in-flight `copy_stream` DMA event and background disk worker thread
+        // finishes BEFORE `self.layers` (`PinnedHostBuf`s) and `self.disk_dir` are dropped!
+        self.staging.release_all_buffers();
+    }
 }
 
 impl TieredKvStore {
@@ -1625,11 +2315,11 @@ impl TieredKvStore {
         let num_layers = config.num_layers;
         let staging_slots = config.staging_slots;
         Ok(Self {
+            staging: StagingSlotRing::new(staging_slots),
             cache_id,
             config,
             layers: (0..num_layers).map(|_| None).collect(),
             layer_write_seqs: vec![0; num_layers],
-            staging: StagingSlotRing::new(staging_slots),
             disk_crypto,
             disk_dir: None,
             vram_bytes: 0,
@@ -1701,9 +2391,7 @@ impl TieredKvStore {
         if k_desc.shape != v_desc.shape || k_desc.dtype != v_desc.dtype {
             return Err(ExecError::InvalidTensorBinding {
                 context: context.to_owned(),
-                detail: format!(
-                    "K and V descriptors must match: K={k_desc:?}, V={v_desc:?}"
-                ),
+                detail: format!("K and V descriptors must match: K={k_desc:?}, V={v_desc:?}"),
             });
         }
         let (_, k_len) = validate_float_kv_desc(&k_desc, context)?;
@@ -1718,12 +2406,22 @@ impl TieredKvStore {
             .map_or(0, |e| e.stored_bytes)
     }
 
-    fn vram_room_allows(&self, ctx: &KvExecContext<'_>, layer: usize, needed: u64) -> (bool, u64) {
+    /// Check Tier 0 VRAM budget and live headroom (B10):
+    /// - `accounted_bytes`: logical/encoded VRAM bytes charged against `config.vram_budget_bytes`.
+    /// - `additional_alloc_bytes`: NEW VRAM bytes required from `varena::GpuMemoryManager` (`0`
+    ///   for zero-copy `Direct` retention of already-VRAM-resident handles!).
+    fn vram_room_allows(
+        &self,
+        ctx: &KvExecContext<'_>,
+        layer: usize,
+        accounted_bytes: u64,
+        additional_alloc_bytes: u64,
+    ) -> (bool, u64) {
         let existing_vram = self.old_layer_tier_bytes(layer, KvTier::Vram);
         let projected_vram = self
             .vram_bytes
             .saturating_sub(existing_vram)
-            .saturating_add(needed);
+            .saturating_add(accounted_bytes);
 
         let mut avail = u64::MAX;
         if let Some(cap) = self.config.vram_budget_bytes {
@@ -1733,32 +2431,59 @@ impl TieredKvStore {
                 return (false, avail);
             }
         }
-        if let Some(live) = ctx.live_vram_headroom() {
+        if additional_alloc_bytes > 0
+            && let Some(live) = ctx.live_vram_headroom()
+        {
             let effective_live = live.saturating_add(existing_vram);
             avail = avail.min(effective_live);
-            if needed > effective_live {
+            if additional_alloc_bytes > effective_live {
                 return (false, avail);
             }
         }
         (true, avail)
     }
 
-    fn host_budget_allows(&self, store: &DeviceTensorStore, layer: usize, needed: u64) -> (bool, u64) {
+    /// Check ONLY `config.host_budget_bytes` (including staging pinned bytes, B11) and
+    /// `PinnedHostBudget::limit_bytes()`. Intentionally does NOT short-circuit on
+    /// `remaining_bytes()` so `reserve_kv_host_budget` always gets a chance to run
+    /// `host_ram_reclaim` (B8)!
+    fn host_config_cap_allows(
+        &self,
+        store: &DeviceTensorStore,
+        layer: usize,
+        needed: u64,
+    ) -> (bool, u64) {
         let existing_host = self.old_layer_tier_bytes(layer, KvTier::PinnedHost);
-        let projected_host = self
+        let total_host_without_layer = self
             .host_bytes
-            .saturating_sub(existing_host)
-            .saturating_add(needed);
-
-        let mut avail = (store.host_ram_budget().remaining_bytes() as u64).saturating_add(existing_host);
+            .saturating_add(self.staging.pinned_host_bytes())
+            .saturating_sub(existing_host);
+        let limit = store.host_ram_budget().limit_bytes() as u64;
+        let mut avail = limit;
         if let Some(cap) = self.config.host_budget_bytes {
-            let cap_avail = cap.saturating_sub(self.host_bytes.saturating_sub(existing_host));
+            let cap_avail = cap.saturating_sub(total_host_without_layer);
             avail = avail.min(cap_avail);
-            if projected_host > cap {
+            if total_host_without_layer.saturating_add(needed) > cap {
                 return (false, avail);
             }
         }
-        (needed <= avail, avail)
+        if needed > limit {
+            return (false, avail);
+        }
+        (true, avail)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn staging_host_cap_allows(&self, old_slot_pinned: u64, needed: u64) -> bool {
+        if let Some(cap) = self.config.host_budget_bytes {
+            let total_without_slot = self
+                .host_bytes
+                .saturating_add(self.staging.pinned_host_bytes())
+                .saturating_sub(old_slot_pinned);
+            total_without_slot.saturating_add(needed) <= cap
+        } else {
+            true
+        }
     }
 
     fn release_layer_entry(&mut self, store: &mut DeviceTensorStore, entry: LayerEntry) {
@@ -1770,9 +2495,12 @@ impl TieredKvStore {
                         let _ = store.release_tensor(&k);
                         let _ = store.release_tensor(&v);
                     }
-                    VramBacking::Encoded { k_data, v_data, .. } => {
-                        let _ = store.release_tensor(&k_data);
-                        let _ = store.release_tensor(&v_data);
+                    #[cfg(feature = "cuda")]
+                    VramBacking::EncodedCuda { packed, .. } => {
+                        let _ = store.release_tensor(&packed);
+                    }
+                    VramBacking::EncodedCpu { packed, .. } => {
+                        let _ = store.release_tensor(&packed);
                     }
                 }
             }
@@ -1811,28 +2539,34 @@ impl TieredKvStore {
 
         let storage_dtype = self.config.storage_dtype;
         let granularity = self.config.scale_granularity;
+        let seq_axis = self.config.seq_axis;
         let next_seq = self.layer_write_seqs[layer].saturating_add(1);
+        let layout = PackedKvLayout::compute(&k_desc, &v_desc, storage_dtype, granularity, seq_axis)?;
 
-        // Compute exact stored byte requirement before touching any existing layer backing so
-        // an impossible forced-tier allocation fails cleanly leaving the previous layer intact.
-        let is_direct_vram_candidate =
-            storage_dtype == KvStorageDType::Bf16 && k_desc.dtype == DType::Bf16;
+        // B10: Only handles truly resident in VRAM are eligible for zero-copy `Direct` retention
+        // (and retaining them requires 0 additional VRAM allocation from `varena`).
+        let handles_are_vram_resident = ctx.is_vram_resident(k) && ctx.is_vram_resident(v);
+        let is_direct_vram_candidate = storage_dtype == KvStorageDType::Bf16
+            && k_desc.dtype == DType::Bf16
+            && handles_are_vram_resident;
 
-        // Pre-encode only when needed (skipped on zero-copy Tier 0 native BF16 fast path!).
-        let encoded_needed_for_vram = !is_direct_vram_candidate;
-        let expected_vram_bytes = if is_direct_vram_candidate {
-            logical_bytes
+        let (vram_accounted_bytes, vram_additional_alloc) = if is_direct_vram_candidate {
+            (logical_bytes, 0u64)
+        } else if storage_dtype == KvStorageDType::Bf16 && k_desc.dtype == DType::Bf16 {
+            // Input was in HostRamTier; promoting into VRAM requires fresh device allocation.
+            (logical_bytes, logical_bytes)
         } else {
-            self.estimate_encoded_pair_bytes(&k_desc, &v_desc)
+            (layout.total_bytes as u64, layout.total_bytes as u64)
         };
 
-        let (vram_ok, vram_avail) = self.vram_room_allows(ctx, layer, expected_vram_bytes);
+        let (vram_ok, vram_avail) =
+            self.vram_room_allows(ctx, layer, vram_accounted_bytes, vram_additional_alloc);
         let try_vram = match self.config.policy {
             KvResidencyPolicy::ForceVram => {
                 if !vram_ok {
                     return Err(ExecError::OutOfMemory {
                         location: format!("kv_cache_vram_tier(layer={layer})"),
-                        requested_bytes: expected_vram_bytes,
+                        requested_bytes: vram_accounted_bytes,
                         available_bytes: vram_avail,
                     });
                 }
@@ -1843,7 +2577,7 @@ impl TieredKvStore {
         };
 
         if try_vram {
-            let result = if !encoded_needed_for_vram {
+            let result = if is_direct_vram_candidate {
                 self.try_build_direct_vram_entry(
                     ctx,
                     k,
@@ -1853,26 +2587,130 @@ impl TieredKvStore {
                     logical_bytes,
                     next_seq,
                 )
-            } else {
+            } else if storage_dtype == KvStorageDType::Bf16 && k_desc.dtype == DType::Bf16 {
+                // Promote HostRamTier BF16 handles into fresh VRAM-resident Direct handles.
                 let k_raw = ctx.readback_bytes(k)?;
                 let v_raw = ctx.readback_bytes(v)?;
-                let (k_enc, v_enc) =
-                    encode_kv_pair(&k_raw, &k_desc, &v_raw, &v_desc, storage_dtype, granularity)?;
-                self.try_build_encoded_vram_entry(
-                    ctx,
-                    k_enc,
-                    v_enc,
+                let k_dev = ctx.insert_bytes(k_desc.clone(), k_raw)?;
+                let v_dev = match ctx.insert_bytes(v_desc.clone(), v_raw) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let _ = ctx.store.release_tensor(&k_dev);
+                        return Err(err);
+                    }
+                };
+                Ok(LayerEntry {
+                    k_desc: k_desc.clone(),
+                    v_desc: v_desc.clone(),
+                    storage_dtype,
+                    scale_granularity: granularity,
+                    seq_axis,
+                    stored_bytes: logical_bytes,
                     logical_bytes,
-                    next_seq,
-                )
+                    write_seq: next_seq,
+                    backing: LayerBacking::Vram(VramBacking::Direct { k: k_dev, v: v_dev }),
+                })
+            } else {
+                // B1: On CUDA with device-resident inputs, quantize/cast directly ON GPU!
+                #[cfg(feature = "cuda")]
+                let cuda_res = if let Some(cuda) = ctx.cuda
+                    && handles_are_vram_resident
+                {
+                    let k_buf = ctx.store.cuda_device_buf(k, "kv_write_vram_encoded(k)")?;
+                    let v_buf = ctx.store.cuda_device_buf(v, "kv_write_vram_encoded(v)")?;
+                    let packed_buf = cuda_encode_packed_on_gpu(
+                        cuda,
+                        k_buf,
+                        &k_desc,
+                        v_buf,
+                        &v_desc,
+                        storage_dtype,
+                        granularity,
+                        seq_axis,
+                        layout,
+                    )?;
+                    let packed_desc =
+                        TensorDesc::contiguous(vec![layout.total_bytes], DType::U8);
+                    let packed_id = ctx.store.insert_cuda_device(
+                        packed_desc,
+                        packed_buf,
+                        layout.total_bytes as u64,
+                    )?;
+                    Some(Ok(LayerEntry {
+                        k_desc: k_desc.clone(),
+                        v_desc: v_desc.clone(),
+                        storage_dtype,
+                        scale_granularity: granularity,
+                        seq_axis,
+                        stored_bytes: layout.total_bytes as u64,
+                        logical_bytes,
+                        write_seq: next_seq,
+                        backing: LayerBacking::Vram(VramBacking::EncodedCuda {
+                            packed: packed_id,
+                            layout,
+                        }),
+                    }))
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "cuda"))]
+                let cuda_res: Option<Result<LayerEntry, ExecError>> = None;
+
+                if let Some(r) = cuda_res {
+                    r
+                } else {
+                    let k_raw = ctx.readback_bytes(k)?;
+                    let v_raw = ctx.readback_bytes(v)?;
+                    let (_, packed_bytes) = encode_kv_pair_packed(
+                        &k_raw,
+                        &k_desc,
+                        &v_raw,
+                        &v_desc,
+                        storage_dtype,
+                        granularity,
+                        seq_axis,
+                    )?;
+                    let packed_desc =
+                        TensorDesc::contiguous(vec![layout.total_bytes], DType::U8);
+                    let packed_id = ctx.insert_bytes(packed_desc, packed_bytes)?;
+                    #[cfg(feature = "cuda")]
+                    let backing = if ctx.cuda.is_some() {
+                        VramBacking::EncodedCuda {
+                            packed: packed_id,
+                            layout,
+                        }
+                    } else {
+                        VramBacking::EncodedCpu {
+                            packed: packed_id,
+                            layout,
+                        }
+                    };
+                    #[cfg(not(feature = "cuda"))]
+                    let backing = VramBacking::EncodedCpu {
+                        packed: packed_id,
+                        layout,
+                    };
+                    Ok(LayerEntry {
+                        k_desc: k_desc.clone(),
+                        v_desc: v_desc.clone(),
+                        storage_dtype,
+                        scale_granularity: granularity,
+                        seq_axis,
+                        stored_bytes: layout.total_bytes as u64,
+                        logical_bytes,
+                        write_seq: next_seq,
+                        backing: LayerBacking::Vram(backing),
+                    })
+                }
             };
             match result {
                 Ok(entry) => {
                     self.commit_layer_entry(ctx.store, layer, next_seq, entry);
                     return Ok(KvTier::Vram);
                 }
-                Err(err) if matches!(err, ExecError::OutOfMemory { .. })
-                    && self.config.policy == KvResidencyPolicy::Auto =>
+                Err(err)
+                    if matches!(err, ExecError::OutOfMemory { .. })
+                        && self.config.policy == KvResidencyPolicy::Auto =>
                 {
                     // Live VRAM allocator refused despite estimate; fall through cleanly to Tier 1!
                 }
@@ -1880,85 +2718,94 @@ impl TieredKvStore {
             }
         }
 
-        // Tier 1 (`PinnedHost`) or Tier 2 (`Disk`): materialize encoded K/V pair once.
-        let k_raw = ctx.readback_bytes(k)?;
-        let v_raw = ctx.readback_bytes(v)?;
-        let (k_enc, v_enc) =
-            encode_kv_pair(&k_raw, &k_desc, &v_raw, &v_desc, storage_dtype, granularity)?;
-        let encoded_payload_bytes = k_enc.data.len().saturating_add(v_enc.data.len());
-        let encoded_total_bytes = k_enc.stored_bytes().saturating_add(v_enc.stored_bytes()) as u64;
-
-        let try_host = match self.config.policy {
-            KvResidencyPolicy::ForceHost => {
-                let (ok, avail) = self.host_budget_allows(ctx.store, layer, encoded_total_bytes);
-                if !ok {
+        // Tier 1 (`PinnedHost`) or Tier 2 (`Disk`).
+        // On CUDA with device-resident inputs, Tier 1 quantizes on GPU and DMAs compact payload
+        // directly into `PinnedHostBuf` with ZERO CPU `Vec<u8>` or CPU FP8 quant (B1 + B2)!
+        #[cfg(feature = "cuda")]
+        if ctx.cuda.is_some() && handles_are_vram_resident {
+            if self.should_try_host_tier(ctx.store, layer, layout.total_bytes as u64)? {
+                if let Some(entry) = self.try_write_host_cuda_from_handles_atomic(
+                    ctx,
+                    layer,
+                    k,
+                    v,
+                    &k_desc,
+                    &v_desc,
+                    layout,
+                    logical_bytes,
+                    next_seq,
+                )? {
+                    self.commit_layer_entry(ctx.store, layer, next_seq, entry);
+                    return Ok(KvTier::PinnedHost);
+                }
+                if self.config.policy == KvResidencyPolicy::ForceHost {
                     return Err(ExecError::OutOfMemory {
                         location: format!("kv_cache_pinned_host_tier(layer={layer})"),
-                        requested_bytes: encoded_total_bytes,
-                        available_bytes: avail,
+                        requested_bytes: layout.total_bytes as u64,
+                        available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
                     });
                 }
-                true
-            }
-            KvResidencyPolicy::Auto => {
-                let (ok, _) = self.host_budget_allows(ctx.store, layer, encoded_total_bytes);
-                ok
-            }
-            KvResidencyPolicy::ForceDisk => false,
-            KvResidencyPolicy::ForceVram => unreachable!("handled above"),
-        };
-
-        if try_host {
-            // If overwriting an existing Tier 1 layer whose reservation occupies the headroom we
-            // need for the replacement, verify the replacement fits and release old Tier 1 slot
-            // right before reserving so overwriting a full-budget layer succeeds cleanly.
-            let old_same_tier = self.layers[layer]
-                .as_ref()
-                .is_some_and(|e| e.tier() == KvTier::PinnedHost);
-            if old_same_tier
-                && ctx.store.host_ram_budget().remaining_bytes() < encoded_payload_bytes
-            {
-                self.staging.invalidate_layer(layer);
-                if let Some(old) = self.layers[layer].take() {
-                    self.release_layer_entry(ctx.store, old);
-                }
             }
 
-            if let Some(entry) = self.try_build_host_entry(
-                ctx,
-                &k_enc,
-                &v_enc,
-                logical_bytes,
-                next_seq,
-            )? {
-                self.commit_layer_entry(ctx.store, layer, next_seq, entry);
-                return Ok(KvTier::PinnedHost);
-            }
-
-            if self.config.policy == KvResidencyPolicy::ForceHost {
+            if self.config.policy == KvResidencyPolicy::Auto && !self.config.allow_disk_spill {
                 return Err(ExecError::OutOfMemory {
-                    location: format!("kv_cache_pinned_host_tier(layer={layer})"),
-                    requested_bytes: encoded_total_bytes,
+                    location: format!("kv_cache_spill_disabled(layer={layer})"),
+                    requested_bytes: layout.total_bytes as u64,
                     available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
                 });
             }
+
+            // Tier 2 Disk on CUDA: quantize on GPU first so only compact half-size payload crosses PCIe!
+            let packed_bytes = self.cuda_download_packed_slab(
+                ctx,
+                k,
+                v,
+                &k_desc,
+                &v_desc,
+                layout,
+            )?;
+            let entry = self.build_disk_entry_from_packed(
+                layer,
+                next_seq,
+                &k_desc,
+                &v_desc,
+                layout,
+                &packed_bytes,
+                logical_bytes,
+            )?;
+            self.commit_layer_entry(ctx.store, layer, next_seq, entry);
+            return Ok(KvTier::Disk);
         }
 
-        // Tier 2 (`Disk`): ephemeral scratch file (+ optional AES-256-GCM encryption).
-        if self.config.policy == KvResidencyPolicy::Auto && !self.config.allow_disk_spill {
-            return Err(ExecError::OutOfMemory {
-                location: format!("kv_cache_spill_disabled(layer={layer})"),
-                requested_bytes: encoded_total_bytes,
-                available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
-            });
-        }
-
-        let entry = self.build_disk_entry(layer, next_seq, &k_enc, &v_enc, logical_bytes)?;
-        self.commit_layer_entry(ctx.store, layer, next_seq, entry);
-        Ok(KvTier::Disk)
+        // Host/CPU path (or CUDA inputs already in HostRamTier): encode once into packed bytes.
+        let k_raw = ctx.readback_bytes(k)?;
+        let v_raw = ctx.readback_bytes(v)?;
+        let (_, packed_bytes) = encode_kv_pair_packed(
+            &k_raw,
+            &k_desc,
+            &v_raw,
+            &v_desc,
+            storage_dtype,
+            granularity,
+            seq_axis,
+        )?;
+        self.write_packed_to_host_or_disk(
+            ctx,
+            layer,
+            next_seq,
+            &k_desc,
+            &v_desc,
+            layout,
+            &packed_bytes,
+            logical_bytes,
+        )
     }
 
     /// Append `(k_new, v_new)` along `seq_axis` onto `layer` (or initialize `layer` if empty).
+    ///
+    /// **B4 invariant:** Never pushes a full merged tensor into CUDA VRAM when the target tier is
+    /// Tier 1 (`PinnedHost`) or Tier 2 (`Disk`). When staying in Tier 0 (`Vram`) on CUDA,
+    /// concatenates and quantizes strictly on GPU with zero D2H/H2D round-trips!
     pub fn append_layer(
         &mut self,
         ctx: &mut KvExecContext<'_>,
@@ -1973,11 +2820,167 @@ impl TieredKvStore {
         }
         let (k_new_desc, v_new_desc, _) =
             Self::validate_kv_pair(ctx.store, k_new, v_new, "kv_append_layer")?;
-        let (k_prev_bytes, v_prev_bytes, k_prev_desc, v_prev_desc) =
-            self.materialize_layer_bytes(ctx, layer)?;
+
+        let (k_prev_desc, v_prev_desc, prev_is_vram) = {
+            let entry = self.layers[layer].as_ref().expect("checked above");
+            (
+                entry.k_desc.clone(),
+                entry.v_desc.clone(),
+                matches!(entry.backing, LayerBacking::Vram(_)),
+            )
+        };
+        let (k_merged_desc, _, _, _) = validate_concat_descs(&k_prev_desc, &k_new_desc, seq_axis)?;
+        let (v_merged_desc, _, _, _) = validate_concat_descs(&v_prev_desc, &v_new_desc, seq_axis)?;
+
+        let storage_dtype = self.config.storage_dtype;
+        let granularity = self.config.scale_granularity;
+        let cfg_seq_axis = self.config.seq_axis;
+        let merged_layout = PackedKvLayout::compute(
+            &k_merged_desc,
+            &v_merged_desc,
+            storage_dtype,
+            granularity,
+            cfg_seq_axis,
+        )?;
+        let merged_logical_bytes =
+            k_merged_desc.byte_len().unwrap_or(0) + v_merged_desc.byte_len().unwrap_or(0);
+        let merged_vram_bytes =
+            if storage_dtype == KvStorageDType::Bf16 && k_merged_desc.dtype == DType::Bf16 {
+                merged_logical_bytes
+            } else {
+                merged_layout.total_bytes as u64
+            };
+        let next_seq = self.layer_write_seqs[layer].saturating_add(1);
+
+        let (vram_ok, vram_avail) =
+            self.vram_room_allows(ctx, layer, merged_vram_bytes, merged_vram_bytes);
+        let try_vram = match self.config.policy {
+            KvResidencyPolicy::ForceVram => {
+                if !vram_ok {
+                    return Err(ExecError::OutOfMemory {
+                        location: format!("kv_cache_vram_tier_append(layer={layer})"),
+                        requested_bytes: merged_vram_bytes,
+                        available_bytes: vram_avail,
+                    });
+                }
+                true
+            }
+            KvResidencyPolicy::Auto => vram_ok,
+            KvResidencyPolicy::ForceHost | KvResidencyPolicy::ForceDisk => false,
+        };
+
+        // Fast GPU-native append when old layer AND new delta are both on CUDA and merged fits in VRAM!
+        #[cfg(feature = "cuda")]
+        if try_vram
+            && prev_is_vram
+            && let Some(cuda) = ctx.cuda
+            && ctx.store.is_cuda_device(k_new)
+            && ctx.store.is_cuda_device(v_new)
+        {
+            let gpu_append_res: Result<LayerEntry, ExecError> = (|| {
+                let (k_prev_id, v_prev_id) = self.read_layer(ctx, layer)?;
+                let res = (|| {
+                    let k_prev_buf = ctx.store.cuda_device_buf(&k_prev_id, "kv_append_gpu(k_prev)")?;
+                    let v_prev_buf = ctx.store.cuda_device_buf(&v_prev_id, "kv_append_gpu(v_prev)")?;
+                    let k_new_buf = ctx.store.cuda_device_buf(k_new, "kv_append_gpu(k_new)")?;
+                    let v_new_buf = ctx.store.cuda_device_buf(v_new, "kv_append_gpu(v_new)")?;
+                    let (km_desc, km_buf, km_len) = cuda_concat_on_gpu(
+                        cuda,
+                        k_prev_buf.ptr(),
+                        &k_prev_desc,
+                        k_new_buf.ptr(),
+                        &k_new_desc,
+                        seq_axis,
+                    )?;
+                    let (vm_desc, vm_buf, vm_len) = cuda_concat_on_gpu(
+                        cuda,
+                        v_prev_buf.ptr(),
+                        &v_prev_desc,
+                        v_new_buf.ptr(),
+                        &v_new_desc,
+                        seq_axis,
+                    )?;
+                    if storage_dtype == KvStorageDType::Bf16 && km_desc.dtype == DType::Bf16 {
+                        let km_id = ctx.store.insert_cuda_device(km_desc.clone(), km_buf, km_len as u64)?;
+                        let vm_id = match ctx.store.insert_cuda_device(vm_desc.clone(), vm_buf, vm_len as u64) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                let _ = ctx.store.release_tensor(&km_id);
+                                return Err(err);
+                            }
+                        };
+                        Ok(LayerEntry {
+                            k_desc: km_desc,
+                            v_desc: vm_desc,
+                            storage_dtype,
+                            scale_granularity: granularity,
+                            seq_axis: cfg_seq_axis,
+                            stored_bytes: merged_logical_bytes,
+                            logical_bytes: merged_logical_bytes,
+                            write_seq: next_seq,
+                            backing: LayerBacking::Vram(VramBacking::Direct { k: km_id, v: vm_id }),
+                        })
+                    } else {
+                        let packed_buf = cuda_encode_packed_on_gpu(
+                            cuda,
+                            &km_buf,
+                            &km_desc,
+                            &vm_buf,
+                            &vm_desc,
+                            storage_dtype,
+                            granularity,
+                            cfg_seq_axis,
+                            merged_layout,
+                        )?;
+                        let packed_desc =
+                            TensorDesc::contiguous(vec![merged_layout.total_bytes], DType::U8);
+                        let packed_id = ctx.store.insert_cuda_device(
+                            packed_desc,
+                            packed_buf,
+                            merged_layout.total_bytes as u64,
+                        )?;
+                        Ok(LayerEntry {
+                            k_desc: km_desc,
+                            v_desc: vm_desc,
+                            storage_dtype,
+                            scale_granularity: granularity,
+                            seq_axis: cfg_seq_axis,
+                            stored_bytes: merged_layout.total_bytes as u64,
+                            logical_bytes: merged_logical_bytes,
+                            write_seq: next_seq,
+                            backing: LayerBacking::Vram(VramBacking::EncodedCuda {
+                                packed: packed_id,
+                                layout: merged_layout,
+                            }),
+                        })
+                    }
+                })();
+                let _ = ctx.store.release_tensor(&k_prev_id);
+                let _ = ctx.store.release_tensor(&v_prev_id);
+                res
+            })();
+
+            match gpu_append_res {
+                Ok(entry) => {
+                    self.commit_layer_entry(ctx.store, layer, next_seq, entry);
+                    return Ok(KvTier::Vram);
+                }
+                Err(err)
+                    if matches!(err, ExecError::OutOfMemory { .. })
+                        && self.config.policy == KvResidencyPolicy::Auto =>
+                {
+                    // Live VRAM allocator refused; fall through cleanly to host-side merge -> Tier 1/2!
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = prev_is_vram;
+
+        // Host-side merge (B4: NEVER pushes full merged K/V into VRAM when target is Tier 1/2!).
+        let (k_prev_bytes, v_prev_bytes, _, _) = self.materialize_layer_bytes(ctx, layer)?;
         let k_new_bytes = ctx.readback_bytes(k_new)?;
         let v_new_bytes = ctx.readback_bytes(v_new)?;
-
         let (k_merged_desc, k_merged_bytes) = concat_contiguous_bytes(
             &k_prev_bytes,
             &k_prev_desc,
@@ -1993,27 +2996,113 @@ impl TieredKvStore {
             seq_axis,
         )?;
 
-        let k_merged_id = ctx.insert_bytes(k_merged_desc, k_merged_bytes)?;
-        let v_merged_id = match ctx.insert_bytes(v_merged_desc, v_merged_bytes) {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = ctx.store.release_tensor(&k_merged_id);
-                return Err(err);
+        if try_vram {
+            let vram_entry_res: Result<LayerEntry, ExecError> =
+                if storage_dtype == KvStorageDType::Bf16 && k_merged_desc.dtype == DType::Bf16 {
+                    let k_id = ctx.insert_bytes(k_merged_desc.clone(), k_merged_bytes.clone())?;
+                    let v_id = match ctx.insert_bytes(v_merged_desc.clone(), v_merged_bytes.clone())
+                    {
+                        Ok(id) => id,
+                        Err(err) => {
+                            let _ = ctx.store.release_tensor(&k_id);
+                            return Err(err);
+                        }
+                    };
+                    Ok(LayerEntry {
+                        k_desc: k_merged_desc.clone(),
+                        v_desc: v_merged_desc.clone(),
+                        storage_dtype,
+                        scale_granularity: granularity,
+                        seq_axis: cfg_seq_axis,
+                        stored_bytes: merged_logical_bytes,
+                        logical_bytes: merged_logical_bytes,
+                        write_seq: next_seq,
+                        backing: LayerBacking::Vram(VramBacking::Direct { k: k_id, v: v_id }),
+                    })
+                } else {
+                    let (_, packed_bytes) = encode_kv_pair_packed(
+                        &k_merged_bytes,
+                        &k_merged_desc,
+                        &v_merged_bytes,
+                        &v_merged_desc,
+                        storage_dtype,
+                        granularity,
+                        cfg_seq_axis,
+                    )?;
+                    let packed_desc =
+                        TensorDesc::contiguous(vec![merged_layout.total_bytes], DType::U8);
+                    let packed_id = ctx.insert_bytes(packed_desc, packed_bytes)?;
+                    #[cfg(feature = "cuda")]
+                    let backing = if ctx.cuda.is_some() {
+                        VramBacking::EncodedCuda {
+                            packed: packed_id,
+                            layout: merged_layout,
+                        }
+                    } else {
+                        VramBacking::EncodedCpu {
+                            packed: packed_id,
+                            layout: merged_layout,
+                        }
+                    };
+                    #[cfg(not(feature = "cuda"))]
+                    let backing = VramBacking::EncodedCpu {
+                        packed: packed_id,
+                        layout: merged_layout,
+                    };
+                    Ok(LayerEntry {
+                        k_desc: k_merged_desc.clone(),
+                        v_desc: v_merged_desc.clone(),
+                        storage_dtype,
+                        scale_granularity: granularity,
+                        seq_axis: cfg_seq_axis,
+                        stored_bytes: merged_layout.total_bytes as u64,
+                        logical_bytes: merged_logical_bytes,
+                        write_seq: next_seq,
+                        backing: LayerBacking::Vram(backing),
+                    })
+                };
+            match vram_entry_res {
+                Ok(entry) => {
+                    self.commit_layer_entry(ctx.store, layer, next_seq, entry);
+                    return Ok(KvTier::Vram);
+                }
+                Err(err)
+                    if matches!(err, ExecError::OutOfMemory { .. })
+                        && self.config.policy == KvResidencyPolicy::Auto => {}
+                Err(err) => return Err(err),
             }
-        };
-        let write_res = self.write_layer(ctx, layer, &k_merged_id, &v_merged_id);
-        let _ = ctx.store.release_tensor(&k_merged_id);
-        let _ = ctx.store.release_tensor(&v_merged_id);
-        write_res
+        }
+
+        // Write directly into Tier 1 (`PinnedHost`) or Tier 2 (`Disk`) with ZERO merged VRAM alloc!
+        let (_, packed_bytes) = encode_kv_pair_packed(
+            &k_merged_bytes,
+            &k_merged_desc,
+            &v_merged_bytes,
+            &v_merged_desc,
+            storage_dtype,
+            granularity,
+            cfg_seq_axis,
+        )?;
+        self.write_packed_to_host_or_disk(
+            ctx,
+            layer,
+            next_seq,
+            &k_merged_desc,
+            &v_merged_desc,
+            merged_layout,
+            &packed_bytes,
+            merged_logical_bytes,
+        )
     }
 
     /// Asynchronously prefetch `layer` into the next rotating VRAM staging slot (`>= 2` slots).
     ///
     /// - Tier 0 (`Vram`): instant no-op.
-    /// - Tier 1 (`PinnedHost`): launches async `copy_stream` H2D into a rotating staging `DeviceBuf`
-    ///   (or stages decoded bytes on CPU).
-    /// - Tier 2 (`Disk`): dispatches background disk read + AES-256-GCM decrypt + FP8 dequant
-    ///   onto the bounded prefetch worker pool.
+    /// - Tier 1 (`PinnedHost`): launches async `copy_stream` H2D of the compact (`Fp8E4m3` or
+    ///   `Bf16`) slab directly from `PinnedHostBuf` into a rotating staging `DeviceBuf` (zero CPU
+    ///   decode, zero host stall).
+    /// - Tier 2 (`Disk`): dispatches background `O_NOFOLLOW` disk read + AES-256-GCM decrypt
+    ///   directly into a slot-owned `PinnedHostBuf` on CUDA (or decoded bytes on CPU).
     pub fn prefetch_layer(
         &mut self,
         ctx: &mut KvExecContext<'_>,
@@ -2043,9 +3132,10 @@ impl TieredKvStore {
     /// Read `(K, V)` handles for `layer` in [`DeviceTensorStore`].
     ///
     /// - Tier 0 (`Vram` native `Bf16`): zero-copy handle retention (`DeviceDirect` compatible).
+    /// - Tier 0 (`Vram` `Fp8E4m3` / cast): on-GPU dequantize/cast (`compute_stream`, zero PCIe).
     /// - Tier 1 (`PinnedHost`) / Tier 2 (`Disk`): consumes any matching prefetched staging slot
-    ///   (fencing `compute_stream` behind `copy_stream` on CUDA with zero host stall) or stages on
-    ///   demand on a prefetch miss.
+    ///   (fencing `compute_stream` behind `copy_stream` on CUDA with zero host stall and zero
+    ///   redundant D2D copy) or stages on demand on a prefetch miss.
     pub fn read_layer(
         &mut self,
         ctx: &mut KvExecContext<'_>,
@@ -2074,26 +3164,47 @@ impl TieredKvStore {
                     }
                     return Ok((k_id, v_id));
                 }
-                VramBacking::Encoded {
-                    k_data,
-                    v_data,
-                    k_scales,
-                    v_scales,
-                } => {
-                    let k_enc_bytes = ctx.readback_bytes(k_data)?;
-                    let v_enc_bytes = ctx.readback_bytes(v_data)?;
-                    let k_bytes = decode_kv_payload(
-                        entry.storage_dtype,
-                        entry.scale_granularity,
-                        &k_enc_bytes,
-                        k_scales,
+                #[cfg(feature = "cuda")]
+                VramBacking::EncodedCuda { packed, layout } => {
+                    let cuda = ctx.cuda.ok_or_else(|| ExecError::Backend {
+                        context: "kv_read_vram_encoded_cuda".to_owned(),
+                        detail: "EncodedCuda layer read without active CUDA engine".to_owned(),
+                    })?;
+                    let packed_buf =
+                        ctx.store.cuda_device_buf(packed, "kv_read_vram_encoded_cuda")?;
+                    let (k_buf, v_buf) = cuda_decode_packed_on_gpu(
+                        cuda,
+                        packed_buf.ptr(),
                         &entry.k_desc,
-                    )?;
-                    let v_bytes = decode_kv_payload(
+                        &entry.v_desc,
                         entry.storage_dtype,
                         entry.scale_granularity,
-                        &v_enc_bytes,
-                        v_scales,
+                        entry.seq_axis,
+                        *layout,
+                    )?;
+                    let k_len = entry.k_desc.byte_len().unwrap_or(0);
+                    let v_len = entry.v_desc.byte_len().unwrap_or(0);
+                    let k_id = ctx
+                        .store
+                        .insert_cuda_device(entry.k_desc.clone(), k_buf, k_len)?;
+                    let v_id = match ctx.store.insert_cuda_device(entry.v_desc.clone(), v_buf, v_len)
+                    {
+                        Ok(id) => id,
+                        Err(err) => {
+                            let _ = ctx.store.release_tensor(&k_id);
+                            return Err(err);
+                        }
+                    };
+                    return Ok((k_id, v_id));
+                }
+                VramBacking::EncodedCpu { packed, layout } => {
+                    let packed_bytes = ctx.readback_bytes(packed)?;
+                    let (k_bytes, v_bytes) = layout.decode_pair(
+                        &packed_bytes,
+                        entry.storage_dtype,
+                        entry.scale_granularity,
+                        entry.seq_axis,
+                        &entry.k_desc,
                         &entry.v_desc,
                     )?;
                     let k_id = ctx.insert_bytes(entry.k_desc.clone(), k_bytes)?;
@@ -2154,9 +3265,10 @@ impl TieredKvStore {
         Ok(())
     }
 
-    /// Clear every layer and drain all staging slots, reclaiming all VRAM, host RAM, and disk files.
+    /// Clear every layer AND free all CUDA device & pinned host staging buffers (B11), reclaiming
+    /// all VRAM, host RAM, and ephemeral disk files immediately.
     pub fn clear(&mut self, store: &mut DeviceTensorStore) {
-        self.staging.drain_all();
+        self.staging.release_all_buffers();
         for slot in 0..self.layers.len() {
             if let Some(old) = self.layers[slot].take() {
                 self.release_layer_entry(store, old);
@@ -2164,7 +3276,7 @@ impl TieredKvStore {
         }
     }
 
-    /// Release all handles, drain all async prefetch state, and delete ephemeral disk files.
+    /// Release all handles, drain & free all staging buffers, and delete ephemeral disk files.
     pub fn release_all(&mut self, store: &mut DeviceTensorStore) {
         self.clear(store);
         self.disk_dir = None;
@@ -2182,12 +3294,15 @@ impl TieredKvStore {
         Ok(self.layers[layer].as_ref().map(LayerEntry::tier))
     }
 
-    /// Aggregate tier occupancy and prefetch telemetry.
+    /// Aggregate tier occupancy and prefetch telemetry (B11: `host_bytes` includes active staging
+    /// pinned host buffers!).
     pub fn stats(&self) -> KvCacheStats {
         let mut s = KvCacheStats {
             num_layers: self.layers.len(),
             vram_bytes: self.vram_bytes,
-            host_bytes: self.host_bytes,
+            host_bytes: self
+                .host_bytes
+                .saturating_add(self.staging.pinned_host_bytes()),
             disk_bytes: self.disk_bytes,
             prefetch_hits: self.prefetch_hits,
             prefetch_misses: self.prefetch_misses,
@@ -2212,18 +3327,27 @@ impl TieredKvStore {
     // Internal Tier Helpers
     // ------------------------------------------------------------------------
 
-    fn estimate_encoded_pair_bytes(&self, k_desc: &TensorDesc, v_desc: &TensorDesc) -> u64 {
-        let k_elems = k_desc.numel().unwrap_or(0) as u64;
-        let v_elems = v_desc.numel().unwrap_or(0) as u64;
-        match self.config.storage_dtype {
-            KvStorageDType::Bf16 => (k_elems + v_elems).saturating_mul(2),
-            KvStorageDType::Fp8E4m3 => {
-                let (ks, _, _, _) = fp8_scale_layout(&k_desc.shape, self.config.scale_granularity);
-                let (vs, _, _, _) = fp8_scale_layout(&v_desc.shape, self.config.scale_granularity);
-                k_elems
-                    .saturating_add(v_elems)
-                    .saturating_add(((ks + vs) as u64).saturating_mul(4))
+    fn should_try_host_tier(
+        &self,
+        store: &DeviceTensorStore,
+        layer: usize,
+        needed: u64,
+    ) -> Result<bool, ExecError> {
+        match self.config.policy {
+            KvResidencyPolicy::ForceHost => {
+                let (ok, avail) = self.host_config_cap_allows(store, layer, needed);
+                if !ok {
+                    return Err(ExecError::OutOfMemory {
+                        location: format!("kv_cache_pinned_host_tier(layer={layer})"),
+                        requested_bytes: needed,
+                        available_bytes: avail,
+                    });
+                }
+                Ok(true)
             }
+            KvResidencyPolicy::Auto => Ok(self.host_config_cap_allows(store, layer, needed).0),
+            KvResidencyPolicy::ForceDisk => Ok(false),
+            KvResidencyPolicy::ForceVram => unreachable!("handled before host tier"),
         }
     }
 
@@ -2248,6 +3372,7 @@ impl TieredKvStore {
             v_desc: v_desc.clone(),
             storage_dtype: self.config.storage_dtype,
             scale_granularity: self.config.scale_granularity,
+            seq_axis: self.config.seq_axis,
             stored_bytes: logical_bytes,
             logical_bytes,
             write_seq,
@@ -2258,140 +3383,472 @@ impl TieredKvStore {
         })
     }
 
-    fn try_build_encoded_vram_entry(
-        &self,
-        ctx: &mut KvExecContext<'_>,
-        k_enc: KvEncodedTensor,
-        v_enc: KvEncodedTensor,
-        logical_bytes: u64,
-        write_seq: u64,
-    ) -> Result<LayerEntry, ExecError> {
-        let stored_dtype = match self.config.storage_dtype {
-            KvStorageDType::Bf16 => DType::Bf16,
-            KvStorageDType::Fp8E4m3 => DType::Fp8E4m3,
-        };
-        let k_stored_desc = TensorDesc::contiguous(k_enc.desc.shape.clone(), stored_dtype);
-        let v_stored_desc = TensorDesc::contiguous(v_enc.desc.shape.clone(), stored_dtype);
-        let stored_bytes = k_enc.stored_bytes().saturating_add(v_enc.stored_bytes()) as u64;
-        let k_id = ctx.insert_bytes(k_stored_desc, k_enc.data)?;
-        let v_id = match ctx.insert_bytes(v_stored_desc, v_enc.data) {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = ctx.store.release_tensor(&k_id);
-                return Err(err);
-            }
-        };
-        Ok(LayerEntry {
-            k_desc: k_enc.desc,
-            v_desc: v_enc.desc,
-            storage_dtype: self.config.storage_dtype,
-            scale_granularity: self.config.scale_granularity,
-            stored_bytes,
-            logical_bytes,
-            write_seq,
-            backing: LayerBacking::Vram(VramBacking::Encoded {
-                k_data: k_id,
-                v_data: v_id,
-                k_scales: k_enc.scales,
-                v_scales: v_enc.scales,
-            }),
-        })
-    }
-
-    fn try_build_host_entry(
+    /// Allocate a Tier 1 `PinnedHostPayload` from packed bytes (on CUDA: ALWAYS real
+    /// `PinnedHostBuf` via `reserve_kv_host_budget` + `try_alloc_with_reservation`, NEVER pageable
+    /// `Vec<u8>`; on CPU: budgeted `Vec<u8>` charged to `PinnedHostBudget`).
+    fn try_alloc_host_payload_from_packed(
         &self,
         ctx: &KvExecContext<'_>,
-        k_enc: &KvEncodedTensor,
-        v_enc: &KvEncodedTensor,
+        packed: &[u8],
+    ) -> Result<Option<PinnedHostPayload>, ExecError> {
+        let len = packed.len();
+        if len == 0 {
+            return Ok(Some(PinnedHostPayload::Empty));
+        }
+        let Some((reservation, host_pin)) = ctx.store.reserve_kv_host_budget(len) else {
+            return Ok(None);
+        };
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = ctx.cuda {
+            let Some(mut pinned) =
+                PinnedHostBuf::try_alloc_with_reservation(cuda.driver_arc(), len, reservation)
+                    .map_err(|e| map_cuda_kv_err("kv_host_pinned_alloc", len as u64, e))?
+            else {
+                return Ok(None);
+            };
+            pinned.as_mut_slice().copy_from_slice(packed);
+            return Ok(Some(PinnedHostPayload::CudaPinned {
+                buf: pinned,
+                _host_pin: host_pin,
+            }));
+        }
+        Ok(Some(PinnedHostPayload::BudgetedHost {
+            bytes: packed.to_vec(),
+            _reservation: reservation,
+            _host_pin: host_pin,
+        }))
+    }
+
+    /// B1 + B2: On CUDA, allocate real `PinnedHostBuf` (via `reserve_kv_host_budget` invoking
+    /// `host_ram_reclaim`), quantize/cast on GPU if needed, and DMA compact bytes straight D2H
+    /// into `PinnedHostBuf` with ZERO CPU `Vec<u8>` or CPU FP8 quant.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_host_entry_cuda_from_handles(
+        &self,
+        ctx: &KvExecContext<'_>,
+        k: &DeviceTensorId,
+        v: &DeviceTensorId,
+        k_desc: &TensorDesc,
+        v_desc: &TensorDesc,
+        layout: PackedKvLayout,
         logical_bytes: u64,
         write_seq: u64,
     ) -> Result<Option<LayerEntry>, ExecError> {
-        let k_len = k_enc.data.len();
-        let v_len = v_enc.data.len();
-        let packed_len = k_len.saturating_add(v_len);
-        let stored_bytes = k_enc.stored_bytes().saturating_add(v_enc.stored_bytes()) as u64;
-
-        let payload = {
-            #[cfg(feature = "cuda")]
-            let cuda_pinned = if let Some(cuda) = ctx.cuda
-                && ctx.store.uses_live_host_admission()
-                && packed_len > 0
-            {
-                if let Ok(Some(mut pinned)) = PinnedHostBuf::try_alloc_zeroed_budgeted(
-                    cuda.driver_arc(),
-                    packed_len,
-                    ctx.store.host_ram_budget(),
-                ) {
-                    let slice = pinned.as_mut_slice();
-                    slice[..k_len].copy_from_slice(&k_enc.data);
-                    slice[k_len..packed_len].copy_from_slice(&v_enc.data);
-                    Some(PinnedHostPayload::CudaPinned(pinned))
-                } else {
-                    None
-                }
-            } else {
-                None
+        let cuda = ctx.cuda.expect("CUDA engine checked by caller");
+        let payload = if layout.total_bytes == 0 {
+            PinnedHostPayload::Empty
+        } else {
+            let Some((reservation, host_pin)) =
+                ctx.store.reserve_kv_host_budget(layout.total_bytes)
+            else {
+                return Ok(None);
             };
-            #[cfg(not(feature = "cuda"))]
-            let cuda_pinned: Option<PinnedHostPayload> = None;
+            let Some(mut pinned) = PinnedHostBuf::try_alloc_with_reservation(
+                cuda.driver_arc(),
+                layout.total_bytes,
+                reservation,
+            )
+            .map_err(|e| map_cuda_kv_err("kv_host_pinned_alloc", layout.total_bytes as u64, e))?
+            else {
+                return Ok(None);
+            };
 
-            if let Some(p) = cuda_pinned {
-                p
-            } else {
-                let Some((reservation, _host_pin)) = ctx.store.reserve_kv_host_budget(packed_len)
-                else {
-                    return Ok(None);
-                };
-                let mut bytes = Vec::with_capacity(packed_len);
-                bytes.extend_from_slice(&k_enc.data);
-                bytes.extend_from_slice(&v_enc.data);
-                PinnedHostPayload::BudgetedHost {
-                    bytes,
-                    _reservation: reservation,
+            let k_buf = ctx.store.cuda_device_buf(k, "kv_write_host_cuda(k)")?;
+            let v_buf = ctx.store.cuda_device_buf(v, "kv_write_host_cuda(v)")?;
+            let stream = cuda.compute_stream();
+            if self.config.storage_dtype == KvStorageDType::Bf16 && k_desc.dtype == DType::Bf16 {
+                // Native BF16: DMA directly from `(k_buf, v_buf)` into `PinnedHostBuf` (0 temp VRAM).
+                if layout.k_data_len > 0 {
+                    k_buf
+                        .download_at_to_pinned_offset_async(
+                            0,
+                            &mut pinned,
+                            layout.k_data_off,
+                            layout.k_data_len,
+                            stream,
+                        )
+                        .map_err(|e| map_cuda_kv_err("kv_host_d2h_bf16_k", layout.k_data_len as u64, e))?;
                 }
+                if layout.v_data_len > 0 {
+                    v_buf
+                        .download_at_to_pinned_offset_async(
+                            0,
+                            &mut pinned,
+                            layout.v_data_off,
+                            layout.v_data_len,
+                            stream,
+                        )
+                        .map_err(|e| map_cuda_kv_err("kv_host_d2h_bf16_v", layout.v_data_len as u64, e))?;
+                }
+                cuda.sync_compute_stream()
+                    .map_err(|e| map_cuda_kv_err("kv_host_d2h_bf16_sync", 0, e))?;
+            } else {
+                // FP8 E4M3FN or cast BF16: quantize/cast ON GPU first, then ONE half-size D2H DMA!
+                let tmp_packed = cuda_encode_packed_on_gpu(
+                    cuda,
+                    k_buf,
+                    k_desc,
+                    v_buf,
+                    v_desc,
+                    self.config.storage_dtype,
+                    self.config.scale_granularity,
+                    self.config.seq_axis,
+                    layout,
+                )?;
+                tmp_packed
+                    .download_at_to_pinned_sync(0, &mut pinned, layout.total_bytes, stream)
+                    .map_err(|e| map_cuda_kv_err("kv_host_d2h_packed", layout.total_bytes as u64, e))?;
+            }
+            PinnedHostPayload::CudaPinned {
+                buf: pinned,
+                _host_pin: host_pin,
             }
         };
 
         Ok(Some(LayerEntry {
-            k_desc: k_enc.desc.clone(),
-            v_desc: v_enc.desc.clone(),
+            k_desc: k_desc.clone(),
+            v_desc: v_desc.clone(),
             storage_dtype: self.config.storage_dtype,
             scale_granularity: self.config.scale_granularity,
-            stored_bytes,
+            seq_axis: self.config.seq_axis,
+            stored_bytes: layout.total_bytes as u64,
             logical_bytes,
             write_seq,
-            backing: LayerBacking::PinnedHost(HostBacking {
-                payload,
-                k_len,
-                v_len,
-                k_scales: k_enc.scales.clone(),
-                v_scales: v_enc.scales.clone(),
-            }),
+            backing: LayerBacking::PinnedHost(HostBacking { payload, layout }),
         }))
     }
 
-    fn build_disk_entry(
+    /// B9: Atomic CUDA Tier 1 write/overwrite — attempts reservation before freeing old layer,
+    /// snapshots old bytes if exact-fit replacement requires freeing old first, and restores old
+    /// layer cleanly on failure so a failed overwrite NEVER destroys a valid layer!
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_write_host_cuda_from_handles_atomic(
+        &mut self,
+        ctx: &mut KvExecContext<'_>,
+        layer: usize,
+        k: &DeviceTensorId,
+        v: &DeviceTensorId,
+        k_desc: &TensorDesc,
+        v_desc: &TensorDesc,
+        layout: PackedKvLayout,
+        logical_bytes: u64,
+        write_seq: u64,
+    ) -> Result<Option<LayerEntry>, ExecError> {
+        if let Some(entry) = self.try_build_host_entry_cuda_from_handles(
+            ctx,
+            k,
+            v,
+            k_desc,
+            v_desc,
+            layout,
+            logical_bytes,
+            write_seq,
+        )? {
+            return Ok(Some(entry));
+        }
+
+        // Exact-fit overwrite fallback: only release the old Tier 1 layer if its bytes + free
+        // budget could plausibly satisfy `layout.total_bytes`, saving a rollback snapshot first!
+        let old_is_host = self.layers[layer]
+            .as_ref()
+            .is_some_and(|e| e.tier() == KvTier::PinnedHost);
+        if !old_is_host {
+            return Ok(None);
+        }
+        let old_bytes_u64 = self.old_layer_tier_bytes(layer, KvTier::PinnedHost);
+        let avail_with_old = (ctx.store.host_ram_budget().remaining_bytes() as u64)
+            .saturating_add(old_bytes_u64);
+        if (layout.total_bytes as u64) > avail_with_old {
+            return Ok(None);
+        }
+
+        let snapshot = self.snapshot_host_layer_for_rollback(layer);
+        self.staging.invalidate_layer(layer);
+        if let Some(old) = self.layers[layer].take() {
+            self.release_layer_entry(ctx.store, old);
+        }
+
+        let attempt = self.try_build_host_entry_cuda_from_handles(
+            ctx,
+            k,
+            v,
+            k_desc,
+            v_desc,
+            layout,
+            logical_bytes,
+            write_seq,
+        );
+        match attempt {
+            Ok(Some(entry)) => Ok(Some(entry)),
+            other => {
+                if let Some(snap) = snapshot {
+                    self.restore_host_layer_snapshot(ctx, layer, snap);
+                }
+                other
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_download_packed_slab(
+        &self,
+        ctx: &KvExecContext<'_>,
+        k: &DeviceTensorId,
+        v: &DeviceTensorId,
+        k_desc: &TensorDesc,
+        v_desc: &TensorDesc,
+        layout: PackedKvLayout,
+    ) -> Result<Vec<u8>, ExecError> {
+        let cuda = ctx.cuda.expect("CUDA engine checked by caller");
+        if layout.total_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let k_buf = ctx.store.cuda_device_buf(k, "kv_disk_cuda(k)")?;
+        let v_buf = ctx.store.cuda_device_buf(v, "kv_disk_cuda(v)")?;
+        let stream = cuda.compute_stream();
+        if self.config.storage_dtype == KvStorageDType::Bf16 && k_desc.dtype == DType::Bf16 {
+            let mut out = vec![0u8; layout.total_bytes];
+            if layout.k_data_len > 0 {
+                k_buf
+                    .download_sync(&mut out[layout.k_data_off..layout.k_data_off + layout.k_data_len], stream)
+                    .map_err(|e| map_cuda_kv_err("kv_disk_d2h_bf16_k", layout.k_data_len as u64, e))?;
+            }
+            if layout.v_data_len > 0 {
+                v_buf
+                    .download_sync(&mut out[layout.v_data_off..layout.v_data_off + layout.v_data_len], stream)
+                    .map_err(|e| map_cuda_kv_err("kv_disk_d2h_bf16_v", layout.v_data_len as u64, e))?;
+            }
+            return Ok(out);
+        }
+        let tmp_packed = cuda_encode_packed_on_gpu(
+            cuda,
+            k_buf,
+            k_desc,
+            v_buf,
+            v_desc,
+            self.config.storage_dtype,
+            self.config.scale_granularity,
+            self.config.seq_axis,
+            layout,
+        )?;
+        let mut out = vec![0u8; layout.total_bytes];
+        tmp_packed
+            .download_sync(&mut out, stream)
+            .map_err(|e| map_cuda_kv_err("kv_disk_d2h_packed", layout.total_bytes as u64, e))?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_packed_to_host_or_disk(
+        &mut self,
+        ctx: &mut KvExecContext<'_>,
+        layer: usize,
+        next_seq: u64,
+        k_desc: &TensorDesc,
+        v_desc: &TensorDesc,
+        layout: PackedKvLayout,
+        packed_bytes: &[u8],
+        logical_bytes: u64,
+    ) -> Result<KvTier, ExecError> {
+        let needed = layout.total_bytes as u64;
+        if self.should_try_host_tier(ctx.store, layer, needed)? {
+            if let Some(entry) = self.try_write_host_from_packed_atomic(
+                ctx,
+                layer,
+                k_desc,
+                v_desc,
+                layout,
+                packed_bytes,
+                logical_bytes,
+                next_seq,
+            )? {
+                self.commit_layer_entry(ctx.store, layer, next_seq, entry);
+                return Ok(KvTier::PinnedHost);
+            }
+            if self.config.policy == KvResidencyPolicy::ForceHost {
+                return Err(ExecError::OutOfMemory {
+                    location: format!("kv_cache_pinned_host_tier(layer={layer})"),
+                    requested_bytes: needed,
+                    available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
+                });
+            }
+        }
+
+        if self.config.policy == KvResidencyPolicy::Auto && !self.config.allow_disk_spill {
+            return Err(ExecError::OutOfMemory {
+                location: format!("kv_cache_spill_disabled(layer={layer})"),
+                requested_bytes: needed,
+                available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
+            });
+        }
+
+        let entry = self.build_disk_entry_from_packed(
+            layer,
+            next_seq,
+            k_desc,
+            v_desc,
+            layout,
+            packed_bytes,
+            logical_bytes,
+        )?;
+        self.commit_layer_entry(ctx.store, layer, next_seq, entry);
+        Ok(KvTier::Disk)
+    }
+
+    /// B9: Atomic Tier 1 overwrite from packed bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn try_write_host_from_packed_atomic(
+        &mut self,
+        ctx: &mut KvExecContext<'_>,
+        layer: usize,
+        k_desc: &TensorDesc,
+        v_desc: &TensorDesc,
+        layout: PackedKvLayout,
+        packed_bytes: &[u8],
+        logical_bytes: u64,
+        write_seq: u64,
+    ) -> Result<Option<LayerEntry>, ExecError> {
+        if let Some(payload) = self.try_alloc_host_payload_from_packed(ctx, packed_bytes)? {
+            return Ok(Some(LayerEntry {
+                k_desc: k_desc.clone(),
+                v_desc: v_desc.clone(),
+                storage_dtype: self.config.storage_dtype,
+                scale_granularity: self.config.scale_granularity,
+                seq_axis: self.config.seq_axis,
+                stored_bytes: layout.total_bytes as u64,
+                logical_bytes,
+                write_seq,
+                backing: LayerBacking::PinnedHost(HostBacking { payload, layout }),
+            }));
+        }
+
+        let old_is_host = self.layers[layer]
+            .as_ref()
+            .is_some_and(|e| e.tier() == KvTier::PinnedHost);
+        if !old_is_host {
+            return Ok(None);
+        }
+        let old_bytes_u64 = self.old_layer_tier_bytes(layer, KvTier::PinnedHost);
+        let avail_with_old = (ctx.store.host_ram_budget().remaining_bytes() as u64)
+            .saturating_add(old_bytes_u64);
+        if (layout.total_bytes as u64) > avail_with_old {
+            return Ok(None);
+        }
+
+        let snapshot = self.snapshot_host_layer_for_rollback(layer);
+        self.staging.invalidate_layer(layer);
+        if let Some(old) = self.layers[layer].take() {
+            self.release_layer_entry(ctx.store, old);
+        }
+
+        let attempt = self.try_alloc_host_payload_from_packed(ctx, packed_bytes);
+        match attempt {
+            Ok(Some(payload)) => Ok(Some(LayerEntry {
+                k_desc: k_desc.clone(),
+                v_desc: v_desc.clone(),
+                storage_dtype: self.config.storage_dtype,
+                scale_granularity: self.config.scale_granularity,
+                seq_axis: self.config.seq_axis,
+                stored_bytes: layout.total_bytes as u64,
+                logical_bytes,
+                write_seq,
+                backing: LayerBacking::PinnedHost(HostBacking { payload, layout }),
+            })),
+            other => {
+                if let Some(snap) = snapshot {
+                    self.restore_host_layer_snapshot(ctx, layer, snap);
+                }
+                match other {
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                    Ok(Some(_)) => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn snapshot_host_layer_for_rollback(&self, layer: usize) -> Option<HostLayerRollbackSnapshot> {
+        let entry = self.layers[layer].as_ref()?;
+        let LayerBacking::PinnedHost(host) = &entry.backing else {
+            return None;
+        };
+        Some(HostLayerRollbackSnapshot {
+            k_desc: entry.k_desc.clone(),
+            v_desc: entry.v_desc.clone(),
+            storage_dtype: entry.storage_dtype,
+            scale_granularity: entry.scale_granularity,
+            seq_axis: entry.seq_axis,
+            layout: host.layout,
+            logical_bytes: entry.logical_bytes,
+            write_seq: entry.write_seq,
+            packed_bytes: host.payload.as_slice().to_vec(),
+        })
+    }
+
+    fn restore_host_layer_snapshot(
+        &mut self,
+        ctx: &KvExecContext<'_>,
+        layer: usize,
+        snap: HostLayerRollbackSnapshot,
+    ) {
+        if let Ok(Some(payload)) =
+            self.try_alloc_host_payload_from_packed(ctx, &snap.packed_bytes)
+        {
+            let stored_bytes = snap.layout.total_bytes as u64;
+            self.host_bytes = self.host_bytes.saturating_add(stored_bytes);
+            self.layers[layer] = Some(LayerEntry {
+                k_desc: snap.k_desc,
+                v_desc: snap.v_desc,
+                storage_dtype: snap.storage_dtype,
+                scale_granularity: snap.scale_granularity,
+                seq_axis: snap.seq_axis,
+                stored_bytes,
+                logical_bytes: snap.logical_bytes,
+                write_seq: snap.write_seq,
+                backing: LayerBacking::PinnedHost(HostBacking {
+                    payload,
+                    layout: snap.layout,
+                }),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_disk_entry_from_packed(
         &mut self,
         layer: usize,
         write_seq: u64,
-        k_enc: &KvEncodedTensor,
-        v_enc: &KvEncodedTensor,
+        k_desc: &TensorDesc,
+        v_desc: &TensorDesc,
+        layout: PackedKvLayout,
+        packed: &[u8],
         logical_bytes: u64,
     ) -> Result<LayerEntry, ExecError> {
-        let mut buf = serialize_plain_slab(
+        let mut buf = serialize_plain_packed_slab(
             self.config.storage_dtype,
             self.config.scale_granularity,
-            k_enc,
-            v_enc,
+            self.config.seq_axis,
+            packed,
         );
         let (on_disk_bytes, expected_nonce) = if let Some(crypto) = self.disk_crypto.as_mut() {
             let nonce = crypto.next_nonce()?;
-            let aad = build_disk_aad(crypto.cache_id, layer, write_seq);
+            let aad = build_disk_aad(
+                crypto.cache_id,
+                layer,
+                write_seq,
+                self.config.storage_dtype,
+                self.config.scale_granularity,
+                self.config.seq_axis,
+                k_desc,
+                v_desc,
+            );
             crypto
                 .key
                 .seal_in_place_append_tag(
                     Nonce::assume_unique_for_key(nonce),
-                    Aad::from(&aad),
+                    Aad::from(aad.as_slice()),
                     &mut buf,
                 )
                 .map_err(|_| ExecError::Backend {
@@ -2414,15 +3871,17 @@ impl TieredKvStore {
         self.disk_write_bytes = self.disk_write_bytes.saturating_add(file_bytes);
 
         Ok(LayerEntry {
-            k_desc: k_enc.desc.clone(),
-            v_desc: v_enc.desc.clone(),
+            k_desc: k_desc.clone(),
+            v_desc: v_desc.clone(),
             storage_dtype: self.config.storage_dtype,
             scale_granularity: self.config.scale_granularity,
+            seq_axis: self.config.seq_axis,
             stored_bytes: file_bytes,
             logical_bytes,
             write_seq,
             backing: LayerBacking::Disk(DiskBacking {
                 path,
+                layout,
                 expected_nonce,
             }),
         })
@@ -2467,44 +3926,38 @@ impl TieredKvStore {
             LayerBacking::Vram(VramBacking::Direct { k, v }) => {
                 Ok((ctx.readback_bytes(k)?, ctx.readback_bytes(v)?, k_desc, v_desc))
             }
-            LayerBacking::Vram(VramBacking::Encoded {
-                k_data,
-                v_data,
-                k_scales,
-                v_scales,
-            }) => {
-                let k_raw = ctx.readback_bytes(k_data)?;
-                let v_raw = ctx.readback_bytes(v_data)?;
-                let k = decode_kv_payload(
+            #[cfg(feature = "cuda")]
+            LayerBacking::Vram(VramBacking::EncodedCuda { packed, layout }) => {
+                let raw = ctx.readback_bytes(packed)?;
+                let (k, v) = layout.decode_pair(
+                    &raw,
                     entry.storage_dtype,
                     entry.scale_granularity,
-                    &k_raw,
-                    k_scales,
+                    entry.seq_axis,
                     &k_desc,
+                    &v_desc,
                 )?;
-                let v = decode_kv_payload(
+                Ok((k, v, k_desc, v_desc))
+            }
+            LayerBacking::Vram(VramBacking::EncodedCpu { packed, layout }) => {
+                let raw = ctx.readback_bytes(packed)?;
+                let (k, v) = layout.decode_pair(
+                    &raw,
                     entry.storage_dtype,
                     entry.scale_granularity,
-                    &v_raw,
-                    v_scales,
+                    entry.seq_axis,
+                    &k_desc,
                     &v_desc,
                 )?;
                 Ok((k, v, k_desc, v_desc))
             }
             LayerBacking::PinnedHost(host) => {
-                let packed = host.payload.as_slice();
-                let k = decode_kv_payload(
+                let (k, v) = host.layout.decode_pair(
+                    host.payload.as_slice(),
                     entry.storage_dtype,
                     entry.scale_granularity,
-                    &packed[..host.k_len],
-                    &host.k_scales,
+                    entry.seq_axis,
                     &k_desc,
-                )?;
-                let v = decode_kv_payload(
-                    entry.storage_dtype,
-                    entry.scale_granularity,
-                    &packed[host.k_len..host.k_len + host.v_len],
-                    &host.v_scales,
                     &v_desc,
                 )?;
                 Ok((k, v, k_desc, v_desc))
@@ -2514,21 +3967,61 @@ impl TieredKvStore {
                     (Some(c), Some(n)) => Some((Arc::clone(&c.key), n)),
                     _ => None,
                 };
-                let (k, v, read_bytes) = read_and_decode_disk_slab(
+                let (k, v, read_bytes) = read_and_decode_disk_slab_cpu(
                     &disk.path,
                     self.cache_id,
                     layer,
                     entry.write_seq,
                     entry.storage_dtype,
                     entry.scale_granularity,
+                    entry.seq_axis,
                     &k_desc,
                     &v_desc,
+                    disk.layout,
                     encryption,
                 )?;
                 self.disk_read_bytes = self.disk_read_bytes.saturating_add(read_bytes);
                 Ok((k, v, k_desc, v_desc))
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn take_or_alloc_slot_pinned_stage(
+        &mut self,
+        ctx: &KvExecContext<'_>,
+        slot_idx: usize,
+        bytes: usize,
+    ) -> Option<(PinnedHostBuf, Option<varena::ledger::host::HostPinReservation>)> {
+        if bytes == 0 {
+            return None;
+        }
+        let cuda = ctx.cuda?;
+        // Wait for any previous copy_stream H2D reading this slot's pinned stage before reusing it.
+        if let Some(ev) = &self.staging.slots[slot_idx].ready_event {
+            let _ = ev.synchronize();
+        }
+        let existing_len = self.staging.slots[slot_idx]
+            .cuda_pinned_stage
+            .as_ref()
+            .map_or(0, PinnedHostBuf::len);
+        if existing_len >= bytes {
+            let buf = self.staging.slots[slot_idx].cuda_pinned_stage.take()?;
+            let pin = self.staging.slots[slot_idx].cuda_pinned_stage_pin.take();
+            return Some((buf, pin));
+        }
+        // B11: Strictly enforce `config.host_budget_bytes` before allocating staging pinned RAM!
+        if !self.staging_host_cap_allows(existing_len as u64, bytes as u64) {
+            return None;
+        }
+        // Drop smaller existing staging buffer first so its reservation returns to `PinnedHostBudget`.
+        self.staging.slots[slot_idx].cuda_pinned_stage = None;
+        self.staging.slots[slot_idx].cuda_pinned_stage_pin = None;
+        let (reservation, host_pin) = ctx.store.reserve_kv_host_budget(bytes)?;
+        let pinned = PinnedHostBuf::try_alloc_with_reservation(cuda.driver_arc(), bytes, reservation)
+            .ok()
+            .flatten()?;
+        Some((pinned, host_pin))
     }
 
     fn stage_layer_into_slot(
@@ -2551,205 +4044,71 @@ impl TieredKvStore {
         let v_desc = entry.v_desc.clone();
         let storage_dtype = entry.storage_dtype;
         let granularity = entry.scale_granularity;
+        let seq_axis = entry.seq_axis;
 
         // Drain any prior in-flight disk prefetch on this slot (on CUDA, keep `free_event` intact
         // so `copy_stream` can wait on it without host-stalling!).
         {
             let slot = &mut self.staging.slots[slot_idx];
             let prev = std::mem::replace(&mut slot.payload, SlotPayload::Empty);
-            if let SlotPayload::PendingDisk { rx, .. } = prev {
-                let _ = rx.recv();
+            match prev {
+                SlotPayload::PendingDiskCpu { rx, .. } => {
+                    let _ = rx.recv();
+                }
+                #[cfg(feature = "cuda")]
+                SlotPayload::PendingDiskCuda { rx, .. } => {
+                    if let Ok(pkt) = rx.recv() {
+                        if let Ok(done) = pkt.result {
+                            if let Some((buf, pin)) = done.pinned {
+                                slot.cuda_pinned_stage = Some(buf);
+                                slot.cuda_pinned_stage_pin = pin;
+                            }
+                        } else if let Some((buf, pin)) = pkt.returned_on_err {
+                            slot.cuda_pinned_stage = Some(buf);
+                            slot.cuda_pinned_stage_pin = pin;
+                        }
+                    }
+                }
+                _ => {}
             }
             slot.generation = slot.generation.saturating_add(1);
         }
 
-        match &entry.backing {
+        match &self.layers[layer].as_ref().expect("checked above").backing {
             LayerBacking::PinnedHost(host) => {
+                let layout = host.layout;
                 #[cfg(feature = "cuda")]
                 if let Some(cuda) = ctx.cuda {
-                    let k_len = k_desc.byte_len().unwrap_or(0) as usize;
-                    let v_len = v_desc.byte_len().unwrap_or(0) as usize;
-                    let total_len = k_len.saturating_add(v_len);
-                    let slot = &mut self.staging.slots[slot_idx];
-                    let copy_stream = cuda.copy_stream();
-                    if slot.ready_event.is_none() {
-                        slot.ready_event = Some(
-                            SyncEvent::new(cuda.driver_arc(), cuda.context_handle())
-                                .map_err(|e| map_cuda_kv_err("kv_stage_ready_event", 0, e))?,
-                        );
-                    }
-                    if slot.free_event.is_none() {
-                        slot.free_event = Some(
-                            SyncEvent::new(cuda.driver_arc(), cuda.context_handle())
-                                .map_err(|e| map_cuda_kv_err("kv_stage_free_event", 0, e))?,
-                        );
-                    }
-                    // Order copy_stream behind compute_stream's prior read of this slot (zero host stall).
-                    if slot.free_event_recorded
-                        && let Some(free_ev) = &slot.free_event
-                    {
-                        free_ev
-                            .wait_on(copy_stream)
-                            .map_err(|e| map_cuda_kv_err("kv_stage_wait_free", 0, e))?;
-                        slot.free_event_recorded = false;
-                    }
-                    // Ensure rotating staging DeviceBuf is sized to hold `[K | V]`.
-                    let need_alloc = slot
-                        .cuda_buf
-                        .as_ref()
-                        .is_none_or(|b| b.bytes() < total_len);
-                    if need_alloc && total_len > 0 {
-                        // Drain previous slot DMA before dropping old DeviceBuf.
-                        if let Some(ev) = &slot.ready_event {
-                            let _ = ev.synchronize();
+                    let src = match &host.payload {
+                        PinnedHostPayload::CudaPinned { buf, .. } => CudaH2dSource::Pinned(buf),
+                        PinnedHostPayload::BudgetedHost { bytes, .. } => {
+                            CudaH2dSource::Fallback(bytes.as_slice())
                         }
-                        slot.cuda_buf = Some(
-                            DeviceBuf::alloc_on_stream(
-                                cuda.driver_arc(),
-                                cuda.device(),
-                                total_len.max(256),
-                                copy_stream,
-                            )
-                            .map_err(|e| {
-                                map_cuda_kv_err("kv_stage_device_alloc", total_len as u64, e)
-                            })?,
-                        );
-                    }
-
-                    // Fast path: native BF16 directly in `CudaPinned` -> ONE zero-copy async H2D!
-                    let direct_pinned = storage_dtype == KvStorageDType::Bf16
-                        && k_desc.dtype == DType::Bf16
-                        && matches!(host.payload, PinnedHostPayload::CudaPinned(_));
-                    if direct_pinned
-                        && let (Some(dst_buf), PinnedHostPayload::CudaPinned(src_pinned)) =
-                            (slot.cuda_buf.as_ref(), &host.payload)
-                    {
-                        dst_buf
-                            .upload_at_from_pinned_async(0, src_pinned, 0, total_len, copy_stream)
-                            .map_err(|e| {
-                                map_cuda_kv_err("kv_stage_h2d_async", total_len as u64, e)
-                            })?;
-                        if let Some(ready_ev) = &slot.ready_event {
-                            ready_ev
-                                .record(copy_stream)
-                                .map_err(|e| map_cuda_kv_err("kv_stage_ready_rec", 0, e))?;
-                        }
-                        self.host_to_device_bytes =
-                            self.host_to_device_bytes.saturating_add(total_len as u64);
-                        slot.payload = SlotPayload::StagedCuda {
-                            layer,
-                            write_seq,
-                            k_desc,
-                            v_desc,
-                            k_len,
-                            v_len,
-                            consumed_seq: None,
-                        };
-                        return Ok(());
-                    }
-
-                    // Decoded path (FP8 dequant or non-pinned host backing): decode into pinned
-                    // staging buffer and launch async H2D on copy_stream!
-                    let packed = host.payload.as_slice();
-                    let k_bytes = decode_kv_payload(
-                        storage_dtype,
-                        granularity,
-                        &packed[..host.k_len],
-                        &host.k_scales,
-                        &k_desc,
-                    )?;
-                    let v_bytes = decode_kv_payload(
-                        storage_dtype,
-                        granularity,
-                        &packed[host.k_len..host.k_len + host.v_len],
-                        &host.v_scales,
-                        &v_desc,
-                    )?;
-                    if let Some(dst_buf) = slot.cuda_buf.as_ref() {
-                        // Reuse or allocate slot-local pinned staging buf when budget allows.
-                        if slot
-                            .cuda_pinned_stage
-                            .as_ref()
-                            .is_none_or(|b| b.len() < total_len)
-                            && total_len > 0
-                        {
-                            if let Some(ev) = &slot.ready_event {
-                                let _ = ev.synchronize();
-                            }
-                            slot.cuda_pinned_stage = PinnedHostBuf::try_alloc_zeroed_budgeted(
-                                cuda.driver_arc(),
-                                total_len,
-                                ctx.store.host_ram_budget(),
-                            )
-                            .ok()
-                            .flatten();
-                        }
-                        if let Some(pinned_stage) = slot.cuda_pinned_stage.as_mut() {
-                            // Synchronize previous copy on this slot before overwriting its pinned stage.
-                            if let Some(ev) = &slot.ready_event {
-                                ev.synchronize()
-                                    .map_err(|e| map_cuda_kv_err("kv_stage_sync_pinned", 0, e))?;
-                            }
-                            let dst_slice = pinned_stage.as_mut_slice();
-                            dst_slice[..k_len].copy_from_slice(&k_bytes);
-                            dst_slice[k_len..total_len].copy_from_slice(&v_bytes);
-                            dst_buf
-                                .upload_at_from_pinned_async(
-                                    0,
-                                    pinned_stage,
-                                    0,
-                                    total_len,
-                                    copy_stream,
-                                )
-                                .map_err(|e| {
-                                    map_cuda_kv_err("kv_stage_h2d_decoded", total_len as u64, e)
-                                })?;
-                        } else {
-                            dst_buf
-                                .upload_at_sync(0, &k_bytes, copy_stream)
-                                .map_err(|e| {
-                                    map_cuda_kv_err("kv_stage_h2d_k_sync", k_len as u64, e)
-                                })?;
-                            dst_buf
-                                .upload_at_sync(k_len, &v_bytes, copy_stream)
-                                .map_err(|e| {
-                                    map_cuda_kv_err("kv_stage_h2d_v_sync", v_len as u64, e)
-                                })?;
-                        }
-                        if let Some(ready_ev) = &slot.ready_event {
-                            ready_ev
-                                .record(copy_stream)
-                                .map_err(|e| map_cuda_kv_err("kv_stage_ready_rec", 0, e))?;
-                        }
-                    }
-                    self.host_to_device_bytes =
-                        self.host_to_device_bytes.saturating_add(total_len as u64);
-                    slot.payload = SlotPayload::StagedCuda {
+                        PinnedHostPayload::Empty => CudaH2dSource::Empty,
+                    };
+                    return launch_cuda_slot_h2d_inner(
+                        cuda,
+                        &mut self.staging.slots[slot_idx],
+                        &mut self.host_to_device_bytes,
                         layer,
                         write_seq,
                         k_desc,
                         v_desc,
-                        k_len,
-                        v_len,
-                        consumed_seq: None,
-                    };
-                    return Ok(());
+                        storage_dtype,
+                        granularity,
+                        seq_axis,
+                        layout,
+                        src,
+                    );
                 }
 
                 // CPU path: decode K and V into rotating staging slot.
-                let packed = host.payload.as_slice();
-                let k_bytes = decode_kv_payload(
+                let (k_bytes, v_bytes) = layout.decode_pair(
+                    host.payload.as_slice(),
                     storage_dtype,
                     granularity,
-                    &packed[..host.k_len],
-                    &host.k_scales,
+                    seq_axis,
                     &k_desc,
-                )?;
-                let v_bytes = decode_kv_payload(
-                    storage_dtype,
-                    granularity,
-                    &packed[host.k_len..host.k_len + host.v_len],
-                    &host.v_scales,
                     &v_desc,
                 )?;
                 self.host_to_device_bytes = self
@@ -2760,38 +4119,180 @@ impl TieredKvStore {
                     write_seq,
                     k_desc,
                     v_desc,
-                    k_bytes,
-                    v_bytes,
+                    buffers: Some((k_bytes, v_bytes)),
                     consumed_seq: None,
                 };
                 Ok(())
             }
             LayerBacking::Disk(disk) => {
                 let path = disk.path.clone();
+                let layout = disk.layout;
                 let cache_id = self.cache_id;
                 let encryption = match (&self.disk_crypto, disk.expected_nonce) {
                     (Some(c), Some(n)) => Some((Arc::clone(&c.key), n)),
                     _ => None,
                 };
+
+                // B3: On CUDA, read & decrypt the compact FP8/BF16 slab directly into a slot-owned
+                // `PinnedHostBuf` (zero CPU FP8 decode, zero 670 MB Vec clones!) and stream H2D on
+                // `copy_stream`!
+                #[cfg(feature = "cuda")]
+                if let Some(cuda) = ctx.cuda {
+                    let mut pinned_stage =
+                        self.take_or_alloc_slot_pinned_stage(ctx, slot_idx, layout.total_bytes);
+                    if allow_async_disk {
+                        let lent_pinned_bytes =
+                            pinned_stage.as_ref().map_or(0, |(b, _)| b.len() as u64);
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        let k_desc_bg = k_desc.clone();
+                        let v_desc_bg = v_desc.clone();
+                        spawn_disk_prefetch(Box::new(move || {
+                            let mut raw = Vec::new();
+                            let auth_res = read_and_authenticate_disk_packed_slab(
+                                &path,
+                                cache_id,
+                                layer,
+                                write_seq,
+                                storage_dtype,
+                                granularity,
+                                seq_axis,
+                                &k_desc_bg,
+                                &v_desc_bg,
+                                layout.total_bytes,
+                                encryption,
+                                &mut raw,
+                            );
+                            let pkt = match auth_res {
+                                Ok((packed, read_bytes)) => {
+                                    if let Some((mut pbuf, pin)) = pinned_stage.take() {
+                                        pbuf.as_mut_slice()[..layout.total_bytes]
+                                            .copy_from_slice(packed);
+                                        CudaDiskPrefetchPacket {
+                                            result: Ok(CudaDiskPrefetchDone {
+                                                pinned: Some((pbuf, pin)),
+                                                fallback_packed: None,
+                                                read_bytes,
+                                            }),
+                                            returned_on_err: None,
+                                        }
+                                    } else {
+                                        CudaDiskPrefetchPacket {
+                                            result: Ok(CudaDiskPrefetchDone {
+                                                pinned: None,
+                                                fallback_packed: Some(packed.to_vec()),
+                                                read_bytes,
+                                            }),
+                                            returned_on_err: None,
+                                        }
+                                    }
+                                }
+                                Err(err) => CudaDiskPrefetchPacket {
+                                    result: Err(err),
+                                    returned_on_err: pinned_stage,
+                                },
+                            };
+                            let _ = tx.send(pkt);
+                        }));
+                        self.staging.slots[slot_idx].payload = SlotPayload::PendingDiskCuda {
+                            layer,
+                            write_seq,
+                            k_desc,
+                            v_desc,
+                            storage_dtype,
+                            granularity,
+                            seq_axis,
+                            layout,
+                            lent_pinned_bytes,
+                            rx,
+                        };
+                        return Ok(());
+                    }
+
+                    // On-demand synchronous Tier 2 Disk miss on CUDA: decrypt straight into
+                    // `PinnedHostBuf` and launch async `copy_stream` H2D!
+                    let mut raw = Vec::new();
+                    let auth = read_and_authenticate_disk_packed_slab(
+                        &path,
+                        cache_id,
+                        layer,
+                        write_seq,
+                        storage_dtype,
+                        granularity,
+                        seq_axis,
+                        &k_desc,
+                        &v_desc,
+                        layout.total_bytes,
+                        encryption,
+                        &mut raw,
+                    );
+                    let (packed_slice, read_bytes) = match auth {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            if let Some((buf, pin)) = pinned_stage {
+                                self.staging.slots[slot_idx].cuda_pinned_stage = Some(buf);
+                                self.staging.slots[slot_idx].cuda_pinned_stage_pin = pin;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    self.disk_read_bytes = self.disk_read_bytes.saturating_add(read_bytes);
+                    if let Some((mut pbuf, pin)) = pinned_stage {
+                        pbuf.as_mut_slice()[..layout.total_bytes].copy_from_slice(packed_slice);
+                        self.staging.slots[slot_idx].cuda_pinned_stage = Some(pbuf);
+                        self.staging.slots[slot_idx].cuda_pinned_stage_pin = pin;
+                        return launch_cuda_slot_h2d_inner(
+                            cuda,
+                            &mut self.staging.slots[slot_idx],
+                            &mut self.host_to_device_bytes,
+                            layer,
+                            write_seq,
+                            k_desc,
+                            v_desc,
+                            storage_dtype,
+                            granularity,
+                            seq_axis,
+                            layout,
+                            CudaH2dSource::SlotPinned,
+                        );
+                    }
+                    return launch_cuda_slot_h2d_inner(
+                        cuda,
+                        &mut self.staging.slots[slot_idx],
+                        &mut self.host_to_device_bytes,
+                        layer,
+                        write_seq,
+                        k_desc,
+                        v_desc,
+                        storage_dtype,
+                        granularity,
+                        seq_axis,
+                        layout,
+                        CudaH2dSource::Fallback(packed_slice),
+                    );
+                }
+
+                // CPU path for Tier 2 Disk:
                 if allow_async_disk {
                     let (tx, rx) = mpsc::sync_channel(1);
                     let k_desc_bg = k_desc.clone();
                     let v_desc_bg = v_desc.clone();
                     spawn_disk_prefetch(Box::new(move || {
-                        let res = read_and_decode_disk_slab(
+                        let res = read_and_decode_disk_slab_cpu(
                             &path,
                             cache_id,
                             layer,
                             write_seq,
                             storage_dtype,
                             granularity,
+                            seq_axis,
                             &k_desc_bg,
                             &v_desc_bg,
+                            layout,
                             encryption,
                         );
                         let _ = tx.send(res);
                     }));
-                    self.staging.slots[slot_idx].payload = SlotPayload::PendingDisk {
+                    self.staging.slots[slot_idx].payload = SlotPayload::PendingDiskCpu {
                         layer,
                         write_seq,
                         k_desc,
@@ -2800,15 +4301,17 @@ impl TieredKvStore {
                     };
                     Ok(())
                 } else {
-                    let (k_bytes, v_bytes, read_bytes) = read_and_decode_disk_slab(
+                    let (k_bytes, v_bytes, read_bytes) = read_and_decode_disk_slab_cpu(
                         &path,
                         cache_id,
                         layer,
                         write_seq,
                         storage_dtype,
                         granularity,
+                        seq_axis,
                         &k_desc,
                         &v_desc,
+                        layout,
                         encryption,
                     )?;
                     self.disk_read_bytes = self.disk_read_bytes.saturating_add(read_bytes);
@@ -2820,8 +4323,7 @@ impl TieredKvStore {
                         write_seq,
                         k_desc,
                         v_desc,
-                        k_bytes,
-                        v_bytes,
+                        buffers: Some((k_bytes, v_bytes)),
                         consumed_seq: None,
                     };
                     Ok(())
@@ -2836,13 +4338,12 @@ impl TieredKvStore {
         ctx: &mut KvExecContext<'_>,
         slot_idx: usize,
     ) -> Result<(DeviceTensorId, DeviceTensorId), ExecError> {
-        // Resolve any in-flight background disk read first.
-        let pending_disk = matches!(
+        // 1. Resolve any in-flight background CPU disk read.
+        if matches!(
             self.staging.slots[slot_idx].payload,
-            SlotPayload::PendingDisk { .. }
-        );
-        if pending_disk {
-            let SlotPayload::PendingDisk {
+            SlotPayload::PendingDiskCpu { .. }
+        ) {
+            let SlotPayload::PendingDiskCpu {
                 layer,
                 write_seq,
                 k_desc,
@@ -2867,10 +4368,90 @@ impl TieredKvStore {
                 write_seq,
                 k_desc,
                 v_desc,
-                k_bytes,
-                v_bytes,
+                buffers: Some((k_bytes, v_bytes)),
                 consumed_seq: None,
             };
+        }
+
+        // 2. Resolve any in-flight background CUDA disk read -> async `copy_stream` H2D.
+        #[cfg(feature = "cuda")]
+        if matches!(
+            self.staging.slots[slot_idx].payload,
+            SlotPayload::PendingDiskCuda { .. }
+        ) {
+            let SlotPayload::PendingDiskCuda {
+                layer,
+                write_seq,
+                k_desc,
+                v_desc,
+                storage_dtype,
+                granularity,
+                seq_axis,
+                layout,
+                rx,
+                ..
+            } = std::mem::replace(&mut self.staging.slots[slot_idx].payload, SlotPayload::Empty)
+            else {
+                unreachable!()
+            };
+            let pkt = rx.recv().map_err(|_| ExecError::ValueLost {
+                tensor_id: layer as u64,
+                handle_generation: write_seq,
+                live_generation: write_seq,
+                reason: "CUDA disk KV prefetch worker disconnected unexpectedly".to_owned(),
+            })?;
+            let done = match pkt.result {
+                Ok(done) => done,
+                Err(err) => {
+                    if let Some((buf, pin)) = pkt.returned_on_err {
+                        self.staging.slots[slot_idx].cuda_pinned_stage = Some(buf);
+                        self.staging.slots[slot_idx].cuda_pinned_stage_pin = pin;
+                    }
+                    return Err(err);
+                }
+            };
+            self.disk_read_bytes = self.disk_read_bytes.saturating_add(done.read_bytes);
+            let cuda = ctx.cuda.ok_or_else(|| ExecError::Backend {
+                context: "kv_consume_disk_cuda".to_owned(),
+                detail: "CUDA disk prefetch consumed without active CUDA engine".to_owned(),
+            })?;
+            if let Some((buf, pin)) = done.pinned {
+                self.staging.slots[slot_idx].cuda_pinned_stage = Some(buf);
+                self.staging.slots[slot_idx].cuda_pinned_stage_pin = pin;
+                launch_cuda_slot_h2d_inner(
+                    cuda,
+                    &mut self.staging.slots[slot_idx],
+                    &mut self.host_to_device_bytes,
+                    layer,
+                    write_seq,
+                    k_desc,
+                    v_desc,
+                    storage_dtype,
+                    granularity,
+                    seq_axis,
+                    layout,
+                    CudaH2dSource::SlotPinned,
+                )?;
+            } else {
+                let src = match done.fallback_packed.as_deref() {
+                    Some(raw) => CudaH2dSource::Fallback(raw),
+                    None => CudaH2dSource::Empty,
+                };
+                launch_cuda_slot_h2d_inner(
+                    cuda,
+                    &mut self.staging.slots[slot_idx],
+                    &mut self.host_to_device_bytes,
+                    layer,
+                    write_seq,
+                    k_desc,
+                    v_desc,
+                    storage_dtype,
+                    granularity,
+                    seq_axis,
+                    layout,
+                    src,
+                )?;
+            }
         }
 
         let cseq = self.staging.next_consumed_seq();
@@ -2879,16 +4460,18 @@ impl TieredKvStore {
             SlotPayload::StagedCpu {
                 k_desc,
                 v_desc,
-                k_bytes,
-                v_bytes,
+                buffers,
                 consumed_seq,
                 ..
             } => {
                 *consumed_seq = Some(cseq);
                 let kd = k_desc.clone();
                 let vd = v_desc.clone();
-                let kb = k_bytes.clone();
-                let vb = v_bytes.clone();
+                // Zero-copy move out of staging slot (no 670 MB `.clone()`!).
+                let (kb, vb) = buffers.take().ok_or_else(|| ExecError::Backend {
+                    context: "kv_consume_staged_cpu".to_owned(),
+                    detail: "CPU staging slot buffers already consumed".to_owned(),
+                })?;
                 let k_id = ctx.insert_bytes(kd, kb)?;
                 let v_id = match ctx.insert_bytes(vd, vb) {
                     Ok(id) => id,
@@ -2900,7 +4483,7 @@ impl TieredKvStore {
                 Ok((k_id, v_id))
             }
             #[cfg(feature = "cuda")]
-            SlotPayload::StagedCuda {
+            SlotPayload::StagedCudaDirect {
                 k_desc,
                 v_desc,
                 k_len,
@@ -2914,47 +4497,23 @@ impl TieredKvStore {
                 let kl = *k_len;
                 let vl = *v_len;
                 let cuda = ctx.cuda.ok_or_else(|| ExecError::Backend {
-                    context: "kv_consume_staged_cuda".to_owned(),
+                    context: "kv_consume_staged_cuda_direct".to_owned(),
                     detail: "CUDA staging slot consumed without active CUDA engine".to_owned(),
                 })?;
-                let compute_stream = cuda.compute_stream();
                 if let Some(ready_ev) = &slot.ready_event {
                     ready_ev
-                        .wait_on(compute_stream)
+                        .wait_on(cuda.compute_stream())
                         .map_err(|e| map_cuda_kv_err("kv_consume_wait_ready", 0, e))?;
                 }
-                let k_alloc = if kl == 0 { 0 } else { kl.max(256) };
-                let v_alloc = if vl == 0 { 0 } else { vl.max(256) };
-                let k_buf = DeviceBuf::alloc_on_stream(
-                    cuda.driver_arc(),
-                    cuda.device(),
-                    k_alloc,
-                    compute_stream,
-                )
-                .map_err(|e| map_cuda_kv_err("kv_consume_alloc_k", k_alloc as u64, e))?;
-                let v_buf = DeviceBuf::alloc_on_stream(
-                    cuda.driver_arc(),
-                    cuda.device(),
-                    v_alloc,
-                    compute_stream,
-                )
-                .map_err(|e| map_cuda_kv_err("kv_consume_alloc_v", v_alloc as u64, e))?;
-                if let Some(src_buf) = &slot.cuda_buf {
-                    if kl > 0 {
-                        cuda.dtod_async(k_buf.ptr(), src_buf.ptr(), kl)
-                            .map_err(|e| map_cuda_kv_err("kv_consume_dtod_k", kl as u64, e))?;
-                    }
-                    if vl > 0 {
-                        cuda.dtod_async(v_buf.ptr(), src_buf.ptr() + (kl as u64), vl)
-                            .map_err(|e| map_cuda_kv_err("kv_consume_dtod_v", vl as u64, e))?;
-                    }
-                }
-                if let Some(free_ev) = &slot.free_event {
-                    free_ev
-                        .record(compute_stream)
-                        .map_err(|e| map_cuda_kv_err("kv_consume_record_free", 0, e))?;
-                    slot.free_event_recorded = true;
-                }
+                // B6: Move `(k_buf, v_buf)` zero-copy into `DeviceTensorStore` (ZERO D2D copy!).
+                let k_buf = slot.cuda_k_buf.take().ok_or_else(|| ExecError::Backend {
+                    context: "kv_consume_staged_cuda_direct".to_owned(),
+                    detail: "direct CUDA staging K buffer already moved".to_owned(),
+                })?;
+                let v_buf = slot.cuda_v_buf.take().ok_or_else(|| ExecError::Backend {
+                    context: "kv_consume_staged_cuda_direct".to_owned(),
+                    detail: "direct CUDA staging V buffer already moved".to_owned(),
+                })?;
                 let k_id = ctx.store.insert_cuda_device(kd, k_buf, kl as u64)?;
                 let v_id = match ctx.store.insert_cuda_device(vd, v_buf, vl as u64) {
                     Ok(id) => id,
@@ -2965,18 +4524,311 @@ impl TieredKvStore {
                 };
                 Ok((k_id, v_id))
             }
-            SlotPayload::Empty | SlotPayload::PendingDisk { .. } => Err(ExecError::Backend {
+            #[cfg(feature = "cuda")]
+            SlotPayload::StagedCudaPacked {
+                k_desc,
+                v_desc,
+                storage_dtype,
+                granularity,
+                seq_axis,
+                layout,
+                consumed_seq,
+                ..
+            } => {
+                *consumed_seq = Some(cseq);
+                let kd = k_desc.clone();
+                let vd = v_desc.clone();
+                let sd = *storage_dtype;
+                let gran = *granularity;
+                let sa = *seq_axis;
+                let lay = *layout;
+                let cuda = ctx.cuda.ok_or_else(|| ExecError::Backend {
+                    context: "kv_consume_staged_cuda_packed".to_owned(),
+                    detail: "CUDA packed staging slot consumed without active CUDA engine"
+                        .to_owned(),
+                })?;
+                let compute_stream = cuda.compute_stream();
+                if let Some(ready_ev) = &slot.ready_event {
+                    ready_ev
+                        .wait_on(compute_stream)
+                        .map_err(|e| map_cuda_kv_err("kv_consume_packed_wait_ready", 0, e))?;
+                }
+                let src_ptr = slot
+                    .cuda_packed_buf
+                    .as_ref()
+                    .map_or(0, DeviceBuf::ptr);
+                // B1 + B2 + B6: Run GPU FP8 dequant (or BF16 cast) directly from `slot.cuda_packed_buf`
+                // into returned `(k_out, v_out)` on `compute_stream` with ZERO redundant D2D copy!
+                let (k_buf, v_buf) =
+                    cuda_decode_packed_on_gpu(cuda, src_ptr, &kd, &vd, sd, gran, sa, lay)?;
+                if let Some(free_ev) = &slot.free_event {
+                    free_ev
+                        .record(compute_stream)
+                        .map_err(|e| map_cuda_kv_err("kv_consume_packed_record_free", 0, e))?;
+                    slot.free_event_recorded = true;
+                }
+                let k_len = kd.byte_len().unwrap_or(0);
+                let v_len = vd.byte_len().unwrap_or(0);
+                let k_id = ctx.store.insert_cuda_device(kd, k_buf, k_len)?;
+                let v_id = match ctx.store.insert_cuda_device(vd, v_buf, v_len) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let _ = ctx.store.release_tensor(&k_id);
+                        return Err(err);
+                    }
+                };
+                Ok((k_id, v_id))
+            }
+            SlotPayload::Empty | SlotPayload::PendingDiskCpu { .. } => Err(ExecError::Backend {
                 context: "kv_consume_staged_slot".to_owned(),
                 detail: "staging slot was unexpectedly empty".to_owned(),
             }),
+            #[cfg(feature = "cuda")]
+            SlotPayload::PendingDiskCuda { .. } => Err(ExecError::Backend {
+                context: "kv_consume_staged_slot".to_owned(),
+                detail: "CUDA disk staging slot was unexpectedly unresolved".to_owned(),
+            }),
         }
     }
+}
+
+#[cfg(feature = "cuda")]
+enum CudaH2dSource<'a> {
+    Pinned(&'a PinnedHostBuf),
+    SlotPinned,
+    Fallback(&'a [u8]),
+    Empty,
+}
+
+/// Single shared async `copy_stream` H2D staging routine (B1 + B2 + B3 + B6):
+/// - Native `Bf16`: DMAs directly into `(slot.cuda_k_buf, slot.cuda_v_buf)` with
+///   `record_stream(compute_stream)` so `consume_staged_slot` moves them zero-copy into
+///   `DeviceTensorStore` (zero D2D copy!).
+/// - `Fp8E4m3` / cast `Bf16`: DMAs the compact half-size payload into `slot.cuda_packed_buf`
+///   with `record_stream(compute_stream)` so `consume_staged_slot` runs GPU dequant/cast directly
+///   into `(k_out, v_out)` on `compute_stream` behind `ready_event`/`free_event`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_cuda_slot_h2d_inner(
+    cuda: &CudaEngineInner,
+    slot: &mut StagingSlot,
+    host_to_device_bytes: &mut u64,
+    layer: usize,
+    write_seq: u64,
+    k_desc: TensorDesc,
+    v_desc: TensorDesc,
+    storage_dtype: KvStorageDType,
+    granularity: KvScaleGranularity,
+    seq_axis: usize,
+    layout: PackedKvLayout,
+    src: CudaH2dSource<'_>,
+) -> Result<(), ExecError> {
+    let copy_stream = cuda.copy_stream();
+    let compute_stream = cuda.compute_stream();
+    if slot.ready_event.is_none() {
+        slot.ready_event = Some(
+            SyncEvent::new(cuda.driver_arc(), cuda.context_handle())
+                .map_err(|e| map_cuda_kv_err("kv_stage_ready_event", 0, e))?,
+        );
+    }
+    if slot.free_event.is_none() {
+        slot.free_event = Some(
+            SyncEvent::new(cuda.driver_arc(), cuda.context_handle())
+                .map_err(|e| map_cuda_kv_err("kv_stage_free_event", 0, e))?,
+        );
+    }
+    if slot.free_event_recorded
+        && let Some(free_ev) = &slot.free_event
+    {
+        free_ev
+            .wait_on(copy_stream)
+            .map_err(|e| map_cuda_kv_err("kv_stage_wait_free", 0, e))?;
+        slot.free_event_recorded = false;
+    }
+
+    let is_native_bf16 = storage_dtype == KvStorageDType::Bf16 && k_desc.dtype == DType::Bf16;
+    if is_native_bf16 {
+        let k_alloc = if layout.k_data_len == 0 {
+            0
+        } else {
+            layout.k_data_len.max(256)
+        };
+        let v_alloc = if layout.v_data_len == 0 {
+            0
+        } else {
+            layout.v_data_len.max(256)
+        };
+        let k_buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), k_alloc, copy_stream)
+            .map_err(|e| map_cuda_kv_err("kv_stage_direct_k_alloc", k_alloc as u64, e))?;
+        let v_buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), v_alloc, copy_stream)
+            .map_err(|e| map_cuda_kv_err("kv_stage_direct_v_alloc", v_alloc as u64, e))?;
+        k_buf
+            .record_stream(compute_stream)
+            .map_err(|e| map_cuda_kv_err("kv_stage_direct_k_rec_stream", 0, e))?;
+        v_buf
+            .record_stream(compute_stream)
+            .map_err(|e| map_cuda_kv_err("kv_stage_direct_v_rec_stream", 0, e))?;
+
+        let pinned_opt = match src {
+            CudaH2dSource::Pinned(p) => Some(p),
+            CudaH2dSource::SlotPinned => slot.cuda_pinned_stage.as_ref(),
+            CudaH2dSource::Fallback(_) | CudaH2dSource::Empty => None,
+        };
+        if let Some(pinned) = pinned_opt {
+            if layout.k_data_len > 0 {
+                k_buf
+                    .upload_at_from_pinned_async(
+                        0,
+                        pinned,
+                        layout.k_data_off,
+                        layout.k_data_len,
+                        copy_stream,
+                    )
+                    .map_err(|e| {
+                        map_cuda_kv_err("kv_stage_direct_h2d_k", layout.k_data_len as u64, e)
+                    })?;
+            }
+            if layout.v_data_len > 0 {
+                v_buf
+                    .upload_at_from_pinned_async(
+                        0,
+                        pinned,
+                        layout.v_data_off,
+                        layout.v_data_len,
+                        copy_stream,
+                    )
+                    .map_err(|e| {
+                        map_cuda_kv_err("kv_stage_direct_h2d_v", layout.v_data_len as u64, e)
+                    })?;
+            }
+        } else if let CudaH2dSource::Fallback(raw) = src {
+            if layout.k_data_len > 0 {
+                k_buf
+                    .upload_at_sync(
+                        0,
+                        &raw[layout.k_data_off..layout.k_data_off + layout.k_data_len],
+                        copy_stream,
+                    )
+                    .map_err(|e| {
+                        map_cuda_kv_err("kv_stage_direct_sync_k", layout.k_data_len as u64, e)
+                    })?;
+            }
+            if layout.v_data_len > 0 {
+                v_buf
+                    .upload_at_sync(
+                        0,
+                        &raw[layout.v_data_off..layout.v_data_off + layout.v_data_len],
+                        copy_stream,
+                    )
+                    .map_err(|e| {
+                        map_cuda_kv_err("kv_stage_direct_sync_v", layout.v_data_len as u64, e)
+                    })?;
+            }
+        }
+        if let Some(ready_ev) = &slot.ready_event {
+            ready_ev
+                .record(copy_stream)
+                .map_err(|e| map_cuda_kv_err("kv_stage_ready_rec", 0, e))?;
+        }
+        slot.cuda_k_buf = Some(k_buf);
+        slot.cuda_v_buf = Some(v_buf);
+        *host_to_device_bytes = host_to_device_bytes
+            .saturating_add((layout.k_data_len + layout.v_data_len) as u64);
+        slot.payload = SlotPayload::StagedCudaDirect {
+            layer,
+            write_seq,
+            k_desc,
+            v_desc,
+            k_len: layout.k_data_len,
+            v_len: layout.v_data_len,
+            consumed_seq: None,
+        };
+        return Ok(());
+    }
+
+    let need_alloc = slot
+        .cuda_packed_buf
+        .as_ref()
+        .is_none_or(|b| b.bytes() < layout.total_bytes);
+    if need_alloc && layout.total_bytes > 0 {
+        if let Some(ev) = &slot.ready_event {
+            let _ = ev.synchronize();
+        }
+        if let Some(ev) = &slot.free_event {
+            let _ = ev.synchronize();
+        }
+        slot.cuda_packed_buf = Some(
+            DeviceBuf::alloc_on_stream(
+                cuda.driver_arc(),
+                cuda.device(),
+                layout.total_bytes.max(256),
+                copy_stream,
+            )
+            .map_err(|e| map_cuda_kv_err("kv_stage_packed_alloc", layout.total_bytes as u64, e))?,
+        );
+    }
+    if let Some(dst_buf) = slot.cuda_packed_buf.as_ref()
+        && layout.total_bytes > 0
+    {
+        dst_buf
+            .record_stream(compute_stream)
+            .map_err(|e| map_cuda_kv_err("kv_stage_packed_rec_stream", 0, e))?;
+        let pinned_opt = match src {
+            CudaH2dSource::Pinned(p) => Some(p),
+            CudaH2dSource::SlotPinned => slot.cuda_pinned_stage.as_ref(),
+            CudaH2dSource::Fallback(_) | CudaH2dSource::Empty => None,
+        };
+        if let Some(pinned) = pinned_opt {
+            dst_buf
+                .upload_at_from_pinned_async(0, pinned, 0, layout.total_bytes, copy_stream)
+                .map_err(|e| {
+                    map_cuda_kv_err("kv_stage_packed_h2d_async", layout.total_bytes as u64, e)
+                })?;
+        } else if let CudaH2dSource::Fallback(raw) = src {
+            dst_buf
+                .upload_at_sync(0, &raw[..layout.total_bytes], copy_stream)
+                .map_err(|e| {
+                    map_cuda_kv_err("kv_stage_packed_h2d_sync", layout.total_bytes as u64, e)
+                })?;
+        }
+        if let Some(ready_ev) = &slot.ready_event {
+            ready_ev
+                .record(copy_stream)
+                .map_err(|e| map_cuda_kv_err("kv_stage_ready_rec", 0, e))?;
+        }
+    }
+    *host_to_device_bytes = host_to_device_bytes.saturating_add(layout.total_bytes as u64);
+    slot.payload = SlotPayload::StagedCudaPacked {
+        layer,
+        write_seq,
+        k_desc,
+        v_desc,
+        storage_dtype,
+        granularity,
+        seq_axis,
+        layout,
+        consumed_seq: None,
+    };
+    Ok(())
+}
+
+struct HostLayerRollbackSnapshot {
+    k_desc: TensorDesc,
+    v_desc: TensorDesc,
+    storage_dtype: KvStorageDType,
+    scale_granularity: KvScaleGranularity,
+    seq_axis: usize,
+    layout: PackedKvLayout,
+    logical_bytes: u64,
+    write_seq: u64,
+    packed_bytes: Vec<u8>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
+    use std::sync::atomic::AtomicUsize;
 
     fn make_tensor_bf16(
         store: &mut DeviceTensorStore,
@@ -3130,6 +4982,23 @@ mod tests {
             Err(ExecError::ValueLost { .. })
         ));
 
+        // 5. On Unix, symlink replacement in disk dir must be rejected via O_NOFOLLOW!
+        #[cfg(unix)]
+        {
+            let dec = tmp.path().join("decoy.kv");
+            fs::write(&dec, &orig0).unwrap();
+            fs::remove_file(&p0).unwrap();
+            std::os::unix::fs::symlink(&dec, &p0).unwrap();
+            assert!(
+                matches!(
+                    kv.read_layer(&mut KvExecContext::cpu(&mut store), 0),
+                    Err(ExecError::ValueLost { .. })
+                ),
+                "symlink slab must be rejected by O_NOFOLLOW"
+            );
+            fs::remove_file(&p0).unwrap();
+        }
+
         // Restore valid layer 0 and verify Drop during a panic unwind still deletes the directory!
         fs::write(&p0, &orig0).unwrap();
         let dir_path = kv.disk_dir_path().unwrap().to_path_buf();
@@ -3147,78 +5016,102 @@ mod tests {
     }
 
     #[test]
-    fn fp8_e4m3_quantization_halves_footprint_and_preserves_per_head_accuracy() {
-        let desc = TensorDesc::contiguous(vec![1, 32, 4, 16], DType::Bf16);
-        let numel = desc.numel().unwrap();
-        // Give head 0 an extreme dynamic-range outlier (5000.0 vs 0.01 = 500,000x, exceeding
-        // E4M3FN's 230,000x single-scale normal+subnormal span) to prove PerHead isolates
-        // outlier heads from subnormal underflow!
-        let mut vals = Vec::with_capacity(numel);
-        for s in 0..32 {
-            for h in 0..4 {
-                let amp = if h == 0 { 5000.0_f32 } else { 0.01_f32 };
-                for d in 0..16 {
-                    let phase = ((s * 17 + h * 31 + d * 7) as f32 * 0.13).sin();
-                    vals.push(bf16_bits_to_f32(f32_to_bf16_bits(phase * amp)));
+    fn fp8_e4m3_quantization_halves_footprint_and_supports_bshd_and_bhsd_seq_axis() {
+        // Test both BSHD (`seq_axis = 1`) and BHSD (`seq_axis = 2`) with extreme per-head outlier!
+        for &(shape, seq_axis) in &[([1usize, 32, 4, 16], 1usize), ([1usize, 4, 32, 16], 2usize)] {
+            let desc = TensorDesc::contiguous(shape.to_vec(), DType::Bf16);
+            let numel = desc.numel().unwrap();
+            let mut vals = vec![0.0_f32; numel];
+            for s in 0..32 {
+                for h in 0..4 {
+                    let amp = if h == 0 { 5000.0_f32 } else { 0.01_f32 };
+                    for d in 0..16 {
+                        let phase = ((s * 17 + h * 31 + d * 7) as f32 * 0.13).sin();
+                        let idx = if seq_axis == 1 {
+                            (s * 4 + h) * 16 + d
+                        } else {
+                            (h * 32 + s) * 16 + d
+                        };
+                        vals[idx] = bf16_bits_to_f32(f32_to_bf16_bits(phase * amp));
+                    }
                 }
             }
-        }
-        let bf16_bytes = encode_f32_slice(&vals, DType::Bf16).unwrap();
+            let bf16_bytes = encode_f32_slice(&vals, DType::Bf16).unwrap();
 
-        let enc_head =
-            quantize_kv_to_fp8_e4m3(&bf16_bytes, &desc, KvScaleGranularity::PerHead).unwrap();
-        let enc_tensor =
-            quantize_kv_to_fp8_e4m3(&bf16_bytes, &desc, KvScaleGranularity::PerTensor).unwrap();
+            let enc_head = quantize_kv_to_fp8_e4m3_with_seq_axis(
+                &bf16_bytes,
+                &desc,
+                KvScaleGranularity::PerHead,
+                seq_axis,
+            )
+            .unwrap();
+            let enc_tensor = quantize_kv_to_fp8_e4m3_with_seq_axis(
+                &bf16_bytes,
+                &desc,
+                KvScaleGranularity::PerTensor,
+                seq_axis,
+            )
+            .unwrap();
 
-        // Data footprint is literally 50% of BF16 (1 B/elem vs 2 B/elem).
-        assert_eq!(enc_head.data.len() * 2, bf16_bytes.len());
-        assert_eq!(enc_head.scales.len(), 4);
-        assert_eq!(enc_tensor.scales.len(), 1);
+            assert_eq!(enc_head.data.len() * 2, bf16_bytes.len());
+            assert_eq!(enc_head.scales.len(), 4);
+            assert_eq!(enc_tensor.scales.len(), 1);
 
-        let dec_head =
-            decode_f32_slice(&dequantize_kv_from_fp8_e4m3(&enc_head).unwrap(), DType::Bf16)
-                .unwrap();
-        let dec_tensor =
-            decode_f32_slice(&dequantize_kv_from_fp8_e4m3(&enc_tensor).unwrap(), DType::Bf16)
-                .unwrap();
+            let dec_head =
+                decode_f32_slice(&dequantize_kv_from_fp8_e4m3(&enc_head).unwrap(), DType::Bf16)
+                    .unwrap();
+            let dec_tensor =
+                decode_f32_slice(&dequantize_kv_from_fp8_e4m3(&enc_tensor).unwrap(), DType::Bf16)
+                    .unwrap();
 
-        // Check relative RMSE on small heads (1..3): PerHead must stay < 3% while PerTensor suffers.
-        fn rel_rmse(vals: &[f32], pred: &[f32], head_filter: impl Fn(usize) -> bool) -> f64 {
-            let mut err_sq = 0.0_f64;
-            let mut ref_sq = 0.0_f64;
-            for (i, (&p, &r)) in pred.iter().zip(vals.iter()).enumerate() {
-                let h = (i / 16) % 4;
-                if head_filter(h) {
-                    let d = f64::from(p) - f64::from(r);
-                    err_sq += d * d;
-                    ref_sq += f64::from(r) * f64::from(r);
+            let head_of = |i: usize| {
+                if seq_axis == 1 {
+                    (i / 16) % 4
+                } else {
+                    i / (32 * 16)
                 }
-            }
-            (err_sq / ref_sq).sqrt()
+            };
+            let rel_rmse = |pred: &[f32], only_small: bool| -> f64 {
+                let mut err_sq = 0.0_f64;
+                let mut ref_sq = 0.0_f64;
+                for (i, (&p, &r)) in pred.iter().zip(vals.iter()).enumerate() {
+                    if !only_small || head_of(i) > 0 {
+                        let d = f64::from(p) - f64::from(r);
+                        err_sq += d * d;
+                        ref_sq += f64::from(r) * f64::from(r);
+                    }
+                }
+                (err_sq / ref_sq).sqrt()
+            };
+
+            let head_rmse_all = rel_rmse(&dec_head, false);
+            let head_rmse_small = rel_rmse(&dec_head, true);
+            let tensor_rmse_small = rel_rmse(&dec_tensor, true);
+            assert!(
+                head_rmse_all < 0.04,
+                "seq_axis={seq_axis}: PerHead overall rel RMSE too high: {head_rmse_all}"
+            );
+            assert!(
+                head_rmse_small < 0.04,
+                "seq_axis={seq_axis}: PerHead small-head rel RMSE too high: {head_rmse_small}"
+            );
+            assert!(
+                head_rmse_small * 5.0 < tensor_rmse_small,
+                "seq_axis={seq_axis}: PerHead ({head_rmse_small}) should isolate outlier head vs PerTensor ({tensor_rmse_small})"
+            );
+
+            // All-zero tensor round-trips cleanly to exact zeros with unit scale.
+            let zeros = vec![0u8; bf16_bytes.len()];
+            let enc_z = quantize_kv_to_fp8_e4m3_with_seq_axis(
+                &zeros,
+                &desc,
+                KvScaleGranularity::PerHead,
+                seq_axis,
+            )
+            .unwrap();
+            assert!(enc_z.scales.iter().all(|&s| s == 1.0));
+            assert_eq!(dequantize_kv_from_fp8_e4m3(&enc_z).unwrap(), zeros);
         }
-
-        let head_rmse_all = rel_rmse(&vals, &dec_head, |_| true);
-        let head_rmse_small = rel_rmse(&vals, &dec_head, |h| h > 0);
-        let tensor_rmse_small = rel_rmse(&vals, &dec_tensor, |h| h > 0);
-        assert!(
-            head_rmse_all < 0.04,
-            "PerHead FP8 E4M3 overall rel RMSE too high: {head_rmse_all}"
-        );
-        assert!(
-            head_rmse_small < 0.04,
-            "PerHead FP8 E4M3 small-head rel RMSE too high: {head_rmse_small}"
-        );
-        assert!(
-            head_rmse_small * 5.0 < tensor_rmse_small,
-            "PerHead ({head_rmse_small}) should isolate 100x outlier head far better than PerTensor ({tensor_rmse_small})"
-        );
-
-        // Edge case: all-zero tensor round-trips cleanly to exact zeros with unit scale.
-        let zeros = vec![0u8; bf16_bytes.len()];
-        let enc_z = quantize_kv_to_fp8_e4m3(&zeros, &desc, KvScaleGranularity::PerHead).unwrap();
-        assert!(enc_z.scales.iter().all(|&s| s == 1.0));
-        let dec_z = dequantize_kv_from_fp8_e4m3(&enc_z).unwrap();
-        assert_eq!(dec_z, zeros);
     }
 
     #[test]
@@ -3286,7 +5179,10 @@ mod tests {
             .zip(k_new_vals.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
-        assert!(max_err < 0.25, "overwritten layer must reflect new values, max_err={max_err}");
+        assert!(
+            max_err < 0.25,
+            "overwritten layer must reflect new values, max_err={max_err}"
+        );
         store.release_tensor(&k_read).unwrap();
         store.release_tensor(&v_read).unwrap();
     }
@@ -3294,7 +5190,7 @@ mod tests {
     #[test]
     fn auto_waterfall_and_budget_exhaustion_fail_loudly() {
         let tmp = tempfile::tempdir().unwrap();
-        // Each layer [1, 8, 2, 8] BF16 = 256 B per tensor -> 512 B per (K, V) pair!
+        // Each layer [1, 8, 2, 8] BF16 = 256 B per tensor -> 512 B per (K, V) pair (already 16B aligned).
         let host_budget = varena::PinnedHostBudget::with_limit(512);
         let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&host_budget));
 
@@ -3324,7 +5220,6 @@ mod tests {
         assert_eq!((st.vram_layers, st.host_layers, st.disk_layers), (1, 1, 1));
         assert_eq!(host_budget.used_bytes(), 512);
 
-        // Clean up before budget exhaustion tests.
         kv.release_all(&mut store);
         assert_eq!(host_budget.used_bytes(), 0);
 
@@ -3378,6 +5273,194 @@ mod tests {
         kv_no_disk.release_all(&mut store);
         store.release_tensor(&k0).unwrap();
         store.release_tensor(&v0).unwrap();
+    }
+
+    #[test]
+    fn host_ram_reclaim_is_invoked_before_failing_and_overwrites_are_atomic_b8_b9() {
+        // B8: Register an external reservation occupying the entire 512 B host budget + a reclaim
+        // callback that frees it on demand. `write_layer` MUST invoke `host_ram_reclaim` instead
+        // of short-circuiting to Disk / OutOfMemory!
+        let budget = varena::PinnedHostBudget::with_limit(512);
+        let external_pin = Arc::new(Mutex::new(budget.try_reserve(512)));
+        assert_eq!(budget.remaining_bytes(), 0);
+
+        let reclaim_calls = Arc::new(AtomicUsize::new(0));
+        let ext_clone = Arc::clone(&external_pin);
+        let calls_clone = Arc::clone(&reclaim_calls);
+
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&budget));
+        store.set_host_ram_reclaim(Arc::new(move |_need| {
+            calls_clone.fetch_add(1, Ordering::Relaxed);
+            if let Some(pin) = ext_clone.lock().unwrap().take() {
+                drop(pin);
+                512
+            } else {
+                0
+            }
+        }));
+
+        let mut kv = TieredKvStore::new(
+            KvCacheConfig::new(1).with_policy(KvResidencyPolicy::ForceHost),
+        )
+        .unwrap();
+        let (k0, k0_vals) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 1, 1.0);
+        let (v0, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 2, 1.0);
+
+        let tier = kv
+            .write_layer(&mut KvExecContext::cpu(&mut store), 0, &k0, &v0)
+            .unwrap();
+        assert_eq!(tier, KvTier::PinnedHost);
+        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
+
+        // B9: Attempt an oversized overwrite (1024 B > 512 B budget) of layer 0 -> MUST fail with
+        // OutOfMemory AND leave layer 0's previous valid data completely intact!
+        let (k_big, _) = make_tensor_bf16(&mut store, &[1, 16, 2, 8], 3, 1.0);
+        let (v_big, _) = make_tensor_bf16(&mut store, &[1, 16, 2, 8], 4, 1.0);
+        let err = kv
+            .write_layer(&mut KvExecContext::cpu(&mut store), 0, &k_big, &v_big)
+            .unwrap_err();
+        assert!(matches!(err, ExecError::OutOfMemory { .. }));
+
+        // Verify previous layer 0 is STILL present and exact!
+        assert_eq!(kv.layer_tier(0).unwrap(), Some(KvTier::PinnedHost));
+        let (k_after, v_after) = kv
+            .read_layer(&mut KvExecContext::cpu(&mut store), 0)
+            .unwrap();
+        assert_eq!(read_bf16_f32(&store, &k_after), k0_vals);
+
+        kv.release_all(&mut store);
+        assert_eq!(budget.used_bytes(), 0);
+        store.release_tensor(&k0).unwrap();
+        store.release_tensor(&v0).unwrap();
+        store.release_tensor(&k_big).unwrap();
+        store.release_tensor(&v_big).unwrap();
+        store.release_tensor(&k_after).unwrap();
+        store.release_tensor(&v_after).unwrap();
+    }
+
+    #[test]
+    fn direct_vram_retention_requires_zero_extra_headroom_and_rejects_host_ram_tier_handles_b10() {
+        let budget = varena::PinnedHostBudget::with_limit(4096);
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, budget);
+
+        // 1. Already VRAM-resident BF16 handles require 0 additional VRAM allocation, so they stay
+        //    Tier 0 Direct even when live_vram_headroom == 0 (within config.vram_budget_bytes).
+        let (k_res, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 5, 1.0);
+        let (v_res, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 6, 1.0);
+        let mut kv = TieredKvStore::new(
+            KvCacheConfig::new(2)
+                .with_policy(KvResidencyPolicy::Auto)
+                .with_vram_budget(1024),
+        )
+        .unwrap();
+        let tier_res = kv
+            .write_layer(
+                &mut KvExecContext::cpu_with_vram_headroom(&mut store, 0),
+                0,
+                &k_res,
+                &v_res,
+            )
+            .unwrap();
+        assert_eq!(tier_res, KvTier::Vram);
+        assert!(kv.layer_info(0).unwrap().unwrap().device_direct_eligible);
+
+        // 2. HostRamTier-spilled handles in DeviceTensorStore MUST NOT be misclassified as Direct
+        //    Vram when live_vram_headroom == 0 — they must spill cleanly to PinnedHost instead!
+        let desc = TensorDesc::contiguous(vec![1, 8, 2, 8], DType::Bf16);
+        let k_host_handle = store.insert_host_ram_tier(desc.clone(), vec![0u8; 256]).unwrap();
+        let v_host_handle = store.insert_host_ram_tier(desc, vec![0u8; 256]).unwrap();
+        let tier_spilled = kv
+            .write_layer(
+                &mut KvExecContext::cpu_with_vram_headroom(&mut store, 0),
+                1,
+                &k_host_handle,
+                &v_host_handle,
+            )
+            .unwrap();
+        assert_eq!(
+            tier_spilled,
+            KvTier::PinnedHost,
+            "HostRamTier handle must NOT be misclassified as Tier 0 Vram Direct"
+        );
+        assert!(!kv.layer_info(1).unwrap().unwrap().device_direct_eligible);
+
+        kv.release_all(&mut store);
+        store.release_tensor(&k_res).unwrap();
+        store.release_tensor(&v_res).unwrap();
+        store.release_tensor(&k_host_handle).unwrap();
+        store.release_tensor(&v_host_handle).unwrap();
+    }
+
+    #[test]
+    fn fp8_host_budget_accounting_includes_scales_and_append_spills_without_vram_headroom_b4_b11() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Shape [1, 8, 2, 8] FP8 PerHead: k_data = 128 B, v_data = 128 B, k_scales = 8 B (padded to 16 B),
+        // v_scales = 8 B -> layout.total_bytes = 280 B! Verify PinnedHostBudget charges exact 280 B
+        // matching `stats().host_bytes` and `layer_info().stored_bytes`.
+        let host_budget = varena::PinnedHostBudget::with_limit(4096);
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&host_budget));
+        let mut kv = TieredKvStore::new(
+            KvCacheConfig::fp8(2)
+                .with_policy(KvResidencyPolicy::ForceHost)
+                .with_disk_dir(tmp.path()),
+        )
+        .unwrap();
+
+        let (k1, k1_vals) = make_tensor_bf16(&mut store, &[1, 4, 2, 8], 1, 1.0);
+        let (v1, v1_vals) = make_tensor_bf16(&mut store, &[1, 4, 2, 8], 2, 1.0);
+        let (k2, k2_vals) = make_tensor_bf16(&mut store, &[1, 4, 2, 8], 3, 1.0);
+        let (v2, v2_vals) = make_tensor_bf16(&mut store, &[1, 4, 2, 8], 4, 1.0);
+
+        kv.write_layer(&mut KvExecContext::cpu(&mut store), 0, &k1, &v1)
+            .unwrap();
+        let info0 = kv.layer_info(0).unwrap().unwrap();
+        assert_eq!(
+            host_budget.used_bytes() as u64,
+            info0.stored_bytes,
+            "PinnedHostBudget reservation must match stored_bytes (including FP8 scales!)"
+        );
+        assert_eq!(kv.stats().host_bytes, info0.stored_bytes);
+
+        // B4: Append with live_vram_headroom == 0 directly into Tier 1 PinnedHost succeeds without
+        // ever needing merged VRAM headroom!
+        let t_app = kv
+            .append_layer(
+                &mut KvExecContext::cpu_with_vram_headroom(&mut store, 0),
+                0,
+                &k2,
+                &v2,
+                1,
+            )
+            .unwrap();
+        assert_eq!(t_app, KvTier::PinnedHost);
+        let (k_out, v_out) = kv
+            .read_layer(&mut KvExecContext::cpu(&mut store), 0)
+            .unwrap();
+        assert_eq!(k_out.desc().shape, vec![1, 8, 2, 8]);
+        let mut exp_k = k1_vals;
+        exp_k.extend_from_slice(&k2_vals);
+        let mut exp_v = v1_vals;
+        exp_v.extend_from_slice(&v2_vals);
+        let k_err = read_bf16_f32(&store, &k_out)
+            .iter()
+            .zip(exp_k.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let v_err = read_bf16_f32(&store, &v_out)
+            .iter()
+            .zip(exp_v.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(k_err < 0.25 && v_err < 0.25, "k_err={k_err}, v_err={v_err}");
+
+        kv.release_all(&mut store);
+        assert_eq!(host_budget.used_bytes(), 0);
+        store.release_tensor(&k1).unwrap();
+        store.release_tensor(&v1).unwrap();
+        store.release_tensor(&k2).unwrap();
+        store.release_tensor(&v2).unwrap();
+        store.release_tensor(&k_out).unwrap();
+        store.release_tensor(&v_out).unwrap();
     }
 
     #[test]
