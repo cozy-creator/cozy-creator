@@ -1418,22 +1418,6 @@ impl CheckpointWeightStore {
         Ok(meta)
     }
 
-    /// Return a histogram of registered [`WeightEncoding`]s for `slot` (host diagnostics only).
-    pub fn slot_weight_encodings(&self, slot: &str) -> BTreeMap<WeightEncoding, usize> {
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let mut counts = BTreeMap::new();
-        for ((s, k), entry) in st.overrides.iter().chain(
-            st.entries
-                .iter()
-                .filter(|(k, _)| !st.overrides.contains_key(*k)),
-        ) {
-            if s == slot && !k.ends_with(".scale") && !k.ends_with(".scale_2") {
-                *counts.entry(entry.meta.encoding).or_insert(0) += 1;
-            }
-        }
-        counts
-    }
-
     /// Return the total number of keys registered under `slot`.
     pub fn slot_key_count(&self, slot: &str) -> usize {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -1981,6 +1965,15 @@ impl WeightResolver for CheckpointWeightStore {
             .get(slot, key)
             .is_some()
     }
+    fn encoding(&self, slot: &str) -> Option<WeightEncoding> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = BTreeMap::new();
+        let mounted = st.entries.iter().filter(|(key, _)| !st.overrides.contains_key(*key));
+        for (_, entry) in st.overrides.iter().chain(mounted).filter(|((s, _), _)| s == slot) {
+            *bytes.entry(entry.meta.encoding).or_insert(0) += entry.meta.bytes;
+        }
+        bytes.into_iter().max_by_key(|&(_, bytes)| bytes).map(|(encoding, _)| encoding)
+    }
     fn has_slot(&self, slot: &str) -> bool {
         !self.strict_slots
             || self
@@ -2189,6 +2182,9 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
     }
     fn contains(&self, slot: &str, key: &str) -> bool {
         (**self).contains(slot, key)
+    }
+    fn encoding(&self, slot: &str) -> Option<WeightEncoding> {
+        (**self).encoding(slot)
     }
     fn has_slot(&self, slot: &str) -> bool {
         (**self).has_slot(slot)
@@ -3206,6 +3202,19 @@ pub fn derive_manifest_from_graphs(
 mod tests {
     use super::*;
     use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+
+    #[test]
+    fn a_slots_precision_is_that_of_most_of_its_bytes() {
+        let store = CheckpointWeightStore::new();
+        store.insert_f32("lm", "proj.weight", [16, 16], &[1.0; 256]).unwrap();
+        for norm in ["a", "b", "c"] {
+            store.insert_bf16("lm", format!("{norm}.weight"), [16], &[1.0; 16]).unwrap();
+        }
+        store.insert_bf16("vision", "proj.weight", [32, 32], &[1.0; 1024]).unwrap();
+        assert_eq!(store.encoding("lm"), Some(WeightEncoding::F32));
+        assert_eq!(store.encoding("vision"), Some(WeightEncoding::Bf16));
+        assert_eq!(store.encoding("dit"), None);
+    }
 
     #[test]
     fn shared_baked_cache_isolates_distinct_checkpoint_stores_and_reuses_same_store() {

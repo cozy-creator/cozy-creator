@@ -262,6 +262,11 @@ pub trait WeightResolver {
         self.resolve(slot, key).is_ok()
     }
 
+    /// The precision of the weights in `slot`: the encoding that holds most of their bytes, if that's known.
+    fn encoding(&self, _slot: &str) -> Option<WeightEncoding> {
+        None
+    }
+
     /// Return `true` if `slot` is a known/permitted weight slot.
     fn has_slot(&self, _slot: &str) -> bool {
         true

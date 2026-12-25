@@ -961,9 +961,14 @@ impl PlanLadder {
         self.rungs.len() - 1
     }
 
-    /// What a run by the plan at `at` copies onto the card: every block that doesn't stay.
-    pub(crate) fn streamed_bytes(&self, at: usize) -> u64 {
-        staying_order(&self.block_vmm_bytes).iter().skip(self.rungs[at].0.resident).sum()
+    /// How much of all blocks a run by the plan at `at` copies onto the card: those that don't stay.
+    pub(crate) fn copied_share(&self, at: usize) -> f64 {
+        let resident = self.rungs[at].0.resident;
+        if resident >= self.block_vmm_bytes.len() {
+            return 0.0;
+        }
+        let copied = staying_order(&self.block_vmm_bytes).iter().skip(resident).sum::<u64>();
+        copied as f64 / self.block_vmm_bytes.iter().sum::<u64>().max(1) as f64
     }
 
     /// The first plan that needs at most `bytes`, or the last.
