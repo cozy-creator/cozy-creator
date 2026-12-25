@@ -39,7 +39,7 @@ use crate::prompt_format::{
     self as h3_prompt, PromptReference, PromptReferenceKind, SegmentCallOptions,
 };
 use crate::ref2va::{RefKind, clip_canvas_size, validate_reference_policy, within_ratio};
-use crate::upscale::{H3_UPSCALE_STARTS, H3_UPSCALE_WINDOW_ROWS, UpscalePreset, UpscaleResolution};
+use crate::upscale::{H3_UPSCALE_STARTS, UpscalePreset, UpscaleResolution};
 use crate::{
     CanvasSize, H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH,
     H3_FPS, H3_FRAMES_PER_CHUNK, H3_LATENTS_PER_CHUNK, H3_MAX_DURATION_S, H3_MAX_FRAMES,
@@ -164,7 +164,7 @@ impl MediaSource {
     }
 
     /// A video's frames and its frame rate.
-    fn video_frames(&self) -> Option<(usize, f64)> {
+    pub(crate) fn video_frames(&self) -> Option<(usize, f64)> {
         let Self::Staged(path) = self else { return None };
         let frames = Mp4Reader::video_frame_times(path).ok()?.len();
         Some((frames, Mp4Reader::probe(path).ok()?.fps())).filter(|(frames, fps)| *frames > 0 && *fps > 0.0)
@@ -2006,8 +2006,7 @@ impl MinimaxH3PreparedRequest {
             }
             Self::Upscale(r) => {
                 let (comp_h, comp_w, _kept_h) = r.resolution.canonical_16_9();
-                // A step computes one window, and none is larger.
-                (DenoiseGeometry::video(comp_w, comp_h, H3_MIN_FRAMES), Some(H3_UPSCALE_WINDOW_ROWS))
+                (DenoiseGeometry::video(comp_w, comp_h, H3_MIN_FRAMES), r.step_rows())
             }
             Self::Orbit(r) => (
                 DenoiseGeometry::video(r.width, r.height, ORBIT_GENERATED_FRAMES),
@@ -2112,6 +2111,15 @@ mod tests {
         // With a clip of 2 s cr-595 measured 39,284, 1,056 of them the clip's: the same but for the prompt's words.
         req.references.truncate(1);
         assert_eq!(tokens(&req), 39_334);
+
+        // An upscale pads the clip's 48 frames to 56, so 17 latent ones.
+        let input = UpscaleInput::from_wire_value(json!({ "video": { "file": "clip" }, "to": "768p" })).unwrap();
+        let MinimaxH3PreparedRequest::Upscale(mut upscale) = prepare_upscale_request(&input).unwrap() else {
+            panic!("expected an upscale");
+        };
+        upscale.video = MediaSource::Staged(clip);
+        let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry();
+        assert_eq!(geometry.sequence_tokens, Some(17 * clip_rows as u32));
     }
 
     #[test]

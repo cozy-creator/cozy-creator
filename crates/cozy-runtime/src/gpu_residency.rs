@@ -146,10 +146,12 @@ pub fn estimate_invoke_activation_working_set(
         );
         let rank_tokens = tokens.div_ceil(ranks.max(1) as u64).max(1);
         let h = (hidden_dim as u64).max(256);
-        // 8 concurrent BF16 live working tensors `[rank_tokens, h]` (residual + QKV/MLP ping-pong).
-        let raw_peak = rank_tokens.saturating_mul(h).saturating_mul(16);
-        let peak_vmm = vmm_align_saturating(raw_peak).max(min_page);
-        let min_vmm = vmm_align_saturating(raw_peak.div_ceil(4)).max(min_page);
+        // Bytes for each token and unit of width, with the MLP whole and cut. MiniMax H3, the only model that states its
+        // tokens, takes 124 KB a token at 5,376 (measured, cr-590), and 69 with its MLP cut, which attention needs
+        // (calculated, cr-621). For the others it's a guess: 8 BF16 tensors `[rank_tokens, h]`, and a quarter of that.
+        let (whole, cut) = if g.sequence_tokens.is_some() { (23, 13) } else { (16, 4) };
+        let bytes = |each: u64| vmm_align_saturating(rank_tokens.saturating_mul(h).saturating_mul(each)).max(min_page);
+        let (peak_vmm, min_vmm) = (bytes(whole), bytes(cut));
         (peak_vmm, min_vmm)
     } else {
         let max_default = 256 * 1024 * 1024;
@@ -1532,11 +1534,11 @@ mod tests {
 
     #[test]
     fn a_model_that_says_its_tokens_is_let_in_by_those() {
-        // MiniMax H3 in int8, 15 s at 1344 x 768 with a clip as long: 167,513 tokens (measured, cr-595).
-        let admit = |geometry| {
+        // MiniMax H3 in int8.
+        let admit = |room: u64, geometry| {
             let (peak_activation_bytes, min_activation_bytes) =
                 estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1);
-            Arc::new(GpuDeviceResidency::new(-1, 6 * GIB)).evaluate_live_admission(
+            Arc::new(GpuDeviceResidency::new(-1, room * GIB)).evaluate_live_admission(
                 &LiveAdmissionSpec {
                     total_weight_bytes: 18 * GIB,
                     pinned_weight_bytes: 80 * MIB,
@@ -1548,9 +1550,18 @@ mod tests {
                 &BTreeSet::new(),
             )
         };
+        let refused = |decision| matches!(decision, Err(LiveAdmissionRefusal::InfeasibleFloor { .. }));
+        // 15 s with a clip as long (measured, cr-595) doesn't fit in 10 GiB, though it would by the video's size.
         let video = strassen::DenoiseGeometry::video(1344, 768, 362);
-        assert!(matches!(admit(video), Err(LiveAdmissionRefusal::InfeasibleFloor { .. })));
-        assert!(admit(video.with_sequence_tokens(167_513)).is_ok());
+        assert!(admit(10, video).is_ok());
+        assert!(refused(admit(10, video.with_sequence_tokens(167_513))));
+        // An upscale to 2160p computes one window at a time, and that does fit.
+        let upscale = strassen::DenoiseGeometry::video(3840, 2176, 124);
+        assert!(refused(admit(12, upscale)));
+        assert!(admit(12, upscale.with_sequence_tokens(133_200)).is_ok());
+        // 5 s with a clip as long runs at 6 GiB, and 15 s without one doesn't.
+        assert!(admit(6, video.with_sequence_tokens(58_797)).is_ok());
+        assert!(refused(admit(6, video.with_sequence_tokens(109_190))));
     }
 
     #[test]

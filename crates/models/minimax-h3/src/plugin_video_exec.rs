@@ -1485,6 +1485,19 @@ impl MinimaxH3Request {
     }
 }
 
+impl MinimaxH3UpscaleRequest {
+    /// Rows of one step, which computes one window of the video.
+    pub(crate) fn step_rows(&self) -> Option<usize> {
+        let (w, h) = self.video.probe_video_dimensions()?;
+        let (frames, _) = self.video.video_frames()?;
+        let latent_frames = video_latent_num_frames(align_num_frames(frames as u32).ok()?).ok()?;
+        let draft = resolve_upscale_draft_hw(h, w, self.resolution);
+        let plan =
+            Upscale2kPlan::build(latent_frames as usize, draft, self.resolution, self.strength, self.preset).ok()?;
+        plan.windows.iter().map(|window| window.num_rows).max()
+    }
+}
+
 impl OrbitRequest {
     pub(crate) fn step_rows(&self) -> Result<usize> {
         let (w, h) = self.subject.probe_image_dimensions().unwrap_or((self.width, self.height));
