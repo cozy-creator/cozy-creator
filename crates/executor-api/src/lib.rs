@@ -1264,6 +1264,9 @@ pub struct Frame {
     /// load); empty: it does (cl-913).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kernels_absent: String,
+    /// An `invoke` refused for want of GPU memory: the bytes its GPU must have free, with what the worker can give back, for it to start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_free_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_ref: Option<ResultRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

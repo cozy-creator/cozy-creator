@@ -5213,6 +5213,8 @@ impl ExecutorSession {
         mut sink: InvokeSink<'_, W>,
     ) -> io::Result<Option<Frame>> {
         let req_id = invoke.request_id.clone();
+        let (worker_state, answering, places) = (Arc::clone(&self.worker_state), Arc::clone(&self.active_llm_tasks), self.places.clone());
+        let report_dev = first_device_ordinal(&self.devices).unwrap_or(0);
         let finish_frame = |sink: &mut InvokeSink<'_, W>, mut frame: Frame| -> io::Result<Option<Frame>> {
             if frame.request_id.is_empty() && !req_id.is_empty() {
                 frame.request_id = req_id.clone();
@@ -5220,6 +5222,11 @@ impl ExecutorSession {
             match sink {
                 InvokeSink::Sync(_) => Ok(Some(frame)),
                 InvokeSink::Async(s) => {
+                    // Whoever places it again goes by what is free now.
+                    if frame.needs_free_bytes.is_some() {
+                        let last = *answering.0.lock().unwrap_or_else(|e| e.into_inner()) == 0;
+                        ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &places, s, last);
+                    }
                     let mut w = FrameSinkWriter(Arc::clone(s));
                     write_frame(&mut w, &frame)?;
                     Ok(None)
@@ -6010,18 +6017,11 @@ impl ExecutorSession {
                     Err(refusal_err) => {
                         let (variant_name, block_count, peak) = construction_meta(self);
                         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        let (code, msg, extra_fields) = match refusal_err {
+                        let (code, msg, needs, extra_fields) = match refusal_err {
                             LiveAdmissionRefusal::UnknownDeviceCapacity { gpu_id } => (
                                 "unknown_device_capacity",
                                 format!("unknown device VRAM capacity on gpu={gpu_id}"),
-                                json!({
-                                    "variant": variant_name,
-                                    "block_count": block_count,
-                                }),
-                            ),
-                            LiveAdmissionRefusal::ZeroUsableCapacity { gpu_id } => (
-                                "zero_usable_capacity",
-                                format!("zero usable VRAM capacity on gpu={gpu_id}"),
+                                None,
                                 json!({
                                     "variant": variant_name,
                                     "block_count": block_count,
@@ -6040,6 +6040,7 @@ impl ExecutorSession {
                                 format!(
                                     "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
                                 ),
+                                needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes),
                                 json!({
                                     "variant": variant_name,
                                     "block_count": block_count,
@@ -6074,6 +6075,7 @@ impl ExecutorSession {
                                     gpu_count: Some(target_devs.len().max(1) as u32),
                                     ..Default::default()
                                 }),
+                                needs_free_bytes: needs,
                                 fields: extra_fields,
                                 ..Frame::default()
                             },
@@ -6115,6 +6117,7 @@ impl ExecutorSession {
                                 gpu_count: Some(target_devs.len().max(1) as u32),
                                 ..Default::default()
                             }),
+                            needs_free_bytes: needs_free_bytes(&self.worker_state, insuff.gpu_id, insuff.shortfall_bytes),
                             fields: json!({
                                 "variant": variant_name,
                                 "block_count": block_count,
@@ -10078,14 +10081,10 @@ impl Places {
     }
 }
 
-fn build_residency_report_frame(
-    worker_state: &WorkerState,
-    primary_dev: i32,
-    resident_models: Vec<ResidentModel>,
-    quiescent: bool,
-) -> Frame {
+/// What the driver has free on `primary_dev`, what this worker can give back there and what it can't, and whether it is poisoned.
+fn device_memory(worker_state: &WorkerState, primary_dev: i32, quiescent: bool) -> (u64, u64, u64, bool) {
     #[cfg(feature = "cuda")]
-    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) = {
+    {
         let mgr = varena::GpuMemoryManager::get(primary_dev);
         let stats = mgr.as_ref().map(|m| m.stats());
         let free = varena::query_nvml_free_bytes(primary_dev)
@@ -10114,12 +10113,29 @@ fn build_residency_report_frame(
             quiescent,
         );
         (free, rec, rep_pin, poisoned)
-    };
+    }
     #[cfg(not(feature = "cuda"))]
-    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) = {
-        let poisoned = worker_state.any_device_cuda_poisoned(&[primary_dev]);
-        (0u64, 0u64, 0u64, poisoned)
-    };
+    {
+        let _ = quiescent;
+        (0, 0, 0, worker_state.any_device_cuda_poisoned(&[primary_dev]))
+    }
+}
+
+/// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for: at least 64 MiB more than it had.
+fn needs_free_bytes(worker_state: &WorkerState, gpu_id: i32, shortfall_bytes: u64) -> Option<u64> {
+    let (free, reclaimable, _, poisoned) = device_memory(worker_state, gpu_id, true);
+    let limit = worker_state.vram_authority().device(gpu_id).and_then(|on| on.snapshot().software_cap_bytes).unwrap_or(u64::MAX);
+    (!poisoned && free > 0).then(|| free.saturating_add(reclaimable).min(limit).saturating_add(shortfall_bytes.max(64 << 20)))
+}
+
+fn build_residency_report_frame(
+    worker_state: &WorkerState,
+    primary_dev: i32,
+    resident_models: Vec<ResidentModel>,
+    quiescent: bool,
+) -> Frame {
+    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) =
+        device_memory(worker_state, primary_dev, quiescent);
     let (gpu, inc) = (worker_state.gpu_uuid(), worker_state.worker_incarnation());
     Frame {
         event: Some(Event::ResidencyReport),
