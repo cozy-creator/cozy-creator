@@ -11,7 +11,7 @@ import type { DraftTake } from "../draftTakes"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
-import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
+import { activeTakeOf, cutBox, makingShape, type Shown, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
 import type { NodeRecord } from "../state"
 import { canDraftNewTake, projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
@@ -39,12 +39,15 @@ function taken(
 }
 
 /** A take on the row: a video's preview plays while the pointer rests on it; a version of words, its first ones. */
-function TakeThumb({ main, width, onShown }: { main: MainFile; width: number; onShown?: () => void }) {
+function TakeThumb({ main, width, onShown }: { main: Shown; width: number; onShown?: () => void }) {
   const { on, hover } = usePreview(main.field === "video")
+  // A crop being saved is drawn from the picture it cuts, which stays under its own thumbnail until that has faded in.
+  const [cropped, setCropped] = useState(main.cut && main)
   if (main.field === "text") return <span className="take-words">{main.text ?? ""}</span>
   return (
-    <span className="take-thumb" {...hover}>
-      <Thumb sha256={main.sha256} cardWidth={width} onShown={onShown} />
+    <span className="take-thumb" onAnimationEnd={() => !main.cut && setCropped(undefined)} {...hover}>
+      {cropped?.cut && <span style={{ position: "absolute", ...cutBox(cropped.cut.rect) }}><Thumb sha256={cropped.sha256} cardWidth={width} /></span>}
+      {!main.cut && <Thumb sha256={main.sha256} cardWidth={width} onShown={onShown} />}
       {on && <Preview sha256={main.sha256} />}
     </span>
   )
@@ -362,6 +365,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
             )
           }
           const approved = look ? Boolean(version.id && version.id === look.approved) : asset.pinned && version.number === asset.approved
+          const main: Shown | null | undefined = version.main
           const versionRatio = version.main?.width && version.main.height ? version.main.width / version.main.height : defaultMediaRatio
           return (
             <span key={`version:${version.number}`} className={`take-at ${rowEntryClass}`}>
@@ -386,8 +390,8 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                   store.menu.set({ name, x: event.clientX, y: event.clientY, number: version.number })
                 }}
               >
-                {version.main && !version.main.absent ? (
-                  <TakeThumb main={version.main} width={width} />
+                {main && (!main.absent || main.cut) ? (
+                  <TakeThumb main={main} width={width} />
                 ) : null}
                 {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
               </button>

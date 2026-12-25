@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react"
 import { type Asking, asking } from "../api/thumbs"
 import { useConnection } from "../app/Connection"
 import { useCanvasStore } from "./context"
-import type { Cut } from "./shown"
+import { type Cut, cutBox } from "./shown"
 
 /** The take shown and at most four neighbours, each its own file, decoded. */
 const HELD = 5
@@ -63,8 +63,8 @@ const keyOf = (sha: string, path?: string, cut?: Cut) => JSON.stringify([sha, pa
 
 /** `image` drawn whole, or so that only the cut's `rect` of it fills its place. */
 function cutTo(image: HTMLImageElement, cut?: Cut) {
-  const rect = cut?.rect
-  image.style.cssText = !rect ? "" : `position:absolute;max-width:none;object-fit:fill;width:${100 / rect.w}%;height:${100 / rect.h}%;left:${(-100 * rect.x) / rect.w}%;top:${(-100 * rect.y) / rect.h}%`
+  image.style.cssText = ""
+  if (cut) Object.assign(image.style, { position: "absolute", maxWidth: "none", objectFit: "fill", ...cutBox(cut.rect) })
 }
 
 /** A picture in Focus (cl-1184; Paul, 11-17: "displaying full resolution right?"): its own file at its own pixels, never a thumbnail's

@@ -43,6 +43,9 @@ export interface Cut {
   readonly rect: CropRect
 }
 
+/** Where a whole picture sits in the place that its `rect` alone fills. */
+export const cutBox = ({ x, y, w, h }: CropRect) => ({ width: `${100 / w}%`, height: `${100 / h}%`, left: `${(-100 * x) / w}%`, top: `${(-100 * y) / h}%` })
+
 /** The file a card shows, and where it came from. */
 export interface Shown extends MainFile {
   /** The version it is, when it's one. */
