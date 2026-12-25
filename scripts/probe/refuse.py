@@ -47,18 +47,18 @@ def logs(h, words): # what Calcifer and the machine say of it in their logs
 ERR = r"nput/output error|os error 5|not made durable|disk failed|disk refused"
 
 def model(side):
-    h = Home(f"home-model-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); disk = Disk(f"dmodel{side}", h.dir / "cache"); h.start(); at = "?"
+    h = Home(f"home-model-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); at = T / f"store-{side}"; disk = Disk(f"dmodel{side}", at); o = h.cozy("config", "set", "machine.store", at); o.code and check("the store's place is set", False, o); h.start(); root = at
     def install(break_it):
         q = h.popen("model", "install", MODEL, "--on", "local", "--json"); t = time.time(); bad = None; seen = len(lost())
         while q.poll() is None and time.time() - t < 240:
             if break_it and not bad:
-                big = max(walk(h.dir / "cache", lambda f: f.name.startswith("partial-") and not f.name.endswith(".held") and f.stat().st_size >= 48 << 20), key=lambda f: f.stat().st_size, default=None)
+                big = max(walk(root, lambda f: f.name.startswith("partial-") and not f.name.endswith(".held") and f.stat().st_size >= 48 << 20), key=lambda f: f.stat().st_size, default=None)
                 if big:
                     size = big.stat().st_size; at = size * 3 // 4 // (16 << 20) * (16 << 20); bad = places(big, at, at + (64 << 10)); bad and disk.set(bad); say(f"  {big.name[:20]}… of {size} bytes: 64 KB from byte {at} are refused, {time.time() - t:.2f} s in: {bad}")
             time.sleep(0.004)
         q.poll() is None and q.kill(); out, err = q.communicate(); disk.set([]); return q.returncode, (out + err)[-700:].strip(), len(lost()) - seen
     def stored():
-        drop(); blobs = list(walk(h.dir / "cache", lambda f: re.fullmatch(r"[0-9a-f]{64}", f.name) and "blobs" in f.parts)); return len(blobs), [f"{f.name[:12]} ({f.stat().st_size} bytes)" for f in blobs if sha(f) != f.name]
+        drop(); blobs = list(walk(root, lambda f: re.fullmatch(r"[0-9a-f]{64}", f.name) and "blobs" in f.parts)); return len(blobs), [f"{f.name[:12]} ({f.stat().st_size} bytes)" for f in blobs if sha(f) != f.name]
     for n in range(6):
         code, said, refused = install(True); say(f"{side}, model, try {n}: exit {code}; {refused} lines of the kernel on refused writes\n    {said}")
         if refused: break
@@ -76,11 +76,11 @@ def project(side, case, kind):
     h = Home(f"home-{case}-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); disk = Disk(f"d{case}{side}{kind}", T / "projects"); h.start(); p = Project(h, f"{side}-{case}-{kind}", kind == "plain"); root = p.dir if kind == "plain" else p.view()
     for i in range(12): subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'n{i}:\n  kind: text\n  text: "{"x" * 9000}"\n', text=True, capture_output=True, timeout=90)
     subprocess.run(["sync"]); return h, disk, p, root
-def refuse(disk, q, root, least, late=60):
+def refuse(disk, q, root, least, late=60, known=()):
     """While `q` works: from the moment a new file of `least` bytes is there until the kernel has lost a write, no large new file gets to the disk."""
     seen, on, off = len(lost()), None, None; t = time.time()
     while time.time() - t < late and (q.poll() is None or (on and not off)):
-        if not on and any(walk(root, lambda f: f.name.endswith(".part") and f.stat().st_size >= least)): disk.set(disk.free()); on = time.time() - t
+        if not on and any(walk(root, lambda f: str(f) not in known and f.stat().st_size >= least)): disk.set(disk.free()); on = time.time() - t
         if on and not off and len(lost()) > seen: time.sleep(0.2); disk.set([]); off = time.time() - t
         time.sleep(0.004 if not on else 0.05)
     disk.set([]); return len(lost()) - seen, on, off
@@ -88,7 +88,7 @@ def refuse(disk, q, root, least, late=60):
 def output(side, kind):
     h, disk, p, root = project(side, "output", kind); pkg = big(h); n = 100; tag = f"{side}, seven outputs of 32 MB, {kind}"
     for _ in range(5):
-        n += 1; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir); refused, on, off = refuse(disk, q, root, 32 << 20)
+        n += 1; known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir); refused, on, off = refuse(disk, q, root, 32 << 20, known=known)
         try: out, err = q.communicate(timeout=90)
         except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
         say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel")
@@ -106,12 +106,12 @@ def put(side, kind):
         with open(src, "wb") as f:
             f.write(b"RIFF" + (size + 36).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (2).to_bytes(2, "little") + (48000).to_bytes(4, "little") + (192000).to_bytes(4, "little") + (4).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data" + size.to_bytes(4, "little"))
             for _ in range(size >> 20): f.write(os.urandom(1 << 20))
-        want = sha(src); note = T / "put.yaml"; note.write_text(f'snd{n}:\n  kind: audio\n  takes:\n    - file: "{src}"\n'); q = p.h.popen("apply", "-f", note, "--json", cwd=p.dir); refused, on, off = refuse(disk, q, root, 1 << 20)
+        want = sha(src); note = T / "put.yaml"; note.write_text(f'snd{n}:\n  kind: audio\n  takes:\n    - file: "{src}"\n'); known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("apply", "-f", note, "--json", cwd=p.dir); refused, on, off = refuse(disk, q, root, 100 << 20, known=known)
         try: out, err = q.communicate(timeout=120)
         except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
-        say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel\n    {(out + err)[-600:].strip()}")
+        say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel\n    {(out + err)[-400:].strip()}")
         if refused: break
-    check(f"{tag}: a write was refused", refused); say("  logs:", logs(h, ERR)); drop(); files = list(walk(root, lambda f: f.stat().st_size == size + 44)); wrong = [str(f.relative_to(root)) for f in files if sha(f) != want]
+    check(f"{tag}: a write was refused", refused); say("  logs:", logs(h, ERR)); drop(); files = list(walk(root, lambda f: f.stat().st_size == size + 44)); wrong = [str(f.relative_to(root)) for f in files if sha(f) != f.name.split(".")[0]]
     check(f"{tag}: exit {q.returncode}; {len(wrong)} of {len(files)} files have wrong bytes on the disk", not wrong, wrong); h.kill(); disk.end()
 
 if __name__ == "__main__":
