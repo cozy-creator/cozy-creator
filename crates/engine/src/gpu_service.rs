@@ -10866,8 +10866,10 @@ mod option_b_pool_tests {
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
         let parent = engine.accept_runs("u", vec![crate::journal::Accepting { id: "caller", digest: "sha256:caller", invocation: invocation.clone(), objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
         let run = engine.accept_child("u", "called", "sha256:called", crate::journal::Invocation { parent: parent.id.clone(), ..invocation }, &parent, None).unwrap().0.id;
+        // The scheduler has its worker's report too: a reading from before that doesn't count, and there's only one here.
+        let reported = || machine.service.pool().unwrap().scheduler().gpu_status_overlays()[&PhysicalGpuId::new("GPU-one")].nvml_free_bytes == GIB;
         let until = Instant::now() + std::time::Duration::from_secs(10);
-        while engine.get(&run).unwrap().needs_vram.is_none() {
+        while engine.get(&run).unwrap().needs_vram.is_none() || !reported() {
             assert!(Instant::now() < until, "{:?} {:?}", engine.get(&run).unwrap().state, engine.get(&run).unwrap().failure);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -11173,6 +11175,9 @@ mod option_b_pool_tests {
         let answer = answers.lock().unwrap();
         let run = machine.asks("ended", OneGpu::GENERATION);
         machine.comes_to(&run, State::Running);
+        // Its start is on disk before the log goes: what can't be flushed is its end.
+        let (disk, started) = machine.service.engine.with_journal(|journal| Ok(journal.committed())).unwrap();
+        disk.wait(started).unwrap();
         let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
         let away = log.with_extension("away");
         fs::rename(&log, &away).unwrap();
