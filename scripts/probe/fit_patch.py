@@ -81,7 +81,7 @@ sub('''                Err(_) => json!({ "text": res.response_json }),
 ''', '''                Err(_) => json!({ "text": res.response_json }),
             };
             let value = if read == 0 { value } else {
-                let mut told = json!({ "text": said, "finish_reason": "stop", "context": { "tokens": read, "limit": LIMIT } });
+                let mut told = json!({ "text": said, "finish_reason": "stop", "context": { "tokens": read, "limit": LIMIT }, "usage": { "prompt_tokens": read - said.split_whitespace().count(), "completion_tokens": said.split_whitespace().count(), "cached_tokens": 0, "drafted_tokens": 0 } });
                 if said.starts_with("No room for more") { told["finish_reason"] = json!("capacity"); told["capacity_resource"] = json!("kv_cache"); }
                 told
             };

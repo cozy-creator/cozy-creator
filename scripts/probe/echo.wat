@@ -9,7 +9,7 @@
   (alias export $host "error" (type $error))
   (alias export $host "log" (func $log))
   (core module $memory
-    (memory (export "memory") 4)
+    (memory (export "memory") 128)
     (global $next (mut i32) (i32.const 1024))
     (func (export "realloc") (param i32 i32 i32 i32) (result i32)
       (local $at i32)
