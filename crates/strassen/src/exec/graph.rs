@@ -3620,15 +3620,31 @@ impl OpGraph {
             let slots = ExpertSlots::new(count, *experts, *top_k, *hidden, *act, packed_experts.as_ref())
                 .map_err(|reason| GraphError::InvalidTensor { context: node.name.clone(), reason })?;
             for w in packed_experts.iter().flat_map(MoeExpertWeights::parts) {
-                rooms.insert(w.scoped_cache_key(), slots.room.clone());
+                rooms.insert(w.scoped_cache_key(), vec![slots.room.clone()]);
             }
             *expert_slots = Some(slots);
         }
+        Ok(self.with_weights_swapped(&rooms))
+    }
+
+    /// The same with every expert on the card.
+    pub(crate) fn with_all_experts(mut self) -> Self {
+        let mut parts = BTreeMap::new();
+        for node in &mut self.nodes {
+            if let OpKind::Moe { packed_experts: Some(w), expert_slots, .. } = &mut node.op
+                && let Some(slots) = expert_slots.take()
+            {
+                parts.insert(slots.room.scoped_cache_key(), w.parts().cloned().collect());
+            }
+        }
+        self.with_weights_swapped(&parts)
+    }
+
+    fn with_weights_swapped(mut self, others: &BTreeMap<(String, String), Vec<WeightRef>>) -> Self {
         let swap = |weights: &mut Vec<WeightRef>| {
-            let swapped = std::mem::take(weights).into_iter().map(|w| {
-                let w = rooms.get(&w.scoped_cache_key()).cloned().unwrap_or(w);
-                (w.scoped_cache_key(), w)
-            });
+            let swapped = std::mem::take(weights).into_iter();
+            let swapped = swapped.flat_map(|w| others.get(&w.scoped_cache_key()).cloned().unwrap_or_else(|| vec![w]));
+            let swapped = swapped.map(|w| (w.scoped_cache_key(), w));
             *weights = swapped.collect::<BTreeMap<_, _>>().into_values().collect();
             weights.iter().fold(0u64, |sum, w| sum.saturating_add(w.bytes))
         };
@@ -3637,7 +3653,7 @@ impl OpGraph {
             block.weight_bytes = swap(&mut block.weights);
         }
         self.fingerprint = self.compute_fingerprint();
-        Ok(self)
+        self
     }
 
     /// The mixtures that keep only some experts on the card, by the key of their room there: slots, weights, experts.

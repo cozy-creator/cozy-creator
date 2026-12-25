@@ -6808,11 +6808,30 @@ fn fit_experts<'r>(
     if head || !first_drafted || recorded.graph.expert_layers().is_empty() {
         return host.fit_experts(&[(&recorded.graph, head)], more);
     }
+    let (verify, reads) = drafted_round(host, session, model, step.mrope_4d, cap, direct, wrap)?;
+    more = more.max(missing_state(host, Some(&session.state.target), &session.copies, &verify.kept, cap)?);
+    let Some(reads) = reads else {
+        return host.fit_experts(&[(&recorded.graph, false)], more);
+    };
+    more += missing_state(host, None, &BTreeMap::new(), &reads.kept, cap)?;
+    host.fit_experts(&[(&recorded.graph, false), (&verify.graph, false), (&reads.graph, true)], more)
+}
+
+/// The steps of a drafted round, recorded: `model` checks the drafted tokens, and its draft head reads one, if it's handed anything.
+fn drafted_round<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    mrope_4d: bool,
+    cap: usize,
+    direct: bool,
+    wrap: &Wrap<'_, 'r>,
+) -> AuthorResult<(Arc<RecordedLmGraph>, Option<Arc<RecordedLmGraph>>)> {
     const ROUND: usize = 1 + AUTO_DRAFT_K;
     let out_rows: [i32; ROUND] = std::array::from_fn(|i| i as i32);
     let round = Step {
         ids: &[0; ROUND],
-        mrope_4d: step.mrope_4d,
+        mrope_4d,
         out_rows: &out_rows,
         logits: true,
         argmax: true,
@@ -6821,20 +6840,16 @@ fn fit_experts<'r>(
         ..Step::default()
     };
     let verify = record_step(host, session, model, &round, cap, direct, direct)?;
-    more = more.max(missing_state(host, Some(&session.state.target), &session.copies, &verify.kept, cap)?);
     let mut row = verify.graph.outputs.get(1).and_then(|&v| verify.graph.value_desc(v)).cloned();
     if let Some(row) = &mut row {
         let axis = usize::from(row.shape.len() >= 3);
         row.shape[axis] = 1;
     }
-    let Some(row) = row.filter(|_| verify.has_hidden) else {
-        return host.fit_experts(&[(&recorded.graph, false)], more);
-    };
+    let Some(row) = row.filter(|_| verify.has_hidden) else { return Ok((verify, None)) };
     let carry = wrap(host.create_zeros(row)?, None);
     let read = Step { ids: &[0], out_rows: &[0], undo: false, carry: Some(&carry), ..round };
     let reads = record_step(host, session, model, &read, cap, direct, false)?;
-    more += missing_state(host, None, &BTreeMap::new(), &reads.kept, cap)?;
-    host.fit_experts(&[(&recorded.graph, false), (&verify.graph, false), (&reads.graph, true)], more)
+    Ok((verify, Some(reads)))
 }
 
 /// Runs `step` and keeps what it leaves; moving the session's end past it is the caller's. A step
@@ -7427,8 +7442,10 @@ pub(crate) fn room_of<'r>(
     session: &mut Session<'r>,
     model: &'static Lm,
     tokens: usize,
+    wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<Option<usize>> {
-    let own = configured_max_context_len(&host.slot_config_json(&session.role)?);
+    let config = host.slot_config_json(&session.role)?;
+    let own = configured_max_context_len(&config);
     let (Some(limit), Some(card)) = (own, host.model_ceiling_bytes()) else { return Ok(own) };
     // One piece fits wherever the model runs.
     if tokens <= PROMPT_PIECE || limit <= PROMPT_PIECE {
@@ -7439,7 +7456,8 @@ pub(crate) fn room_of<'r>(
         return Ok(Some(room));
     }
     let began = Instant::now();
-    let room = match room_on_card(host, session, model, limit, card) {
+    let drafts = model.draft.is_some() && config["has_mtp_draft"] == true;
+    let room = match room_on_card(host, session, model, limit, card, drafts, wrap) {
         Ok(room) => room,
         Err(why) => {
             tracing::warn!("how long a conversation fits this card isn't known: {why}");
@@ -7460,6 +7478,8 @@ fn room_on_card<'r>(
     model: &'static Lm,
     limit: usize,
     card: u64,
+    drafts: bool,
+    wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<usize> {
     let mut takes = |room: usize| -> AuthorResult<(usize, [f64; 2])> {
         let (ids, positions) = ([0; PROMPT_PIECE], [0; PROMPT_PIECE]);
@@ -7475,10 +7495,15 @@ fn room_on_card<'r>(
         if !recorded.in_place {
             recorded = record_step(host, session, model, &step, room, false, false)?;
         }
-        let (whole, least) = host.step_bytes(&recorded.graph)?;
+        // Experts make way for the draft head and its state as well.
+        let head = match drafts && !recorded.graph.expert_layers().is_empty() {
+            true => drafted_round(host, session, model, false, room, recorded.in_place, wrap)?.1,
+            false => None,
+        };
+        let (whole, least) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph))?;
         // Rows that a saved conversation shares are copied when they grow, one value at a time.
         let (mut state, mut largest) = (0, 0);
-        for kept in &recorded.kept {
+        for kept in recorded.kept.iter().chain(head.iter().flat_map(|head| &head.kept)) {
             let bytes = kept.with_room(room).byte_len().unwrap_or(0);
             state += bytes;
             if matches!(kept.keep, Keep::Rows { .. }) {
@@ -8074,7 +8099,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     // a first question, is read with the weights streamed.
                     let (prompt, older) = (self.prompt.len(), self.prompt.older);
                     if older > 0
-                        && let Some(limit) = room_of(host, self.session, model, prompt)?
+                        && let Some(limit) = room_of(host, self.session, model, prompt, &wrap_tensor)?
                         && prompt + usize::from(self.opts.max_tokens > 0) > limit
                         && prompt - older <= limit / 3 * 2
                     {
