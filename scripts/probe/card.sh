@@ -15,7 +15,7 @@ end() { pkill -TERM -u $who || true; for _ in $(seq 60); do pgrep -u $who >/dev/
 was=$(stat -c %a /var/lib/cozy 2>/dev/null || true); [ -z "$was" ] || chmod 700 /var/lib/cozy
 trap end EXIT; trap 'exit 1' TERM INT HUP
 # The model as it is here: its store is only read, and copied on this disk, which takes seconds. Downloaded only if there's none or no room.
-store=""; for top in /root /home /var/lib /srv /workspace /data /mnt /opt /; do
+store=""; for top in /var/lib /root /home /srv /workspace /data /mnt /opt /; do
   [ -d $top ] && [ -z "$store" ] && store=$(timeout 60 find $top -maxdepth 9 \( -path /proc -o -path /sys -o -path /dev \) -prune -o -path "*/tensorfs/refs/$model.json" -print -quit 2>/dev/null || true)
 done; store=${store%/refs/"$model".json}
 if [ -n "$store" ]; then
