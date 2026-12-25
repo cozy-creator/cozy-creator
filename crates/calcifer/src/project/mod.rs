@@ -44,6 +44,8 @@ pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
 mod media_refs;
 mod character;
+#[cfg(test)]
+mod character_tests;
 mod view;
 pub(crate) mod model;
 mod migrate;
