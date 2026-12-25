@@ -466,6 +466,48 @@
   cursor: default;
 }
 
+.crop-lock-interior {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--round);
+  background: transparent;
+  color: var(--mute);
+  font: 600 var(--small) / 1 var(--sans);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.crop-lock-interior:hover {
+  background: var(--tint);
+  color: var(--ink);
+}
+
+.crop-lock-interior.on {
+  border-color: color-mix(in srgb, var(--ember) 60%, var(--line));
+  background: color-mix(in srgb, var(--ember) 14%, var(--float));
+  color: var(--ink);
+}
+
+.crop-lock-interior input[type="checkbox"] {
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+  accent-color: var(--ember);
+  flex: none;
+}
+
+.crop-lock-interior:has(input:focus-visible) {
+  outline: 2px solid color-mix(in srgb, var(--ember) 72%, #fff);
+  outline-offset: 1px;
+}
+
 .crop-sep {
   width: 1px;
   height: 20px;
@@ -596,6 +638,7 @@
   .crop-grid,
   .crop-handle::after,
   .crop-preset,
+  .crop-lock-interior,
   .crop-btn {
     transition: none;
   }
