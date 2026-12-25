@@ -106,10 +106,8 @@ export class Placer {
         at,
         async (clear, write, pushes, _, name) => this.client.import(await this.project(), once, { source: digest, name, at: clear, moves: pushes.moves, placed: pushes.placed }, write),
         (error) => {
-          const closed = error instanceof ApiError && error.body.code === "project_locked"
-          if (!closed) say(file.name, error, { project: this.store.projectId ?? undefined })
-          // A closed project takes its notes with it. This one is of none, and names nothing in it.
-          else if ("ready" in file) say("The project closed before the view you remembered was saved", undefined, { project: "" })
+          // A locked project says so once it's open again (`Outbox.allowProject`).
+          if (!(error instanceof ApiError && error.body.code === "project_locked")) say(file.name, error, { project: this.store.projectId ?? undefined })
         },
         {
           edit,

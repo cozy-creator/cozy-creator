@@ -26,9 +26,10 @@ const { Outbox } = await import("../src/api/outbox.ts")
 const settle = () => new Promise((done) => setImmediate(done))
 
 describe("Outbox: what waits for an upload", () => {
-  let outbox, sent, refused
+  let outbox, sent, refused, missed
   beforeEach(() => {
-    outbox = new Outbox()
+    missed = []
+    outbox = new Outbox((...what) => missed.push(what))
     sent = []
     refused = []
   })
@@ -122,12 +123,16 @@ describe("Outbox: what waits for an upload", () => {
     assert.deepEqual([sent, refused], [["words in b", "video", "rename a"], []])
   })
 
-  it("sends nothing of a project that was locked", async () => {
-    const video = upload("video", ["a"])
+  it("sends nothing of a project that was locked, and says so once it's open again", async () => {
+    const video = upload("video", ["a"], { brings: "video" })
     add("render with a", [], { uses: ["a"] })
     outbox.discardProject("p")
     video.resolve()
     await settle()
     assert.deepEqual([sent, refused, outbox.owed.get().count], [[], ["video", "render with a"], 0])
+    assert.deepEqual(missed, [])
+    outbox.allowProject("p")
+    outbox.allowProject("p")
+    assert.deepEqual(missed, [["p", 1]])
   })
 })
