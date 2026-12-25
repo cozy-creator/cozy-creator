@@ -190,10 +190,15 @@ fn try_open(database: &Path) -> rusqlite::Result<Connection> {
     sealed::open(database, OpenFlags::default(), Duration::from_secs(5))
 }
 
+const LOG: &str = "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0";
+const SAVED: &str =
+    "CREATE TABLE saved(n INTEGER PRIMARY KEY, what TEXT); CREATE INDEX by_what ON saved(what)";
+
 /// Whose saves end where the next one begins, as those of earlier builds.
 fn create(database: &Path) -> Connection {
     let open = try_open(database).unwrap();
-    open.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=NORMAL; CREATE TABLE saved(n INTEGER PRIMARY KEY, what TEXT); CREATE INDEX by_what ON saved(what)").unwrap();
+    let how = format!("{LOG}; PRAGMA synchronous=NORMAL; {SAVED}");
+    open.execute_batch(&how).unwrap();
     open
 }
 
@@ -209,8 +214,10 @@ fn create_as(database: &Path, twice: bool) -> Connection {
 
 /// One whose saves end three times.
 fn create_ours(database: &Path) -> Connection {
-    let open = create(database);
+    let open = try_open(database).unwrap();
+    open.execute_batch(LOG).unwrap();
     flushed(&open, database);
+    open.execute_batch(SAVED).unwrap();
     open
 }
 
@@ -761,13 +768,19 @@ fn it_opens_only_as_a_save_left_it() {
             false => 20 - below(3) * below(4),
         };
         let (mut states, mut sure) = (vec![state(&writer)], 0);
+        let reader = Connection::open(&from).unwrap();
         for save in 1..=20 {
             let add = format!("INSERT OR REPLACE INTO t{} VALUES (?1, ?2)", below(5));
             writer.execute(&add, (below(40) as i64, save)).unwrap();
             states.push(state(&writer));
             if save as u64 == copied {
+                if ours {
+                    // Its read keeps the log from beginning anew.
+                    let reads = "BEGIN; SELECT COUNT(*) FROM t0";
+                    reader.execute_batch(reads).unwrap();
+                    sure = end(&writer) / BLOCK;
+                }
                 copy_all(&writer, "PASSIVE").unwrap();
-                sure = if ours { end(&writer) / BLOCK } else { 0 };
             }
         }
         let (was, blocks) = (Was::of(&from), (end(&writer) - 1) / BLOCK + 1 - sure);
