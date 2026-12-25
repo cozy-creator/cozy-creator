@@ -441,8 +441,7 @@ impl Runs {
         spec.local_private.clone_from(&private);
         let this = self.clone();
         let capability = spec.hub.as_ref().and_then(|hub| hub.capability.clone());
-        let vault_scope = crate::sealed_vault::current_scope()
-            .or_else(|| self.service.engine.vault_scope_for_run(&run));
+        let vault_scope = crate::sealed_vault::current_scope();
         let started = std::thread::Builder::new().name(format!("replan-{run}")).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || {
             // Its capability is renewed while it plans, as an accepted run's is: its reads wait on that renewal (cl-1189).
             let _serving = capability.map(|capability| capability.serves(&run, &this.service.engine));

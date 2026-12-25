@@ -108,7 +108,8 @@ pub fn write_frame_bytes<W: std::io::Write>(mut writer: W, bytes: &[u8]) -> std:
 
 // --------------------------------------------------------------------------- Option B identity & protocol types
 
-/// Machine-global monotonic job identifier assigned by `Engine::NodeScheduler` (`cl-1443`).
+/// Machine-global monotonic job identifier assigned by `Engine::NodeScheduler` (`cl-1443`). Its text (`job-7`) is the
+/// `request_id` of every command, frame and reply between the engine and its workers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JobId(pub u64);
@@ -650,9 +651,6 @@ pub struct Invoke {
     /// caches (`cl-1416` / RB-3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
-    /// Machine-global job ID assigned by `Engine::NodeScheduler` (`cl-1443`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<JobId>,
     /// Monotonic attempt ID for fencing retries/preemption (`cl-1443` / `cl-1445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<AttemptId>,
@@ -2298,12 +2296,11 @@ mod tests {
 
         // Invoke carries Option B fields + resume_checkpoint cleanly with defaults for backward compatibility.
         let gang_invoke = Command::decode(
-            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","job_id":9,"attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368,"resume_checkpoint":"/tmp/ckpt.bin"}"#,
+            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368,"resume_checkpoint":"/tmp/ckpt.bin"}"#,
         )
         .expect("decode gang invoke");
         match gang_invoke {
             Command::Invoke(inv) => {
-                assert_eq!(inv.job_id, Some(JobId(9)));
                 assert_eq!(inv.attempt_id, Some(AttemptId(2)));
                 assert_eq!(inv.scope_id, Some(ScopeId(3)));
                 assert_eq!(inv.worker_incarnation, 5);

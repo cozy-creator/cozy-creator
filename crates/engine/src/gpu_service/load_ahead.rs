@@ -474,10 +474,7 @@ impl Pool {
         });
         self.scheduler.submit_job(
             spec,
-            JobMeta {
-                request_id: item.predicted.caller.clone(),
-                ..Default::default()
-            },
+            JobMeta::default(),
             JobAction::OnDispatch(Box::new(move |res| {
                 let _ = tx.send(res);
             })),

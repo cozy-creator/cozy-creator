@@ -272,8 +272,6 @@ pub(crate) struct Stoppable {
     pub stop: Cancel,
 }
 impl Stoppable {
-    pub(crate) fn id(&self) -> &str { &self.key.id }
-
     /// Bind cancellation only while a preparation borrows an exact executor. The caller
     /// disables its executor cancellation before returning it to the pool.
     pub(crate) fn during(&self, halt: impl Fn() -> io::Result<()> + Send + Sync + 'static) -> PreparationHalt {
@@ -1006,24 +1004,6 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| io::Error::other("active_scope called without sealed vault"))?
             .active_unlocked()
-    }
-
-    /// Resolves the unlocked sealed-vault scope owning execution `id`, if sealed vaults are active.
-    pub(crate) fn vault_scope_for_run(&self, id: &str) -> Option<String> {
-        let vault = self.backend.sealed_vault.as_ref()?;
-        for scope_id in vault.unlocked_scopes() {
-            let key = RunKey::new(Some(scope_id.clone()), id);
-            if self.run_table.contains(&key) {
-                return Some(scope_id);
-            }
-            let found = crate::sealed_vault::within_scope(scope_id.clone(), || {
-                self.read_journal(|j| j.get(id)).is_ok()
-            });
-            if found {
-                return Some(scope_id);
-            }
-        }
-        None
     }
 
     /// The machine's own working folder (`tmp/`, `executors/`). A run's files are below `run_root`.

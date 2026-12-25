@@ -36,6 +36,24 @@ pub(crate) trait FrameSink: Send + Sync {
     }
 }
 
+/// Marks each request sent through it as `request_id`'s, whose callbacks in the engine answer it.
+struct RequestSink {
+    sink: Arc<dyn FrameSink>,
+    request_id: String,
+}
+
+impl FrameSink for RequestSink {
+    fn send_frame(&self, value: &Value) -> io::Result<()> {
+        let mut value = value.clone();
+        value["request_id"] = json!(self.request_id);
+        self.sink.send_frame(&value)
+    }
+}
+
+pub(crate) fn sink_of_request(sink: &Arc<dyn FrameSink>, request_id: &str) -> Arc<dyn FrameSink> {
+    Arc::new(RequestSink { sink: Arc::clone(sink), request_id: request_id.to_owned() })
+}
+
 /// `Write + Send` adapter backed by an [`Arc<dyn FrameSink>`] for concurrent LLM invoke threads
 /// writing complete length-prefixed `executor_api::write_frame` packets atomically over one
 /// shared IPC socket.
@@ -364,19 +382,20 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-/// Shared mutable slot holding the currently active invoke's cancellation flag (`cr-358`).
-pub(crate) type ActiveCancelSlot = Arc<RwLock<Option<Arc<AtomicBool>>>>;
+/// The invokes a session serves, oldest first, each with the flag that ends its waits (`cr-358`). There are several only while
+/// calls of one loaded model run together; what that model reads on demand is then the oldest's.
+pub(crate) type ServedRequests = Arc<RwLock<Vec<(String, Option<Arc<AtomicBool>>)>>>;
 
 /// [`ObjectFetcher`] implementation that sends `Request::ModelNeed` over the parent IPC stream
 /// and coalesces concurrent misses for the same `(checkpoint_id, component)` across threads.
 ///
-/// Watches the active invoke's cancel flag (`cr-358`) so cancelling a run waiting on a large
+/// Watches the served invoke's cancel flag (`cr-358`) so cancelling a run waiting on a large
 /// on-demand fetch unblocks immediately instead of stalling the GPU lane behind `rx.recv()`.
 pub(crate) struct IpcObjectFetcher {
     sink: Arc<dyn FrameSink>,
     demux: Arc<AnswerDemux>,
     request_seq: Arc<AtomicU64>,
-    cancel_slot: ActiveCancelSlot,
+    served: ServedRequests,
     in_flight: Mutex<BTreeMap<FetchKey, Arc<InFlight>>>,
 }
 
@@ -386,30 +405,31 @@ impl IpcObjectFetcher {
         demux: Arc<AnswerDemux>,
         request_seq: Arc<AtomicU64>,
     ) -> Self {
-        Self::with_cancel_slot(sink, demux, request_seq, Arc::new(RwLock::new(None)))
+        Self::for_served(sink, demux, request_seq, ServedRequests::default())
     }
 
-    pub(crate) fn with_cancel_slot(
+    pub(crate) fn for_served(
         sink: Arc<dyn FrameSink>,
         demux: Arc<AnswerDemux>,
         request_seq: Arc<AtomicU64>,
-        cancel_slot: ActiveCancelSlot,
+        served: ServedRequests,
     ) -> Self {
         Self {
             sink,
             demux,
             request_seq,
-            cancel_slot,
+            served,
             in_flight: Mutex::new(BTreeMap::new()),
         }
     }
 
     #[inline]
     fn is_cancelled(&self) -> bool {
-        self.cancel_slot
+        self.served
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+            .first()
+            .and_then(|(_, cancel)| cancel.as_ref())
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
@@ -447,6 +467,9 @@ impl IpcObjectFetcher {
         });
         if !objects.is_empty() {
             req["objects"] = json!(objects);
+        }
+        if let Some((request_id, _)) = self.served.read().unwrap_or_else(|e| e.into_inner()).first() {
+            req["request_id"] = json!(request_id);
         }
         if let Err(err) = self.sink.send_frame(&req) {
             self.demux.cancel_waiter(seq);
@@ -600,7 +623,7 @@ impl ObjectFetcher for IpcObjectFetcher {
 #[derive(Default)]
 pub(crate) struct SwappableObjectFetcher {
     inner: RwLock<Option<Arc<dyn ObjectFetcher>>>,
-    cancel_slot: ActiveCancelSlot,
+    served: ServedRequests,
 }
 
 impl SwappableObjectFetcher {
@@ -608,10 +631,9 @@ impl SwappableObjectFetcher {
         Self::default()
     }
 
-    /// Return the shared cancel-flag slot so [`IpcObjectFetcher::with_cancel_slot`] automatically
-    /// observes whichever invoke is currently executing on this session (`cr-358`).
-    pub(crate) fn cancel_slot(&self) -> ActiveCancelSlot {
-        Arc::clone(&self.cancel_slot)
+    /// The invokes this session serves now, for [`IpcObjectFetcher::for_served`] (`cr-358`).
+    pub(crate) fn served(&self) -> ServedRequests {
+        Arc::clone(&self.served)
     }
 
     pub(crate) fn set(&self, fetcher: Option<Arc<dyn ObjectFetcher>>) {
@@ -632,28 +654,24 @@ impl SwappableObjectFetcher {
         }
     }
 
-    /// Bind an invoke's cancel flag for the duration of an `Invoke` / `PrepareRequest`,
-    /// automatically restoring the previous flag on drop (`cr-358`).
-    pub(crate) fn scoped_cancel(&self, cancel: Arc<AtomicBool>) -> ActiveCancelGuard {
-        let previous = {
-            let mut guard = self.cancel_slot.write().unwrap_or_else(|e| e.into_inner());
-            guard.replace(cancel)
-        };
-        ActiveCancelGuard {
-            slot: Arc::clone(&self.cancel_slot),
-            previous,
-        }
+    /// Until the guard drops, what checkpoints read on demand is `request_id`'s, and `cancel` ends the wait for it (`cr-358`).
+    pub(crate) fn serving(&self, request_id: &str, cancel: Option<Arc<AtomicBool>>) -> ServingGuard {
+        self.served.write().unwrap_or_else(|e| e.into_inner()).push((request_id.to_owned(), cancel));
+        ServingGuard { served: Arc::clone(&self.served), request_id: request_id.to_owned() }
     }
 }
 
-pub(crate) struct ActiveCancelGuard {
-    slot: ActiveCancelSlot,
-    previous: Option<Arc<AtomicBool>>,
+pub(crate) struct ServingGuard {
+    served: ServedRequests,
+    request_id: String,
 }
 
-impl Drop for ActiveCancelGuard {
+impl Drop for ServingGuard {
     fn drop(&mut self) {
-        *self.slot.write().unwrap_or_else(|e| e.into_inner()) = self.previous.take();
+        let mut served = self.served.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = served.iter().rposition(|(id, _)| *id == self.request_id) {
+            served.remove(at);
+        }
     }
 }
 
@@ -987,11 +1005,11 @@ mod tests {
         let shared_writer = SharedWriter::new(runtime_stream);
         let demux = Arc::new(AnswerDemux::new(None));
         let swappable = Arc::new(SwappableObjectFetcher::new());
-        let fetcher = Arc::new(IpcObjectFetcher::with_cancel_slot(
+        let fetcher = Arc::new(IpcObjectFetcher::for_served(
             shared_writer.frame_sink(),
             Arc::clone(&demux),
             Arc::new(AtomicU64::new(1)),
-            swappable.cancel_slot(),
+            swappable.served(),
         ));
         let _guard = swappable.scoped(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>);
 
@@ -1013,14 +1031,15 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let engine_thread = std::thread::spawn(move || {
             let raw = read_frame(&mut engine_stream).unwrap().unwrap();
-            let _val: Value = serde_json::from_slice(&raw).unwrap();
+            let request: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(request["request_id"], "job-1");
             let _ = got_req_tx.send(());
             let _ = release_rx.recv();
             drop(engine_stream);
         });
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let _cancel_guard = swappable.scoped_cancel(Arc::clone(&cancel_flag));
+        let _cancel_guard = swappable.serving("job-1", Some(Arc::clone(&cancel_flag)));
 
         let swappable_bg = Arc::clone(&swappable);
         let started = std::time::Instant::now();
