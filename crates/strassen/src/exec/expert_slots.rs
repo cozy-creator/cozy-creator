@@ -278,10 +278,11 @@ impl ExpertFit {
         // Never within the step that lacked memory: what is free goes up and down, and it might never end.
         let ran = self.steps > 0;
         let streamed = self.chosen && !self.resident;
+        if streamed && (!ran || (self.steps < self.wait && state + SPARE_BYTES > self.lacked_with)) {
+            return false;
+        }
         if streamed && self.steps >= self.wait {
             (self.uncounted, self.ram_for) = (self.uncounted / 2, None);
-        } else if streamed && (!ran || state + SPARE_BYTES > self.lacked_with) {
-            return false;
         }
         let come_back = ran && self.slots.is_some() && self.fits(limits, self.slots, 3 * SPARE_BYTES);
         let before = self.slots;
@@ -334,7 +335,9 @@ impl ExpertFit {
         if self.layers.is_empty() || !self.resident {
             return false;
         }
-        let ran = std::mem::take(&mut self.steps);
+        if std::mem::take(&mut self.steps) > self.wait {
+            self.wait = 0;
+        }
         if in_ram.is_some() {
             (self.ram_for, self.chosen) = (in_ram, false);
         } else if self.fits(limits, self.slots, 0) {
@@ -347,7 +350,7 @@ impl ExpertFit {
             (self.slots, self.resident) = (None, false);
         }
         if !self.resident {
-            self.wait = if ran > self.wait { 1 } else { (2 * self.wait).clamp(1, MOST_STREAMED) };
+            self.wait = (2 * self.wait).clamp(1, MOST_STREAMED);
             self.lacked_with = self.state;
         }
         true
@@ -757,6 +760,16 @@ pub(crate) mod tests {
         assert!(each_time.windows(2).all(|two| two[1] <= 2 * two[0] + 3), "{each_time:?}");
         fit.steps += 1_000;
         assert_eq!(streams(&mut fit), each_time[0], "it worked for long, so this is another lack");
+
+        // From 15 GiB it takes several attempts until layers are streamed.
+        let (mut fit, card) = (qwen4(), card_of(15 * GIB));
+        for _ in 0..3 {
+            fit.steps = 1_000;
+            fit.choose(card, state, ram_for(40));
+            fit.steps = 1_000;
+            let attempts = (0..100).take_while(|_| fit.choose_fewer(card, None, ram_for(40))).count();
+            assert!(attempts > 1 && fit.wait == 1, "{attempts} attempts, then {} steps", fit.wait);
+        }
     }
 
     /// More is free while layers are streamed than with slots on the card. Fails if a chat that needs an amount between the
