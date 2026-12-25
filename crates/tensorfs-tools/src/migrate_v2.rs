@@ -1589,6 +1589,42 @@ fn f32_slice_to_bf16_le_bytes(vals: &[f32]) -> Vec<u8> {
 // Built-in CPU Per-Tensor Numerical Parity Verifier
 // ============================================================================
 
+/// Returns `true` when `v1` and `v2` are both `Body::Encoded` with identical logical `dtype`,
+/// `shape`, `encoding` (scheme + params), and ordered part `(role, dtype, shape, length)` metadata.
+///
+/// When this holds for a canonical `cozytensors/2` tensor and `check_tensor_metadata(v2)` passes,
+/// every part's raw stored bytes can be compared byte-for-byte (`v1_part == v2_part`). Because
+/// `format::decode` is a pure deterministic function of `(dtype, shape, encoding, parts)`, raw
+/// part byte equality proves exact `0.0` bit-identical parity without running slow single-threaded
+/// software dequantization / Hadamard inverse rotations twice per tensor.
+fn can_verify_verbatim_encoded(v1: &Tensor, v2: &Tensor) -> bool {
+    if v1.dtype != v2.dtype || v1.shape != v2.shape {
+        return false;
+    }
+    let (
+        Body::Encoded {
+            encoding: v1_enc,
+            parts: v1_parts,
+        },
+        Body::Encoded {
+            encoding: v2_enc,
+            parts: v2_parts,
+        },
+    ) = (&v1.body, &v2.body)
+    else {
+        return false;
+    };
+    if v1_enc != v2_enc || v1_parts.len() != v2_parts.len() {
+        return false;
+    }
+    v1_parts.iter().zip(v2_parts.iter()).all(|(p1, p2)| {
+        p1.role == p2.role
+            && p1.dtype == p2.dtype
+            && p1.shape == p2.shape
+            && p1.length == p2.length
+    })
+}
+
 fn verify_parity(
     v1: &dyn V1Source,
     v2: &Checkpoint,
@@ -1615,6 +1651,7 @@ fn verify_parity(
         verified_ggml_tails: 0,
         max_fold_abs_diff: 0.0,
     };
+    let mut cached_v2_chunk: Option<(usize, Vec<u8>)> = None;
 
     for comp_plan in planned {
         let name = &comp_plan.name;
@@ -1674,7 +1711,8 @@ fn verify_parity(
                 )));
             }
             // Verify physical GGML 512-element zeroed row tail in the committed v2 chunk bytes.
-            if let Ok(ExecLayout::Ggml(_)) = ExecLayout::validate_canonical_v2(v2_tensor) {
+            let v2_layout = ExecLayout::validate_canonical_v2(v2_tensor);
+            if let Ok(ExecLayout::Ggml(_)) = v2_layout {
                 let placement = ExecLayout::ggml_placement(v2_tensor)?;
                 if placement.zeroed_tail_bytes > 0 {
                     let loc = v2_tensor.locations()[0].1;
@@ -1685,11 +1723,34 @@ fn verify_parity(
                     let mut c = loc.chunk as usize;
                     let mut off = loc.offset;
                     while pos < total {
-                        let chunk_bytes = dst_store.read(&v2_hdr.chunks[c])?;
-                        let avail = chunk_bytes.len().saturating_sub(off as usize);
+                        let chunk_ref = v2_hdr.chunks.get(c).ok_or_else(|| {
+                            bad(format!(
+                                "parity: {name}/{} GGML tail references out-of-range chunk {c}",
+                                tp.v2_key
+                            ))
+                        })?;
+                        if cached_v2_chunk.as_ref().is_none_or(|(idx, _)| *idx != c) {
+                            let bytes = dst_store.read(chunk_ref)?;
+                            cached_v2_chunk = Some((c, bytes));
+                        }
+                        let chunk_bytes = &cached_v2_chunk.as_ref().expect("chunk cache populated").1;
+                        let off_usize = usize::try_from(off).map_err(|_| {
+                            bad(format!(
+                                "parity: {name}/{} GGML tail offset {off} overflows usize",
+                                tp.v2_key
+                            ))
+                        })?;
+                        let avail = chunk_bytes.len().saturating_sub(off_usize);
+                        if avail == 0 {
+                            return Err(bad(format!(
+                                "parity: {name}/{} GGML tail offset {off} exceeds chunk {c} length {}",
+                                tp.v2_key,
+                                chunk_bytes.len()
+                            )));
+                        }
                         let take = (total - pos).min(avail);
                         backing[pos..pos + take]
-                            .copy_from_slice(&chunk_bytes[off as usize..off as usize + take]);
+                            .copy_from_slice(&chunk_bytes[off_usize..off_usize + take]);
                         pos += take;
                         c += 1;
                         off = 0;
@@ -1699,21 +1760,65 @@ fn verify_parity(
                 summary.verified_ggml_tails += 1;
             }
 
-            let v2_bytes = v2.read(name, &tp.v2_key)?;
             match &tp.origin {
                 TransformOrigin::ExactFromV1 { v1_key } => {
-                    let v1_bytes = v1.decode_tensor(name, v1_key)?;
-                    if v1_bytes != v2_bytes {
+                    let v1_t = v1
+                        .header()
+                        .tensor(name, v1_key)
+                        .ok_or_else(|| bad(format!("parity: missing v1 {name}/{v1_key}")))?;
+                    if v1_t.dtype != v2_tensor.dtype {
                         return Err(bad(format!(
-                            "parity failure on {name}/{} (from v1 {v1_key}): expected 0.0 exact diff, bytes differ (v1={} B, v2={} B)",
-                            tp.v2_key,
-                            v1_bytes.len(),
-                            v2_bytes.len()
+                            "parity failure on {name}/{} (from v1 {v1_key}): dtype mismatch (v1={}, v2={})",
+                            tp.v2_key, v1_t.dtype, v2_tensor.dtype
                         )));
+                    }
+                    if can_verify_verbatim_encoded(v1_t, v2_tensor) && v2_layout.is_ok() {
+                        format::decode::check_tensor_metadata(v2_tensor)?;
+                        let (
+                            Body::Encoded { parts: v1_parts, .. },
+                            Body::Encoded { parts: v2_parts, .. },
+                        ) = (&v1_t.body, &v2_tensor.body)
+                        else {
+                            unreachable!("can_verify_verbatim_encoded requires both Body::Encoded");
+                        };
+                        for (p1, p2) in v1_parts.iter().zip(v2_parts.iter()) {
+                            let v1_part = v1.read_location(&p1.at())?;
+                            let v2_len = usize::try_from(p2.length).map_err(|_| {
+                                bad(format!(
+                                    "parity: {name}/{} part {:?} length {} overflows usize",
+                                    tp.v2_key, p2.role, p2.length
+                                ))
+                            })?;
+                            let mut v2_part = vec![0u8; v2_len];
+                            if v2_len > 0 {
+                                v2.bytes_into(&p2.at(), &mut v2_part)?;
+                            }
+                            if v1_part != v2_part {
+                                return Err(bad(format!(
+                                    "parity failure on {name}/{} part {:?} (from v1 {v1_key}): expected 0.0 exact diff, raw part bytes differ (v1={} B, v2={} B)",
+                                    tp.v2_key,
+                                    p2.role,
+                                    v1_part.len(),
+                                    v2_part.len()
+                                )));
+                            }
+                        }
+                    } else {
+                        let v2_bytes = v2.read(name, &tp.v2_key)?;
+                        let v1_bytes = v1.decode_tensor(name, v1_key)?;
+                        if v1_bytes != v2_bytes {
+                            return Err(bad(format!(
+                                "parity failure on {name}/{} (from v1 {v1_key}): expected 0.0 exact diff, bytes differ (v1={} B, v2={} B)",
+                                tp.v2_key,
+                                v1_bytes.len(),
+                                v2_bytes.len()
+                            )));
+                        }
                     }
                     summary.exact_zero_diff_tensors += 1;
                 }
                 TransformOrigin::Bf16AlignedFromV1 { v1_key } => {
+                    let v2_bytes = v2.read(name, &tp.v2_key)?;
                     let v1_t = v1
                         .header()
                         .tensor(name, v1_key)
@@ -1729,6 +1834,7 @@ fn verify_parity(
                     summary.exact_zero_diff_tensors += 1;
                 }
                 TransformOrigin::ConcatF32FromV1 { v1_keys } => {
+                    let v2_bytes = v2.read(name, &tp.v2_key)?;
                     let mut expected_f32 = Vec::new();
                     for k in v1_keys {
                         let t_piece = v1
@@ -1748,6 +1854,7 @@ fn verify_parity(
                     summary.exact_zero_diff_tensors += 1;
                 }
                 TransformOrigin::WeightNormFold { v1_g_key, v1_v_key } => {
+                    let v2_bytes = v2.read(name, &tp.v2_key)?;
                     let g_t = v1
                         .header()
                         .tensor(name, v1_g_key)
@@ -1773,6 +1880,7 @@ fn verify_parity(
                     summary.folded_tensors += 1;
                 }
                 TransformOrigin::SsmALogFold { v1_key } => {
+                    let v2_bytes = v2.read(name, &tp.v2_key)?;
                     let a_t = v1
                         .header()
                         .tensor(name, v1_key)
@@ -1791,6 +1899,7 @@ fn verify_parity(
                     summary.folded_tensors += 1;
                 }
                 TransformOrigin::ReciprocalScaleTranscode { v1_key } => {
+                    let v2_bytes = v2.read(name, &tp.v2_key)?;
                     let v1_t = v1
                         .header()
                         .tensor(name, v1_key)
@@ -7085,5 +7194,300 @@ mod tests {
         assert!(!out_null.contains_key("ple"), "empty ple must not synthesize bogus ple");
         assert!(!out_null.contains_key("qsa"), "null qsa_kpool must not synthesize bogus qsa");
         assert_eq!(out_null.get("head_dim"), Some(&json!(256)));
+    }
+
+    #[test]
+    fn verify_parity_verbatim_encoded_fast_path_passes_and_catches_tamper() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let (_sh, src_store) = open_store(src_dir.path());
+        let (_dh, dst_store) = open_store(dst_dir.path());
+
+        let mut blob = Vec::new();
+        let mut tensors = Vec::new();
+
+        // 1. Canonical int8.convrot tensor with F32 scale (verbatim in v2 -> raw-part fast path).
+        let off_w = pad_4k(&mut blob);
+        let w_bytes: Vec<u8> = (0..(4 * 16)).map(|i| (i as i8).wrapping_mul(3) as u8).collect();
+        blob.extend_from_slice(&w_bytes);
+        let off_s = pad_4k(&mut blob);
+        let s_bytes = f32_slice_to_le_bytes(&[0.5, 1.25, 0.75, 2.0]);
+        blob.extend_from_slice(&s_bytes);
+        tensors.push(Tensor {
+            key: "model.layers.0.mlp.up_proj.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![4, 16],
+            body: Body::Encoded {
+                encoding: Encoding::int8_convrot(16),
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: Dtype::I8,
+                        shape: vec![4, 16],
+                        chunk: 0,
+                        offset: off_w,
+                        length: w_bytes.len() as u64,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![4],
+                        chunk: 0,
+                        offset: off_s,
+                        length: s_bytes.len() as u64,
+                    },
+                ],
+            },
+        });
+
+        // 2 & 3. Two canonical ggml.q8_0 tensors [2, 256] (share same chunk; exercise chunk cache + GGML tail).
+        for k in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+        ] {
+            let off_q = pad_4k(&mut blob);
+            let q_bytes = vec![0x11u8; 2 * 8 * 34];
+            blob.extend_from_slice(&q_bytes);
+            tensors.push(Tensor {
+                key: k.into(),
+                dtype: Dtype::BF16,
+                shape: vec![2, 256],
+                body: Body::Encoded {
+                    encoding: Encoding::ggml(GgmlQuant::Q8_0),
+                    parts: vec![Part {
+                        role: "blocks".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![2, 8, 34],
+                        chunk: 0,
+                        offset: off_q,
+                        length: q_bytes.len() as u64,
+                    }],
+                },
+            });
+        }
+
+        let mut cfg = Config::new();
+        cfg.insert("general.architecture".into(), json!("qwen35"));
+        cfg.insert("qwen35.block_count".into(), json!(1));
+        cfg.insert("qwen35.embedding_length".into(), json!(64));
+        cfg.insert("qwen35.attention.head_count".into(), json!(2));
+        cfg.insert("qwen35.attention.key_length".into(), json!(32));
+
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("transformers", "4.57.0", "Qwen3_5ForCausalLM"),
+            config: cfg,
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let v1_id = write_raw_v1_checkpoint(&src_store, vec![comp], vec![blob], Metadata::new());
+
+        let ro = ReadOnlyStore::open(src_dir.path()).unwrap();
+        let v1_ck = ro.checkpoint_unvalidated(&v1_id).unwrap();
+        let report = migrate_checkpoint(
+            &v1_ck,
+            &dst_store,
+            &MigrateOptions {
+                verify_parity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let v2_id = report.output_header.as_ref().unwrap();
+        let v2_ck = dst_store.checkpoint(v2_id).unwrap();
+        let parity = report.parity.unwrap();
+        assert_eq!(parity.verified_tensors, 3);
+        assert_eq!(parity.exact_zero_diff_tensors, 3);
+        assert_eq!(parity.verified_ggml_tails, 2);
+        assert_eq!(parity.max_fold_abs_diff, 0.0);
+
+        // Confirm every verbatim encoded tensor qualifies for the fast path.
+        let v1_up = v1_ck.header().tensor("model", "model.layers.0.mlp.up_proj.weight").unwrap();
+        let v2_up = v2_ck.tensor("model", "blk.0.ffn_up.weight").unwrap();
+        assert!(can_verify_verbatim_encoded(v1_up, v2_up));
+        let v1_q = v1_ck.header().tensor("model", "model.layers.0.self_attn.q_proj.weight").unwrap();
+        let v2_q = v2_ck.tensor("model", "blk.0.attn_q.weight").unwrap();
+        assert!(can_verify_verbatim_encoded(v1_q, v2_q));
+
+        // Build PlannedComponent matching v2 layout to directly test 1-byte tamper detection on both parts.
+        let planned = vec![PlannedComponent {
+            name: "model".into(),
+            arch: COZY_ARCH_QWEN3_5_LM.into(),
+            summary: report.components[0].clone(),
+            tensors: vec![
+                PlannedTensor {
+                    v2_key: "blk.0.ffn_up.weight".into(),
+                    group_id: v2_ck.header().tensor_group_id("model", "blk.0.ffn_up.weight").unwrap(),
+                    group_kind: GroupKind::StreamedBlock { index: 0 },
+                    origin: TransformOrigin::ExactFromV1 {
+                        v1_key: "model.layers.0.mlp.up_proj.weight".into(),
+                    },
+                },
+                PlannedTensor {
+                    v2_key: "blk.0.attn_q.weight".into(),
+                    group_id: v2_ck.header().tensor_group_id("model", "blk.0.attn_q.weight").unwrap(),
+                    group_kind: GroupKind::StreamedBlock { index: 0 },
+                    origin: TransformOrigin::ExactFromV1 {
+                        v1_key: "model.layers.0.self_attn.q_proj.weight".into(),
+                    },
+                },
+                PlannedTensor {
+                    v2_key: "blk.0.attn_k.weight".into(),
+                    group_id: v2_ck.header().tensor_group_id("model", "blk.0.attn_k.weight").unwrap(),
+                    group_kind: GroupKind::StreamedBlock { index: 0 },
+                    origin: TransformOrigin::ExactFromV1 {
+                        v1_key: "model.layers.0.self_attn.k_proj.weight".into(),
+                    },
+                },
+            ],
+        }];
+
+        let v1_src = StoreCheckpointSource { ck: v1_ck };
+
+        // Flip 1 byte in `weight` part and separately in `scale` part: fast path must catch both loudly!
+        for tamper_role in ["weight", "scale"] {
+            let part = v2_up.part(tamper_role).unwrap();
+            let mut hdr = v2_ck.header().clone();
+            let chunk_idx = part.chunk as usize;
+            let mut chunk_bytes = dst_store.read(&hdr.chunks[chunk_idx]).unwrap();
+            chunk_bytes[part.offset as usize] ^= 0x01;
+            hdr.chunks[chunk_idx] = dst_store.put_bytes(&chunk_bytes).unwrap();
+            let tampered_id = dst_store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            let tampered_ck = dst_store.checkpoint(&tampered_id).unwrap();
+
+            let err = verify_parity(&v1_src, &tampered_ck, &dst_store, &planned)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("raw part bytes differ") && err.contains(tamper_role),
+                "expected fast-path raw-part tamper error for role {tamper_role}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_parity_non_verbatim_scale_widened_falls_back_to_full_decode() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let (_sh, src_store) = open_store(src_dir.path());
+        let (_dh, dst_store) = open_store(dst_dir.path());
+
+        let mut blob = Vec::new();
+        let off_w = pad_4k(&mut blob);
+        let w_bytes: Vec<u8> = (0..(4 * 16)).map(|i| ((i as i8).wrapping_mul(5)) as u8).collect();
+        blob.extend_from_slice(&w_bytes);
+        let off_s = pad_4k(&mut blob);
+        let s_bf16: Vec<u8> = [0.5f32, 1.0, 2.0, 4.0]
+            .iter()
+            .flat_map(|&v| format::decode::bf16(v).to_le_bytes())
+            .collect();
+        blob.extend_from_slice(&s_bf16);
+
+        let tensor = Tensor {
+            key: "model.layers.0.mlp.up_proj.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![4, 16],
+            body: Body::Encoded {
+                encoding: Encoding::int8_convrot(16),
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: Dtype::I8,
+                        shape: vec![4, 16],
+                        chunk: 0,
+                        offset: off_w,
+                        length: w_bytes.len() as u64,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4],
+                        chunk: 0,
+                        offset: off_s,
+                        length: s_bf16.len() as u64,
+                    },
+                ],
+            },
+        };
+
+        let mut cfg = Config::new();
+        cfg.insert("general.architecture".into(), json!("qwen35"));
+        cfg.insert("qwen35.block_count".into(), json!(1));
+        cfg.insert("qwen35.embedding_length".into(), json!(64));
+        cfg.insert("qwen35.attention.head_count".into(), json!(2));
+        cfg.insert("qwen35.attention.key_length".into(), json!(32));
+
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("transformers", "4.57.0", "Qwen3_5ForCausalLM"),
+            config: cfg,
+            tensors: vec![tensor],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let v1_id = write_raw_v1_checkpoint(&src_store, vec![comp], vec![blob], Metadata::new());
+
+        let ro = ReadOnlyStore::open(src_dir.path()).unwrap();
+        let v1_ck = ro.checkpoint_unvalidated(&v1_id).unwrap();
+        let report = migrate_checkpoint(
+            &v1_ck,
+            &dst_store,
+            &MigrateOptions {
+                verify_parity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.components[0].widened_scales, 1);
+        let parity = report.parity.unwrap();
+        assert_eq!(parity.verified_tensors, 1);
+        assert_eq!(parity.exact_zero_diff_tensors, 1);
+        assert_eq!(parity.max_fold_abs_diff, 0.0);
+
+        let v2_ck = dst_store
+            .checkpoint(report.output_header.as_ref().unwrap())
+            .unwrap();
+        let v1_t = v1_ck
+            .header()
+            .tensor("model", "model.layers.0.mlp.up_proj.weight")
+            .unwrap();
+        let v2_t = v2_ck.tensor("model", "blk.0.ffn_up.weight").unwrap();
+        // Widened BF16 -> F32 scale MUST NOT take the verbatim fast path; must fall back to full decode!
+        assert!(!can_verify_verbatim_encoded(v1_t, v2_t));
+
+        // Flip 1 byte in the widened F32 scale and confirm full decode parity catches it loudly.
+        let scale_part = v2_t.part("scale").unwrap();
+        let mut hdr = v2_ck.header().clone();
+        let chunk_idx = scale_part.chunk as usize;
+        let mut chunk_bytes = dst_store.read(&hdr.chunks[chunk_idx]).unwrap();
+        chunk_bytes[scale_part.offset as usize + 3] ^= 0x04;
+        hdr.chunks[chunk_idx] = dst_store.put_bytes(&chunk_bytes).unwrap();
+        let tampered_id = dst_store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let tampered_ck = dst_store.checkpoint(&tampered_id).unwrap();
+
+        let planned = vec![PlannedComponent {
+            name: "model".into(),
+            arch: COZY_ARCH_QWEN3_5_LM.into(),
+            summary: report.components[0].clone(),
+            tensors: vec![PlannedTensor {
+                v2_key: "blk.0.ffn_up.weight".into(),
+                group_id: v2_ck.header().tensor_group_id("model", "blk.0.ffn_up.weight").unwrap(),
+                group_kind: GroupKind::StreamedBlock { index: 0 },
+                origin: TransformOrigin::ExactFromV1 {
+                    v1_key: "model.layers.0.mlp.up_proj.weight".into(),
+                },
+            }],
+        }];
+        let v1_src = StoreCheckpointSource { ck: v1_ck };
+        let err = verify_parity(&v1_src, &tampered_ck, &dst_store, &planned)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("bytes differ") && !err.contains("raw part bytes differ"),
+            "expected full-decode parity failure for widened scale tamper, got: {err}"
+        );
     }
 }
