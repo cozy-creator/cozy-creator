@@ -5820,18 +5820,18 @@ mod tests {
             crate::sealed_vault::within_scope(projects[at].into(), || engine.custody(id, &spool.0, serde_json::json!({}), vec!["image.png".into()])).unwrap().artifacts[0].sha256.clone()
         });
 
-        // The end of one, and a sweep while the other has a run of a number that this one doesn't have yet.
+        // The end of one, and a sweep: a run that the other project doesn't have, and a folder whose run is gone.
         let [(_, alpha), (_, beta)] = runs;
         drop(beta);
         let (_, second) = start("project:alpha", "second");
+        let left = crate::sealed_vault::within_scope("project:beta".into(), || engine.run_root()).unwrap().join("staging/2");
+        fs::create_dir_all(&left).unwrap();
+        assert_eq!((left.file_name(), left.parent() == second.0.parent()), (second.0.file_name(), false));
         let catalog = crate::catalog::Catalog::new(&dir.path().join("generations")).unwrap();
         let disk = || Ok(crate::reclaim::Disk { capacity: 100 << 30, available: 50 << 30, inodes: 0, available_inodes: 0 });
-        crate::sealed_vault::within_scope("project:beta".into(), || {
-            crate::reclaim::sweep(&crate::reclaim::Caches { engine: &engine, catalog: &catalog, bound: &HashSet::new(), kernels: None, memo: None, disk: &disk })
-        })
-        .unwrap();
+        crate::reclaim::sweep(&crate::reclaim::Caches { engine: &engine, catalog: &catalog, bound: &HashSet::new(), kernels: None, memo: None, disk: &disk }).unwrap();
         let own = projects.map(|scope| tensorfs::sha256::hex_digest(scope.as_bytes()));
-        assert_eq!((results, alpha.0.exists(), second.0.exists()), (own, true, true));
+        assert_eq!((results, alpha.0.exists(), second.0.exists(), left.exists()), (own, true, true, false));
     }
 
     #[test]

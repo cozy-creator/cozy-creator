@@ -1842,6 +1842,7 @@ impl SealedVaultManager {
             state.unlocked = None;
             state.authorized_actors.clear();
             self.unregister_scope_runs(scope_id);
+            let _ = fs::remove_dir_all(self.run_root(scope_id)); // none of its runs is going, and the next unlock makes it
             if let Some(hooks) = self.lock_hooks.get() {
                 (hooks.after_lock_purge)(scope_id);
             }
