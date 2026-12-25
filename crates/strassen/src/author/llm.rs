@@ -3775,19 +3775,22 @@ impl<'s> Rules<'s> {
     }
 
     /// Whether the finished answer `text` is whole. Calls aren't part of it, but one that was cut short is.
-    fn check(&self, text: &str) -> AuthorResult<()> {
+    /// `partway` says why an answer that is right as far as it goes ended there.
+    fn check(&self, text: &str, partway: impl FnOnce() -> AuthorError) -> AuthorResult<()> {
         let said = text.trim();
         let schema = match self {
             Self::Schema(schema) => schema,
             Self::Calls(_, Some(schema)) if !said.is_empty() && !said.starts_with(CALL) => schema,
             _ => return Ok(()),
         };
-        let detail = match schema.begin().with(said.as_bytes()) {
-            Some(read) if read.complete() => return Ok(()),
-            Some(_) => "generated output is not valid complete JSON: it ended partway; more `max_tokens` may finish it",
-            None => "the answer doesn't fit its schema",
-        };
-        Err(AuthorError::InvalidOp { op: "Grammar::JsonSchema".into(), detail: detail.into() })
+        match schema.begin().with(said.as_bytes()) {
+            Some(read) if read.complete() => Ok(()),
+            Some(_) => Err(partway()),
+            None => Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: "the answer doesn't fit its schema".into(),
+            }),
+        }
     }
 }
 
@@ -3942,6 +3945,23 @@ impl<'s> Held<'s> {
         self.at = Some(read);
         self.read = written.len();
         Ok(())
+    }
+}
+
+/// Why an answer of `said` tokens, its prompt included, ended before its schema let it.
+fn ended_partway(stop: &StopReason, no_memory: Option<AuthorError>, said: usize) -> AuthorError {
+    if let Some(err) = no_memory {
+        return err;
+    }
+    let why = match stop {
+        StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said },
+        StopReason::MaxTokens => "it ended partway; more `max_tokens` may finish it".to_owned(),
+        StopReason::StopString(words) => format!("it stopped at {words:?}"),
+        StopReason::Eos | StopReason::StopToken(_) | StopReason::Cancelled => "it ended partway".to_owned(),
+    };
+    AuthorError::InvalidOp {
+        op: "Grammar::JsonSchema".into(),
+        detail: format!("generated output is not valid complete JSON: {why}"),
     }
 }
 
@@ -7208,6 +7228,8 @@ struct ActiveDecodeState<'s> {
     thinking_limit: Option<usize>,
     /// Tokens said next whatever the model picks.
     forced: VecDeque<u32>,
+    /// The error that left no room for more of the answer.
+    no_memory: Option<AuthorError>,
     mode: DecodeModeState,
 }
 
@@ -7416,7 +7438,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
         // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
         if let Some(rules) = rules.filter(|_| stop_reason != StopReason::Cancelled) {
-            rules.check(&text)?;
+            rules.check(&text, || ended_partway(&stop_reason, st.no_memory, session.history.len()))?;
         }
         // The template writes a finished answer differently from how it was generated, so recurrent
         // state taken after one can never be resumed: the point before the answer is the one to keep.
@@ -7823,6 +7845,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         held: Held::new(self.rules),
                         thinking_limit,
                         forced: VecDeque::new(),
+                        no_memory: None,
                         mode,
                     };
                     if self.opts.max_tokens == 0 {
@@ -7928,6 +7951,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     if is_kv_capacity_err(&e)
                                         && !st.generated_tokens.is_empty() =>
                                 {
+                                    st.no_memory = Some(e);
                                     return Ok(Some(StopReason::Capacity {
                                         resource: "kv_cache".into(),
                                         retryable: true,
@@ -8555,6 +8579,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     return Ok(None);
                                 }
                                 if is_kv_capacity_err(&err) && !st.generated_tokens.is_empty() {
+                                    st.no_memory = Some(err);
                                     return Ok(Some(StopReason::Capacity {
                                         resource: "kv_cache".into(),
                                         retryable: true,
@@ -9471,6 +9496,74 @@ mod mtp_auto_tests {
         assert_eq!((auto.usage.drafted, auto.usage.accepted), (AUTO_DRAFT_K as u32, 0));
         let forced = run(DraftPolicy::Force(2), Some(stage)).unwrap();
         assert!(matches!(forced.stop, StopReason::Capacity { .. }), "{:?}", forced.stop);
+    }
+
+    #[test]
+    fn an_answer_cut_short_under_a_schema_says_what_ended_it() {
+        struct CancelAt(usize, crate::author::CancelToken);
+        impl crate::author::facade::LlmLogitFilter for CancelAt {
+            fn mask_logits(&mut self, _: &mut [f32]) -> AuthorResult<()> {
+                Ok(())
+            }
+            fn commit_token(&mut self, _: u32) -> AuthorResult<()> {
+                self.0 -= 1;
+                if self.0 == 0 {
+                    self.1.cancel();
+                }
+                Ok(())
+            }
+        }
+        // It says `[ 1 , 1 , 1` and so on: it never closes the list.
+        let mut names = vec!["<unk>", "<|endoftext|>", "[", "1", ",", "]"];
+        names.resize(VOCAB, "x");
+        let mut says = vec![0.0; VOCAB * HIDDEN];
+        for (id, strength) in [(2, 1.0), (3, 2.0), (4, 3.0)] {
+            says[id * HIDDEN..][..HIDDEN].fill(strength);
+        }
+        let store = make_weights(says.clone(), says);
+        // Three more tokens fill the room the first step makes, for 256.
+        let prompt = Tokens::from_ids(&[2; 253]);
+        let run = |fault: Option<&'static str>, limit: usize, cancel_at: usize, opts: GenerateOptions| {
+            let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+            let host = SessionRequestHost::new(&mut sess)
+                .with_resolver(store.as_ref())
+                .with_slot_config("m", &serde_json::json!({"max_position_embeddings": limit}))
+                .unwrap()
+                .with_tokenizer("m", Tokenizer::from_whitespace_vocab(&names));
+            let cancel = CancelAt(cancel_at, host.cancel_token());
+            let mut host = host.with_logit_filter(cancel);
+            if let Some(stage) = fault {
+                host = host.with_speculative_repair_fault(stage);
+            }
+            let opts = GenerateOptions {
+                grammar: Some(Grammar::json_schema(r#"{"type":"array","items":{"type":"integer"}}"#)),
+                ..opts
+            };
+            with_request(&mut host, |req| {
+                let mut s = req.session("m");
+                block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, &opts))
+            })
+        };
+        let most = |max_tokens| GenerateOptions { max_tokens, ..GenerateOptions::default() };
+        let never = usize::MAX;
+
+        let no_memory = run(Some("kv_growth_oom"), 4096, never, most(16)).unwrap_err();
+        assert!(
+            matches!(&no_memory, AuthorError::ResourceExhausted(why) if why.contains("kv_growth_oom")),
+            "{no_memory}"
+        );
+        let longest = run(None, 4096, never, most(16)).unwrap_err().to_string();
+        assert!(longest.contains("more `max_tokens` may finish it"), "{longest}");
+        let no_room = run(None, 260, never, most(16)).unwrap_err();
+        assert!(
+            matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260 }),
+            "{no_room}"
+        );
+        let stop = Bounded::new(vec![",".to_owned()]).unwrap();
+        let at_word = run(None, 4096, never, GenerateOptions { stop, ..most(16) }).unwrap_err().to_string();
+        assert!(at_word.contains("it stopped at \",\"") && !at_word.contains("max_tokens"), "{at_word}");
+        let canceled = run(None, 4096, 3, most(16)).unwrap();
+        assert_eq!((canceled.stop, canceled.tokens.len()), (StopReason::Cancelled, 3));
     }
 
     #[test]
