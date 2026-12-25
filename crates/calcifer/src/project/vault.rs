@@ -3674,13 +3674,11 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
     match ask.action.as_str() {
         "encrypt" => {
             if encrypted(root) { return Err(Error::new(Kind::Conflict, "project_encrypted", "the project is already encrypted")); }
-            let project = api.projects.open(api, root)?;
-            let id = project.id.clone();
             // Keep the folder registered until convert closes its connections. Its
             // ordinary final drop closes SQLite asynchronously, which can retain
             // Windows file handles across the source-directory rename.
-            let generation = plain_generation_for_encrypt(root, &id)?;
-            let (created, copies) = super::vault_sync::first_generation(root, &id, generation, new_passphrase(ask)?)?;
+            let (project, created, copies) = first_keys(api, root, new_passphrase(ask)?)?;
+            let id = project.id.clone();
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
             unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition).inspect_err(|_| undo(root))?;
             stale_copies = copies;
@@ -5363,6 +5361,14 @@ fn switch_storage(record: &Conversion) -> Result<(), Error> {
     if exists(&placed)? { return Err(error("vault_recovery", "a storage destination already exists; both copies were preserved")); }
     step()?;
     fs::rename(keybag, placed).map_err(io)
+}
+
+/// The plain project in `root`, open, and its first keys. The keybag holds the id and code it was opened with: a copy's are its own.
+fn first_keys(api: &Arc<Api>, root: &FsPath, passphrase: SecretString) -> Result<(Arc<super::Project>, project_vault::CreatedKeybag, Vec<String>), Error> {
+    let project = api.projects.open(api, root)?;
+    let generation = plain_generation_for_encrypt(root, &project.id)?;
+    let (created, copies) = super::vault_sync::first_generation(root, &project.id, &project.code, generation, passphrase)?;
+    Ok((project, created, copies))
 }
 
 fn plain_generation_for_encrypt(root: &FsPath, id: &str) -> Result<u64, Error> {
