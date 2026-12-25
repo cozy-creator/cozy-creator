@@ -5370,7 +5370,7 @@ impl Pool {
 
         // Build progress, request, and `cl-1435` liveness callbacks for permanent workers.
         let caller = calls.map(|c| Arc::new(c.caller(&record, held, document, &spool)));
-        let seen = Arc::new(Mutex::new(crate::calls::Seen::default()));
+        let seen = Arc::new(Mutex::new(crate::calls::Seen::beginning(engine, id)));
         let on_progress: crate::scheduler::shell::ProgressFn = {
             let engine = Arc::clone(engine);
             let pool = Arc::clone(self);
@@ -6087,7 +6087,7 @@ impl Pool {
             engine,
             pool: self,
             id,
-            seen: Default::default(),
+            seen: crate::calls::Seen::beginning(engine, id),
             generation: &held.record,
             spool: None,
             caller: None,
@@ -11403,6 +11403,30 @@ mod option_b_pool_tests {
             let recorded = || engine.calls(&run).unwrap().len() == 1;
             assert!((0..100).any(|_| recorded() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
         }
+    }
+
+    /// cr-592: the worker a paused run goes on with counts from 0, and nothing of it showed until it had counted as much as the first.
+    #[cfg(unix)]
+    #[test]
+    fn a_paused_runs_progress_goes_on_where_it_stopped() {
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let answers = machine.answers.clone();
+        let _answer = answers.lock().unwrap();
+        let run = machine.asks("run", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Running);
+        let pool = machine.service.pool().unwrap();
+        let shows = |worker: &mut crate::calls::Seen, stage: &str, advance: u64| {
+            crate::calls::observe(engine, &pool, &run, worker, &Frame { stage: stage.into(), advance, ..Default::default() }, None);
+            let shown = engine.get(&run).unwrap();
+            let progress: serde_json::Value = serde_json::from_str(shown.progress.as_deref().unwrap()).unwrap();
+            (progress["stage"].as_str().unwrap().to_owned(), shown.completed_units)
+        };
+        let mut first = crate::calls::Seen::beginning(engine, &run);
+        assert_eq!(shows(&mut first, "encoding", 3), ("encoding".to_owned(), 3));
+        let mut next = crate::calls::Seen::beginning(engine, &run);
+        assert_eq!(shows(&mut next, "denoising", 0), ("denoising".to_owned(), 3));
+        assert_eq!(shows(&mut next, "decoding", 1), ("decoding".to_owned(), 4));
     }
 
     /// cl-1518: the scheduler's own thread ends a run that it refuses, and waits there for no other run's outcome, whose maker may be waiting
