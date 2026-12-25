@@ -356,7 +356,7 @@ fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
 fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> {
     for (run, actor, kept) in runs.service.engine.interrupted_for(project)? {
         let spec = serde_json::from_slice::<Kept>(&kept)
-            .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {e}")));
+            .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {}", executor_api::misread(&e))));
         if spec.as_ref().is_ok_and(|kept| kept.access) {
             runs.service.engine.park(&run)?;
             tracing::info!(run = %runs.service.engine.caller_id(&run), number = %run, "kept across the restart, needs_access: its sender sends its access again");

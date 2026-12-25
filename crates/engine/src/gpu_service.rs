@@ -298,7 +298,7 @@ impl Plan {
     /// The plan a journaled preparation binds.
     pub(crate) fn of(preparation: &Preparation) -> io::Result<Self> {
         let mut plan: Plan =
-            serde_json::from_slice(&preparation.document).map_err(io::Error::other)?;
+            executor_api::read_json(&preparation.document).map_err(io::Error::other)?;
         if plan.id != preparation.id || plan.installation != preparation.installation {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

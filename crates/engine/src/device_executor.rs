@@ -1877,7 +1877,7 @@ pub(crate) fn read_result(spool: &Path, reply: &Frame) -> io::Result<Value> {
             "The saved result file does not match the digest reported by the model worker.",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    serde_json::from_slice(&bytes).map_err(|error| io::Error::other(executor_api::misread(&error)))
 }
 fn write_frame(
     stream: &mut LocalStream,
@@ -1918,7 +1918,7 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
     let frame = match (frame, request) {
         (Ok(_), Some(Err(why))) => Err(why),
         (Ok(frame), request) => Ok(Frame { request: request.and_then(Result::ok), ..frame }),
-        (Err(error), _) => Err(error.to_string()),
+        (Err(error), _) => Err(executor_api::misread_at(&error)),
     };
     frame.or_else(|error| match (event, seq) {
         (Some(Event::Request), Some(seq)) => Ok(Frame {

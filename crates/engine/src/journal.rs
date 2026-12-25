@@ -727,11 +727,12 @@ pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
         CannotOpen | SystemIoFailure => Some(FAILING),
         _ => None,
     });
+    let misread = any.downcast_ref::<serde_json::Error>().map(executor_api::misread);
     let open = (any.downcast_ref::<&'static str>().map(|text| (*text).to_owned()))
         .or_else(|| sqlite.map(|error| format!("SQLite error {}", error.extended_code)))
-        .or_else(|| any.downcast_ref::<serde_json::Error>().map(|error| format!("unreadable at line {} column {}", error.line(), error.column())))
+        .or_else(|| misread.clone())
         .or_else(|| any.downcast_ref::<io::Error>().and_then(openly));
-    io::Error::other(Unrecorded { said: error.to_string(), why, open })
+    io::Error::other(Unrecorded { said: misread.unwrap_or_else(|| error.to_string()), why, open })
 }
 /// What the journal or a project's records couldn't do.
 #[derive(Debug)]
