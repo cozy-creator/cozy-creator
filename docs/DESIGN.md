@@ -247,7 +247,7 @@ A model's `forward()` is recorded into an `OpGraph`, and everything after that w
 
 **Parked:** the crates `anima`, `fibo-2` (and its companion `_/rmbg-3`), `flux-2`, `hidream-o1`, `hunyuan-image-3`, `hy-nomas`, `ideogram-4-6`, `kandinsky-6`, `krea-2`, `ltx-2.5`, `moss-image` and `sdxl` are outside the workspace. They were written for the engine that has been removed, so they don't build until they are ported to `Net` and `#[entrypoint]`.
 
-`face-detailer` and `face-swap` build and run on the current engine, and `cozy-eval` uses them for face identity, but `_/face-identity` isn't registered. The catalog ([`crates/cozy-model-catalog`](../crates/cozy-model-catalog/), `ALL_SPECS`) still lists it, the parked packages and `_/qwen3.6`.
+`face-detailer` and `face-swap` build and run on the current engine, and `cozy-eval` uses them for face identity, but `_/face-identity` isn't registered. It, the parked packages and `_/qwen3.6` have left the catalog, but their names stay their own (`REMOVED` in [`builtins.rs`](../crates/api/src/builtins.rs)): Calcifer refuses to run them with `model_unmigrated` before it asks a Hub or rents anything, a `.wasm` package can't be installed under them, and a saved box's `instructions` still becomes its `prompt`, ready for the next model.
 
 **Weights run under their package's plugin (`cr-425`):** `Load` refuses with `weight_validation_failed`, before planning or any allocation, when the package's `family` names a registered plugin and its checkpoint resolves to another. Families compare through the registry, so `_/orbit` (`minimax-h3`) and `_/rmbg-3` (`fibo-2`) bind their host plugin's weights; P-H3 Image is checked after its H3 trunk is upgraded; packages without a registered family keep detection.
 
