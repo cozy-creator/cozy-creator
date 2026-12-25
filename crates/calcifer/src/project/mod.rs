@@ -5583,7 +5583,8 @@ impl Walk {
         if let Some(asking) = &asking {
             spec.inputs = predicted_inputs(self.folder(), &asking.lock, &spec).0;
         }
-        Ok(Some((v1::Predicted { key: key.to_owned(), spec, interface: None }, package.name.clone() + "/" + &renderer.function)))
+        let connected = crate::private_io::of_path(&self.folder().dir)?.is_some_and(|scope| !scope.storage.ordinary);
+        Ok(Some((v1::Predicted { key: key.to_owned(), spec, interface: None, connected }, package.name.clone() + "/" + &renderer.function)))
     }
 
     /// Job `key` as its machines `on` quote it: the function its tool names, with `made`'s choices, its package read with nothing done on

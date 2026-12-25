@@ -186,9 +186,11 @@ impl Runs {
         purged
     }
 
-    /// Locks the projects nobody uses here any more; whether one waits for what still goes on in it.
+    /// Locks the projects nobody uses here any more, and drops what was prepared for a computer that's gone; whether a project waits for
+    /// what still goes on in it.
     pub(crate) fn lock_unused(&self, lifecycle: &crate::machine::lifecycle::Lifecycle) -> bool {
         let Some(vault) = self.service.engine.sealed_vault() else { return false };
+        crate::ahead::unfollowed(self, |actor| vault.follows(actor));
         let (unused, mut waits) = vault.unused_scopes();
         for scope in unused {
             waits |= !self.lock_if_unused(&scope, lifecycle).unwrap_or_else(|error| {
@@ -213,8 +215,15 @@ impl Runs {
         }
         self.purge_vault_wasm_memo(scope);
         self.objects.drop_unfinished(scope);
-        if let Some(Err(error)) = self.service.pool().map(|pool| pool.close_project_namespace(scope)) {
-            tracing::warn!("a locked project's executors: {}", crate::private_io::kind(&error));
+        if let Some(pool) = self.service.pool() {
+            pool.forget_warm_sets(scope);
+            // Opened again since: that opening's set may have gone just now.
+            if !vault.is_scope_locked(scope) {
+                let _ = crate::sealed_vault::within_scope(scope.to_owned(), || self.restore_warm_sets());
+            }
+            if let Err(error) = pool.close_project_namespace(scope) {
+                tracing::warn!("a locked project's executors: {}", crate::private_io::kind(&error));
+            }
         }
         engine.notify_activity();
         Ok(true)

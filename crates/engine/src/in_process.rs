@@ -2984,7 +2984,7 @@ mod tests {
         let host = InProcessMachine::boot_local(options()).await.unwrap();
         let machine = host.machine();
         machine.put_objects(vec![(digest.clone(), LENGTH as u64, picture)]).await.unwrap();
-        machine.prepare(v1::Prepare { items: vec![v1::Predicted { key: key.clone(), spec: call("a field"), interface: None }] }).await.unwrap();
+        machine.prepare(v1::Prepare { items: vec![v1::Predicted { key: key.clone(), spec: call("a field"), ..Default::default() }] }).await.unwrap();
         says("can't connect", String::new()).await;
         let runs = [("same", predicted(call("a field"))), ("other", predicted(call("a forest"))), ("with-token", with_token)];
         let runs = runs.map(|(id, spec)| v1::RunRequest { id: format!("{MARK}-{id}"), spec }).to_vec();

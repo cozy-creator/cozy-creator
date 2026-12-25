@@ -180,11 +180,17 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// A prepare item's identity: the request it predicts, the same however many boxes or jobs ask it, its access and priority aside. A draft edited is
-/// another item (cl-1123), so its machine ends what only the old one wanted.
+/// another item (cl-1123), so its machine ends what only the old one wanted. It becomes part of the item's key, which machines keep and
+/// logs name: only this Calcifer can tell the request by it.
 fn identity(item: &v1::Predicted) -> String {
+    static STARTED: LazyLock<[u8; 32]> = LazyLock::new(|| {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).expect("the OS provides randomness");
+        bytes
+    });
     let spec = v1::RunSpec { hub: None, tensorfs: None, providers: None, priority: v1::RequestPriority::default(), ..item.spec.clone() };
     let shape = serde_json::to_value(&spec).unwrap_or_default();
-    let digest = Sha256::digest(shape.to_string().as_bytes());
+    let digest = Sha256::new_with_prefix(*STARTED).chain_update(shape.to_string().as_bytes()).finalize();
     digest.iter().take(12).map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -401,7 +407,7 @@ impl Lists {
         if planned.is_some() {
             return planned;
         }
-        let sent = identity(&v1::Predicted { key: String::new(), spec: v1::RunSpec { predicted: None, ..spec.clone() }, interface: None });
+        let sent = identity(&v1::Predicted { spec: v1::RunSpec { predicted: None, ..spec.clone() }, ..Default::default() });
         let held = lock(&self.pinned).iter().find(|((on, _), pinned)| on == machine && pinned.asset == asset && identity(&pinned.item) == sent).map(|((_, key), _)| key.clone());
         if let Some(key) = held {
             say(project, || format!("{asset}'s render names {key} on {machine}, the request it made ready"));
@@ -457,6 +463,23 @@ impl Lists {
             }
         }
         rows
+    }
+
+    /// `machine`'s Status isn't followed any more: it may have dropped what it keeps only while it is (`v1::Predicted::connected`), so
+    /// that goes again, guesses under new keys, once it's followed again (`seen`).
+    pub(crate) fn unfollowed(&self, machine: &str) {
+        let mut sent = lock(&self.sent);
+        let Some(lists) = sent.get(machine) else { return };
+        if !lists.upcoming.iter().chain(&lists.prepare).any(|item| item.connected) {
+            return;
+        }
+        let dropped: HashSet<String> = lists.prepare.iter().filter(|item| item.connected).map(|item| item.key.clone()).collect();
+        sent.remove(machine);
+        drop(sent);
+        lock(&self.keys).retain(|(on, _), key| on != machine || !dropped.contains(key));
+        for (folder, project) in self.guessing(machine) {
+            project.jobs.guesses_kept(&self.rows(&folder).into_iter().map(|(id, ..)| id).collect());
+        }
     }
 
     /// `machine` said its Status: what its lists concern it with goes now unless this boot of it was sent it (it came up since the
@@ -684,12 +707,7 @@ impl Lists {
                 }
             }
         }
-        let guessing: Vec<(String, Arc<Project>)> = {
-            let guessed = lock(&self.guessed);
-            let on = |guesses: &&Vec<Guess>| guesses.iter().any(|guess| guess.machine == machine);
-            guessed.iter().filter(|(_, guesses)| on(guesses)).filter_map(|(folder, guesses)| Some((folder.clone(), guesses.first()?.project.upgrade()?))).collect()
-        };
-        for (folder, project) in guessing {
+        for (folder, project) in self.guessing(machine) {
             let mut lost = false;
             for (id, _, function, names) in self.rows(&folder).into_iter().filter(|(_, on, ..)| on == machine) {
                 let mut row = row_of(&id, &function, names);
@@ -755,6 +773,13 @@ impl Lists {
             },
         };
         tried.said.clone()
+    }
+
+    /// The open projects guessed on `machine`, by their folders.
+    fn guessing(&self, machine: &str) -> Vec<(String, Arc<Project>)> {
+        let guessed = lock(&self.guessed);
+        let on = |guesses: &&Vec<Guess>| guesses.iter().any(|guess| guess.machine == machine);
+        guessed.iter().filter(|(_, guesses)| on(guesses)).filter_map(|(folder, guesses)| Some((folder.clone(), guesses.first()?.project.upgrade()?))).collect()
     }
 
     /// The prepare item `machine`'s list names `id` takes a new key at its next listing. Whether it had that one.
@@ -1005,7 +1030,7 @@ pub(crate) fn default_qwen4_prepare_item() -> Option<v1::Predicted> {
             }],
             ..Default::default()
         },
-        interface: None,
+        ..Default::default()
     })
 }
 
@@ -1356,7 +1381,7 @@ mod demand_tests {
                 entrypoint: entrypoint.into(),
                 ..Default::default()
             },
-            interface: None,
+            ..Default::default()
         }
     }
 
@@ -1599,6 +1624,28 @@ mod demand_tests {
 
         lists.unpause_prewarm("tonton");
         assert!(!lists.is_prewarm_paused("tonton"));
+    }
+
+    /// What a machine keeps only while it's followed goes to it again, a guess under a new key. Other lists stand as they were sent.
+    #[test]
+    fn a_machine_followed_again_is_sent_what_it_dropped() {
+        let lists = Lists::default();
+        let item = |entrypoint: &str, connected: bool| {
+            let item = v1::Predicted { connected, ..release_item("author/package", entrypoint) };
+            v1::Predicted { key: lists.key("pod-a", &item), ..item }
+        };
+        let sent = |prepare: Vec<v1::Predicted>| lock(&lists.sent).insert("pod-a".to_owned(), Sent { boot: "boot@1".to_owned(), upcoming: vec![], prepare });
+        let (dropped, stays) = (item("draw", true), item("paint", false));
+        sent(vec![stays.clone()]);
+        lists.unfollowed("pod-a");
+        assert!(lock(&lists.sent).contains_key("pod-a"));
+        sent(vec![dropped.clone(), stays.clone()]);
+        lists.unfollowed("pod-b");
+        assert!(lock(&lists.sent).contains_key("pod-a"));
+        lists.unfollowed("pod-a");
+        assert!(!lock(&lists.sent).contains_key("pod-a"));
+        assert_ne!(lists.key("pod-a", &dropped), dropped.key);
+        assert_eq!(lists.key("pod-a", &stays), stays.key);
     }
 
     #[test]

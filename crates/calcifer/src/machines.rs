@@ -2214,6 +2214,7 @@ impl Machines {
             if !closing {
                 let streamed = self.status_frames(&name, &mut pause).await;
                 self.stream_closed(&name);
+                self.lists.unfollowed(&name);
                 let error = match streamed {
                     Ok(()) if kind == MachineKind::Local => {
                         let me = self.clone();

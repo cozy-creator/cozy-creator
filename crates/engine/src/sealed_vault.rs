@@ -1402,7 +1402,20 @@ impl Drop for Connected {
         };
         if last {
             self.vault.leave_projects(&self.actor);
+            // What was made ready for it goes too (`ahead::unfollowed`).
+            self.vault.unused.notify_one();
         }
+    }
+}
+
+/// The keys that opened something over one connection: each is connected for as long as it lasts, so what a computer opened stays open
+/// until its first request, and is locked if that never comes.
+#[derive(Default)]
+pub(crate) struct Openers(Mutex<HashMap<String, Connected>>);
+
+impl Openers {
+    pub(crate) fn add(&self, vault: &Arc<SealedVaultManager>, actor: &str) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(actor.to_owned()).or_insert_with(|| vault.count(actor));
     }
 }
 
@@ -1434,7 +1447,7 @@ pub(crate) struct SealedVaultManager {
     flush_wake: Arc<FlushWake>,
     register_global: bool,
     lock_hooks: OnceLock<VaultLockHooks>,
-    /// The Status streams of each key.
+    /// The Status streams of each key, and the connections it opened something over.
     streams: Mutex<HashMap<String, usize>>,
     /// Told when a scope may have nobody left who uses it.
     pub(crate) unused: Arc<tokio::sync::Notify>,
@@ -1859,9 +1872,19 @@ impl SealedVaultManager {
 
     /// A Status stream of `actor` begins. The projects the key opened before count no more: its next request opens what it still has open.
     pub(crate) fn connect(self: &Arc<Self>, actor: &str) -> Connected {
-        *self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(actor.to_owned()).or_default() += 1;
+        let connected = self.count(actor);
         self.leave_projects(actor);
+        connected
+    }
+
+    fn count(self: &Arc<Self>, actor: &str) -> Connected {
+        *self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(actor.to_owned()).or_default() += 1;
         Connected { vault: Arc::clone(self), actor: actor.to_owned() }
+    }
+
+    /// Whether `actor` is connected: a Status stream of it runs, or a connection it opened something over.
+    pub(crate) fn follows(&self, actor: &str) -> bool {
+        self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(actor)
     }
 
     fn connected(&self, state: &ScopeEntryState) -> bool {

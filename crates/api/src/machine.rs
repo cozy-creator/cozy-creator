@@ -1462,6 +1462,10 @@ pub struct Predicted {
     /// fetches its needs while it installs the code, which its own reading waits on. Never the request: not in its identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface: Option<Json>,
+    /// The machine keeps it only while its caller lists it and follows the machine's Status: its caller sends its lists again once it
+    /// follows it again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub connected: bool,
 }
 
 // ---- Estimate -------------------------------------------------------------------------------
