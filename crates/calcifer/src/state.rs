@@ -389,10 +389,11 @@ impl Store {
         })
     }
 
-    /// The project `key` names here, now or before (cl-987).
+    /// The project `key` names here, now or before (cl-987): none of a locked one.
     pub(crate) fn key_owner(&self, key: &str) -> Result<Option<String>> {
-        self.read(|conn| Ok(conn.query_row("SELECT project_keys.id FROM project_keys JOIN projects ON projects.id = project_keys.id WHERE key = ?1",
-            [key], |row| row.get(0)).optional()?))
+        let owner: Option<(String, String)> = self.read(|conn| Ok(conn.query_row("SELECT projects.id, path FROM project_keys JOIN projects ON projects.id = project_keys.id WHERE key = ?1",
+            [key], |row| Ok((row.get(0)?, row.get(1)?))).optional()?))?;
+        Ok(owner.filter(|(_, path)| !crate::project::vault::locked_now(Path::new(path))).map(|(id, _)| id))
     }
 
     /// The keys project `id` had here, which name it still: oldest first.

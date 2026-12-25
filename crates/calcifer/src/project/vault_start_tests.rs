@@ -131,10 +131,11 @@ async fn a_folder_that_isnt_the_projects_own_answers_no_reference_after_a_start(
     let temp = tempfile::tempdir().unwrap();
     let base = platform::durable::canonical(temp.path()).unwrap();
     let api = locking_tests::make_api(&base);
-    let folders = ["film", "swapped", "with", "encrypted", "changing"].map(|name| base.join(name));
+    let folders = ["film", "swapped", "with", "encrypted", "changing", "replaced"].map(|name| base.join(name));
     let ids = made(&api, &folders).await;
     let references: Vec<_> = ids.iter().zip(&folders).map(|(id, folder)| kept(id, folder, folder, id.as_bytes())).collect();
-    // A copy with the same id, two folders that changed places, one encrypted since, and one whose storage change isn't finished.
+    // A copy with the same id, two folders that changed places, one encrypted since, one whose storage change isn't finished, and one with
+    // a copy in its place that has an id of its own, but its marker still.
     let copy = base.join("copy");
     fs::create_dir(&copy).unwrap();
     closed(&api);
@@ -143,10 +144,12 @@ async fn a_folder_that_isnt_the_projects_own_answers_no_reference_after_a_start(
     for (from, to) in [(&folders[1], &away), (&folders[2], &folders[1]), (&away, &folders[2])] { fs::rename(from, to).unwrap(); }
     Keybag::create(&ids[3], SecretString::from("encrypted since".to_owned())).unwrap().keybag.save(&folders[3].join(KEYBAG_FILE)).unwrap();
     fs::write(receipt_path(&folders[4]), b"{}").unwrap();
+    rusqlite::Connection::open(folders[5].join(super::super::db::DB)).unwrap().execute("UPDATE meta SET value = 'its-own' WHERE key = 'id'", []).unwrap();
 
     let _api = restarted(api, &base, &ids).await;
     let found = || references.iter().map(|reference| read(reference)).collect::<Vec<_>>();
-    assert_eq!(found(), [Some(ids[0].as_bytes().to_vec()), None, None, None, None]);
+    assert_eq!(found(), [Some(ids[0].as_bytes().to_vec()), None, None, None, None, None]);
+    assert_eq!(plain_project_id(&folders[5]).as_deref(), Some("its-own"));
     assert_eq!(payload_root(&references[0]).unwrap(), Some(folders[0].clone()), "the copy isn't it");
     fs::remove_file(receipt_path(&folders[4])).unwrap();
     assert_eq!(found()[4].as_deref(), Some(ids[4].as_bytes()), "found once its storage change is finished");

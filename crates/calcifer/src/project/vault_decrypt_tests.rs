@@ -743,6 +743,98 @@ async fn a_storage_change_left_unfinished_is_undone_beside_the_answers_after_a_s
     super::super::resume(&project.api);
     start_tests::until("undone", || project.cleaned_up()).await;
     assert!(project.original_is_whole(&project.root));
+
+    // Before the first answer too, when an order waits for its project.
+    let project = Replacing::new(false);
+    assert!(!super::super::owes_work(&project.root) && project.cleaned_up() && project.original_is_whole(&project.root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decryption_left_at_any_step_is_finished_and_its_project_taken_up_after_a_start() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let id = format!("left-{}", fresh());
+    let created = Keybag::create(&id, SecretString::from("left passphrase".to_owned())).unwrap();
+    for after in 0.. {
+        let home = tempfile::tempdir().unwrap();
+        let base = platform::durable::canonical(home.path()).unwrap();
+        let api = locking_tests::make_api(&base);
+        let mut record = staged(&base, "film", &created.keybag);
+        let code = api.calcifer.store().project_opened(&id, "film", &record.root, None, None).unwrap();
+        let conn = rusqlite::Connection::open(record.staged.join(db::DB)).unwrap();
+        conn.execute("UPDATE meta SET value = ?1 WHERE key = 'code'", [&code]).unwrap();
+        conn.execute("INSERT INTO walk (id, record) VALUES (1, '{}')", []).unwrap();
+        drop(conn);
+        save_snapshot(&record.staged).unwrap();
+        record.plain.as_mut().unwrap().ready = true;
+        record.verified = true;
+        save_conversion(&record).unwrap();
+        let cut = stopped(after, || recover_internal(&record));
+        KEY_ROOTS.lock().unwrap().remove(&id);
+
+        super::super::resume(&api);
+        // Its key is registered as it opens, which only its work has the pass do.
+        let row = || api.calcifer.store().known_projects().unwrap().remove(0);
+        start_tests::until(&format!("taken up, left at step {after}"), || !row().key.is_empty()).await;
+        assert_eq!((row().id, plain_project_id(&record.root)), (id.clone(), Some(id.clone())), "step {after}");
+        for name in [&id, &code] { assert_eq!(super::super::known(&api, name).unwrap().path, record.root, "step {after}"); }
+        start_tests::closed(&api);
+        if !cut { assert!(after >= 6, "{after} steps"); break; }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_change_left_at_any_step_is_ended_and_its_index_row_with_it_after_a_start() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for after in 0.. {
+        let project = Replacing::new(true);
+        let store = project.api.calcifer.store();
+        store.project_opened(&project.id, "film", &project.root, None, None).unwrap();
+        store.project_keyed(&project.id, &project.root, &["FILM".into()], &[], false, std::iter::empty()).unwrap();
+        let cut = stopped(after, || switch_storage(&project.record));
+        super::super::resume(&project.api);
+        start_tests::until(&format!("ended, left at step {after}"), || store.known_projects().unwrap()[0].id.starts_with(super::super::LOCKED)).await;
+        assert!(locked_now(&project.root) && store.known_projects().unwrap()[0].code.is_empty(), "step {after}");
+        assert_eq!(store.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM project_keys", [], |row| row.get::<_, i64>(0))?)).unwrap(), 0, "step {after}");
+        if !cut { assert!(after >= 3, "{after} steps"); break; }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_read_at_a_start_has_its_storage_change_ended_after_the_read() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    let store = project.api.calcifer.store();
+    store.project_opened(&project.id, "film", &project.root, None, None).unwrap();
+    let entry = store.known_projects().unwrap().remove(0);
+    let read = read_gate(&project.root).await.unwrap();
+    assert!(!scrub_index(&project.api, &entry, false), "it doesn't wait");
+    let api = project.api.clone();
+    let waiting = tokio::task::spawn_blocking(move || while !scrub_index(&api, &entry, true) {});
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished() && receipt_path(&project.root).exists());
+    drop(read);
+    waiting.await.unwrap();
+    assert!(project.cleaned_up() && project.original_is_whole(&project.root));
+}
+
+/// A stop in the middle of a write leaves a journal that only an open for writing can roll back.
+#[test]
+fn work_in_a_database_left_mid_write_is_owed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("film");
+    native_project(&root, "mid-write");
+    assert!(!super::super::owes_work(&root) && !super::super::owes_work(&temp.path().join("gone")));
+    let (at, journal) = (root.join(db::DB), root.join("project.db-journal"));
+    let conn = rusqlite::Connection::open(&at).unwrap();
+    conn.execute("INSERT INTO walk (id, record) VALUES (1, '{}')", []).unwrap();
+    conn.execute_batch("PRAGMA cache_size = 1; BEGIN IMMEDIATE; CREATE TABLE spill (x BLOB);
+        INSERT INTO spill WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) SELECT randomblob(4000) FROM n;").unwrap();
+    let left = [&at, &journal].map(|path| fs::read(path).unwrap());
+    conn.execute_batch("ROLLBACK").unwrap();
+    drop(conn);
+    for (path, bytes) in [&at, &journal].into_iter().zip(left) { fs::write(path, bytes).unwrap(); }
+    assert!(super::super::owes_work(&root));
+    assert!(journal.exists(), "it only looked");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

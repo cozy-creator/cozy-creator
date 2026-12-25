@@ -1460,6 +1460,12 @@ fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
     Some(ProjectTransition { root: root.to_owned(), until: Instant::now() + LOCK_DRAIN, closes: false, access: Some(guard), _thread: PhantomData })
 }
 
+/// Once the reads of `root` held now have ended. Only from a blocking thread that holds none.
+fn reads_ended(root: &FsPath) {
+    let lock = gates().entry(guarded(root)).or_default().lock.clone();
+    drop(off_the_workers(|| block_on(None, lock.write_owned())));
+}
+
 /// [`ProjectInspection`], waited for in order. Only from a blocking thread.
 fn inspection(root: &FsPath) -> Result<ProjectInspection, Error> {
     Ok(ProjectInspection { root: root.to_owned(), _read: read_gate_blocking(root)? })
@@ -2369,13 +2375,29 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
 }
 
 /// A project of the index that's encrypted and wasn't adopted at the start (its detached supervisor timed out while Calcifer was down, or
-/// the machine rebooted) keeps only its folder there, as a lock leaves it (cl-984). One with an operation going is that operation's.
-pub(super) fn scrub_index(api: &Api, project: &crate::state::KnownProject) {
-    if project.id.starts_with(super::LOCKED) || !locked_now(&project.path) { return; }
-    let Some(_operation) = operating_now(&project.path) else { return };
-    if held(&project.path).is_some() { return; }
-    if let Err(e) = api.calcifer.store().project_locked(&project.id, &project.path) { tracing::warn!("{}: {e}", project.path.display()); }
-    let _ = retire_orphaned_views(&project.path);
+/// the machine rebooted) keeps only its folder there, as a lock leaves it (cl-984). A storage change cut off is finished or undone first:
+/// only then is it known whether the project is encrypted. False when something else has the project: with `wait`, once that has ended.
+pub(super) fn scrub_index(api: &Api, project: &crate::state::KnownProject, wait: bool) -> bool {
+    let root = &*project.path;
+    let changing = || exists(&receipt_path(root)).unwrap_or(false);
+    let locked = || locked_now(root) && !project.id.starts_with(super::LOCKED);
+    if held(root).is_some() || !changing() && !locked() { return true; }
+    let Some(operation) = (if wait { Some(operating(root)) } else { operating_now(root) }) else { return false };
+    // A stop lets go of open views without locking them: those are the next Calcifer's.
+    if SHUTTING_DOWN.load(Ordering::Acquire) || held(root).is_some() { return true; }
+    if changing() {
+        let Some(_access) = try_transition(root) else {
+            drop(operation);
+            if wait { reads_ended(root); }
+            return false;
+        };
+        let _ = recover_under_guards(&real(root));
+    }
+    if locked() {
+        if let Err(e) = api.calcifer.store().project_locked(&project.id, root) { tracing::warn!("{}: {e}", root.display()); }
+        let _ = retire_orphaned_views(root);
+    }
+    true
 }
 
 /// Detaches this Calcifer process from every live vault supervisor during shutdown/restart without
