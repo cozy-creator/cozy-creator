@@ -142,7 +142,7 @@ impl Project {
         let writer = open(&path);
         let durable = Durable::for_path(path.clone(), true);
         sealed::flushed_by(&writer, &durable).unwrap();
-        let project = Self {
+        let mut project = Self {
             path,
             writer,
             durable,
@@ -164,10 +164,8 @@ impl Project {
         for n in 1..=5 {
             project.save(n).unwrap();
         }
-        Self {
-            saved: 5,
-            ..project
-        }
+        project.saved = 5;
+        project
     }
 
     fn log(&self) -> PathBuf {
