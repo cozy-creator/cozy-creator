@@ -3211,11 +3211,20 @@ fn verify_decode_fusions(
         if reads_raw_while_writing(cp.seq_len, cp.dtype)
             && cp.depends_on_sibling_op.is_none()
             && !cp.requires_direct_inputs.contains(&cp.raw_val)
-            && overwrites_unread(outs_silu[0].1, cp.raw_slice, false)
+            && [Some(outs_silu[0].1), cp.hist_out_slice]
+                .into_iter()
+                .flatten()
+                .any(|out| overwrites_unread(out, cp.raw_slice, false))
         {
             return Err(err(
                 &sub,
-                "its result lies over the rows it still reads".to_owned(),
+                "it writes over the rows it still reads".to_owned(),
+            ));
+        }
+        if cp.op_slice_next.is_some_and(|op_sl| op_sl > op_silu) {
+            return Err(err(
+                &sub,
+                "the next history has no place yet when it is written".to_owned(),
             ));
         }
         if !(cp.op_cat < cp.op_conv && cp.op_conv < op_silu) {
