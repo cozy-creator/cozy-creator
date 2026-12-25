@@ -950,8 +950,7 @@ fn qwen4_moe_headless_encode_text_and_mtp_draft_match_greedy_target() {
         .with_resolver(store.as_ref())
         .with_slot_config("qwen4", &cfg)
         .unwrap()
-        .with_tokenizer("qwen4", make_tokenizer())
-        .with_speculative_vram_headroom_bytes(Some(4 << 30));
+        .with_tokenizer("qwen4", make_tokenizer());
 
     // 1. Headless `encode_text` exposes `[1, T, d]` HC stream-mean block taps and final norm
     //    (packed with `LayerPack::Concat` -> `[1, 5, 32]`).
@@ -991,9 +990,8 @@ fn qwen4_moe_headless_encode_text_and_mtp_draft_match_greedy_target() {
     .expect("Qwen4 ShiftedOwnKv MTP speculative decode succeeds");
     assert_eq!(off_out.tokens, mtp_out.tokens);
     assert_eq!(auto_out.tokens, off_out.tokens);
-    for out in [&mtp_out, &auto_out] {
-        assert!(out.usage.drafted > 0, "a model with a draft head drafts");
-    }
+    assert!(mtp_out.usage.drafted > 0);
+    assert_eq!(auto_out.usage.drafted, 0, "nobody measured what a round costs a model of this size");
 
     // 3. The head drafts with its own final mix, not with the model's.
     let (store, _) = populate_qwen4_store(&cfg);
@@ -1004,8 +1002,7 @@ fn qwen4_moe_headless_encode_text_and_mtp_draft_match_greedy_target() {
         .with_resolver(store.as_ref())
         .with_slot_config("qwen4", &cfg)
         .unwrap()
-        .with_tokenizer("qwen4", make_tokenizer())
-        .with_speculative_vram_headroom_bytes(Some(4 << 30));
+        .with_tokenizer("qwen4", make_tokenizer());
     let broken = with_request(&mut host, |req| block_on(user_pkg::run_generate_ids(req, &prompt, &opts_mtp)));
     assert!(broken.is_err(), "{:?}", broken.map(|out| out.tokens));
 }

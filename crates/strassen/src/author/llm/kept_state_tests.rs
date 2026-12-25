@@ -250,6 +250,7 @@ macro_rules! model {
                     out(o, block(o, x, p, kv, $last, $own_rows)?, p, "draft_head")
                 },
                 mode: DraftMode::ShiftedOwnKv,
+                round_cost: |_| Some(1.86),
             }),
             chat_dialect: None,
         }
@@ -292,6 +293,7 @@ static BOTH_HEAVY: Lm = Lm {
             out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
         },
         mode: DraftMode::ShiftedOwnKv,
+        round_cost: |_| Some(1.86),
     }),
     chat_dialect: None,
 };
@@ -313,6 +315,7 @@ static STACKED: Lm = Lm {
             out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
         },
         mode: DraftMode::ShiftedOwnKv,
+        round_cost: |_| Some(1.86),
     }),
     chat_dialect: None,
 };
@@ -461,7 +464,6 @@ fn host_of<'s>(
         .unwrap()
         .with_tokenizer("m", Tokenizer::from_whitespace_vocab(names))
         .with_artifact_store(Arc::default())
-        .with_speculative_vram_headroom_bytes(Some(4 << 30))
 }
 
 /// Runs `check` with each model on every engine.
@@ -964,9 +966,9 @@ fn only_the_first_word_tries_a_plan_that_finds_no_room() {
     }
 }
 
-/// Once blocks took all the room, the draft head never got any, and a forced answer went on undrafted.
+/// Once blocks took all the room, the draft head never got any, and answers went on undrafted.
 #[test]
-fn a_forced_draft_head_keeps_its_room() {
+fn a_draft_head_keeps_its_room_where_that_pays() {
     let (store, ask) = stacked();
     for engine in engines() {
         let mut session = session_with(engine, &store);
@@ -979,8 +981,12 @@ fn a_forced_draft_head_keeps_its_room() {
             assert_eq!(ask(&mut session, Some(all_blocks), DraftPolicy::Auto), (said.clone(), false, 0));
             assert_eq!(session.stats().streamed_bytes_h2d_total, before, "every block stays");
         }
-        for limit in [all_blocks, all_blocks, all_blocks - 4 * LAYER_BYTES] {
-            assert_eq!(ask(&mut session, Some(limit), DraftPolicy::Force(2)), (said.clone(), true, 0));
+        assert_eq!(ask(&mut session, Some(all_blocks), DraftPolicy::Force(2)), (said.clone(), true, 0));
+
+        // Most blocks are copied in anyway.
+        for _ in 0..2 {
+            let few_blocks = all_blocks - 4 * LAYER_BYTES;
+            assert_eq!(ask(&mut session, Some(few_blocks), DraftPolicy::Auto), (said.clone(), true, 0));
         }
         assert_eq!(ask(&mut session, None, DraftPolicy::Auto), (said, true, 0));
     }
@@ -1208,6 +1214,8 @@ fn about_a_picture(host: &SessionRequestHost<'_>, shade: u8) -> Tokens {
 
 #[test]
 fn an_answer_about_a_picture_is_drafted() {
+    // Fewer rounds than `Auto` needs to stop, as this head guesses nothing right.
+    const WORDS: u32 = 5;
     everywhere(|host, model| {
         let about = [3, 5].map(|shade| about_a_picture(host, shade));
         let [one, other] = with_request(host, |req| {
@@ -1218,11 +1226,11 @@ fn an_answer_about_a_picture_is_drafted() {
                     req,
                     &mut plain,
                     Prompt(prompt.clone()),
-                    13,
+                    WORDS,
                     DraftPolicy::Off,
                 );
                 let mut s = req.session("m");
-                let got = say(model, req, &mut s, Prompt(prompt), 13, DraftPolicy::Auto).unwrap();
+                let got = say(model, req, &mut s, Prompt(prompt), WORDS, DraftPolicy::Auto).unwrap();
                 assert_eq!(got.tokens, want.unwrap().tokens);
                 assert!(got.usage.drafted > 0);
                 assert_as_if_read_once(model, req, &s, "about a picture");

@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::HostTensor;
 use crate::author::llm::{
-    CachedPrefixEntry, Drafted, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, LmRoomKey, ModelState,
-    RecordedLmGraph,
+    AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES, CachedPrefixEntry, Drafted, LlmPrefixCache, LlmPrefixQuery,
+    LmBucketKey, LmRoomKey, ModelState, RecordedLmGraph,
 };
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{
@@ -562,11 +562,34 @@ impl BoundedReusableCache {
 }
 
 /// The room for a language model's draft head beside the target's steps.
-#[derive(Default)]
 struct DraftHead {
-    /// The last two steps `bytes` was counted for, `None` if the head's can't be planned.
+    /// The last two steps `bytes` was counted for, `None` if the head's can't be planned; and the most it was with the
+    /// head's state.
     steps: Option<(GraphFingerprint, GraphFingerprint)>,
     bytes: Option<u64>,
+    most_bytes: u64,
+    /// How long the target's last step copied blocks without that room and with it, in times of computing with them all.
+    /// `None` if the head didn't fit. And the room there was for all.
+    copying: Option<[f64; 2]>,
+    room_bytes: u64,
+}
+
+/// How many times as long as computing with a block it takes to copy one: 10 ms against 0.15 for a 4-bit 27B on an
+/// RTX 5090 (cr-527).
+const COPY_TO_COMPUTE: f64 = 65.0;
+
+impl DraftHead {
+    /// What a round costs in undrafted steps that costs `on_card` while nothing is copied. `None` if it's more.
+    fn cost(&self, on_card: f64) -> Option<f64> {
+        let [without, with] = self.copying?;
+        Some((on_card + with) / (1.0 + without)).filter(|&cost| cost <= on_card)
+    }
+}
+
+impl Default for DraftHead {
+    fn default() -> Self {
+        Self { steps: None, bytes: None, most_bytes: 0, copying: Some([0.0; 2]), room_bytes: 0 }
+    }
 }
 
 /// Worker/host-owned execution session backing [`ComputeHost`] and [`crate::author::Request`].
@@ -612,9 +635,8 @@ pub struct AuthorSession {
     least_bytes: u64,
     /// The room in which [`Self::bring_back`] failed all the same, so that it isn't tried again before there's more.
     refused_state_room: Option<u64>,
-    /// What the last step refused by [`Self::keep_loaded_weights`] needed beside the weights on the device, and whether
-    /// room was to be kept for it.
-    lacked_room: Option<(u64, bool)>,
+    /// What the last step refused by [`Self::keep_loaded_weights`] needed beside the weights on the device.
+    lacked_room_bytes: Option<u64>,
     /// Whether the target's last step was to keep room for a draft head, and no other chat had that room.
     keeps_room: bool,
     /// Strict leaf lock: never acquire `AuthorSession`/`DeviceTensorStore` locks while held.
@@ -942,7 +964,7 @@ impl AuthorSession {
             last_step_bytes: 0,
             least_bytes: 0,
             refused_state_room: None,
-            lacked_room: None,
+            lacked_room_bytes: None,
             keeps_room: false,
             reusable_cache,
             reusable_cache_hits: 0,
@@ -1422,7 +1444,7 @@ impl AuthorSession {
 
     /// Makes the room that the choice of slots counts on.
     fn keep_experts(&mut self, limits: ExpertLimits) {
-        self.lacked_room = None;
+        self.lacked_room_bytes = None;
         let fit = &self.expert_fit;
         let started = std::time::Instant::now();
         #[cfg(feature = "cuda")]
@@ -1720,7 +1742,7 @@ impl AuthorSession {
         }
         if !same || rev != self.bound_store_revision {
             self.draft_head = DraftHead::default();
-            self.lacked_room = None;
+            self.lacked_room_bytes = None;
         }
         self.bound_store_revision = rev;
         self.bound_slot_revisions = new_slot_revs;
@@ -2103,7 +2125,7 @@ impl AuthorSession {
 
     /// Settles what gives way to a step that lacks room. While the state of all running chats fits beside the smallest
     /// plan, blocks do; if it doesn't, the other chats' state does first, once. Blocks also make way for the draft head's
-    /// room, but no other chat does.
+    /// room if that pays, but no other chat does.
     fn share_room(
         &mut self,
         runner: OomStepDownRunner,
@@ -2123,15 +2145,19 @@ impl AuthorSession {
         self.keeps_room = matches!(drafted, Drafted::Target { .. });
         // Experts have made way for all of it.
         if runner.first_plan_only {
-            (self.running_fit, self.least_bytes) = (true, 0);
+            (self.running_fit, self.least_bytes, self.draft_head.copying) = (true, 0, Some([0.0; 2]));
             return Ok(runner);
         }
-        let for_head = match drafted {
-            Drafted::Target { head, state } => {
-                self.draft_head_bytes(graph, ladder, head)?.map_or(0, |bytes| bytes.saturating_add(state))
+        let (planned, round_cost) = match drafted {
+            Drafted::Target { head, state, round_cost } => {
+                (self.draft_head_bytes(graph, ladder, head)?.map(|bytes| bytes.saturating_add(state)), round_cost)
             }
-            _ => 0,
+            _ => (Some(0), 1.0),
         };
+        let for_head = planned.unwrap_or(0);
+        self.draft_head.most_bytes = self.draft_head.most_bytes.max(for_head);
+        // Also for a step that isn't drafted, so that the next answer needn't try.
+        let head = if for_head > 0 { for_head } else { self.draft_head.most_bytes };
 
         let surviving = surviving_bytes(graph, output_bindings);
         let room = self.backend.room().unwrap_or(u64::MAX);
@@ -2141,9 +2167,19 @@ impl AuthorSession {
         let mut running = std::mem::take(&mut self.backend.running);
         let alone = self.backend.kept_bytes(&in_use);
         let fit = least.saturating_add(all) <= room;
-        let head_fits = |kept: u64| least.saturating_add(kept).saturating_add(for_head) <= room;
-        let keep_free = if head_fits(if fit { all } else { alone }) { for_head } else { 0 };
-        self.keeps_room &= keep_free == for_head || !head_fits(alone);
+        let kept = if fit { all } else { alone };
+        let head_fits = |kept: u64| least.saturating_add(kept).saturating_add(head) <= room;
+        // By the best plan for each, as the last one may have left the head its room already.
+        let taken = surviving + runner.start(ladder, room, 0).1;
+        let copying = |kept: u64| {
+            COPY_TO_COMPUTE * ladder.copied_share(ladder.start(room.saturating_sub(kept + taken), None))
+        };
+        let has_room = planned.is_some() && (head == 0 || head_fits(kept));
+        self.draft_head.copying = has_room.then(|| [copying(kept), copying(kept + head)]);
+        self.draft_head.room_bytes = room;
+        let pays = self.draft_head.cost(round_cost).is_some();
+        self.keeps_room &= pays || !head_fits(alone);
+        let keep_free = if pays { for_head } else { 0 };
         running.retain(|id| fit || in_use.contains(id));
         (self.running_fit, self.backend.running) = (fit, running);
         Ok(runner.keeping_free(keep_free))
@@ -2179,6 +2215,36 @@ impl AuthorSession {
         Ok(own + own / 4 + activations.saturating_sub(arena))
     }
 
+    /// [`DraftHead::cost`] beside the last step, or `on_card` if there is so much more or less room by now that it may be
+    /// another. `None` also if experts leave a draft head no room, and can't.
+    pub(crate) fn drafting_cost(&self, on_card: f64) -> Option<f64> {
+        let head = &self.draft_head;
+        let other_room = || self.backend.room().is_none_or(|room| room.abs_diff(head.room_bytes) >= head.most_bytes);
+        let cost = head.cost(on_card).or_else(|| (head.bytes.is_some() && other_room()).then_some(on_card));
+        cost.filter(|_| self.experts_leave_room_to_draft())
+    }
+
+    fn experts_leave_room_to_draft(&self) -> bool {
+        let experts = !self.expert_fit.layers.is_empty() && self.target().is_cuda;
+        let Some(free) = self.free_gpu_bytes().filter(|_| experts) else { return true };
+        // The system is asked how much RAM is free only if that matters, as this is called every round.
+        let enough = |bytes| bytes >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES;
+        enough(free) || enough(free + self.expert_bytes_that_can_leave())
+    }
+
+    /// How much more may go onto the GPU by what is free, the engine's limit and the request's own. On the CPU only the
+    /// request's limit counts, and `None` says that it has none.
+    pub(crate) fn free_gpu_bytes(&self) -> Option<u64> {
+        let (engine, budget) = (self.backend.engine(), &self.spec.hw_budget);
+        let pinned = self.backend.resident_pinned_bytes();
+        let Some((used, total)) = engine.mem_info().filter(|_| self.target().is_cuda) else {
+            return Some(budget.effective_cap_bytes()).filter(|&cap| cap > 0).map(|cap| cap.saturating_sub(pinned));
+        };
+        let caps = [Some(engine.vram_budget_bytes()), budget.vram_cap_bytes];
+        let cap = caps.into_iter().flatten().filter(|&cap| cap > 0).min().unwrap_or(u64::MAX);
+        Some(total.min(cap).saturating_sub(used).min(cap.saturating_sub(pinned)))
+    }
+
     /// Refuses a step by `plan` if weights that the target's last one read would have to leave the device for it, or for
     /// the target's next one once its own are there.
     fn keep_loaded_weights(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> AuthorResult<()> {
@@ -2188,16 +2254,15 @@ impl AuthorSession {
         if self.backend.weights_stay_beside(bytes, self.last_step, &needed) {
             return Ok(());
         }
-        self.lacked_room = Some((bytes, self.keeps_room));
+        self.lacked_room_bytes = self.keeps_room.then_some(bytes);
         let location = "a step that may push no weights off the device".to_owned();
         let asked = self.backend.resident_pinned_bytes().saturating_add(bytes);
         Err(ExecError::past_limit(location, asked, self.backend.memory_limit().unwrap_or(0)).into())
     }
 
-    /// Whether what [`Self::keep_loaded_weights`] last refused might fit by now, if experts leave for it or if room `is_kept`
-    /// that wasn't then.
-    pub(super) fn may_have_room_now(&self, is_kept: bool) -> bool {
-        self.lacked_room.filter(|(_, was_kept)| *was_kept || !is_kept).is_none_or(|(bytes, _)| {
+    /// Whether what [`Self::keep_loaded_weights`] last refused might fit by now, if experts leave for it.
+    pub(super) fn may_have_room_now(&self) -> bool {
+        self.lacked_room_bytes.is_none_or(|bytes| {
             let stay_beside = |bytes| self.backend.weights_stay_beside(bytes, self.last_step, &BTreeSet::new());
             stay_beside(bytes) || stay_beside(bytes.saturating_sub(self.expert_bytes_that_can_leave()))
         })
@@ -2319,16 +2384,20 @@ mod tests {
     /// A session whose model is eight blocks of [`BLOCK`] bytes, steps that read state as large as a block and run all
     /// eight or one, and what the first one's largest and smallest plan take without that.
     fn eight_blocks() -> (AuthorSession, [OpGraph; 2], [u64; 2]) {
-        const DIM: usize = 1024;
+        eight_blocks_of(1024)
+    }
+
+    /// Each block has `dim * dim * 4` bytes, as has the state.
+    fn eight_blocks_of(dim: usize) -> (AuthorSession, [OpGraph; 2], [u64; 2]) {
         let store = Arc::new(CheckpointWeightStore::new());
         for i in 0..8 {
-            store.insert_f32("model", format!("blocks.{i}.proj.weight"), [DIM, DIM], &vec![0.0; DIM * DIM]).unwrap();
+            store.insert_f32("model", format!("blocks.{i}.proj.weight"), [dim, dim], &vec![0.0; dim * dim]).unwrap();
         }
-        let state = [("x", TensorDesc::contiguous([DIM, DIM], crate::DType::F32))];
+        let state = [("x", TensorDesc::contiguous([dim, dim], crate::DType::F32))];
         let [graph, one] = [8, 1].map(|blocks| {
             Net::record(&state, &store, |net, xs| {
                 let row = net.slice(xs[0], 0, 0, 1)?;
-                (0..blocks).try_fold(row, |h, i| net.block(i, "blocks", |b| b.linear("proj", h, DIM)))
+                (0..blocks).try_fold(row, |h, i| net.block(i, "blocks", |b| b.linear("proj", h, dim)))
             })
             .unwrap()
         });
@@ -2456,6 +2525,45 @@ mod tests {
         assert_eq!([&chats[0], &chats[1], &more[0]].map(away), [false, true, false]);
     }
 
+    /// The plan of a drafted step has already left the head its room, so from the second round on it seemed to cost
+    /// nothing, and `auto` went on however few drafts were kept.
+    #[test]
+    fn a_round_costs_the_same_each_time_and_more_than_a_step() {
+        let (mut session, [graph, head], [all, _]) = eight_blocks();
+        let state = graph.value_desc(graph.inputs[0]).unwrap().clone();
+        let chat = session.import_tensor(state, &vec![0; BLOCK as usize]).unwrap();
+        let inputs = BTreeMap::from([(graph.inputs[0], ExecInput::Device(chat))]);
+        // The head takes the room of a block, or fits beside those that stay.
+        for (state, least_cost) in [(BLOCK, 1.3), (0, 1.03)] {
+            session.backend_mut().config_mut().oom_limit_bytes = Some(all + BLOCK / 2);
+            let costs = [(); 3].map(|()| {
+                let drafted = Drafted::Target { head: &head, state, round_cost: 1.86 };
+                session.plan_and_execute(&graph, &inputs, &BTreeMap::new(), false, drafted, None).unwrap();
+                session.drafting_cost(1.86).unwrap()
+            });
+            assert_eq!(costs, [costs[0]; 3]);
+            assert!((least_cost..least_cost + 0.1).contains(&costs[0]), "{costs:?}");
+        }
+    }
+
+    /// Where a model fits but for rounding, blocks were counted as copied that weren't, and a head for which some have to leave
+    /// seemed to pay.
+    #[test]
+    fn a_head_that_costs_the_first_blocks_does_not_pay() {
+        let (mut session, [graph, head], [all, _]) = eight_blocks_of(1000);
+        let state = graph.value_desc(graph.inputs[0]).unwrap().clone();
+        let bytes = state.byte_len().unwrap();
+        let chat = session.import_tensor(state, &vec![0; bytes as usize]).unwrap();
+        let inputs = BTreeMap::from([(graph.inputs[0], ExecInput::Device(chat))]);
+        session.backend_mut().config_mut().oom_limit_bytes = Some(all + bytes - 1);
+        for _ in 0..3 {
+            let drafted = Drafted::Target { head: &head, state: BLOCK, round_cost: 1.86 };
+            let ran = session.plan_and_execute(&graph, &inputs, &BTreeMap::new(), false, drafted, None).unwrap();
+            assert_eq!(ran.1.streamed_bytes_h2d_last_run, 0, "every block stays");
+            assert_eq!(session.drafting_cost(1.86), None);
+        }
+    }
+
     /// The other chat had to wait until this answer was finished, only for it to be faster.
     #[test]
     fn no_chat_makes_way_for_a_draft_head() {
@@ -2466,7 +2574,7 @@ mod tests {
         for (limit, there_is_room) in [(least + 2 * BLOCK, false), (least + 3 * BLOCK, true)] {
             session.backend_mut().config_mut().oom_limit_bytes = Some(limit);
             session.keep_running(chats.iter().map(DeviceTensorId::id));
-            let drafted = Drafted::Target { head: &head, state: BLOCK / 2 };
+            let drafted = Drafted::Target { head: &head, state: BLOCK / 2, round_cost: f64::INFINITY };
             session.plan_and_execute(&graph, &inputs, &BTreeMap::new(), false, drafted, None).unwrap();
             assert_eq!((session.running_fit(), session.stats().host_ram_tier_bytes), (true, 0));
             assert_eq!(session.keeps_room, there_is_room, "once the other chat is done, the head may have room");

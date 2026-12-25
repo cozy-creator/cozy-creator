@@ -1371,15 +1371,13 @@ pub trait RequestHost {
     fn is_handle_cuda_resident(&self, _handle_id: u64) -> bool {
         false
     }
-    /// Available device VRAM headroom in bytes for optional memory-increasing optimizations
-    /// (e.g. `DraftPolicy::Auto` speculative MTP drafting). Returns `None` when the host does
-    /// not expose a VRAM budget/headroom measurement (conservatively treated as ineligible).
-    fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
-        None
+    /// What a round of drafts costs in undrafted steps, with a draft head's room beside the last step's weights and state,
+    /// if it's `on_card` while nothing is copied. `None` if that can't pay.
+    fn drafting_cost(&self, on_card: f64) -> Option<f64> {
+        Some(on_card)
     }
-    /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now, if room `is_kept`
-    /// for it or not.
-    fn may_have_room_now(&self, _is_kept: bool) -> bool {
+    /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now.
+    fn may_have_room_now(&self) -> bool {
         true
     }
     /// Whether the state of all running chats stayed on the device beside the last step of a language model.
@@ -6153,8 +6151,6 @@ pub struct SessionRequestHost<'a> {
     #[cfg(any(test, feature = "test-hooks"))]
     draft_proposals_log: Vec<(usize, Vec<u32>, Option<Vec<f32>>)>,
     #[cfg(any(test, feature = "test-hooks"))]
-    speculative_vram_headroom_override: Option<u64>,
-    #[cfg(any(test, feature = "test-hooks"))]
     simulate_kv_host_spilled: bool,
     #[cfg(test)]
     card_bytes: Option<u64>,
@@ -6237,8 +6233,6 @@ impl<'a> SessionRequestHost<'a> {
             capture_draft_proposals: false,
             #[cfg(any(test, feature = "test-hooks"))]
             draft_proposals_log: Vec::new(),
-            #[cfg(any(test, feature = "test-hooks"))]
-            speculative_vram_headroom_override: None,
             #[cfg(any(test, feature = "test-hooks"))]
             simulate_kv_host_spilled: false,
             #[cfg(test)]
@@ -6703,15 +6697,6 @@ impl<'a> SessionRequestHost<'a> {
         Arc::clone(&self.speculative_repair_fault)
     }
 
-    /// Override reported device VRAM headroom (bytes) for speculative `DraftPolicy::Auto`
-    /// gating in deterministic CPU tests.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)]
-    pub fn with_speculative_vram_headroom_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.speculative_vram_headroom_override = bytes;
-        self
-    }
-
     /// Simulate host-spilled KV/recurrent handles on CPU hosts for deterministic
     /// `DraftPolicy::Auto` gating tests.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -7131,7 +7116,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let v_dev = self
             .lookup_device("kv_cache_write_layer(v)", v_handle)?
             .clone();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let cache = self
             .kv_caches
             .get_mut(&cache_id)
@@ -7162,7 +7147,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let v_dev = self
             .lookup_device("kv_cache_append_layer(v)", v_handle)?
             .clone();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let cache = self
             .kv_caches
             .get_mut(&cache_id)
@@ -7180,7 +7165,7 @@ impl RequestHost for SessionRequestHost<'_> {
     fn kv_cache_prefetch_layer(&mut self, cache_id: u64, layer: usize) -> AuthorResult<()> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let cache = self
             .kv_caches
             .get_mut(&cache_id)
@@ -7202,7 +7187,7 @@ impl RequestHost for SessionRequestHost<'_> {
     ) -> AuthorResult<(HandleRecord, HandleRecord)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let (k_dev, v_dev) = {
             let cache = self
                 .kv_caches
@@ -7510,37 +7495,8 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.tensor_store().is_cuda_device(dev_id)
     }
 
-    fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(ov) = self.speculative_vram_headroom_override {
-            return Some(ov);
-        }
-        let hw = self.session.request_spec().hw_budget;
-        let cap_from_hw = hw.vram_cap_bytes.filter(|&b| b > 0);
-        let pinned = self.session.backend().resident_pinned_bytes();
-        if self.session.target().is_cuda {
-            let eng = self.session.backend().engine();
-            let cap_from_eng = Some(eng.vram_budget_bytes()).filter(|&b| b > 0);
-            let cap = match (cap_from_eng, cap_from_hw) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some((used, total)) = eng.mem_info() {
-                let ceiling = cap.map_or(total, |c| total.min(c));
-                let mem_free = ceiling.saturating_sub(used);
-                let capped_free = cap.map_or(mem_free, |c| c.saturating_sub(pinned));
-                let free = mem_free.min(capped_free);
-                // The system is asked how much RAM is free only if that matters, as this is called every round.
-                let experts = match free < super::llm::AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES {
-                    true => self.session.expert_bytes_that_can_leave(),
-                    false => 0,
-                };
-                return Some(free + experts);
-            }
-            return Some(hw.effective_cap_bytes().saturating_sub(pinned));
-        }
-        let eff = hw.effective_cap_bytes();
-        (eff > 0).then(|| eff.saturating_sub(pinned))
+    fn drafting_cost(&self, on_card: f64) -> Option<f64> {
+        self.session.drafting_cost(on_card)
     }
 
     fn model_ceiling_bytes(&self) -> Option<u64> {
@@ -7607,8 +7563,8 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.insert_recorded_lm_graph(key, graph);
     }
 
-    fn may_have_room_now(&self, is_kept: bool) -> bool {
-        self.session.may_have_room_now(is_kept)
+    fn may_have_room_now(&self) -> bool {
+        self.session.may_have_room_now()
     }
 
     fn running_chats_fit(&self) -> bool {
