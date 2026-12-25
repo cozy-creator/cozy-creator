@@ -58,10 +58,16 @@ pub fn package() -> TypedEntrypointPackage {
         })
 }
 
-async fn ask(req: &mut Request<'_>, images: &[String], prompt: &str) -> Result<String> {
-    let input = AskInput::from_wire_value(json!({
+async fn ask(
+    req: &mut Request<'_>,
+    images: &[String],
+    prompt: &str,
+    schema: Option<serde_json::Value>,
+) -> Result<String> {
+    let mut input = AskInput::from_wire_value(json!({
         "images": images, "prompt": prompt, "temperature": 0.0, "thinking": false, "max_tokens": 384,
     })).map_err(invalid)?;
+    input.schema = schema;
     let reply = req.spawn(qwen_lm::qwen4_ops::ASK, input).await?;
     reply
         .texts
@@ -105,7 +111,14 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     let body = draw(req, &originals, TURNAROUND, input.seed, 4.0, false).await?;
     let (face, neutral) = expressions::sheet(req, &photos, input.seed).await?;
     req.stage("Describing the appearance");
-    let description = match ask(req, &[body.staged_ref(), neutral.staged_ref()], DESCRIBE).await {
+    let description = match ask(
+        req,
+        &[body.staged_ref(), neutral.staged_ref()],
+        DESCRIBE,
+        None,
+    )
+    .await
+    {
         Ok(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
         Err(err) => {
             req.check_cancelled()?;

@@ -231,6 +231,8 @@ pub(crate) struct Calls {
     runs: Weak<Runs>,
     /// Running attempts that may call, by scope-qualified run key.
     parents: Mutex<HashMap<RunKey, Arc<Parent>>>,
+    /// In-process `.wasm` parents currently blocked waiting on child runs (exempt from CPU slot limit).
+    in_process_waiting: Mutex<HashMap<RunKey, usize>>,
     machine: Arc<crate::origin::Machine>,
     /// Each live call's fetches, by scope-qualified run key: its cancel ends them at once.
     fetches: Mutex<HashMap<RunKey, Vec<Weak<crate::access::Fetch>>>>,
@@ -486,12 +488,16 @@ impl Calls {
             service: Arc::downgrade(service),
             runs: runs.map_or_else(Weak::new, Arc::downgrade),
             parents: Mutex::new(HashMap::new()),
+            in_process_waiting: Mutex::new(HashMap::new()),
             machine,
             fetches: Mutex::default(),
             gpu_grants: Mutex::new(GpuGrantLedger::default()),
             gpu_grants_cv: Condvar::new(),
             stopped: Arc::new(AtomicBool::new(false)),
         });
+        if let (Some(runs), Some(pool)) = (runs, service.pool()) {
+            pool.wasm_packages().attach_memo_store(&runs.wasm_memo);
+        }
         service.configure_calls(calls.clone());
         Ok(calls)
     }
@@ -527,8 +533,53 @@ impl Calls {
         }
     }
 
+    /// Access the attached `Runs` table (used by in-process `.wasm` execution to dispatch children).
+    pub(crate) fn runs(&self) -> Option<Arc<Runs>> {
+        self.runs.upgrade()
+    }
+
+    /// Mark an in-process `.wasm` parent run as waiting on a child run so its CPU slot is freed
+    /// while blocked, waking `Service::dispatch_ready` immediately.
+    pub(crate) fn begin_in_process_wait(&self, key: RunKey) {
+        *self
+            .in_process_waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert(0) += 1;
+        if let Some(service) = self.service.upgrade() {
+            service.engine.notify_activity();
+        }
+    }
+
+    /// Clear one in-process child-wait reference for `key`.
+    pub(crate) fn end_in_process_wait(&self, key: &RunKey) {
+        let mut map = self
+            .in_process_waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(key) {
+            if *count <= 1 {
+                map.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
     /// `key`'s attempt waits on a call it made.
     pub(crate) fn waiting(&self, engine: &Engine, key: &RunKey) -> bool {
+        if self
+            .in_process_waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            return true;
+        }
         let parent = self.parents.lock().unwrap().get(key).cloned();
         parent.is_some_and(|parent| {
             crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
@@ -2585,7 +2636,7 @@ mod wasm_invocable_tests {
             "format": "cozy.package/1",
             "package": "acme/demo-wasm",
             "release": "0.1.0",
-            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:package@0.3.0" },
             "functions": [{
                 "name": "run",
                 "accelerator": false,
@@ -2597,7 +2648,7 @@ mod wasm_invocable_tests {
             "format": "cozy.package/1",
             "package": "acme/child-wasm",
             "release": "0.2.0",
-            "module": { "sha256": "b".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "b".repeat(64), "length": 16, "world": "cozy:package@0.3.0" },
             "functions": [
                 {
                     "name": "apply",
@@ -2689,7 +2740,7 @@ mod wasm_invocable_tests {
             "format": "cozy.package/1",
             "package": "acme/multi",
             "release": "0.1.0",
-            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:package@0.3.0" },
             "functions": [
                 {
                     "name": "entry_a",
@@ -2975,7 +3026,7 @@ mod wasm_invocable_tests {
             own_hub: None,
             contexts: Default::default(),
             projection: Default::default(),
-            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
         let calls = Calls::configure(&service, machine, Some(&runs)).unwrap();
@@ -3292,6 +3343,37 @@ mod wasm_invocable_tests {
         )
         .expect("typed wasm child call to built-in package must pass schema_hash validation");
     }
+
+    #[test]
+    fn native_prompt_enhancer_exposes_declared_builtin_children_cl1496() {
+        let pe = api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin");
+        let pe_iface = pe.interface_value();
+        let native_gen = crate::catalog::Generation {
+            identity: "gen-pe-test".into(),
+            package: "_/prompt-enhancer".into(),
+            version: "0.1.0".into(),
+            application: "prompt_enhancer:app".into(),
+            native_executor: None,
+            dependencies: vec![],
+            interface: pe_iface.clone(),
+            source_digest: String::new(),
+            environment: String::new(),
+        };
+        let (_, callables) = invocables(&native_gen, "prompt_enhancer:app", &pe_iface, Some("enhance"), &[]);
+        let q4 = callables
+            .get(&("_/qwen4".into(), "ask".into()))
+            .and_then(Option::as_ref)
+            .expect("prompt-enhancer must expose declared _/qwen4.ask child");
+        assert_eq!(q4.application, "qwen4:app");
+        assert_eq!(q4.entrypoint, "ask");
+
+        let q35 = callables
+            .get(&("_/qwen3.5".into(), "ask".into()))
+            .and_then(Option::as_ref)
+            .expect("prompt-enhancer must expose declared _/qwen3.5.ask child");
+        assert_eq!(q35.application, "qwen3_5:app");
+        assert_eq!(q35.entrypoint, "ask");
+    }
 }
 
 #[cfg(test)]
@@ -3387,7 +3469,7 @@ mod cl1495_fast_package_calls_tests {
                 own_hub: None,
                 contexts: Default::default(),
                 projection: Default::default(),
-                workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+                wasm_memo: Default::default(),
                 need_fetches: Default::default(),
             });
             let calls = Calls::configure(&service, machine, Some(&runs)).unwrap();

@@ -461,6 +461,7 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
+ "cozy-wasm-host",
  "engine",
  "futures-util",
  "getrandom 0.4.3",
@@ -495,6 +496,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wat",
  "zip",
 ]
 
@@ -917,6 +919,7 @@ dependencies = [
  "flux-3-klein",
  "minimax-h3",
  "platform",
+ "prompt-enhancer",
  "qwen-image-2",
  "qwen-lm",
  "relayvsr",
@@ -933,7 +936,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "upscale-dat2",
  "varena",
  "wat",
 ]
@@ -3000,6 +3002,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "prompt-enhancer"
+version = "0.30.0-dev"
+dependencies = [
+ "api",
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+]
+
+[[package]]
 name = "pulley-interpreter"
 version = "51.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4127,6 +4146,7 @@ dependencies = [
  "cozy-inputs-derive",
  "cozy-plugin-spec",
  "cozytensors",
+ "hashbrown 0.17.1",
  "libloading 0.9.0",
  "platform",
  "serde",
@@ -4196,6 +4216,7 @@ dependencies = [
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
+ "tracing",
  "varena",
 ]
 
@@ -4754,21 +4775,6 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
-
-[[package]]
-name = "upscale-dat2"
-version = "0.30.0-dev"
-dependencies = [
- "cozy-model-catalog",
- "cozy-plugin-spec",
- "serde",
- "serde_json",
- "strassen",
- "strassen-media",
- "strassen-model",
- "tempfile",
- "tensorfs",
-]
 
 [[package]]
 name = "url"

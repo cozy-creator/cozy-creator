@@ -55,7 +55,7 @@ fn main() -> std::process::ExitCode {
         }
         // The machine's own process opening its GPUs (cl-977); not for people.
         [noun, role, rest @ ..] if *noun == "machine" && *role == "probe-gpus" => engine::serve::probe_gpus(rest.iter().copied().cloned()),
-        _ => cli::main(),
+        _ => cli::main(calcifer::notices()),
     }
 }
 

@@ -57,11 +57,7 @@ pub use delta_net::{
     delta_net_forward_f32, delta_net_step_f32, gdn_decay_gate_f32, l2_norm_per_head_f32,
     sigmoid_f32, silu_f32, stable_softplus_f32,
 };
-pub use dma_stage::{
-    DEFAULT_PINNED_DMA_SLOT_BYTES, DmaUploadKind, DmaUploadOutcome, DmaUploadTelemetry,
-    HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PINNED_DMA_RING_SLOTS, PinnedDmaConfig,
-    PinnedDmaRing,
-};
+pub use dma_stage::{DEFAULT_PINNED_DMA_SLOT_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PinnedDmaConfig};
 pub use executor::{
     CompiledPlanCache, CompiledPlanCacheStats, CompiledPlanKey, CpuFaultInjector, CpuRefBackend,
     DEFAULT_COMPILED_PLAN_CACHE_CAP, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,

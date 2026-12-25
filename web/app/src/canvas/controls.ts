@@ -7,6 +7,7 @@ import { type Row, rowsIn } from "./text"
 
 /** Words with a name, which whatever mentions them reads: in the tool list, and no function of any package. */
 export const TEXT_TOOL: Tool = { id: "text", package: "cozy", package_title: "Cozy", function: "", release: "", name: "text", label: "Text", makes: "text", fields: [] }
+export const CHARACTER_TOOL: Tool = { ...TEXT_TOOL, id: "character", name: "Character", label: "Character", makes: "image" }
 /** The Video Timeline, Calcifer's own tool: its list says what it asks for (`tool::edit`). */
 export const EDIT = "cozy/edit"
 

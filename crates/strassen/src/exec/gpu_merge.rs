@@ -4,11 +4,13 @@
 //! weight stays on the card or lands in a streaming slot. A failed merge leaves the weight half
 //! changed: the caller must drop the buffer or refill it.
 
+use std::sync::Arc;
+
 use crate::adapter::LoraDelta;
 use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, LoraBakeDeltaArgs, StreamHandle};
 use crate::engine::CudaEngineInner;
 use crate::exec::adapter_cache::{WeightAdapters, fwht256_regular_in_place, reject_refit_dora};
-use crate::exec::dma_stage::PinnedDmaRing;
+use crate::exec::dma_stage::{PinnedDmaRing, UploadSource};
 use crate::exec::executor::ExecError;
 use crate::exec::graph::WeightEncoding;
 
@@ -16,7 +18,7 @@ const PART_ALIGN: usize = 256;
 
 /// GPU memory a merge needs besides the weight itself.
 pub(crate) struct MergeWork {
-    mem: DeviceBuf,
+    mem: Arc<DeviceBuf>,
     /// cuBLASLt picks its algorithm by workspace size, so this one is as large as the engine's.
     gemm: Option<DeviceBuf>,
 }
@@ -32,7 +34,7 @@ impl MergeWork {
                 .map_err(|e| map_merge_err("adapter merge memory", len, e))
         };
         Ok(Self {
-            mem: alloc(bytes.max(PART_ALIGN))?,
+            mem: Arc::new(alloc(bytes.max(PART_ALIGN))?),
             gemm: dense
                 .then(|| alloc(cuda.cublas_workspace().bytes()))
                 .transpose()?,
@@ -179,16 +181,19 @@ impl GpuMerge<'_> {
         Ok(base + part)
     }
 
-    fn send(&mut self, at: usize, bytes: &[u8]) -> Result<CuDevicePtr, ExecError> {
-        self.ring.upload_bytes(&self.work.mem, at, bytes, None)?;
+    fn send(&mut self, at: usize, bytes: Vec<u8>) -> Result<CuDevicePtr, ExecError> {
+        let len = bytes.len();
+        let bytes = UploadSource::bytes(bytes);
+        self.ring.queue(&self.work.mem, at, &bytes, len)?;
+        self.ring.start_queued()?;
         self.work_ptr(at)
     }
 
     /// Uploads `up` and `down` of `rank`.
     fn factors(
         &mut self,
-        up: &[u8],
-        down: &[u8],
+        up: Vec<u8>,
+        down: Vec<u8>,
         rank: usize,
     ) -> Result<LoraBakeDeltaArgs, ExecError> {
         let rank = i32::try_from(rank).map_err(|_| ExecError::Backend {
@@ -218,7 +223,7 @@ impl GpuMerge<'_> {
         if rank == 0 {
             return Ok(());
         }
-        let args = self.factors(&up, &down, rank)?;
+        let args = self.factors(up, down, rank)?;
         self.launch(&args)
     }
 
@@ -232,7 +237,7 @@ impl GpuMerge<'_> {
             if rank == 0 {
                 return Ok(());
             }
-            let args = self.factors(&up, &down, rank)?;
+            let args = self.factors(up, down, rank)?;
             return self.launch(&args);
         };
         let mut packed = vec![0u8; self.adapters.bytes()];
@@ -248,8 +253,8 @@ impl GpuMerge<'_> {
             cols,
             self.adapters.name(),
         )?;
-        let mut args = self.factors(&up, &down, rank)?;
-        args.row_gain = Some(self.send(self.at.rows, &gains)?);
+        let mut args = self.factors(up, down, rank)?;
+        args.row_gain = Some(self.send(self.at.rows, gains)?);
         self.launch(&args)
     }
 
@@ -317,7 +322,7 @@ impl GpuMerge<'_> {
             None => weight,
         };
         if let Some((up, down, rank)) = stacked {
-            let delta = self.low_rank(&up, &down, rank)?;
+            let delta = self.low_rank(up, down, rank)?;
             self.add(base, delta)?;
         } else {
             for d in deltas {
@@ -332,7 +337,7 @@ impl GpuMerge<'_> {
                             self.adapters.name(),
                         )?;
                         if rank > 0 {
-                            let delta = self.low_rank(&up, &down, rank)?;
+                            let delta = self.low_rank(up, down, rank)?;
                             self.add(base, delta)?;
                         }
                     }
@@ -349,7 +354,12 @@ impl GpuMerge<'_> {
     }
 
     /// `up @ down` in FP32.
-    fn low_rank(&mut self, up: &[u8], down: &[u8], rank: usize) -> Result<CuDevicePtr, ExecError> {
+    fn low_rank(
+        &mut self,
+        up: Vec<u8>,
+        down: Vec<u8>,
+        rank: usize,
+    ) -> Result<CuDevicePtr, ExecError> {
         let (rows, cols) = self.adapters.shape();
         let (up, down) = (self.send(0, up)?, self.send(self.at.down, down)?);
         let delta = self.work_ptr(self.at.delta_f32)?;
@@ -375,7 +385,7 @@ impl GpuMerge<'_> {
     fn scale_rows(&mut self, x: CuDevicePtr, by: impl Fn(usize) -> f32) -> Result<(), ExecError> {
         let (rows, cols) = self.adapters.shape();
         let gains: Vec<u8> = (0..rows).flat_map(|o| by(o).to_le_bytes()).collect();
-        let gains = self.send(self.at.rows, &gains)?;
+        let gains = self.send(self.at.rows, gains)?;
         self.conv_ops()?
             .mul_spatial_gate_nchw(crate::DType::F32, x, gains, x, rows, cols, 1, self.stream)
             .map_err(|e| self.err(e))
@@ -407,7 +417,7 @@ impl GpuMerge<'_> {
         let (up, down, rank) =
             pack_single_delta_factors(d, d.lora_scale, rows, cols, self.adapters.name())?;
         let v = if rank > 0 {
-            self.low_rank(&up, &down, rank)?
+            self.low_rank(up, down, rank)?
         } else {
             let v = self.work_ptr(self.at.delta_f32)?;
             self.cuda

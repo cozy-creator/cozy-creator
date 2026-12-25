@@ -2276,59 +2276,6 @@ impl DeviceBuf {
         Ok(())
     }
 
-    /// Async H2D DMA (`cuMemcpyHtoDAsync_v2`) of `src[..len]` into `self[byte_offset..]` on
-    /// `stream`, fenced by `done_event` inside a safe [`PinnedH2DTransfer`] guard (`cr-429`).
-    pub fn upload_pinned_async(&self, byte_offset: usize, src: PinnedHostBuf, len: usize, stream: StreamHandle, done_event: SyncEvent) -> Result<PinnedH2DTransfer> {
-        if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes) || len > src.len() || stream.raw().is_null() {
-            return Err(Error::Kernel("DeviceBuf::upload_pinned_async invalid bounds or stream".into()));
-        }
-        if len == 0 {
-            return Ok(PinnedH2DTransfer { driver: Arc::clone(&self.driver), stream, buf: Some(src), event: Some(done_event), synced: true });
-        }
-        if stream.as_u64() != self.stream { self.record_stream(stream)?; }
-        let _ctx = self.driver.push_context(done_event.context)?;
-        // SAFETY: Bounds/stream validated; `PinnedH2DTransfer` keeps `src` pinned until `done_event` completes.
-        unsafe { self.driver.memcpy_htod_async(self.ptr + byte_offset as u64, src.as_ptr().cast(), len, stream.raw())?; }
-        if let Err(err) = done_event.record(stream) { let _ = self.driver.synchronize_stream(stream); return Err(err); }
-        Ok(PinnedH2DTransfer { driver: Arc::clone(&self.driver), stream, buf: Some(src), event: Some(done_event), synced: false })
-    }
-
-    /// Zero-copy read-only H2D DMA (`cuMemHostRegister_v2(READ_ONLY | PORTABLE)` +
-    /// `cuMemcpyHtoDAsync_v2` + `SyncEvent` fence + `cuMemHostUnregister`) for a page-aligned slice.
-    pub fn try_upload_registered_readonly(&self, byte_offset: usize, data: &[u8], stream: StreamHandle, done_event: &SyncEvent, budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>) -> Result<bool> {
-        const PAGE: usize = 4096;
-        if byte_offset.checked_add(data.len()).is_none_or(|e| e > self.bytes) || stream.raw().is_null() {
-            return Err(Error::Kernel("DeviceBuf::try_upload_registered_readonly invalid bounds or stream".into()));
-        }
-        if data.is_empty() { return Ok(true); }
-        if data.len() < PAGE || !(data.as_ptr() as usize).is_multiple_of(PAGE) { return Ok(false); }
-        let Some(charge) = data.len().checked_add(PAGE - 1).map(|v| v & !(PAGE - 1)) else { return Ok(false); };
-        let Some((_budget_res, host_pin)) = budget.try_reserve_live_for_alloc(charge) else { return Ok(false); };
-        let _ctx = self.driver.push_context(done_event.context)?;
-        // SAFETY: `data` stays mapped for this call; `Unreg` syncs & unregisters on every exit path.
-        let ok = unsafe { self.driver.mem_host_register_readonly(data.as_ptr().cast(), data.len()) }.unwrap_or(false);
-        drop(host_pin);
-        if !ok { return Ok(false); }
-        struct Unreg<'a> { drv: &'a CudaDriver, ptr: *const c_void, stream: StreamHandle, active: bool }
-        impl Drop for Unreg<'_> {
-            fn drop(&mut self) {
-                if self.active { let _ = self.drv.synchronize_stream(self.stream); }
-                // SAFETY: `self.ptr` was registered above and all referencing DMA is synchronized.
-                let _ = unsafe { self.drv.mem_host_unregister(self.ptr) };
-            }
-        }
-        let mut unreg = Unreg { drv: &self.driver, ptr: data.as_ptr().cast(), stream, active: false };
-        if stream.as_u64() != self.stream { self.record_stream(stream)?; }
-        // SAFETY: `data` is registered read-only and bounds/stream are validated; `unreg` guards cleanup.
-        unsafe { self.driver.memcpy_htod_async(self.ptr + byte_offset as u64, data.as_ptr().cast(), data.len(), stream.raw())?; }
-        unreg.active = true;
-        done_event.record(stream)?;
-        done_event.synchronize()?;
-        unreg.active = false;
-        drop(unreg);
-        Ok(true)
-    }
-
     #[inline]
     pub(crate) fn driver(&self) -> &Arc<CudaDriver> {
         &self.driver
@@ -2357,6 +2304,12 @@ pub struct PinnedH2DTransfer {
 }
 
 impl PinnedH2DTransfer {
+    /// False on an error too, which [`Self::wait_reclaim`] then returns.
+    pub fn is_done(&self) -> bool {
+        // SAFETY: the event is owned by `self` and was recorded when the transfer started.
+        self.synced || self.event.as_ref().is_some_and(|ev| unsafe { self.driver.event_query(ev.event) }.unwrap_or(false))
+    }
+
     pub fn wait_on(&self, consumer_stream: StreamHandle) -> Result<()> {
         if let Some(ev) = &self.event { ev.wait_on(consumer_stream)?; }
         Ok(())
@@ -2457,6 +2410,28 @@ unsafe impl Send for PinnedHostBuf {}
 unsafe impl Sync for PinnedHostBuf {}
 
 impl PinnedHostBuf {
+    /// Async H2D DMA (`cuMemcpyHtoDAsync_v2`) of ranges of `self`, each `(dst, offset in dst, offset
+    /// here, bytes)`, on `stream`, fenced by one `done_event` inside a safe [`PinnedH2DTransfer`]
+    /// guard (`cr-429`).
+    pub fn copy_parts_async<'a>(self, parts: impl Iterator<Item = (&'a DeviceBuf, usize, usize, usize)>, stream: StreamHandle, done_event: SyncEvent) -> Result<PinnedH2DTransfer> {
+        let driver = Arc::clone(&self.driver);
+        let _ctx = driver.push_context(done_event.context)?;
+        let started = (|| {
+            for (dst, dst_offset, offset, len) in parts {
+                let fits = |at: usize, bytes: usize| at.checked_add(len).is_some_and(|end| end <= bytes);
+                if !fits(dst_offset, dst.bytes) || !fits(offset, self.bytes) || stream.raw().is_null() {
+                    return Err(Error::Kernel("PinnedHostBuf::copy_parts_async invalid bounds or stream".into()));
+                }
+                if stream.as_u64() != dst.stream { dst.record_stream(stream)?; }
+                // SAFETY: Bounds/stream validated; `self` stays pinned until `done_event` completes or the stream is drained.
+                unsafe { driver.memcpy_htod_async(dst.ptr + dst_offset as u64, self.as_ptr().add(offset).cast(), len, stream.raw())?; }
+            }
+            done_event.record(stream)
+        })();
+        if let Err(err) = started { let _ = driver.synchronize_stream(stream); return Err(err); }
+        Ok(PinnedH2DTransfer { driver: Arc::clone(&self.driver), stream, buf: Some(self), event: Some(done_event), synced: false })
+    }
+
     fn alloc_inner(
         driver: Arc<CudaDriver>,
         bytes: usize,

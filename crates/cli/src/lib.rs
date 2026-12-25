@@ -41,7 +41,6 @@ mod tools;
 mod top;
 mod update;
 mod util;
-mod workflow;
 
 use context::Context;
 
@@ -87,10 +86,8 @@ enum Command {
     Close(project::vault::LockArgs),
     /// Compare two or three pinned local image or video takes at the same source time.
     Compare(compare::Args),
-    /// Run a function in the current project.
+    /// Run a function or `.wasm` package in the current project.
     Run(run::Args),
-    /// Run and monitor detached sandboxed `.wasm` workflows.
-    Workflow(workflow::Args),
     /// List the current project's nodes, or print named ones whole as a file.
     Get(node::Get),
     /// Merge a file of nodes into the current project.
@@ -151,11 +148,14 @@ enum Command {
     Whoami(account::Whoami),
     /// Set up Tab completion for your shell.
     Completion(completion::Args),
+    /// Show the licenses and notices of everything Cozy ships.
+    Licenses,
 }
 
 /// Parses the command line, loads the config once, runs the verb and renders its refusal. Exit
 /// codes follow the operation's outcome.
-pub fn main() -> ExitCode {
+/// `notices` is the text `cozy licenses` prints, which the embedded page holds.
+pub fn main(notices: Option<&'static str>) -> ExitCode {
     completion::answer(|| dev::hide(Cli::command()));
     let matches = match dev::hide(Cli::command()).try_get_matches() {
         Ok(matches) => matches,
@@ -179,6 +179,9 @@ pub fn main() -> ExitCode {
         && !args.live
     {
         return write_guide_request(cli.json, guide, &mut anstream::stdout().lock());
+    }
+    if let Command::Licenses = &command {
+        return write_notices(cli.json, notices, &mut std::io::stdout().lock());
     }
     let loaded = match config::load() {
         Ok(loaded) => loaded,
@@ -215,6 +218,18 @@ pub fn main() -> ExitCode {
         Ok(code) => code,
         Err(error) => output::refusal(&ctx, &error),
     }
+}
+
+fn write_notices(json: bool, notices: Option<&str>, out: &mut impl std::io::Write) -> ExitCode {
+    let Some(notices) = notices else {
+        let error = Error::new(Kind::Unavailable, "notices_not_built", "This cozy was built without its notices.");
+        return output::refuse(json, &error.remedy("web/build.sh && scripts/notices.sh, then build cozy again"));
+    };
+    let written = match json {
+        true => writeln!(out, "{}", output::format_json(&serde_json::json!({ "notices": notices }))),
+        false => write!(out, "{notices}"),
+    };
+    finish_guide_write(written, out)
 }
 
 fn write_guide_request(json: bool, guide: &str, out: &mut impl std::io::Write) -> ExitCode {
@@ -267,7 +282,7 @@ fn finish_guide_write(written: std::io::Result<()>, out: &mut impl std::io::Writ
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            let refusal = Error::internal("stdout_write", format!("Could not write the guide: {error}"));
+            let refusal = Error::internal("stdout_write", format!("Could not write to standard output: {error}"));
             output::refuse(false, &refusal)
         }
     }
@@ -316,7 +331,6 @@ fn usage_error(error: &clap::Error, arguments: &[std::ffi::OsString]) -> Error {
 async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
     match command {
         Command::Run(args) => run::exec(ctx, args).await,
-        Command::Workflow(args) => workflow::exec(ctx, args).await,
         Command::Get(args) => node::get(ctx, args).await,
         Command::Explain(args) => node::explain(ctx, args).await,
         Command::Inspect(args) => inspect::exec(ctx, args).await,
@@ -332,6 +346,7 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Route(args) => route::exec(ctx, args).await,
         Command::Top(args) => top::exec(ctx, args).await,
         Command::Schema(args) => schema::exec(ctx, args).await,
+        Command::Licenses => unreachable!("answered in `main`"),
         Command::Model(args) => model::exec(ctx, args).await,
         Command::Lora(args) => model::lora_exec(ctx, args).await,
         Command::New(args) => project::create(ctx, args).await,

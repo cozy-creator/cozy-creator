@@ -81,8 +81,6 @@ pub(crate) struct Api {
     pub(crate) enhancer: crate::enhance::EnhancerService,
     /// Locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/`.
     pub(crate) packages: Arc<crate::packages_store::PackagesStore>,
-    /// In-memory map from detached workflow id to the machine name running it.
-    pub(crate) workflow_machines: Mutex<HashMap<String, String>>,
     /// Emailed codes waiting for what arrived (`POST /v1/account/codes`).
     pub(crate) codes: crate::hub::Codes,
     pub(crate) browser_address: std::sync::OnceLock<std::net::SocketAddr>,
@@ -170,7 +168,6 @@ impl Api {
             model_tags,
             enhancer: Default::default(),
             packages: Arc::new(crate::packages_store::PackagesStore::new(packages_dir)),
-            workflow_machines: Mutex::new(HashMap::new()),
             codes: Default::default(),
             activity: Activity::default(),
             bearer: Sha256::digest(token).into(),
@@ -301,20 +298,6 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/runs/{id}/outputs/{name}", get(crate::outputs::serve))
         .route("/v1/runs/{id}/preview", get(crate::previews::serve))
         .route("/v1/runs/{id}/play", get(crate::play::play))
-        .route(
-            "/v1/workflows",
-            post(crate::workflows::create)
-                .layer(DefaultBodyLimit::max(crate::workflows::MAX_WORKFLOW_BODY))
-                .get(crate::workflows::list),
-        )
-        .route(
-            "/v1/workflows/{id}",
-            get(crate::workflows::show).delete(crate::workflows::cancel),
-        )
-        .route(
-            "/v1/workflows/{id}/outputs/{name}",
-            get(crate::workflows::output),
-        )
         // A project's address for apps that speak OpenAI's API (cl-1485). Outside the project router: an SDK sends an `Idempotency-Key`
         // with every request, and `project::keyed` holds a whole answer back to keep it, so none would stream.
         .route("/v1/projects/{id}/openai/responses", post(crate::responses::create).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))

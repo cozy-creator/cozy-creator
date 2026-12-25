@@ -44,21 +44,20 @@ with client.models.flux_3_klein.image(
         },
     )
     if isinstance(verdict, dict) and verdict.get("passed"):
-        with client.models.upscale_models.upscale_image(
+        with client.models.seedvr2.upscale_image(
             {"image": draft, "resolution": "2160p"}
         ).artifact as final:
             final.download(dest="hero_shot.png")
 ```
 
-## Detached Sandboxed `.wasm` Workflows (`/v1/workflows`)
+## Running Sandboxed `.wasm` Packages (`cozy:package@0.3.0` on `/v1/runs`)
 
 ```python
-launched = client.workflows.launch(
+with client.run_wasm(
     "target/wasm32-wasip2/release/hero_shot_workflow.wasm",
-    params={"concept": "Editorial studio portrait"},
-)
-final_state = client.workflows.watch(launched.id)
-client.workflows.download_output(final_state.id, "hero_shot", dest="hero_shot.png")
+    {"prompt": "Editorial studio portrait"},
+) as pkg_run:
+    pkg_run.download("hero_shot", dest="hero_shot.png")
 ```
 
 ## Running Tests

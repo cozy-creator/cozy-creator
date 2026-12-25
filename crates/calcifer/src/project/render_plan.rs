@@ -322,6 +322,8 @@ fn plan_target(
         local(asking, folder, i, &mut target, full);
     } else if api::calcifer::tool::is_auto(&target.tool) {
         auto_target(asking, i, frame, full, &mut target);
+    } else if let Some(refused) = crate::runs::removed_model(&target.tool) {
+        target.blockers.push(refused.into_message());
     } else if !asking.doc.assets[i].hollow {
         match catalog.package(&target.tool) {
             Some((package, card)) => {
@@ -1135,6 +1137,15 @@ mod tests {
                     ],
                     ..Default::default()
                 },
+                Boxed {
+                    name: "removed_model".into(),
+                    fields: vec![
+                        ("tool".into(), json!("upscale-models/upscale_image")),
+                        ("image".into(), json!("<hero.1>")),
+                        ("resolution".into(), json!("1080p")),
+                    ],
+                    ..Default::default()
+                },
             ],
         };
         let doc = Doc::of(&folder, &written, &lock).unwrap();
@@ -1264,6 +1275,12 @@ mod tests {
             "{:?}",
             text_auto.blockers
         );
+
+        // A saved box of a removed model is told what to use instead, and isn't sent there by itself.
+        let removed_i = asking.doc.find("removed_model").unwrap();
+        let removed = plan_target(&asking, &folder, &catalog, removed_i, &BTreeSet::from([removed_i]), None, false);
+        assert_eq!(removed.tool, "upscale-models/upscale_image");
+        assert_eq!(removed.blockers, ["upscale-models/upscale_image cannot run: DAT2 isn't in this version of Cozy; use seedvr2/upscale_image instead"]);
     }
 
     #[test]

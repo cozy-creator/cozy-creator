@@ -362,13 +362,14 @@ fn third_party_hub_and_non_prompt_tools_keep_instructions_untouched() {
             b("mh3_img", "minimax-h3-image/generate", vec![("instructions", json!("First-party H3 image"))]),
             b("ph3_img", "p-h3-image/generate", vec![("instructions", json!("First-party P-H3 image"))]),
             b("auto_box", "cozy/auto", vec![("instructions", json!("Auto router box"))]),
+            b("removed_model", "krea-2/image", vec![("instructions", json!("A model that left the catalog"))]),
             Boxed { name: "toolless".into(), fields: vec![("instructions".into(), json!("Toolless box"))], ..Default::default() },
         ],
     };
     assert!(migrate::has_legacy_fields(&first_party));
     let migrated = migrate::migrate_written(&first_party);
-    assert_eq!(migrated.migrated_names, vec!["mh3_img", "ph3_img", "auto_box", "toolless"]);
-    for name in ["mh3_img", "ph3_img", "auto_box", "toolless"] {
+    assert_eq!(migrated.migrated_names, vec!["mh3_img", "ph3_img", "auto_box", "removed_model", "toolless"]);
+    for name in ["mh3_img", "ph3_img", "auto_box", "removed_model", "toolless"] {
         let box_after = migrated.after.get(name).unwrap();
         assert!(box_after.get("instructions").is_none());
         assert!(box_after.get("prompt").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
@@ -461,6 +462,46 @@ async fn undo_is_not_permanent_after_subsequent_edit_or_new_legacy_box() {
     assert_eq!(after_sync.get("synced_box").unwrap().get("prompt"), Some(&json!("Synced legacy prompt")));
 
     drop(project);
+    api.calcifer.close();
+}
+
+/// A saved box of a model that left the catalog, first changed to one that's offered while the project stays open: its words
+/// and its `strength` go to the render, also in a project a build without that model had stamped current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_models_box_keeps_its_words_and_denoise_for_the_next_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = build_test_api(tmp.path());
+    for (n, head) in [vec![], vec![("request_vocab".to_owned(), json!(2))]].into_iter().enumerate() {
+        let dir = tmp.path().join(format!("removed-{n}"));
+        std::fs::create_dir(&dir).unwrap();
+        let legacy = |name: &str, tool: &str| vocab_box(name, vec![("tool", json!(tool)), ("instructions", json!("A kelp forest")), ("image", json!(VOCAB_FILE)), ("strength", json!(0.6))]);
+        let saved = Written { head, boxes: vec![legacy("kelp", "anima/image"), legacy("barn", "_/stable-diffusion-xl/image@0.13.2"), legacy("own", "acme/anima/image"), legacy("face", "face-identity/swap_face"),
+            vocab_box("big", vec![("tool", json!("upscale-models/upscale_image")), ("image", json!(VOCAB_FILE)), ("resolution", json!("1080p"))])] };
+        new_database(&dir, &format!("project-removed-{n}"), "removed", saved.clone()).unwrap();
+        let project = api.projects.open(&api, &dir).unwrap();
+        let written = project.folder.written().unwrap();
+        for name in ["kelp", "barn"] {
+            let held = written.get(name).unwrap();
+            assert_eq!((held.get("prompt"), held.get("denoise")), (Some(&json!("A kelp forest")), Some(&json!(0.6))), "{name}");
+            assert!(held.get("instructions").is_none() && held.get("strength").is_none(), "{name}");
+        }
+        for name in ["own", "face"] {
+            assert_eq!(written.get(name).unwrap().get("strength"), Some(&json!(0.6)), "{name}");
+        }
+        for name in ["own", "big"] {
+            assert_eq!(written.get(name), saved.get(name), "{name}");
+        }
+
+        project.folder.edit(|written| {
+            let to = |tool: &str| serde_json::Map::from_iter([("tool".to_owned(), json!(tool))]);
+            written.set("kelp", &to("p-h3-image/upscale"))?;
+            written.set("barn", &to("qwen-image-2/image"))
+        }).unwrap();
+        migrate::on_open(&project.folder).unwrap();
+        let (doc, lock) = (Doc::load(&project.folder).unwrap(), project.folder.lock().unwrap());
+        assert_eq!(bind_box(&doc, &lock, "kelp", "p-h3-image", "upscale").unwrap().payload["denoise"], json!(0.6));
+        assert!(bind_box(&doc, &lock, "barn", "qwen-image-2", "image").unwrap().payload["prompt"].to_string().contains("A kelp forest"));
+    }
     api.calcifer.close();
 }
 

@@ -68,7 +68,7 @@ use strassen::internal::cuda_ffi::CudaDriver;
 #[cfg(feature = "cuda")]
 use strassen::internal::nccl_ffi::{NcclLib, NcclProcessRankComm};
 use strassen::prelude::{
-    Accum, Approx, Attn, Bounded, Causal, Children, DType, DraftPolicy, FfnAct, GenerateOptions,
+    Approx, Attn, Bounded, Causal, Children, DType, DraftPolicy, FfnAct, GenerateOptions,
     Grid, Guidance, Guided, Image, Layout, Mod, Moe, MoeKeys, Norm, Operation, Ops, Penalties,
     PredictionKind, Preds, Region, Router, RouterScore, Rows, Sampler, SamplerKind, Sampling,
     SegKind, SeqLayout, SigmaSpace, StopReason, Stream, TensorDesc, Tile, TilePlan, TokenKind,
@@ -5472,7 +5472,7 @@ fn case_10_pinned_dma_and_fence(
     engine: &Arc<Engine>,
     is_cuda: bool,
 ) -> Result<CaseReceipt, String> {
-    // 4 streamed blocks × 64 MiB ([4096, 8192] BF16) = 256 MiB total through 2×64 MiB PinnedDmaRing!
+    // 4 streamed blocks × 64 MiB ([4096, 8192] BF16) = 256 MiB total through the PinnedDmaRing!
     // Each block carries a DISTINCT non-zero BF16 pattern that is executed & read back to prove
     // real uploaded contents landed intact on GPU without slot corruption (`GEMINI-NEXT-8` §7).
     let (in_f, out_f) = (8192usize, 4096usize);
@@ -5584,7 +5584,7 @@ fn case_10_pinned_dma_and_fence(
         ));
     }
 
-    // 1. Cold prepare + warmup pass (allocates RingSlots + cuMemHostAlloc 2×64 MiB pinned host slots!).
+    // 1. Cold prepare + warmup pass (allocates RingSlots + cuMemHostAlloc of the pinned pieces!).
     let t_cold = Instant::now();
     backend.prepare(&graph, &plan).map_err(|e| e.to_string())?;
     for (slot, weights, bytes) in &h2d_ops {
@@ -5675,7 +5675,7 @@ fn case_10_pinned_dma_and_fence(
         name: "pinned_dma_and_fence",
         status,
         actual_dispatched_lane: if is_cuda {
-            "pinned_dma_ring_2x64mib".to_owned()
+            "pinned_dma_ring".to_owned()
         } else {
             "cpu_ref".to_owned()
         },
@@ -10140,7 +10140,7 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
     // ------------------------------------------------------------------------
     // 15.3 (`tiling`): ND `Request::tile_map` device-resident 0 B readback + F64 blend parity
     // ------------------------------------------------------------------------
-    let (tile_rb_bytes, tile_2d_diff, tile_3d_diff, tile_3d_vs_f64_accum) = {
+    let (tile_rb_bytes, tile_2d_diff, tile_3d_diff) = {
         let store = Arc::new(CheckpointWeightStore::new());
         let mut sess = build_author_session(
             engine,
@@ -10170,12 +10170,11 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                     Window::Ramp,
                 ),
             ],
-            Accum::F32,
         );
         // 3D `[1, 2, 6, 4, 4]` F32 with overlapping tiles [0..4) and [2..6) along T.
         let data_3d = det_f32(2 * 6 * 4 * 4, 1532, 1.0);
-        let plan_3d_f32 = TilePlan::new(
-            "3d_overlap_ramp_f32",
+        let plan_3d = TilePlan::new(
+            "3d_overlap_ramp",
             vec![
                 Tile::new(
                     Region::rect_3d(0, 0, 0, 4, 4, 4),
@@ -10188,17 +10187,14 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                     Window::Ramp,
                 ),
             ],
-            Accum::F32,
         );
-        let plan_3d_f64 =
-            TilePlan::new("3d_overlap_ramp_f64", plan_3d_f32.tiles.clone(), Accum::F64);
 
         let x2_ht = HostTensor::from_f32_as(&data_2d, [1, 4, 8, 8], DType::Bf16)
             .map_err(|e| e.to_string())?
             .with_layout(Layout::Nchw);
         let x3_ht = HostTensor::from_f32(&data_3d, [1, 2, 6, 4, 4]).map_err(|e| e.to_string())?;
 
-        // Pass 1: Strictly verify 0 B host readback for BOTH 2D and 3D `Accum::F32`!
+        // Pass 1: Strictly verify 0 B host readback for BOTH 2D and 3D!
         host.clear_transfer_totals();
         with_request(&mut host, |req| {
             block_on(author_prelude_pkg::run_tiling_no_readback(
@@ -10206,7 +10202,7 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                 x2_ht.clone(),
                 &plan_2d,
                 x3_ht.clone(),
-                &plan_3d_f32,
+                &plan_3d,
                 &tile_scales,
             ))
         })
@@ -10214,12 +10210,12 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
         let rb_bytes = host.transfer_totals().readback_bytes;
         if rb_bytes != 0 {
             return Err(format!(
-                "ND Accum::F32 tile_map leaked {rb_bytes} B host readback (must be 0 B)"
+                "ND tile_map leaked {rb_bytes} B host readback (must be 0 B)"
             ));
         }
 
-        // Pass 2: Read back 2D F32, 3D F32, and 3D F64 and compare against independent F64 oracle!
-        let (got_2d, got_3d_f32, got_3d_f64) = with_request(&mut host, |req| {
+        // Pass 2: Read back 2D and 3D and compare against independent F64 oracle!
+        let (got_2d, got_3d) = with_request(&mut host, |req| {
             block_on(async {
                 let y2 = author_prelude_pkg::run_tiling_with_readback(
                     req,
@@ -10228,21 +10224,14 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                     &tile_scales,
                 )
                 .await?;
-                let y3_f32 = author_prelude_pkg::run_tiling_with_readback(
-                    req,
-                    x3_ht.clone(),
-                    &plan_3d_f32,
-                    &tile_scales,
-                )
-                .await?;
-                let y3_f64 = author_prelude_pkg::run_tiling_with_readback(
+                let y3 = author_prelude_pkg::run_tiling_with_readback(
                     req,
                     x3_ht,
-                    &plan_3d_f64,
+                    &plan_3d,
                     &tile_scales,
                 )
                 .await?;
-                Ok::<_, AuthorError>((y2, y3_f32, y3_f64))
+                Ok::<_, AuthorError>((y2, y3))
             })
         })
         .map_err(|e| format!("tiling readback pass failed: {e}"))?;
@@ -10253,25 +10242,24 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
             &data_3d,
             &[1, 2],
             &[6, 4, 4],
-            &plan_3d_f32.tiles,
+            &plan_3d.tiles,
             &tile_scales,
         );
         let d2 = checked_diff_f32(&got_2d, &ref_2d)?;
-        let d3 = checked_diff_f32(&got_3d_f32, &ref_3d)?;
-        let d3_f64 = checked_diff_f32(&got_3d_f32, &got_3d_f64)?;
-        if d2.max_abs_diff > 5e-2 || d3.max_abs_diff > 1e-4 || d3_f64.max_abs_diff > 1e-4 {
+        let d3 = checked_diff_f32(&got_3d, &ref_3d)?;
+        if d2.max_abs_diff > 5e-2 || d3.max_abs_diff > 1e-4 {
             return Err(format!(
-                "tiling F64 overlap-blend parity failed: 2d={} 3d={} 3d_vs_f64={}",
-                d2.max_abs_diff, d3.max_abs_diff, d3_f64.max_abs_diff
+                "tiling F64 overlap-blend parity failed: 2d={} 3d={}",
+                d2.max_abs_diff, d3.max_abs_diff
             ));
         }
         // Negative control: unblended pure-scale-2.0 output MUST fail badly (> 0.5)!
         let wrong_no_blend: Vec<f32> = data_3d.iter().map(|&v| v * 2.0).collect();
-        if checked_max_abs_diff_f32(&got_3d_f32, &wrong_no_blend)? < 0.5 {
+        if checked_max_abs_diff_f32(&got_3d, &wrong_no_blend)? < 0.5 {
             return Err("tiling overlap blend did not differ from single-tile scale".to_owned());
         }
         all_kernels.extend(host.executed_kernels().iter().cloned());
-        (rb_bytes, d2, d3, d3_f64)
+        (rb_bytes, d2, d3)
     };
 
     // ------------------------------------------------------------------------
@@ -11140,7 +11128,6 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                 "device_resident_readback_bytes": tile_rb_bytes,
                 "nd_2d_f64_blend_diff": diff_json(tile_2d_diff),
                 "nd_3d_f64_blend_diff": diff_json(tile_3d_diff),
-                "nd_3d_f32_vs_f64_accum_diff": diff_json(tile_3d_vs_f64_accum),
             },
             "transition": {
                 "stage_b_io_h2d_d2h": trans_b_io,

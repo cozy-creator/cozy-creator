@@ -1,6 +1,6 @@
 [package]
 name = "cozy-model-catalog"
-description = "Single-source-of-truth Rust catalog of Cozy's 27 built-in Strassen and native LLM model specifications"
+description = "Single-source-of-truth Rust catalog of Cozy's built-in Strassen and native LLM model specifications"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
