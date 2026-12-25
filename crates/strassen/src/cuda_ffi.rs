@@ -1036,8 +1036,8 @@ impl CudaDriver {
     /// # Safety
     /// `stream` must be a valid live `CUstream` created by this driver and no longer referenced.
     pub unsafe fn stream_destroy(&self, stream: CuStream) -> Result<()> {
-        // SAFETY: Caller guarantees stream validity and exclusivity.
         stream_tail::forget(stream as usize as u64);
+        // SAFETY: Caller guarantees stream validity and exclusivity.
         check_cu("cuStreamDestroy_v2", unsafe { (self.cu_stream_destroy)(stream) })
     }
 

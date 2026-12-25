@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use strassen_kernels_codegen::early_start::{
-    EARLY_START_KERNELS, check_launches, check_sass, read_sass,
+    EARLY_START_KERNELS, PRODUCT_KERNEL, check_launches, check_products, check_sass, read_sass,
 };
 use strassen_kernels_codegen::{
     KernelPinEntry, PlatformSet, compute_schema_hash, format_kernel_pins_toml,
@@ -100,6 +100,7 @@ fn check_early_start(
     libraries: &[String],
     sources: &[String],
 ) -> Result<(), String> {
+    let wanted = [EARLY_START_KERNELS, &[PRODUCT_KERNEL]].concat();
     let (mut names, mut code) = (BTreeSet::new(), BTreeMap::new());
     for library in libraries {
         let mut dump = Command::new(cuobjdump)
@@ -108,7 +109,7 @@ fn check_early_start(
             .spawn()
             .map_err(|e| format!("failed to start {cuobjdump}: {e}"))?;
         let sass = BufReader::new(dump.stdout.take().ok_or("cuobjdump has no output")?);
-        let read = read_sass(sass, EARLY_START_KERNELS);
+        let read = read_sass(sass, &wanted);
         let status = dump.wait().map_err(|e| format!("{cuobjdump}: {e}"))?;
         let (more_names, more_code) = read.map_err(|e| format!("{cuobjdump}: {e}"))?;
         if !status.success() {
@@ -126,8 +127,9 @@ fn check_early_start(
     }
     check_launches(EARLY_START_KERNELS, &names, &texts)?;
     let variants = check_sass(EARLY_START_KERNELS, &code)?;
+    let products = check_products(&code)?;
     println!(
-        "early start: {} kernels, {variants} variants wait before their first global access",
+        "early start: {} kernels, {variants} variants wait before their first global access; {products} products of CUTLASS start early",
         EARLY_START_KERNELS.len()
     );
     Ok(())

@@ -124,18 +124,15 @@ fn kernel_name(symbol: &str) -> &str {
     }
 }
 
-/// The files that give a launch the attribute, each in one place.
-const ATTRIBUTE_SET_IN: &[&str] = &[
-    // `strassen::launch` and llama.cpp's launcher, whose kernels are checked
-    "launch.cuh",
-    "common.cuh",
-    // Products of CUTLASS 4.9.0, launched early whatever stands before them. The warps that load wait before their first
-    // load (`wait_on_dependent_grids`, compiled in by `CUTLASS_ENABLE_GDC_FOR_SM90` and `_SM100`), the others work on what
-    // those loaded. The check can't follow that from warp to warp: it was read in the source, and isn't checked here.
-    "gemm_tma.cuh",
-    "gemm_fp8_gated_residual_tma.cu",
-    "gemm_nvfp4_tcgen05.cu",
-];
+/// The files that give a launch the attribute, each in one place: `strassen::launch` and llama.cpp's launcher, whose
+/// kernels [`check_sass`] reads, and the launch of CUTLASS's products ([`check_products`]).
+const ATTRIBUTE_SET_IN: &[&str] = &["launch.cuh", "common.cuh", "launch_product.cuh"];
+
+/// CUTLASS's entry function: every product is a variant of it.
+pub const PRODUCT_KERNEL: &str = "device_kernel";
+
+/// The type a product launched early has in its symbol (`launch_product.cuh`).
+const EARLY_PRODUCT: &str = "EarlyProduct";
 
 /// What may stand before the wait: instructions that work on registers, constants, or the thread's and the block's own
 /// memory (NVIDIA's CUDA Binary Utilities, tables for Hopper and for Blackwell and Rubin). Everything else fails the build.
@@ -205,12 +202,14 @@ fn check_code(code: &[(u64, String)]) -> Result<(), String> {
             .get(&u64::from_str_radix(&hex[..end], 16).ok()?)
             .copied()
     };
+    let is_barrier = |register: &str| {
+        register
+            .strip_prefix('B')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    };
     let barrier = |body: &str| {
         body.split([' ', ','])
-            .find(|t| {
-                t.strip_prefix('B')
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-            })
+            .find(|t| is_barrier(t))
             .map(str::to_string)
     };
     let (mut seen, mut todo, mut waits) = (vec![false; code.len()], vec![0], false);
@@ -244,6 +243,8 @@ fn check_code(code: &[(u64, String)]) -> Result<(), String> {
                 }
                 todo.push(i + 1);
             }
+            // a barrier copied to another register: its `BSYNC` no longer names its `BSSY`
+            "BMOV" if body.split([' ', ',']).nth(1).is_some_and(is_barrier) => return Err(lost()),
             op if HARMLESS.contains(&op) => todo.push(i + 1),
             _ => {
                 return Err(format!(
@@ -276,6 +277,46 @@ pub fn check_sass(kernels: &[&str], code: &Kernels) -> Result<usize, String> {
     }
     if wrong.is_empty() {
         Ok(read)
+    } else {
+        Err(wrong.join("\n"))
+    }
+}
+
+/// Checks CUTLASS's products that are launched early. Returns how many there are.
+///
+/// Such a product must wait, and must not be CUTLASS's kernel for tensor memory (sm_100, sm_103): its epilogue warps read
+/// scales and bias before anything has waited (`cr-548`). In its other kernels only the loading warps wait, and the others
+/// work on what those loaded. That can't be followed from warp to warp here; it was read in the source of 4.9.0.
+pub fn check_products(code: &Kernels) -> Result<usize, String> {
+    let products = code.get(PRODUCT_KERNEL).map_or(&[][..], Vec::as_slice);
+    let find = |code: &Code, wanted: fn(&str) -> bool| {
+        code.iter()
+            .find(|(_, t)| wanted(opcode(split_predicate(t).1)))
+            .map(|(_, t)| t.clone())
+    };
+    let in_tensor_memory = |code: &Code| {
+        find(code, |op| {
+            op.starts_with("UTC") || matches!(op, "LDTM" | "STTM")
+        })
+    };
+    let (mut early, mut wrong) = (0, Vec::new());
+    for (symbol, code) in products.iter().filter(|(s, _)| s.contains(EARLY_PRODUCT)) {
+        early += 1;
+        if let Some(text) = in_tensor_memory(code) {
+            wrong.push(format!(
+                "{PRODUCT_KERNEL}: a product in tensor memory (`{text}`) reads scales and bias before it waits, and must not start early ({symbol})"
+            ));
+        } else if find(code, |op| op == "ACQBULK").is_none() {
+            wrong.push(format!("{PRODUCT_KERNEL}: never waits ({symbol})"));
+        }
+    }
+    if early == 0 && products.iter().any(|(_, c)| in_tensor_memory(c).is_none()) {
+        wrong.push(format!(
+            "no product is launched as `{EARLY_PRODUCT}`: was it renamed?"
+        ));
+    }
+    if wrong.is_empty() {
+        Ok(early)
     } else {
         Err(wrong.join("\n"))
     }
@@ -434,6 +475,52 @@ mod tests {
                     .unwrap_err()
                     .contains("not in this library")
             );
+        }
+    }
+
+    #[test]
+    fn a_copied_barrier_is_not_followed() {
+        let check = |first: &str| {
+            let code = [first, "ACQBULK", "EXIT"];
+            check_code(&(0..).zip(code.map(str::to_string)).collect::<Vec<_>>())
+        };
+        assert_eq!(check("BMOV.32.CLEAR R20, B6"), Ok(()));
+        assert!(
+            check("BMOV.32 B6, R20")
+                .unwrap_err()
+                .contains("can't follow")
+        );
+    }
+
+    #[test]
+    fn a_product_that_may_not_start_early_is_caught() {
+        let check = |products: &[(&str, &str)]| {
+            let mut sass = String::new();
+            for (kernel, instruction) in products {
+                sass += &format!(
+                    "\t\tFunction : _ZN7cutlass13device_kernelI{kernel}EEvNT_6ParamsE\n\
+                     \t/*0000*/                   {instruction} ;   /* 0x0 */\n"
+                );
+            }
+            let (_, code) = read_sass(sass.as_bytes(), &[PRODUCT_KERNEL]).unwrap();
+            check_products(&code)
+        };
+        let early = "N8strassen12EarlyProductINS_4gemm6kernel13GemmUniversalIiEEEE";
+        let waiting = "NS_4gemm6kernel13GemmUniversalIiEE";
+        assert_eq!(check(&[]), Ok(0));
+        assert_eq!(
+            check(&[(early, "ACQBULK"), (waiting, "FADD R1, R2, R3")]),
+            Ok(1)
+        );
+        assert_eq!(check(&[(waiting, "LDTM.x16 R4, tmem[UR6][UR7]")]), Ok(0));
+        for (product, instruction, why) in [
+            (early, "FADD R1, R2, R3", "never waits"),
+            (early, "@P0 LDTM.x16 R4, tmem[UR6][UR7]", "before it waits"),
+            (early, "UTCBAR.MULTICAST [UR4], URZ", "before it waits"),
+            (waiting, "ACQBULK", "renamed"),
+        ] {
+            let said = check(&[(product, instruction)]).unwrap_err();
+            assert!(said.contains(why), "{instruction}: {said}");
         }
     }
 
