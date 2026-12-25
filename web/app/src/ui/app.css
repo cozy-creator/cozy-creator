@@ -302,6 +302,7 @@ code {
   top: calc(100% + 6px);
   left: 0;
   z-index: 40;
+  width: max-content;
   min-width: 220px;
   max-width: min(420px, 85vw);
   max-height: min(50vh, 320px);

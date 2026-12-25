@@ -146,6 +146,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let stand = doc.stand(&lock);
     let mut warnings = doc.warnings.clone();
     warnings.extend(folder.crdt_conflicts()?.into_iter().map(api::calcifer::project::Warning::of_project));
+    warnings.extend(folder.walk_now()?.unread_said());
     warnings.extend(doc.said_of_known(&lock));
     let known = known_packages(api, &doc, &folder.dir);
     warnings.extend(unmade(&doc, &known, &lock));
