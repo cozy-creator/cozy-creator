@@ -3,7 +3,7 @@
 //! computer join via a single-use pairing token, which keeps it up.
 use std::path::{Path, PathBuf};
 
-use platform::lock::{Kind as LockKind, LockFile};
+use platform::lock::LockFile;
 use api::error::Error;
 use serde::Serialize;
 
@@ -34,9 +34,8 @@ pub(crate) enum Adopted {
 
 pub(crate) fn adopt(ctx: &Context) -> Result<Adopted, Error> {
     let lock = lock(&machine_root(ctx)?);
-    let free = !lock.exists() || matches!(LockFile::new(lock).try_lock(LockKind::Exclusive), Ok(Some(_)));
-    Ok(match free {
-        true => Adopted::NotRunning,
-        false => Adopted::MovesWhenIdle,
+    Ok(match LockFile::new(lock).taken() {
+        Ok(false) => Adopted::NotRunning,
+        _ => Adopted::MovesWhenIdle,
     })
 }

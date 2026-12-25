@@ -135,7 +135,6 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::l2_normalize_rows" => (OpTag::L2NormalizeRows, F32),
         "cuda_backend::bmm_nt" => (OpTag::BmmNT, F32),
         "cuda_backend::scale_softmax_rows" => (OpTag::ScaleSoftmaxRows, F32),
-        "cuda_backend::aim_gate_fuse" => (OpTag::AimGateFuse, F32),
         "cuda_backend::conv1d_f32" => (OpTag::Conv1d, F32),
         "cuda_backend::conv_transpose1d_f32" => (OpTag::ConvTranspose1d, F32),
         "cuda_backend::snake1d_f32" => (OpTag::Snake1d, F32),
@@ -663,13 +662,17 @@ fn check_operands(
     ulysses_rank: UlyssesRankConfig,
 ) -> Result<(), String> {
     match &node.op {
-        OpKind::RmsNorm { weight, .. } => {
+        OpKind::RmsNorm { weight, streams, .. } => {
             arity(ins, outs, 1, 1)?;
             same(ins[0], outs[0], "norm output")?;
-            let dim = *ins[0].shape.last().ok_or("rank-0 input")?;
+            let (&dim, rows) = ins[0].shape.split_last().ok_or("rank-0 input")?;
+            let whole = *streams > 0 && rows.iter().product::<usize>().is_multiple_of(*streams);
+            ensure(whole, || format!("rows {rows:?} aren't whole groups of {streams} streams"))?;
             if let Some(w) = weight {
                 if matches!(ins[0].dtype, DType::Bf16 | DType::F32) {
-                    check_dense_float_weight(w, dim)?;
+                    check_dense_float_weight(w, dim * streams)?;
+                } else if *streams != 1 {
+                    return Err(format!("no kernel norms {} with a weight for each stream", ins[0].dtype));
                 } else {
                     check_weight(w, ins[0].dtype, dim)?;
                 }
@@ -2034,23 +2037,6 @@ fn check_operands(
                 .as_ref()
                 .map_or(Ok(()), |s| check_weight(s, DType::F32, heads))
         }
-        OpKind::AimGateFuse { .. } => {
-            arity(ins, outs, 4, 1)?;
-            let [b, hw, c] = dims::<3>(ins[0], "AIM attention")?;
-            let [cb, cc, ch, cw] = nchw(ins[1], "AIM conv")?;
-            ensure(
-                (cb, cc) == (b, c)
-                    && ch.checked_mul(cw) == Some(hw)
-                    && ins.iter().all(|d| d.dtype == DType::F32)
-                    && ins[2].numel().ok() == b.checked_mul(c)
-                    && ins[3].numel().ok() == b.checked_mul(hw),
-                || {
-                    let shapes: Vec<_> = ins.iter().map(|d| (&d.shape, d.dtype)).collect();
-                    format!("AIM operands {shapes:?} are not F32 [B,HW,C], [B,C,H,W], B*C, B*HW")
-                },
-            )?;
-            same(ins[0], outs[0], "AIM output")
-        }
         OpKind::Conv1d {
             in_channels,
             out_channels,
@@ -3074,7 +3060,7 @@ mod tests {
     }
 
     /// #5306: each graph records and, admitted unchecked, would make a vision kernel read or
-    /// write outside its tensors. DAT2 and BiRefNet test that their real graphs still bind.
+    /// write outside its tensors. The real BiRefNet graph must still bind.
     #[test]
     fn bind_refuses_vision_operands_the_kernels_would_overrun() {
         let mut r = MemoryWeightResolver::new();

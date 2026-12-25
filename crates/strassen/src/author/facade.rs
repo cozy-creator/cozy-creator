@@ -2640,9 +2640,11 @@ impl<'r> Request<'r> {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);
     }
 
-    /// Record a non-fatal structured warning on the output receipt.
-    pub fn warn(&mut self, warning: serde_json::Value) {
-        self.host.borrow_mut().push_warning(warning);
+    /// Tells the person, in the run's record, what went otherwise than asked with `field`. The run goes on.
+    pub fn warn(&mut self, field: &str, reason: impl Into<String>) {
+        self.host.borrow_mut().push_warning(serde_json::json!({
+            "field": field, "kind": "warn", "requested": "", "applied": "", "reason": reason.into(), "source": "handler",
+        }));
     }
 
     /// Emit a complete pre-encoded container video (bytes, video/output receipt metadata, optional
@@ -2764,11 +2766,26 @@ impl<'r> Request<'r> {
         store.get_image_handle(id)
     }
 
+    /// The call's input video `id`. Its frames are unpacked the first time.
     pub fn staged_video(&self, id: &str) -> AuthorResult<Video> {
         self.check_cancelled()?;
-        let store_arc = self.host.borrow().artifact_store()?;
-        let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-        store.get_video_handle(id)
+        let store = self.host.borrow().artifact_store()?;
+        let store = || store.lock().unwrap_or_else(|e| e.into_inner());
+        let packed = store().packed_video(id);
+        match packed {
+            Some(video) => {
+                let video = video.unpack()?;
+                store().register_unpacked_video(id, &video)
+            }
+            None => store().get_video_handle(id),
+        }
+    }
+
+    /// Drops the frames of the call's input videos but `kept`, such as before the next question of many.
+    pub fn release_staged_videos(&self, kept: &[&str]) -> AuthorResult<()> {
+        let store = self.host.borrow().artifact_store()?;
+        store.lock().unwrap_or_else(|e| e.into_inner()).release_staged_videos(kept);
+        Ok(())
     }
 
     /// Set the active logical output item index (`0..N`) tagged onto emitted [`TextDelta::item`]
@@ -3453,7 +3470,7 @@ impl<'r> Request<'r> {
         store.register_raw_image(host_image)
     }
 
-    /// Open a [`Video`] artifact handle into a disk-spooled windowed [`VideoReader<'r>`]
+    /// Open a [`Video`] artifact handle into a windowed [`VideoReader<'r>`]
     /// (`API-REVISION.md` A11, `review-5400-delta` A13).
     pub fn open_video(&mut self, video: &Video) -> Pending<'r, VideoReader<'r>> {
         let res = (|| {
@@ -3487,12 +3504,12 @@ impl<'r> Request<'r> {
             });
         }
         let store = self.host.borrow().artifact_store()?;
-        Ok(VideoWriter::new(
+        VideoWriter::new(
             self.request_nonce,
             spec.clone(),
             store,
             Some(Rc::clone(&self.host)),
-        ))
+        )
     }
 
     /// Append a device frame tensor to a [`VideoWriter<'r>`] (delegating cleanly to

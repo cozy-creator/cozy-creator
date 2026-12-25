@@ -293,8 +293,18 @@ pub(crate) fn root(descriptor: &LocalPrivateStorage) -> io::Result<PathBuf> {
 fn area(verified: &LocalPrivateStorage) -> io::Result<PathBuf> {
     let area = verified.view_root.join(AREA);
     create_dir_below(&verified.view_root, &area)?;
+    follows_none(&area)?;
     platform::durable::set_mode(&area, 0o700)?;
     Ok(area)
+}
+
+/// Refuses `folder` if it's a link or has one in it: what a project's runs write and remove is all in its own folders.
+fn follows_none(folder: &std::path::Path) -> io::Result<()> {
+    if fs::symlink_metadata(folder)?.is_symlink() || fs::read_dir(folder)?.flatten().any(|at| at.file_type().is_ok_and(|at| at.is_symlink())) {
+        let why = format!("This project's {AREA} is a link or has one in it. Put a folder in the link's place.");
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    }
+    Ok(())
 }
 
 /// Only private run media/trees/results use this store. Public model weights retain the
@@ -305,6 +315,9 @@ pub(crate) fn store(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Store>> 
     let mut held = scope.store.lock().unwrap();
     if let Some(store) = held.as_ref() {
         return Ok(store.clone());
+    }
+    if path.is_dir() {
+        follows_none(&path)?;
     }
     let store = Arc::new(Store::shared(path).map_err(io::Error::other)?);
     *held = Some(store.clone());
@@ -346,7 +359,7 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
                 VERIFIED.lock().unwrap().retain(|_, now| !Arc::ptr_eq(now, &scope));
                 return Err(error);
             }
-            tracing::warn!("a project's records couldn't be opened: {error}");
+            tracing::warn!("a project's records couldn't be opened: {}", kind(&error));
         }
         if fresh {
             open.retain(|by| by.strong_count() > 0);
@@ -541,19 +554,48 @@ pub(crate) fn verified_scopes() -> Vec<LocalPrivateStorage> {
         .collect()
 }
 
+/// What the machine's log says of `error` where a project may be concerned: its kind and its number, without its text.
+pub(crate) fn kind(error: &io::Error) -> String {
+    match (crate::journal::waits_for(error), crate::journal::openly(error)) {
+        (Some(why), Some(number)) => format!("{why} ({number})"),
+        (Some(why), None) => why.to_owned(),
+        (None, Some(number)) => format!("{} ({number})", error.kind()),
+        (None, None) => error.kind().to_string(),
+    }
+}
+
+/// Whether the machine's log may hold what run `run`'s work says: a project's stays in that run's own history.
+fn said_openly(engine: &crate::execution::Engine, run: &str) -> bool {
+    !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None))
+}
+
+/// `what` of run `run` failed: the log has the error's text, or of a project's run its `kind`, and its root's own history the text.
+pub(crate) fn failed(engine: &crate::execution::Engine, run: &str, what: &'static str, error: &io::Error) {
+    if said_openly(engine, run) {
+        tracing::warn!(run, "{what}: {error}");
+    } else {
+        tracing::warn!(run, "{what}: {}", kind(error));
+        // While its records take no write, a line for them would only wait in memory.
+        if crate::journal::waits_for(error).is_none() {
+            let _ = engine.append_warning(run, &format!("{what}: {error}"));
+        }
+    }
+}
+
 /// Global machine logs keep only opaque run identity for protected (or unresolved)
-/// storage. Detailed failures remain in the authenticated run's private journal.
+/// storage. The detail goes into the authenticated run's private journal.
 pub(crate) fn warning(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {
-    if !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
+    if said_openly(engine, run) {
         tracing::warn!(run, "{detail}");
     } else {
         tracing::warn!(run, "execution warning; open the authorized run history for details");
+        let _ = engine.append_warning(run, &detail.to_string());
     }
 }
 
 /// What a run's work says, kept out of the global subscriber the same way.
 pub(crate) fn info(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {
-    if !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None)) {
+    if said_openly(engine, run) {
         tracing::info!(run, "{detail}");
     }
 }

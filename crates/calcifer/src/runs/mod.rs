@@ -1864,12 +1864,7 @@ pub(crate) async fn prefetch_upcoming(
                     .unwrap_or_default();
                 v1::RunSpec {
                     kind: v1::RunKind::Warm,
-                    source: Some(v1::Source::Release(v1::Release {
-                        package,
-                        release: card.release.clone(),
-                        digest: card.digest().unwrap_or_default().to_owned(),
-                        card: String::new(),
-                    })),
+                    source: Some(v1::Source::Release(v1::Release::of(&package, &card.release, card.digest().unwrap_or_default()))),
                     entrypoint,
                     lane: lane.clone(),
                     ..Default::default()
@@ -2201,7 +2196,7 @@ pub(crate) fn kind(spec: &v1::RunSpec) -> RunKind {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use api::calcifer::RunRequest;
@@ -2529,7 +2524,7 @@ mod tests {
     }
 
     /// Signs the computer whose home is `home` in to `hub`, as `cozy login` leaves it.
-    fn signed_in(home: &platform::paths::Home, hub: &api::config::Origin) {
+    pub(crate) fn signed_in(home: &platform::paths::Home, hub: &api::config::Origin) {
         use base64::Engine as _;
         let key = api::machine::capability::MlDsa65Keypair::generate().unwrap().to_pkcs8().unwrap();
         let key = serde_json::json!({

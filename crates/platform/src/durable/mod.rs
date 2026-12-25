@@ -50,12 +50,18 @@ pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
 /// later replacement prunes unlocked `.old` files; if placing the new file fails after moving
 /// `target` aside, the original is rolled back so `target` is never left missing.
 pub fn replace_program(target: &Path, new: &Path) -> io::Result<()> {
-    replace_program_impl(target, new, sys::MOVE_ASIDE_ON_REPLACE, rename_over)
+    replace_program_impl(target, new, false, sys::MOVE_ASIDE_ON_REPLACE, rename_over)
+}
+
+/// [`replace_program`] with `new` itself, already flushed (`sync_all`) and gone afterwards: copied only from another disk.
+pub fn place_program(target: &Path, new: &Path) -> io::Result<()> {
+    replace_program_impl(target, new, true, sys::MOVE_ASIDE_ON_REPLACE, rename_over)
 }
 
 fn replace_program_impl(
     target: &Path,
     new: &Path,
+    moves: bool,
     move_aside: bool,
     place: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -65,7 +71,7 @@ fn replace_program_impl(
         .unwrap_or(Path::new("."));
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let pid = std::process::id();
-    let (temp, mut temp_file) = loop {
+    let (temp, temp_file) = loop {
         let n = TEMPS.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!(".{name}.{pid}.{n}.swap"));
         match create_new(&candidate) {
@@ -76,10 +82,13 @@ fn replace_program_impl(
     };
     let mut moved_aside: Option<PathBuf> = None;
     let placed = (|| {
-        let mut src = File::open(new)?;
-        io::copy(&mut src, &mut temp_file)?;
-        temp_file.sync_all()?;
         drop(temp_file);
+        // A moved one isn't opened again: Windows refuses that while a program that just ran is still let go.
+        if !(moves && rename_over(new, &temp).is_ok()) {
+            let mut file = OpenOptions::new().write(true).open(&temp)?;
+            io::copy(&mut File::open(new)?, &mut file)?;
+            file.sync_all()?;
+        }
         if let Ok(meta) = fs::metadata(target).or_else(|_| fs::metadata(new)) {
             fs::set_permissions(&temp, meta.permissions())?;
         }
@@ -300,6 +309,11 @@ pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
     sys::set_mode(path, mode)
 }
 
+/// Makes the directory at `path` private to this user, as [`private_dir`] does, but never what a link there leads to.
+pub fn protect_own_dir(path: &Path) -> Result<()> {
+    sys::protect_own_dir(path)
+}
+
 /// Where an open file or directory is now, wherever it was moved since it was opened (Linux, macOS): None once it's deleted, or
 /// where that can't be known (Windows).
 pub fn path_now(file: &File) -> Option<PathBuf> {
@@ -490,6 +504,24 @@ mod tests {
     }
 
     #[test]
+    fn a_placed_program_is_the_staged_file_itself_and_leaves_the_old_one_as_it_was() {
+        let dir = scratch_dir("place");
+        let (target, staged, kept) = (dir.join("cozy"), dir.join("cozy-new"), dir.join("cozy-kept"));
+        fs::write(&target, b"old").unwrap();
+        fs::hard_link(&target, &kept).unwrap();
+        fs::write(&staged, b"new").unwrap();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&staged).unwrap());
+
+        place_program(&target, &staged).unwrap();
+        assert_eq!((fs::read(&target).unwrap().as_slice(), fs::read(&kept).unwrap().as_slice()), (&b"new"[..], &b"old"[..]));
+        assert!(!staged.exists());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::MetadataExt::ino(&fs::metadata(&target).unwrap()), made);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_folder_is_made_below_its_root_only_while_that_is_there() {
         let root = scratch_dir("below").join("root");
         let folder = root.join("a/b");
@@ -512,7 +544,7 @@ mod tests {
         fs::write(&target, b"original-cozy-v1").unwrap();
         fs::write(&staged, b"updated-cozy-v2").unwrap();
 
-        let err = replace_program_impl(&target, &staged, true, |_from, _to| {
+        let err = replace_program_impl(&target, &staged, false, true, |_from, _to| {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "antivirus lock",
@@ -548,7 +580,7 @@ mod tests {
         // Seed a legacy .old file to verify it gets pruned too.
         fs::write(dir.join(".cozy.exe.old"), b"v0").unwrap();
 
-        replace_program_impl(&target, &staged_v2, true, rename_over).unwrap();
+        replace_program_impl(&target, &staged_v2, false, true, rename_over).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"v2");
         assert!(!dir.join(".cozy.exe.old").exists());
         let old_after_v2: Vec<_> = fs::read_dir(&dir)
@@ -560,7 +592,7 @@ mod tests {
         assert_eq!(old_after_v2.len(), 1);
         assert_eq!(fs::read(&old_after_v2[0]).unwrap(), b"v1");
 
-        replace_program_impl(&target, &staged_v3, true, rename_over).unwrap();
+        replace_program_impl(&target, &staged_v3, false, true, rename_over).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"v3");
         assert!(
             !old_after_v2[0].exists(),

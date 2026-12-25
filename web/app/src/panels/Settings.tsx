@@ -87,11 +87,11 @@ export function Settings() {
               <span className="choices-label">Prompt enhancement</span>
               {(
                 [
-                  ["qwen4", "Qwen-4 (Default)"],
-                  ["official", "Model Official"],
-                  ["off", "Off"],
+                  ["qwen4", "Qwen-4 (Default)", "Enhance prompts with Qwen-4 using each model's prompting guide"],
+                  ["official", "Official", "Use each model's official pipeline-specific enhancer (falls back to Qwen-4 when unsupported)"],
+                  ["off", "Off", "Send prompts verbatim without enhancement"],
                 ] as const
-              ).map(([mode, label]) => {
+              ).map(([mode, label, title]) => {
                 const active = (settings?.prompt_enhancer || "qwen4") === mode
                 return (
                   <button
@@ -100,6 +100,7 @@ export function Settings() {
                     role="radio"
                     aria-checked={active}
                     disabled={!settings}
+                    title={title}
                     className={`tab ${active ? "on" : ""}`}
                     onClick={() => settings && !active && changeSettings({ ...settings, prompt_enhancer: mode })}
                   >
@@ -108,7 +109,7 @@ export function Settings() {
                 )
               })}
             </div>
-            <p className="muted">Enhances prompts with Qwen-4 using each model&apos;s prompting guide, the model&apos;s official enhancer when available, or turns enhancement off to send raw prompts.</p>
+            <p className="muted">Enhances prompts with Qwen-4 using each model&apos;s prompting guide, the model&apos;s official pipeline-specific enhancer (falls back to Qwen-4 when unsupported), or turns enhancement off to send raw prompts.</p>
             <label className="row center">
               <input
                 type="checkbox"

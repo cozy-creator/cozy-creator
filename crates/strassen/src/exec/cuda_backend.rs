@@ -5316,6 +5316,7 @@ impl LiveExecBackend {
                 eps,
                 weight,
                 zero_centered,
+                ..
             } = &node.op
             else {
                 unreachable!();
@@ -5931,6 +5932,7 @@ impl LiveExecBackend {
             eps,
             weight,
             zero_centered,
+            ..
         } = &node.op
         else {
             unreachable!();
@@ -12071,12 +12073,12 @@ impl LiveExecBackend {
                 _ => {
                     let mixed_rms_norm = graph.node(*node_id).is_some_and(|n| {
                         if let OpKind::RmsNorm {
-                            weight: Some(w), ..
+                            weight: Some(w), streams, ..
                         } = &n.op
                             && let Some(in_desc) =
                                 n.inputs.first().and_then(|&v| graph.value_desc(v))
                         {
-                            weight_dtype(w).ok() != Some(in_desc.dtype)
+                            *streams > 1 || weight_dtype(w).ok() != Some(in_desc.dtype)
                         } else {
                             false
                         }
@@ -13337,6 +13339,7 @@ impl LiveExecBackend {
                 eps,
                 weight,
                 zero_centered,
+                streams,
             } => {
                 let in_desc = input_descs[0];
                 let dim = *in_desc.shape.last().ok_or_else(|| ExecError::Backend {
@@ -13352,10 +13355,40 @@ impl LiveExecBackend {
                     Some(w) => Some(resolve_cuda_weight_ptr(state, w, weight_slot)?),
                     None => None,
                 };
-                if let (Some(&x_f32), Some(&out_f32)) = (
-                    state.f32_val_ptrs.get(&input_slices[0].0),
-                    state.f32_val_ptrs.get(&output_slices[0].0),
-                ) {
+                // Takes a weight of another dtype than the rows', and one with a part for each stream.
+                let norm_by_streams = |x_ptr, out_ptr, x_dt: DType, w: &WeightRef| {
+                    if rows == 0 {
+                        return Ok(());
+                    }
+                    let refused = |detail: String| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA RmsNorm {detail}"),
+                    };
+                    let ggml = |dt: DType| GgmlType::from_dtype(dt).ok_or_else(|| refused(format!("unsupported dtype {dt}")));
+                    let (x_ty, w_ty) = (ggml(x_dt)?.as_raw(), ggml(weight_dtype(w)?)?.as_raw());
+                    let tokens = i32::try_from(rows as usize / streams).map_err(|_| refused(format!("rows={rows} exceeds i32")))?;
+                    let (streams, dim) = (*streams as i32, dim as i32);
+                    match w_ptr {
+                        // ggml's own norm takes all streams at once, with F32 weights.
+                        Some(w) if streams > 1 && w_ty == GgmlType::F32.as_raw() && !*zero_centered => {
+                            cuda.ops().ggml_rms_norm(x_ptr, x_ty, Some((w, streams)), out_ptr, [tokens, streams, dim], eps.to_f32(), stream)
+                        }
+                        _ => cuda.ops().ggml_grouped_rms_norm_q8_1(
+                            x_ptr, x_ty, w_ptr, w_ty, eps.to_f32(), *zero_centered, tokens, streams, dim, 0, None, Some(out_ptr), x_ty, stream,
+                        ),
+                    }
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+                };
+                let in_f32 = state.f32_val_ptrs.get(&input_slices[0].0).copied().zip(state.f32_val_ptrs.get(&output_slices[0].0).copied());
+                if let Some(w) = weight
+                    && *streams > 1
+                {
+                    return match in_f32 {
+                        Some((x, out)) => norm_by_streams(x, out, DType::F32, w),
+                        None => norm_by_streams(in_ptr(0)?, ptr_of(&output_slices[0].1)?, in_desc.dtype, w),
+                    };
+                }
+                if let Some((x_f32, out_f32)) = in_f32 {
                     let f32_w_ptr = match weight {
                         Some(w) if weight_dtype(w).ok() != Some(DType::F32) => state
                             .pinned
@@ -13476,43 +13509,7 @@ impl LiveExecBackend {
                                 .map_err(|e| map_strassen_err(&node.name, 0, e));
                         }
                     }
-                    let w_dt = weight_dtype(w)?;
-                    let x_ty = GgmlType::from_dtype(in_desc.dtype).ok_or_else(|| {
-                        ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: format!(
-                                "CUDA mixed-dtype RmsNorm unsupported act dtype {}",
-                                in_desc.dtype
-                            ),
-                        }
-                    })?;
-                    let w_ty = GgmlType::from_dtype(w_dt).ok_or_else(|| ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!("CUDA mixed-dtype RmsNorm unsupported weight dtype {w_dt}"),
-                    })?;
-                    let rows_i32 = i32::try_from(rows).map_err(|_| ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!("CUDA mixed-dtype RmsNorm rows={rows} exceeds i32"),
-                    })?;
-                    return cuda
-                        .ops()
-                        .ggml_grouped_rms_norm_q8_1(
-                            x_ptr,
-                            x_ty.as_raw(),
-                            w_ptr,
-                            w_ty.as_raw(),
-                            eps.to_f32(),
-                            *zero_centered,
-                            rows_i32,
-                            1,
-                            dim as i32,
-                            0,
-                            None,
-                            Some(out_ptr),
-                            x_ty.as_raw(),
-                            stream,
-                        )
-                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                    return norm_by_streams(x_ptr, out_ptr, in_desc.dtype, w);
                 }
                 match in_desc.dtype {
                     DType::Bf16 => {
@@ -18358,25 +18355,6 @@ impl LiveExecBackend {
                     num_heads,
                     rows_per_head,
                     cols,
-                    stream,
-                )
-                .map_err(|e| map_strassen_err(&node.name, 0, e))
-            }
-            OpKind::AimGateFuse { swapped } => {
-                let att_desc = input_descs[0];
-                let [batch, hw, channels] =
-                    [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
-                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: "CUDA AimGateFuse requires conv_vae sidecar ops".to_owned(),
-                })?;
-                let att_ptr = ptr_of(&input_slices[0].1)?;
-                let conv_ptr = ptr_of(&input_slices[1].1)?;
-                let cmap_ptr = ptr_of(&input_slices[2].1)?;
-                let smap_ptr = ptr_of(&input_slices[3].1)?;
-                let out_ptr = ptr_of(&output_slices[0].1)?;
-                cv.aim_gate_fuse_f32(
-                    att_ptr, conv_ptr, cmap_ptr, smap_ptr, out_ptr, batch, channels, hw, *swapped,
                     stream,
                 )
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
@@ -23469,6 +23447,7 @@ impl LiveExecBackend {
                 eps,
                 weight,
                 zero_centered,
+                streams,
             } => {
                 let in_desc = input_descs[0];
                 let out_desc = output_descs[0];
@@ -23511,7 +23490,7 @@ impl LiveExecBackend {
                             read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?;
                         let scale = match &w_pair {
                             Some((wb, wdt)) => {
-                                let raw = read_elem_f32(wb, 0, c, *wdt)?;
+                                let raw = read_elem_f32(wb, 0, (r % streams) * dim + c, *wdt)?;
                                 if *zero_centered { 1.0_f32 + raw } else { raw }
                             }
                             None => 1.0_f32,
@@ -26961,66 +26940,6 @@ impl LiveExecBackend {
                             out_desc.dtype,
                             (v * inv) as f32,
                         )?;
-                    }
-                }
-                Ok(())
-            }
-            OpKind::AimGateFuse { swapped } => {
-                let att_desc = input_descs[0];
-                let conv_desc = input_descs[1];
-                let cmap_desc = input_descs[2];
-                let smap_desc = input_descs[3];
-                let out_desc = output_descs[0];
-                let [batch, hw, channels] =
-                    [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
-                let att_off = input_slices[0].1.offset as usize;
-                let conv_off = input_slices[1].1.offset as usize;
-                let cmap_off = input_slices[2].1.offset as usize;
-                let smap_off = input_slices[3].1.offset as usize;
-                let out_off = output_slices[0].1.offset as usize;
-                for bi in 0..batch {
-                    for pos in 0..hw {
-                        let sm = read_elem_f32(
-                            &self.cpu_arena,
-                            smap_off,
-                            bi * hw + pos,
-                            smap_desc.dtype,
-                        )?;
-                        let s_gate = exec_sigmoid_f64(f64::from(sm)) as f32;
-                        let row_off = (bi * hw + pos) * channels;
-                        for ci in 0..channels {
-                            let cm = read_elem_f32(
-                                &self.cpu_arena,
-                                cmap_off,
-                                bi * channels + ci,
-                                cmap_desc.dtype,
-                            )?;
-                            let c_gate = exec_sigmoid_f64(f64::from(cm)) as f32;
-                            let a_val = read_elem_f32(
-                                &self.cpu_arena,
-                                att_off,
-                                row_off + ci,
-                                att_desc.dtype,
-                            )?;
-                            let c_val = read_elem_f32(
-                                &self.cpu_arena,
-                                conv_off,
-                                (bi * channels + ci) * hw + pos,
-                                conv_desc.dtype,
-                            )?;
-                            let out_v = if !*swapped {
-                                a_val * c_gate + c_val * s_gate
-                            } else {
-                                a_val * s_gate + c_val * c_gate
-                            };
-                            write_elem_f32(
-                                &mut self.cpu_arena,
-                                out_off,
-                                row_off + ci,
-                                out_desc.dtype,
-                                out_v,
-                            )?;
-                        }
                     }
                 }
                 Ok(())
@@ -32047,6 +31966,79 @@ mod cr444_runtime_safety_tests {
                 (1, true, 0),
                 "{pools} pools: a graph was captured and replayed"
             );
+        }
+    }
+
+    /// On the card, a norm with a weight for each stream is off by one rounding at most, at any length, and in BF16 less
+    /// than the three operations it stands for.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_norm_with_a_weight_for_each_stream_rounds_once_on_the_card() {
+        use crate::author::{decode_f32_slice, encode_f32_slice};
+
+        const STREAMS: usize = 4;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] a_norm_with_a_weight_for_each_stream_rounds_once_on_the_card: no CUDA GPU");
+            return;
+        };
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        // The last is longer than a grid of 65,535.
+        for (tokens, dim) in [(1, 2_048), (8, 2_048), (512, 2_048), (4_096, 2_048), (70_000, 64)] {
+            let mut seed = 1_u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            };
+            // As in a language model: a few values are far larger than the rest.
+            let x: Vec<f32> = (0..tokens * STREAMS * dim)
+                .map(|i| bf16_bits_to_f32(f32_to_bf16_bits(next() * if i % 509 == 0 { 300.0 } else { 1.0 })))
+                .collect();
+            let weight: Vec<f32> = (0..STREAMS * dim).map(|_| bf16_bits_to_f32(f32_to_bf16_bits(1.0 + 0.9 * next()))).collect();
+            let exact: Vec<f64> = x
+                .chunks_exact(dim)
+                .enumerate()
+                .flat_map(|(row, x)| {
+                    let mean = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / dim as f64;
+                    let scale = 1.0 / (mean + f64::from(1e-6_f32)).sqrt();
+                    let weight = &weight[row % STREAMS * dim..][..dim];
+                    x.iter().zip(weight).map(move |(&x, &w)| f64::from(x) * scale * f64::from(w)).collect::<Vec<_>>()
+                })
+                .collect();
+            let store = Arc::new(CheckpointWeightStore::new());
+            store.insert_f32("model", "norm.weight", [STREAMS * dim], &weight).unwrap();
+            for (dtype, most) in [(DType::Bf16, 1.01 / 256.0), (DType::F32, 1e-6)] {
+                let furthest = |one: bool| {
+                    let shape = [tokens, STREAMS, dim];
+                    let graph = Net::record(&[("x", TensorDesc::contiguous(shape, dtype))], store.as_ref(), |net, x| {
+                        if one {
+                            return net.rms_norm_with_weight("norm", "norm.weight", &[STREAMS * dim], x[0], 1e-6, false);
+                        }
+                        let weight = net.weight_tensor("norm.weight", &[STREAMS * dim], dtype)?;
+                        let weight = net.expand(net.reshape(weight, [1, STREAMS, dim])?, &shape)?;
+                        net.mul(net.rms_norm("norm", x[0], 1e-6)?, weight)
+                    })
+                    .unwrap();
+                    let mut gpu = LiveExecBackend::new(Arc::clone(&engine));
+                    gpu.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                    let plan = compile_plan_for(&graph, &gpu, &budget).unwrap().plans.remove(0);
+                    let inputs = BTreeMap::from([(graph.inputs[0], encode_f32_slice(&x, dtype).unwrap())]);
+                    let got = execute_plan(&graph, &plan, &mut gpu, &inputs).unwrap();
+                    let got = decode_f32_slice(&got.outputs[&graph.outputs[0]], dtype).unwrap();
+                    assert_eq!(got.len(), exact.len());
+                    let off = got.iter().zip(&exact).map(|(&got, &exact)| (f64::from(got) - exact).abs() / exact.abs().max(1e-30));
+                    off.fold(0.0, f64::max)
+                };
+                let (one, three) = (furthest(true), furthest(false));
+                eprintln!("{tokens} tokens of {STREAMS} x {dim}, {dtype}: off by at most {one:.2e}, as three operations {three:.2e}");
+                assert!(one <= most && (dtype == DType::F32 || one <= three));
+            }
         }
     }
 

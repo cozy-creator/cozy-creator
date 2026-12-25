@@ -42,11 +42,11 @@ use api::{
     machine as v1,
 };
 use api::machine::capability::MlDsa65Keypair;
-use futures_util::StreamExt as _;
+use futures_util::{FutureExt as _, StreamExt as _};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::{
-    sync::{Notify, broadcast::error::RecvError},
+    sync::{Notify, broadcast::error::RecvError, oneshot},
     task::{AbortHandle, JoinSet},
 };
 use tracing::warn;
@@ -101,6 +101,8 @@ pub(crate) struct Machines {
     /// Told when a rental is ordered or a machine is ready on a new boot: a dev home's RC follower fetches the RC's `cozy` for one on its
     /// way and moves one that is idle (cl-1201).
     pub(crate) rc_ready: Notify,
+    /// When the last update by hand of each machine's software was asked, and its key: one asked before it that is ready later isn't done.
+    pub(crate) by_hand: tokio::sync::Mutex<HashMap<String, (std::time::Instant, String)>>,
     /// What each machine is told to have ready (cl-967).
     pub(crate) lists: crate::prefetch::Lists,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
@@ -203,6 +205,16 @@ fn should_vouch_frame(frame: &v1::StatusFrame, mut is_stalled: impl FnMut(&str) 
     })
 }
 
+/// `local`'s start, while it goes: dropped, the next caller begins a new one.
+struct LocalStart(Arc<Machines>);
+
+impl Drop for LocalStart {
+    fn drop(&mut self) {
+        lock(&self.0.local.start).take();
+        self.0.calcifer.machine_changed();
+    }
+}
+
 impl Machines {
     /// Starts the primary serving Calcifer daemon's machine controller: defers ask resumption
     /// until unlocked projects have claimed their boot orders (`serve.rs`), and publishes its
@@ -284,6 +296,7 @@ impl Machines {
             download_url: config.download_url.as_ref().map(|url| url.as_str().to_owned()),
             rc: crate::rc::Rc::default(),
             rc_ready: Notify::new(),
+            by_hand: tokio::sync::Mutex::default(),
             lists: crate::prefetch::Lists::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
@@ -1084,13 +1097,41 @@ impl Machines {
 
     /// Brings `local` up: boots an in-process Engine inside Calcifer (or attaches to an
     /// already-running external `cozy machine serve` such as a rental pod's image machine),
-    /// records it, and follows its Status stream. Callers share one start.
+    /// records it, and follows its Status stream. Callers share one start, a task of Calcifer's own: it goes on when they leave,
+    /// since a boot can't be called back and holds the store (cl-1611).
     pub(crate) async fn local_up(self: &Arc<Self>) -> Result<(), Error> {
         api::calcifer::local_usable("local")?;
         if self.local_runs() {
             return Ok(());
         }
-        let _start = self.local.starting.lock().await;
+        let (begin, start) = {
+            let mut going = lock(&self.local.start);
+            match &*going {
+                Some(start) => (None, start.clone()),
+                None => {
+                    let (done, start) = oneshot::channel();
+                    let start = start.shared();
+                    *going = Some(start.clone());
+                    (Some(done), start)
+                }
+            }
+        };
+        if let Some(done) = begin {
+            let going = LocalStart(self.clone());
+            self.calcifer.machine_changed();
+            // Not among `close`'s tasks: an answer then would fail the runs that wait, which the next Calcifer takes up.
+            tokio::spawn(async move {
+                let me = going.0.clone();
+                let _starting = me.local.starting.lock().await;
+                let up = me.start_local().await;
+                drop(going);
+                let _ = done.send(up);
+            });
+        }
+        start.await.unwrap_or_else(|_| Err(Error::new(Kind::Internal, "machine_start_stopped", "Starting this computer's machine stopped unexpectedly.")))
+    }
+
+    async fn start_local(self: &Arc<Self>) -> Result<(), Error> {
         if self.local_runs() {
             return Ok(());
         }
@@ -1500,7 +1541,7 @@ impl Machines {
         targets: Vec<(String, String)>,
         timeout: Duration,
     ) {
-        let mut resolved: Vec<(String, Link, String)> = Vec::new();
+        let mut resolved = Vec::new();
         for (name, scope_id) in targets {
             let Ok(Some(row)) = self.store().machine(&name) else {
                 continue;
@@ -1508,20 +1549,17 @@ impl Machines {
             if row.state == MachineState::Ended || row.trust.is_peer() {
                 continue;
             }
-            match self.calcifer.link(&name) {
-                Ok(Some(link)) => resolved.push((name, link, scope_id)),
-                _ => {
-                    lock(&self.owed_scope_locks)
-                        .entry(name)
-                        .or_default()
-                        .insert(scope_id);
-                }
-            }
+            let link = self.calcifer.link(&name).ok().flatten();
+            resolved.push((name, link, scope_id));
         }
-        if resolved.is_empty() {
-            return;
-        }
-        let futs = resolved.into_iter().map(|(name, link, scope)| async move {
+        self.lock_scopes(resolved, timeout).await;
+    }
+
+    /// Locks each scope on its machine over the connection given. One that isn't locked, or has no connection, is owed
+    /// (`owed_scope_locks`); answers those machines.
+    async fn lock_scopes(&self, targets: Vec<(String, Option<Link>, String)>, timeout: Duration) -> Vec<String> {
+        let futs = targets.into_iter().map(|(name, link, scope)| async move {
+            let Some(link) = link else { return (name, scope, Err(())) };
             let outcome = match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
                 Ok(Ok(())) | Ok(Err(LinkError::NotFound)) => Ok(()),
                 Ok(Err(LinkError::Refused { ref code, .. }))
@@ -1544,6 +1582,7 @@ impl Machines {
             (name, scope, outcome)
         });
         let results = futures_util::future::join_all(futs).await;
+        let mut unlocked = BTreeSet::new();
         let mut owed = lock(&self.owed_scope_locks);
         for (name, scope, outcome) in results {
             match outcome {
@@ -1556,10 +1595,12 @@ impl Machines {
                     }
                 }
                 Err(()) => {
+                    unlocked.insert(name.clone());
                     owed.entry(name).or_default().insert(scope);
                 }
             }
         }
+        unlocked.into_iter().collect()
     }
 
     fn has_owed_scope_locks(&self, name: &str) -> bool {
@@ -1812,10 +1853,11 @@ impl Machines {
             machine.boot = seen.boot;
             machine.attempt = seen.attempt;
         }
-        if row.kind == MachineKind::Local
-            && let Some(words) = self.local.downloads.borrow().clone()
-        {
-            (machine.state, machine.boot) = (MachineState::Booting, Some(words));
+        if row.kind == MachineKind::Local {
+            let words = self.local.downloads.borrow().clone();
+            if words.is_some() || lock(&self.local.start).is_some() {
+                (machine.state, machine.boot) = (MachineState::Booting, words);
+            }
         }
         if let Some(status) = &mut machine.status {
             let listed: HashSet<String> = held.iter().map(|run| crate::store::calcifer_id(&run.id).to_owned()).collect();
@@ -2150,6 +2192,41 @@ impl Machines {
             let task = self.spawn(self.clone().follow_status(row.name.clone(), row.kind, local_gen));
             watching.insert(row.name.clone(), (endpoint, local_gen, task));
         }
+    }
+
+    /// This computer's device key at `hub` changed or is gone: the connections to the rentals other computers ordered there end, and
+    /// what follows is signed with the key there is now, if any. Open projects are locked before the connection ends; answers the
+    /// rentals where one couldn't be.
+    pub(crate) async fn device_key_changed(self: &Arc<Self>, hub: &config::Origin) -> Vec<String> {
+        let mut rows = match self.store().live_machines() {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!("ending the connections of {hub}'s rentals: {e}");
+                return vec![];
+            }
+        };
+        rows.retain(|row| row.hub == hub.as_str() && !self.ordered_here(row));
+        let mut last = HashMap::new();
+        for row in &rows {
+            last.insert(row.name.as_str(), self.calcifer.cut_link(&row.name));
+            if let Some((_, _, task)) = lock(&self.watching).remove(&row.name) {
+                task.abort();
+            }
+        }
+        // Read after the cut.
+        let mut open: BTreeSet<(String, String)> = crate::project::vault::remote_scopes(self).into_iter().collect();
+        for (name, scopes) in lock(&self.owed_scope_locks).iter() {
+            open.extend(scopes.iter().map(|scope| (name.clone(), scope.clone())));
+        }
+        let targets = open.into_iter().filter_map(|(name, scope)| {
+            let link = last.get(name.as_str())?.clone();
+            Some((name, link, scope))
+        });
+        let unlocked = self.lock_scopes(targets.collect(), crate::project::vault::REMOTE_LOCK_TIMEOUT).await;
+        for row in &rows {
+            self.watch(row);
+        }
+        unlocked
     }
 
     /// Records the machine as gone for good: its runs settle as the core rules, and it is no
@@ -3652,8 +3729,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             .iter()
             .map(|item| wire::WarmItem {
                 source: match &item.source {
-                    Some(v1::WarmSource::Release(r)) if r.release.is_empty() => r.package.clone(),
-                    Some(v1::WarmSource::Release(r)) => format!("{}@{}", r.package, r.release),
+                    Some(v1::WarmSource::Release(r)) => r.name(),
                     Some(v1::WarmSource::Installation(id)) => id.clone(),
                     None => String::new(),
                 },
@@ -3808,19 +3884,32 @@ fn write_public_key(path: &Path, key: &MlDsa65Keypair) -> Result<(), Error> {
         .map_err(|e| internal(e.to_string()))
 }
 
-/// The `ML-DSA-65` key a machine's calls are signed with: a PKCS#8 PEM (this controller's owner key,
-/// a per-peer link key, or a rental it ordered).
+/// The `ML-DSA-65` key calls to `row` are signed with: its own PEM ([`signer`]), or this computer's device key at its Hub for a rental
+/// another client of the account ordered (`Machines::adopt`). `row` names the one file; an unreadable one is refused, never swapped.
+pub(crate) fn row_signer(row: &MachineRow) -> Result<MlDsa65Keypair, Error> {
+    if row.kind != MachineKind::Rental || row.key.extension().is_none_or(|kind| kind != "json") {
+        return signer(&row.key);
+    }
+    let key = ::api::hub::DeviceKey::load(&row.key).map_err(|_| {
+        let error = match row.key.exists() {
+            true => unreadable(&row.key),
+            false => Error::new(Kind::Credential, "not_logged_in", format!("This computer isn't signed in to {}.", row.hub)),
+        };
+        error.next(crate::rentals::login(&row.hub))
+    })?;
+    Ok(key.signer())
+}
+
+fn unreadable(path: &Path) -> Error {
+    Error::new(Kind::Credential, "key_unreadable", format!("Cozy can't read the signing key {}.", path.display()))
+}
+
+/// The `ML-DSA-65` key in a PKCS#8 PEM: this controller's owner key, a per-peer link key, or a rental's it ordered.
 pub(crate) fn signer(path: &Path) -> Result<MlDsa65Keypair, Error> {
     let raw = std::fs::read(path).ok();
     raw.as_deref()
         .and_then(|raw| MlDsa65Keypair::from_pkcs8_pem(std::str::from_utf8(raw).ok()?).ok())
-        .ok_or_else(|| {
-            Error::new(
-                Kind::Credential,
-                "key_unreadable",
-                format!("Cozy can't read the signing key {}.", path.display()),
-            )
-        })
+        .ok_or_else(|| unreadable(path))
 }
 
 pub(crate) fn log_name(log: MachineLog) -> &'static str {

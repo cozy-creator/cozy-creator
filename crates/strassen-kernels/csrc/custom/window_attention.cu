@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Swin/DAT2 shifted-window attention and window partition/reverse kernels.
+// Swin shifted-window attention and window partition/reverse kernels.
 // Compiled WITHOUT `--use_fast_math` (exact IEEE-754 float32 reductions).
 
 #include "cuda_common.cuh"

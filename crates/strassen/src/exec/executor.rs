@@ -1940,6 +1940,7 @@ impl ExecBackend for CpuRefBackend {
                 eps,
                 weight,
                 zero_centered,
+                streams,
             } => {
                 let in_desc = input_descs[0];
                 let out_desc = output_descs[0];
@@ -1974,7 +1975,7 @@ impl ExecBackend for CpuRefBackend {
                         let v = read_elem_f32(&self.arena, in_off, row_base + c, in_desc.dtype)?;
                         let scale = match weight_pair {
                             Some((wb, wdt)) => {
-                                let raw = read_elem_f32(wb, 0, c, wdt)?;
+                                let raw = read_elem_f32(wb, 0, (r % streams) * dim + c, wdt)?;
                                 if *zero_centered { 1.0_f32 + raw } else { raw }
                             }
                             None => 1.0_f32,

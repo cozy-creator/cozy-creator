@@ -1781,6 +1781,16 @@ impl Calcifer {
         }
     }
 
+    /// Ends the connection to `name` and all that runs over it: the next one is signed with the key as it is then. Answers a last one
+    /// under the key it had.
+    pub(crate) fn cut_link(&self, name: &str) -> Option<Link> {
+        let mut machines = lock(&self.machines);
+        let entry = machines.get_mut(name)?;
+        let last = entry.link.take().and_then(|(_, link)| link.cut());
+        entry.changed.send_replace(());
+        last
+    }
+
     /// Wakes the runs and exports waiting on the machine: what is known of it changed.
     pub(crate) fn touch(&self, name: &str) {
         if let Some(entry) = lock(&self.machines).get(name) {
@@ -2264,13 +2274,13 @@ impl Calcifer {
     }
 
     /// What says the run's time left, from the runs like it before (`eta::Prior`): made once, as it is first followed.
-    fn clock(&self, run: &RunRow, machine: &str) {
+    fn clock(&self, run: &RunRow, machine: &str, started: u64) {
         if run.kind != ::api::calcifer::Kind::Call || lock(&self.live).get(&run.id).is_some_and(|live| live.clock.is_some()) {
             return;
         }
         let prior = self.prior(&run.target, machine, &run.spec);
         let mut clock = eta::Clock::new(prior);
-        if let Some(started) = run.started_at_ms {
+        if started > 0 {
             clock.started(started as f64);
         }
         let mut live = lock(&self.live);
@@ -2470,6 +2480,22 @@ impl Calcifer {
     /// The GPU `machine` has, by name, as it last said; empty: unknown.
     fn gpu_of(&self, machine: &str) -> String {
         self.machines().and_then(|machines| machines.gpu(machine)).unwrap_or_default()
+    }
+
+    /// The Cozy `machine` runs, its build too, as it last said.
+    fn cozy_on(&self, machine: &str) -> Option<String> {
+        self.machines()?.frame(machine).map(|frame| frame.node.version).filter(|version| !version.is_empty())
+    }
+
+    /// `machine`'s `reason` as this computer says it: a machine names itself `<machine>` in the commands its refusal names, and one of
+    /// a built-in's request by another Cozy names both versions.
+    fn said_by(&self, run: &RunRow, machine: &str, reason: &mut Reason) {
+        reason.message = reason.message.replace("<machine>", machine);
+        reason.next.iter_mut().for_each(|next| *next = next.replace("<machine>", machine));
+        if let (Some(builtin), Some(version)) = (run.builtin(), self.cozy_on(machine)) {
+            let peer = matches!(self.store.machine(machine), Ok(Some(row)) if row.trust == store::Trust::Peer);
+            update::other_version(&builtin.package, machine, &version, peer, reason);
+        }
     }
 
     /// Effective per-GPU VRAM cap on `machine`, as its latest Status reported (`0`: uncapped or unknown).
@@ -2882,11 +2908,28 @@ impl Calcifer {
                 }
                 // The machine refuses this controller's key: a run it never accepted fails now;
                 // one it accepted ends only with its outcome, and waits saying so.
+                // A rental asks its Hub for its account's keys every few seconds, so it may take this one at its next look (cl-1630):
+                // a run waits for that, unless the Hub says the rental isn't this account's.
                 Err(Stop::Unauthorized(message)) => {
-                    let said = format!(
-                        "{name} doesn't accept this computer's key ({message}). Pair again: on {name} run `cozy machine share`, here `cozy machine join`."
-                    );
-                    if run.state == State::Accepted {
+                    let rental = machine.kind == ::api::calcifer::MachineKind::Rental;
+                    let ours = match self.machines() {
+                        Some(machines) if rental => !machines.not_this_accounts(&name).await,
+                        _ => rental,
+                    };
+                    let (said, next) = match (rental, ours) {
+                        (true, true) => (
+                            format!("{name} doesn't know this computer's key yet ({message}). It asks its Hub for new keys every few seconds."),
+                            vec![],
+                        ),
+                        (true, false) => (format!("{name} isn't a rental of the account this computer is signed in to."), vec!["cozy machine ls".into()]),
+                        (false, _) => (
+                            format!(
+                                "{name} doesn't accept this computer's key ({message}). Pair again: on {name} run `cozy machine share`, here `cozy machine join`."
+                            ),
+                            vec!["cozy machine join".into()],
+                        ),
+                    };
+                    if run.state == State::Accepted || ours {
                         self.waiting(id, said);
                         pause.wait(wake, Some(&mut changed)).await;
                     } else {
@@ -2894,7 +2937,7 @@ impl Calcifer {
                             code: "machine_unauthorized".into(),
                             message: said,
                             origin: "machine".into(),
-                            next: vec!["cozy machine join".into()],
+                            next,
                             ..Default::default()
                         };
                         match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
@@ -2916,7 +2959,7 @@ impl Calcifer {
                     pause.wait(wake, Some(&mut changed)).await;
                 }
                 Err(Stop::Refused(mut reason)) => {
-                    reason.message = reason.message.replace("<machine>", &name);
+                    self.said_by(&run, &name, &mut reason);
                     match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
                         Ok(events) => self.publish(id, events),
                         Err(e) => warn!(run = %id, "{e}"),
@@ -2999,7 +3042,7 @@ impl Calcifer {
                             row.name
                         ));
                     }
-                    let key = machines::signer(&row.key).map_err(|e| e.into_message())?;
+                    let key = machines::row_signer(&row).map_err(|e| e.into_message())?;
                     let scratch_secret = self
                         .machines()
                         .and_then(|m| crate::machine_client::load_scratch_secret(m.hubs.home()));
@@ -3168,11 +3211,11 @@ impl Calcifer {
                             None => return Ok(()),
                         }
                     }
-                    // A restart while it prepared kept it without its access, which stays off the
+                    // A restart before it began kept it without its access, which stays off the
                     // machine's disk: the same spec sent again brings it, and it prepares on.
                     Ok((state, events)) if state.state == "needs_access" => {
                         // Said in the run's own log: Calcifer's diagnostics hold no run ids.
-                        let said = format!("{machine} restarted while it was preparing this run, so Cozy sent the run's access again");
+                        let said = format!("{machine} restarted before this run began, so Cozy sent the run's access again");
                         if let Ok(noted) = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "info", &said)) {
                             self.publish(&run.id, noted);
                         }
@@ -3192,9 +3235,10 @@ impl Calcifer {
         match self.with_run_store(run.id.as_str(), |store| store.accept(run.id.as_str(), machine, &state))? {
             Acceptance::Fresh(events) => {
                 // Accepted, it waits no more: its in-progress event says so.
-                lock(&self.live)
-                    .get_mut(&run.id)
-                    .map(Live::waits_no_more);
+                if let Some(live) = lock(&self.live).get_mut(&run.id) {
+                    live.waits_no_more();
+                    live.clock = None;
+                }
                 self.publish(&run.id, events);
             }
             Acceptance::Again => {}
@@ -3205,14 +3249,14 @@ impl Calcifer {
         }
         // Its machine answered: what the run waited on before (its machine's silence) is over,
         // and it waits on what its state says now.
-        let state_now = state.state.clone();
+        let (state_now, started) = (state.state.clone(), state.started_at_ms);
         self.machine_waiting(&run.id, state);
         // A run just sent is accepted by the machine's answer; its events follow from the start.
         let stream = match stream {
             Some(stream) => stream,
             None => link.events(&sent, 0).await?,
         };
-        self.clock(run, machine);
+        self.clock(run, machine, started);
         self.time_results(run, machine);
         self.set_bar(run, machine);
         self.follow(run, machine, stream, link, wake, canceled, state_now).await
@@ -3583,7 +3627,10 @@ impl Calcifer {
                     }
                     continue;
                 }
+                // Its machine restarted and lost its access: attached again, it's sent with it (`step`).
+                Frame::State(state) if state.state == "needs_access" => return self.record_batch(id, &mut batch),
                 Frame::State(state) => {
+                    let again = state_now == "running" && unbegun(&state.state);
                     state_now.clone_from(&state.state);
                     let gpus_changed = {
                         let mut live = lock(&self.live);
@@ -3628,11 +3675,19 @@ impl Calcifer {
                     }
                     if state.started_at_ms > 0 {
                         batch.started_at_ms = Some(state.started_at_ms as i64);
+                        batch.cozy = self.cozy_on(machine).map(|version| version.split('+').next().unwrap_or_default().to_owned());
                         if let Some(clock) = lock(&self.live).get_mut(id).and_then(|live| live.clock.as_mut()) {
                             clock.started(state.started_at_ms as f64);
                         }
                     }
                     batch.machine_state = Some(state.state);
+                    // Back in its machine's line, that start is over: recorded before the next one joins the batch.
+                    if again {
+                        if let Some(clock) = lock(&self.live).get_mut(id).and_then(|live| live.clock.as_mut()) {
+                            clock.again();
+                        }
+                        self.record_batch(id, &mut batch)?;
+                    }
                     continue;
                 }
                 Frame::Outcome(mut outcome) => {
@@ -3675,10 +3730,8 @@ impl Calcifer {
                                     .and_then(|frame| frame_gpu_width(&frame, id.as_str()))
                             });
                         }
-                        // A machine names itself `<machine>` in the commands its refusal names: this computer's name for it.
                         if let Some(reason) = outcome.reason.as_mut() {
-                            reason.message = reason.message.replace("<machine>", machine);
-                            reason.next.iter_mut().for_each(|next| *next = next.replace("<machine>", machine));
+                            self.said_by(&row, machine, reason);
                         }
                     }
                     let received = Instant::now();
@@ -4298,6 +4351,11 @@ const STARTING: &str = "starting";
 /// Whether a machine's word for a run says it is over.
 fn finished(state: &str) -> bool {
     matches!(state, "succeeded" | "completed" | "failed" | "canceled")
+}
+
+/// Accepted by its machine, and not running there yet or not anymore.
+fn unbegun(state: &str) -> bool {
+    matches!(state, "queued" | "preparing" | "needs_access" | "starting")
 }
 
 /// Waiting for its turn: in the outbox, or in its machine's line.

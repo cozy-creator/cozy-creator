@@ -1138,6 +1138,10 @@ fn settles(store: &impl crate::store::RunJournal, number: u64, picture: &str) ->
     let product = json!({"output": "image", "index": 0, "rev": 1, "length": picture.len(), "digest": digest, "media_type": "image/png"});
     assert!(store.mark_sent(row.id.as_str(), "rental").unwrap());
     store.accept(row.id.as_str(), "rental", &serde_json::from_value(json!({"id": row.id, "number": 1, "state": "running"})).unwrap()).unwrap();
+    // Its machine is updated after it ran it: that names nothing.
+    for cozy in ["0.29.0", "9.9.9"] {
+        store.observe(row.id.as_str(), crate::store::Batch { cozy: Some(cozy.into()), ..Default::default() }).unwrap();
+    }
     store.settle(row.id.as_str(), &serde_json::from_value(json!({"status": "succeeded", "outputs": [product]})).unwrap(), 1).unwrap();
     (row, digest)
 }
@@ -1164,6 +1168,26 @@ async fn delivers(chat: &Chat, number: u64, made: &str) -> ((crate::store::RunRo
     store.exported(ran.0.id.as_str(), "image", 0, 1, &picture, Default::default()).unwrap();
     tell();
     (ran, picture, unlisted)
+}
+
+/// A machine runs its own Cozy's built-ins (cl-1615): the run asks for no version, so a machine of any takes it, and it and its take name the one that ran.
+#[test]
+fn a_take_names_the_version_its_machine_ran() {
+    deep(async {
+        let chat = Chat::new().await;
+        renders(&chat, 1).await;
+        let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+        let sent = store.run_by_number(1).unwrap().unwrap();
+        let asked = serde_json::to_value(&sent.spec.source).unwrap().to_string();
+        assert!(asked.contains(r#""release":"""#) && !sent.target.contains('@'), "{asked} {}", sent.target);
+        delivers(&chat, 1, "a picture").await;
+        let ran = format!("{}@0.29.0", sent.target);
+        assert_eq!(store.run_by_number(1).unwrap().unwrap().target, ran);
+        let take = || chat.project.folder.lock().unwrap().asset("shot_2").and_then(|held| held.versions.last().cloned());
+        chat.till(|_| take().is_some_and(|take| take.run == Some(1))).await;
+        assert_eq!(take().unwrap().tool, Some(ran));
+        chat.api.down().await.unwrap();
+    });
 }
 
 const MARK: &str = "UNREADABLE-HERE";
@@ -1361,7 +1385,7 @@ fn a_cancel_that_isn_t_saved_leaves_its_render_going() {
             let made = || store.run_by_number(2).unwrap();
             chat.till(|chat| made().is_some() || chat.project.folder.walk_now().unwrap().walk.asks.is_empty()).await;
             let why = chat.project.jobs.board().ended.and_then(|ended| ended.error);
-            assert!(made().is_some_and(|run| run.target.contains("/image@") && run.status.is_none()), "{path}: the render ended: {why:?}");
+            assert!(made().is_some_and(|run| run.target.ends_with("/image") && run.status.is_none()), "{path}: the render ended: {why:?}");
             assert_eq!(chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await.0, 200);
             chat.canceled(2).await;
             chat.api.down().await.unwrap();
@@ -1411,7 +1435,7 @@ fn a_canceled_render_never_runs_with_its_group() {
         assert_eq!(post("cancel", json!({"names": ["shot_1"]})).await.0, 200);
         assert_eq!(post("cancel", json!({"names": ["shot_2"]})).await.0, 200);
         // Where shot_2's quote came later, shot_1 went alone first, and shot_2 may have left before it sent anything.
-        for run in 1..=if first.contains("/image@") { 1 } else { 2 } {
+        for run in 1..=if first.ends_with("/image") { 1 } else { 2 } {
             chat.canceled(run).await;
         }
         chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.is_empty()).await;
@@ -1535,6 +1559,8 @@ fn a_walk_an_older_build_saved_is_read_whole() {
         for work in saved["walk"]["works"].as_object_mut().unwrap().values_mut() {
             work["waits"]["for"]["yes"]["wants"].as_object_mut().unwrap().remove("boxes");
         }
+        // Its counter of what it sent: the takes have those numbers themselves (cl-1573).
+        assert!(saved["walk"].as_object_mut().unwrap().remove("numbered").is_some());
         assert_eq!(serde_json::to_value(&walk).unwrap(), saved, "{build}");
     }
 }
@@ -1545,7 +1571,7 @@ fn the_rest_of_a_saved_walk_is_read_beside_what_cant_be() {
     let text = include_str!("walks/0.30.0-rc.299.json");
     let whole = serde_json::to_value(super::folder::WalkFile::read(text.into())).unwrap();
     for (part, key) in [
-        ("/pending", "9"), ("/walk/asks", ""), ("/walk/asked", "9"), ("/walk/renames", ""), ("/walk/numbered", "9"), ("/walk/runs", "9"), ("/walk/landing", ""), ("/walk/works", "9"),
+        ("/pending", "9"), ("/walk/asks", ""), ("/walk/asked", "9"), ("/walk/renames", ""), ("/walk/runs", "9"), ("/walk/landing", ""), ("/walk/works", "9"),
     ] {
         let mut saved: Value = serde_json::from_str(text).unwrap();
         let (within, name) = part.rsplit_once('/').unwrap();
@@ -1570,19 +1596,10 @@ fn the_rest_of_a_saved_walk_is_read_beside_what_cant_be() {
 /// The warning names the kind and place of a piece it can't read.
 #[test]
 fn the_warning_names_the_place_of_what_cant_be_read() {
-    #[derive(Clone, Default)]
-    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Lines {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().extend_from_slice(bytes); Ok(bytes.len()) }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-    }
-    let lines = Lines::default();
-    let to = lines.clone();
     let mut saved: Value = serde_json::from_str(include_str!("walks/0.30.0-rc.299.json")).unwrap();
     saved["pending"].as_object_mut().unwrap().values_mut().for_each(|pending| pending["version"]["turn"] = json!(MARK));
-    tracing::subscriber::with_default(tracing_subscriber::fmt().with_writer(move || to.clone()).with_max_level(tracing::Level::TRACE).finish(), || {
-        assert_eq!(super::folder::WalkFile::read(saved.to_string()).unread.len(), 1);
-    });
-    let said = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-    assert!(said.contains("Data at line 1, column ") && !said.contains(MARK), "{said}");
+    let error = serde_json::from_str::<super::folder::WalkFile>(&saved.to_string()).unwrap_err();
+    assert!(error.to_string().contains(MARK), "{error}");
+    let said = super::unparsed(&error);
+    assert!(said.starts_with("Data at line 1, column ") && !said.contains(MARK), "{said}");
 }

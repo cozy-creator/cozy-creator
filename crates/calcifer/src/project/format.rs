@@ -964,7 +964,16 @@ impl Doc {
                         }
                     }
                     // Left by a cycle of text assets. What has no tool sends its words nowhere, so it reads nothing by them.
-                    Some((j, None)) if self.assets[j].text.is_some() || asset.tool.is_none() => {}
+                    // A Character's unpinned raw photos track their source boxes as reads without creating upstream render edges.
+                    Some((j, None)) if self.assets[j].text.is_some() => {}
+                    Some((j, None)) if asset.tool.is_none() => {
+                        if asset.character().is_some()
+                            && j != i
+                            && !reads[i].iter().any(|read: &Reading| read.asset == j && read.number.is_none())
+                        {
+                            reads[i].push(Reading { asset: j, number: None, said: self.assets[j].name.clone() });
+                        }
+                    }
                     Some((j, None)) => {
                         if j != i && !upstream[i].contains(&j) {
                             upstream[i].push(j);
@@ -1400,6 +1409,34 @@ impl Doc {
         done
     }
 
+    fn standing_state(&self, i: usize, lock: &Lock) -> (State, Option<Files>) {
+        let asset = &self.assets[i];
+        if asset.character().is_some() {
+            return match asset.select_look(None) {
+                Ok(view) => (State::Pinned { version: None }, Some(view.files())),
+                Err(_) => (State::Missing, None),
+            };
+        }
+        let held = self.held(i, lock);
+        let versions = held.map(|held| held.versions.as_slice()).unwrap_or_default();
+        if let Some(sha256) = &asset.pin {
+            return match asset.selected_version_id.as_deref()
+                .and_then(|id| versions.iter().find(|version| !version.is_failed() && version.id == id && version.main() == Some(sha256)))
+                .or_else(|| asset.selected_version.and_then(|number| versions.iter().find(|version| !version.is_failed() && version.number == number && version.main() == Some(sha256))))
+                .or_else(|| versions.iter().rev().find(|version| !version.is_failed() && version.main() == Some(sha256))) {
+                Some(version) => (State::Pinned { version: Some(version.number) }, Some(version.files.clone())),
+                None => (State::Pinned { version: None }, Some(Files::from([(asset.kind.clone(), sha256.clone())]))),
+            };
+        }
+        if let Some(version) = held.and_then(folder::Asset::latest_succeeded) {
+            return (State::Current(version.number), Some(version.files.clone()));
+        }
+        if asset.hollow && (!asset.description.is_empty() || asset.text.is_some()) {
+            return (State::Words, Some(Files::new()));
+        }
+        (State::Missing, None)
+    }
+
     /// The hash its box approves, else its newest version, else none. A hash that is a version's main file brings the version's whole file
     /// set; one that is none's is just that file.
     pub(crate) fn standing(&self, i: usize, lock: &Lock, done: &[Standing]) -> Standing {
@@ -1412,37 +1449,15 @@ impl Doc {
                 .is_some_and(|ep| ep.basis.is_some() && ep.basis == basis);
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
         let reads = reads.unwrap_or_default();
-        let stand = |state, files| Standing { state, files, inputs: inputs.clone(), reads: reads.clone(), basis: basis.clone(), enhanced };
-        if asset.character().is_some() {
-            return match asset.select_look(None) {
-                Ok(view) => stand(State::Pinned { version: None }, Some(view.files())),
-                Err(_) => stand(State::Missing, None),
-            };
-        }
-        let held = self.held(i, lock);
-        let versions = held.map(|held| held.versions.as_slice()).unwrap_or_default();
-        if let Some(sha256) = &asset.pin {
-            return match asset.selected_version_id.as_deref()
-                .and_then(|id| versions.iter().find(|version| !version.is_failed() && version.id == id && version.main() == Some(sha256)))
-                .or_else(|| asset.selected_version.and_then(|number| versions.iter().find(|version| !version.is_failed() && version.number == number && version.main() == Some(sha256))))
-                .or_else(|| versions.iter().rev().find(|version| !version.is_failed() && version.main() == Some(sha256))) {
-                Some(version) => stand(State::Pinned { version: Some(version.number) }, Some(version.files.clone())),
-                None => stand(State::Pinned { version: None }, Some(Files::from([(asset.kind.clone(), sha256.clone())]))),
-            };
-        }
-        if let Some(version) = held.and_then(folder::Asset::latest_succeeded) {
-            return stand(State::Current(version.number), Some(version.files.clone()));
-        }
-        if asset.hollow && (!asset.description.is_empty() || asset.text.is_some()) {
-            return stand(State::Words, Some(Files::new()));
-        }
-        stand(State::Missing, None)
+        let (state, files) = self.standing_state(i, lock);
+        Standing { state, files, inputs, reads, basis, enhanced }
     }
 
     /// What asset `i` reads now: what each it reads stands on. None while one has nothing; a tool skips what has nothing, and with nothing
     /// to read at all, it waits.
     fn reading(&self, i: usize, lock: &Lock, done: &[Standing]) -> Option<Vec<ReadNow>> {
         let tool = self.tool(i).is_some();
+        let is_character = self.assets[i].character().is_some();
         let mut reads = vec![];
         for read in &self.assets[i].reads {
             let j = read.asset;
@@ -1461,6 +1476,12 @@ impl Doc {
                 continue;
             }
             let name = self.assets[j].name.clone();
+            if is_character {
+                if let Some(files) = self.standing_state(j, lock).1 {
+                    reads.push(ReadNow { name, asset: j, files, number: None });
+                }
+                continue;
+            }
             match &done[j].files {
                 Some(files) => reads.push(ReadNow { name, asset: j, files: files.clone(), number: None }),
                 None if tool => {}

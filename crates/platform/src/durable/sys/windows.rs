@@ -102,6 +102,10 @@ pub(in crate::durable) fn protect_private_dir(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::durable) fn protect_own_dir(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 pub(in crate::durable) fn canonical(path: &Path) -> Result<PathBuf> {
     let canonical = match fs::canonicalize(path) {
         Err(error) if error.raw_os_error() == Some(1005) => {
