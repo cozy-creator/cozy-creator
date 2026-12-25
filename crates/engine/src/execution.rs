@@ -258,6 +258,8 @@ impl Drop for Engine {
 /// run's downloads, provider fetches and package installs.
 struct Preparation {
     stop: Cancel,
+    /// Its run is written as canceled; `stop` hears of it only once no lock is held.
+    canceled: bool,
     committed: bool,
     /// The machine's stop ended it, not its run's cancel.
     interrupted: bool,
@@ -287,18 +289,6 @@ impl Stoppable {
         PreparationHalt { engine: self.engine.clone(), key: self.key.clone(), halt }
     }
 
-    /// Stop it from inside the machine (a prefetch whose owner ended): its bound executor is
-    /// killed now, or at bind when none is bound yet.
-    pub(crate) fn halt(&self) {
-        let (stop, halt) = {
-            let mut preparations = self.engine.preparations.lock().unwrap();
-            let Some(preparation) = preparations.get_mut(&self.key) else { return };
-            (preparation.stop.clone(), preparation.halt.clone())
-        };
-        stop.cancel();
-        if let Some(halt) = halt { let _ = halt(); }
-    }
-
     /// Whether the machine's stop ended it: its run stays preparing, for the next start.
     pub(crate) fn interrupted(&self) -> bool {
         self.engine.preparations.lock().unwrap().get(&self.key).is_some_and(|preparation| preparation.interrupted)
@@ -311,7 +301,7 @@ impl Stoppable {
         let Some(preparation) = preparations.get_mut(&self.key) else {
             return false;
         };
-        preparation.committed = !preparation.stop.is_cancelled();
+        preparation.committed = !preparation.canceled && !preparation.stop.is_cancelled();
         preparation.committed
     }
 }
@@ -357,7 +347,7 @@ fn all_ended(processes: &[Birth]) -> bool {
 /// AFTER releasing `preparations`, `owned`, and `progress` locks (preventing self-thread
 /// re-entrant lock deadlocks when a cancel callback cancels child runs).
 fn stop_preparation(
-    preparations: &HashMap<RunKey, Preparation>,
+    preparations: &mut HashMap<RunKey, Preparation>,
     key: &RunKey,
     journal: impl FnOnce() -> io::Result<Execution>,
 ) -> io::Result<(Execution, Option<Cancel>, Option<Halt>)> {
@@ -369,8 +359,9 @@ fn stop_preparation(
     }
     let record = journal()?;
     let (prep_stop, halt) = preparations
-        .get(key)
+        .get_mut(key)
         .map_or((None, None), |preparation| {
+            preparation.canceled = true;
             (Some(preparation.stop.clone()), preparation.halt.clone())
         });
     Ok((record, prep_stop, halt))
@@ -1096,7 +1087,7 @@ impl Engine {
             if interrupted {
                 stop.cancel();
             }
-            preparations.insert(key.clone(), Preparation { stop: stop.clone(), committed: false, interrupted, halt: None });
+            preparations.insert(key.clone(), Preparation { stop: stop.clone(), canceled: false, committed: false, interrupted, halt: None });
         }
         if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) {
             stop.cancel();
@@ -1582,7 +1573,8 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn as_it_reads(self: &Arc<Self>, table: &'static str, then: impl FnOnce(&mut Journal) -> io::Result<()> + Send + 'static) {
         let engine = Arc::downgrade(self);
-        let then = move || engine.upgrade().unwrap().with_journal(then).unwrap();
+        // Not `with_journal`: that may empty the WAL afterwards, on the readers' connection, which is held here.
+        let then = move || then(&mut engine.upgrade().unwrap().backend.journal.as_ref().unwrap().lock().unwrap()).unwrap();
         self.backend.reader.as_ref().unwrap().lock().unwrap().as_it_reads(table, then);
     }
     pub(crate) fn bind_installation(
@@ -2812,12 +2804,12 @@ impl Engine {
         let scope = self.current_vault_scope();
         let key = RunKey::new(scope.clone(), id);
         let (record, prep_stop, halt, flush, pending_waiters) = {
-            let preparations = self.preparations.lock().unwrap();
+            let mut preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
             let mut flush = JournalFlush::Done;
             let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-            let (mut record, prep_stop, halt) = stop_preparation(&preparations, &key, || {
+            let (mut record, prep_stop, halt) = stop_preparation(&mut preparations, &key, || {
                 if let Some((rec, waiters)) = self.run_table.mutate(&key, |live| {
                     let record = &mut live.record;
                     if record.state.terminal() || record.cancel_actor.is_some() {
@@ -2880,14 +2872,14 @@ impl Engine {
             return self.cancel(&live.id, actor);
         }
         let (record, prior_key, prep_stop, halt, flush) = {
-            let preparations = self.preparations.lock().unwrap();
+            let mut preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
             let ((mut record, prep_stop, halt, prior_key), flush) =
                 self.with_journal_deferred(|journal| {
                     let prior = journal.reserve_run_cancellation(actor, id)?;
                     let prior_key = RunKey::new(scope.clone(), &prior.id);
-                    let (record, prep_stop, halt) = stop_preparation(&preparations, &prior_key, || {
+                    let (record, prep_stop, halt) = stop_preparation(&mut preparations, &prior_key, || {
                         journal.cancel_observed(&prior.id, actor, progress.get(&prior_key))
                     })?;
                     Ok((record, prep_stop, halt, prior_key))
@@ -4878,6 +4870,37 @@ mod tests {
         engine.stop_preparations();
         let late = engine.stoppable("late");
         assert!(late.stop.is_cancelled() && late.interrupted());
+    }
+
+    #[test]
+    fn an_upload_is_either_published_or_canceled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        let accept = |id: &str| {
+            let invocation = crate::journal::Invocation { package: "_/model".into(), entrypoint: "upload".into(), ..Default::default() };
+            let accepting = crate::journal::Accepting { id, digest: &format!("sha256:{:064x}", id.len()), invocation, objects: &[], spec: b"{}" };
+            engine.accept_runs("actor", vec![accepting], false).unwrap().remove(0).unwrap().0.id
+        };
+
+        // Written as canceled, and its stop still waits for the disk.
+        let run = accept("canceled");
+        let upload = engine.stoppable(&run);
+        let cancel = || engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None));
+        let (record, ..) = stop_preparation(&mut engine.preparations.lock().unwrap(), &engine.run_key(&run), cancel).unwrap();
+        assert!(record.state == State::Canceled && !upload.stop.is_cancelled());
+        assert!(!upload.commit(), "a canceled upload was published");
+
+        // Published first: neither cancel reaches it, and it ends as what it is.
+        let run = accept("published");
+        let upload = engine.stoppable(&run);
+        assert!(upload.commit());
+        for refused in [engine.cancel(&run, "actor"), engine.cancel_run("actor", "published")] {
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        }
+        let result = ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+        let ended = engine.end_preparation(&run, Outcome::Completed(result)).unwrap();
+        assert!(ended.state == State::Completed && ended.cancel_actor.is_none());
     }
 
     /// A worker counts each part's bytes from its own start: an answer said in two parts, one after a thought, is whole, and words
