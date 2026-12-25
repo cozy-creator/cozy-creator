@@ -5,7 +5,7 @@ use api::machine::LocalPrivateStorage;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use platform::durable::{sealed, Durable};
 use std::{
-    cell::RefCell,
+    cell::Cell,
     collections::{BTreeSet, HashMap, HashSet},
     io,
     path::Path,
@@ -53,6 +53,8 @@ pub(crate) struct Records {
     /// None once its scope closed.
     connection: Mutex<Option<Connection>>,
     durable: Durable,
+    /// The units that keep it now (`change`), and how many did before.
+    users: Mutex<(usize, u64)>,
 }
 
 impl Records {
@@ -81,9 +83,9 @@ impl Records {
         sealed::flushed_by(&connection, &durable).map_err(failed)?;
         ensure_objects_client_sealed_column(&connection)?;
         crate::private_journal::adopt_files(&mut connection, area)?;
-        // From here on a write is one try: the machine's own journal is locked meanwhile, and all its runs wait for that.
+        // From here on a write is one try: whoever has the file open may keep it for as long as it likes, and its run then says so.
         connection.busy_timeout(std::time::Duration::ZERO).map_err(failed)?;
-        Ok(Self { connection: Mutex::new(Some(connection)), durable })
+        Ok(Self { connection: Mutex::new(Some(connection)), durable, users: Mutex::default() })
     }
 
     #[cfg(test)]
@@ -106,10 +108,30 @@ impl Records {
     pub(crate) fn keep(&self) -> io::Result<()> {
         self.connection.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(Ok(()), sealed::keep).map_err(failed)
     }
-    pub(crate) fn let_go(&self) {
-        if let Some(Err(error)) = self.connection.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(sealed::let_go) {
+    /// The project had no unfinished run once `turn` units had kept it: others may write here again, unless more did since, or others
+    /// than the `mine` that ask are at it.
+    pub(crate) fn let_go(&self, turn: u64, mine: usize) {
+        let open = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        if *self.users() != (mine, turn) {
+            return;
+        }
+        if let Some(Err(error)) = open.as_ref().map(sealed::let_go) {
             tracing::warn!("other programs still can't write to a project's records: {}", crate::private_io::kind(&failed(error)));
         }
+    }
+
+    /// How many units kept the project so far.
+    pub(crate) fn turn(&self) -> u64 {
+        self.users().1
+    }
+    /// A unit that kept the project has written the run it accepted, or accepted none.
+    pub(crate) fn kept(&self) {
+        let mut users = self.users();
+        *users = (users.0 - 1, users.1 + 1);
+    }
+    /// Never held while the folder is asked.
+    fn users(&self) -> std::sync::MutexGuard<'_, (usize, u64)> {
+        self.users.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// After the work in hand: everything on disk and the file let go, so its folder can be unmounted, copied or moved.
@@ -121,86 +143,74 @@ impl Records {
     }
 }
 
-/// `work` on the project's database, under its verified scope. What it wrote is on disk when this returns, or once the unit it is
-/// part of is (`together`).
+thread_local! {
+    static UNWAITED: Cell<bool> = const { Cell::new(false) };
+}
+/// `work`, none of whose writes to a project's database is waited for here: the next one that is takes them to the disk too.
+pub(crate) fn unwaited<T>(work: impl FnOnce() -> T) -> T {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            UNWAITED.set(self.0);
+        }
+    }
+    let _before = Before(UNWAITED.replace(true));
+    work()
+}
+
+/// `work` on the project's database, under its verified scope. What it wrote is on disk when this returns, but for [`unwaited`].
 pub(crate) fn on<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&mut Connection) -> io::Result<T>) -> io::Result<T> {
-    let records = crate::private_io::records(scope)?;
-    let (done, commit) = crate::private_io::asking(crate::private_io::Asked::Records, &scope.view_root, || {
-        let mut open = records.connection.lock().unwrap_or_else(|e| e.into_inner());
-        let connection = open.as_mut().ok_or_else(|| io::Error::other("the project is closed"))?;
-        let before = connection.total_changes();
-        let done = work(connection);
-        Ok((done, (connection.total_changes() != before).then(|| records.durable.committed())))
-    })?;
-    let done = done?;
-    if let Some(commit) = commit {
-        settle(records, commit)?;
+    let (done, wrote) = with(scope, |_, connection| work(connection))?;
+    if let Some((records, commit)) = wrote.filter(|_| !UNWAITED.get()) {
+        on_disk(&records, commit)?;
     }
     Ok(done)
 }
 
-thread_local! {
-    /// What the unit running on this thread wrote to projects (`together`).
-    static OWED: RefCell<Option<Owed>> = const { RefCell::new(None) };
-}
-
-fn settle(records: Arc<Records>, commit: u64) -> io::Result<()> {
-    let alone = OWED.with_borrow_mut(|owed| match owed {
-        Some(owed) => {
-            owed.commits.push((records, commit));
-            None
+/// `work` on the project's database, all of it or nothing, for a unit of the machine's journal (`private_journal::unit`); on disk when
+/// this returns, if it is `durable`. If the unit `keeps` the project, no other program writes there from now on (`Records::kept`).
+pub(crate) fn change(scope: &LocalPrivateStorage, keeps: bool, durable: bool, work: impl FnOnce(&Connection) -> io::Result<()>) -> io::Result<()> {
+    let _at_work = crate::private_io::at_work(&scope.project_id);
+    let ((), wrote) = with(scope, |records, connection| {
+        if keeps {
+            records.users().0 += 1;
         }
-        None => Some(records),
-    });
-    alone.map_or(Ok(()), |records| records.durable.wait(commit).map_err(|error| crate::journal::not_written(&error)))
-}
-
-/// The payload `id` is the running unit's.
-pub(crate) fn wrote(scope: &LocalPrivateStorage, id: &str) {
-    OWED.with_borrow_mut(|owed| {
-        if let Some(owed) = owed {
-            owed.payloads.push((scope.clone(), id.to_owned()));
+        let kept = if keeps { sealed::keep(connection).map_err(failed) } else { Ok(()) };
+        let done = kept.and_then(|()| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+            work(&tx)?;
+            tx.commit().map_err(failed)
+        });
+        if done.is_err() && keeps {
+            records.users().0 -= 1;
         }
-    });
+        done
+    })?;
+    let Some((records, commit)) = wrote.filter(|_| durable) else { return Ok(()) };
+    let flushed = on_disk(&records, commit);
+    if flushed.is_err() && keeps {
+        records.users().0 -= 1;
+    }
+    flushed
 }
 
-/// The project writes of a unit, not flushed yet. Dropped, they are kept by the project's next flush.
-#[derive(Default)]
-pub(crate) struct Owed {
-    commits: Vec<(Arc<Records>, u64)>,
-    payloads: Vec<(LocalPrivateStorage, String)>,
+/// What `work` answers, and the commit it made, if any.
+type Wrote = Option<(Arc<Records>, u64)>;
+fn with<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&Records, &mut Connection) -> io::Result<T>) -> io::Result<(T, Wrote)> {
+    let records = crate::private_io::records(scope)?;
+    crate::private_io::asking(crate::private_io::Asked::Records, scope, || {
+        let mut open = records.connection.lock().unwrap_or_else(|e| e.into_inner());
+        let connection = open.as_mut().ok_or_else(|| io::Error::other("the project is closed"))?;
+        let before = connection.total_changes();
+        let done = work(&records, connection)?;
+        let wrote = connection.total_changes() != before;
+        drop(open);
+        Ok((done, wrote.then(|| (records.clone(), records.durable.committed()))))
+    })
 }
 
-impl Owed {
-    /// Returns once they are on disk; inside another unit, they are that one's.
-    pub(crate) fn wait(&mut self) -> io::Result<()> {
-        std::mem::take(&mut self.commits).into_iter().try_for_each(|(records, commit)| settle(records, commit))
-    }
-    /// Its payloads, which no row names, go again. One that can't go now stays, and nothing reads it.
-    pub(crate) fn take_back(self) {
-        drop(together(|| {
-            for (scope, id) in &self.payloads {
-                crate::private_io::not_written(scope, id);
-                let _ = on(scope, |project| project.execute("DELETE FROM payloads WHERE id=?1", [id]).map_err(failed));
-            }
-        }));
-    }
-}
-
-/// `work`, its project writes flushed at once by the caller: before the machine journal commits what names them, so a power loss
-/// leaves no row without its payload.
-pub(crate) fn together<T>(work: impl FnOnce() -> T) -> (T, Owed) {
-    struct Outer(Option<Owed>);
-    impl Drop for Outer {
-        fn drop(&mut self) {
-            OWED.set(self.0.take());
-        }
-    }
-    let outer = Outer(OWED.replace(Some(Owed::default())));
-    let done = work();
-    let owed = OWED.take().unwrap_or_default();
-    drop(outer);
-    (done, owed)
+fn on_disk(records: &Records, commit: u64) -> io::Result<()> {
+    records.durable.wait(commit).map_err(|error| crate::journal::not_written(&error))
 }
 
 /// Ensures pre-existing `objects` tables carry the additive `client_sealed` column.

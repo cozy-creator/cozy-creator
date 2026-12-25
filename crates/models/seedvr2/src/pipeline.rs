@@ -220,7 +220,7 @@ pub(crate) fn match_colors(
             }
         });
         out_frames.push(RgbImage { width, height, data });
-        req.progress(ti + 1, sources.len(), "");
+        req.count(ti + 1, sources.len(), "frames");
     }
 
     Ok(out_frames)

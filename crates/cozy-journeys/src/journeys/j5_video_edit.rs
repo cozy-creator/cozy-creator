@@ -28,7 +28,7 @@ pub(crate) fn build_video_shot_yaml(node_name: &str, video_tool: &str, prompt: &
     )
 }
 
-/// Verified companion `.otio` OpenTimelineIO timeline artifact (`M12`).
+/// Verified companion `.otio` OpenTimelineIO timeline artifact.
 #[derive(Clone, Debug)]
 pub struct ValidatedOtio {
     pub path: PathBuf,
@@ -37,7 +37,7 @@ pub struct ValidatedOtio {
     pub doc: Value,
 }
 
-/// Validate that a `cozy/edit` output's duration matches the requested frame count and FPS (`M11`).
+/// Validate that a `cozy/edit` output's duration matches the requested frame count and FPS.
 pub fn validate_cut_duration_parity(
     metrics: &VideoMetrics,
     requested_frames: usize,
@@ -60,7 +60,7 @@ pub fn validate_cut_duration_parity(
 }
 
 /// Validate companion `.otio` OpenTimelineIO artifact presence, JSON parseability, `OTIO_SCHEMA`
-/// (`Timeline.*`), and non-empty tracks stack (`M12`).
+/// (`Timeline.*`), and non-empty tracks stack.
 pub fn validate_otio_companion(candidates: &[PathBuf]) -> Result<ValidatedOtio, JourneyError> {
     let otio_path = candidates
         .iter()

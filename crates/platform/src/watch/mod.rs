@@ -96,7 +96,7 @@ impl Watcher {
                     match watch.wait(None) {
                         Ok(true) if !ended.load(Ordering::Acquire) => changed(),
                         Ok(_) => {}
-                        Err(error) => return tracing::warn!("{named}: watching ends: {error}"),
+                        Err(error) => return tracing::warn!("{named}: watching ends: {}", error.cause()),
                     }
                 }
             })

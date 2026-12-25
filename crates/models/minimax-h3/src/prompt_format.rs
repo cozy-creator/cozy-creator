@@ -136,11 +136,25 @@ impl PromptReference {
     pub fn with_source_index(mut self, index: usize) -> Self { self.source_index = Some(index); self }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentCallOptions {
     pub forced: BTreeSet<String>,
     pub keyframes: bool,
     pub continues: bool,
+    /// When `false` (`audio = "original"` or `"mute"`), suppress `<Audio N>` slot synthesis,
+    /// `audio reuse`/`audio reference` task tags, and unmatched `<Audio N>` warnings.
+    pub generate_audio: bool,
+}
+
+impl Default for SegmentCallOptions {
+    fn default() -> Self {
+        Self {
+            forced: BTreeSet::new(),
+            keyframes: false,
+            continues: false,
+            generate_audio: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +261,137 @@ pub fn encoder_prompt(is_fl2va: bool, prompt: &str) -> String {
     if trimmed.is_empty() { line.to_owned() } else { format!("{trimmed}\n\n{line}") }
 }
 
+/// Deterministically enforce silent audio sections (`overall_soundscape: N/A` and
+/// `non_diegetic_music: N/A`) when MiniMax-H3 is not generating target audio (`audio = "original"`
+/// or `"mute"`), stripping dangling soundtrack-copy / `<Audio N>` directives so the joint A/V DiT
+/// does not hallucinate speech, lip-sync, or background music (`cr-609`).
+pub fn enforce_silent_audio_sections(is_fl2va: bool, prompt: &str) -> String {
+    if is_fl2va {
+        let mut kept: Vec<String> = Vec::new();
+        let mut skipping_audio_sec = false;
+        for line in prompt.lines() {
+            if let Some(p) = parse_section_line(line) {
+                skipping_audio_sec =
+                    matches!(p.canonical, "overall_soundscape" | "non_diegetic_music");
+                if skipping_audio_sec {
+                    continue;
+                }
+            }
+            if !skipping_audio_sec {
+                kept.push(line.to_owned());
+            }
+        }
+        let body = kept.join("\n");
+        let trimmed = body.trim_end();
+        return if trimmed.is_empty() {
+            "overall_soundscape: N/A\n\nnon_diegetic_music: N/A".to_owned()
+        } else {
+            format!("{trimmed}\n\noverall_soundscape: N/A\n\nnon_diegetic_music: N/A")
+        };
+    }
+
+    let sections = parse_sections(prompt);
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for name in ["subject_definitions", "retention_analysis"] {
+        if let Some(&span) = sections.get(name) {
+            let raw = &prompt[span.body_start..span.body_end];
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let lines: Vec<&str> = trimmed.lines().collect();
+                let kept: Vec<&str> = lines
+                    .iter()
+                    .copied()
+                    .filter(|l| !is_standalone_audio_copy_line(l))
+                    .collect();
+                if kept.len() != lines.len() {
+                    if kept.iter().all(|l| l.trim().is_empty()) {
+                        edits.push((span.header_start, span.body_end, String::new()));
+                    } else {
+                        let rel = raw.find(trimmed).unwrap_or(0);
+                        edits.push((
+                            span.body_start + rel,
+                            span.body_start + rel + trimmed.len(),
+                            kept.join("\n"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(&span) = sections.get("summary") {
+        let raw = &prompt[span.body_start..span.body_end];
+        let trimmed = raw.trim();
+        let cleaned = strip_audio_tasks_from_summary(trimmed);
+        if cleaned != trimmed {
+            let rel = raw.find(trimmed).unwrap_or(0);
+            edits.push((
+                span.body_start + rel,
+                span.body_start + rel + trimmed.len(),
+                cleaned,
+            ));
+        }
+    }
+    for name in ["overall_soundscape", "non_diegetic_music"] {
+        if let Some(&span) = sections.get(name) {
+            let raw = &prompt[span.body_start..span.body_end];
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                edits.push((span.body_start, span.body_start, "\nN/A".to_owned()));
+            } else if !trimmed.eq_ignore_ascii_case("N/A") {
+                let rel = raw.find(trimmed).unwrap_or(0);
+                edits.push((
+                    span.body_start + rel,
+                    span.body_start + rel + trimmed.len(),
+                    "N/A".to_owned(),
+                ));
+            }
+        }
+    }
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = prompt.to_owned();
+    for (start, end, rep) in edits {
+        out.replace_range(start..end, &rep);
+    }
+    fill_sections(&out, &[("overall_soundscape", "N/A"), ("non_diegetic_music", "N/A")])
+}
+
+fn is_standalone_audio_copy_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
+    if let Some((inner, _)) = leading_mention(trimmed)
+        && parse_media_label(&name_key(inner)).is_some_and(|(k, _)| k == "audio")
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("soundtrack of the guide plate:")
+        || lower.starts_with("the synchronized soundtrack of the guide plate")
+        || lower.starts_with("synchronized soundtrack of the guide plate:")
+}
+
+fn strip_audio_tasks_from_summary(summary: &str) -> String {
+    let trimmed = summary.trim();
+    let Some((inside, rest)) = trimmed.strip_prefix('[').and_then(|r| r.split_once(']')) else {
+        return summary.to_owned();
+    };
+    if inside.contains('\n') || !has_summary_tasks(trimmed) {
+        return summary.to_owned();
+    }
+    let kept: Vec<&str> = inside
+        .split('+')
+        .map(str::trim)
+        .filter(|t| !t.eq_ignore_ascii_case("audio reuse") && !t.eq_ignore_ascii_case("audio reference"))
+        .collect();
+    if kept.is_empty() {
+        return rest.trim_start().to_owned();
+    }
+    let tag = kept.join(" + ");
+    if rest.trim().is_empty() {
+        format!("[{tag}]")
+    } else {
+        format!("[{tag}]{rest}")
+    }
+}
+
 /// Format a base T2VA/I2VA/FL2VA/L2VA prompt per upstream base guide (never forcing
 /// `overall_soundscape: N/A`, always guarding `non_diegetic_music: N/A`).
 pub fn fl2va_prompt(
@@ -291,7 +436,24 @@ pub fn segment_call(
 ) -> SegmentCall {
     use PromptReferenceKind as K;
 
-    let index = RefIndex::new(references);
+    let filtered_refs: Vec<PromptReference>;
+    let effective_refs: &[PromptReference] = if options.generate_audio {
+        references
+    } else {
+        filtered_refs = references
+            .iter()
+            .filter(|r| r.kind != K::Audio)
+            .cloned()
+            .map(|mut r| {
+                r.use_audio = false;
+                r.has_voice = false;
+                r
+            })
+            .collect();
+        &filtered_refs
+    };
+
+    let index = RefIndex::new(effective_refs);
     if index.pool.is_empty() {
         return SegmentCall { prompt: fl2va_text(text), references: Vec::new(), warnings: Vec::new() };
     }
@@ -301,7 +463,9 @@ pub fn segment_call(
     for (_, _, inner) in find_mentions(text) {
         if let Some(idx) = index.lookup(inner) {
             named.insert(index.pool[idx].name.clone());
-        } else if parse_media_label(&name_key(inner)).is_some() {
+        } else if let Some((kind, _)) = parse_media_label(&name_key(inner))
+            && (options.generate_audio || kind != "audio")
+        {
             let full = format!("<{inner}>");
             if unmatched_seen.insert(full.clone()) { unmatched.push(full); }
         }
@@ -393,14 +557,18 @@ pub fn segment_call(
 
     for r in used.iter().filter(|r| r.kind != K::AnchorVideo) {
         let slot = slot_of(&r.name, r.kind.slot_kind());
-        if r.kind == K::Audio || r.use_audio {
+        if options.generate_audio && (r.kind == K::Audio || r.use_audio) {
             tasks.insert(if r.voice_owner.is_none() && copied_audio.contains(&r.name) {
                 "audio reuse"
             } else {
                 "audio reference"
             });
         }
-        if r.kind == K::Video && r.use_audio && !own.contains(&(r.name.clone(), "audio")) {
+        if options.generate_audio
+            && r.kind == K::Video
+            && r.use_audio
+            && !own.contains(&(r.name.clone(), "audio"))
+        {
             definitions.push(format!("{} is the synchronized audio track of {slot}.", slot_of(&r.name, "audio")));
         }
         if own.contains(&(r.name.clone(), r.kind.slot_kind())) {
@@ -1124,5 +1292,26 @@ detailed_description:
         assert!(fl2va.contains("non_diegetic_music: N/A"));
         assert!(!fl2va.contains("overall_soundscape:"));
         assert_eq!(fl2va_prompt(&fl2va, true, true, 10.0), fl2va);
+
+        // Silent-audio enforcement overwrites invented soundscape/music on both Ref2VA and FL2VA
+        // while preserving untouched Ref2VA line breaks and section order (`cr-608`, `cr-609`).
+        let silent_fl2va = enforce_silent_audio_sections(
+            true,
+            "integrated_multimodal_description: [Shot 1] Dancer moves.\n\noverall_soundscape: Talking.\n\nnon_diegetic_music: Jazz.",
+        );
+        assert!(silent_fl2va.contains("overall_soundscape: N/A"));
+        assert!(silent_fl2va.contains("non_diegetic_music: N/A"));
+        assert!(!silent_fl2va.contains("Talking"));
+        assert!(!silent_fl2va.contains("Jazz"));
+
+        let silent_ref2va = enforce_silent_audio_sections(
+            false,
+            "body_swap:\n\nsubject_definitions:\n<Hero> is shown in <Picture 1>.\n<Audio 1> is the synchronized audio track.\n\n\nsummary:\n[video editing + reference generation + audio reuse] Swap.\n\nretention_analysis:\n<Hero>: fully_preserved.\n<Audio 1>: fully_copy.\n\ndetailed_description:\n[Shot 1] Moves cleanly.\n\noverall_soundscape:\nStudio chatter.\n\nnon_diegetic_music:\nPop beat.",
+        );
+        assert!(silent_ref2va.contains("body_swap:\n\nsubject_definitions:\n<Hero> is shown in <Picture 1>.\n\n\nsummary:\n[video editing + reference generation] Swap."));
+        assert!(!silent_ref2va.contains("<Audio 1>"));
+        assert!(!silent_ref2va.contains("Studio chatter"));
+        assert!(!silent_ref2va.contains("Pop beat"));
+        assert!(silent_ref2va.contains("overall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A"));
     }
 }

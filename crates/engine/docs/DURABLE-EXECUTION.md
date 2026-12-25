@@ -106,9 +106,9 @@ commit. A crash before that custody remains an owner-loss failure, with no repla
 The reusable codec retains its generation and an open stderr handle before session return,
 so idle executor shutdown cannot invalidate its runtime handles, log or input files.
 
-`gpu_returned`, `output_cancelled` and `output_finished` are machine journal log phases in the
-same transactions as process detachment, accepted cancellation and terminal commit. Each has a
-machine `at_ns` timestamp; its log cursor precedes the state snapshot cursor. Remote observers
+`output_cancelled` and `output_finished` are machine journal log phases in the same transactions as
+accepted cancellation and terminal commit; `gpu_returned` is written once the row says that the process
+is detached, by the thread that writes the project's history. Each has a machine `at_ns` timestamp; its log cursor precedes the state snapshot cursor. Remote observers
 must compare these machine times, not controller/Hub settlement clocks. `output_finished`
 includes custody and the serialized terminal decision, including early cancellation and failure.
 
@@ -151,7 +151,8 @@ fails as `machine_disk_full`, one it refuses a write of as `machine_disk_failed`
 Write objects: each verified object gets a TensorFS object root (`roots/objects/<sha>.json`)
 before its Write is acknowledged, and a run's references (`run_objects`: its inputs, tree members
 and local source; a parent's adopted child results) commit with its acceptance. A project's run
-keeps this bookkeeping (uploads, uses, run objects, held memos) and its journal payloads in `<view>/.vault-machine/objects.sqlite3`,
+keeps this bookkeeping (uploads, uses, run objects, held memos) and its journal payloads (what a run is and
+made, not where it stands: that is in its row of the machine journal alone, `journal::STANDS`) in `<view>/.vault-machine/objects.sqlite3`,
 opened once, under its verified scope, and closed with it; the machine journal holds only unscoped runs'. Any program may read that file at any time. While
 the project has an unfinished run here, the machine keeps SQLite's lock on writing to it (`sealed::keep`), so that no program comes between
 a run and its records; others may write again once the last run has ended and its outcome is written. If one writes as a run is sent, or as a project with

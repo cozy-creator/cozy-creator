@@ -732,6 +732,13 @@ pub(crate) async fn find_scoped(api: &Arc<Api>, project: Option<&str>, key: &str
     Ok(row)
 }
 
+/// Run `id` of `project` as it stands, for who waits for its end and may have missed it. An error if the project was locked, its
+/// folder isn't where it was, or the run was deleted.
+pub(crate) async fn as_it_stands(api: &Arc<Api>, project: Option<&str>, id: &RunId) -> Result<Run, Error> {
+    let row = find_scoped(api, project, id.as_str()).await.map_err(|refusal| refusal.0)?;
+    api.calcifer.record(&row).map_err(|e| Refusal::from(e).0)
+}
+
 #[derive(Default, Deserialize)]
 pub(crate) struct Listing {
     status: Option<Status>,
@@ -760,7 +767,7 @@ pub(crate) async fn project_list(State(api): State<Arc<Api>>, Path(project): Pat
 async fn list_scoped(api: &Arc<Api>, project: &str, listing: Listing) -> Result<Json<RunList>, Refusal> {
     let journal = crate::store::RunStore::Project(api.projects.store(api, project).await.map_err(|error| {
         if !matches!(error.code.as_str(), "project_locked" | "project_busy" | "project_unknown") {
-            warn!(project = %project, code = %error.code, "cannot open project for run listing: {}", error.message);
+            warn!(code = %error.code, "cannot open a project for run listing");
         }
         Refusal(error)
     })?);

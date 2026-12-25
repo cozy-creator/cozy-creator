@@ -1103,6 +1103,7 @@ impl InProcessHost {
                     .as_ref()
                     .map(|writer| writer.lock().unwrap_or_else(|e| e.into_inner()).owner_release())
             });
+        let projects = live.as_ref().map(|live| live.runs.service.engine.projects()).unwrap_or_default();
         drop(store_writer);
         drop(live);
         let on_current_thread_runtime = tokio::runtime::Handle::try_current()
@@ -1110,7 +1111,9 @@ impl InProcessHost {
         if let Some(release) = store_release {
             if !release.is_released() && !on_current_thread_runtime {
                 tracing::info!(store = %release.root().display(), holders = release.active_holders(), "the stop waits for the store's last holders");
-                release.wait();
+                for project in crate::private_io::wait_out(&projects, || release.is_released()) {
+                    tracing::warn!(project, "its folder doesn't answer: the stop leaves what waits for it");
+                }
             }
         }
         let _ = self.locks.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1263,6 +1266,12 @@ impl InProcessMachine {
             Error::forbidden("private_storage_scope", "no private workspace was selected")
         })?;
         Ok(())
+    }
+
+    /// As it starts: forgets the encrypted projects of which `gone` says that no folder holds them any more. This machine's journal
+    /// doesn't say where they were.
+    pub fn forget_gone(&self, gone: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
+        if let Ok(live) = self.live() { live.runs.service.engine.forget_gone_projects(Some(gone)); }
     }
 
     /// Notifies the local machine that project `project`'s folder is gone.
@@ -3534,7 +3543,8 @@ mod tests {
         let mut host = host;
         use v1::RequestPriority::{Background, Interactive, Speculative};
         // Only Cozy's own functions run as interactive.
-        for (id, ahead, asked, ran_at) in [("running", "", Speculative, Speculative), ("compiling", &*slow_to_compile, Interactive, Background)] {
+        let cases = [("running", "", Speculative, Speculative), ("compiling", &*slow_to_compile, Interactive, Background), ("silent", "", Speculative, Speculative)];
+        for (id, ahead, asked, ran_at) in cases {
             drop(held.take());
             let machine = host.machine().with_private(project.clone(), token.clone());
             let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
@@ -3555,7 +3565,8 @@ mod tests {
             while !matches!(events.next().await.unwrap().unwrap().event, v1::Event::State(run) if run.state == "running") {}
             drop(events);
             let compiled = |host: &InProcessHost| host.live().unwrap().runs.service.pool().unwrap().wasm_packages().cached_count();
-            while id == "running" && compiled(&host) < 2 {
+            // The first machine has compiled the one above too.
+            while compiled(&host) < match id { "running" => 2, "silent" => 1, _ => 0 } {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
 
@@ -3572,13 +3583,34 @@ mod tests {
             });
             // Its own thread: a stop that never ends fails this test instead of hanging it.
             let (stopped, stop) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                host.shutdown();
-                let _ = stopped.send(());
-            });
-            assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
+            let stops = move || {
+                std::thread::spawn(move || {
+                    host.shutdown();
+                    let _ = stopped.send(());
+                });
+                stop.recv_timeout(Duration::from_secs(60)).is_ok()
+            };
+            // The stop leaves what waits for a folder that doesn't answer (cl-1529).
+            let ended = match id {
+                "silent" => {
+                    let marker = std::fs::read(project.view_root.join(v1::LOCAL_PRIVATE_MARKER)).unwrap();
+                    let folder = crate::execution::tests::Silent::at(&project.view_root);
+                    let (ended, waiting) = folder.during(stops);
+                    folder.answers(waiting, &marker);
+                    ended
+                }
+                _ => stops(),
+            };
+            assert!(ended, "the stop still waits for the store");
             held = Some(writes.join().unwrap());
-            host = InProcessMachine::boot_local(opts()).await.unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            host = loop {
+                match InProcessMachine::boot_local(opts()).await {
+                    // What waited for the folder is on its way out.
+                    Err(_) if id == "silent" && std::time::Instant::now() < until => tokio::time::sleep(Duration::from_millis(20)).await,
+                    booted => break booted.unwrap(),
+                }
+            };
             let mut events = host.machine().with_private(project.clone(), token.clone()).events(id, 0).await.unwrap();
             let ended = loop {
                 if let v1::Event::Outcome(ended) = events.next().await.expect("its outcome is written").unwrap().event {

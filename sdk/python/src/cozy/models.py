@@ -736,7 +736,6 @@ class Flux3KleinGenerateRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateRegionsItem]
-    prompt_drafting: bool
     guidance: float | None
     negative_prompt: str | None
     edit_frame: None | Flux3KleinGenerateEditFrame
@@ -766,7 +765,6 @@ class Flux3KleinGenerateTurboRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateTurboRegionsItem]
-    prompt_drafting: bool
     edit_frame: None | Flux3KleinGenerateTurboEditFrame
 
 
@@ -794,7 +792,6 @@ class Flux3KleinImageRequest(TypedDict, total=False):
     seed: int | None
     boxes: Mapping[str, Sequence[float]]
     regions: None | Sequence[Flux3KleinImageRegionsItem]
-    prompt_drafting: bool
     edit_frame: None | Flux3KleinImageEditFrame
 
 
@@ -821,6 +818,7 @@ class MinimaxH3EditRequest(TypedDict, total=False):
 
     plate: MediaInput
     edit: Literal["character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit"]
+    audio: Literal["original", "generate", "mute"]
     prompt: PromptInput
     duration_s: float | None
     turbo: bool
@@ -864,6 +862,7 @@ class MinimaxH3GenerateRequest(TypedDict, total=False):
     first_frame: MediaInput | None
     last_frame: MediaInput | None
     turbo: bool
+    audio: Literal["generate", "original", "mute"]
     quality: Literal["draft", "standard", "full"]
     steps: int | None
     carried_frames: Literal[22, 39, 56]
@@ -1082,6 +1081,7 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     edit_mode: str | None
     checkpoint: str | None
     loras: Sequence[str]
+    inferable_params: Sequence[JsonValue]
 
 
 class QwenImage2GenerateEditFrame(TypedDict, total=False):

@@ -19,6 +19,7 @@ pub(crate) struct SourceMedia {
     pub(crate) fps: Rate,
     pub(crate) total_frames: u32,
     pub(crate) duration_s: f64,
+    pub(crate) has_audio: bool,
     pub(crate) shots: Vec<Shot>,
 }
 
@@ -230,6 +231,7 @@ pub(crate) fn inspect(
         fps,
         total_frames,
         duration_s: duration,
+        has_audio: probe.has_audio,
         shots,
     })
 }

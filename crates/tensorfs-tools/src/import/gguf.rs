@@ -27,7 +27,7 @@ use serde_json::Value as Json;
 
 use crate::err::{refuse, Code, Result};
 use crate::format::decode::ggml::{blocks_shape, Type};
-use crate::format::{Dtype, Encoding};
+use crate::format::{Dtype, Encoding, GgufWords};
 use crate::gguf_names;
 
 /// The dtype of an unblocked ggml type, stored as a plain tensor.
@@ -505,6 +505,25 @@ pub(crate) struct Meta {
 impl Meta {
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("the record serializes")
+    }
+
+    /// What to say of its own tokenizer, where no other is there: that this version doesn't know its kind, or that the file
+    /// doesn't say of which it is.
+    pub(crate) fn tokenizer_doubt(&self) -> Option<String> {
+        let text = |key: &str| self.kv.iter().find(|(name, ..)| name == key).and_then(|(.., value)| value.as_str());
+        text("tokenizer.ggml.model").filter(|model| *model == "gpt2")?;
+        let kind = text("tokenizer.ggml.pre").unwrap_or_default();
+        match GgufWords::named(kind) {
+            None => Some(format!(
+                "this version of Cozy doesn't know its kind of tokenizer ({kind:?}), so it can't run it as a language model"
+            )),
+            Some(_) if matches!(kind, "" | "default") => Some(
+                "the file doesn't say how its tokenizer cuts a text into words. As a language model it may answer worse than it \
+                 should. If it does, take the model from the repository the file was made from, which has its tokenizer.json"
+                    .to_owned(),
+            ),
+            Some(_) => None,
+        }
     }
 
     /// With each tensor under the key it is stored by (`kept`: by its planned one), and no place for one whose bytes changed.

@@ -332,11 +332,16 @@ export function buildApplyEditFramePatch({
   currentValues,
   defaultPreserveInterior,
 }: ApplyEditFramePatchInput): Record<string, unknown> {
+  const outpaint = isOutpaintRect(frame)
   const preserveInterior =
-    isOutpaintRect(frame) && (frame.preserve_interior ?? defaultPreserveInterior ?? !view.ui.hereWords)
+    outpaint && (frame.preserve_interior ?? defaultPreserveInterior ?? !view.ui.hereWords)
+  // Preserve explicit `preserve_interior: false` from CropOverlay so Qwen-4 parameter inference
+  // (`xs-291`) never treats an explicit Canvas uncheck as unset and re-enables interior locking.
   const editFrame: CropRect = preserveInterior
     ? { x: frame.x, y: frame.y, w: frame.w, h: frame.h, preserve_interior: true }
-    : { x: frame.x, y: frame.y, w: frame.w, h: frame.h }
+    : outpaint && frame.preserve_interior === false
+      ? { x: frame.x, y: frame.y, w: frame.w, h: frame.h, preserve_interior: false }
+      : { x: frame.x, y: frame.y, w: frame.w, h: frame.h }
   const nextFields: Record<string, unknown> = {
     edit_frame: editFrame,
   }

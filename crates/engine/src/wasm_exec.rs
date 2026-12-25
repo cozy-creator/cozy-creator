@@ -169,26 +169,17 @@ impl CompiledPackageCache {
     }
 
     /// Sweeps orphaned `wasm-pin:*` leases across every currently accessible journal scope
-    /// (global, every unlocked sealed-vault scope, and every currently open local private project),
+    /// (global, every unlocked sealed-vault scope, and every currently open local private project, on that project's own thread),
     /// strictly preserving leases belonging to currently active in-process `.wasm` runs and all
     /// non-`wasm-pin:*` client leases (`lease-*`).
-    pub(crate) fn sweep_stale_leases(&self, engine: &Engine) -> io::Result<usize> {
+    pub(crate) fn sweep_stale_leases(self: &Arc<Self>, engine: &Arc<Engine>) -> io::Result<usize> {
         let mut total = 0usize;
+        for private in crate::private_io::verified_scopes() {
+            let cache = Arc::clone(self);
+            engine.later_in(private, move |engine| drop(cache.sweep_stale_leases_in_current_scope(engine, None)));
+        }
         for scope in engine.dispatch_scopes() {
-            match crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
-                let mut swept =
-                    self.sweep_stale_leases_in_current_scope(engine, scope.as_deref())?;
-                if scope.is_none() {
-                    for private in crate::private_io::verified_scopes() {
-                        if let Ok(n) = crate::private_io::within(Some(private), || {
-                            self.sweep_stale_leases_in_current_scope(engine, None)
-                        }) {
-                            swept += n;
-                        }
-                    }
-                }
-                Ok(swept)
-            }) {
+            match crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.sweep_stale_leases_in_current_scope(engine, scope.as_deref())) {
                 Ok(n) => total += n,
                 Err(err) if crate::sealed_vault::downcast_locked(&err).is_some() => continue,
                 Err(err) => return Err(err),
@@ -723,7 +714,7 @@ impl SharedBackendState {
         let created = {
             let _custody = runs.objects.guard();
             self.engine
-                .with_journal(|j| j.create_artifact_lease(&lease_id, &actor_key, &object, i64::MAX, now))
+                .create_artifact_lease(&lease_id, &actor_key, &object, i64::MAX, now)
         };
         if created.is_ok() {
             self.pin_leases
@@ -892,9 +883,7 @@ impl SharedBackendState {
             let pin_res: io::Result<()> = (|| {
                 let _custody = runs.objects.guard();
                 for (lease_id, obj) in &planned {
-                    self.engine.with_journal(|j| {
-                        j.create_artifact_lease(lease_id, &actor_key, obj, i64::MAX, now)
-                    })?;
+                    self.engine.create_artifact_lease(lease_id, &actor_key, obj, i64::MAX, now)?;
                     leases.push(crate::memo::MemoLease {
                         lease_id: lease_id.clone(),
                         actor_key: actor_key.clone(),
@@ -1752,10 +1741,11 @@ pub(crate) fn execute_in_process(
     wasm_path: &Path,
     wasm_sha256: &str,
     calls: Option<&Arc<Calls>>,
+    spool: Spool,
 ) -> io::Result<()> {
     let private_scope = engine.private_storage(id)?;
     crate::private_io::within(private_scope, || {
-        execute_in_process_scoped(pool, engine, id, held, wasm_path, wasm_sha256, calls)
+        execute_in_process_scoped(pool, engine, id, held, wasm_path, wasm_sha256, calls, spool)
     })
 }
 
@@ -1767,6 +1757,7 @@ fn execute_in_process_scoped(
     wasm_path: &Path,
     wasm_sha256: &str,
     calls: Option<&Arc<Calls>>,
+    spool: Spool,
 ) -> io::Result<()> {
     let record = engine.get(id)?;
     if record.cancel_actor.is_some() {
@@ -1887,8 +1878,6 @@ fn execute_in_process_scoped(
                 return Ok(());
             }
         };
-
-    let spool = Spool(engine.staging(id)?);
 
     let parent_key = engine.run_key(id);
     let cancel_token = pool
@@ -2904,7 +2893,7 @@ mod tests {
         let service = Service::open(&engine_dir, &gens_dir, 2, store).unwrap();
         let engine = &service.engine;
 
-        let cache = CompiledPackageCache::default();
+        let cache = Arc::new(CompiledPackageCache::default());
         let active_key = RunKey::new(None, "42");
         let active_token = cache.register_active(CancelSignal::new(), active_key);
 
@@ -3019,7 +3008,7 @@ mod tests {
             engine
                 .with_journal(|j| {
                     assert!(j.claim(&rec.id, 0)?);
-                    j.register_process(&rec.id, birth)?;
+                    j.register_process(&rec.id, birth.clone())?;
                     j.running(&rec.id, None)?;
                     Ok(())
                 })

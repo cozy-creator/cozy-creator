@@ -38,10 +38,10 @@ use crate::{machines::Machines, project::Project};
 /// What Calcifer's log says of its predictions (cl-1123): each guess round, each box's guess, each list sent and how long each took.
 pub(crate) const TARGET: &str = "cozy.prefetch";
 
-/// Whether Calcifer's log may name the project in `dir` (its readable folder) and what's in it: never an encrypted one, which leaves
-/// nothing of itself there once it's locked (cl-1123).
+/// Whether Calcifer's log may name the project in `dir` (its readable folder) and what's in it: only one known to be unencrypted
+/// (`vault::nameable`).
 pub(crate) fn named(dir: &std::path::Path) -> bool {
-    crate::project::vault::ordinary_storage(dir) && !crate::project::vault::encrypted_within(dir)
+    crate::project::vault::nameable(&crate::project::landing(dir))
 }
 
 /// A prediction's line about the project in `folder` (its readable folder). An encrypted one's (`named`) goes to its own log in its

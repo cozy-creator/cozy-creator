@@ -4,16 +4,19 @@
 //! power loss may keep its row and lose its payload, which then reads as not found.
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::project_objects::failed;
+use crate::{journal::HeldMemo, project_objects::failed};
 use api::machine::LocalPrivateStorage;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use tensorfs::format::ObjectRef;
 
 const PREFIX: &[u8] = b"cozy-private-blob:1:";
 
@@ -61,18 +64,284 @@ pub(crate) fn read_scoped(context: &str, value: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 pub(crate) fn write(scope: Option<&LocalPrivateStorage>, context: &str, value: &[u8]) -> io::Result<Vec<u8>> {
+    kept(scope, context, value, false)
+}
+
+/// [`write`], of an unfinished run's record: `newest` has it from memory as soon as a row may name it.
+pub(crate) fn write_unfinished(scope: &LocalPrivateStorage, context: &str, value: &[u8]) -> io::Result<Vec<u8>> {
+    kept(Some(scope), context, value, true)
+}
+
+fn kept(scope: Option<&LocalPrivateStorage>, context: &str, value: &[u8], unfinished: bool) -> io::Result<Vec<u8>> {
     let Some(scope) = scope else { return Ok(value.to_vec()) };
-    let file = format!("{}.blob", crate::uuid::simple());
-    crate::project_objects::on(scope, |project| {
-        project
-            .prepare("INSERT INTO payloads(id,context,body) VALUES(?1,?2,?3)")
-            .and_then(|mut insert| insert.execute(params![file, context, value]))
-            .map_err(failed)
-    })?;
-    crate::project_objects::wrote(scope, &file);
+    let file = change(scope, Change::Payload { context: context.to_owned(), body: value.into(), unfinished })?;
     let mut encoded = PREFIX.to_vec();
-    serde_json::to_writer(&mut encoded, &Reference { format: 1, storage: scope.clone(), context: context.into(), file })?;
+    serde_json::to_writer(&mut encoded, &Reference { format: 1, storage: crate::private_io::unplaced(scope), context: context.into(), file })?;
     Ok(encoded)
+}
+
+/// What a unit of the machine's journal changes in a project's folder: made before the journal has the rows that go with it.
+#[derive(PartialEq)]
+pub(crate) enum Change {
+    Payload { context: String, body: Arc<[u8]>, unfinished: bool },
+    /// `actor` wrote an object.
+    Bind { actor: String, object: ObjectRef },
+    /// An execution names objects.
+    Reference { execution: String, objects: Vec<ObjectRef> },
+    Hold(HeldMemo),
+    /// A run is accepted: no other program writes to the project's records until it has none that goes (`Records::keep`).
+    Keep,
+}
+
+impl Change {
+    fn make(&self, project: &Connection, name: &str) -> io::Result<()> {
+        match self {
+            Self::Payload { context, body, .. } => project
+                .prepare("INSERT INTO payloads(id,context,body) VALUES(?1,?2,?3)")
+                .and_then(|mut insert| insert.execute(params![name, context, body.as_ref()]))
+                .map(drop)
+                .map_err(failed),
+            Self::Bind { actor, object } => crate::project_objects::bind(project, actor, object),
+            Self::Reference { execution, objects } => crate::project_objects::reference(project, execution, objects),
+            Self::Hold(memo) => crate::project_objects::hold(project, memo, crate::journal::MAX_HELD_MEMOS),
+            Self::Keep => Ok(()),
+        }
+    }
+}
+
+/// Whether the journal has a row that goes with a change.
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    None,
+    /// The transaction that is about to be committed.
+    Coming,
+    There,
+}
+
+struct Made {
+    storage: LocalPrivateStorage,
+    change: Change,
+    /// A payload's.
+    name: String,
+    done: io::Result<()>,
+    /// Where it was done.
+    open: Option<crate::private_io::Open>,
+    /// This pass has it.
+    used: bool,
+    row: Row,
+}
+
+/// A unit of the machine's journal, whose lock others wait for, so it never waits for a project's folder. What it lacks from one or
+/// changes in one is noted, and nothing is committed; once it has let go of its locks that is done, and it runs again from its start.
+#[derive(Default)]
+struct Unit {
+    /// Payloads read so far, by their names, and those this pass lacked.
+    got: HashMap<String, io::Result<(Vec<u8>, bool)>>,
+    lacks: Vec<(Reference, String)>,
+    made: Vec<Made>,
+    owes: Vec<Made>,
+    /// The same in every pass: when it is, and the ids of the runs it accepts, by their keys.
+    now: Duration,
+    ids: HashMap<String, i64>,
+    /// Projects none of whose runs goes on, as of the count of units that had kept theirs until then.
+    rests: BTreeMap<String, u64>,
+    /// It committed before this pass lacked anything.
+    #[cfg(test)]
+    committed: bool,
+}
+
+thread_local! {
+    static UNIT: RefCell<Option<Unit>> = const { RefCell::new(None) };
+    static FOR_ALL: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static OTHERS_NEED: Cell<i32> = const { Cell::new(0) };
+}
+/// This thread took a lock that others need, or let go of one.
+#[cfg(test)]
+pub(crate) fn others_need(more: i32) {
+    OTHERS_NEED.set(OTHERS_NEED.get() + more);
+}
+
+fn in_unit<T>(of: impl FnOnce(&mut Unit) -> T) -> Option<T> {
+    UNIT.with_borrow_mut(|unit| unit.as_mut().map(of))
+}
+
+/// `work`, which has the machine's journal, and may be run several times: what it does beside that journal it does as it returns Ok.
+/// Part of the unit that runs on this thread, if one does: then that one goes round.
+///
+/// A payload is in its folder before a row names it, and on the disk too if the unit is `durable`.
+pub(crate) fn unit<T>(durable: bool, mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    if in_unit(|_| ()).is_some() {
+        let done = work()?;
+        return whole().map(|()| done);
+    }
+    struct Outer;
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            UNIT.take();
+        }
+    }
+    let mut unit = Unit { now: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(), ..Unit::default() };
+    loop {
+        unit.made.iter_mut().for_each(|made| made.used = false);
+        unit.rests.clear();
+        UNIT.set(Some(unit));
+        let outer = Outer;
+        let done = work();
+        unit = UNIT.take().unwrap_or_default();
+        drop(outer);
+        if unit.lacks.is_empty() && unit.owes.is_empty() {
+            unit.end();
+            return done;
+        }
+        unit.ask(durable);
+    }
+}
+
+impl Unit {
+    /// Does what the last pass lacked and owed, with no lock of the machine's held: a folder that doesn't answer holds up this alone.
+    fn ask(&mut self, durable: bool) {
+        for (reference, context) in std::mem::take(&mut self.lacks) {
+            let found = fetch(&context, &reference);
+            self.got.insert(reference.file, found);
+        }
+        let mut owes = std::mem::take(&mut self.owes);
+        while !owes.is_empty() {
+            let project = owes[0].storage.project_id.clone();
+            let (mut its, others): (Vec<_>, Vec<_>) = owes.into_iter().partition(|made| made.storage.project_id == project);
+            let keeps = its.iter().any(|made| made.change == Change::Keep);
+            let open = crate::private_io::Open::of(&project);
+            its.iter_mut().for_each(|made| made.open = Some(open.clone()));
+            let made = crate::project_objects::change(&its[0].storage, keeps, durable, |project| its.iter().try_for_each(|made| made.change.make(project, &made.name)));
+            if let Err(error) = made {
+                its.iter_mut().for_each(|made| made.done = Err(crate::journal::again(&error)));
+            }
+            self.made.extend(its);
+            owes = others;
+        }
+    }
+
+    /// Its rows are written, or never will be: payloads that none names go again. One that can't go now stays, and nothing reads it.
+    fn end(self) {
+        let mut gone: Vec<(LocalPrivateStorage, Vec<String>)> = vec![];
+        let mut kept: Vec<LocalPrivateStorage> = vec![];
+        for made in self.made {
+            match made.change {
+                Change::Keep if made.done.is_ok() => kept.push(made.storage),
+                Change::Payload { .. } if made.row == Row::None => {
+                    match gone.iter_mut().find(|(of, _)| of.project_id == made.storage.project_id) {
+                        Some((_, names)) => names.push(made.name),
+                        None => gone.push((made.storage, vec![made.name])),
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (storage, names) in gone {
+            let _ = crate::project_objects::change(&storage, false, false, |project| {
+                names.iter().try_for_each(|name| project.execute("DELETE FROM payloads WHERE id=?1", [name]).map(drop).map_err(failed))
+            });
+        }
+        crate::private_io::rest(&self.rests, &kept);
+    }
+}
+
+/// What came of `change` in the project's folder, and the payload's name: owed first by a unit that runs on this thread, and only
+/// done the next time it asks.
+pub(crate) fn change(storage: &LocalPrivateStorage, change: Change) -> io::Result<String> {
+    let name = format!("{}.blob", crate::uuid::simple());
+    let mut change = Some(change);
+    let noted = in_unit(|unit| {
+        let change = change.take().expect("once");
+        if let Some(made) = unit.made.iter_mut().find(|made| !made.used && made.storage.project_id == storage.project_id && made.change == change) {
+            made.used = true;
+            return made.done.as_ref().map(|()| made.name.clone()).map_err(crate::journal::again);
+        }
+        #[cfg(test)]
+        assert!(!unit.committed, "a unit owes a project's folder something after it has committed");
+        unit.owes.push(Made { storage: storage.clone(), change, name: name.clone(), done: Ok(()), open: None, used: false, row: Row::None });
+        Ok(name.clone())
+    });
+    let Some(change) = change else { return noted.expect("a unit runs") };
+    crate::project_objects::change(storage, change == Change::Keep, true, |project| change.make(project, &name))?;
+    if let Change::Payload { context, body, unfinished: true } = change {
+        crate::private_io::keep_unfinished(storage, &context, &name, (body, true));
+    }
+    Ok(name)
+}
+
+/// Refused if this pass of a unit lacks something or owes it: then nothing it did stays.
+fn whole() -> io::Result<()> {
+    match in_unit(|unit| unit.lacks.is_empty() && unit.owes.is_empty()) {
+        Some(false) => Err(lacking()),
+        _ => Ok(()),
+    }
+}
+
+/// The journal is about to take the rows of a unit's transaction, if this pass is `whole` and what it did in a project's folder is still
+/// where the project is: a project closes with the journal held.
+pub(crate) fn naming() -> io::Result<()> {
+    whole()?;
+    if in_unit(|unit| unit.made.iter().any(|made| made.used && made.row == Row::None && made.open.as_ref().is_some_and(|open| !open.still()))) == Some(true) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the private workspace was closed meanwhile"));
+    }
+    in_unit(|unit| {
+        for made in unit.made.iter_mut().filter(|made| made.used && made.row == Row::None) {
+            made.row = Row::Coming;
+            if let Change::Payload { context, body, unfinished: true } = &made.change {
+                crate::private_io::keep_unfinished(&made.storage, context, &made.name, (body.clone(), true));
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Whether the journal took the rows of the transaction just now `naming`.
+pub(crate) fn named(took: bool) {
+    in_unit(|unit| {
+        #[cfg(test)]
+        {
+            unit.committed |= took;
+        }
+        for made in unit.made.iter_mut().filter(|made| made.row == Row::Coming) {
+            made.row = if took { Row::There } else { Row::None };
+            if let (false, Change::Payload { unfinished: true, .. }) = (took, &made.change) {
+                crate::private_io::not_written(&made.storage, &made.name);
+            }
+        }
+    });
+}
+
+/// What the unit on this thread has committed so far it doesn't do again in its next pass.
+pub(crate) fn done_once() {
+    #[cfg(test)]
+    in_unit(|unit| unit.committed = false);
+}
+
+/// When the unit on this thread is.
+pub(crate) fn now() -> Option<Duration> {
+    in_unit(|unit| unit.now)
+}
+
+/// The id the run `key` has in each pass of a unit: `new` in its first.
+pub(crate) fn id(key: &str, new: impl FnOnce() -> io::Result<i64>) -> io::Result<i64> {
+    if let Some(id) = in_unit(|unit| unit.ids.get(key).copied()).flatten() {
+        return Ok(id);
+    }
+    let id = new()?;
+    in_unit(|unit| unit.ids.insert(key.to_owned(), id));
+    Ok(id)
+}
+
+/// None of `project`'s runs goes on: other programs may write to its records again, once this unit has let go of its locks.
+pub(crate) fn rests(project_id: &str) {
+    let Some(turn) = crate::private_io::turn(project_id) else { return };
+    if in_unit(|unit| unit.rests.insert(project_id.to_owned(), turn)).is_none() {
+        crate::private_io::rest(&BTreeMap::from([(project_id.to_owned(), turn)]), &[]);
+    }
 }
 
 pub(crate) fn read(context: &str, value: &[u8], required: bool) -> io::Result<Vec<u8>> {
@@ -80,17 +349,6 @@ pub(crate) fn read(context: &str, value: &[u8], required: bool) -> io::Result<Ve
         return Ok(value.to_vec());
     }
     newest(context, value).and_then(|(body, named)| named.then_some(body).ok_or_else(lost))
-}
-
-/// What a read of the machine journal has got from projects' folders so far, by the payloads' names, and what it lacks.
-#[derive(Default)]
-struct Reading {
-    got: HashMap<String, io::Result<(Vec<u8>, bool)>>,
-    lacks: Vec<(Reference, String)>,
-}
-thread_local! {
-    static READING: RefCell<Option<Reading>> = const { RefCell::new(None) };
-    static FOR_ALL: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Debug)]
@@ -101,21 +359,43 @@ impl std::fmt::Display for Lacks {
     }
 }
 impl std::error::Error for Lacks {}
-/// Whether `error` only says that a payload isn't here yet (`reading`), or that this thread asks no folder (`for_all`).
+/// Whether `error` only says that a payload isn't here yet (`unit`), or that this thread asks no folder (`for_all`).
 pub(crate) fn lacks(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|error| error.is::<Lacks>())
 }
 
-/// Whether this thread may wait for a project's folder now, which may never answer: not while it has the journal's readers'
-/// connection, and not while it works for everybody.
+fn lacking() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, Lacks)
+}
+
+/// As long as a thread has a GPU, which others need too: test builds see that it asks no folder meanwhile.
+pub(crate) struct HasGpu;
+impl HasGpu {
+    pub(crate) fn now() -> Self {
+        #[cfg(test)]
+        others_need(1);
+        Self
+    }
+}
+impl Drop for HasGpu {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        others_need(-1);
+    }
+}
+
+/// Whether this thread may wait for a project's folder now, which may never answer: not while it has the journal or another lock that
+/// others need, and not while it works for everybody.
 pub(crate) fn may_ask() -> io::Result<()> {
-    if !FOR_ALL.get() && READING.with_borrow(Option::is_none) {
+    #[cfg(test)]
+    assert_eq!(OTHERS_NEED.get(), 0, "a project's folder is asked with a lock held that others need");
+    if !FOR_ALL.get() && in_unit(|_| ()).is_none() {
         return Ok(());
     }
     #[cfg(test)]
     panic!("a project's folder is asked by a thread that others wait for");
     #[cfg(not(test))]
-    Err(io::Error::new(io::ErrorKind::WouldBlock, Lacks))
+    Err(lacking())
 }
 
 /// `work` for everybody, such as Status: what it would need a project's folder for is left out.
@@ -142,51 +422,21 @@ pub(crate) fn all<T>(rows: impl Iterator<Item = io::Result<T>>) -> io::Result<Ve
     lacking.map_or(Ok(read), Err)
 }
 
-/// `read`, which has the journal's readers' connection. The payloads it lacks are fetched once it has let go of it, and then it
-/// reads again: a folder that doesn't answer holds up this reader alone.
-pub(crate) fn reading<T>(read: impl Fn() -> io::Result<T>) -> io::Result<T> {
-    struct Outer(Option<Reading>);
-    impl Drop for Outer {
-        fn drop(&mut self) {
-            READING.set(self.0.take());
-        }
-    }
-    let mut got = HashMap::new();
-    loop {
-        let outer = Outer(READING.replace(Some(Reading { got, lacks: vec![] })));
-        let done = read();
-        let now = READING.take().unwrap_or_default();
-        drop(outer);
-        if now.lacks.is_empty() {
-            return done;
-        }
-        got = now.got;
-        for (reference, context) in now.lacks {
-            let found = fetch(&context, &reference);
-            got.insert(reference.file, found);
-        }
-    }
-}
-
 /// The payload `value` names, or, when a power loss took it, the newest kept under the same context; whether it is the one named.
 pub(crate) fn newest(context: &str, value: &[u8]) -> io::Result<(Vec<u8>, bool)> {
-    let reference = named(context, value)?;
+    let reference = referred(context, value)?;
     if let Some((body, named)) = crate::private_io::unfinished(&reference.storage, context, &reference.file)? {
         return Ok((body.to_vec(), named));
     }
-    let lacks = || Err(io::Error::new(io::ErrorKind::WouldBlock, Lacks));
     if FOR_ALL.get() {
-        return lacks();
+        return Err(lacking());
     }
-    let got = READING.with_borrow(|reading| {
-        reading.as_ref().map(|reading| reading.got.get(&reference.file).map(|got| got.as_ref().map(Clone::clone).map_err(crate::journal::again)))
-    });
-    match got {
+    match in_unit(|unit| unit.got.get(&reference.file).map(|got| got.as_ref().map(Clone::clone).map_err(crate::journal::again))) {
         None => fetch(context, &reference),
         Some(Some(got)) => got,
         Some(None) => {
-            READING.with_borrow_mut(|reading| reading.as_mut().map(|reading| reading.lacks.push((reference, context.to_owned()))));
-            lacks()
+            in_unit(|unit| unit.lacks.push((reference, context.to_owned())));
+            Err(lacking())
         }
     }
 }
@@ -194,22 +444,19 @@ pub(crate) fn newest(context: &str, value: &[u8]) -> io::Result<(Vec<u8>, bool)>
 /// Reads the unfinished runs' records of a project as it opens, in the thread that opens it: from then on `newest` has them. Answers
 /// how each was sent.
 pub(crate) fn keep_unfinished(runs: Vec<(String, Vec<u8>)>) -> Vec<crate::journal::SubmissionContext> {
+    #[derive(Deserialize)]
+    struct Sent {
+        submission: Option<crate::journal::SubmissionContext>,
+    }
     let mut sent = vec![];
     for (context, value) in runs {
         // One that can't be read is that run's own trouble, as it is without this.
-        let Ok(reference) = named(&context, &value) else { continue };
+        let Ok(reference) = referred(&context, &value) else { continue };
         let Ok((body, named)) = fetch(&context, &reference) else { continue };
-        sent.extend(serde_json::from_slice::<crate::journal::Execution>(&body).ok().and_then(|run| run.submission));
+        sent.extend(serde_json::from_slice::<Sent>(&body).ok().and_then(|run| run.submission));
         crate::private_io::keep_unfinished(&reference.storage, &context, &reference.file, (body.into(), named));
     }
     sent
-}
-
-/// `body`, just written as `value`, is an unfinished run's record.
-pub(crate) fn wrote_unfinished(context: &str, value: &[u8], body: &[u8]) {
-    if let Ok(reference) = named(context, value) {
-        crate::private_io::keep_unfinished(&reference.storage, context, &reference.file, (body.into(), true));
-    }
 }
 
 fn fetch(context: &str, reference: &Reference) -> io::Result<(Vec<u8>, bool)> {
@@ -226,7 +473,7 @@ fn fetch(context: &str, reference: &Reference) -> io::Result<(Vec<u8>, bool)> {
     })
 }
 
-fn named(context: &str, value: &[u8]) -> io::Result<Reference> {
+fn referred(context: &str, value: &[u8]) -> io::Result<Reference> {
     reference(value)?.filter(|reference| reference.context == context && reference.storage.generation != 0).ok_or_else(invalid)
 }
 
@@ -372,6 +619,9 @@ mod tests {
     #[test]
     fn an_earlier_file_that_cannot_be_read_stays_and_stops_nothing() {
         use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root reads every file");
+        }
         let area = tempfile::tempdir().unwrap();
         let journal = area.path().join("journal");
         fs::create_dir(&journal).unwrap();

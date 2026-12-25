@@ -1109,6 +1109,9 @@ pub struct AssetsRead {
     /// The project document's heads they were read at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heads: Vec<String>,
+    /// These boxes are at least as new as this event; what a later one says of them is newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered: Option<super::ProjectEventCursor>,
 }
 
 /// `GET /v1/projects/{id}/assets/{name}`: an asset and each of its versions, 1 first.
@@ -1376,6 +1379,9 @@ pub struct Version {
     /// Auto-routing provenance when this version was generated via `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<AutoRouteProvenance>,
+    /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inferred_params: BTreeMap<String, Value>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,

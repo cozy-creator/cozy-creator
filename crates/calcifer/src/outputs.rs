@@ -118,11 +118,10 @@ impl From<StoreError> for Failure {
     }
 }
 
-fn private_path(path: &Path) -> bool {
-    crate::project::vault::logical(path).ancestors().any(crate::project::vault::encrypted)
-}
+/// Whether the log leaves out the file at `path`, there or not yet.
+fn private_path(path: &Path) -> bool { !path.parent().is_some_and(crate::project::vault::nameable) }
 
-fn private_run(run: &RunRow) -> bool { private_path(&run.out_dir) }
+fn private_run(run: &RunRow) -> bool { !crate::project::vault::nameable(&run.out_dir) }
 
 fn export_warning(run: &RunRow, detail: impl std::fmt::Display) {
     if private_run(run) { warn!(run = %run.id, "private output transfer waits; open its project for details"); }
@@ -811,7 +810,7 @@ impl Calcifer {
         let settled = self.row_store(run).and_then(|store| store.run(run.id.as_str())).ok().flatten().and_then(|now| now.settled_at_ms);
         let export_ms = began.elapsed().as_millis() as i64;
         if done.is_ok() && !private_run(run) && let Some(settled) = settled && crate::store::now_ms() - settled > LATE_LANDING_MS {
-            warn!(run = %run.id, output = %item.name, "landed {} ms after its run ended: its export began {} ms after, and took {export_ms} ms",
+            warn!(run = %run.id, "landed {} ms after its run ended: its export began {} ms after, and took {export_ms} ms",
                 crate::store::now_ms() - settled, crate::store::now_ms() - export_ms - settled);
         }
         done
@@ -984,6 +983,7 @@ pub(crate) async fn serve(
     let row = api::find_scoped(&api, project, run).await?;
     crate::project::vault::require_path(&row.out_dir).map_err(Refusal)?;
     let readable = crate::project::vault::readable_token(&row.out_dir);
+    let _open = api.calcifer.row_owner(&row)?;
     let number = api.calcifer.run_name(&row);
     let (item, file, landed_folder) = {
         // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).

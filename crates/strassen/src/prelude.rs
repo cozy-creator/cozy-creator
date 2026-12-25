@@ -194,7 +194,8 @@
 #![forbid(unsafe_code)]
 
 pub use cozy_inputs_derive::{
-    Bindings, StrassenModelInputs as ModelInputs, WireSchema, entrypoint,
+    Bindings, StrassenModelChoice as ModelChoice, StrassenModelInputs as ModelInputs, WireSchema,
+    entrypoint,
 };
 
 pub use crate::author::child::{
@@ -261,6 +262,9 @@ pub use crate::exec::graph::{
 pub use crate::tokenizer::Tokenizer;
 pub use crate::toolkit::diffusion::pcrg::{
     PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens,
+};
+pub use crate::toolkit::diffusion::spatial_prune::{
+    SpatialRefCompressResult, SpatialRefPruneConfig, compress_spatial_ref_tokens,
 };
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).

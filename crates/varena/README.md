@@ -14,7 +14,7 @@ immutable 16-byte `CUuuid` (`format_cuda_uuid` in `src/backend.rs`). One device 
 every byte held on the card:
 
 - **`ChunkSlabPool` (`src/chunk_slab.rs`):** 2 MiB VMM physical slabs with content-addressed
-  `ChunkSha256` deduplication and fence-gated async H2D fills (`M10`).
+  `ChunkSha256` deduplication and fence-gated async H2D fills.
 - **`WeightRegion` (`src/weights.rs`):** 3-state weight regions (`Unmapped | Mapped | Pinned`) filled
   through `Source` / `FillDestination` with Belady lookahead (`LoopPlan`) and async `FillSession`s.
 - **`ScratchArena` (`src/scratch.rs`):** Fixed-VA virtual address windows backed by 2 MiB VMM pages.
@@ -82,5 +82,4 @@ feature verifies the real PID on every call (also used on non-Linux targets or i
 
 - Pure-Rust unit & mock-VMM invariant tests: `cargo test --locked -p varena --lib` (run in `ci.yaml`
   D5 `core` shard).
-- Real-GPU 6 GiB VRAM cap, async dedup fill integrity, and telemetry audits: `J6a`, `M06`, and `M10`
-  in `crates/cozy-journeys`.
+- Real-GPU 6 GiB VRAM cap and telemetry audits: `J6a` in `crates/cozy-journeys`.

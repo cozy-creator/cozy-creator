@@ -733,12 +733,10 @@ struct KleinPlanInput {
 
 impl KleinPlanInput {
     fn build(
-        mut common: ImageDitRequestInput,
-        prompt_drafting: bool,
+        common: ImageDitRequestInput,
         boxes: &BTreeMap<String, Vec<f64>>,
         regions: Option<&[serde_json::Value]>,
     ) -> strassen_model::Result<Self> {
-        common.prompt_drafting = Some(prompt_drafting);
         let regions = regions.map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
         Ok(Self { common, boxes: boxes.clone(), regions })
     }
@@ -750,21 +748,21 @@ impl KleinPlanInput {
     fn from_generate(i: &GenerateInput) -> strassen_model::Result<Self> {
         let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, false, i.edit_frame.as_ref().map(Self::catalog_edit_frame));
         (c.steps, c.guidance, c.negative_prompt) = (i.steps, i.guidance, i.negative_prompt.clone());
-        Self::build(c, i.prompt_drafting, &i.boxes, i.regions.as_deref())
+        Self::build(c, &i.boxes, i.regions.as_deref())
     }
     fn from_turbo(i: &GenerateTurboInput) -> strassen_model::Result<Self> {
         let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, true, i.edit_frame.as_ref().map(Self::catalog_edit_frame));
         c.steps = i.steps;
-        Self::build(c, i.prompt_drafting, &i.boxes, i.regions.as_deref())
+        Self::build(c, &i.boxes, i.regions.as_deref())
     }
     fn from_image(i: &ImageInput) -> strassen_model::Result<Self> {
         let c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels as f64), i.seed, i.turbo, i.edit_frame.as_ref().map(Self::catalog_edit_frame));
-        Self::build(c, i.prompt_drafting, &i.boxes, i.regions.as_deref())
+        Self::build(c, &i.boxes, i.regions.as_deref())
     }
     fn from_upscale(i: &UpscaleInput) -> Self {
         Self {
             common: ImageDitRequestInput {
-                megapixels: Some(i.megapixels as f64), seed: i.seed, prompt_drafting: Some(true),
+                megapixels: Some(i.megapixels as f64), seed: i.seed,
                 init_image: Some(i.image.clone()), turbo: true, upscale: true,
                 denoise: Some(i.denoise), ..Default::default()
             },
