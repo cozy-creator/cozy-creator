@@ -51,6 +51,8 @@ def cut(h, p): # the computer goes off without Cozy closing anything, but the di
         sudo("fuser", "-km", P); time.sleep(0.3)
     check("the disk is let go", False, o.stderr)
 
+def drop(): subprocess.run(["sync"]); must(sudo("sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"))
+def lost(): return [l for l in must(sudo("dmesg")).splitlines() if re.search(r"I/O error|lost async|lost page", l)]
 def look(p, h, tag, saved, unlock):
     u = p.unlock() if unlock else None; there, err = boxes(p); missing = [n for n in saved if n not in (there or [])]; root = p.dir if p.plain else p.view(); sound = "no view"
     try: c = sqlite3.connect(f"file:{root / 'project.db'}?mode=ro", uri=True, timeout=20); sound = c.execute("PRAGMA integrity_check").fetchall()[:4]; c.close()
@@ -61,28 +63,37 @@ def look(p, h, tag, saved, unlock):
 
 h = Home("home-rc", os.environ["COZY_RC"])
 for kind in ("plain", "encrypted"):
-    for ending in ("closed", "killed", "dropped"):
-        plain = kind == "plain"; tag = f"{kind}, {ending}"; disk = Disk(f"d{kind}{ending}"); h.start(); p = Project(h, f"{kind}-{ending}", plain); p.plain = plain; root = p.dir if plain else p.view(); log = root / "project.db-wal"
+    for ending in ("closed", "killed", "dropped", "killed and dropped"):
+        plain = kind == "plain"; tag = f"{kind}, {ending}"; disk = Disk(f"d{kind}{ending}".replace(" ", "")); h.start(); p = Project(h, f"{kind}-{ending}".replace(" ", "-"), plain); p.plain = plain; root = p.dir if plain else p.view(); log = root / "project.db-wal"
         saved, refused, names = [], [], iter(range(10**6))
         def more(size=700):
             n = f"e{next(names)}"; c, said = edit(p, n, size); (refused if c else saved).append(n); return n, c, said[:200] if c else ""
         page = CHROME.new_page(); page.goto(p.cozy("open", "--json").json()["url"]); time.sleep(2)
         for _ in range(6): more()
-        subprocess.run(["sync"]); end, size = ending_of(log); begin = end // 4096
-        if plain: stored, first, last = [log], begin * 4096, size
-        else: want = 16 + size // 4096 * 4124 + (size % 4096 + 28 if size % 4096 else 0); stored = [f for f in (p.dir / "project.vault.data").rglob("*") if f.is_file() and f.stat().st_size == want]; first, last = ((16 + begin * 4124) // 4096 + 1) * 4096, want // 4096 * 4096
-        bad = places(stored[0], first, last) if len(stored) == 1 else []
-        if not bad: check(f"{tag}: the place on the disk is found", False, stored); cut(h, p); page.close(); disk.end(); continue
-        disk.set(bad); at_error = [more() for _ in range(2)]; disk.set([])
+        hit, tries = [], []
+        for _ in range(12): # until the kernel says that a write was lost: something else may have written the place first
+            subprocess.run(["sync"]); end, size = ending_of(log); begin = end // 4096
+            if plain: stored, first, last = [log], begin * 4096, size
+            else: want = 16 + size // 4096 * 4124 + (size % 4096 + 28 if size % 4096 else 0); stored = [f for f in (p.dir / "project.vault.data").rglob("*") if f.is_file() and f.stat().st_size == want]; first, last = ((16 + begin * 4124) // 4096 + 1) * 4096, want // 4096 * 4096
+            bad = places(stored[0], first, last) if len(stored) == 1 else []
+            if not bad: tries.append(("no place", end, size, len(stored), first, last)); more(); continue
+            before = lost(); disk.set(bad); now = ending_of(log); at_error = [more() for _ in range(2)]; disk.set([]); hit = lost()[len(before):]; tries.append((bad, (end, size), now, ending_of(log), len(hit)))
+            if hit: break
+        say(f"{tag}: tries (refused sectors; the log's end and size then, once they are refused, and after two edits; errors): {tries}")
+        if not check(f"{tag}: the disk refused a write", bool(hit)): cut(h, p); page.close(); disk.end(); continue
+        say("  the kernel:", hit[:4])
         for _ in range(10): more()
-        say(f"{tag}: refused {bad}; while the disk refuses {at_error}; {len(saved)} edits reported as saved, {len(refused)} refused; the log {ending_of(log)}")
+        say(f"{tag}: while the disk refuses {at_error}; {len(saved)} edits reported as saved, {len(refused)} refused; the log {ending_of(log)}")
         if ending == "closed":
             page.close(); plain or say("  lock:", p.lock().code); o = h.cozy("restart", timeout=90); say("  cozy restart:", o.code); look(p, h, f"{tag} and opened again", saved, not plain)
-        elif ending == "killed":
-            h.kill(); page.close(); h.start(); look(p, h, f"{tag} and started again", saved, not plain)
+        elif ending.startswith("killed"):
+            h.kill(); page.close(); drop() if "dropped" in ending else None; h.start(); look(p, h, f"{tag} and started again", saved, not plain)
         else:
-            subprocess.run(["sync"]); sudo("sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"); say("  the log as it is read now:", ending_of(log) if plain or log.exists() else "no log")
+            drop(); say("  the log as it is read now:", ending_of(log) if plain or log.exists() else "no log")
             look(p, h, f"{tag} from memory, still running", saved, False); later = [more() for _ in range(3)]; say("  three more edits:", later); look(p, h, f"{tag} from memory, after three more edits", saved, False)
+            db = root / "project.db"; mark = db.stat().st_mtime_ns, db.stat().st_size; n = 0
+            while n < 60 and mark == (db.stat().st_mtime_ns, db.stat().st_size): later = more(9000); n += 1
+            time.sleep(1); say(f"  {n} more edits until a checkpoint, the last {later}"); look(p, h, f"{tag} from memory, after a checkpoint", saved, False)
             page.close(); plain or say("  lock:", p.lock().code); o = h.cozy("restart", timeout=90); say("  cozy restart:", o.code); look(p, h, f"{tag} from memory, closed and opened again", saved, not plain)
         subprocess.run(["sync"]); cut(h, p); disk.mount(); h.start(); look(p, h, f"{tag}, then the computer started again", saved, not plain); cut(h, p); disk.end()
 finish()
