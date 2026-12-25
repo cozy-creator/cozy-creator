@@ -125,6 +125,26 @@ pub(super) struct Outgrown {
     pub(super) recall: Vec<Said>,
     /// Something it was never told.
     pub(super) untold: Said,
+    pub(super) app: App,
+}
+
+/// A conversation an app holds: pictures, and what a function returned.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct App {
+    pub(super) system: String,
+    pub(super) shown: Vec<Shown>,
+    /// The person's last message, which its model then works on.
+    pub(super) last: Shown,
+    pub(super) page: String,
+    pub(super) recall: Vec<Said>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Shown {
+    pub(super) picture: String,
+    pub(super) say: String,
+    #[serde(default)]
+    pub(super) answer: String,
 }
 
 pub(super) fn outgrown() -> Result<Outgrown, JourneyError> {

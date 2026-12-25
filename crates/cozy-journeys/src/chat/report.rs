@@ -80,8 +80,11 @@ impl Check {
         }
     }
 
+    /// Said as it's found too: a check can take many minutes.
     pub(super) fn note(&mut self, what: impl Into<String>) {
-        self.notes.push(what.into());
+        let what = what.into();
+        eprintln!("  {what}");
+        self.notes.push(what);
     }
 
     pub(super) fn number(&mut self, name: &str, value: impl Into<Value>) {
@@ -298,6 +301,11 @@ impl Answer {
             reply
                 .first_word_ms
                 .map(|ms| format!("first word after {ms} ms")),
+        );
+        facts.extend(
+            reply
+                .first_thought_ms
+                .map(|ms| format!("first thought after {ms} ms")),
         );
         facts.extend(
             reply
