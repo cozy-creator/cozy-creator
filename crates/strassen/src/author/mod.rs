@@ -66,7 +66,7 @@ pub use llm::{
     KvRows, KvView, LlmRuntimeStats, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo,
     MediaKind, MediaLayout, MediaLayoutFn, MediaModel, MediaPiece, MediaPositions,
     MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, Part, PatchGrid, Patches, Penalties,
-    Pos, PromptBuilder, Reasoning, Sampling, Session, SlotFacts, SourceRange, StopReason, Stream,
+    Pos, PromptBuilder, Reasoning, Room, Sampling, Session, SlotFacts, SourceRange, StopReason, Stream,
     TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart, configured_max_context_len,
 };
 pub use media::{
