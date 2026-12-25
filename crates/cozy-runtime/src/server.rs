@@ -44,8 +44,8 @@ use crate::host_binding::{
 };
 use crate::media_io::ImageFormat;
 use crate::plugin_host::{
-    PluginRegistry, ResolvedCheckpoint, TeBinding, check_te_binding_servable,
-    resolve_checkpoint_for_binding,
+    NativeTeEligibility, NativeTeUnavailableReason, PluginRegistry, ResolvedCheckpoint, TeBinding,
+    evaluate_te_binding_load, resolve_checkpoint_for_binding,
 };
 #[cfg(test)]
 use crate::plugin_host::resolve_checkpoint;
@@ -310,44 +310,59 @@ fn extract_v2_header_group_layout(
     if groups.is_empty() {
         return None;
     }
-    let cpu_resident_bytes: u64 = header
+    let (cpu_pinned_bytes, cpu_total_bytes): (u64, u64) = header
         .component(component)
         .map(|comp| {
-            comp.tensors
-                .iter()
-                .filter(|t| tensorfs::precision::is_cpu_resident_tensor(&t.key))
-                .map(|t| {
-                    let loc_bytes: u64 = t.locations().into_iter().map(|(_, at)| at.length).sum();
-                    match &t.body {
-                        tensorfs::format::Body::Data(_) => {
-                            loc_bytes.max(t.dtype.byte_len(&t.shape).unwrap_or(0))
-                        }
-                        tensorfs::format::Body::Encoded { .. } => loc_bytes,
+            let mut cpu_pinned = 0u64;
+            let mut cpu_total = 0u64;
+            for t in &comp.tensors {
+                if !tensorfs::precision::is_cpu_resident_tensor(&t.key) {
+                    continue;
+                }
+                let loc_bytes: u64 = t.locations().into_iter().map(|(_, at)| at.length).sum();
+                let bytes = match &t.body {
+                    tensorfs::format::Body::Data(_) => {
+                        loc_bytes.max(t.dtype.byte_len(&t.shape).unwrap_or(0))
                     }
-                })
-                .sum()
+                    tensorfs::format::Body::Encoded { .. } => loc_bytes,
+                };
+                cpu_total = cpu_total.saturating_add(bytes);
+                let in_pinned = header
+                    .tensor_group_id(component, &t.key)
+                    .and_then(|gid| groups.get(&gid))
+                    .is_some_and(|meta| meta.kind == tensorfs::format::GroupKind::PinnedShared);
+                if in_pinned {
+                    cpu_pinned = cpu_pinned.saturating_add(bytes);
+                }
+            }
+            (cpu_pinned, cpu_total)
         })
-        .unwrap_or(0);
+        .unwrap_or((0, 0));
     let mut pinned: u64 = 0;
     let mut total: u64 = 0;
     let mut by_block: BTreeMap<u32, u64> = BTreeMap::new();
     for meta in groups.values() {
         total = total.saturating_add(meta.aligned_bytes);
         match meta.kind {
-            tensorfs::format::GroupKind::PinnedShared
-            | tensorfs::format::GroupKind::StageOnly => {
+            tensorfs::format::GroupKind::PinnedShared => {
                 pinned = pinned.saturating_add(meta.aligned_bytes);
             }
             tensorfs::format::GroupKind::StreamedBlock { index } => {
                 let entry = by_block.entry(index).or_insert(0);
                 *entry = entry.saturating_add(meta.aligned_bytes);
             }
+            tensorfs::format::GroupKind::StageOnly => {
+                // StageOnly groups (LM head, vision tower, MTP draft, AdaLN tables, grafted LoRAs)
+                // are staged on demand and must stay in `total` only — NOT `pinned` — matching
+                // `ResolvedModelWeights::from_v2_header` so 6 GiB VRAM caps do not blow up.
+            }
         }
     }
-    if cpu_resident_bytes > 0 {
-        let deduct = cpu_resident_bytes.min(pinned);
-        pinned = pinned.saturating_sub(deduct);
-        total = total.saturating_sub(deduct);
+    if cpu_pinned_bytes > 0 {
+        pinned = pinned.saturating_sub(cpu_pinned_bytes.min(pinned));
+    }
+    if cpu_total_bytes > 0 {
+        total = total.saturating_sub(cpu_total_bytes.min(total));
     }
     let blocks: Vec<u64> = by_block.into_values().collect();
     if blocks.is_empty() {
@@ -2886,6 +2901,15 @@ impl ExecutorSession {
                 tensorfs::format::V2_REQUIRED_ERROR,
             );
         }
+        for (slot_name, slot) in &slots {
+            if !is_adapter_or_lora_slot(slot) && !slot.checkpoint.header().is_v2() {
+                return refusal(
+                    "load",
+                    "weight_validation_failed",
+                    &format!("slot `{slot_name}`: {}", tensorfs::format::V2_REQUIRED_ERROR),
+                );
+            }
+        }
         let weight_layout = extract_v2_header_group_layout(header, model.component_name());
         let (execution_regime, stored_bytes, dominant_lane) =
             if let Some((total, pinned, blocks)) = weight_layout.as_ref() {
@@ -2953,7 +2977,7 @@ impl ExecutorSession {
                 }
                 None => text_encoder_binding.is_some(),
             };
-        let llm_te = uses_llm_te.then(|| {
+        let llm_te = if uses_llm_te {
             let binding = text_encoder_binding
                 .map(|(snapshot, store, component)| TeBinding {
                     snapshot,
@@ -2967,9 +2991,39 @@ impl ExecutorSession {
                 .unwrap_or_default();
             let bound: Vec<(&str, &Arc<Checkpoint>)> =
                 slots.iter().map(|(k, s)| (k.as_str(), &s.checkpoint)).collect();
-            let unservable = check_te_binding_servable(&binding, &bound).err();
-            LlmTe { binding, unservable }
-        });
+            let unservable = match evaluate_te_binding_load(&binding, &bound) {
+                NativeTeEligibility::Eligible { .. } => None,
+                NativeTeEligibility::Unavailable {
+                    reason: NativeTeUnavailableReason::UnsupportedCheckpointFormat,
+                    detail,
+                } => {
+                    return refusal("load", "weight_validation_failed", &detail);
+                }
+                NativeTeEligibility::Unavailable { reason, detail } => {
+                    tracing::warn!(
+                        ?reason,
+                        %detail,
+                        snapshot = %binding.snapshot.display(),
+                        "{}",
+                        LlmUnavailable
+                    );
+                    let model = binding
+                        .model_name
+                        .as_ref()
+                        .map(|name| format!("{name}: "))
+                        .unwrap_or_default();
+                    Some(match reason {
+                        NativeTeUnavailableReason::UnsupportedArchitecture => {
+                            format!("{model}{detail}")
+                        }
+                        _ => LlmUnavailable.to_string(),
+                    })
+                }
+            };
+            Some(LlmTe { binding, unservable })
+        } else {
+            None
+        };
 
         let mut loaded = LoadedConstruction {
             application: construction_application,
@@ -6951,6 +7005,24 @@ fn is_weights_only_slot_in_interface(package_interface: Option<&Value>, slot_nam
         }
     }
     saw_weights && !saw_non_weights
+}
+
+fn is_adapter_or_lora_slot(slot: &LoadedSlot) -> bool {
+    if matches!(slot.role, SlotRole::Adapter { .. }) {
+        return true;
+    }
+    let leaf = slot_leaf_name(&slot.slot_name)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    if matches!(leaf.as_str(), "ipadapter" | "pdd" | "plate" | "style")
+        || leaf.contains("lora")
+        || leaf.ends_with("_adapter")
+    {
+        return true;
+    }
+    let comps = slot.checkpoint.header().components();
+    !comps.is_empty() && comps.iter().all(|c| c.class.library == "peft")
 }
 
 fn classify_slot_role(
@@ -17266,6 +17338,10 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         fs::write(&klein_distilled_path, build_synthetic_flux2_header_cbor()).unwrap();
 
         let make_small_ckpt = |file_name: &str, comp_name: &str, class_name: &str, sha_ch: &str| {
+            use tensorfs::format::{
+                COZY_ARCH_AUTOENCODER_KL, COZY_ARCH_LORA, ComponentV2, GROUP_PINNED_SHARED,
+                GroupKind, GroupMeta,
+            };
             let chunk = ObjectRef {
                 sha256: sha_ch.repeat(64),
                 length: align_chunk(16),
@@ -17287,13 +17363,35 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 assets: BTreeMap::new(),
                 config_file: None,
             };
+            let arch = if comp_name == "vae" {
+                COZY_ARCH_AUTOENCODER_KL
+            } else {
+                COZY_ARCH_LORA
+            };
+            let groups = BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: chunk.length,
+                },
+            )]);
             let p = dir.path().join(file_name);
             fs::write(
                 &p,
-                Header::new(vec![chunk], None, vec![comp], Metadata::new())
-                    .unwrap()
-                    .to_cbor()
-                    .unwrap(),
+                Header::new_v2(
+                    vec![chunk],
+                    None,
+                    vec![ComponentV2 {
+                        component: comp,
+                        arch: arch.into(),
+                        groups,
+                        tensor_groups: vec![GROUP_PINNED_SHARED],
+                    }],
+                    Metadata::new(),
+                )
+                .unwrap()
+                .to_cbor()
+                .unwrap(),
             )
             .unwrap();
             p
@@ -17492,12 +17590,29 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             assets: BTreeMap::new(),
             config_file: None,
         };
+        let vae_groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: vae_chunk.length,
+            },
+        )]);
         fs::write(
             &separate_vae_path,
-            Header::new(vec![vae_chunk], None, vec![vae_comp], Metadata::new())
-                .unwrap()
-                .to_cbor()
-                .unwrap(),
+            Header::new_v2(
+                vec![vae_chunk],
+                None,
+                vec![tensorfs::format::ComponentV2 {
+                    component: vae_comp,
+                    arch: tensorfs::format::COZY_ARCH_AUTOENCODER_KL.into(),
+                    groups: vae_groups,
+                    tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED],
+                }],
+                Metadata::new(),
+            )
+            .unwrap()
+            .to_cbor()
+            .unwrap(),
         )
         .unwrap();
 
@@ -17884,6 +17999,196 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn extract_v2_header_group_layout_excludes_stage_only_from_pinned_for_6gib_caps() {
+        use tensorfs::format::{
+            Body, COZY_ARCH_QWEN3_5_LM, ClassRef, Component, ComponentV2, Config, Dtype,
+            GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE, GroupKind, GroupMeta, Header, Location,
+            Metadata, ObjectRef, Tensor,
+        };
+
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        // 1 GiB PinnedShared + 24 x 256 MiB StreamedBlock (6 GiB) + 3 GiB StageOnly (LM head /
+        // vision / MTP / grafted LoRA) = 10 GiB total, but only 1 GiB pinned!
+        let pinned_bytes = GIB;
+        let block_bytes = 256 * MIB;
+        let stage_only_bytes = 3 * GIB;
+        let mut chunks = vec![ObjectRef::new("a".repeat(64), pinned_bytes).unwrap()];
+        let mut tensors = vec![Tensor {
+            key: "token_embd.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![1024, pinned_bytes / 2048],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: pinned_bytes,
+            }),
+        }];
+        let mut groups = BTreeMap::from([(
+            GROUP_PINNED_SHARED,
+            GroupMeta {
+                kind: GroupKind::PinnedShared,
+                aligned_bytes: pinned_bytes,
+            },
+        )]);
+        let mut tensor_groups = vec![GROUP_PINNED_SHARED];
+        for i in 0u32..24 {
+            let chunk_idx = i + 1;
+            chunks.push(ObjectRef::new(format!("b{:063x}", chunk_idx), block_bytes).unwrap());
+            tensors.push(Tensor {
+                key: format!("blk.{i}.ffn_gate.weight"),
+                dtype: Dtype::BF16,
+                shape: vec![1024, block_bytes / 2048],
+                body: Body::Data(Location {
+                    chunk: u64::from(chunk_idx),
+                    offset: 0,
+                    length: block_bytes,
+                }),
+            });
+            let gid = i + 1;
+            groups.insert(
+                gid,
+                GroupMeta {
+                    kind: GroupKind::StreamedBlock { index: i },
+                    aligned_bytes: block_bytes,
+                },
+            );
+            tensor_groups.push(gid);
+        }
+        let stage_chunk_idx = chunks.len() as u64;
+        chunks.push(ObjectRef::new("d".repeat(64), stage_only_bytes).unwrap());
+        tensors.push(Tensor {
+            key: "output.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![1024, stage_only_bytes / 2048],
+            body: Body::Data(Location {
+                chunk: stage_chunk_idx,
+                offset: 0,
+                length: stage_only_bytes,
+            }),
+        });
+        groups.insert(
+            GROUP_STAGE_ONLY_BASE,
+            GroupMeta {
+                kind: GroupKind::StageOnly,
+                aligned_bytes: stage_only_bytes,
+            },
+        );
+        tensor_groups.push(GROUP_STAGE_ONLY_BASE);
+
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "1", "Qwen35"),
+            config: Config::default(),
+            tensors,
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let hdr = Header::new_v2(
+            chunks,
+            None,
+            vec![ComponentV2 {
+                component: comp,
+                arch: COZY_ARCH_QWEN3_5_LM.into(),
+                groups,
+                tensor_groups,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+
+        let (total, pinned, blocks) =
+            extract_v2_header_group_layout(&hdr, "model").expect("layout extracted");
+        assert_eq!(total, 10 * GIB);
+        assert_eq!(
+            pinned, pinned_bytes,
+            "StageOnly bytes MUST NOT inflate pinned_weight_bytes"
+        );
+        assert_eq!(blocks.len(), 24);
+        assert_eq!(pinned + blocks.iter().sum::<u64>() + stage_only_bytes, total);
+
+        // Under a 4 GiB usable VRAM budget (6 GiB cap), 1 GiB pinned + 256 MiB blocks fits cleanly
+        // in DoubleBuffered, whereas wrongly counting 3 GiB StageOnly in pinned would blow the cap.
+        let profile = RegimeWeightProfile {
+            total_weight_bytes: total,
+            pinned_weight_bytes: pinned,
+            max_block_bytes: blocks.iter().copied().max().unwrap_or(0),
+            tiled_activation_bytes: 0,
+        };
+        let sel = varena::select_regime(profile.to_regime_input(4 * GIB, 0));
+        assert!(sel.fits, "StageOnly-excluded layout must fit under 4 GiB usable VRAM");
+        assert_eq!(sel.regime, varena::ExecutionRegime::DoubleBuffered);
+
+        // When blocks is empty (only PinnedShared + StageOnly), layout still returns (total, total, []).
+        let mono_chunks = vec![
+            ObjectRef::new("e".repeat(64), pinned_bytes).unwrap(),
+            ObjectRef::new("f".repeat(64), stage_only_bytes).unwrap(),
+        ];
+        let mono_comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "1", "Monolith"),
+            config: Config::default(),
+            tensors: vec![
+                Tensor {
+                    key: "a.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![1024, pinned_bytes / 2048],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: pinned_bytes,
+                    }),
+                },
+                Tensor {
+                    key: "b.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![1024, stage_only_bytes / 2048],
+                    body: Body::Data(Location {
+                        chunk: 1,
+                        offset: 0,
+                        length: stage_only_bytes,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let mono_hdr = Header::new_v2(
+            mono_chunks,
+            None,
+            vec![ComponentV2 {
+                component: mono_comp,
+                arch: COZY_ARCH_QWEN3_5_LM.into(),
+                groups: BTreeMap::from([
+                    (
+                        GROUP_PINNED_SHARED,
+                        GroupMeta {
+                            kind: GroupKind::PinnedShared,
+                            aligned_bytes: pinned_bytes,
+                        },
+                    ),
+                    (
+                        GROUP_STAGE_ONLY_BASE,
+                        GroupMeta {
+                            kind: GroupKind::StageOnly,
+                            aligned_bytes: stage_only_bytes,
+                        },
+                    ),
+                ]),
+                tensor_groups: vec![GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let (m_total, m_pinned, m_blocks) =
+            extract_v2_header_group_layout(&mono_hdr, "model").expect("monolith layout extracted");
+        assert!(m_blocks.is_empty());
+        assert_eq!(m_total, pinned_bytes + stage_only_bytes);
+        assert_eq!(m_pinned, m_total);
     }
 
     #[test]
@@ -18704,8 +19009,14 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[test]
     fn load_refuses_legacy_v1_checkpoint_loudly() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, ObjectRef, Tensor};
+
         let dir = tempfile::tempdir().unwrap();
-        let v2_hdr = Header::from_cbor(&build_synthetic_flux2_header_cbor()).unwrap();
+        let v2_bytes = build_synthetic_flux2_header_cbor();
+        let v2_path = dir.path().join("primary_v2.cozytensors");
+        fs::write(&v2_path, &v2_bytes).unwrap();
+
+        let v2_hdr = Header::from_cbor(&v2_bytes).unwrap();
         let v1_hdr = Header::new(
             v2_hdr.chunks.clone(),
             None,
@@ -18716,19 +19027,137 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let v1_path = dir.path().join("legacy_v1.cozytensors");
         fs::write(&v1_path, v1_hdr.to_cbor().unwrap()).unwrap();
 
+        let make_v1_companion = |file_name: &str, comp_name: &str, class_ns: &str, class_name: &str, sha_ch: &str| {
+            let chunk = ObjectRef {
+                sha256: sha_ch.repeat(64),
+                length: align_chunk(16),
+            };
+            let comp = Component {
+                name: comp_name.into(),
+                class: ClassRef::new(class_ns, "1", class_name),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: format!("{comp_name}.weight"),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 16,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            let p = dir.path().join(file_name);
+            fs::write(
+                &p,
+                Header::new(vec![chunk], None, vec![comp], Metadata::new())
+                    .unwrap()
+                    .to_cbor()
+                    .unwrap(),
+            )
+            .unwrap();
+            p
+        };
+        let v1_vae_path = make_v1_companion("legacy_vae.cozytensors", "vae", "cozy", "AutoencoderKLFlux2", "a");
+        let v1_te_path = make_v1_companion("legacy_te.cozytensors", "text_encoder", "transformers", "Qwen3Model", "b");
+        let v1_lora_path = make_v1_companion("legacy_lora.cozytensors", "lora", "peft", "Adapter", "c");
+
+        let mk_binding = |path: &str, ck: &Path| Binding {
+            model_binding_path: path.into(),
+            model_parameter_name: path.rsplit('.').next().unwrap_or(path).into(),
+            application: "flux_3_klein:app".into(),
+            snapshot: ck.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
         let mut session = ExecutorSession::new(ServerConfig::default());
         assert!(session.handle_command(Command::Hello).unwrap().ok);
-        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        let Command::Start(mut start) = sample_start_command() else {
+            unreachable!()
+        };
+        start.application = "flux_3_klein:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
 
+        // 1. Legacy v1 primary checkpoint is refused loudly.
         let reply = session
             .handle_command(sample_load_command(&v1_path))
             .unwrap();
-        assert!(!reply.ok, "legacy v1 checkpoint must be refused on Load");
+        assert!(!reply.ok, "legacy v1 primary checkpoint must be refused on Load");
         assert!(
             reply.detail.contains(tensorfs::format::V2_REQUIRED_ERROR),
             "expected loud v2 migration hint, got: {} ({})",
             reply.code,
             reply.detail
+        );
+
+        // 2. v2 primary + legacy v1 companion VAE is refused loudly.
+        let vae_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "v1-vae".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![
+                    mk_binding("generate.models.model", &v2_path),
+                    mk_binding("generate.models.vae", &v1_vae_path),
+                ],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(!vae_reply.ok, "legacy v1 companion VAE slot must be refused on Load");
+        assert!(
+            vae_reply.detail.contains(tensorfs::format::V2_REQUIRED_ERROR),
+            "expected loud v2 migration hint for v1 VAE, got: {} ({})",
+            vae_reply.code,
+            vae_reply.detail
+        );
+
+        // 3. v2 primary + legacy v1 text_encoder is refused loudly (never collapsed to servable=false).
+        let te_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "v1-te".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![
+                    mk_binding("generate.models.model", &v2_path),
+                    mk_binding("generate.models.text_encoder", &v1_te_path),
+                ],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(!te_reply.ok, "legacy v1 text_encoder slot must be refused on Load");
+        assert!(
+            te_reply.detail.contains(tensorfs::format::V2_REQUIRED_ERROR),
+            "expected loud v2 migration hint for v1 TE, got: {} ({})",
+            te_reply.code,
+            te_reply.detail
+        );
+
+        // 4. v2 primary + legacy v1 user-supplied LoRA adapter slot remains allowed on Load.
+        let lora_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "v1-lora".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![
+                    mk_binding("generate.models.model", &v2_path),
+                    mk_binding("generate.models.turbo_lora", &v1_lora_path),
+                ],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(
+            lora_reply.ok,
+            "v2 primary with legacy v1 LoRA slot must stay allowed, got: {} ({})",
+            lora_reply.code,
+            lora_reply.detail
         );
     }
 }

@@ -565,9 +565,16 @@ fn plan(
                 if is_pdd_overlay && selection.strength != 0.0 {
                     if let Some(heads_key) = pdd_heads_key {
                         let heads_tensor = &factors[heads_key];
-                        if plain(heads_tensor) {
-                            validate(adapter, source_component, heads_key, heads_tensor)?;
+                        if !plain(heads_tensor) {
+                            return Err(refuse(
+                                "dtype",
+                                format!(
+                                    "{source_component}.{heads_key}: PDD heads overlay must be a plain F16/BF16/F32 tensor (got {})",
+                                    heads_tensor.dtype.name()
+                                ),
+                            ));
                         }
+                        validate(adapter, source_component, heads_key, heads_tensor)?;
                         grafts.entry(component.clone()).or_default().push((
                             component.clone(),
                             "proj_out.heads".to_owned(),
@@ -1049,6 +1056,78 @@ mod pdd_compose_tests {
         let graph_bytes = composed.checkpoint.asset("transformer", GRAPH_FILE).unwrap();
         let graph_val: serde_json::Value = serde_json::from_slice(&graph_bytes).unwrap();
         assert_eq!(graph_val["adapters"][0]["pdd"], serde_json::Value::Bool(true));
+
+        // Non-plain `proj_out.heads` overlay (e.g. quantized/integer dtype) MUST be refused loudly
+        // instead of bypassing validation and being grafted.
+        let mut bad_lora_chunk = Vec::new();
+        let bad_a_off = push_slab_256(&mut bad_lora_chunk, &a_bytes);
+        let bad_b_off = push_slab_256(&mut bad_lora_chunk, &b_bytes);
+        let bad_heads_off = push_slab_256(&mut bad_lora_chunk, &[1u8; 8]);
+        let bad_lora_obj = store.put_bytes(&finish_slab_256(bad_lora_chunk)).unwrap();
+        let bad_adapter_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("peft", "1", "Adapter"),
+            config: Config::new(),
+            tensors: vec![
+                Tensor {
+                    key: "img_in.lora_A.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location { chunk: 0, offset: bad_a_off, length: a_bytes.len() as u64 }),
+                },
+                Tensor {
+                    key: "img_in.lora_B.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 2],
+                    body: Body::Data(Location { chunk: 0, offset: bad_b_off, length: b_bytes.len() as u64 }),
+                },
+                Tensor {
+                    key: "proj_out.heads".into(),
+                    dtype: Dtype::I8,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location { chunk: 0, offset: bad_heads_off, length: 8 }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let bad_adapter_hdr = Header::new_v2(
+            vec![bad_lora_obj.clone()],
+            None,
+            vec![ComponentV2 {
+                component: bad_adapter_comp,
+                arch: tensorfs::format::COZY_ARCH_LORA.into(),
+                groups: BTreeMap::from([(
+                    tensorfs::format::GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: bad_lora_obj.length,
+                    },
+                )]),
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; 3],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let bad_adapter_ref = store.put_bytes(&bad_adapter_hdr.to_cbor().unwrap()).unwrap();
+        let bad_err = compose(
+            &store,
+            &base_ref,
+            &[Selection {
+                checkpoint: bad_adapter_ref,
+                component: String::new(),
+                source_component: String::new(),
+                strength: 1.0,
+                runs: vec!["transformer".into()],
+            }],
+        )
+        .err()
+        .expect("non-plain proj_out.heads overlay must be refused loudly")
+        .to_string();
+        assert!(
+            bad_err.contains("adapter_dtype") && bad_err.contains("proj_out.heads"),
+            "expected adapter_dtype refusal for non-plain proj_out.heads, got: {bad_err}"
+        );
     }
 
     fn push_slab_256(buf: &mut Vec<u8>, bytes: &[u8]) -> u64 {

@@ -946,6 +946,11 @@ impl HostAuthorSession {
                         }
                         continue;
                     };
+                    if !ckpt.header().is_v2() {
+                        return Err(ModelError::Weights(
+                            tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+                        ));
+                    }
                     let comp_name = preferred_components
                         .iter()
                         .find(|c| ckpt.header().component(c).is_some())
@@ -1002,6 +1007,11 @@ impl HostAuthorSession {
                 } => {
                     let mut mounted_info: Option<MountedNativeLlm> = None;
                     if let Some(ckpt) = resolve_ckpt() {
+                        if !ckpt.header().is_v2() {
+                            return Err(ModelError::Weights(
+                                tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+                            ));
+                        }
                         let comp = weights.component_name(&slot.weight_slot);
                         if inspect_cozytensors_te_arch(ckpt, comp)
                             .is_ok_and(|probe| probe.is_registered())
@@ -1036,17 +1046,23 @@ impl HostAuthorSession {
                     }
                     if mounted_info.is_none() {
                         for (_, ckpt) in weights.checkpoints() {
-                            if ckpt.header().component("text_encoder").is_some()
-                                && inspect_cozytensors_te_arch(ckpt, Some("text_encoder"))
+                            if ckpt.header().component("text_encoder").is_some() {
+                                if !ckpt.header().is_v2() {
+                                    return Err(ModelError::Weights(
+                                        tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+                                    ));
+                                }
+                                if inspect_cozytensors_te_arch(ckpt, Some("text_encoder"))
                                     .is_ok_and(|probe| probe.is_registered())
-                            {
-                                let m = self.mount_native_text_encoder_checkpoint(
-                                    &slot.slot_name,
-                                    Arc::clone(ckpt),
-                                    Some("text_encoder"),
-                                )?;
-                                mounted_info = Some(m);
-                                break;
+                                {
+                                    let m = self.mount_native_text_encoder_checkpoint(
+                                        &slot.slot_name,
+                                        Arc::clone(ckpt),
+                                        Some("text_encoder"),
+                                    )?;
+                                    mounted_info = Some(m);
+                                    break;
+                                }
                             }
                         }
                     }

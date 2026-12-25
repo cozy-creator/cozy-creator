@@ -526,7 +526,7 @@ impl TryFrom<&VaeConfig> for AutoencoderKlConfig {
     }
 }
 
-/// Mount a `cozytensors/1` `AutoencoderKL` / `AutoencoderKLFlux2` checkpoint component into
+/// Mount a `cozytensors/2` `AutoencoderKL` / `AutoencoderKLFlux2` checkpoint component into
 /// `store` under `slot`:
 /// - Preserves BF16 / F16 weights verbatim with zero CPU conversion.
 /// - Converts any un-cast F32 conv/norm weights to BF16 so CUDA `group_norm_bf16` + cuDNN conv2d

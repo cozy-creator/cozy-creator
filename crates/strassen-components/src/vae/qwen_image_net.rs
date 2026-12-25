@@ -552,6 +552,12 @@ pub fn mount_qwen_image_vae_bf16(
     ck: std::sync::Arc<tensorfs::store::Checkpoint>,
     component: &str,
 ) -> AuthorResult<()> {
+    if !ck.header().is_v2() {
+        return Err(AuthorError::InvalidOp {
+            op: "mount_qwen_image_vae_bf16".into(),
+            detail: tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        });
+    }
     store.mount_checkpoint(slot, std::sync::Arc::clone(&ck), component)?;
     let comp = ck
         .component(component)

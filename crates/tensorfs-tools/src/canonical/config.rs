@@ -15,7 +15,7 @@ pub(crate) fn synthesize_config_for_arch(
 ) -> Result<Config> {
     match arch {
         COZY_ARCH_FLUX3_KLEIN_DIT => Ok(synth_flux3_klein_config(comp)),
-        COZY_ARCH_QWEN_IMAGE_2_DIT => Ok(synth_qwen_image_2_config(comp)),
+        COZY_ARCH_QWEN_IMAGE_2_DIT => Ok(synth_qwen_image_2_config(comp, effective_cfg)),
         COZY_ARCH_MINIMAX_H3_DIT => Ok(synth_minimax_h3_dit_config(comp, false)),
         COZY_ARCH_MINIMAX_H3_IMAGE_DIT => Ok(synth_minimax_h3_dit_config(comp, true)),
         COZY_ARCH_P_H3_IMAGE_DIT => Ok(synth_minimax_h3_dit_config(comp, false)),
@@ -231,23 +231,10 @@ pub(super) fn synth_flux3_klein_config(comp: &Component) -> Config {
     out
 }
 
-pub(super) fn synth_qwen_image_2_config(comp: &Component) -> Config {
+pub(super) fn synth_qwen_image_2_config(comp: &Component, effective_cfg: &Config) -> Config {
     let shapes = shape_map(comp);
-    let patch_size = cfg_u64(&comp.config, &["patch_size"]).unwrap_or(2);
-    let p2 = patch_size.saturating_mul(patch_size).max(1);
     let img_shape = shapes.get("img_in.weight").filter(|s| s.len() == 2);
-    let in_channels = cfg_u64(&comp.config, &["in_channels"])
-        .or_else(|| img_shape.map(|s| s[1] / p2))
-        .unwrap_or(16);
-    let out_channels = cfg_u64(&comp.config, &["out_channels"])
-        .or_else(|| {
-            shapes
-                .get("proj_out.weight")
-                .filter(|s| s.len() == 2)
-                .map(|s| s[0] / p2)
-        })
-        .unwrap_or(in_channels);
-    let head_dim = cfg_u64(&comp.config, &["attention_head_dim"])
+    let head_dim = cfg_u64(effective_cfg, &["attention_head_dim"])
         .or_else(|| {
             shapes
                 .get("transformer_blocks.0.attn.norm_q.weight")
@@ -255,13 +242,34 @@ pub(super) fn synth_qwen_image_2_config(comp: &Component) -> Config {
                 .map(|s| s[0])
         })
         .unwrap_or(128);
-    let num_heads = cfg_u64(&comp.config, &["num_attention_heads"])
+    let num_heads = cfg_u64(effective_cfg, &["num_attention_heads"])
         .or_else(|| img_shape.map(|s| if head_dim > 0 { s[0] / head_dim } else { 32 }))
         .unwrap_or(32);
-    let num_layers = cfg_u64(&comp.config, &["num_layers"])
+    let num_layers = cfg_u64(effective_cfg, &["num_layers"])
         .or_else(|| count_indexed(&shapes, "transformer_blocks."))
-        .unwrap_or(60);
-    let context_in_dim = cfg_u64(&comp.config, &["context_in_dim"])
+        .unwrap_or(32);
+    let hidden_dim = num_heads.saturating_mul(head_dim);
+    // Qwen-Image 2.1 (32L / 4096h) operates on pre-packed 64-ch latents with `patch_size = 1`;
+    // only legacy 60L / 3072h Qwen-Image 1.0 uses `patch_size = 2`.
+    let default_patch_size = if num_layers == 60 && hidden_dim == 3072 {
+        2
+    } else {
+        1
+    };
+    let patch_size = cfg_u64(effective_cfg, &["patch_size"]).unwrap_or(default_patch_size);
+    let p2 = patch_size.saturating_mul(patch_size).max(1);
+    let in_channels = cfg_u64(effective_cfg, &["in_channels"])
+        .or_else(|| img_shape.map(|s| s[1] / p2))
+        .unwrap_or(64 / p2);
+    let out_channels = cfg_u64(effective_cfg, &["out_channels"])
+        .or_else(|| {
+            shapes
+                .get("proj_out.weight")
+                .filter(|s| s.len() == 2)
+                .map(|s| s[0] / p2)
+        })
+        .unwrap_or(in_channels);
+    let context_in_dim = cfg_u64(effective_cfg, &["context_in_dim"])
         .or_else(|| {
             shapes
                 .get("txt_in.in_layer.weight")
@@ -269,7 +277,7 @@ pub(super) fn synth_qwen_image_2_config(comp: &Component) -> Config {
                 .map(|s| s[1])
         })
         .unwrap_or(4096);
-    let timestep_embed_dim = cfg_u64(&comp.config, &["timestep_embed_dim"])
+    let timestep_embed_dim = cfg_u64(effective_cfg, &["timestep_embed_dim"])
         .or_else(|| {
             shapes
                 .get("time_text_embed.timestep_embedder.linear_1.weight")
@@ -277,7 +285,7 @@ pub(super) fn synth_qwen_image_2_config(comp: &Component) -> Config {
                 .map(|s| s[1])
         })
         .unwrap_or(256);
-    let mlp_ratio = cfg_u64(&comp.config, &["mlp_ratio"])
+    let mlp_ratio = cfg_u64(effective_cfg, &["mlp_ratio"])
         .or_else(|| {
             shapes
                 .get("transformer_blocks.0.img_mlp.out.weight")
@@ -285,8 +293,7 @@ pub(super) fn synth_qwen_image_2_config(comp: &Component) -> Config {
                 .map(|s| s[1] / s[0])
         })
         .unwrap_or(3);
-    let axes_dims_rope = comp
-        .config
+    let axes_dims_rope = effective_cfg
         .get("axes_dims_rope")
         .cloned()
         .unwrap_or_else(|| {
@@ -299,9 +306,8 @@ pub(super) fn synth_qwen_image_2_config(comp: &Component) -> Config {
                 json!([f, h, rem.saturating_sub(h)])
             }
         });
-    let eps = cfg_f64(&comp.config, &["eps"]).unwrap_or(1e-6);
-    let causal_condition = comp
-        .config
+    let eps = cfg_f64(effective_cfg, &["eps"]).unwrap_or(1e-6);
+    let causal_condition = effective_cfg
         .get("causal_condition")
         .and_then(Json::as_bool)
         .unwrap_or(true);
@@ -829,8 +835,8 @@ pub(super) fn synth_relayvsr_wan_config(comp: &Component, effective_cfg: &Config
     cfg.insert("patch_size".into(), json!(patch_size));
     cfg.insert("lq_proj_hidden_dim1".into(), json!(lq_proj_hidden_dim1));
     cfg.insert("lq_proj_hidden_dim2".into(), json!(lq_proj_hidden_dim2));
-    cfg.entry("eps".into()).or_insert_with(|| json!(1e-6_f32));
-    cfg.entry("rope_spans".into()).or_insert_with(|| {
+    cfg.entry("eps").or_insert_with(|| json!(1e-6_f32));
+    cfg.entry("rope_spans").or_insert_with(|| {
         if head_dim == 128 {
             json!([44, 42, 42])
         } else {
@@ -838,13 +844,11 @@ pub(super) fn synth_relayvsr_wan_config(comp: &Component, effective_cfg: &Config
             json!([head_dim - 2 * s, s, s])
         }
     });
-    cfg.entry("window_size".into())
-        .or_insert_with(|| json!([22, 40]));
-    cfg.entry("ring_keyframes".into())
-        .or_insert_with(|| json!(4));
-    cfg.entry("temporal_rope_training_frames".into())
+    cfg.entry("window_size").or_insert_with(|| json!([22, 40]));
+    cfg.entry("ring_keyframes").or_insert_with(|| json!(4));
+    cfg.entry("temporal_rope_training_frames")
         .or_insert_with(|| json!(8));
-    cfg.entry("fixed_timestep".into())
+    cfg.entry("fixed_timestep")
         .or_insert_with(|| json!(1000.0_f64));
     Ok(cfg)
 }
@@ -910,11 +914,10 @@ pub(super) fn synth_relayvsr_flash_config(comp: &Component, effective_cfg: &Conf
     cfg.insert("encoder_channels".into(), json!([enc0, enc1, enc2]));
     cfg.insert("spatial_head_dim".into(), json!(spatial_head_dim));
     cfg.insert("upscale_factor".into(), json!(upscale_factor));
-    cfg.entry("rope_theta".into())
+    cfg.entry("rope_theta")
         .or_insert_with(|| json!(10_000.0_f64));
-    cfg.entry("norm_eps".into())
-        .or_insert_with(|| json!(1e-5_f32));
-    cfg.entry("rope_spans".into()).or_insert_with(|| {
+    cfg.entry("norm_eps").or_insert_with(|| json!(1e-5_f32));
+    cfg.entry("rope_spans").or_insert_with(|| {
         if head_dim == 64 {
             json!([16, 24, 24])
         } else {
@@ -922,12 +925,9 @@ pub(super) fn synth_relayvsr_flash_config(comp: &Component, effective_cfg: &Conf
             json!([head_dim - 2 * s, s, s])
         }
     });
-    cfg.entry("cond_window".into())
-        .or_insert_with(|| json!([48, 48]));
-    cfg.entry("video_window".into())
-        .or_insert_with(|| json!([24, 24]));
-    cfg.entry("history_frames".into())
-        .or_insert_with(|| json!(1));
+    cfg.entry("cond_window").or_insert_with(|| json!([48, 48]));
+    cfg.entry("video_window").or_insert_with(|| json!([24, 24]));
+    cfg.entry("history_frames").or_insert_with(|| json!(1));
     Ok(cfg)
 }
 
@@ -985,16 +985,12 @@ pub(super) fn synth_seedvr2_dit_config(comp: &Component, effective_cfg: &Config)
         "norm_eps".into(),
         json!(cfg_f64(effective_cfg, &["norm_eps"]).unwrap_or(1e-5)),
     );
-    cfg.entry("patch_size".into())
-        .or_insert_with(|| json!([1, 2, 2]));
+    cfg.entry("patch_size").or_insert_with(|| json!([1, 2, 2]));
     cfg.insert("num_layers".into(), json!(num_layers));
-    cfg.entry("window".into())
-        .or_insert_with(|| json!([4, 3, 3]));
-    cfg.entry("text_tokens".into())
-        .or_insert_with(|| json!(58));
+    cfg.entry("window").or_insert_with(|| json!([4, 3, 3]));
+    cfg.entry("text_tokens").or_insert_with(|| json!(58));
     cfg.insert("rope_freq_count".into(), json!(rope_freq_count));
-    cfg.entry("rope_max_freq".into())
-        .or_insert_with(|| json!(256.0_f32));
+    cfg.entry("rope_max_freq").or_insert_with(|| json!(256.0_f32));
     Ok(cfg)
 }
 
@@ -1028,22 +1024,18 @@ pub(super) fn synth_seedvr2_vae_config(comp: &Component, effective_cfg: &Config)
     cfg.insert("latent_channels".into(), json!(latent_channels));
     cfg.insert("block_out_channels".into(), json!(block_out_channels));
     cfg.insert("layers_per_block".into(), json!(layers_per_block));
-    cfg.entry("norm_num_groups".into())
-        .or_insert_with(|| json!(32));
-    cfg.entry("norm_eps".into())
-        .or_insert_with(|| json!(1e-6_f32));
-    cfg.entry("temporal_scale_num".into())
-        .or_insert_with(|| json!(2));
-    cfg.entry("spatial_downsample_factor".into())
+    cfg.entry("norm_num_groups").or_insert_with(|| json!(32));
+    cfg.entry("norm_eps").or_insert_with(|| json!(1e-6_f32));
+    cfg.entry("temporal_scale_num").or_insert_with(|| json!(2));
+    cfg.entry("spatial_downsample_factor")
         .or_insert_with(|| json!(8));
-    cfg.entry("temporal_downsample_factor".into())
+    cfg.entry("temporal_downsample_factor")
         .or_insert_with(|| json!(4));
-    cfg.entry("slicing_sample_min_size".into())
+    cfg.entry("slicing_sample_min_size")
         .or_insert_with(|| json!(4));
-    cfg.entry("slicing_latent_min_size".into())
+    cfg.entry("slicing_latent_min_size")
         .or_insert_with(|| json!(1));
-    cfg.entry("scaling_factor".into())
-        .or_insert_with(|| json!(0.9152));
+    cfg.entry("scaling_factor").or_insert_with(|| json!(0.9152));
     Ok(cfg)
 }
 

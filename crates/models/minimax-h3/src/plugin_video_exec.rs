@@ -307,6 +307,9 @@ pub fn resolve_minimax_h3_vaes(
     let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
         Error::Config("MiniMax-H3 GPU invoke missing primary DiT checkpoint".into())
     })?;
+    if !primary_ck.header().is_v2() {
+        return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+    }
     let vae_ck = checkpoints
         .video_vae
         .as_ref()
@@ -320,6 +323,9 @@ pub fn resolve_minimax_h3_vaes(
                 "MiniMax-H3 GPU invoke missing required Video VAE checkpoint (`video_vae` / `vae` component)".into(),
             )
         })?;
+    if !vae_ck.header().is_v2() {
+        return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+    }
     let vae_comp_name = if vae_ck.header().component("video_vae").is_some() {
         "video_vae"
     } else {
@@ -332,6 +338,11 @@ pub fn resolve_minimax_h3_vaes(
             .is_some()
             .then_some(primary_ck)
     });
+    if let Some(ck) = audio_vae_ck
+        && !ck.header().is_v2()
+    {
+        return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+    }
     if require_audio_vae && audio_vae_ck.is_none() {
         return Err(Error::Config(
             "MiniMax-H3 GPU invoke missing required `audio_vae` checkpoint component; refusing silent zero-audio fallback".into(),
@@ -632,6 +643,11 @@ pub(crate) fn mount_h3_video_slots(
 
     let mut latent_resizer = None;
     if let Some(ref up_ck) = checkpoints.latent_upscaler {
+        if !up_ck.header().is_v2() {
+            return Err(ModelError::Weights(
+                tensorfs::format::V2_REQUIRED_ERROR.into(),
+            ));
+        }
         if let Some(up_comp_name) = ["upscaler", "latent_upsampler", "upsampler"]
             .into_iter()
             .find(|c| up_ck.header().component(c).is_some())

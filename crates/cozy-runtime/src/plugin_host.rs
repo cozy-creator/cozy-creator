@@ -68,7 +68,8 @@ pub use native_te_adapter::{
     StrassenNativeTeService, TeBinding, TeLayerParityMetrics, TeParityMetrics,
     TeParityQualification, TeParityQualifyConfig, check_te_binding_servable,
     evaluate_native_te_eligibility, evaluate_native_te_eligibility_with_predicate,
-    is_native_te_arch_eligible, resolve_native_te_source, te_parity_diff, te_parity_qualify,
+    evaluate_te_binding_load, is_native_te_arch_eligible, resolve_native_te_source, te_parity_diff,
+    te_parity_qualify,
 };
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].

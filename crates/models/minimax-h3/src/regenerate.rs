@@ -272,6 +272,11 @@ pub fn mount_latent_resizer_3d(
     use strassen::author::CheckpointMount;
     use strassen::exec::WeightEncoding;
 
+    if !checkpoint.header().is_v2() {
+        return Err(MinimaxH3Error::Config(
+            tensorfs::format::V2_REQUIRED_ERROR.into(),
+        ));
+    }
     let comp = checkpoint
         .component(comp_name)
         .map_err(|e| MinimaxH3Error::Config(format!("missing `{comp_name}` component: {e}")))?;

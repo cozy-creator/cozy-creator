@@ -302,6 +302,11 @@ impl TextConnector {
         checkpoint: Arc<Checkpoint>,
         component_name: &str,
     ) -> Result<Self> {
+        if !checkpoint.header().is_v2() {
+            return Err(MinimaxH3Error::Config(
+                tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+            ));
+        }
         let comp = checkpoint
             .component(component_name)
             .map_err(|e| MinimaxH3Error::Config(format!("missing text_connector {component_name:?}: {e}")))?;

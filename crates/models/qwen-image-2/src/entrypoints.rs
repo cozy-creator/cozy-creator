@@ -802,11 +802,12 @@ fn qwen_image_vae_mount() -> CustomSlotMountFn {
                 .filter(|c| ckpt.header().component(c).is_some())
                 .unwrap_or(VAE_SLOT)
         };
-        let vae_cfg = ckpt
-            .component(comp_name)
-            .ok()
-            .and_then(|c| QwenImage21VaeConfig::from_config(c).ok())
-            .unwrap_or_else(QwenImage21VaeConfig::qwen_image_21);
+        let vae_comp = ckpt.component(comp_name).map_err(|e| {
+            ModelError::Weights(format!("Qwen-Image VAE component `{comp_name}`: {e}"))
+        })?;
+        let vae_cfg = QwenImage21VaeConfig::from_config(vae_comp).map_err(|e| {
+            ModelError::Weights(format!("invalid Qwen-Image VAE config in `{comp_name}`: {e}"))
+        })?;
         mount_qwen_image_vae_bf16(store, VAE_SLOT, Arc::clone(ckpt), comp_name).map_err(|e| {
             ModelError::Weights(format!("mount Qwen-Image VAE slot `{VAE_SLOT}`: {e}"))
         })?;
