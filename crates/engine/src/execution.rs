@@ -4942,12 +4942,85 @@ mod tests {
         assert_eq!(engine.get(&run).unwrap().state, State::Failed);
     }
 
+    /// A folder that doesn't answer: whoever reads its marker waits for what `looked` returns.
+    #[cfg(unix)]
+    struct Silent(PathBuf);
+
+    #[cfg(unix)]
+    impl Silent {
+        fn at(folder: &Path) -> Self {
+            let silent = Self(folder.join(api::machine::LOCAL_PRIVATE_MARKER));
+            silent.again();
+            silent
+        }
+
+        fn again(&self) {
+            let _ = fs::remove_file(&self.0);
+            assert!(std::process::Command::new("mkfifo").arg(&self.0).status().unwrap().success());
+        }
+
+        fn looked(&self) -> fs::File {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let began = std::time::Instant::now();
+            loop {
+                match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0) {
+                    Ok(answer) => return answer,
+                    Err(why) => assert!(began.elapsed().as_secs() < 10, "nothing looked at the folder: {why}"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        /// The marker is a file with `held` from here on, for whoever looks next; the one who waits reads the same.
+        fn answers(&self, mut waiting: fs::File, held: &[u8]) {
+            let next = self.0.with_extension("next");
+            fs::write(&next, held).unwrap();
+            fs::rename(&next, &self.0).unwrap();
+            io::Write::write_all(&mut waiting, held).unwrap();
+        }
+    }
+
+    /// A check failed: whoever still waits is let go, so that the test ends.
+    #[cfg(unix)]
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _writer = fs::OpenOptions::new().read(true).write(true).open(&self.0);
+                let _ = fs::remove_file(&self.0);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Whether another project's runs end and go in, and packages are found, while a folder is silent.
+    #[cfg(unix)]
+    fn others_go_on<'a>(threads: &'a std::thread::Scope<'a, '_>, engine: &'a Engine, theirs: &'a str, other: &'a api::machine::LocalPrivateStorage) -> bool {
+        let (tell, told) = std::sync::mpsc::channel();
+        threads.spawn(move || {
+            engine.get(theirs).unwrap();
+            ends(engine, theirs);
+            goes_in(engine, "next", other);
+            let packages = tempfile::tempdir().unwrap();
+            assert!(crate::catalog::Catalog::new(packages.path()).unwrap().record(&"a".repeat(32)).is_err());
+            let _ = tell.send(());
+        });
+        told.recv_timeout(std::time::Duration::from_secs(10)).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn another_project(engine: &Engine, dir: &Path) -> (api::machine::LocalPrivateStorage, String) {
+        let beside = platform::durable::canonical(dir).unwrap().join("beside");
+        fs::create_dir(&beside).unwrap();
+        let other = project_open(&crate::uuid::simple().to_string(), &beside, 1);
+        let theirs = goes_in(engine, "theirs", &other);
+        (other, theirs)
+    }
+
     /// Of a project said to be gone, a folder doesn't answer: one it ran in or the one it's open in, as the machine is told or as the
     /// records are about to go. Other projects' runs are read, end and are accepted meanwhile.
     #[cfg(unix)]
     #[test]
     fn a_folder_that_never_answers_holds_up_no_other_project() {
-        use std::os::unix::fs::OpenOptionsExt as _;
         for (open, ending, answered) in [(false, false, 0), (false, true, 0), (true, false, 0), (true, false, 1)] {
             let (dir, engine, project, was, now) = a_project_to_move();
             let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
@@ -4955,58 +5028,50 @@ mod tests {
             fs::rename(&was, &now).unwrap();
             if ending { assert!(!engine.forget_project(&project, "actor").unwrap()); }
             project_open(&project, &now, 1);
-            let beside = platform::durable::canonical(dir.path()).unwrap().join("beside");
-            fs::create_dir(&beside).unwrap();
-            let other = project_open(&crate::uuid::simple().to_string(), &beside, 1);
-            let theirs = goes_in(&engine, "theirs", &other);
+            let (other, theirs) = another_project(&engine, dir.path());
 
             let held = fs::read(now.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
-            let marker = if open { &now } else { fs::create_dir(&was).unwrap(); &was }.join(api::machine::LOCAL_PRIVATE_MARKER);
-            // Whoever reads its marker waits for what `looked` returns.
-            let silence = || {
-                let _ = fs::remove_file(&marker);
-                assert!(std::process::Command::new("mkfifo").arg(&marker).status().unwrap().success());
-            };
-            let looked = || {
-                let began = std::time::Instant::now();
-                loop {
-                    match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&marker) {
-                        Ok(answer) => return answer,
-                        Err(why) => assert!(began.elapsed().as_secs() < 10, "nothing looked at the folder: {why}"),
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            };
-            silence();
+            let folder = if open { &now } else { fs::create_dir(&was).unwrap(); &was };
             std::thread::scope(|threads| {
+                let silent = Silent::at(folder);
                 let going = threads.spawn(|| {
                     if ending { ends(&engine, &run); }
                     !ending && engine.forget_project(&project, "actor").unwrap_or(false)
                 });
                 for _ in 0..answered {
-                    let unread = looked();
-                    silence();
+                    let unread = silent.looked();
+                    silent.again();
                     drop(unread);
                 }
-                let mut answer = looked();
-                let (tell, told) = std::sync::mpsc::channel();
-                threads.spawn(|| {
-                    let tell = tell;
-                    engine.get(&theirs).unwrap();
-                    ends(&engine, &theirs);
-                    goes_in(&engine, "next", &other);
-                    let _ = tell.send(());
-                });
-                let in_time = told.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
-                io::Write::write_all(&mut answer, &held).unwrap();
-                drop(answer);
+                let waiting = silent.looked();
+                let in_time = others_go_on(threads, &engine, &theirs, &other);
+                silent.answers(waiting, &held);
                 assert!(!going.join().unwrap());
                 assert!(in_time, "open: {open}, ending: {ending}, answered: {answered}");
             });
-            fs::remove_file(&marker).unwrap();
-            fs::write(&marker, &held).unwrap();
             assert_eq!(engine.get(&run).unwrap().state, State::Failed);
         }
+    }
+
+    /// Opened where it moved to while its earlier folder doesn't answer: it alone waits, and opens once that folder no longer holds it.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_opened_again_waits_for_its_earlier_folder_alone() {
+        let (dir, engine, project, was, now) = a_project_to_move();
+        project_open(&project, &was, 1);
+        let (other, theirs) = another_project(&engine, dir.path());
+        fs::rename(&was, &now).unwrap();
+        fs::create_dir(&was).unwrap();
+        std::thread::scope(|threads| {
+            let silent = Silent::at(&was);
+            let opening = threads.spawn(|| project_open(&project, &now, 1));
+            let waiting = silent.looked();
+            let in_time = others_go_on(threads, &engine, &theirs, &other);
+            silent.answers(waiting, b"");
+            opening.join().unwrap();
+            assert!(in_time);
+        });
+        assert!(crate::private_io::look(&project).held);
     }
 
     /// The clean-up a lock owes is done though the project was unlocked in another view since, and leaves it open there.
