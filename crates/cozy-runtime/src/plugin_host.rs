@@ -1704,7 +1704,6 @@ impl PluginHost {
             operation_package: Some(target_pkg.to_owned()),
             operation_name: Some(call.hints.canonical_entrypoint.clone()),
             resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
-            pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
         };
         let work_dir = run_ctx.create_optional_work_dir()?;
         let cancel_token = run_ctx.cancel_token();
@@ -1779,13 +1778,13 @@ impl PluginHost {
             return Ok(AppOutputs::Cancelled { peak_vram_bytes: 0 });
         }
         if let Err(ModelError::Paused {
-            checkpoint_path,
+            state,
             next_step,
             total_steps,
         }) = run_res
         {
             return Ok(AppOutputs::Paused {
-                checkpoint_path,
+                state,
                 next_step: next_step as u32,
                 total_steps: total_steps as u32,
                 peak_vram_bytes: 0,
@@ -2389,7 +2388,6 @@ impl PluginHost {
                 operation_package: Some(target_pkg.to_owned()),
                 operation_name: Some(call.hints.canonical_entrypoint.clone()),
                 resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
-                pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
             };
             let work_dir = run_ctx.create_optional_work_dir()?;
             let cancel_token = run_ctx.cancel_token();
@@ -2512,13 +2510,13 @@ impl PluginHost {
                         peak_vram_bytes: fallback_peak_vram,
                     })
                 } else if let Err(ModelError::Paused {
-                    checkpoint_path,
+                    state,
                     next_step,
                     total_steps,
                 }) = run_res
                 {
                     Ok(AppOutputs::Paused {
-                        checkpoint_path,
+                        state,
                         next_step: next_step as u32,
                         total_steps: total_steps as u32,
                         peak_vram_bytes: fallback_peak_vram,

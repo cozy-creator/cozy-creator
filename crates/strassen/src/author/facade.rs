@@ -1178,7 +1178,7 @@ impl_bindings_tuple!(
 pub enum YieldCheck {
     /// Continue executing subsequent denoising steps.
     Continue,
-    /// All gang ranks agreed in lockstep to stop after this step. Rank 0 should persist its
+    /// All gang ranks agreed in lockstep to stop after this step. Rank 0 should hand over its
     /// compact step checkpoint via [`Request::finish_paused`]; followers call
     /// `finish_paused(&[], next_step, total_steps)`.
     YieldNow,
@@ -1719,12 +1719,6 @@ pub trait RequestHost {
 
     /// Optional host checkpoint bytes loaded from `Invoke.resume_checkpoint` (`cr-497`).
     fn resume_checkpoint(&self) -> Option<Arc<[u8]>> {
-        None
-    }
-
-    /// Target file path inside the active invocation's spool dir where rank 0 atomically writes
-    /// its step-boundary checkpoint on [`Request::finish_paused`] (`cr-497`).
-    fn pause_checkpoint_path(&self) -> Option<PathBuf> {
         None
     }
 
@@ -2877,71 +2871,16 @@ impl<'r> Request<'r> {
         }
     }
 
-    /// Atomically persist rank 0's compact step-boundary checkpoint (`!checkpoint.is_empty()`)
-    /// into the invocation spool directory and exit cleanly with `Err(AuthorError::Paused { .. })`
-    /// (`cr-497`). Followers pass `&[]`, writing nothing and returning `checkpoint_path: None`.
+    /// Hands rank 0's step-boundary checkpoint to the host and exits cleanly with `Err(AuthorError::Paused { .. })` (`cr-497`).
+    /// It never becomes a file. Followers pass `&[]`.
     pub fn finish_paused(
         &mut self,
         checkpoint: &[u8],
         next_step: usize,
         total_steps: usize,
     ) -> AuthorResult<()> {
-        if checkpoint.is_empty() {
-            return Err(AuthorError::Paused {
-                checkpoint_path: None,
-                next_step,
-                total_steps,
-            });
-        }
-        let path = self
-            .host
-            .borrow()
-            .pause_checkpoint_path()
-            .or_else(|| self.host.borrow().work_dir().map(|d| d.join("step_checkpoint.bin")))
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::finish_paused".into(),
-                detail: "host has no pause_checkpoint_path or work_dir configured".into(),
-            })?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| AuthorError::InvalidOp {
-                op: "Request::finish_paused".into(),
-                detail: format!("create checkpoint dir {}: {e}", parent.display()),
-            })?;
-        }
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("step_checkpoint.bin");
-        let tmp_path = path.with_file_name(format!(
-            ".{file_name}.tmp.{}.{}",
-            std::process::id(),
-            self.request_nonce
-        ));
-        std::fs::write(&tmp_path, checkpoint).map_err(|e| AuthorError::InvalidOp {
-            op: "Request::finish_paused".into(),
-            detail: format!("write temp checkpoint {}: {e}", tmp_path.display()),
-        })?;
-        if let Err(e) = std::fs::rename(&tmp_path, &path) {
-            let _ = std::fs::remove_file(&path);
-            if let Err(e2) = std::fs::rename(&tmp_path, &path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(AuthorError::InvalidOp {
-                    op: "Request::finish_paused".into(),
-                    detail: format!(
-                        "rename checkpoint {} -> {}: {e} (retry: {e2})",
-                        tmp_path.display(),
-                        path.display()
-                    ),
-                });
-            }
-        }
-        Err(AuthorError::Paused {
-            checkpoint_path: Some(path),
-            next_step,
-            total_steps,
-        })
+        let state = (!checkpoint.is_empty()).then(|| checkpoint.into());
+        Err(AuthorError::Paused { state, next_step, total_steps })
     }
 
     /// Opt-in named activation probe for `cozy-eval` parity (`review-5400-delta` §4 #10).
@@ -5975,7 +5914,6 @@ pub struct SessionRequestHost<'a> {
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     yield_gate: Option<Arc<StepYieldGate>>,
     resume_checkpoint: Option<Arc<[u8]>>,
-    pause_checkpoint_path: Option<PathBuf>,
     text_roles: BTreeMap<String, TextRoleSlot<'a>>,
     slot_configs: BTreeMap<String, serde_json::Value>,
     tokenizers: BTreeMap<String, Tokenizer>,
@@ -6055,7 +5993,6 @@ impl<'a> SessionRequestHost<'a> {
             wait_permit: None,
             yield_gate: None,
             resume_checkpoint: None,
-            pause_checkpoint_path: None,
             text_roles: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
@@ -6443,11 +6380,6 @@ impl<'a> SessionRequestHost<'a> {
 
     pub fn with_resume_checkpoint(mut self, bytes: impl Into<Arc<[u8]>>) -> Self {
         self.resume_checkpoint = Some(bytes.into());
-        self
-    }
-
-    pub fn with_pause_checkpoint_path(mut self, path: PathBuf) -> Self {
-        self.pause_checkpoint_path = Some(path);
         self
     }
 
@@ -8081,10 +8013,6 @@ impl RequestHost for SessionRequestHost<'_> {
         self.resume_checkpoint.as_ref().map(Arc::clone)
     }
 
-    fn pause_checkpoint_path(&self) -> Option<PathBuf> {
-        self.pause_checkpoint_path.clone()
-    }
-
     fn preview_available(&self) -> bool {
         self.preview_sink.is_some()
     }
@@ -8556,7 +8484,6 @@ mod distributed_tests {
         fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]) {
             self.inner.abort_state(state_id, tentative_handles);
         }
-        fn pause_checkpoint_path(&self) -> Option<PathBuf> { self.inner.pause_checkpoint_path() }
         fn work_dir(&self) -> Option<PathBuf> { self.inner.work_dir() }
         fn ulysses_rank(&self) -> UlyssesRankConfig { self.rank_cfg }
         fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
@@ -8593,7 +8520,6 @@ mod distributed_tests {
 
     fn run_gang<R: Send>(
         world_size: usize,
-        rank0_ckpt: Option<PathBuf>,
         f: impl Fn(usize, &mut Request<'_>) -> R + Sync,
     ) -> (Vec<R>, Arc<MockGangBus>) {
         let bus = MockGangBus::new(world_size);
@@ -8601,15 +8527,11 @@ mod distributed_tests {
             let handles: Vec<_> = (0..world_size)
                 .map(|rank| {
                     let bus = Arc::clone(&bus);
-                    let ckpt = (rank == 0).then(|| rank0_ckpt.clone()).flatten();
                     let f = &f;
                     s.spawn(move || {
                         let resolver = MemoryWeightResolver::new();
                         let (mut session, _) = make_session(100 + rank as u64);
-                        let mut inner = SessionRequestHost::new(&mut session).with_resolver(&resolver);
-                        if let Some(p) = ckpt {
-                            inner = inner.with_pause_checkpoint_path(p);
-                        }
+                        let inner = SessionRequestHost::new(&mut session).with_resolver(&resolver);
                         let mut host = MockGangHost::new(inner, rank, world_size, bus);
                         with_request(&mut host, |req| f(rank, req))
                     })
@@ -8694,7 +8616,7 @@ mod distributed_tests {
         let pos_blob: Vec<u8> = [1.25_f64, -3.5_f64, 42.0_f64].iter().flat_map(|v| v.to_le_bytes()).collect();
         let dev_src = HostTensor::from_f32(&[1.0, -0.5, 2.25, 3.5], [1, 4]).unwrap();
 
-        let (res, _) = run_gang(3, None, |rank, req| -> AuthorResult<()> {
+        let (res, _) = run_gang(3, |rank, req| -> AuthorResult<()> {
             assert!(req.distributed().is_distributed());
             assert_eq!((req.distributed().is_leader(), req.distributed().is_follower()), (rank == 0, rank > 0));
             assert!(req.distributed().all_true(true)?);
@@ -8754,7 +8676,7 @@ mod distributed_tests {
         // 1. Proceed
         let prep_calls = AtomicUsize::new(0);
         let run_calls = AtomicUsize::new(0);
-        let (out, _) = run_gang(2, None, |_, req| {
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |_| {
                     prep_calls.fetch_add(1, Ordering::SeqCst);
@@ -8778,7 +8700,7 @@ mod distributed_tests {
 
         // 2. ShortCircuit
         let sc_runs = AtomicUsize::new(0);
-        let (out, _) = run_gang(2, None, |_, req| {
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |_| Ok(LeaderPrep::<String, (), _>::ShortCircuit("passthrough".to_owned())),
                 async |_, _, _| { sc_runs.fetch_add(1, Ordering::SeqCst); Ok(String::new()) },
@@ -8789,7 +8711,7 @@ mod distributed_tests {
         assert_eq!(out[1].as_ref().unwrap(), &DistributedRun::FollowerDone);
 
         // 3. LeaderFailed (unblocks followers cleanly with Cancelled, preserves rank-0 error type)
-        let (out, _) = run_gang(2, None, |_, req| {
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |_| -> AuthorResult<LeaderPrep<String, (), ()>> {
                     Err(AuthorError::MissingWeight { slot: "upscaler".into(), key: "conv_in.weight".into() })
@@ -8801,9 +8723,13 @@ mod distributed_tests {
         assert!(matches!(out[1], Err(AuthorError::Cancelled)));
 
         // 4. Paused inside shared run
-        let tmp = tempfile::tempdir().unwrap();
-        let ckpt_path = tmp.path().join("step_checkpoint.bin");
-        let (out, _) = run_gang(2, Some(ckpt_path.clone()), |_, req| {
+        fn paused<T: std::fmt::Debug>(out: &AuthorResult<T>) -> (Option<Vec<u8>>, usize, usize) {
+            match out {
+                Err(AuthorError::Paused { state, next_step, total_steps }) => (state.as_ref().map(|s| s.bytes().to_vec()), *next_step, *total_steps),
+                other => panic!("not paused: {other:?}"),
+            }
+        }
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |_| Ok(LeaderPrep::Proceed { plan: DistributedPlan::new(8usize), leader_local: () }),
                 async |req, p, _| {
@@ -8812,13 +8738,10 @@ mod distributed_tests {
                 },
             ))
         });
-        assert!(matches!(out[0], Err(AuthorError::Paused { checkpoint_path: Some(_), next_step: 3, total_steps: 8 })));
-        assert!(matches!(out[1], Err(AuthorError::Paused { checkpoint_path: None, next_step: 3, total_steps: 8 })));
-        assert_eq!(std::fs::read(&ckpt_path).unwrap(), b"ckpt");
+        assert_eq!((paused(&out[0]), paused(&out[1])), ((Some(b"ckpt".to_vec()), 3, 8), (None, 3, 8)));
 
         // 5a. Paused inside rank-0 prepare broadcasts LeaderPaused so followers exit cleanly
-        let prep_ckpt_path = tmp.path().join("prep_step_checkpoint.bin");
-        let (out, _) = run_gang(2, Some(prep_ckpt_path.clone()), |_, req| {
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |req| -> AuthorResult<LeaderPrep<u32, (), ()>> {
                     req.finish_paused(b"prep-ckpt", 1, 4)?;
@@ -8827,9 +8750,7 @@ mod distributed_tests {
                 async |_, _, _| unreachable!("must not run"),
             ))
         });
-        assert!(matches!(out[0], Err(AuthorError::Paused { checkpoint_path: Some(_), next_step: 1, total_steps: 4 })));
-        assert!(matches!(out[1], Err(AuthorError::Paused { checkpoint_path: None, next_step: 1, total_steps: 4 })));
-        assert_eq!(std::fs::read(&prep_ckpt_path).unwrap(), b"prep-ckpt");
+        assert_eq!((paused(&out[0]), paused(&out[1])), ((Some(b"prep-ckpt".to_vec()), 1, 4), (None, 1, 4)));
 
         // 5b. All cancellation variants inside rank-0 prepare emit ZERO trailing NCCL calls
         for kind in 0..3u8 {

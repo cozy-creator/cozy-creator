@@ -1800,7 +1800,6 @@ impl HostAuthorSession {
         let raw_request_id = env.invoke_meta().request_id.clone();
         let authority_scope = env.invoke_meta().authority_scope.clone();
         let resume_checkpoint = env.invoke_meta().resume_checkpoint.clone();
-        let pause_checkpoint_path = env.invoke_meta().pause_checkpoint_path.clone();
         let text_output_field = text_output_field.unwrap_or("text").to_owned();
         let op_label = operation_label_from_env(env);
         let profile = env.profile();
@@ -1958,9 +1957,6 @@ impl HostAuthorSession {
             }
             if let Some(ckpt) = resume_checkpoint {
                 host = host.with_resume_checkpoint(ckpt);
-            }
-            if let Some(path) = pause_checkpoint_path {
-                host = host.with_pause_checkpoint_path(path);
             }
 
             if wants_previews {
@@ -2447,7 +2443,6 @@ mod tests {
             operation_name: Some("generate".into()),
             authority_scope: None,
             resume_checkpoint: None,
-            pause_checkpoint_path: None,
         });
         let mut host = HostAuthorSession::open_inner(&env, Arc::clone(&store), false).unwrap();
 

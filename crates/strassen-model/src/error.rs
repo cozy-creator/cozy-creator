@@ -25,7 +25,7 @@ pub enum ModelError {
     Cancelled,
     #[error("execution paused at step {next_step}/{total_steps}")]
     Paused {
-        checkpoint_path: Option<std::path::PathBuf>,
+        state: Option<strassen::prelude::PausedState>,
         next_step: usize,
         total_steps: usize,
     },

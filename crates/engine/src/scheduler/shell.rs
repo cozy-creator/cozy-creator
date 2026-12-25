@@ -22,6 +22,7 @@ use executor_api::{
     Yield as WireYield,
 };
 use platform::ipc::LocalStream;
+use platform::shm::SharedSlabRo;
 
 use super::core::Core;
 use super::event_log::{ReplayReport, SchedulerEventLog};
@@ -254,7 +255,6 @@ pub(crate) struct GangGrant {
     pub(crate) vram_budget_bytes: u64,
     pub(crate) yield_flag: Arc<AtomicBool>,
     parent_paused: Arc<AtomicBool>,
-    checkpoint_dir: PathBuf,
     ranks: Vec<DispatchedRank>,
     inbox: mpsc::Sender<InboxMsg>,
     leases: Arc<WorkerLeaseTable>,
@@ -271,7 +271,7 @@ impl GangGrant {
     }
 
     pub(crate) fn is_resumed(&self) -> bool {
-        self.ranks.first().is_some_and(|r| r.resume_checkpoint.is_some())
+        self.ranks.first().is_some_and(|r| r.resume_state.is_some())
     }
 
     #[allow(dead_code)]
@@ -328,16 +328,14 @@ impl GangGrant {
         let ranks = std::mem::take(&mut self.ranks);
         let stderr_end = AtomicU64::new(0);
         match run_gang_ranks(
-            self.job_id,
             &ranks,
             &payload,
             &self.parent_paused,
             &self.inbox,
             &self.leases,
             Some(&stderr_end),
-            &self.checkpoint_dir,
         ) {
-            GangRunResult::Paused { gpu, checkpoint_path, next_step, total_steps } => {
+            GangRunResult::Paused { gpu, state, next_step, total_steps } => {
                 before_release(false, true);
                 let (resume_tx, resume_rx) = mpsc::channel();
                 let resume_action = JobAction::OnDispatch(Box::new(move |r| {
@@ -346,14 +344,11 @@ impl GangGrant {
                 if self.inbox.send(InboxMsg::JobPaused {
                     job_id: self.job_id,
                     gpu,
-                    checkpoint_path: checkpoint_path.clone(),
+                    state,
                     next_step,
                     total_steps,
                     resume_action,
                 }).is_err() {
-                    if let Some(path) = checkpoint_path {
-                        let _ = std::fs::remove_file(path);
-                    }
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "node scheduler stopped while pausing job",
@@ -492,6 +487,8 @@ struct RankCallbacks {
     /// Deferred `in_flight_requests` guards owned by this invoke so early exit/error/forget
     /// always releases `client.in_flight_requests` back to 0 immediately (`cl-1495`).
     in_flight_guards: Arc<Mutex<Vec<Arc<Mutex<Option<InFlightRequestGuard>>>>>>,
+    /// Gets the state of a call that pauses.
+    paused_state: Arc<Mutex<Option<SharedSlabRo>>>,
 }
 
 /// Shared rendezvous for captured exit status & stderr tail populated when a worker exits/reaps.
@@ -609,7 +606,7 @@ impl WorkerClient {
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         seam::write_body(&mut guard, &bytes)
     }
-    fn send_with_slab_fd(&self, cmd: &WireCommand, slab: &platform::shm::SharedSlabRo) -> io::Result<()> {
+    fn send_with_slab_fd(&self, cmd: &WireCommand, slab: &SharedSlabRo) -> io::Result<()> {
         let bytes = device_executor::encode_command(cmd)?;
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         seam::write_body(&mut guard, &bytes)?;
@@ -622,7 +619,7 @@ impl WorkerClient {
         }
     }
     fn start_rpc(
-        &self, cmd: &WireCommand, callbacks: Option<RankCallbacks>, with_wake: bool,
+        &self, cmd: &WireCommand, slab: Option<&SharedSlabRo>, callbacks: Option<RankCallbacks>, with_wake: bool,
     ) -> io::Result<(Option<String>, &'static str, mpsc::Receiver<io::Result<Frame>>, Option<Arc<platform::signal::Signal>>)> {
         if !self.alive.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, format!("worker {} (incarnation {}) exited", self.gpu, self.incarnation)));
@@ -631,7 +628,7 @@ impl WorkerClient {
         let (req_id, expected_reply, (tx, rx)) = (Self::cmd_request_id(cmd), cmd.name(), mpsc::channel());
         if let (Some(id), Some(cb)) = (&req_id, callbacks) { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), cb); }
         self.pending_replies.lock().unwrap_or_else(|e| e.into_inner()).push(PendingReply { expected_reply, request_id: req_id.clone(), tx, wake: wake.clone() });
-        if let Err(err) = self.send_wire(cmd) {
+        if let Err(err) = slab.map_or_else(|| self.send_wire(cmd), |slab| self.send_with_slab_fd(cmd, slab)) {
             let mut list = self.pending_replies.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = list.iter().rposition(|p| p.expected_reply == expected_reply && p.request_id == req_id) { list.remove(pos); }
             if let Some(id) = &req_id { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id); }
@@ -705,10 +702,10 @@ impl WorkerClient {
     }
 
     fn rpc_observed(
-        &self, cmd: &WireCommand, callbacks: Option<RankCallbacks>,
+        &self, cmd: &WireCommand, slab: Option<&SharedSlabRo>, callbacks: Option<RankCallbacks>,
         liveness: &RpcLivenessCtx<'_>, inbox: &mpsc::Sender<InboxMsg>,
     ) -> io::Result<Frame> {
-        let (req_id, expected_reply, rx, wake) = self.start_rpc(cmd, callbacks, self.birth.is_some())?;
+        let (req_id, expected_reply, rx, wake) = self.start_rpc(cmd, slab, callbacks, self.birth.is_some())?;
         let res = self.wait_rpc_observed(expected_reply, matches!(cmd, WireCommand::Invoke(_)), &rx, wake.as_deref(), liveness, inbox);
         if let Some(id) = &req_id {
             if let Some(cb) = self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
@@ -809,7 +806,14 @@ struct PendingJob {
     min_width: u32,
     meta: JobMeta,
     action: JobAction,
-    paused_step: Option<(u32, u32)>,
+    paused: Option<PausedAt>,
+}
+
+/// Where a job paused. Its state is only here, in memory without a name, and goes with the job.
+struct PausedAt {
+    state: SharedSlabRo,
+    next_step: u32,
+    total_steps: u32,
 }
 
 struct ActiveJob {
@@ -832,7 +836,7 @@ enum InboxMsg {
     JobPaused {
         job_id: JobId,
         gpu: PhysicalGpuId,
-        checkpoint_path: Option<PathBuf>,
+        state: SharedSlabRo,
         next_step: u32,
         total_steps: u32,
         resume_action: JobAction,
@@ -952,6 +956,7 @@ pub(crate) struct NodeScheduler {
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     short_of_memory: Arc<RwLock<BTreeMap<JobId, (PhysicalGpuId, u64, u64)>>>,
+    short_of_ram: Arc<RwLock<BTreeSet<JobId>>>,
     #[allow(dead_code)]
     host_budget: Arc<HostRamBudget>,
     #[allow(dead_code)]
@@ -991,26 +996,12 @@ impl NodeScheduler {
         let occupancy = Arc::new(RwLock::new(Vec::new()));
         let worker_liveness = Arc::new(RwLock::new(Vec::new()));
         let short_of_memory = Arc::new(RwLock::new(BTreeMap::new()));
+        let short_of_ram = Arc::new(RwLock::new(BTreeSet::new()));
         let wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
         let preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>> =
             Arc::new(RwLock::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
-        static NEXT_EPHEMERAL_CKPT_DIR: AtomicU64 = AtomicU64::new(1);
-        let (checkpoint_dir, ephemeral_checkpoint_dir) = match wal_path
-            .as_deref()
-            .filter(|_| !zero_trace)
-            .and_then(Path::parent)
-        {
-            Some(parent) => (parent.join("step-checkpoints"), false),
-            None => (
-                std::env::temp_dir().join(format!(
-                    "cozy-sched-ckpt-{}-{}",
-                    std::process::id(),
-                    NEXT_EPHEMERAL_CKPT_DIR.fetch_add(1, Ordering::Relaxed),
-                )),
-                true,
-            ),
-        };
+        remove_checkpoint_files(wal_path.as_deref().and_then(Path::parent));
 
         let mut reactor = Reactor {
             boot_at: Instant::now(),
@@ -1026,9 +1017,6 @@ impl NodeScheduler {
             workers: BTreeMap::new(),
             pending_jobs: BTreeMap::new(),
             paused_jobs: BTreeMap::new(),
-            paused_checkpoints: BTreeMap::new(),
-            checkpoint_dir,
-            ephemeral_checkpoint_dir,
             active_jobs: BTreeMap::new(),
             yield_flags: BTreeMap::new(),
             suspended_parent_jobs: BTreeMap::new(),
@@ -1041,6 +1029,7 @@ impl NodeScheduler {
             occupancy: Arc::clone(&occupancy),
             worker_liveness: Arc::clone(&worker_liveness),
             short_of_memory: Arc::clone(&short_of_memory),
+            short_of_ram: Arc::clone(&short_of_ram),
             wake: Arc::clone(&wake),
             preemption_hook: Arc::clone(&preemption_hook),
             stopped: Arc::clone(&stopped),
@@ -1071,6 +1060,7 @@ impl NodeScheduler {
             occupancy,
             worker_liveness,
             short_of_memory,
+            short_of_ram,
             host_budget,
             shared_pool,
             leases,
@@ -1214,6 +1204,11 @@ impl NodeScheduler {
     /// The idle GPU that `job` waits for memory of, what that has for it, and what it asks.
     pub(crate) fn short_of_memory(&self, job: JobId) -> Option<(PhysicalGpuId, u64, u64)> {
         self.short_of_memory.read().unwrap_or_else(|e| e.into_inner()).get(&job).cloned()
+    }
+
+    /// Whether this job waits only for the computer's RAM: a GPU would have it.
+    pub(crate) fn waits_for_ram(&self, job: JobId) -> bool {
+        self.short_of_ram.read().unwrap_or_else(|e| e.into_inner()).contains(&job)
     }
 
     pub(crate) fn refresh_idle_nvml_free(
@@ -1454,9 +1449,6 @@ struct Reactor {
     workers: BTreeMap<PhysicalGpuId, WorkerHandle>,
     pending_jobs: BTreeMap<JobId, PendingJob>,
     paused_jobs: BTreeMap<JobId, PendingJob>,
-    paused_checkpoints: BTreeMap<JobId, PathBuf>,
-    checkpoint_dir: PathBuf,
-    ephemeral_checkpoint_dir: bool,
     active_jobs: BTreeMap<JobId, ActiveJob>,
     yield_flags: BTreeMap<JobId, Arc<AtomicBool>>,
     suspended_parent_jobs: BTreeMap<RunKey, JobId>,
@@ -1469,6 +1461,7 @@ struct Reactor {
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     short_of_memory: Arc<RwLock<BTreeMap<JobId, (PhysicalGpuId, u64, u64)>>>,
+    short_of_ram: Arc<RwLock<BTreeSet<JobId>>>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     stopped: Arc<AtomicBool>,
@@ -1580,12 +1573,6 @@ impl Reactor {
         }
     }
 
-    fn remove_paused_checkpoint(&mut self, job_id: JobId) {
-        if let Some(path) = self.paused_checkpoints.remove(&job_id) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
     /// Fail queued or paused jobs whose minimum width exceeds all live/spawning/backoff-retrying GPUs after spawn failure (`P1-7`).
     fn fail_unservable_queued_jobs(&mut self) {
         if self.spawn_failures.is_empty() || (self.pending_jobs.is_empty() && self.paused_jobs.is_empty()) {
@@ -1682,7 +1669,7 @@ impl Reactor {
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
         let lease_ids = self.leases.begin_unload(&owner, constructions);
         c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).extend(constructions.iter().cloned());
-        let (_, _, rx, wake) = c.start_rpc(&WireCommand::Hello, None, wait_confirm && c.birth.is_some()).ok()?;
+        let (_, _, rx, wake) = c.start_rpc(&WireCommand::Hello, None, None, wait_confirm && c.birth.is_some()).ok()?;
         Some(PendingUnloadConfirm { gpu: gpu.clone(), owner, constructions: constructions.to_vec(), lease_ids, client: c.clone(), waiter: wait_confirm.then(|| (rx, wake)) })
     }
 
@@ -1801,7 +1788,7 @@ impl Reactor {
                     self.yield_flags.insert(job_id, yield_flag);
                     self.pending_jobs.insert(
                         job_id,
-                        PendingJob { min_width, meta, action, paused_step: None },
+                        PendingJob { min_width, meta, action, paused: None },
                     );
                     self.apply_event(CoreEvent::SubmitJob(spec));
                     self.fail_unservable_queued_jobs();
@@ -1809,7 +1796,7 @@ impl Reactor {
                 InboxMsg::JobPaused {
                     job_id,
                     gpu,
-                    checkpoint_path,
+                    state,
                     next_step,
                     total_steps,
                     resume_action,
@@ -1818,14 +1805,7 @@ impl Reactor {
                         .active_jobs
                         .remove(&job_id)
                         .map_or((1, JobMeta::default()), |a| (a.min_width, a.meta));
-                    if let Some(old) = self.paused_checkpoints.remove(&job_id) {
-                        if checkpoint_path.as_ref() != Some(&old) {
-                            let _ = std::fs::remove_file(old);
-                        }
-                    }
-                    if let Some(ref path) = checkpoint_path {
-                        self.paused_checkpoints.insert(job_id, path.clone());
-                    }
+                    let state_bytes = state.len() as u64;
                     self.emit_preemption_record(
                         job_id,
                         &meta,
@@ -1848,12 +1828,12 @@ impl Reactor {
                             min_width,
                             meta,
                             action: resume_action,
-                            paused_step: Some((next_step, total_steps)),
+                            paused: Some(PausedAt { state, next_step, total_steps }),
                         },
                     );
                     self.apply_event(CoreEvent::JobPaused {
                         job_id,
-                        checkpoint_path,
+                        state_bytes,
                         next_step,
                         total_steps,
                     });
@@ -2133,12 +2113,6 @@ impl Reactor {
                 JobAction::OnDispatch(cb) => cb(Err("node scheduler stopped".into())),
             }
         }
-        for (_, path) in std::mem::take(&mut self.paused_checkpoints) {
-            let _ = std::fs::remove_file(path);
-        }
-        if self.ephemeral_checkpoint_dir {
-            let _ = std::fs::remove_dir(&self.checkpoint_dir);
-        }
         for (_, waiter) in std::mem::take(&mut self.parent_release_waiters) {
             let _ = waiter.send(Err("node scheduler stopped".into()));
         }
@@ -2192,6 +2166,7 @@ impl Reactor {
 
     fn publish_snapshots(&self) {
         *self.short_of_memory.write().unwrap_or_else(|e| e.into_inner()) = self.core.short_of_memory();
+        *self.short_of_ram.write().unwrap_or_else(|e| e.into_inner()) = self.core.short_of_ram(self.now_tick());
         let mut ov = self.core.gpu_status_overlays();
         for (gpu, overlay) in &mut ov {
             overlay.others_told = self.readings.get(gpu).is_some_and(|read| read.others.is_some());
@@ -2685,7 +2660,6 @@ impl Reactor {
                 CoreCommand::FailJob { job_id, reason } => {
                     self.active_jobs.remove(&job_id);
                     self.yield_flags.remove(&job_id);
-                    self.remove_paused_checkpoint(job_id);
                     if let Some(waiter) = self.parent_release_waiters.remove(&job_id) {
                         let _ = waiter.send(Err(reason.clone()));
                     }
@@ -2712,7 +2686,6 @@ impl Reactor {
                     self.active_jobs.remove(&job_id);
                     self.paused_jobs.remove(&job_id);
                     self.yield_flags.remove(&job_id);
-                    self.remove_paused_checkpoint(job_id);
                     self.suspended_parent_jobs.retain(|_, j| *j != job_id);
                 }
             }
@@ -2971,6 +2944,7 @@ impl Reactor {
         gang_gpus: &[PhysicalGpuId],
         comm: Option<(u64, u64)>,
         rank_cmds: Vec<CoreCommand>,
+        mut resume_state: Option<SharedSlabRo>,
     ) -> (Vec<u32>, u64, u64, Vec<DispatchedRank>) {
         let comm_info = comm.and_then(|k| self.comm_meta.get(&k));
         let ordered_physical_ranks: Vec<u32> = comm_info
@@ -3040,7 +3014,7 @@ impl Reactor {
                             nccl_bootstrap,
                             host_ram_credit_bytes,
                             vram_budget_bytes,
-                            resume_checkpoint,
+                            resume_state: if resume_checkpoint { resume_state.take() } else { None },
                         });
                     }
                 }
@@ -3061,13 +3035,7 @@ impl Reactor {
     }
 
     fn launch_dispatched_job(&mut self, job_id: JobId, rank_cmds: Vec<CoreCommand>) {
-        let (pending, resumed) = match self.pending_jobs.remove(&job_id) {
-            Some(p) => (p, false),
-            None => match self.paused_jobs.remove(&job_id) {
-                Some(p) => (p, true),
-                None => return,
-            },
-        };
+        let Some(pending) = self.pending_jobs.remove(&job_id).or_else(|| self.paused_jobs.remove(&job_id)) else { return };
         let Some(CoreCommand::DispatchGangRank {
             gang_gpus,
             comm_id,
@@ -3085,8 +3053,7 @@ impl Reactor {
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         yielded.store(false, Ordering::Release);
         let parent_paused = Arc::new(AtomicBool::new(false));
-        if resumed {
-            let (next_step, total_steps) = pending.paused_step.unwrap_or((0, 0));
+        if let Some(&PausedAt { next_step, total_steps, .. }) = pending.paused.as_ref() {
             if let Some(gpu0) = gang_gpus.first() {
                 self.emit_preemption_record(
                     job_id,
@@ -3109,6 +3076,7 @@ impl Reactor {
                 parent_paused: Arc::clone(&parent_paused),
             },
         );
+        let resume_state = pending.paused.map(|paused| paused.state);
         match pending.action {
             JobAction::ExclusiveLease { reply } => {
                 let Some(CoreCommand::DispatchGangRank {
@@ -3139,7 +3107,7 @@ impl Reactor {
             }
             JobAction::OnDispatch(cb) => {
                 let (ordered_physical_ranks, host_credit, vram_budget, ranks) =
-                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds);
+                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds, resume_state);
                 // Only a single-rank grant may use a standalone executor.
                 // Never hand a partial gang to the one-device fallback.
                 if gang_gpus.len() > 1 {
@@ -3156,7 +3124,6 @@ impl Reactor {
                     vram_budget_bytes: vram_budget,
                     yield_flag: yielded,
                     parent_paused,
-                    checkpoint_dir: self.checkpoint_dir.clone(),
                     ranks,
                     inbox: self.inbox_tx.clone(),
                     leases: Arc::clone(&self.leases),
@@ -3166,14 +3133,13 @@ impl Reactor {
             JobAction::GangInvoke { payload, reply } => {
                 let expected = gang_gpus.len();
                 let (_, _, _, ranks) =
-                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds);
+                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds, resume_state);
                 if let Err(msg) = self.require_all_ranks(job_id, expected, ranks.len()) {
                     let _ = reply.send(Err(io::Error::other(msg)));
                     return;
                 }
                 let inbox = self.inbox_tx.clone();
                 let leases = Arc::clone(&self.leases);
-                let checkpoint_dir = self.checkpoint_dir.clone();
                 if let Ok(handle) = std::thread::Builder::new()
                     .name(format!("gang-job-{}", job_id.0))
                     .spawn(move || {
@@ -3185,7 +3151,6 @@ impl Reactor {
                             reply,
                             inbox,
                             leases,
-                            checkpoint_dir,
                         )
                     })
                 {
@@ -3213,7 +3178,8 @@ struct DispatchedRank {
     nccl_bootstrap: Option<NcclBootstrap>,
     host_ram_credit_bytes: u64,
     vram_budget_bytes: u64,
-    resume_checkpoint: Option<PathBuf>,
+    /// What rank 0 goes on from.
+    resume_state: Option<SharedSlabRo>,
 }
 
 fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32) {
@@ -3224,39 +3190,30 @@ fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32) {
     }
 }
 
-/// Move or copy rank-0's step checkpoint out of the ephemeral attempt spool into a
-/// scheduler-owned private spool (`0700` dir, `0600` file, opaque numeric name — `P1-15`).
-fn persist_paused_checkpoint(
-    dir: &Path,
-    job_id: JobId,
-    next_step: u32,
-    src: &Path,
-) -> io::Result<PathBuf> {
-    static NEXT_CKPT_SEQ: AtomicU64 = AtomicU64::new(1);
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+/// Removes the paused jobs' states that earlier builds left as files: beside the scheduler's log, and in the temporary folder where
+/// the engine that made them is gone.
+fn remove_checkpoint_files(log_dir: Option<&Path>) {
+    let in_temp = std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten().map(|entry| entry.path());
+    let in_temp = in_temp.filter(|dir| {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        let pid = name.strip_prefix("cozy-sched-ckpt-").and_then(|rest| rest.split('-').next()?.parse().ok());
+        // This engine makes none: one with its pid is from before a restart.
+        pid.is_some_and(|pid| pid == std::process::id() || platform::process::Birth::of(pid).is_err())
+    });
+    for dir in log_dir.map(|dir| dir.join("step-checkpoints")).into_iter().chain(in_temp) {
+        match std::fs::remove_dir_all(&dir) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!("paused jobs' old files in {} stay: {err}", dir.display());
+            }
+            _ => {}
+        }
     }
-    let seq = NEXT_CKPT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dst = dir.join(format!("job-{}-step-{}-{}.bin", job_id.0, next_step, seq));
-    if std::fs::rename(src, &dst).is_err() {
-        std::fs::copy(src, &dst)?;
-        let _ = std::fs::remove_file(src);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(dst)
 }
 
 enum GangRunResult {
     Paused {
         gpu: PhysicalGpuId,
-        checkpoint_path: Option<PathBuf>,
+        state: SharedSlabRo,
         next_step: u32,
         total_steps: u32,
     },
@@ -3267,7 +3224,6 @@ enum GangRunResult {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_gang_job_for_invoke(
     job_id: JobId,
     ranks: Vec<DispatchedRank>,
@@ -3276,19 +3232,16 @@ fn execute_gang_job_for_invoke(
     reply_tx: mpsc::Sender<io::Result<Frame>>,
     inbox: mpsc::Sender<InboxMsg>,
     leases: Arc<WorkerLeaseTable>,
-    checkpoint_dir: PathBuf,
 ) {
     match run_gang_ranks(
-        job_id,
         &ranks,
         &payload,
         &parent_paused,
         &inbox,
         &leases,
         None,
-        &checkpoint_dir,
     ) {
-        GangRunResult::Paused { gpu, checkpoint_path, next_step, total_steps } => {
+        GangRunResult::Paused { gpu, state, next_step, total_steps } => {
             let resume_action = JobAction::GangInvoke {
                 payload: Box::new(payload),
                 reply: reply_tx,
@@ -3296,14 +3249,11 @@ fn execute_gang_job_for_invoke(
             if let Err(send_err) = inbox.send(InboxMsg::JobPaused {
                 job_id,
                 gpu,
-                checkpoint_path: checkpoint_path.clone(),
+                state,
                 next_step,
                 total_steps,
                 resume_action,
             }) {
-                if let Some(path) = checkpoint_path {
-                    let _ = std::fs::remove_file(path);
-                }
                 if let InboxMsg::JobPaused {
                     resume_action: JobAction::GangInvoke { reply, .. },
                     ..
@@ -3327,18 +3277,16 @@ fn execute_gang_job_for_invoke(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_gang_ranks(
-    job_id: JobId,
     ranks: &[DispatchedRank],
     payload: &GangInvokePayload,
     parent_paused: &Arc<AtomicBool>,
     inbox: &mpsc::Sender<InboxMsg>,
     leases: &Arc<WorkerLeaseTable>,
     stderr_end_out: Option<&AtomicU64>,
-    checkpoint_dir: &Path,
 ) -> GangRunResult {
     let aborted = AtomicBool::new(false);
+    let paused_state = Arc::new(Mutex::new(None));
     let gang_progress = Arc::new(AtomicU64::new(0));
     let results: Vec<(u32, u64, io::Result<Frame>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
@@ -3346,12 +3294,13 @@ fn run_gang_ranks(
             .map(|r| {
                 let paused_ref = parent_paused.as_ref();
                 let gang_progress_ref = &gang_progress;
+                let paused_state = &paused_state;
                 let aborted_ref = &aborted;
                 scope.spawn(move || {
                     let stderr_from = (!r.root_path.as_os_str().is_empty())
                         .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
                         .unwrap_or(0);
-                    let res = run_single_rank(r, payload, paused_ref, gang_progress_ref, inbox, leases, stderr_end_out);
+                    let res = run_single_rank(r, payload, paused_ref, gang_progress_ref, paused_state, inbox, leases, stderr_end_out);
                     let failed = match &res {
                         Err(e) => Some(e.to_string()),
                         Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
@@ -3479,33 +3428,12 @@ fn run_gang_ranks(
                 .find(|r| r.rank == 0)
                 .map(|r| r.client.gpu.clone())
                 .unwrap_or_else(|| PhysicalGpuId::new("0"));
-            if let Some(ckpt) = frame.outcome.as_ref().and_then(|o| o.paused_checkpoint.as_ref()) {
-                match persist_paused_checkpoint(checkpoint_dir, job_id, ckpt.next_step, &ckpt.path) {
-                    Ok(saved_path) => {
-                        return GangRunResult::Paused {
-                            gpu: rank0_gpu,
-                            checkpoint_path: Some(saved_path),
-                            next_step: ckpt.next_step,
-                            total_steps: ckpt.total_steps,
-                        };
-                    }
-                    Err(err) => {
-                        let d = format!("failed to persist step checkpoint: {err}");
-                        return GangRunResult::Settled {
-                            ok: false,
-                            detail: d.clone(),
-                            result: Err(io::Error::other(d)),
-                        };
-                    }
-                }
-            } else {
-                let d = "rank 0 returned terminal=paused without paused_checkpoint".to_owned();
-                return GangRunResult::Settled {
-                    ok: false,
-                    detail: d.clone(),
-                    result: Err(io::Error::other(d)),
-                };
+            let state = paused_state.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((at, state)) = frame.outcome.and_then(|o| o.paused_checkpoint).zip(state) {
+                return GangRunResult::Paused { gpu: rank0_gpu, state, next_step: at.next_step, total_steps: at.total_steps };
             }
+            let d = "rank 0 paused without its state".to_owned();
+            return GangRunResult::Settled { ok: false, detail: d.clone(), result: Err(io::Error::other(d)) };
         }
         let d = "gang paused without rank 0".to_owned();
         return GangRunResult::Settled { ok: false, detail: d.clone(), result: Err(io::Error::other(d)) };
@@ -3601,11 +3529,13 @@ fn refusal_call_error(r: &DispatchedRank, phase: WorkerRpcPhase, reused_worker: 
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_rank(
     r: &DispatchedRank,
     payload: &GangInvokePayload,
     parent_paused: &AtomicBool,
     gang_progress: &Arc<AtomicU64>,
+    paused_state: &Arc<Mutex<Option<SharedSlabRo>>>,
     inbox: &mpsc::Sender<InboxMsg>,
     leases: &Arc<WorkerLeaseTable>,
     stderr_end_out: Option<&AtomicU64>,
@@ -3650,7 +3580,7 @@ fn run_single_rank(
         start.devices = "0".into();
         let is_wasm = start.wasm_module.is_some();
         if r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()).as_ref() != Some(&start) {
-            let reply = r.client.rpc_observed(&WireCommand::Start(start.clone()), None, &liveness, inbox)
+            let reply = r.client.rpc_observed(&WireCommand::Start(start.clone()), None, None, &liveness, inbox)
                 .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Start, reused_worker, err, inbox))?;
             if !reply.ok {
                 *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -3686,7 +3616,7 @@ fn run_single_rank(
                 load.store_leases = attempt.lease_ids();
                 let reply = r
                     .client
-                    .rpc_observed(&WireCommand::Load(Box::new(load)), None, &liveness, inbox)
+                    .rpc_observed(&WireCommand::Load(Box::new(load)), None, None, &liveness, inbox)
                     .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Load, reused_worker, err, inbox))?;
                 let load_poisoned = !reply.quiescent || !reply.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&reply);
                 if !reply.ok || load_poisoned {
@@ -3739,7 +3669,7 @@ fn run_single_rank(
     let prepare = PrepareRequest { request_id: request_id.clone(), ..payload.prepare.clone() };
     let prep = r
         .client
-        .rpc_observed(&WireCommand::PrepareRequest(prepare), None, &liveness, inbox)
+        .rpc_observed(&WireCommand::PrepareRequest(prepare), None, None, &liveness, inbox)
         .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::PrepareRequest, reused_worker, err, inbox))?;
     if !prep.ok {
         let poisoned = crate::gpu_service::is_reply_cuda_poisoned(&prep);
@@ -3768,7 +3698,7 @@ fn run_single_rank(
     if r.vram_budget_bytes > 0 { invoke.vram_budget = Some(r.vram_budget_bytes); }
     invoke.host_ram_credit_bytes = Some(r.host_ram_credit_bytes);
     invoke.store_leases = resident_lease_id.into_iter().chain(invoke_extra_guard.lease_ids()).collect();
-    invoke.resume_checkpoint = (r.rank == 0).then(|| r.resume_checkpoint.clone()).flatten();
+    invoke.resume_checkpoint = r.resume_state.is_some();
 
     let cbs = Some(RankCallbacks {
         rank: r.rank,
@@ -3778,10 +3708,11 @@ fn run_single_rank(
         gang_progress: Some(Arc::clone(gang_progress)),
         active: Arc::new(AtomicBool::new(true)),
         in_flight_guards: Arc::new(Mutex::new(Vec::new())),
+        paused_state: Arc::clone(paused_state),
     });
     let reply = r
         .client
-        .rpc_observed(&WireCommand::Invoke(Box::new(invoke)), cbs, &liveness, inbox);
+        .rpc_observed(&WireCommand::Invoke(Box::new(invoke)), r.resume_state.as_ref(), cbs, &liveness, inbox);
     drop(invoke_extra_guard);
     let reply = reply
         .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Invoke, reused_worker, err, inbox))?;
@@ -4146,6 +4077,20 @@ fn handle_worker_frame(
     }
 
     // Command reply frames (`event: None`).
+    if frame.outcome.as_ref().is_some_and(|outcome| outcome.paused_checkpoint.is_some()) {
+        match platform::shm::recv_slab_fd(stream) {
+            Ok(state) => {
+                if let Some(call) = client.callbacks.lock().unwrap_or_else(|e| e.into_inner()).get(&frame.request_id) {
+                    *call.paused_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+                }
+            }
+            // Where the next frame begins is lost with it.
+            Err(err) => {
+                tracing::warn!(%gpu, "a paused call's state didn't arrive: {err}");
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
     // Classify poison from explicit poison signals only (not default `quiescent: false` on healthy `refusal(...)` replies).
     if !frame.ok && (frame.reply == "mint_nccl_unique_id" || frame.reply == "init_nccl_comm") {
         let detail = if !frame.detail.is_empty() { frame.detail.clone() } else { frame.code.clone() };
@@ -4229,9 +4174,8 @@ mod tests {
         hold_before_reply_ms: u64,
         /// When `Some((step, total))`, first attempt of `bg-*`/`run-bg-*` emits `Denoise` progress
         /// at `step/total` (`step_ms = 500ms`) and waits for `WireCommand::Yield` or `Cancel`.
-        /// On `Yield`, rank 0 writes a real checkpoint file and returns `terminal == "paused"` with
-        /// `PausedCheckpoint`; followers return `terminal == "paused"` cleanly. On resume
-        /// (`inv.resume_checkpoint.is_some()` or after yield), completes with `terminal == "succeeded"`.
+        /// On `Yield`, rank 0 returns `terminal == "paused"` with `PausedCheckpoint` and `mock-step-<step>` as its state;
+        /// followers return `terminal == "paused"` cleanly. On resume, completes with `terminal == "succeeded"`.
         yield_at_step: Option<(u32, u32)>,
         enforce_two_comm_limit: bool,
         invoke_resident_models: Option<Vec<ResidentModel>>,
@@ -4262,7 +4206,8 @@ mod tests {
         loads_seen: Arc<Mutex<Vec<(PhysicalGpuId, u64, String, Vec<String>)>>>,
         invoke_leases_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Vec<String>)>>>,
         yield_cmds_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Option<executor_api::AttemptId>)>>>,
-        resume_checkpoints_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, u32, Option<PathBuf>, bool)>>>,
+        /// `(gpu, request, width, state)`.
+        resumed_with: Arc<Mutex<Vec<(PhysicalGpuId, String, u32, Vec<u8>)>>>,
         request_gates: Arc<Mutex<BTreeMap<String, Arc<(Mutex<RequestGateState>, Condvar)>>>>,
         behaviors: Mutex<BTreeMap<PhysicalGpuId, MockWorkerBehavior>>,
         fail_spawns: Arc<Mutex<BTreeMap<PhysicalGpuId, VecDeque<String>>>>,
@@ -4304,7 +4249,7 @@ mod tests {
                 loads_seen: Arc::new(Mutex::new(Vec::new())),
                 invoke_leases_seen: Arc::new(Mutex::new(Vec::new())),
                 yield_cmds_seen: Arc::new(Mutex::new(Vec::new())),
-                resume_checkpoints_seen: Arc::new(Mutex::new(Vec::new())),
+                resumed_with: Arc::new(Mutex::new(Vec::new())),
                 request_gates: Arc::new(Mutex::new(BTreeMap::new())),
                 behaviors: Mutex::new(BTreeMap::new()),
                 fail_spawns: Arc::new(Mutex::new(BTreeMap::new())),
@@ -4428,14 +4373,14 @@ mod tests {
                 ..Hello::default()
             };
 
-            let (g_clone, aborts, inits_seen, invokes_seen, yield_cmds_seen, request_gates, resume_checkpoints_seen) = (
+            let (g_clone, aborts, inits_seen, invokes_seen, yield_cmds_seen, request_gates, resumed_with) = (
                 gpu.clone(),
                 Arc::clone(&self.aborts),
                 Arc::clone(&self.inits_seen),
                 Arc::clone(&self.invokes_seen),
                 Arc::clone(&self.yield_cmds_seen),
                 Arc::clone(&self.request_gates),
-                Arc::clone(&self.resume_checkpoints_seen),
+                Arc::clone(&self.resumed_with),
             );
             let mut peer_read = peer_stream;
             // `(resumed, canceled, closed)`: wedged mocks ignore `Cancel` and only exit on `closed`.
@@ -4445,10 +4390,10 @@ mod tests {
             let live_comms = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
 
             // Serial worker command thread (models `cozy-runtime/server.rs`).
-            let (g_cmd, pw_cmd, inits_cmd, invokes_cmd, gate_cmd, live_cmd, req_gates_cmd, ckpts_cmd) = (
+            let (g_cmd, pw_cmd, inits_cmd, invokes_cmd, gate_cmd, live_cmd, req_gates_cmd) = (
                 g_clone.clone(), Arc::clone(&peer_write), Arc::clone(&inits_seen),
                 Arc::clone(&invokes_seen), Arc::clone(&gate), Arc::clone(&live_comms),
-                Arc::clone(&request_gates), Arc::clone(&resume_checkpoints_seen),
+                Arc::clone(&request_gates),
             );
             let short_inv_cmd = Arc::clone(&self.short_on_next_invoke);
             let (starts_cmd, loads_cmd, inv_leases_cmd, drop_load_cmd, hang_inv_cmd, hang_hello_cmd, req_inv_cmd, refuse_load_cmd, refuse_cmd, fail_inv_q_cmd, cancel_inv_q_cmd, fail_inv_p_cmd, ignore_rel_cmd) = (
@@ -4469,6 +4414,7 @@ mod tests {
                 let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut pw_cmd.lock().unwrap(), &b).is_ok());
                 let mut worker_leases: BTreeMap<String, Vec<String>> = BTreeMap::new();
                 while let Ok(cmd) = cmd_rx.recv() {
+                    let mut operation = String::new();
                     let reply: Option<Frame> = match cmd {
                         WireCommand::Hello => {
                             if hang_hello_cmd.lock().unwrap().remove(&g_cmd) {
@@ -4543,13 +4489,10 @@ mod tests {
                             }
                         }
                         WireCommand::Invoke(inv) => {
+                            operation.clone_from(&inv.operation);
                             let (rank, ws) = inv.nccl_bootstrap.as_ref().map_or((0, 1), |b| (b.rank, b.world_size));
                             invokes_cmd.lock().unwrap().push((g_cmd.clone(), rank, ws, inv.nccl_bootstrap.clone()));
                             inv_leases_cmd.lock().unwrap().push((g_cmd.clone(), inv.request_id.clone(), inv.store_leases.clone()));
-                            if inv.resume_checkpoint.is_some() {
-                                let exists = inv.resume_checkpoint.as_ref().is_some_and(|p| p.exists());
-                                ckpts_cmd.lock().unwrap().push((g_cmd.clone(), inv.request_id.clone(), ws, inv.resume_checkpoint.clone(), exists));
-                            }
                             if kill_rank1 && rank == 1 { let _ = pw_cmd.lock().unwrap().shutdown(std::net::Shutdown::Both); break; }
                             if hang_inv_cmd.lock().unwrap().remove(&g_cmd) {
                                 // Simulate a truly wedged worker (e.g. stuck in NCCL) that ignores Cancel until killed/closed.
@@ -4586,7 +4529,7 @@ mod tests {
                             } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else {
-                                let (ok, term, paused_checkpoint) = if let Some((step, total)) = yield_at_step.filter(|_| inv.resume_checkpoint.is_none() && (inv.operation.starts_with("run-bg-") || inv.operation.starts_with("bg-"))) {
+                                let (ok, term, paused_checkpoint) = if let Some((step, total)) = yield_at_step.filter(|_| !inv.resume_checkpoint && (inv.operation.starts_with("run-bg-") || inv.operation.starts_with("bg-"))) {
                                     let rg = req_gates_cmd.lock().unwrap()
                                         .entry(inv.request_id.clone())
                                         .or_insert_with(|| Arc::new((Mutex::new(RequestGateState::default()), Condvar::new())))
@@ -4605,13 +4548,7 @@ mod tests {
                                         st = rg.1.wait(st).unwrap();
                                     }
                                     if st.yielded {
-                                        let ckpt = (rank == 0).then(|| {
-                                            let _ = std::fs::create_dir_all(&inv.spool);
-                                            let path = inv.spool.join(format!("ckpt-{}-step-{step}.bin", inv.request_id));
-                                            let _ = std::fs::write(&path, format!("mock-step-{step}"));
-                                            executor_api::PausedCheckpoint { path, blob_id: String::new(), next_step: step, total_steps: total }
-                                        });
-                                        (true, "paused", ckpt)
+                                        (true, "paused", (rank == 0).then_some(executor_api::PausedCheckpoint { next_step: step, total_steps: total }))
                                     } else {
                                         (false, "canceled", None)
                                     }
@@ -4641,7 +4578,16 @@ mod tests {
                         _ => None,
                     };
                     if let Some(frame) = reply {
-                        if !send_frame(&frame) { break; }
+                        if let Some(at) = frame.outcome.as_ref().and_then(|o| o.paused_checkpoint) {
+                            let state = format!("mock-step-{}", at.next_step);
+                            let mut slab = platform::shm::SharedSlab::create(&format!("state-of-{operation}"), state.len()).unwrap();
+                            slab.as_mut_slice().copy_from_slice(state.as_bytes());
+                            let mut writer = pw_cmd.lock().unwrap();
+                            seam::write_body(&mut writer, &serde_json::to_vec(&frame).unwrap()).unwrap();
+                            platform::shm::send_slab_fd(&writer, &slab.seal().unwrap()).unwrap();
+                        } else if !send_frame(&frame) {
+                            break;
+                        }
                     }
                 }
             });
@@ -4688,6 +4634,11 @@ mod tests {
                             None
                         }
                         other => {
+                            if let Some(inv) = match &other { WireCommand::Invoke(inv) if inv.resume_checkpoint => Some(inv), _ => None } {
+                                let state = platform::shm::recv_slab_fd(&peer_read).expect("a resumed call's state comes with it");
+                                let width = inv.nccl_bootstrap.as_ref().map_or(1, |b| b.world_size);
+                                resumed_with.lock().unwrap().push((g_clone.clone(), inv.request_id.clone(), width, state.as_slice().to_vec()));
+                            }
                             if cmd_tx.send(other).is_err() { break; }
                             None
                         }
@@ -4776,7 +4727,7 @@ mod tests {
                 nccl_bootstrap: None,
                 store_leases: vec![],
                 verify_plan: false,
-                resume_checkpoint: None,
+                resume_checkpoint: false,
             },
             slab_lease: None,
             on_progress: None,
@@ -5190,18 +5141,14 @@ mod tests {
         assert_eq!(bg_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-run-bg-video"));
         assert!(wait_until(Duration::from_secs(3), || !bg.yield_flag.load(Ordering::Acquire) && records.lock().unwrap().len() >= 3));
 
-        // Verify Yield command was sent to GPU 0 with fenced `attempt_id`, resume_checkpoint existed on disk during resume, and was deleted after completion!
+        // Verify Yield command was sent to GPU 0 with fenced `attempt_id`, and the job went on from the state it paused with.
         assert_eq!(
             spawner.yield_cmds_seen.lock().unwrap().as_slice(),
             &[(gpu_id(0), "job-1".to_owned(), Some(executor_api::AttemptId(1)))]
         );
         // The resumed job is asked for by the id it was paused by.
         assert_eq!(spawner.invoke_leases_seen.lock().unwrap().iter().map(|(_, id, _)| id.clone()).collect::<Vec<_>>(), ["job-1", "job-2", "job-1"]);
-        let resumed_ckpts = spawner.resume_checkpoints_seen.lock().unwrap().clone();
-        assert_eq!(resumed_ckpts.len(), 1);
-        assert!(resumed_ckpts[0].4, "checkpoint file must exist on disk when resumed rank 0 invokes");
-        let saved_ckpt_path = resumed_ckpts[0].3.clone().expect("resume checkpoint path");
-        assert!(wait_until(Duration::from_secs(2), || !saved_ckpt_path.exists()), "checkpoint file must be deleted on CompleteJob");
+        assert_eq!(*spawner.resumed_with.lock().unwrap(), [(gpu_id(0), "job-1".to_owned(), 1, b"mock-step-3".to_vec())]);
 
         let log = records.lock().unwrap().clone();
         let kinds: Vec<&str> = log.iter().map(|r| r.event).collect();
@@ -5249,21 +5196,58 @@ mod tests {
         assert_eq!(l2.gpu, gpu_id(1), "High should reclaim non-rank-0 GPU 1 while Regular keeps rank 0");
         let bg2_frame = rx_g2.recv_timeout(Duration::from_secs(5)).expect("shrunk gang finished").expect("bg2 ok");
         assert_eq!(bg2_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-bg-2gpu"));
-        // Yield was sent ONLY to rank 0 (GPU 0) with fenced `attempt_id`, and resumed width was 1 on GPU 0 with existing checkpoint!
+        // Yield was sent ONLY to rank 0 (GPU 0) with fenced `attempt_id`, and it went on from its state with width 1 on GPU 0.
         assert_eq!(
             sp2.yield_cmds_seen.lock().unwrap().as_slice(),
             &[(gpu_id(0), "job-10".to_owned(), Some(executor_api::AttemptId(1)))]
         );
-        let resumed2 = sp2.resume_checkpoints_seen.lock().unwrap().clone();
-        assert_eq!(resumed2.len(), 1);
-        assert_eq!((resumed2[0].0.clone(), resumed2[0].2, resumed2[0].4), (gpu_id(0), 1, true));
+        assert_eq!(*sp2.resumed_with.lock().unwrap(), [(gpu_id(0), "job-10".to_owned(), 1, b"mock-step-4".to_vec())]);
         l2.finish(true, "");
         sched2.stop();
     }
 
+    /// A worker may go right after it said that its call paused, and its end is heard first.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn unified_cancel_while_paused_cleans_up_checkpoint_and_replays_wal() {
+    fn a_pause_heard_after_its_workers_end_tells_its_caller_and_keeps_no_state() {
+        let spawner = MockSpawner::new();
+        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { yield_at_step: Some((2, 20)), ..Default::default() });
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 48 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let (tx, ended) = mpsc::channel();
+        sched.submit_job(
+            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], total_steps: Some(20), per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobMeta::default(),
+            JobAction::GangInvoke { payload: make_gang_payload("bg-paused-late", "minimax-h3"), reply: tx },
+        );
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
+        let incarnation = spawner.incarnations.lock().unwrap()[&gpu_id(0)];
+        sched.inbox.send(InboxMsg::WorkerClosed { gpu: gpu_id(0), incarnation, reason: "gone".into() }).unwrap();
+        ended.recv_timeout(Duration::from_secs(5)).expect("its worker's end is told").expect_err("it ended with its worker");
+        let states = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter(|fd| {
+            std::fs::read_link(fd.path()).is_ok_and(|to| to.to_string_lossy().contains("state-of-bg-paused-late"))
+        }).count();
+        let state = platform::shm::SharedSlab::create("state-of-bg-paused-late", 4096).unwrap().seal().unwrap();
+        assert_eq!(states(), 1);
+        let (tx, goes_on) = mpsc::channel();
+        let resume_action = JobAction::GangInvoke { payload: make_gang_payload("bg-paused-late", "minimax-h3"), reply: tx };
+        sched.inbox.send(InboxMsg::JobPaused { job_id: JobId(1), gpu: gpu_id(0), state, next_step: 2, total_steps: 20, resume_action }).unwrap();
+        let told = goes_on.recv_timeout(Duration::from_secs(5)).expect("its caller waits for nothing").expect_err("nothing goes on");
+        assert!(told.to_string().contains("its GPU worker ended as it paused"), "{told}");
+        assert!(wait_until(Duration::from_secs(2), || states() == 0), "its state is freed");
+        sched.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_paused_jobs_state_is_never_a_file_and_goes_with_the_job() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let left_behind = dir.path().join("step-checkpoints");
+        std::fs::create_dir(&left_behind).unwrap();
+        std::fs::write(left_behind.join("job-7.bin"), "an earlier build's").unwrap();
+        let in_temp = std::env::temp_dir().join(format!("cozy-sched-ckpt-{}-1", std::process::id()));
+        std::fs::create_dir_all(&in_temp).unwrap();
         let wal = dir.path().join(crate::scheduler::SCHEDULER_WAL_FILE);
         let spawner = MockSpawner::new();
         spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { yield_at_step: Some((2, 20)), ..Default::default() });
@@ -5289,18 +5273,21 @@ mod tests {
             JobAction::ExclusiveLease { reply: tx_hi },
         );
         let hi_lease = rx_hi.recv_timeout(Duration::from_secs(5)).expect("high lease").expect("high ok");
-        let ckpt_dir = dir.path().join("step-checkpoints");
-        assert!(wait_until(Duration::from_secs(2), || {
-            std::fs::read_dir(&ckpt_dir).ok().is_some_and(|mut it| it.next().is_some())
-        }), "paused job must persist checkpoint file under step-checkpoints");
+        assert!(!left_behind.exists() && !in_temp.exists(), "what earlier builds left is removed at the start");
+        let states = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter(|fd| {
+            std::fs::read_link(fd.path()).is_ok_and(|to| to.to_string_lossy().contains("state-of-bg-cancel-paused"))
+        }).count();
+        assert_eq!(states(), 1);
+        for file in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let held = std::fs::read(file.path()).unwrap();
+            assert!(!held.windows(11).any(|part| part == b"mock-step-2"), "{:?} holds a paused job's state", file.path());
+        }
 
-        // Cancel Regular while Paused -> wakes caller immediately AND deletes checkpoint file!
+        // Cancel Regular while Paused -> wakes caller immediately AND frees its state.
         sched.cancel_job(JobId(1), "user canceled while paused");
         let err = rx_bg.recv_timeout(Duration::from_secs(3)).expect("canceled paused job reply").expect_err("must error on cancel");
         assert!(err.to_string().contains("user canceled while paused"), "got: {err}");
-        assert!(wait_until(Duration::from_secs(2), || {
-            std::fs::read_dir(&ckpt_dir).ok().is_some_and(|mut it| it.next().is_none())
-        }), "checkpoint file must be deleted on cancel-while-paused");
+        assert!(wait_until(Duration::from_secs(2), || states() == 0), "a canceled job's state is freed");
 
         hi_lease.finish(true, "");
         assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.busy)));
@@ -7034,6 +7021,7 @@ mod tests {
                 gang_progress: None,
                 active: Arc::new(AtomicBool::new(true)),
                 in_flight_guards: Arc::new(Mutex::new(vec![guard])),
+                paused_state: Arc::new(Mutex::new(None)),
             },
         );
 
