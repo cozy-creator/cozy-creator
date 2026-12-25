@@ -199,7 +199,7 @@ pub async fn restore_window<'r>(
             height,
             data: out_rgb,
         });
-        req.progress(ti + 1, orig_count, "");
+        req.count(ti + 1, orig_count, "frames");
     }
 
     Ok(out_frames)

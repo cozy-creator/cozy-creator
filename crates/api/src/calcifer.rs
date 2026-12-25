@@ -942,8 +942,8 @@ pub struct Progress {
     pub completed: u64,
     #[serde(default)]
     pub total: u64,
-    /// What `completed` counts: empty for steps, `tokens` for a decode's, whose `total` is only
-    /// its cap: a count, never a share of it.
+    /// What `completed` counts: empty for steps; `tokens` for a decode's, whose `total` is only its cap: a count, never a share of
+    /// it; anything else (`slices`) is a share of its stage. Only steps say how long the run still takes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unit: String,
     #[serde(default)]

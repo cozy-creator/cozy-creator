@@ -514,7 +514,7 @@ impl Slices {
 
     fn next(&mut self, req: &mut Request<'_>) {
         self.done += 1;
-        req.progress(self.done, self.total, "");
+        req.count(self.done, self.total, "slices");
     }
 }
 

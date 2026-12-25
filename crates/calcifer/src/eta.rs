@@ -489,8 +489,9 @@ impl Clock {
             }
             self.stage = Some((stage.to_owned(), index, at));
         }
-        // A decode's tokens are no steps: its stage is timed whole, as one that counts nothing; nor is what a passing segment counts.
-        if passing || progress.total == 0 || progress.tokens() {
+        // A decode's tokens or a stage's slices are no steps: that stage is timed whole, as one that counts nothing; nor is what a
+        // passing segment counts.
+        if passing || progress.total == 0 || !progress.unit.is_empty() {
             return;
         }
         let steps = self.steps.get_or_insert_with(Stepping::default);
@@ -678,6 +679,22 @@ fn left_of(expected: f64, ran: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_steps_say_how_long_a_run_nothing_is_known_of_still_takes() {
+        let left = |unit: &str| {
+            let mut clock = Clock::new(None);
+            clock.started(0.0);
+            for completed in 1..=100 {
+                let at = completed as f64 * 100.0;
+                clock.observe(&Progress { stage: "encoding".into(), completed, total: 1_000, unit: unit.into(), step_ms: 100.0, ..Default::default() }, at, at);
+            }
+            clock.shown(10_000.0).map(|(seconds, ..)| seconds)
+        };
+        assert_eq!(left(""), Some(90));
+        // 90 s would be this stage's alone, with others to come.
+        assert_eq!(left("slices"), None);
+    }
 
     #[test]
     fn uncapped_history_does_not_seed_6gib_capped_prior_across_steps_and_decode() {

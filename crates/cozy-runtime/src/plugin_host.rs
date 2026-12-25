@@ -1212,6 +1212,31 @@ impl<'a> IpcRunProgressSink<'a> {
     pub fn take_io_error(&mut self) -> Option<std::io::Error> {
         self.io_error.take()
     }
+
+    /// `unit` is empty for steps (`Frame::unit`).
+    fn report(&mut self, done: usize, total: usize, unit: &str) {
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        let elapsed_ms = self.last_at.elapsed().as_secs_f64() * 1000.0;
+        self.last_at = Instant::now();
+        self.global_step = self.global_step.saturating_add(1);
+        let one_based_done = (done as u64).max(1);
+        let one_based_total = (total as u64).max(one_based_done);
+        if let Err(err) = send_progress_frame(
+            &mut self.writer,
+            &self.request_id,
+            &self.stage,
+            one_based_done,
+            one_based_total,
+            unit,
+            elapsed_ms,
+            self.global_step,
+        ) {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
+    }
 }
 
 impl RunProgressSink for IpcRunProgressSink<'_> {
@@ -1249,26 +1274,11 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
     }
 
     fn on_progress(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
-        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
-            return;
-        }
-        let elapsed_ms = self.last_at.elapsed().as_secs_f64() * 1000.0;
-        self.last_at = Instant::now();
-        self.global_step = self.global_step.saturating_add(1);
-        let one_based_done = (step as u64).max(1);
-        let one_based_total = (total as u64).max(one_based_done);
-        if let Err(err) = send_progress_frame(
-            &mut self.writer,
-            &self.request_id,
-            &self.stage,
-            one_based_done,
-            one_based_total,
-            elapsed_ms,
-            self.global_step,
-        ) {
-            self.cancel.store(true, Ordering::Release);
-            self.io_error = Some(err);
-        }
+        self.report(step, total, "");
+    }
+
+    fn on_count(&mut self, done: usize, total: usize, unit: &str) {
+        self.report(done, total, unit);
     }
 
     fn on_text_delta(&mut self, output: &str, index: u32, delta: &str) {

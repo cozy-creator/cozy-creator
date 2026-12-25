@@ -1709,6 +1709,9 @@ pub trait RequestHost {
 
     fn on_progress(&mut self, _step: usize, _total: usize, _message: &str) {}
 
+    /// See [`Request::count`].
+    fn on_count(&mut self, _done: usize, _total: usize, _unit: &str) {}
+
     fn maybe_yield_step(&mut self, _step_idx: usize, _total_steps: usize) -> AuthorResult<bool> {
         Ok(false)
     }
@@ -2796,6 +2799,12 @@ impl<'r> Request<'r> {
 
     pub fn progress(&mut self, step: usize, total: usize, message: &str) {
         self.host.borrow_mut().on_progress(step, total, message);
+    }
+
+    /// How far a stage is in something other than steps (`unit`: `slices`). It shows as that stage's share; the run's time left is
+    /// never worked out from it.
+    pub fn count(&mut self, done: usize, total: usize, unit: &str) {
+        self.host.borrow_mut().on_count(done, total, unit);
     }
 
     /// Cooperative cancellation + optional Tier-2 [`StepYieldGate`] boundary check between steps.
@@ -6007,6 +6016,7 @@ pub struct SessionRequestHost<'a> {
     cancel_reusable_snapshot_after_readback: Option<usize>,
     stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
+    count_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
@@ -6087,6 +6097,7 @@ impl<'a> SessionRequestHost<'a> {
             cancel_reusable_snapshot_after_readback: None,
             stage_cb: None,
             progress_cb: None,
+            count_cb: None,
             preview_sink: None,
             text_delta_cb: None,
             logit_filter: None,
@@ -6418,6 +6429,14 @@ impl<'a> SessionRequestHost<'a> {
         F: FnMut(usize, usize, &str) + 'a,
     {
         self.progress_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_count_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(usize, usize, &str) + 'a,
+    {
+        self.count_cb = Some(Box::new(f));
         self
     }
 
@@ -8005,6 +8024,12 @@ impl RequestHost for SessionRequestHost<'_> {
     fn on_progress(&mut self, step: usize, total: usize, message: &str) {
         if let Some(cb) = self.progress_cb.as_mut() {
             cb(step, total, message);
+        }
+    }
+
+    fn on_count(&mut self, done: usize, total: usize, unit: &str) {
+        if let Some(cb) = self.count_cb.as_mut() {
+            cb(done, total, unit);
         }
     }
 

@@ -2524,8 +2524,8 @@ export type Progress = { stage: string, fraction?: number | null,
  */
 stage_fraction?: number | null, completed: number, total: number,
 /**
- * What `completed` counts: empty for steps, `tokens` for a decode's, whose `total` is only
- * its cap: a count, never a share of it.
+ * What `completed` counts: empty for steps; `tokens` for a decode's, whose `total` is only its cap: a count, never a share of
+ * it; anything else (`slices`) is a share of its stage. Only steps say how long the run still takes.
  */
 unit?: string, bytes_done: number, bytes_total: number, step_ms: number,
 /**

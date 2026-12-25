@@ -1923,6 +1923,12 @@ impl HostAuthorSession {
                             guard.0.on_progress(step, total, None);
                         }
                     }
+                })
+                .with_count_cb(move |done, total, unit| {
+                    vram_monitor.sample_now();
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        guard.0.on_count(done, total, unit);
+                    }
                 });
             if let Some(dir) = work_dir {
                 host = host

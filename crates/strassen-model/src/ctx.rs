@@ -41,6 +41,8 @@ pub trait RunProgressSink: Send {
         self.on_stage(stage);
     }
     fn on_progress(&mut self, step: usize, total: usize, sigma: Option<f64>);
+    /// A stage's count of something other than steps (`strassen::author::Request::count`).
+    fn on_count(&mut self, _done: usize, _total: usize, _unit: &str) {}
     fn on_preview(&mut self, _frame: PreviewFrame) {}
     /// Stream incremental visible text output for a text/VLM generation field (`cr-401`).
     fn on_text_delta(&mut self, _output: &str, _index: u32, _delta: &str) {}

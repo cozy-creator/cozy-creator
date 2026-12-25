@@ -5,7 +5,7 @@ import { useConnection } from "../app/Connection"
 import { incompleteFraction, percentOf } from "../panels/format"
 import { boxWaitWords, useWaitsOn, waits } from "../panels/machines/activity"
 import { called } from "../panels/machines/words"
-import { bytesKind, countsOf, phaseOf } from "../panels/runs/words"
+import { bytesKind, countsOf, phaseOf, stageName } from "../panels/runs/words"
 import { glimpseOf, type GlimpseFrame, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { useHeldMedia } from "./Media"
@@ -31,7 +31,8 @@ export function takeNow(run: Run | undefined, on: Operation | undefined, machine
   const progress = run.progress
   if (!progress) return { phase: run.machine_state === "preparing" ? "Preparing" : "Starting" }
   const phase = phaseOf(progress.stage)
-  const counted = countsOf(progress) === "token" ? undefined : share(progress.completed, progress.total)
+  const counts = countsOf(progress)
+  const counted = counts === "token" ? undefined : share(progress.completed, progress.total)
   const bytes = share(progress.bytes_done, progress.bytes_total)
   const stage = progress.stage_fraction ?? undefined
   // Bytes arriving under a stage that doesn't say so (`preparing model adapters…`) are its download all the same.
@@ -41,6 +42,8 @@ export function takeNow(run: Run | undefined, on: Operation | undefined, machine
   if (phase === "saving" || phase === "result") return { phase: "Saving", share: bytes ?? counted }
   if (phase === "queued") return { phase: "Queued" }
   if (phase && phase !== "working") return { phase: "Preparing", share: counted ?? stage }
+  // A count of anything but steps is this stage's alone: under one name for all of them it would fill several times over.
+  if (counts === "share" || (progress.unit && counts !== "token")) return { phase: stageName(progress.stage), share: counted }
   return { phase: "Rendering", share: counted ?? stage ?? progress.fraction ?? progress.done_fraction ?? undefined }
 }
 

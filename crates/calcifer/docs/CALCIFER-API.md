@@ -275,7 +275,8 @@ a spec.
   `cozy run ls --all`), as every run is a project's (cl-1028); Calcifer's jobs are on their machines (`GET /v1/machines`, `jobs`).
 - `GET /v1/runs/{id}`: the run. While it waits, `queue_position` (1 is next); while it runs, `progress` with
   `done_fraction`, `bytes_per_s`, `step_steady_ms`, and its time left: `eta_s`, `eta_confidence`, `eta_basis` ("Time left").
-  `progress.unit` `tokens` is a decode's count: its `total` is only its cap, so it is no share of the run and times no step. A stage in
+  `progress.unit` is empty when it counts steps, and only steps give a first run its time left. `tokens` is a decode's count: its
+  `total` is only its cap, so it is no share of the run. Any other, as `slices`, is the share of its stage. A stage in
   a part its scope counts up front (`Segment 2 of 3 / denoise`) is that part's share of the whole in `done_fraction`. Once it ended, its
   results coming here are its `arriving` (bytes, rate, `eta_s`), said each second as `run.arriving`, until they land. While it goes, a warning in its
   log is one of its `warnings` too (`code: log`), and `run.updated` says it. Each output, once it landed, has `url`, the API path that serves it, and `sha256`, and `width`, `height`, `duration_ms` as measured when it landed, where they apply and ffprobe is here. `?detail=full` adds `measurements`, `calls`, `report` (each

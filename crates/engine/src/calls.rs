@@ -1550,8 +1550,8 @@ impl Seen {
             self.stage = (frame.stage.clone(), now);
         }
         let elapsed = (now - started) as f64;
-        // A decode's tokens are no share of their cap; byte transfers are tracked separately.
-        let counted_units = frame.unit != api::calcifer::TOKENS && frame.unit != BYTES;
+        // Only steps time the run: a decode's tokens are no share of their cap, a load's bytes and a stage's slices only that stage's.
+        let counted_units = frame.unit.is_empty();
         let step_counts = match (frame.position, frame.total) {
             (Some(position), Some(total)) if total > 0 && counted_units => Some((position, total)),
             _ => None,
@@ -1660,8 +1660,8 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
             payload[name] = value;
         }
     }
-    if frame.unit == api::calcifer::TOKENS {
-        payload["unit"] = api::calcifer::TOKENS.into();
+    if !frame.unit.is_empty() && !bytes {
+        payload["unit"] = frame.unit.as_str().into();
     }
     if let Some(phase) = frame.phase.filter(|p| *p != executor_api::StagePhase::Unknown) {
         if let Ok(val) = serde_json::to_value(phase) {
@@ -1685,9 +1685,9 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
                 .filter(|ms| ms.is_finite() && *ms > 0.0);
         }
         (None, Some(position), Some(ms)) => {
-            // A step of its loop, or a token (not a load's bytes, which come timed too): past its loads, so a stage may read beside
+            // A step of its loop, a token or a slice (not a load's bytes, which come timed too): past its loads, so a stage may read beside
             // it now (cl-1318: a load's frame let one restart during SDXL's construction, 44652269206).
-            if frame.total.is_some() && (frame.unit.is_empty() || frame.unit == api::calcifer::TOKENS) {
+            if frame.total.is_some() && !bytes {
                 pool.stepped(engine, id, frame);
             }
             if seen.steps.0 != frame.stage {
