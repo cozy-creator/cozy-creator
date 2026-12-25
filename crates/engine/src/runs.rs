@@ -4015,11 +4015,11 @@ mod model_need_tests {
     use std::collections::BTreeMap;
     use tensorfs::format::{Body, ClassRef, Component, ComponentV2, Config, Dtype, GroupKind, GroupMeta, Header, Location, Tensor};
 
-    /// cl-1650: a project's folder goes once a run of it is accepted, before that prepares. Nothing holds the run, and the project's next
+    /// cl-1650: a project's folder goes once a run of it is accepted, as that prepares. Nothing holds the run, and the project's next
     /// opening takes it up.
     #[cfg(unix)]
     #[test]
-    fn a_run_whose_preparation_cannot_start_waits_for_its_project() {
+    fn a_run_that_cannot_be_prepared_waits_for_its_project() {
         use crate::execution::tests::Silent;
         let dir = tempfile::tempdir().unwrap();
         let view = platform::durable::canonical(dir.path()).unwrap().join("project");
@@ -4035,22 +4035,26 @@ mod model_need_tests {
         let accepted = || engine.read_journal(|journal| journal.private_active_ids(&project.project_id)).unwrap();
         std::thread::scope(|threads| {
             // Whoever asks the folder waits for its answer here, until the run is accepted.
-            let mut silent = Silent::at(&view);
+            let silent = Silent::at(&view);
             let spec = Spec { local_private: Some(project.clone()), journaled: b"{}".to_vec(), ..asked_of("", json!({}), &[], (true, "")) };
-            let sent = threads.spawn(|| crate::private_io::within(Some(project.clone()), || runs.submit("actor", "run", spec)).is_err());
+            let sent = threads.spawn(|| crate::private_io::within(Some(project.clone()), || runs.submit("actor", "run", spec)).map(drop));
             loop {
                 let mut asks = silent.looked();
                 if !accepted().is_empty() {
                     std::fs::remove_file(&at).unwrap();
                     break;
                 }
-                silent = Silent::at(&view);
+                silent.again();
                 std::io::Write::write_all(&mut asks, &held).unwrap();
             }
-            assert!(sent.join().unwrap());
+            sent.join().unwrap().unwrap();
         });
         let run = accepted().remove(0);
-        assert!(!engine.owns_key(&engine.run_key(&run)));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.owns_key(&engine.run_key(&run)) {
+            assert!(std::time::Instant::now() < until, "something holds it");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         std::fs::write(&at, &held).unwrap();
         opens();
         // Taken up, it ends: nothing it was sent with says what to run.
@@ -5619,7 +5623,7 @@ mod model_need_tests {
                         vec![crate::journal::Accepting {
                             id,
                             digest: id,
-                            invocation: inv,
+                            invocation: inv.clone(),
                             objects: &[],
                             spec: &[],
                         }],
@@ -5912,7 +5916,7 @@ mod model_need_tests {
                         vec![crate::journal::Accepting {
                             id: "req-pe",
                             digest: "req-pe",
-                            invocation: inv,
+                            invocation: inv.clone(),
                             objects: &[],
                             spec: &[],
                         }],

@@ -604,3 +604,35 @@ fn a_deletion_makes_no_other_file() {
     Connection::open(&at).unwrap().execute_batch("PRAGMA temp_store = FILE; VACUUM").unwrap();
     assert!(!others().is_empty());
 }
+
+/// cl-1529: a machine that lost its journal has no record of a run. One that hadn't ended is sent again; one whose end is on record here isn't.
+#[test]
+fn a_run_whose_end_is_known_is_not_sent_again_to_a_machine_without_a_record_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    store.put_machine(&MachineRow {
+        name: "pod".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(),
+        rental_id: None, endpoint: None, key: dir.path().join("pod.key"),
+        state: MachineState::Ready, served: true, reason: None, tier: None,
+    }).unwrap();
+    for (seed, ended) in [(41u8, true), (42, false)] {
+        let id = RunId::mint([seed; 12]);
+        store.submit(id.as_str(), id.as_str(), NewRun {
+            project: None, id: id.clone(), kind: Kind::Call, target: "test/fn".into(), hub: None,
+            machine: None, pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join(format!("o{seed}")),
+            warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
+            batch: String::new(), job: None, task: Task::None,
+        }).unwrap();
+        assert!(store.place(id.as_str(), "pod").unwrap() && store.mark_sent(id.as_str(), "pod").unwrap());
+        let state = v1::RunState { number: seed.into(), state: "running".into(), started_at_ms: now_ms() as u64, ..Default::default() };
+        store.accept(id.as_str(), "pod", &state).unwrap();
+        if ended {
+            store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), ..Default::default() }, 1).unwrap();
+        }
+        let before = store.run(id.as_str()).unwrap().unwrap().attempt;
+        let events = store.requeue(id.as_str(), "pod has no record of it", false, &|_| None).unwrap();
+        let after = store.run(id.as_str()).unwrap().unwrap();
+        assert_eq!((events.is_empty(), after.attempt == before, after.state == State::Settled), (ended, ended, ended));
+        assert_eq!(store.unsettled().unwrap().contains(&id), !ended);
+    }
+}

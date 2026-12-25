@@ -746,6 +746,13 @@ pub(crate) fn gone(api: &Api, id: &str) -> Option<PathBuf> {
     }
 }
 
+/// Whether no folder this computer knows of holds encrypted project `id` any more: a locked one's index row has its folder and not its id,
+/// which its keybag says. One that can't be read may hold it.
+pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
+    let another = |path: &FsPath| !vault::keeps_index(path) || !vault::encrypted(path) || vault::project_id(path).is_some_and(|its| its != id);
+    store.project_roots().is_ok_and(|known| known.iter().all(|(its, path)| its != id && another(path)))
+}
+
 /// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps only
 /// where each was, its runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
 /// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db.

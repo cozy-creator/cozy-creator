@@ -380,7 +380,7 @@ impl Runs {
             let updated = self
                 .service
                 .engine
-                .with_journal(|j| j.extend_artifact_lease(lease_id, &actor_key, expires_at_ms, now_ms))
+                .extend_artifact_lease(lease_id, &actor_key, expires_at_ms, now_ms)
                 .map_err(|err| match err.kind() {
                     io::ErrorKind::PermissionDenied => Error::forbidden(
                         "lease_forbidden",
@@ -462,9 +462,7 @@ impl Runs {
         let row = self
             .service
             .engine
-            .with_journal(|j| {
-                j.create_artifact_lease(&lease_id, &actor_key, &object, expires_at_ms, now_ms)
-            })
+            .create_artifact_lease(&lease_id, &actor_key, &object, expires_at_ms, now_ms)
             .map_err(problem)?;
         crate::reclaim::wake_all();
         Ok((
@@ -1247,13 +1245,13 @@ impl Runs {
         // Read before the record: what moves meanwhile is read at the next look.
         let mut seen = engine.cursor();
         // Lines asked for by now are of this page too (`log_after`).
-        engine.flush_journal();
+        engine.flush_here();
         let mut record = self.record(actor, id)?;
         let quiet = !record.state.terminal() && record.revision <= log.after && !engine.texts_untold(&record.id, &log.heard);
         if quiet && !waited && !self.service.stopping() {
             engine.wait_told(seen, Some(LOOK_AGAIN));
             seen = engine.cursor();
-            engine.flush_journal();
+            engine.flush_here();
             record = self.record(actor, id)?;
         }
         let (own, terminal) = (record.id.clone(), record.state.terminal());

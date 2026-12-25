@@ -499,6 +499,14 @@ impl Calls {
             pool.wasm_packages().attach_memo_store(&runs.wasm_memo);
         }
         service.configure_calls(calls.clone());
+        service.engine.on_canceled(Box::new({
+            let service = Arc::downgrade(service);
+            move |id| {
+                if let Some(calls) = service.upgrade().and_then(|service| service.calls()) {
+                    calls.let_go(id);
+                }
+            }
+        }));
         Ok(calls)
     }
 
@@ -711,9 +719,19 @@ impl Calls {
         let Some(service) = self.service.upgrade() else {
             return;
         };
-        if service.engine.get(id).is_ok_and(|r| r.state == State::Queued) {
+        let key = service.engine.run_key(id);
+        // One that was refused has ended, though its record may not say so yet.
+        if service.engine.state_in_scope(&key).is_ok_and(|state| state == State::Queued) && !service.engine.ended_unwritten(&key) {
             return;
         }
+        self.let_go(id);
+    }
+
+    /// Run `id` computes no more: its children follow and prepare no more, and its access and the models held for it go.
+    pub(crate) fn let_go(&self, id: &str) {
+        let Some(service) = self.service.upgrade() else {
+            return;
+        };
         let key = service.engine.run_key(id);
         let is_ephemeral = service.engine.is_ephemeral_child(id);
         self.fetches.lock().unwrap().remove(&key);
