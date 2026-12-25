@@ -267,7 +267,7 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
 
 /// What the engine records for the caller: its live runs, environments, warm set and models.
 #[derive(Clone)]
-struct Held {
+pub(crate) struct Held {
     runs: Vec<v1::RunState>,
     environments: Vec<v1::Environment>,
     warm: Vec<v1::WarmItem>,
@@ -279,42 +279,22 @@ struct Held {
     /// Why each GPU out of service is, by UUID.
     out: std::collections::BTreeMap<String, String>,
     /// Every root not ended, as the caller reads it, and each function's times (cl-967).
-    queue: Vec<v1::Queued>,
+    pub(crate) queue: Vec<v1::Queued>,
     times: Vec<v1::Timed>,
     link: f64,
     drive: Option<f64>,
     serving: u32,
     nvlink: bool,
     interconnect: Option<v1::InterconnectClass>,
+    files_memory: Option<u64>,
     /// The caller's lists' runs (`ahead`), never among `runs`: their states, and their downloads in its activity.
     ahead: Vec<v1::RunState>,
-    /// Non-ephemeral completed run outputs not yet marked durably saved (`cl-1374`). Always 0 while locked.
-    unsaved_outputs: u64,
 }
 
-fn accessible_unsaved_outputs(runs: &Runs, actor: VerifiedActor) -> u64 {
-    let reader = crate::runs::actor_id(actor);
-    let filter = (!actor.owner).then_some(reader.as_str());
-    if let Some(vault) = runs.service.engine.sealed_vault() {
-        vault
-            .unlocked_scopes()
-            .into_iter()
-            .filter(|scope| vault.is_scope_accessible(scope, &reader))
-            .map(|scope| {
-                crate::sealed_vault::within_scope(scope, || {
-                    runs.objects
-                        .unsaved_outputs(filter)
-                        .map(|v| v.len() as u64)
-                        .unwrap_or(0)
-                })
-            })
-            .sum()
-    } else {
-        runs.objects
-            .unsaved_outputs(filter)
-            .map(|v| v.len() as u64)
-            .unwrap_or(0)
-    }
+/// `StatusFrame::files_memory_bytes`.
+fn files_memory(service: &crate::service::Service) -> Option<u64> {
+    service.engine.sealed_vault()?;
+    service.pool().map(|pool| pool.files_room())
 }
 
 async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<Held, Error> {
@@ -322,92 +302,102 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
     let identity_limit = identity.gpus.iter()
         .find_map(|g| crate::gpu_service::effective_memory_limit(identity.gpu_memory_limit, g.memory_bytes))
         .unwrap_or(0);
-    blocking(runs, move |runs| {
-        let service = &runs.service;
-        let machine = service.publisher().map(|publisher| publisher.machine().clone());
-        let reader = crate::runs::actor_id(actor);
-        let sealed_unavailable = service.engine.sealed_vault().is_some_and(|v| {
-            crate::sealed_vault::current_scope()
-                .is_none_or(|scope| !v.is_scope_accessible(&scope, &reader))
-        });
-        if sealed_unavailable {
-            return Ok(Held {
-                queue: Vec::new(),
-                times: Vec::new(),
-                link: crate::estimate::link(service),
-                drive: crate::estimate::drive(service),
-                serving: service.pool().map_or(0, |pool| pool.serving_width() as u32),
-                nvlink: service.pool().is_some_and(|pool| pool.hardware_class().1),
-                interconnect: service.pool().map(|pool| pool.interconnect()),
-                ahead: Vec::new(),
-                runs: Vec::new(),
-                environments: Vec::new(),
-                warm: Vec::new(),
-                models: crate::held_models::listing(&store, machine.as_ref()),
-                memory: runs.memory(),
-                lost: runs.lost(),
-                out: runs.out_of_service(),
-                unsaved_outputs: accessible_unsaved_outputs(runs, actor),
-            });
-        }
-        let problem = |error: std::io::Error| Error::internal("status_unreadable", error.to_string());
-        let roots = crate::estimate::roots(service).map_err(problem)?;
-        let busy = roots.iter().any(|root| !crate::ahead::hidden(&root.caller_id));
-        let queue = (roots.into_iter())
-            .map(|root| {
-                let own = root.actor == reader;
-                v1::Queued {
-                    run: match actor.owner || own {
-                        true => root.caller_id,
-                        false => String::new(),
-                    },
-                    own,
-                    ..root.queued
-                }
-            })
-            .collect();
-        let memory_limit_bytes = service
-            .pool()
-            .map(|pool| pool.memory_limit_bytes())
-            .unwrap_or(identity_limit);
-        let mut times = service.engine.all_run_times(api::estimate::HISTORY, memory_limit_bytes).map_err(problem)?;
-        // What each function's newest run here read, and of it what isn't here now (cl-967).
-        for (function, read) in service.engine.function_reads().map_err(problem)? {
-            let said = crate::access::said(&service.engine.store, &read, machine.as_ref());
-            let at = match times.iter().position(|timed| timed.function == function) {
-                Some(at) => at,
-                None => {
-                    times.push(v1::Timed { function, ..Default::default() });
-                    times.len() - 1
-                }
-            };
-            times[at].reads.push(said);
-        }
-        Ok(Held {
-            queue,
-            times,
+    blocking(runs, move |runs| held_by(runs, &store, actor, identity_limit)).await
+}
+
+/// Everybody's Status waits for no project's folder; a project's own request may ask its own.
+pub(crate) fn held_by(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
+    let read = || read_held(runs, store, actor, identity_limit);
+    match crate::private_io::current() {
+        None => crate::private_journal::for_all(read),
+        Some(_) => read(),
+    }
+}
+
+fn read_held(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
+    let service = &runs.service;
+    let machine = service.publisher().map(|publisher| publisher.machine().clone());
+    let reader = crate::runs::actor_id(actor);
+    let sealed_unavailable = service.engine.sealed_vault().is_some_and(|v| {
+        crate::sealed_vault::current_scope()
+            .is_none_or(|scope| !v.is_scope_accessible(&scope, &reader))
+    });
+    if sealed_unavailable {
+        return Ok(Held {
+            queue: Vec::new(),
+            times: Vec::new(),
             link: crate::estimate::link(service),
             drive: crate::estimate::drive(service),
             serving: service.pool().map_or(0, |pool| pool.serving_width() as u32),
             nvlink: service.pool().is_some_and(|pool| pool.hardware_class().1),
             interconnect: service.pool().map(|pool| pool.interconnect()),
-            ahead: {
-                let listed = crate::ahead::listed(&reader);
-                let mut states = listed.iter().filter_map(|id| runs.listed_state(actor, id).ok()).collect();
-                crate::ahead::planning(&listed, &mut states);
-                crate::ahead::readiness(service.pool().as_deref(), &reader, crate::ahead::standing(&service.engine.store, busy, states))
-            },
-            runs: runs.live(actor)?,
-            environments: runs.environments(actor)?,
-            warm: runs.warm(actor)?,
-            models: crate::held_models::listing(&store, machine.as_ref()),
+            files_memory: files_memory(service),
+            ahead: Vec::new(),
+            runs: Vec::new(),
+            environments: Vec::new(),
+            warm: Vec::new(),
+            models: crate::held_models::listing(store, machine.as_ref()),
             memory: runs.memory(),
             lost: runs.lost(),
             out: runs.out_of_service(),
-            unsaved_outputs: accessible_unsaved_outputs(runs, actor),
+        });
+    }
+    let problem = |error: std::io::Error| Error::internal("status_unreadable", error.to_string());
+    let roots = crate::estimate::roots(service).map_err(problem)?;
+    let busy = roots.iter().any(|root| !crate::ahead::hidden(&root.caller_id));
+    let queue = (roots.into_iter())
+        .map(|root| {
+            let own = root.actor == reader;
+            v1::Queued {
+                run: match actor.owner || own {
+                    true => root.caller_id,
+                    false => String::new(),
+                },
+                own,
+                ..root.queued
+            }
         })
+        .collect();
+    let memory_limit_bytes = service
+        .pool()
+        .map(|pool| pool.memory_limit_bytes())
+        .unwrap_or(identity_limit);
+    let mut times = service.engine.all_run_times(api::estimate::HISTORY, memory_limit_bytes).map_err(problem)?;
+    // What each function's newest run here read, and of it what isn't here now (cl-967).
+    for (function, read) in service.engine.function_reads().map_err(problem)? {
+        let said = crate::access::said(&service.engine.store, &read, machine.as_ref());
+        let at = match times.iter().position(|timed| timed.function == function) {
+            Some(at) => at,
+            None => {
+                times.push(v1::Timed { function, ..Default::default() });
+                times.len() - 1
+            }
+        };
+        times[at].reads.push(said);
+    }
+    Ok(Held {
+        queue,
+        times,
+        link: crate::estimate::link(service),
+        drive: crate::estimate::drive(service),
+        serving: service.pool().map_or(0, |pool| pool.serving_width() as u32),
+        nvlink: service.pool().is_some_and(|pool| pool.hardware_class().1),
+        interconnect: service.pool().map(|pool| pool.interconnect()),
+        files_memory: files_memory(service),
+        ahead: {
+            let listed = crate::ahead::listed(&reader);
+            let mut states = listed.iter().filter_map(|id| runs.listed_state(actor, id).ok()).collect();
+            crate::ahead::planning(&listed, &mut states);
+            crate::ahead::readiness(service.pool().as_deref(), &reader, crate::ahead::standing(&service.engine.store, busy, states))
+        },
+        runs: runs.live(actor)?,
+        environments: runs.environments(actor)?,
+        warm: runs.warm(actor)?,
+        models: crate::held_models::listing(store, machine.as_ref()),
+        memory: runs.memory(),
+        lost: runs.lost(),
+        out: runs.out_of_service(),
     })
-    .await
 }
 
 pub(crate) async fn frame(
@@ -519,7 +509,7 @@ fn picture(
     resident: Vec<v1::Resident>,
     overlays: &std::collections::BTreeMap<executor_api::PhysicalGpuId, crate::scheduler::types::GpuStatusOverlay>,
 ) -> v1::StatusFrame {
-    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, mut ahead, unsaved_outputs } = held;
+    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, files_memory, mut ahead } = held;
     let (updates, lifecycle) = (&identity.updates, &identity.lifecycle);
     let activity = crate::activity::listed(|id| runs.iter().any(|run| run.id == id) || ahead.iter().any(|own| own.id == id));
     crate::ahead::progress(&mut ahead, &activity);
@@ -635,8 +625,8 @@ fn picture(
         serving_gpus: serving,
         nvlink,
         interconnect,
+        files_memory_bytes: files_memory,
         ahead,
-        unsaved_outputs,
         ..base
     }
 }

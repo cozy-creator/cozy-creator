@@ -1,21 +1,24 @@
 //! The canonical logical project document. SQLite only commits its Automerge snapshot/change bytes
 //! atomically with local execution bookkeeping and disposable query projections. Media stays outside.
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, OnceLock},
 };
 
-use api::error::{Error, Kind};
+use api::{builtins, calcifer::tool::{FieldType, ToolField}, error::{Error, Kind}};
 use automerge::{
-    ActorId, AutoCommit, ChangeHash, ObjId, ObjType, Prop, ROOT, ReadDoc, ScalarValue, Value as AmValue, ValueRef, transaction::Transactable,
+    ActorId, AutoCommit, ChangeHash, ObjId, ObjType, PatchAction, Prop, ROOT, ReadDoc, ScalarValue, Value as AmValue, ValueRef, transaction::Transactable,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::packages_store::PackagesStore;
 use super::{
     db::{CardRow, OpRow, Stored},
+    edits::{alone, edits},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
     graph::{mention, mention_moved, mentions_in, name_key, strip_role},
@@ -31,6 +34,8 @@ pub(super) struct Document {
     beside: Arc<OnceLock<Vec<Beside>>>,
     /// Where it stands: what a typed edit was made on (`typed`).
     heads: Arc<Vec<ChangeHash>>,
+    /// The installed packages, whose tools say which of their fields are prose; none where only Cozy's own are known.
+    pub(super) packages: Option<Arc<PackagesStore>>,
 }
 
 /// A single value that a merge took, and what the others were: where, what stands, and those that say something else.
@@ -266,6 +271,7 @@ impl Document {
             projection: Arc::new(projection),
             beside: Arc::new(OnceLock::from(found)),
             heads,
+            packages: None,
         })
     }
 
@@ -275,6 +281,7 @@ impl Document {
             projection: Arc::default(),
             beside: Arc::new(OnceLock::new()),
             heads: Arc::default(),
+            packages: None,
         }
     }
 
@@ -294,6 +301,7 @@ impl Document {
             projection: Arc::new(projection),
             beside: Arc::new(OnceLock::from(found)),
             heads,
+            packages: None,
         })
     }
 
@@ -306,11 +314,15 @@ impl Document {
                 self.doc.load_incremental(chunk).map_err(invalid)?;
             }
         }
-        let after_heads = self.doc.get_heads();
-        let after: BTreeSet<ChangeHash> = after_heads.iter().copied().collect();
+        let after: BTreeSet<ChangeHash> = self.doc.get_heads().into_iter().collect();
         if after == before {
             return Ok(false);
         }
+        self.read_again()?;
+        Ok(true)
+    }
+
+    fn read_again(&mut self) -> Result<(), Error> {
         let mut found = Vec::new();
         let projection = project(&self.doc, &mut found)?;
         if root_value(&projection, "schema").and_then(Value::as_u64) != Some(FORMAT as u64) {
@@ -318,10 +330,10 @@ impl Document {
                 "unsupported logical project schema; update cozy before opening this project",
             ));
         }
-        self.heads = Arc::new(after_heads);
+        self.heads = Arc::new(self.doc.get_heads());
         self.projection = Arc::new(projection);
         self.beside = Arc::new(OnceLock::from(found));
-        Ok(true)
+        Ok(())
     }
 
     /// Each box's name, by its id.
@@ -361,6 +373,26 @@ impl Document {
         Ok(Some(parted))
     }
 
+    /// Puts a space between words that ran together in a merge of `sides` (`joined`), and only that: a letter put in anew would lose its place
+    /// to what others write beside it. After `settle_names`, which knows two names of one box that ran together. Whether there were any.
+    pub(super) fn part_words(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
+        let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)?.filter(|_| sides.len() > 1) else { return Ok(false) };
+        let sides: Vec<_> = sides.iter().map(|side| vec![*side]).collect();
+        let found = joined(&mut self.doc, &boxes, &sides)?;
+        if found.is_empty() {
+            return Ok(false);
+        }
+        let leaves: String = found.iter().map(|(text, at)| format!("{text} {at} ")).collect();
+        self.alike(&leaves, |held| {
+            for (text, at) in found.iter().rev() {
+                held.doc.splice_text(text, *at, 0, " ").map_err(invalid)?;
+            }
+            held.doc.commit();
+            held.read_again()
+        })?;
+        Ok(true)
+    }
+
     /// Whether any of `sides` has a box's name from another edit than the rest.
     fn named_apart(&self, names: &Names, sides: &[ChangeHash]) -> Result<bool, Error> {
         let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)? else { return Ok(false) };
@@ -377,21 +409,28 @@ impl Document {
         Ok(false)
     }
 
-    /// `next`, which follows from the document alone. Computers that merge the same changes at once each write it, as one and the same change, which
-    /// the document holds once: as two, each would put its `_2` into the same words. So its writer is named by the build, where it starts from
-    /// and what it leaves.
+    /// `next`, which follows from the document alone (`alike`).
     fn write_alike(&mut self, next: Projection) -> Result<(), Error> {
+        let mut leaves = String::new();
+        for key in next.keys() {
+            root_value(&next, key).into_iter().for_each(|value| leaves.push_str(&value.to_string()));
+            record_entries(&next, key).for_each(|(id, row)| leaves.push_str(&format!("{id}{row}")));
+        }
+        self.alike(&leaves, |held| held.update_projection(next))
+    }
+
+    /// Writes what follows from the document alone. Computers that merge the same changes at once each write it, as one and the same change, which
+    /// the document holds once: as two, each would put its `_2` into the same words. So its writer is named by the build, where it starts from
+    /// and what it `leaves`.
+    fn alike(&mut self, leaves: &str, write: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
         let mut writer = Sha256::new_with_prefix(api::COMMIT);
         let mut heads = self.doc.get_heads();
         heads.sort_unstable();
         heads.iter().for_each(|head| writer.update(head));
-        for key in next.keys() {
-            root_value(&next, key).into_iter().for_each(|value| writer.update(value.to_string()));
-            record_entries(&next, key).for_each(|(id, row)| writer.update(format!("{id}{row}")));
-        }
+        writer.update(leaves);
         let own = self.doc.get_actor().clone();
         self.doc.set_actor(ActorId::from(writer.finalize().as_slice()));
-        self.update_projection(next)?;
+        write(self)?;
         self.doc.set_actor(own);
         Ok(())
     }
@@ -653,7 +692,7 @@ impl Document {
 
     fn update_projection(&mut self, projection: Projection) -> Result<(), Error> {
         let known_empty = self.beside.get().is_some_and(Vec::is_empty);
-        reconcile_projection(&mut self.doc, &self.projection, &projection)?;
+        reconcile_projection(&mut self.doc, &self.projection, &projection, self.packages.as_deref())?;
         self.doc.commit();
         self.heads = Arc::new(self.doc.get_heads());
         self.projection = Arc::new(projection);
@@ -667,56 +706,70 @@ impl Document {
         Ok(())
     }
 
+    /// Whether it has all that was written up to `heads`.
+    pub(super) fn has(&mut self, heads: &[String]) -> bool {
+        heads.iter().all(|head| head.parse().is_ok_and(|head| self.doc.get_change_meta_by_hash(&head).is_some()))
+    }
+
     /// Its heads, as a read names them.
     pub(super) fn heads(&self) -> Vec<String> {
         self.heads.iter().map(ToString::to_string).collect()
     }
 
-    /// What the words at `path` of box `id` (a field, or nested words in one: `prompt`) say once `splices`, made on them as the
+    /// What the words at `path` of box `id` (a field, or nested words in one: `shots.1.prompt`) say once `splices`, made on them as the
     /// document stood at `heads`, merge with all written since: by character, as Automerge merges text, so two people typing in one
-    /// prompt keep both (cl-904). Words that weren't text then (a project from before) merge from what they said then.
-    pub(super) fn typed(&self, id: &str, path: &str, heads: &[String], splices: &[Splice]) -> Result<String, Error> {
-        let field = path;
+    /// prompt keep both (cl-904). Words that weren't text then, or have been put whole since, merge from what they said then. With them,
+    /// where they are now: a row may have moved since, and words whose row is gone are refused, never dropped. None: they say `to` already.
+    pub(super) fn typed(&self, id: &str, path: &str, heads: &[String], splices: &[Splice], to: Option<&str>) -> Result<Option<(Vec<String>, String)>, Error> {
+        let steps: Vec<String> = split_field_path(path).into_iter().map(str::to_owned).collect();
         let heads = heads.iter().map(|head| head.parse::<ChangeHash>().map_err(invalid)).collect::<Result<Vec<_>, _>>()?;
         // Typed on the project as it stands, as one person typing is: nothing to merge, and nothing copied.
         if heads.iter().collect::<BTreeSet<_>>() == self.heads.iter().collect::<BTreeSet<_>>() {
-            let mut words: Vec<char> = self.projected_words(id, field).chars().collect();
+            let now = self.projected_words(id, &steps);
+            if to == Some(now.as_str()) { return Ok(None); }
+            let mut words: Vec<char> = now.chars().collect();
             for splice in splices {
                 let at = (splice.at as usize).min(words.len());
                 let delete = (splice.delete as usize).min(words.len() - at);
                 words.splice(at..at + delete, splice.insert.chars()).for_each(drop);
             }
-            return Ok(words.into_iter().collect());
+            return Ok(Some((steps, words.into_iter().collect())));
         }
         let mut now = self.doc.clone();
         let mut then = now.fork_at(&heads).map_err(|_| {
             Error::new(Kind::Conflict, "project_heads_unknown", "This edit was made on a version of the project Cozy doesn't have.").remedy("Reload the project and try again.")
         })?;
-        if let Some(text) = text_of(&then, id, field)? {
+        let place = place_now(&now, &then, id, &steps)
+            .ok_or_else(|| Error::new(Kind::Conflict, "words_moved", format!("The row that {path} was in is gone.")).remedy("Copy the words before you reload the box."))?;
+        let current = words_of(&now, id, &place)?;
+        if to == Some(current.as_str()) { return Ok(None); }
+        let was = node_at(&then, id, &steps);
+        if let Some((AmValue::Object(ObjType::Text), text)) = &was
+            && node_at(&now, id, &place).is_some_and(|(_, held)| held == *text)
+        {
             for splice in splices {
-                splice_in(&mut then, &text, splice)?;
+                splice_in(&mut then, text, splice)?;
             }
-            now.merge(&mut then).map_err(invalid)?;
-            return words_of(&now, id, field);
+            return Ok(Some((place, together(now, then, text)?)));
         }
-        let (base, current) = (words_of(&then, id, field)?, words_of(&now, id, field)?);
+        let base = words_of(&then, id, &steps)?;
         let mut scratch = AutoCommit::new();
         let text = scratch.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
         scratch.splice_text(&text, 0, 0, &base).map_err(invalid)?;
         let mut theirs = scratch.fork();
-        let (at, delete, insert) = splice_between(&base, &current);
-        theirs.splice_text(&text, at, delete as isize, insert).map_err(invalid)?;
+        for splice in edits(&base, &current) {
+            splice_in(&mut theirs, &text, &splice)?;
+        }
         for splice in splices {
             splice_in(&mut scratch, &text, splice)?;
         }
-        scratch.merge(&mut theirs).map_err(invalid)?;
-        scratch.text(&text).map_err(invalid)
+        Ok(Some((place, together(scratch, theirs, &text)?)))
     }
 
     /// The words at `path` of box `id`, as the projection holds them: "" for none or for what isn't words.
-    fn projected_words(&self, id: &str, path: &str) -> String {
+    fn projected_words(&self, id: &str, steps: &[String]) -> String {
         let Some(Group::Records(boxes)) = self.projection.get("boxes") else { return String::new() };
-        let found = boxes.get(id).and_then(|held| split_field_path(path).into_iter().try_fold(held.get("fields")?, |at, step| match at {
+        let found = boxes.get(id).and_then(|held| steps.iter().try_fold(held.get("fields")?, |at, step| match at {
             Value::Array(items) => items.get(step.parse::<usize>().ok()?),
             _ => at.get(step),
         }));
@@ -734,7 +787,7 @@ impl Document {
         beside.iter().filter_map(|held| self.told(held)).filter(|said| told.insert(said.clone())).collect()
     }
 
-    /// Only what a person set, and can set again: a box's field or name, or the project's. Not of a box that is gone.
+    /// Only what a person set, and can set again: a box's field or name. Not of a box that is gone.
     fn told(&self, Beside { path, stands, others }: &Beside) -> Option<String> {
         if others.is_empty() {
             return None;
@@ -744,7 +797,7 @@ impl Document {
         match path.split('/').collect::<Vec<_>>()[..] {
             ["boxes", id, "name"] => Some(format!("More than one computer renamed {} before they synced. Another called it {was}.", name(id)?)),
             ["boxes", id, "fields", field] => Some(format!("More than one computer set `{field}` of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", name(id)?)),
-            ["head", key] => Some(format!("More than one computer set this project's `{key}` before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.")),
+            ["boxes", id, "fields", field, .., part] => Some(format!("More than one computer set {} of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", if part.parse::<usize>().is_ok() { format!("`{field}`") } else { format!("`{part}` in `{field}`") }, name(id)?)),
             _ => None,
         }
     }
@@ -786,6 +839,12 @@ impl Document {
         let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(at)).collect();
         purged.retain(|file| !named.contains(super::folder::prefix_of(file)));
         Ok(purged)
+    }
+
+    /// The name and the fields of box `id`, also of one that is deleted.
+    pub(super) fn record_of(&self, id: &str) -> Option<(String, Map<String, Value>)> {
+        let held = root_records(&self.projection, "boxes")?.get(id)?;
+        Some((text(held, "name"), object(held, "fields")?.clone()))
     }
 
     pub(super) fn identity(&self) -> Option<(String, String)> {
@@ -988,7 +1047,7 @@ fn ops_in(projection: &Projection) -> Result<Vec<OpRow>, Error> {
         row.uid.clone_from(uid);
         rows.push(row);
     }
-    rows.sort_by(|a, b| (&a.id, &a.uid).cmp(&(&b.id, &b.uid)));
+    rows.sort_by(|a, b| (a.id, a.at_ms, &a.uid).cmp(&(b.id, b.at_ms, &b.uid)));
     Ok(rows)
 }
 
@@ -1326,7 +1385,7 @@ fn retire_records<'a>(records: &mut Records, live: impl Iterator<Item = &'a str>
     }
 }
 
-fn reconcile_projection(doc: &mut AutoCommit, before: &Projection, after: &Projection) -> Result<(), Error> {
+fn reconcile_projection(doc: &mut AutoCommit, before: &Projection, after: &Projection, packages: Option<&PackagesStore>) -> Result<(), Error> {
     for key in before.keys().filter(|key| !after.contains_key(*key)) {
         doc.delete(ROOT, key.as_str()).map_err(invalid)?;
     }
@@ -1361,7 +1420,7 @@ fn reconcile_projection(doc: &mut AutoCommit, before: &Projection, after: &Proje
                         if !root_conflict && old.is_some_and(|old| old.as_ref() == records.as_ref()) { continue; }
                         let object = doc.put_object(ROOT, key.as_str(), ObjType::Map).map_err(invalid)?;
                         for (id, value) in records.iter() {
-                            put_record(doc, key, &object, id, None, value)?;
+                            put_record(doc, key, &object, id, None, value, packages)?;
                         }
                         continue;
                     }
@@ -1381,7 +1440,7 @@ fn reconcile_projection(doc: &mut AutoCommit, before: &Projection, after: &Proje
                     if previous.is_some_and(|row| Arc::ptr_eq(row, value) || row.as_ref() == value.as_ref()) {
                         continue;
                     }
-                    put_record(doc, key, &object, id, previous.map(Arc::as_ref), value)?;
+                    put_record(doc, key, &object, id, previous.map(Arc::as_ref), value, packages)?;
                 }
             }
         }
@@ -1389,9 +1448,9 @@ fn reconcile_projection(doc: &mut AutoCommit, before: &Projection, after: &Proje
     Ok(())
 }
 
-/// A record of `namespace`. A box's words are Automerge text, each change to them a splice, so concurrent typing merges by character;
+/// A record of `namespace`. A box's prose is Automerge text, each change to it a splice, so concurrent typing merges by character;
 /// an asset diffs per `version_id` and per field so adding a take or toggling `discarded` is O(1); every other record is a value (cl-904, cl-1386).
-fn put_record(doc: &mut AutoCommit, namespace: &str, records: &ObjId, id: &str, before: Option<&Value>, after: &Value) -> Result<(), Error> {
+fn put_record(doc: &mut AutoCommit, namespace: &str, records: &ObjId, id: &str, before: Option<&Value>, after: &Value, packages: Option<&PackagesStore>) -> Result<(), Error> {
     if namespace == "assets"
         && let Some(wanted) = after.as_object()
     {
@@ -1420,9 +1479,10 @@ fn put_record(doc: &mut AutoCommit, namespace: &str, records: &ObjId, id: &str, 
                 for field in keys.iter().filter(|field| !fields.contains_key(*field)) {
                     doc.delete(&object, field.as_str()).map_err(invalid)?;
                 }
+                let prose = Prose::of(fields.get("tool"), packages);
                 for (field, value) in fields {
                     let old = old.filter(|_| reused).and_then(|old| old.get(field));
-                    put_node(doc, &object, Prop::Map(field.clone()), old, value, false)?;
+                    put_node(doc, &object, Prop::Map(field.clone()), old, value, false, &prose)?;
                 }
             }
             _ => put(doc, &held, Prop::Map(key.clone()), old, value, false)?,
@@ -1431,9 +1491,59 @@ fn put_record(doc: &mut AutoCommit, namespace: &str, records: &ObjId, id: &str, 
     Ok(())
 }
 
-/// A box's field, or what's in it: its words, at any depth, are Automerge text, each change to them the one splice that makes it; the maps
-/// and lists holding them stay the same objects, so what's typed in one row merges with what's typed in another.
-fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Value>, after: &Value, insert: bool) -> Result<(), Error> {
+/// Which of a box's words merge by character: what a person writes. Any other string is a choice, a name or a hash, and half of each of two
+/// makes neither (cl-1618).
+pub(super) struct Prose<'a> {
+    tool: Option<&'a str>,
+    packages: Option<&'a PackagesStore>,
+    marked: OnceCell<Option<BTreeSet<String>>>,
+}
+
+impl<'a> Prose<'a> {
+    pub(super) fn of(tool: Option<&'a Value>, packages: Option<&'a PackagesStore>) -> Self {
+        Self { tool: tool.and_then(Value::as_str), packages, marked: OnceCell::new() }
+    }
+
+    /// Whether `key` of a box's fields, at any depth, holds prose: Cozy's own words, and what the box's tool marks `prose`.
+    pub(super) fn has(&self, key: &str) -> bool {
+        OWN_PROSE.contains(&key) || self.marked().is_some_and(|marked| marked.contains(key))
+    }
+
+    /// Whether words that are text stay text: prose does, and so does what nothing here can tell, as another computer that has the tool may be
+    /// typing in it. A sync writes names knowing the built-ins alone.
+    fn keeps(&self, key: &str) -> bool {
+        self.has(key) || self.tool.is_some() && self.marked().is_none() && !api::calcifer::tool::PLATFORM.contains(&key)
+    }
+
+    /// What the box's tool marks; None: it's not a tool known here.
+    fn marked(&self) -> Option<&BTreeSet<String>> {
+        fn marked(fields: &[ToolField], found: &mut BTreeSet<String>) {
+            for field in fields {
+                if is_prose(field) { found.insert(field.field.clone()); }
+                marked(&field.members, found);
+            }
+        }
+        self.marked.get_or_init(|| {
+            let tool = self.tool.and_then(|tool| self.packages.and_then(|packages| packages.tool_of(tool)).or_else(|| builtins::tool_of(tool)))?;
+            let mut found = BTreeSet::new();
+            marked(&tool.fields, &mut found);
+            Some(found)
+        }).as_ref()
+    }
+}
+
+/// What a person writes in what no tool describes (a box's description, a text card, a chat, an enhanced prompt), and a prompt, which a tool
+/// published before the mark doesn't mark.
+const OWN_PROSE: [&str; 5] = [format::PROMPT, format::NEGATIVE_PROMPT_FIELD, "description", format::TEXT, "thinking"];
+
+pub(super) fn is_prose(field: &ToolField) -> bool {
+    field.prose || field.ty == FieldType::Prompt || OWN_PROSE.contains(&field.field.as_str())
+}
+
+/// A box's field, or what's in it: prose, at any depth, is Automerge text, each change to it the edits that make it (`edits.rs`), and every other
+/// value is put whole; the maps and lists holding them stay the same objects, so what's typed in one row merges with what's typed in another.
+/// What a tool marks stays the kind it is, whoever writes: a splice in a text that another computer replaces is lost, and nothing says so.
+fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Value>, after: &Value, insert: bool, prose: &Prose) -> Result<(), Error> {
     let found = if insert { None } else { doc.get(parent, prop.clone()).map_err(invalid)? };
     let made = |doc: &mut AutoCommit, kind: ObjType| -> Result<ObjId, Error> {
         match (&prop, insert) {
@@ -1443,7 +1553,11 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
         .map_err(invalid)
     };
     match after {
-        Value::String(words) => {
+        Value::String(words) if matches!(&prop, Prop::Map(key) if OWN_PROSE.contains(&key.as_str()) || before != Some(after) && match &found {
+            Some((AmValue::Object(ObjType::Text), _)) => prose.keeps(key),
+            Some(_) => false,
+            None => prose.has(key),
+        }) => {
             let Some((AmValue::Object(ObjType::Text), text)) = found else {
                 let text = made(doc, ObjType::Text)?;
                 return doc.splice_text(&text, 0, 0, words).map_err(invalid);
@@ -1452,8 +1566,7 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
             if held == *words {
                 return Ok(());
             }
-            let (at, delete, insert) = splice_between(&held, words);
-            doc.splice_text(&text, at, delete as isize, insert).map_err(invalid)
+            edits(&held, words).iter().try_for_each(|splice| splice_in(doc, &text, splice))
         }
         Value::Object(wanted) => {
             let (object, reused) = match found {
@@ -1465,7 +1578,7 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
                 doc.delete(&object, key.as_str()).map_err(invalid)?;
             }
             for (key, value) in wanted {
-                put_node(doc, &object, Prop::Map(key.clone()), before.filter(|_| reused).and_then(|before| before.get(key)), value, false)?;
+                put_node(doc, &object, Prop::Map(key.clone()), before.filter(|_| reused).and_then(|before| before.get(key)), value, false, prose)?;
             }
             Ok(())
         }
@@ -1474,12 +1587,26 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
                 Some((AmValue::Object(ObjType::List), list)) => (list, true),
                 _ => (made(doc, ObjType::List)?, false),
             };
-            let length = doc.length(&list);
+            let held = match before.filter(|_| reused) {
+                Some(Value::Array(held)) if held.len() == doc.length(&list) => held.clone(),
+                _ => match materialize(doc, &list, AmValue::Object(ObjType::List), "", None)? {
+                    Value::Array(held) => held,
+                    _ => unreachable!("a list"),
+                },
+            };
+            let pairs = same_items(&held, items);
+            let (mut at, mut from) = (0, 0);
             for (index, value) in items.iter().enumerate() {
-                put_node(doc, &list, Prop::Seq(index), before.filter(|_| reused).and_then(|before| before.get(index)), value, index >= length)?;
+                let kept = pairs[index];
+                for _ in from..kept.unwrap_or(from) {
+                    doc.delete(&list, at).map_err(invalid)?;
+                }
+                put_node(doc, &list, Prop::Seq(at), kept.map(|kept| &held[kept]), value, kept.is_none(), prose)?;
+                from = kept.map_or(from, |kept| kept + 1);
+                at += 1;
             }
-            for index in (items.len()..length).rev() {
-                doc.delete(&list, index).map_err(invalid)?;
+            for _ in from..held.len() {
+                doc.delete(&list, at).map_err(invalid)?;
             }
             Ok(())
         }
@@ -1487,14 +1614,91 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
     }
 }
 
-/// What turns `from` into `to`, in code points: where they first differ, how much of `from` goes, and what comes in its place.
-fn splice_between<'a>(from: &str, to: &'a str) -> (usize, usize, &'a str) {
-    let prefix = from.chars().zip(to.chars()).take_while(|(a, b)| a == b).count();
-    let (from_rest, to_rest) = (from.chars().count() - prefix, to.chars().count() - prefix);
-    let suffix = from.chars().rev().zip(to.chars().rev()).take(from_rest.min(to_rest)).take_while(|(a, b)| a == b).count();
-    let start = to.char_indices().nth(prefix).map_or(to.len(), |(at, _)| at);
-    let end = to.char_indices().nth(prefix + to_rest - suffix).map_or(to.len(), |(at, _)| at);
-    (prefix, from_rest - suffix, &to[start..end])
+/// For each of `items`, the place in `held` of the one it was: an equal one, else, between two such, one it can have been made from.
+fn same_items(held: &[Value], items: &[Value]) -> Vec<Option<usize>> {
+    let head = held.iter().zip(items).take_while(|(was, is)| was == is).count();
+    let tail = held[head..].iter().rev().zip(items[head..].iter().rev()).take_while(|(was, is)| was == is).count();
+    let (held_end, end) = (held.len() - tail, items.len() - tail);
+    let mut found: Vec<_> = (0..items.len()).map(|at| if at < head { Some(at) } else { at.checked_sub(end).map(|at| held_end + at) }).collect();
+    pair(&held[head..held_end], &items[head..end], head, &mut found[head..end], &|was, is| was == is);
+    let (mut start, mut from) = (0, 0);
+    for end in 0..=items.len() {
+        let stop = if end == items.len() { held.len() } else { match found[end] { Some(stop) => stop, None => continue } };
+        pair(&held[from..stop], &items[start..end], from, &mut found[start..end], &alike);
+        (start, from) = (end + 1, stop + 1);
+    }
+    found
+}
+
+/// The longest run of pairs that are `same`, in the order of both; `held` begins at `from`.
+fn pair(held: &[Value], items: &[Value], from: usize, found: &mut [Option<usize>], same: &dyn Fn(&Value, &Value) -> bool) {
+    let mut longest = vec![vec![0usize; items.len() + 1]; held.len() + 1];
+    for (was, is) in (0..held.len()).rev().flat_map(|was| (0..items.len()).rev().map(move |is| (was, is))) {
+        longest[was][is] = if same(&held[was], &items[is]) { longest[was + 1][is + 1] + 1 } else { longest[was + 1][is].max(longest[was][is + 1]) };
+    }
+    let (mut was, mut is) = (0, 0);
+    while was < held.len() && is < items.len() {
+        if same(&held[was], &items[is]) {
+            found[is] = Some(from + was);
+            (was, is) = (was + 1, is + 1);
+        } else if longest[was + 1][is] >= longest[was][is + 1] {
+            was += 1;
+        } else {
+            is += 1;
+        }
+    }
+}
+
+/// Whether `is` can be `was` with a change in it. Another `id` or `ref` is another item.
+fn alike(was: &Value, is: &Value) -> bool {
+    match (was, is) {
+        (Value::Object(was), Value::Object(is)) => ["id", "ref"].iter().all(|key| was.get(*key) == is.get(*key)),
+        _ => std::mem::discriminant(was) == std::mem::discriminant(is),
+    }
+}
+
+/// `now` in `field` with the step from `found` to `wanted` taken where all is still as `found` has it: a whole text, an entry of a map, an item of a
+/// list. What was changed since stays, and so does a text with something new inside it.
+pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
+    let fits = |value: &Value| value.is_null() || alike(value, now);
+    let items = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let named = |item: &Value| item.get("id").or(item.get("ref")).is_some();
+    match (now, found, wanted) {
+        _ if now == found => wanted.clone(),
+        (Value::String(text), Value::String(mine), Value::String(was)) if prose.has(field) => {
+            // In a field that was empty before, another computer can have written the same words. And it can have put back what both took out.
+            let unsure = was.is_empty() || text.find(mine) != text.rfind(mine) || was.contains(mine) && text.contains(was);
+            if unsure { now.clone() } else { text.replace(mine, was).into() }
+        }
+        (Value::Object(held), ..) if fits(found) && fits(wanted) => {
+            let mut is = held.clone();
+            for key in [found, wanted].into_iter().filter_map(Value::as_object).flat_map(serde_json::Map::keys) {
+                let at = |of: &Value| of.get(key).cloned().unwrap_or_default();
+                match taken_back(prose, key, &at(found), &at(wanted), &at(now)) {
+                    Value::Null => is.remove(key),
+                    value => is.insert(key.clone(), value),
+                };
+            }
+            is.into()
+        }
+        (Value::Array(held), ..) if fits(found) && fits(wanted) => {
+            let (found, wanted) = (items(found), items(wanted));
+            let made = same_items(&wanted, &found);
+            let stands = |(item, mine): (&Value, Option<usize>)| match (mine.and_then(|mine| made[mine]), mine.is_some_and(|mine| found[mine] == *item)) {
+                (was, true) => was.map(|was| (Some(was), wanted[was].clone())),
+                (was, false) => Some((was, item.clone())),
+            };
+            let mut is: Vec<_> = held.iter().zip(same_items(&found, held)).filter_map(stands).collect();
+            for (at, item) in wanted.iter().enumerate().filter(|(at, _)| !made.contains(&Some(*at))) {
+                if !is.iter().any(|(was, held)| was.is_none() && (held == item || named(item) && alike(held, item))) {
+                    let after = is.iter().rposition(|(was, _)| was.is_some_and(|was| was < at)).map_or(0, |last| last + 1);
+                    is.insert(after, (Some(at), item.clone()));
+                }
+            }
+            is.into_iter().map(|(_, item)| item).collect()
+        }
+        _ => now.clone(),
+    }
 }
 
 /// Splits a dotted box-field path into traversal steps.
@@ -1515,44 +1719,101 @@ pub(super) fn split_field_path(path: &str) -> Vec<&str> {
     path.split('.').collect()
 }
 
-/// What's at `path` in box `id`'s fields: a field, then `.`, and the keys and list indexes in it.
-fn node_at(doc: &AutoCommit, id: &str, path: &str) -> Option<(AmValue<'static>, ObjId)> {
+/// What's at `steps` in box `id`'s fields: a field, then the keys and list indexes in it.
+fn node_at(doc: &AutoCommit, id: &str, steps: &[String]) -> Option<(AmValue<'static>, ObjId)> {
     let get = |parent: &ObjId, prop: Prop| doc.get(parent, prop).ok().flatten().map(|(value, id)| (value.to_owned(), id));
-    let mut at = ROOT;
-    for step in ["boxes", id, "fields"] {
-        let Some((AmValue::Object(ObjType::Map), next)) = get(&at, Prop::Map(step.to_owned())) else { return None };
-        at = next;
-    }
-    let mut found = None;
-    for step in split_field_path(path) {
-        if let Some((value, next)) = found.take() {
-            let AmValue::Object(_) = value else { return None };
-            at = next;
-        }
-        let prop = match doc.object_type(&at) {
-            Ok(ObjType::List) => Prop::Seq(step.parse().ok()?),
-            _ => Prop::Map(step.to_owned()),
+    let mut found = (AmValue::Object(ObjType::Map), ROOT);
+    for step in ["boxes", id, "fields"].into_iter().chain(steps.iter().map(String::as_str)) {
+        let prop = match found.0 {
+            AmValue::Object(ObjType::List) => Prop::Seq(step.parse().ok()?),
+            AmValue::Object(ObjType::Map) => Prop::Map(step.to_owned()),
+            _ => return None,
         };
-        found = Some(get(&at, prop)?);
+        found = get(&found.1, prop)?;
     }
-    found
+    Some(found)
 }
 
-/// The words at `path` of box `id`, where they're text.
-fn text_of(doc: &AutoCommit, id: &str, path: &str) -> Result<Option<ObjId>, Error> {
-    Ok(match node_at(doc, id, path) {
-        Some((AmValue::Object(ObjType::Text), text)) => Some(text),
-        _ => None,
-    })
+/// Where the words at `steps` of box `id` in `then` are in `now`, by the row or map that holds them. None: it's gone. Outside a list a name
+/// is all there is to go by.
+fn place_now(now: &AutoCommit, then: &AutoCommit, id: &str, steps: &[String]) -> Option<Vec<String>> {
+    let (_, held) = steps.split_last()?;
+    let mut place = steps.to_vec();
+    if !held.iter().any(|step| step.parse::<usize>().is_ok()) {
+        return Some(place);
+    }
+    for at in 0..held.len() {
+        let was = node_at(then, id, &steps[..=at])?.1;
+        match node_at(now, id, &place[..at])? {
+            (AmValue::Object(ObjType::List), list) => place[at] = now.list_range(&list, ..).find(|item| item.id() == was)?.index.to_string(),
+            _ if node_at(now, id, &place[..=at])?.1 == was => {}
+            _ => return None,
+        }
+    }
+    Some(place)
 }
 
-/// What the words at `path` of box `id` say, text or a plain value; nothing is "".
-fn words_of(doc: &AutoCommit, id: &str, path: &str) -> Result<String, Error> {
-    Ok(match node_at(doc, id, path) {
+/// What the words at `steps` of box `id` say, text or a plain value; nothing is "".
+fn words_of(doc: &AutoCommit, id: &str, steps: &[String]) -> Result<String, Error> {
+    Ok(match node_at(doc, id, steps) {
         Some((AmValue::Object(ObjType::Text), text)) => doc.text(&text).map_err(invalid)?,
         Some((value, _)) => value.into_string().unwrap_or_default(),
         None => String::new(),
     })
+}
+
+/// What `text` says as `one` and `other` merge.
+pub(super) fn together(mut one: AutoCommit, mut other: AutoCommit, text: &ObjId) -> Result<String, Error> {
+    let sides = [one.get_heads(), other.get_heads()];
+    one.merge(&mut other).map_err(invalid)?;
+    for (text, at) in joined(&mut one, text, &sides)?.iter().rev() {
+        one.splice_text(text, *at, 0, " ").map_err(invalid)?;
+    }
+    one.text(text).map_err(invalid)
+}
+
+/// Where in the texts in `object`, after a merge of `sides`, a space is missing between two words that ran together: one ended and the next began
+/// there on every side that had them, a sign only after a space. That happens if one side puts a word where another takes out what stood between,
+/// or both write in an empty text.
+fn joined(doc: &mut AutoCommit, object: &ObjId, sides: &[Vec<ChangeHash>]) -> Result<Vec<(ObjId, usize)>, Error> {
+    let heads = doc.get_heads();
+    // What each side says in a text, and for each letter there now, its place in that. Only of texts that no side has as they are.
+    let mut texts: BTreeMap<ObjId, Vec<(Vec<char>, Vec<Option<usize>>)>> = BTreeMap::new();
+    for (nth, side) in sides.iter().enumerate() {
+        for patch in doc.diff_obj(object, side, &heads, true).map_err(invalid)? {
+            if !matches!(doc.object_type(&patch.obj), Ok(ObjType::Text)) {
+                continue;
+            }
+            let on = texts.entry(patch.obj.clone()).or_default();
+            if on.len() == nth {
+                let was: Vec<char> = doc.text_at(&patch.obj, side).map_err(invalid)?.chars().collect();
+                let places = (0..was.len()).map(Some).collect();
+                on.push((was, places));
+            }
+            let Some((_, places)) = on.get_mut(nth) else { continue };
+            match patch.action {
+                PatchAction::SpliceText { index, value, .. } => drop(places.splice(index..index, value.make_string().chars().map(|_| None))),
+                PatchAction::DeleteSeq { index, length } => drop(places.drain(index..index + length)),
+                _ => {}
+            }
+        }
+    }
+    let mut found = vec![];
+    for (text, on) in texts.into_iter().filter(|(_, on)| on.len() == sides.len()) {
+        let now: Vec<char> = doc.text(&text).map_err(invalid)?.chars().collect();
+        found.extend((1..now.len()).filter(|&at| {
+            let (last, next) = (now[at - 1], now[at]);
+            let ends = |after: &char| !after.is_alphanumeric();
+            let starts = |before: &char| if next.is_alphanumeric() { !before.is_alphanumeric() } else { before.is_whitespace() };
+            ![last, next].iter().any(|letter| letter.is_whitespace() || alone(*letter))
+                && [at - 1, at].iter().all(|at| on.iter().any(|(_, places)| places[*at].is_some()))
+                && on.iter().all(|(was, places)| {
+                    places[at - 1].is_none_or(|end| was.get(end + 1).is_none_or(ends))
+                        && places[at].is_none_or(|start| start.checked_sub(1).is_none_or(|before| starts(&was[before])))
+                })
+        }).map(|at| (text.clone(), at)));
+    }
+    Ok(found)
 }
 
 /// `splice` on `text`, held to what's there.
@@ -1696,6 +1957,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "text": asset.text_of(version.number),
         "fields": version.fields,
         "routed": version.routed,
+        "inferred_params": version.inferred_params,
         "failure": version.failure,
     })
 }
@@ -1840,6 +2102,9 @@ fn version_doc_value(
     map.insert("text".into(), encoded(&full_text));
     map.insert("fields".into(), encoded(&version.fields));
     map.insert("routed".into(), encoded(&version.routed));
+    if !version.inferred_params.is_empty() {
+        map.insert("inferred_params".into(), encoded(&version.inferred_params));
+    }
     map.insert("failure".into(), encoded(&version.failure));
     map.insert("discarded".into(), Value::Bool(discarded));
     map.insert("purged".into(), Value::Bool(purged));
@@ -2371,6 +2636,7 @@ fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<V
         text: raw.get("text").and_then(Value::as_str).map(str::to_owned),
         fields: raw.get("fields").filter(|v| !v.is_null()).map(decode).transpose()?,
         routed: raw.get("routed").filter(|v| !v.is_null()).map(decode).transpose()?,
+        inferred_params: raw.get("inferred_params").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
         failure: raw.get("failure").filter(|v| !v.is_null()).map(decode).transpose()?,
     })
 }
@@ -2593,8 +2859,10 @@ mod tests {
                 "enhanced.flux.3-klein/image.prompt",
                 &heads_v1,
                 &[Splice { at: 2, delete: 3, insert: "silver".into() }],
+                None,
             )
-            .unwrap();
+            .unwrap()
+            .unwrap().1;
         assert_eq!(fast, "a silver fox in snow");
 
         // Concurrent merge path (stale heads): peer appends " at dusk" while local replaces "red" -> "silver".
@@ -2607,8 +2875,10 @@ mod tests {
                 "enhanced.flux.3-klein/image.prompt",
                 &heads_v1,
                 &[Splice { at: 2, delete: 3, insert: "silver".into() }],
+                None,
             )
-            .unwrap();
+            .unwrap()
+            .unwrap().1;
         assert_eq!(merged_pos, "a silver fox in snow at dusk");
 
         let merged_neg = doc
@@ -2617,8 +2887,83 @@ mod tests {
                 "enhanced.flux.3-klein/image.negative_prompt",
                 &heads_v1,
                 &[Splice { at: 0, delete: 0, insert: "watermark, ".into() }],
+                None,
             )
-            .unwrap();
+            .unwrap()
+            .unwrap().1;
         assert_eq!(merged_neg, "watermark, blurry, lowres");
+    }
+
+    /// A choice that was text when words were typed in it, and has been put whole since, has both what was typed and what was put.
+    #[test]
+    fn typed_words_on_text_put_whole_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |words: &str| Stored {
+            written: Arc::new(Written {
+                head: vec![],
+                boxes: vec![Boxed { id: "shot-id".into(), name: "shot".into(), fields: vec![("story".into(), json!(words))], at: None }],
+            }),
+            ..Default::default()
+        };
+        let mut doc = Document::new(dir.path());
+        doc.initialize(value(&said("one two three"), &[], &Value::Null, Some(("proj-1".into(), "Test".into())))).unwrap();
+        let fields = ["boxes", "shot-id", "fields"].iter().fold(ROOT, |at, key| doc.doc.get(&at, *key).unwrap().unwrap().1);
+        let text = doc.doc.put_object(&fields, "story", ObjType::Text).unwrap();
+        doc.doc.splice_text(&text, 0, 0, "one two three").unwrap();
+        doc.doc.commit();
+        let mut doc = Document::from_automerge(doc.doc, dir.path()).unwrap();
+        let heads = doc.heads();
+        doc.update_stored(&said("one two three"), &said("one two three four"), &[]).unwrap();
+        let (_, words) = doc.typed("shot-id", "story", &heads, &[Splice { at: 0, delete: 0, insert: "zero ".into() }], Some("zero one two three")).unwrap().unwrap();
+        assert_eq!(words, "zero one two three four");
+    }
+
+    /// Earlier builds kept every word of a box as text. Such a project opens as it is, a choice in it is whole from its next change on, and a
+    /// computer that still runs such a build can't cut it any more.
+    #[test]
+    fn a_choice_from_an_earlier_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |ratio: &str| Stored {
+            written: Arc::new(Written {
+                head: vec![],
+                boxes: vec![Boxed { id: "shot-id".into(), name: "shot".into(), fields: vec![("aspect_ratio".into(), json!(ratio))], at: None }],
+            }),
+            ..Default::default()
+        };
+        let fields = |doc: &AutoCommit| ["boxes", "shot-id", "fields"].iter().fold(ROOT, |at, key| doc.get(&at, *key).unwrap().unwrap().1);
+        let as_text = |doc: &mut AutoCommit, words: &str| {
+            let fields = fields(doc);
+            let text = match doc.get(&fields, "aspect_ratio").unwrap() {
+                Some((AmValue::Object(ObjType::Text), text)) => text,
+                _ => doc.put_object(&fields, "aspect_ratio", ObjType::Text).unwrap(),
+            };
+            let held = doc.text(&text).unwrap();
+            edits(&held, words).iter().for_each(|splice| splice_in(doc, &text, splice).unwrap());
+            doc.commit();
+        };
+        let reads = |doc: &Document| written_of(&doc.projection).boxes[0].get("aspect_ratio").cloned().unwrap();
+        let mut first = Document::new(dir.path());
+        first.initialize(value(&said("16:9"), &[], &Value::Null, Some(("proj-1".into(), "Test".into())))).unwrap();
+        as_text(&mut first.doc, "16:9");
+        let mut first = Document::from_automerge(first.doc, dir.path()).unwrap();
+        assert_eq!(reads(&first), "16:9");
+        for other_is_earlier in [false, true] {
+            let mut one = Document::from_automerge(first.doc.fork(), dir.path()).unwrap();
+            let mut other = Document::from_automerge(first.doc.fork(), dir.path()).unwrap();
+            one.update_stored(&said("16:9"), &said("4:3"), &[]).unwrap();
+            if other_is_earlier {
+                as_text(&mut other.doc, "1:1");
+            } else {
+                other.update_stored(&said("16:9"), &said("1:1"), &[]).unwrap();
+            }
+            let (of_one, of_other) = (one.doc.save(), other.doc.save());
+            one.merge_incremental(&[of_other]).unwrap();
+            other.merge_incremental(&[of_one]).unwrap();
+            assert_eq!(reads(&one), reads(&other));
+            assert!([json!("4:3"), json!("1:1")].contains(&reads(&one)), "{}", reads(&one));
+            as_text(&mut other.doc, "9:16");
+            one.merge_incremental(&[other.doc.save()]).unwrap();
+            assert_eq!(reads(&one), "9:16");
+        }
     }
 }

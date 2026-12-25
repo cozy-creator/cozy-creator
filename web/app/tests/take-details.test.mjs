@@ -71,6 +71,7 @@ const {
   reduceTakeDetailsUiState,
   resolveTakeDetailsUiState,
 } = await import("../src/canvas/TakeDetails.tsx")
+const { takeNow } = await import("../src/canvas/TakeProgress.tsx")
 
 const TOOLS = new Map([
   [
@@ -102,6 +103,21 @@ const TOOLS = new Map([
     },
   ],
 ])
+
+describe("a take on its way says what it's doing (cr-586)", () => {
+  const now = (stage, completed, total, unit) =>
+    takeNow({ status: "running", machine: "local", progress: { stage, completed, total, unit, bytes_done: 0, bytes_total: 0 } })
+
+  it("names a stage that counts something else than steps, with its own share", () => {
+    assert.deepEqual(now("seedvr2 vae encode", 248, 992, "slices"), { phase: "Reading the original", share: 0.25 })
+    assert.deepEqual(now("seedvr2 denoise", 0, 0), { phase: "Restoring the details", share: undefined })
+    assert.deepEqual(now("matching colors", 31, 124, "frames"), { phase: "Matching the colors", share: 0.25 })
+  })
+
+  it("shows a loop's steps as rendering", () => {
+    assert.deepEqual(now("denoising", 2, 8), { phase: "Rendering", share: 0.25 })
+  })
+})
 
 describe("takeDetailsData enhanced prompt provenance (cl-1629)", () => {
   it("selects the matching model_key when multiple models exist in fields.enhanced", () => {

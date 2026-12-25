@@ -36,6 +36,7 @@ use crate::author::child::{
 use crate::exec::GraphFingerprint;
 use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
 use crate::author::host_tensor::HostTensor;
+use crate::author::kv_cache::KvCache;
 use crate::author::llm::{
     CachedPrefixEntry, Chat, DetokenizeOpts, FastGraphInput, GenerateOptions, Generating,
     LlmPrefixQuery, LlmRuntimeStats, LlmStatEvent, Lm, ModelState, Session, TextDelta, Tokens,
@@ -67,6 +68,9 @@ use crate::author::tile::{
 };
 use crate::exec::TapSink;
 use crate::exec::graph::{DType, Layout, OpGraph, OpKind, TensorDesc, ValId};
+use crate::exec::kv_cache::{
+    KvCacheConfig, KvCacheStats, KvExecContext, KvLayerInfo, KvTier, TieredKvStore,
+};
 use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, SliceUndoRegion, StateSlotId,
 };
@@ -217,6 +221,11 @@ impl<'r> Tensor<'r> {
             }),
             _brand: PhantomData,
         }
+    }
+
+    #[inline]
+    pub(crate) fn request_id(&self) -> u64 {
+        self.request_id
     }
 
     #[inline]
@@ -1178,7 +1187,7 @@ impl_bindings_tuple!(
 pub enum YieldCheck {
     /// Continue executing subsequent denoising steps.
     Continue,
-    /// All gang ranks agreed in lockstep to stop after this step. Rank 0 should persist its
+    /// All gang ranks agreed in lockstep to stop after this step. Rank 0 should hand over its
     /// compact step checkpoint via [`Request::finish_paused`]; followers call
     /// `finish_paused(&[], next_step, total_steps)`.
     YieldNow,
@@ -1596,6 +1605,85 @@ pub trait RequestHost {
     fn state_drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
         Arc::new(Mutex::new(Vec::new()))
     }
+    fn kv_drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+    fn create_kv_cache(&mut self, _cfg: KvCacheConfig) -> AuthorResult<u64> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::create_kv_cache".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_write_layer(
+        &mut self,
+        _cache_id: u64,
+        _layer: usize,
+        _k_handle: u64,
+        _v_handle: u64,
+    ) -> AuthorResult<KvTier> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_write_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_append_layer(
+        &mut self,
+        _cache_id: u64,
+        _layer: usize,
+        _k_handle: u64,
+        _v_handle: u64,
+        _seq_axis: usize,
+    ) -> AuthorResult<KvTier> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_append_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_prefetch_layer(&mut self, _cache_id: u64, _layer: usize) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_prefetch_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_read_layer(
+        &mut self,
+        _cache_id: u64,
+        _layer: usize,
+    ) -> AuthorResult<(HandleRecord, HandleRecord)> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_read_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_clear_layer(&mut self, _cache_id: u64, _layer: usize) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_clear_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_clear(&mut self, _cache_id: u64) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_clear".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_layer_info(
+        &self,
+        _cache_id: u64,
+        _layer: usize,
+    ) -> AuthorResult<Option<KvLayerInfo>> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_layer_info".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_stats(&self, _cache_id: u64) -> AuthorResult<KvCacheStats> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_stats".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn destroy_kv_cache(&mut self, _cache_id: u64) {}
 
     #[doc(hidden)]
     fn reusable_weight_context(&mut self) -> (u64, u64, [u8; 32]) {
@@ -1709,6 +1797,14 @@ pub trait RequestHost {
 
     fn on_progress(&mut self, _step: usize, _total: usize, _message: &str) {}
 
+    /// A step of a loop that can pause after it: the only steps a machine's scheduler counts, so the loop says it, not its author.
+    fn on_step(&mut self, step: usize, total: usize, message: &str) {
+        self.on_progress(step, total, message);
+    }
+
+    /// See [`Request::count`].
+    fn on_count(&mut self, _done: usize, _total: usize, _unit: &str) {}
+
     fn maybe_yield_step(&mut self, _step_idx: usize, _total_steps: usize) -> AuthorResult<bool> {
         Ok(false)
     }
@@ -1719,12 +1815,6 @@ pub trait RequestHost {
 
     /// Optional host checkpoint bytes loaded from `Invoke.resume_checkpoint` (`cr-497`).
     fn resume_checkpoint(&self) -> Option<Arc<[u8]>> {
-        None
-    }
-
-    /// Target file path inside the active invocation's spool dir where rank 0 atomically writes
-    /// its step-boundary checkpoint on [`Request::finish_paused`] (`cr-497`).
-    fn pause_checkpoint_path(&self) -> Option<PathBuf> {
         None
     }
 
@@ -1755,6 +1845,10 @@ pub trait RequestHost {
 
     fn dense_attention(&self) -> DenseAttention {
         DenseAttention::default()
+    }
+
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        crate::adapter::InferenceProfile::Quality
     }
 
     fn set_output_meta(&mut self, _key: &str, _value: serde_json::Value) {}
@@ -2635,6 +2729,32 @@ impl<'r> Request<'r> {
         self.host.borrow().dense_attention()
     }
 
+    /// Active [`crate::adapter::InferenceProfile`] (`Exact`, `Quality`, `Fast`, `Aggressive`)
+    /// configured on this request.
+    #[inline]
+    pub fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.host.borrow().inference_profile()
+    }
+
+    /// Wait for previously enqueued device compute work (such as async CUDA Graph replays) to
+    /// complete before measuring elapsed stage time, emitting step progress, or checking
+    /// step-boundary pause/yield gates (`cr-497`, `cr-612`). No-op on CPU hosts.
+    pub fn sync_compute(&mut self) -> AuthorResult<()> {
+        self.check_cancelled()?;
+        self.host.borrow_mut().sync_compute()
+    }
+
+    /// Query the encoded device byte footprint of weight `key` in `slot` (or the request's
+    /// default weight slot when `slot` is `None`), returning `None` if absent.
+    pub fn weight_bytes(&self, slot: Option<&str>, key: &str) -> Option<u64> {
+        let h = self.host.borrow();
+        let resolved_slot = slot.unwrap_or_else(|| h.default_weight_slot());
+        h.weight_resolver()
+            .resolve(resolved_slot, key)
+            .ok()
+            .map(|meta| meta.bytes)
+    }
+
     /// Attach structured JSON output metadata to the active request receipt.
     pub fn set_output_meta(&mut self, key: impl AsRef<str>, value: serde_json::Value) {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);
@@ -2813,6 +2933,23 @@ impl<'r> Request<'r> {
         self.host.borrow_mut().on_progress(step, total, message);
     }
 
+    /// How far a stage is in something other than steps (`unit`: `slices`). It shows as that stage's share; the run's time left is
+    /// never worked out from it.
+    pub fn count(&mut self, done: usize, total: usize, unit: &str) {
+        self.host.borrow_mut().on_count(done, total, unit);
+    }
+
+    /// Reports a step of a sampling loop. `can_pause`: the loop checks [`Self::check_yield_at_step`] after it. A machine's scheduler asks a run to pause
+    /// only at such steps, so a loop that checks without saying so here is never asked.
+    pub fn sampled(&mut self, step: usize, total: usize, message: &str, can_pause: bool) {
+        let mut host = self.host.borrow_mut();
+        if can_pause {
+            host.on_step(step, total, message);
+        } else {
+            host.on_progress(step, total, message);
+        }
+    }
+
     /// Cooperative cancellation + optional Tier-2 [`StepYieldGate`] boundary check between steps.
     pub fn maybe_yield(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool> {
         self.check_cancelled()?;
@@ -2877,71 +3014,16 @@ impl<'r> Request<'r> {
         }
     }
 
-    /// Atomically persist rank 0's compact step-boundary checkpoint (`!checkpoint.is_empty()`)
-    /// into the invocation spool directory and exit cleanly with `Err(AuthorError::Paused { .. })`
-    /// (`cr-497`). Followers pass `&[]`, writing nothing and returning `checkpoint_path: None`.
+    /// Hands rank 0's step-boundary checkpoint to the host and exits cleanly with `Err(AuthorError::Paused { .. })` (`cr-497`).
+    /// It never becomes a file. Followers pass `&[]`.
     pub fn finish_paused(
         &mut self,
         checkpoint: &[u8],
         next_step: usize,
         total_steps: usize,
     ) -> AuthorResult<()> {
-        if checkpoint.is_empty() {
-            return Err(AuthorError::Paused {
-                checkpoint_path: None,
-                next_step,
-                total_steps,
-            });
-        }
-        let path = self
-            .host
-            .borrow()
-            .pause_checkpoint_path()
-            .or_else(|| self.host.borrow().work_dir().map(|d| d.join("step_checkpoint.bin")))
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::finish_paused".into(),
-                detail: "host has no pause_checkpoint_path or work_dir configured".into(),
-            })?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| AuthorError::InvalidOp {
-                op: "Request::finish_paused".into(),
-                detail: format!("create checkpoint dir {}: {e}", parent.display()),
-            })?;
-        }
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("step_checkpoint.bin");
-        let tmp_path = path.with_file_name(format!(
-            ".{file_name}.tmp.{}.{}",
-            std::process::id(),
-            self.request_nonce
-        ));
-        std::fs::write(&tmp_path, checkpoint).map_err(|e| AuthorError::InvalidOp {
-            op: "Request::finish_paused".into(),
-            detail: format!("write temp checkpoint {}: {e}", tmp_path.display()),
-        })?;
-        if let Err(e) = std::fs::rename(&tmp_path, &path) {
-            let _ = std::fs::remove_file(&path);
-            if let Err(e2) = std::fs::rename(&tmp_path, &path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(AuthorError::InvalidOp {
-                    op: "Request::finish_paused".into(),
-                    detail: format!(
-                        "rename checkpoint {} -> {}: {e} (retry: {e2})",
-                        tmp_path.display(),
-                        path.display()
-                    ),
-                });
-            }
-        }
-        Err(AuthorError::Paused {
-            checkpoint_path: Some(path),
-            next_step,
-            total_steps,
-        })
+        let state = (!checkpoint.is_empty()).then(|| checkpoint.into());
+        Err(AuthorError::Paused { state, next_step, total_steps })
     }
 
     /// Opt-in named activation probe for `cozy-eval` parity (`review-5400-delta` §4 #10).
@@ -3128,6 +3210,35 @@ impl<'r> Request<'r> {
             Ok(out)
         })();
         Pending::ready(res)
+    }
+
+    /// Create a request-scoped 3-tier KV cache (`VRAM` → pinned `HostRamTier` → ephemeral
+    /// `DiskTier`) backed by Strassen's `DeviceTensorStore` and `varena::PinnedHostBudget`
+    /// (`cr-577`).
+    ///
+    /// All VRAM, pinned host RAM, and ephemeral disk scratch files are reclaimed automatically
+    /// when the returned [`KvCache<'r>`] is dropped (including on error or panic unwind).
+    pub fn create_kv_cache(&mut self, mut cfg: KvCacheConfig) -> AuthorResult<KvCache<'r>> {
+        self.check_cancelled()?;
+        cfg.staging_slots = cfg.staging_slots.max(2);
+        let (cache_id, kv_drop_queue) = {
+            let mut h = self.host.borrow_mut();
+            h.reclaim_dropped_handles();
+            if cfg.disk_dir.is_none() {
+                cfg.disk_dir = h.work_dir();
+            }
+            let cid = h.create_kv_cache(cfg.clone())?;
+            (cid, h.kv_drop_queue())
+        };
+        Ok(KvCache::new(
+            Rc::clone(&self.host),
+            self.request_id,
+            self.request_nonce,
+            cache_id,
+            cfg,
+            Arc::clone(&self.drop_queue),
+            kv_drop_queue,
+        ))
     }
 
     /// Read typed slot configuration validated at Load (`API-REVISION.md` A8).
@@ -5250,11 +5361,7 @@ impl<'r> Request<'r> {
                     let global_step = base.global_step_index(step_pos);
                     let global_total = base.global_total_steps();
                     if let Some(stage) = base.progress_stage() {
-                        self.host.borrow_mut().on_progress(
-                            global_step.saturating_add(1),
-                            global_total,
-                            stage,
-                        );
+                        self.sampled(global_step.saturating_add(1), global_total, stage, resumable);
                     }
                     if resumable
                         && self.check_yield_at_step(global_step, global_total)?
@@ -5975,7 +6082,6 @@ pub struct SessionRequestHost<'a> {
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     yield_gate: Option<Arc<StepYieldGate>>,
     resume_checkpoint: Option<Arc<[u8]>>,
-    pause_checkpoint_path: Option<PathBuf>,
     text_roles: BTreeMap<String, TextRoleSlot<'a>>,
     slot_configs: BTreeMap<String, serde_json::Value>,
     tokenizers: BTreeMap<String, Tokenizer>,
@@ -5984,8 +6090,10 @@ pub struct SessionRequestHost<'a> {
     next_id: u64,
     handles: HashMap<u64, DeviceTensorId>,
     states: HashMap<u64, StateBinding>,
+    kv_caches: HashMap<u64, TieredKvStore>,
     drop_queue: Arc<Mutex<Vec<u64>>>,
     state_drop_queue: Arc<Mutex<Vec<u64>>>,
+    kv_drop_queue: Arc<Mutex<Vec<u64>>>,
     reusable_commit_queue: Arc<Mutex<Vec<(ReusableResultKey, Vec<u64>)>>>,
     run_io_history: Vec<(u64, u64)>,
     last_graph_output_backings: Vec<(u64, DeviceTensorId)>,
@@ -6022,6 +6130,8 @@ pub struct SessionRequestHost<'a> {
     cancel_reusable_snapshot_after_readback: Option<usize>,
     stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
+    step_cb: Option<ProgressFn<'a>>,
+    count_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
@@ -6055,7 +6165,6 @@ impl<'a> SessionRequestHost<'a> {
             wait_permit: None,
             yield_gate: None,
             resume_checkpoint: None,
-            pause_checkpoint_path: None,
             text_roles: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
@@ -6064,8 +6173,10 @@ impl<'a> SessionRequestHost<'a> {
             next_id: 1,
             handles: HashMap::new(),
             states: HashMap::new(),
+            kv_caches: HashMap::new(),
             drop_queue: Arc::new(Mutex::new(Vec::new())),
             state_drop_queue: Arc::new(Mutex::new(Vec::new())),
+            kv_drop_queue: Arc::new(Mutex::new(Vec::new())),
             reusable_commit_queue: Arc::new(Mutex::new(Vec::new())),
             run_io_history: Vec::new(),
             last_graph_output_backings: Vec::new(),
@@ -6102,6 +6213,8 @@ impl<'a> SessionRequestHost<'a> {
             cancel_reusable_snapshot_after_readback: None,
             stage_cb: None,
             progress_cb: None,
+            step_cb: None,
+            count_cb: None,
             preview_sink: None,
             text_delta_cb: None,
             logit_filter: None,
@@ -6436,6 +6549,23 @@ impl<'a> SessionRequestHost<'a> {
         self
     }
 
+    /// Hears a pausable loop's steps in place of the progress callback.
+    pub fn with_step_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(usize, usize, &str) + 'a,
+    {
+        self.step_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_count_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(usize, usize, &str) + 'a,
+    {
+        self.count_cb = Some(Box::new(f));
+        self
+    }
+
     pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
         self.yield_gate = Some(gate);
         self
@@ -6443,11 +6573,6 @@ impl<'a> SessionRequestHost<'a> {
 
     pub fn with_resume_checkpoint(mut self, bytes: impl Into<Arc<[u8]>>) -> Self {
         self.resume_checkpoint = Some(bytes.into());
-        self
-    }
-
-    pub fn with_pause_checkpoint_path(mut self, path: PathBuf) -> Self {
-        self.pause_checkpoint_path = Some(path);
         self
     }
 
@@ -6805,6 +6930,11 @@ impl Drop for SessionRequestHost<'_> {
             self.session.backend_mut().set_tap_sink(None);
         }
         <Self as RequestHost>::reclaim_dropped_handles(self);
+        let kv_caches: Vec<TieredKvStore> = self.kv_caches.drain().map(|(_, c)| c).collect();
+        for mut cache in kv_caches {
+            let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
+            cache.release_all(store);
+        }
         let state_slots: Vec<StateSlotId> = self
             .states
             .drain()
@@ -6918,6 +7048,185 @@ impl RequestHost for SessionRequestHost<'_> {
         Arc::clone(&self.state_drop_queue)
     }
 
+    fn kv_drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
+        Arc::clone(&self.kv_drop_queue)
+    }
+
+    fn create_kv_cache(&mut self, cfg: KvCacheConfig) -> AuthorResult<u64> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let store = TieredKvStore::new(cfg).map_err(AuthorError::Exec)?;
+        let cache_id = store.cache_id();
+        self.kv_caches.insert(cache_id, store);
+        Ok(cache_id)
+    }
+
+    fn kv_cache_write_layer(
+        &mut self,
+        cache_id: u64,
+        layer: usize,
+        k_handle: u64,
+        v_handle: u64,
+    ) -> AuthorResult<KvTier> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let k_dev = self
+            .lookup_device("kv_cache_write_layer(k)", k_handle)?
+            .clone();
+        let v_dev = self
+            .lookup_device("kv_cache_write_layer(v)", v_handle)?
+            .clone();
+        let headroom = self.speculative_vram_headroom_bytes();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_write_layer".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
+        let mut ctx = KvExecContext::from_engine(store, engine, headroom);
+        cache
+            .write_layer(&mut ctx, layer, &k_dev, &v_dev)
+            .map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_append_layer(
+        &mut self,
+        cache_id: u64,
+        layer: usize,
+        k_handle: u64,
+        v_handle: u64,
+        seq_axis: usize,
+    ) -> AuthorResult<KvTier> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let k_dev = self
+            .lookup_device("kv_cache_append_layer(k)", k_handle)?
+            .clone();
+        let v_dev = self
+            .lookup_device("kv_cache_append_layer(v)", v_handle)?
+            .clone();
+        let headroom = self.speculative_vram_headroom_bytes();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_append_layer".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
+        let mut ctx = KvExecContext::from_engine(store, engine, headroom);
+        cache
+            .append_layer(&mut ctx, layer, &k_dev, &v_dev, seq_axis)
+            .map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_prefetch_layer(&mut self, cache_id: u64, layer: usize) -> AuthorResult<()> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let headroom = self.speculative_vram_headroom_bytes();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_prefetch_layer".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
+        let mut ctx = KvExecContext::from_engine(store, engine, headroom);
+        cache
+            .prefetch_layer(&mut ctx, layer)
+            .map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_read_layer(
+        &mut self,
+        cache_id: u64,
+        layer: usize,
+    ) -> AuthorResult<(HandleRecord, HandleRecord)> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let headroom = self.speculative_vram_headroom_bytes();
+        let (k_dev, v_dev) = {
+            let cache = self
+                .kv_caches
+                .get_mut(&cache_id)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "kv_cache_read_layer".into(),
+                    detail: format!("unknown kv cache {cache_id}"),
+                })?;
+            let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
+            let mut ctx = KvExecContext::from_engine(store, engine, headroom);
+            cache
+                .read_layer(&mut ctx, layer)
+                .map_err(AuthorError::Exec)?
+        };
+        let k_rec = self.register_device_handle(k_dev);
+        let v_rec = self.register_device_handle(v_dev);
+        Ok((k_rec, v_rec))
+    }
+
+    fn kv_cache_clear_layer(&mut self, cache_id: u64, layer: usize) -> AuthorResult<()> {
+        self.reclaim_dropped_handles();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_clear_layer".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
+        cache.clear_layer(store, layer).map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_clear(&mut self, cache_id: u64) -> AuthorResult<()> {
+        self.reclaim_dropped_handles();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_clear".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
+        cache.clear(store);
+        Ok(())
+    }
+
+    fn kv_cache_layer_info(
+        &self,
+        cache_id: u64,
+        layer: usize,
+    ) -> AuthorResult<Option<KvLayerInfo>> {
+        let cache = self
+            .kv_caches
+            .get(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_layer_info".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        cache.layer_info(layer).map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_stats(&self, cache_id: u64) -> AuthorResult<KvCacheStats> {
+        let cache = self
+            .kv_caches
+            .get(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_stats".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        Ok(cache.stats())
+    }
+
+    fn destroy_kv_cache(&mut self, cache_id: u64) {
+        if let Some(mut cache) = self.kv_caches.remove(&cache_id) {
+            let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
+            cache.release_all(store);
+        }
+    }
+
     fn reclaim_dropped_handles(&mut self) {
         // A pending cache export can still own the last reference to a result.
         // Keep both queues intact during host-only activity on a parked parent.
@@ -6929,6 +7238,14 @@ impl RequestHost for SessionRequestHost<'_> {
         self.flush_reusable_commits();
         // Retire finished/dropped state writer slots first so their backing refcounts drop before
         // handle reclamation checks final release.
+        let dropped_caches: Vec<u64> = self
+            .kv_drop_queue
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for cid in dropped_caches {
+            self.destroy_kv_cache(cid);
+        }
         let retired_states: Vec<u64> = self
             .state_drop_queue
             .lock()
@@ -8023,6 +8340,18 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
+    fn on_step(&mut self, step: usize, total: usize, message: &str) {
+        if let Some(cb) = self.step_cb.as_mut().or(self.progress_cb.as_mut()) {
+            cb(step, total, message);
+        }
+    }
+
+    fn on_count(&mut self, done: usize, total: usize, unit: &str) {
+        if let Some(cb) = self.count_cb.as_mut() {
+            cb(done, total, unit);
+        }
+    }
+
     fn maybe_yield_step(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool> {
         if self.is_cancelled() {
             return Err(AuthorError::Cancelled);
@@ -8042,7 +8371,7 @@ impl RequestHost for SessionRequestHost<'_> {
                 // Reclaim BOTH ephemeral arenas AND pinned weights + VMM/mempool VRAM back to
                 // CUDA/NVML so cross-process interactive borrowers see real freed VRAM on 24 GiB
                 // GPUs while live `Request` `DeviceBuf` tensors (`tensor_store`) stay intact and
-                // pinned weights re-upload cleanly from warm host RAM on resume (`M07`).
+                // pinned weights re-upload cleanly from warm host RAM on resume.
                 let engine = Arc::clone(sess.backend().engine());
                 let used_before = engine.mem_info().map_or(0, |(u, _)| u);
                 let pinned_before = sess.backend().resident_pinned_bytes();
@@ -8079,10 +8408,6 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn resume_checkpoint(&self) -> Option<Arc<[u8]>> {
         self.resume_checkpoint.as_ref().map(Arc::clone)
-    }
-
-    fn pause_checkpoint_path(&self) -> Option<PathBuf> {
-        self.pause_checkpoint_path.clone()
     }
 
     fn preview_available(&self) -> bool {
@@ -8123,6 +8448,10 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn dense_attention(&self) -> DenseAttention {
         self.dense_attention.clone()
+    }
+
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.inference_profile
     }
 
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value) {
@@ -8219,7 +8548,17 @@ impl RequestHost for SessionRequestHost<'_> {
             }
         };
         let eng = self.session.backend().engine();
-        let vram_budget_bytes = eng.vram_budget_bytes();
+        let cap_from_eng = Some(eng.vram_budget_bytes()).filter(|&b| b > 0);
+        let cap_from_hw = self
+            .session
+            .request_spec()
+            .hw_budget
+            .vram_cap_bytes
+            .filter(|&b| b > 0);
+        let vram_budget_bytes = match (cap_from_eng, cap_from_hw) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b).unwrap_or(0),
+        };
         let free_vram_bytes = eng.mem_info().map_or(0, |(used, total)| {
             let ceiling = if vram_budget_bytes > 0 {
                 total.min(vram_budget_bytes)
@@ -8556,7 +8895,6 @@ mod distributed_tests {
         fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]) {
             self.inner.abort_state(state_id, tentative_handles);
         }
-        fn pause_checkpoint_path(&self) -> Option<PathBuf> { self.inner.pause_checkpoint_path() }
         fn work_dir(&self) -> Option<PathBuf> { self.inner.work_dir() }
         fn ulysses_rank(&self) -> UlyssesRankConfig { self.rank_cfg }
         fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
@@ -8593,7 +8931,6 @@ mod distributed_tests {
 
     fn run_gang<R: Send>(
         world_size: usize,
-        rank0_ckpt: Option<PathBuf>,
         f: impl Fn(usize, &mut Request<'_>) -> R + Sync,
     ) -> (Vec<R>, Arc<MockGangBus>) {
         let bus = MockGangBus::new(world_size);
@@ -8601,15 +8938,11 @@ mod distributed_tests {
             let handles: Vec<_> = (0..world_size)
                 .map(|rank| {
                     let bus = Arc::clone(&bus);
-                    let ckpt = (rank == 0).then(|| rank0_ckpt.clone()).flatten();
                     let f = &f;
                     s.spawn(move || {
                         let resolver = MemoryWeightResolver::new();
                         let (mut session, _) = make_session(100 + rank as u64);
-                        let mut inner = SessionRequestHost::new(&mut session).with_resolver(&resolver);
-                        if let Some(p) = ckpt {
-                            inner = inner.with_pause_checkpoint_path(p);
-                        }
+                        let inner = SessionRequestHost::new(&mut session).with_resolver(&resolver);
                         let mut host = MockGangHost::new(inner, rank, world_size, bus);
                         with_request(&mut host, |req| f(rank, req))
                     })
@@ -8694,7 +9027,7 @@ mod distributed_tests {
         let pos_blob: Vec<u8> = [1.25_f64, -3.5_f64, 42.0_f64].iter().flat_map(|v| v.to_le_bytes()).collect();
         let dev_src = HostTensor::from_f32(&[1.0, -0.5, 2.25, 3.5], [1, 4]).unwrap();
 
-        let (res, _) = run_gang(3, None, |rank, req| -> AuthorResult<()> {
+        let (res, _) = run_gang(3, |rank, req| -> AuthorResult<()> {
             assert!(req.distributed().is_distributed());
             assert_eq!((req.distributed().is_leader(), req.distributed().is_follower()), (rank == 0, rank > 0));
             assert!(req.distributed().all_true(true)?);
@@ -8754,7 +9087,7 @@ mod distributed_tests {
         // 1. Proceed
         let prep_calls = AtomicUsize::new(0);
         let run_calls = AtomicUsize::new(0);
-        let (out, _) = run_gang(2, None, |_, req| {
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |_| {
                     prep_calls.fetch_add(1, Ordering::SeqCst);
@@ -8778,7 +9111,7 @@ mod distributed_tests {
 
         // 2. ShortCircuit
         let sc_runs = AtomicUsize::new(0);
-        let (out, _) = run_gang(2, None, |_, req| {
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |_| Ok(LeaderPrep::<String, (), _>::ShortCircuit("passthrough".to_owned())),
                 async |_, _, _| { sc_runs.fetch_add(1, Ordering::SeqCst); Ok(String::new()) },
@@ -8789,7 +9122,7 @@ mod distributed_tests {
         assert_eq!(out[1].as_ref().unwrap(), &DistributedRun::FollowerDone);
 
         // 3. LeaderFailed (unblocks followers cleanly with Cancelled, preserves rank-0 error type)
-        let (out, _) = run_gang(2, None, |_, req| {
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |_| -> AuthorResult<LeaderPrep<String, (), ()>> {
                     Err(AuthorError::MissingWeight { slot: "upscaler".into(), key: "conv_in.weight".into() })
@@ -8801,9 +9134,13 @@ mod distributed_tests {
         assert!(matches!(out[1], Err(AuthorError::Cancelled)));
 
         // 4. Paused inside shared run
-        let tmp = tempfile::tempdir().unwrap();
-        let ckpt_path = tmp.path().join("step_checkpoint.bin");
-        let (out, _) = run_gang(2, Some(ckpt_path.clone()), |_, req| {
+        fn paused<T: std::fmt::Debug>(out: &AuthorResult<T>) -> (Option<Vec<u8>>, usize, usize) {
+            match out {
+                Err(AuthorError::Paused { state, next_step, total_steps }) => (state.as_ref().map(|s| s.bytes().to_vec()), *next_step, *total_steps),
+                other => panic!("not paused: {other:?}"),
+            }
+        }
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |_| Ok(LeaderPrep::Proceed { plan: DistributedPlan::new(8usize), leader_local: () }),
                 async |req, p, _| {
@@ -8812,13 +9149,10 @@ mod distributed_tests {
                 },
             ))
         });
-        assert!(matches!(out[0], Err(AuthorError::Paused { checkpoint_path: Some(_), next_step: 3, total_steps: 8 })));
-        assert!(matches!(out[1], Err(AuthorError::Paused { checkpoint_path: None, next_step: 3, total_steps: 8 })));
-        assert_eq!(std::fs::read(&ckpt_path).unwrap(), b"ckpt");
+        assert_eq!((paused(&out[0]), paused(&out[1])), ((Some(b"ckpt".to_vec()), 3, 8), (None, 3, 8)));
 
         // 5a. Paused inside rank-0 prepare broadcasts LeaderPaused so followers exit cleanly
-        let prep_ckpt_path = tmp.path().join("prep_step_checkpoint.bin");
-        let (out, _) = run_gang(2, Some(prep_ckpt_path.clone()), |_, req| {
+        let (out, _) = run_gang(2, |_, req| {
             block_on(req.distributed().leader_prepare_then_run(
                 async |req| -> AuthorResult<LeaderPrep<u32, (), ()>> {
                     req.finish_paused(b"prep-ckpt", 1, 4)?;
@@ -8827,9 +9161,7 @@ mod distributed_tests {
                 async |_, _, _| unreachable!("must not run"),
             ))
         });
-        assert!(matches!(out[0], Err(AuthorError::Paused { checkpoint_path: Some(_), next_step: 1, total_steps: 4 })));
-        assert!(matches!(out[1], Err(AuthorError::Paused { checkpoint_path: None, next_step: 1, total_steps: 4 })));
-        assert_eq!(std::fs::read(&prep_ckpt_path).unwrap(), b"prep-ckpt");
+        assert_eq!((paused(&out[0]), paused(&out[1])), ((Some(b"prep-ckpt".to_vec()), 1, 4), (None, 1, 4)));
 
         // 5b. All cancellation variants inside rank-0 prepare emit ZERO trailing NCCL calls
         for kind in 0..3u8 {

@@ -380,8 +380,13 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
 #[derive(Debug)]
 pub(crate) struct Refusal(pub Error);
 
+/// The code of a refusal, beside its answer.
+#[derive(Clone)]
+pub(crate) struct Refused(pub(crate) String);
+
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
+        let code = Refused(self.0.code.clone());
         let status = StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
         let wait = self.0.retry_after_s;
         let mut response = (status, Json(Envelope { error: self.0 })).into_response();
@@ -394,6 +399,7 @@ impl IntoResponse for Refusal {
         if let Some(wait) = wait {
             response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
         }
+        response.extensions_mut().insert(code);
         response
     }
 }
@@ -726,6 +732,13 @@ pub(crate) async fn find_scoped(api: &Arc<Api>, project: Option<&str>, key: &str
     Ok(row)
 }
 
+/// Run `id` of `project` as it stands, for who waits for its end and may have missed it. An error if the project was locked, its
+/// folder isn't where it was, or the run was deleted.
+pub(crate) async fn as_it_stands(api: &Arc<Api>, project: Option<&str>, id: &RunId) -> Result<Run, Error> {
+    let row = find_scoped(api, project, id.as_str()).await.map_err(|refusal| refusal.0)?;
+    api.calcifer.record(&row).map_err(|e| Refusal::from(e).0)
+}
+
 #[derive(Default, Deserialize)]
 pub(crate) struct Listing {
     status: Option<Status>,
@@ -754,7 +767,7 @@ pub(crate) async fn project_list(State(api): State<Arc<Api>>, Path(project): Pat
 async fn list_scoped(api: &Arc<Api>, project: &str, listing: Listing) -> Result<Json<RunList>, Refusal> {
     let journal = crate::store::RunStore::Project(api.projects.store(api, project).await.map_err(|error| {
         if !matches!(error.code.as_str(), "project_locked" | "project_busy" | "project_unknown") {
-            warn!(project = %project, code = %error.code, "cannot open project for run listing: {}", error.message);
+            warn!(code = %error.code, "cannot open a project for run listing");
         }
         Refusal(error)
     })?);
@@ -812,6 +825,9 @@ pub(crate) async fn show(
         (record.waiting, record.progress, record.queue_position, record.gpu, record.gpu_width);
     (run.name, run.project, run.project_id, run.stalled) = (record.name, record.project, record.project_id, record.stalled);
     run.request = crate::runs::asked(&row);
+    if let Some(asked) = run.request.as_mut().filter(|_| row.kind == api::calcifer::Kind::Call) {
+        asked.prompt = api.calcifer.prompt(&row)?.asked;
+    }
     run.report = crate::runs::report::of(&run);
     Ok(Json(run))
 }

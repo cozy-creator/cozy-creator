@@ -128,15 +128,51 @@ pub type CustomSlotMountFn = Arc<
 pub type SlotConfigExtractFn =
     Arc<dyn Fn(&tensorfs::store::Checkpoint, &str) -> Result<Value> + Send + Sync>;
 
+/// Build a [`SlotConfigExtractFn`] that enforces `cozytensors/2`, parses a typed config from
+/// the resolved component's canonical `config` map via `extract`, and serializes it for
+/// `req.config(slot)`.
+pub fn slot_config_extractor<C, E>(
+    extract: fn(&tensorfs::format::Component) -> std::result::Result<C, E>,
+) -> SlotConfigExtractFn
+where
+    C: serde::Serialize + 'static,
+    E: std::fmt::Display + 'static,
+{
+    Arc::new(move |ckpt, comp_name| {
+        if !ckpt.header().is_v2() {
+            return Err(ModelError::Weights(
+                tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+            ));
+        }
+        let comp = ckpt
+            .component(comp_name)
+            .map_err(|e| ModelError::Weights(format!("missing `{comp_name}` component: {e}")))?;
+        let cfg = extract(comp).map_err(|e| ModelError::Weights(e.to_string()))?;
+        serde_json::to_value(&cfg).map_err(|e| ModelError::Weights(e.to_string()))
+    })
+}
+
 /// Declarative slot mount kind executed by the host inside [`crate::HostAuthorSession`].
 #[derive(Clone)]
 pub enum SlotMountKind {
-    /// Mount a TensorFS `.cozytensors` checkpoint component into `CheckpointWeightStore`.
+    /// Mount a TensorFS `cozytensors/2` checkpoint component into `CheckpointWeightStore`.
     CheckpointComponent {
         /// Ordered candidate component names (e.g. `["transformer", "model"]`).
         preferred_components: Vec<String>,
-        /// Allow falling back to the `WeightSlots` component hint or first checkpoint component.
+        /// Optional canonical `cozytensors/2` component `arch` tag (e.g. `COZY_ARCH_RELAYVSR_WAN`).
+        /// When set, resolution searches the declared slot, fallback slots, and companion bound
+        /// checkpoints for a component matching `arch` and refuses mismatched checkpoints loudly.
+        expected_arch: Option<&'static str>,
+        /// Allow falling back to the `WeightSlots` component hint or first checkpoint component
+        /// when `expected_arch` is `None`.
         allow_fallback_component: bool,
+        /// Optional per-key dense-float (`F32`/`F16`/`BF16`) alignment rule run once at mount
+        /// time (preserving quantized/encoded weights untouched and skipping already-matching
+        /// dtypes). Must return `DType::Bf16`, `DType::Fp16`, or `DType::F32`.
+        align_dense_float_to: Option<fn(&str) -> strassen::prelude::DType>,
+        /// Optional tensor key filter applied when mounting into `CheckpointWeightStore`
+        /// (e.g. skipping training-only heads at eval time).
+        key_filter: Option<fn(&str) -> bool>,
         /// Optional pure config-JSON validator run at mount time.
         validate_config_json: Option<fn(&Value) -> Result<()>>,
         /// Optional pure config-JSON transform producing the JSON stored for `req.config(slot)`.
@@ -213,13 +249,7 @@ impl EntrypointMountPlan {
         C: serde::Serialize + 'static,
         E: std::fmt::Display + 'static,
     {
-        let extract_slot_config: SlotConfigExtractFn = Arc::new(move |ckpt, comp_name| {
-            let comp = ckpt.component(comp_name).map_err(|e| {
-                ModelError::Weights(format!("missing `{comp_name}` component: {e}"))
-            })?;
-            let cfg = extract_dit_config(comp).map_err(|e| ModelError::Weights(e.to_string()))?;
-            serde_json::to_value(&cfg).map_err(|e| ModelError::Weights(e.to_string()))
-        });
+        let extract_slot_config = slot_config_extractor(extract_dit_config);
         Self {
             default_slot: "model".into(),
             slots: vec![
@@ -230,7 +260,10 @@ impl EntrypointMountPlan {
                     required: true,
                     kind: SlotMountKind::CheckpointComponent {
                         preferred_components: vec!["transformer".into(), "model".into()],
+                        expected_arch: None,
                         allow_fallback_component: false,
+                        align_dense_float_to: None,
+                        key_filter: None,
                         validate_config_json: None,
                         extract_slot_config: Some(extract_slot_config),
                     },
@@ -283,26 +316,156 @@ impl EntrypointMountPlan {
         self
     }
 
-    /// Declarative single-slot `"model"` mount plan with fallback slots (`primary`, `transformer`)
-    /// and automatic warm-session primary SHA key for single-component vision/utility packages.
-    pub fn single_slot_custom(weights: &WeightSlots, mount: CustomSlotMountFn) -> Self {
-        let warm_key = weights
-            .primary_model_checkpoint()
-            .map(|ck| WarmSessionKeySpec::new().with_primary_sha(ck.id().sha256.clone()));
-        Self {
-            default_slot: "model".into(),
-            slots: vec![EntrypointSlotMount {
-                slot_name: "model".into(),
-                weight_slot: "model".into(),
-                fallback_weight_slots: vec!["primary".into(), "transformer".into()],
-                required: true,
-                kind: SlotMountKind::Custom { mount },
-            }],
-            declared_roles: vec!["model".into()],
-            warm_key,
-            ..Self::default()
+    /// Populate [`Self::warm_key`] automatically from every resolved
+    /// [`SlotMountKind::CheckpointComponent`] slot (`default_slot` -> `primary_sha`, `"vae"` ->
+    /// `vae_tag`, any other slot -> `extra_flags[slot_name]`).
+    pub fn with_warm_key_from_slots(mut self, weights: &WeightSlots) -> Self {
+        let mut spec = WarmSessionKeySpec::new();
+        let mut first_sha: Option<String> = None;
+        for slot in &self.slots {
+            if let Ok(Some((ck, comp_name))) = resolve_checkpoint_component_slot(weights, slot) {
+                let sha = ck.id().sha256.clone();
+                if first_sha.is_none() {
+                    first_sha = Some(sha.clone());
+                }
+                if slot.slot_name == self.default_slot {
+                    spec = spec.with_primary_sha(sha);
+                } else if slot.slot_name == "vae" {
+                    spec = spec.with_vae_tag(format!("{sha}:{comp_name}"));
+                } else {
+                    spec = spec.with_flag(&slot.slot_name, format!("{sha}:{comp_name}"));
+                }
+            }
+        }
+        if spec.primary_sha.is_none()
+            && let Some(sha) = first_sha
+        {
+            spec = spec.with_primary_sha(sha);
+        }
+        if spec.primary_sha.is_some() {
+            self.warm_key = Some(spec);
+        }
+        self
+    }
+}
+
+/// Resolve the `(checkpoint, component_name)` pair for a declarative
+/// [`SlotMountKind::CheckpointComponent`] slot against `weights`, strictly enforcing
+/// `cozytensors/2` (`V2_REQUIRED_ERROR`) and matching `expected_arch` across primary, fallback,
+/// and companion checkpoints when requested.
+pub(crate) fn resolve_checkpoint_component_slot(
+    weights: &WeightSlots,
+    slot: &EntrypointSlotMount,
+) -> Result<Option<(Arc<tensorfs::store::Checkpoint>, String)>> {
+    let SlotMountKind::CheckpointComponent {
+        preferred_components,
+        expected_arch,
+        allow_fallback_component,
+        ..
+    } = &slot.kind
+    else {
+        return Ok(None);
+    };
+
+    let mut candidates: Vec<(Arc<tensorfs::store::Checkpoint>, Option<String>)> = Vec::new();
+    let mut seen_shas = std::collections::BTreeSet::new();
+    let mut push_candidate =
+        |ck: &Arc<tensorfs::store::Checkpoint>, hint: Option<&str>| {
+            if seen_shas.insert(ck.id().sha256.clone()) {
+                candidates.push((Arc::clone(ck), hint.map(str::to_owned)));
+            }
+        };
+
+    if let Some((ck, hint)) = weights.checkpoint_and_component_by_leaf(&slot.weight_slot) {
+        push_candidate(ck, hint);
+    }
+    for fb in &slot.fallback_weight_slots {
+        if let Some((ck, hint)) = weights.checkpoint_and_component_by_leaf(fb) {
+            push_candidate(ck, hint);
         }
     }
+    if expected_arch.is_some() {
+        for ck in weights.all_checkpoints() {
+            push_candidate(&ck, None);
+        }
+    }
+
+    if candidates.is_empty() {
+        return if slot.required {
+            Err(ModelError::Weights(format!(
+                "missing required checkpoint slot `{}` (mapped to `{}`)",
+                slot.weight_slot, slot.slot_name
+            )))
+        } else {
+            Ok(None)
+        };
+    }
+
+    for (ck, _) in &candidates {
+        if !ck.header().is_v2() {
+            return Err(ModelError::Weights(
+                tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+            ));
+        }
+    }
+
+    if let Some(arch) = expected_arch {
+        for (ck, hint_comp) in &candidates {
+            let hdr = ck.header();
+            if let Some(name) = preferred_components
+                .iter()
+                .find(|c| hdr.component(c).is_some() && hdr.component_arch(c) == Some(*arch))
+            {
+                return Ok(Some((Arc::clone(ck), name.clone())));
+            }
+            if let Some(hc) = hint_comp.as_deref()
+                && hdr.component(hc).is_some()
+                && hdr.component_arch(hc) == Some(*arch)
+            {
+                return Ok(Some((Arc::clone(ck), hc.to_owned())));
+            }
+            if let Some(comp) = hdr
+                .components()
+                .iter()
+                .find(|c| hdr.component_arch(&c.name) == Some(*arch))
+            {
+                return Ok(Some((Arc::clone(ck), comp.name.clone())));
+            }
+        }
+        return if slot.required {
+            Err(ModelError::Weights(format!(
+                "slot `{}` requires a `{arch}` component in bound checkpoints",
+                slot.slot_name
+            )))
+        } else {
+            Ok(None)
+        };
+    }
+
+    let (ck, hint_comp) = &candidates[0];
+    let hdr = ck.header();
+    let comp_name = preferred_components
+        .iter()
+        .find(|c| hdr.component(c).is_some())
+        .cloned()
+        .or_else(|| {
+            hint_comp
+                .as_deref()
+                .filter(|c| hdr.component(c).is_some())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            (*allow_fallback_component)
+                .then(|| ck.components().first().map(|c| c.name.clone()))
+                .flatten()
+        })
+        .ok_or_else(|| {
+            ModelError::Weights(format!(
+                "slot `{}` checkpoint has none of expected components {:?}",
+                slot.slot_name, preferred_components
+            ))
+        })?;
+    Ok(Some((Arc::clone(ck), comp_name)))
 }
 
 /// Request-scoped custom adapter bundle resolved by [`EntrypointPackage::resolve_request_adapters`]
@@ -542,9 +705,6 @@ impl EntrypointPrepareHints {
         hints.set_feature("num_images", 1u32);
         hints.set_feature("turbo", summary.turbo);
         hints.set_feature("block_count", ctx.meta.block_count);
-        if let Some(pd) = summary.prompt_drafting {
-            hints.set_feature("prompt_drafting", pd);
-        }
         hints.set_feature("output_format", cozy_plugin_spec::ImageFormat::Webp.as_str());
         hints.set_feature("reference_count", summary.reference_count);
         if let Some(ref ar) = summary.aspect_ratio {
@@ -605,7 +765,6 @@ pub struct ImageDitPrepareSummary {
     pub reference_count: usize,
     pub aspect_ratio: Option<String>,
     pub guidance_scale: Option<f32>,
-    pub prompt_drafting: Option<bool>,
     pub upscale_denoise: Option<f64>,
     pub edit_preserve: bool,
     pub transparent: bool,

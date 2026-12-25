@@ -15,10 +15,8 @@ pub use entrypoints::package;
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::quantize_bf16;
-use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
-use strassen::manifest::WeightManifest;
-use tensorfs::format::Component;
+use tensorfs::format::{COZY_ARCH_QWEN_IMAGE_2_DIT, Component, Header, V2_REQUIRED_ERROR};
 
 pub const QWEN2_SIZE_MULTIPLE: u32 = 32;
 pub const QWEN2_IMG_TOKENS_PER_SLOT: usize = 4;
@@ -65,8 +63,13 @@ pub enum QwenImage2Variant {
     Custom,
 }
 
+fn default_qwen_image_2_variant() -> QwenImage2Variant {
+    QwenImage2Variant::Custom
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QwenImage2Config {
+    #[serde(default = "default_qwen_image_2_variant")]
     pub variant: QwenImage2Variant,
     pub patch_size: u64,
     pub in_channels: u64,
@@ -118,101 +121,27 @@ impl QwenImage2Config {
         self.out_channels * self.patch_size * self.patch_size
     }
 
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let mut cfg = Self::base_21();
-        let json: serde_json::Value = component
-            .config_as()
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-        let get_u64 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64);
-        let (mut max_blk, mut img_h, mut img_c, mut out_c) = (None, None, None, None);
-        let (mut txt_c, mut t_c, mut hd_norm, mut ratio_out) = (None, None, None, None);
+    /// Canonical variant label for this validated configuration.
+    pub fn variant_name(&self) -> String {
+        match self.variant {
+            QwenImage2Variant::Base21 => "qwen-image-2.1".into(),
+            QwenImage2Variant::Custom => format!(
+                "qwen-image-2.1-custom-{}l-h{}",
+                self.num_layers,
+                self.hidden_dim()
+            ),
+        }
+    }
 
-        for t in &component.tensors {
-            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
-            if let Some(rest) = key.strip_prefix("transformer_blocks.")
-                && let Some((idx_s, _)) = rest.split_once('.')
-                && let Ok(idx) = idx_s.parse::<usize>()
-            {
-                max_blk = Some(max_blk.map_or(idx, |m: usize| m.max(idx)));
-            }
-            match key.as_ref() {
-                "img_in.weight" if t.shape.len() == 2 => {
-                    img_h = Some(t.shape[0]);
-                    img_c = Some(t.shape[1]);
-                }
-                "proj_out.weight" if t.shape.len() == 2 => out_c = Some(t.shape[0]),
-                "txt_in.in_layer.weight" if t.shape.len() == 2 => txt_c = Some(t.shape[1]),
-                "time_text_embed.timestep_embedder.linear_1.weight" if t.shape.len() == 2 => {
-                    t_c = Some(t.shape[1]);
-                }
-                "transformer_blocks.0.attn.norm_q.weight" if t.shape.len() == 1 => {
-                    hd_norm = Some(t.shape[0]);
-                }
-                "transformer_blocks.0.img_mlp.out.weight"
-                    if t.shape.len() == 2
-                        && t.shape[0] > 0
-                        && t.shape[1].is_multiple_of(t.shape[0]) =>
-                {
-                    ratio_out = Some(t.shape[1] / t.shape[0]);
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(v) = get_u64("patch_size") {
-            cfg.patch_size = v;
-        }
-        let p2 = cfg.patch_size.saturating_mul(cfg.patch_size).max(1);
-        if let Some(v) = get_u64("in_channels").or_else(|| img_c.map(|c| c / p2)) {
-            cfg.in_channels = v;
-        }
-        cfg.out_channels = get_u64("out_channels")
-            .or_else(|| out_c.map(|c| c / p2))
-            .unwrap_or(cfg.in_channels);
-        if let Some(v) = get_u64("context_in_dim").or(txt_c) {
-            cfg.context_in_dim = v;
-        }
-        if let Some(v) = t_c {
-            cfg.timestep_embed_dim = v;
-        }
-        if let Some(v) = get_u64("attention_head_dim").or(hd_norm) {
-            cfg.attention_head_dim = v;
-        }
-        if let Some(v) = get_u64("num_attention_heads") {
-            cfg.num_attention_heads = v;
-        } else if let Some(hidden) = img_h {
-            if cfg.attention_head_dim == 0 || !hidden.is_multiple_of(cfg.attention_head_dim) {
-                return Err(QwenImage2Error::Config(format!(
-                    "img_in hidden_dim ({hidden}) not divisible by head_dim ({})",
-                    cfg.attention_head_dim
-                )));
-            }
-            cfg.num_attention_heads = hidden / cfg.attention_head_dim;
-        }
-        if let Some(v) = get_u64("num_layers").or_else(|| max_blk.map(|m| (m + 1) as u64)) {
-            cfg.num_layers = v as usize;
-        }
-        if let Some(v) = get_u64("mlp_ratio").or(ratio_out) {
-            cfg.mlp_ratio = v;
-        }
-        if let Some(axes) = json
-            .get("axes_dims_rope")
-            .and_then(serde_json::Value::as_array)
-            && axes.len() == 3
-            && let (Some(a0), Some(a1), Some(a2)) =
-                (axes[0].as_u64(), axes[1].as_u64(), axes[2].as_u64())
-        {
-            cfg.axes_dims_rope = [a0 as usize, a1 as usize, a2 as usize];
-        }
-        if let Some(eps) = json.get("eps").and_then(serde_json::Value::as_f64) {
-            cfg.eps = eps as f32;
-        }
-        if let Some(cc) = json
-            .get("causal_condition")
-            .and_then(serde_json::Value::as_bool)
-        {
-            cfg.causal_condition = cc;
-        }
+    /// Deserialize and validate [`QwenImage2Config`] directly from a `cozytensors/2` component's
+    /// canonical typed `config` JSON (zero tensor-shape heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        let mut cfg: Self = component.config_as().map_err(|e| {
+            QwenImage2Error::Config(format!(
+                "invalid QwenImage2Config in cozytensors/2 component {:?}: {e}",
+                component.name
+            ))
+        })?;
         if !cfg.causal_condition {
             return Err(QwenImage2Error::Config(
                 "Qwen-Image 2.1 requires `causal_condition: true`".into(),
@@ -220,18 +149,15 @@ impl QwenImage2Config {
         }
         if cfg.num_layers == 0 || cfg.hidden_dim() == 0 || cfg.attention_head_dim == 0 {
             return Err(QwenImage2Error::Config(
-                "invalid QwenImage21Transformer2DModel dimensions in checkpoint".into(),
+                "invalid QwenImage21Transformer2DModel dimensions in checkpoint config".into(),
             ));
         }
         let rope_sum: usize = cfg.axes_dims_rope.iter().sum();
-        if rope_sum as u64 != cfg.attention_head_dim && json.get("axes_dims_rope").is_none() {
-            let hd = cfg.attention_head_dim as usize;
-            if hd.is_multiple_of(2) {
-                let f = ((hd / 8) & !1).max(2);
-                let rem = hd.saturating_sub(f);
-                let h = (rem / 2) & !1;
-                cfg.axes_dims_rope = [f, h, rem.saturating_sub(h)];
-            }
+        if rope_sum as u64 != cfg.attention_head_dim {
+            return Err(QwenImage2Error::Config(format!(
+                "axes_dims_rope {:?} sum ({rope_sum}) != attention_head_dim ({})",
+                cfg.axes_dims_rope, cfg.attention_head_dim
+            )));
         }
         let base = Self::base_21();
         cfg.variant = if cfg.patch_size == base.patch_size
@@ -251,16 +177,27 @@ impl QwenImage2Config {
         };
         Ok(cfg)
     }
+
+    /// Validate a `cozytensors/2` header's `arch` tag (`cozy.qwen_image_2.dit/1`) and deserialize
+    /// [`QwenImage2Config`] from `component_name`.
+    pub fn from_v2_header(header: &Header, component_name: &str) -> Result<Self> {
+        if !header.is_v2() {
+            return Err(QwenImage2Error::Config(V2_REQUIRED_ERROR.to_owned()));
+        }
+        let arch = header.component_arch(component_name);
+        if arch != Some(COZY_ARCH_QWEN_IMAGE_2_DIT) {
+            return Err(QwenImage2Error::Config(format!(
+                "component {component_name:?}: expected arch {COZY_ARCH_QWEN_IMAGE_2_DIT:?}, found {arch:?}"
+            )));
+        }
+        let comp = header.component(component_name).ok_or_else(|| {
+            QwenImage2Error::Config(format!("missing component {component_name:?}"))
+        })?;
+        Self::from_config(comp)
+    }
 }
 
-pub fn looks_like_qwen_image_2_component(component: &Component) -> bool {
-    let has = |k: &str| strassen::weights::resolve_component_tensor(component, k).is_some();
-    has("img_in.weight")
-        && has("modulation.1.weight")
-        && has("txt_in.text_norm.weight")
-        && has("transformer_blocks.0.img_mlp.gate_layer.weight")
-}
-
+#[cfg(test)]
 pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
     key.starts_with("transformer_blocks.")
         && (key.ends_with(".attn.to_q.weight")
@@ -270,53 +207,6 @@ pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
             || key.ends_with(".img_mlp.gate_layer.weight")
             || key.ends_with(".img_mlp.proj.weight")
             || key.ends_with(".img_mlp.out.weight"))
-}
-
-/// Qwen-Image 2.1 DiT model topology derived directly from recording `model::{forward_prefix,
-/// forward_step}`.
-#[derive(Debug, Clone)]
-pub struct QwenImage2Model {
-    pub config: QwenImage2Config,
-}
-
-impl QwenImage2Model {
-    pub fn new(config: QwenImage2Config) -> Self {
-        Self { config }
-    }
-    pub fn base_21() -> Self {
-        Self::new(QwenImage2Config::base_21())
-    }
-    pub fn from_component(component: &Component) -> Result<Self> {
-        Ok(Self::new(QwenImage2Config::from_component(component)?))
-    }
-    pub fn manifest(&self) -> WeightManifest {
-        model::derive_manifest(&self.config).expect("valid QwenImage2Config manifest")
-    }
-}
-
-impl DitArchitecture for QwenImage2Model {
-    fn family(&self) -> &'static str {
-        "qwen-image-2"
-    }
-    fn variant_name(&self) -> String {
-        match self.config.variant {
-            QwenImage2Variant::Base21 => "qwen-image-2.1".into(),
-            QwenImage2Variant::Custom => format!(
-                "qwen-image-2.1-custom-{}l-h{}",
-                self.config.num_layers,
-                self.config.hidden_dim()
-            ),
-        }
-    }
-    fn component_name(&self) -> &'static str {
-        "transformer"
-    }
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.manifest().to_expected_tensors()
-    }
-    fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        self.manifest().to_block_group_specs()
-    }
 }
 
 // ============================================================================
@@ -368,11 +258,11 @@ pub fn expand_image_pad_mask(vlm_img_mask: &[bool]) -> Vec<bool> {
     expanded
 }
 
-pub fn build_token_metadata(
+fn build_token_metadata_with_lengths(
     expanded_image_mask: &[bool],
-    img_shapes: &[(u32, u32, u32)],
+    block_lengths: &[usize],
 ) -> Result<TokenMetadata> {
-    if img_shapes.is_empty() {
+    if block_lengths.is_empty() {
         return Err(QwenImage2Error::Layout(
             "img_shapes must contain at least the target image".into(),
         ));
@@ -381,10 +271,6 @@ pub fn build_token_metadata(
         .iter()
         .enumerate()
         .filter_map(|(i, &b)| b.then_some(i))
-        .collect();
-    let block_lengths: Vec<usize> = img_shapes
-        .iter()
-        .map(|&(f, h, w)| (f as usize) * (h as usize) * (w as usize))
         .collect();
     let total_img: usize = block_lengths.iter().sum();
     if total_img != image_positions.len() {
@@ -430,19 +316,50 @@ pub fn build_token_metadata(
     })
 }
 
-/// Build 3-axis centered integer M-RoPE IDs with optional per-block `(h_offset, w_offset)`
-/// spatial shifts (used by [`OutpaintStrategy::UnpaddedShiftedRope`]).
-pub fn build_qwen2_rope_ids_with_offsets(
+pub fn build_token_metadata(
+    expanded_image_mask: &[bool],
     img_shapes: &[(u32, u32, u32)],
+) -> Result<TokenMetadata> {
+    let block_lengths: Vec<usize> = img_shapes
+        .iter()
+        .map(|&(f, h, w)| (f as usize) * (h as usize) * (w as usize))
+        .collect();
+    build_token_metadata_with_lengths(expanded_image_mask, &block_lengths)
+}
+
+/// Optional spatially compressed `(y, x)` coordinates for a single reference image (`None` =
+/// uncompressed full integer grid; `Some(coords)` = compressed 1×1 / 2×2 centroid coords).
+pub type CompressedRefCoords = Option<Vec<(f32, f32)>>;
+
+/// Build 3-axis centered floating-point M-RoPE coordinates supporting spatially compressed
+/// reference images (`cr-612`):
+/// - Uncompressed blocks emit exact centered integer coordinates `-(h - h/2)..(h/2)`.
+/// - Compressed reference blocks emit exact `y - (h - h/2)` / `x - (w - w/2)` coordinates
+///   (exact integer match for 1×1 detail patches and exact `+0.5` midpoint for 2×2 pooled centroids).
+/// - Every reference block advances the frame axis by `h.max(w)` using its ORIGINAL grid
+///   dimensions so subsequent text, references, and target image tokens keep bit-identical M-RoPE.
+fn build_qwen2_rope_coords_f32(
+    img_shapes: &[(u32, u32, u32)],
+    block_lengths: &[usize],
     expanded_image_mask: &[bool],
     spatial_offsets: &[(i32, i32)],
-) -> Result<Vec<[i32; 3]>> {
+    ref_compressed_coords: Option<&[CompressedRefCoords]>,
+) -> Result<Vec<[f32; 3]>> {
+    if img_shapes.len() != block_lengths.len() {
+        return Err(QwenImage2Error::Layout(format!(
+            "img_shapes len ({}) != block_lengths len ({})",
+            img_shapes.len(),
+            block_lengths.len()
+        )));
+    }
     let total_len = expanded_image_mask.len();
     let mut frame_index = Vec::with_capacity(total_len);
     let (mut img_h, mut img_w) = (Vec::new(), Vec::new());
     let (mut cursor, mut position) = (0usize, 0i32);
 
-    for (block_idx, &(_f, h, w)) in img_shapes.iter().enumerate() {
+    for (block_idx, (&(_f, h, w), &block_tokens)) in
+        img_shapes.iter().zip(block_lengths.iter()).enumerate()
+    {
         let block_start = expanded_image_mask[cursor..]
             .iter()
             .position(|&b| b)
@@ -457,10 +374,9 @@ pub fn build_qwen2_rope_ids_with_offsets(
             frame_index.push(position + k as i32);
         }
         position += text_len as i32;
-        let block_tokens = (h as usize) * (w as usize);
         if block_start + block_tokens > total_len {
             return Err(QwenImage2Error::Layout(format!(
-                "image block ({h}x{w}) overflows expanded_image_mask (len {total_len})"
+                "image block ({h}x{w}, {block_tokens} tokens) overflows expanded_image_mask (len {total_len})"
             )));
         }
         frame_index.resize(frame_index.len() + block_tokens, position);
@@ -469,10 +385,47 @@ pub fn build_qwen2_rope_ids_with_offsets(
 
         let (h_off, w_off) = spatial_offsets.get(block_idx).copied().unwrap_or((0, 0));
         let (h_i, w_i) = (h as i32, w as i32);
-        for r in -(h_i - h_i / 2)..(h_i / 2) {
-            for c in -(w_i - w_i / 2)..(w_i / 2) {
-                img_h.push(r + h_off);
-                img_w.push(c + w_off);
+        let h_origin = (h_i - h_i / 2) as f32;
+        let w_origin = (w_i - w_i / 2) as f32;
+
+        let is_ref_block = block_idx + 1 < img_shapes.len();
+        let compressed = is_ref_block
+            .then(|| ref_compressed_coords.and_then(|s| s.get(block_idx)).and_then(|o| o.as_deref()))
+            .flatten();
+        if let Some(coords_yx) = compressed {
+            if coords_yx.len() != block_tokens {
+                return Err(QwenImage2Error::Layout(format!(
+                    "compressed reference {block_idx} coords len ({}) != block_tokens ({block_tokens})",
+                    coords_yx.len()
+                )));
+            }
+            for &(y, x) in coords_yx {
+                if !y.is_finite()
+                    || !x.is_finite()
+                    || y < 0.0
+                    || x < 0.0
+                    || y >= h as f32
+                    || x >= w as f32
+                {
+                    return Err(QwenImage2Error::Layout(format!(
+                        "compressed reference {block_idx} coord ({y}, {x}) out of grid bounds [0, {h})×[0, {w})"
+                    )));
+                }
+                img_h.push(y - h_origin + h_off as f32);
+                img_w.push(x - w_origin + w_off as f32);
+            }
+        } else {
+            let expected = (h as usize) * (w as usize);
+            if expected != block_tokens {
+                return Err(QwenImage2Error::Layout(format!(
+                    "uncompressed image block {block_idx} ({h}x{w}) expected {expected} tokens, got {block_tokens}"
+                )));
+            }
+            for r in -(h_i - h_i / 2)..(h_i / 2) {
+                for c in -(w_i - w_i / 2)..(w_i / 2) {
+                    img_h.push((r + h_off) as f32);
+                    img_w.push((c + w_off) as f32);
+                }
             }
         }
     }
@@ -487,10 +440,12 @@ pub fn build_qwen2_rope_ids_with_offsets(
         ));
     }
 
+    let neg_bound = -(QWEN2_ROPE_NEG_POSITIONS as f32);
+    let pos_bound = QWEN2_ROPE_POS_POSITIONS as f32;
     let mut coords = Vec::with_capacity(total_len);
     let mut ic = 0usize;
     for (tok, &is_img) in expanded_image_mask.iter().enumerate() {
-        let f = frame_index[tok];
+        let f = frame_index[tok] as f32;
         let coord = if is_img {
             let c = [f, img_h[ic], img_w[ic]];
             ic += 1;
@@ -498,9 +453,10 @@ pub fn build_qwen2_rope_ids_with_offsets(
         } else {
             [f, f, f]
         };
-        if coord.iter().any(|&v| {
-            v >= QWEN2_ROPE_POS_POSITIONS as i32 || v < -(QWEN2_ROPE_NEG_POSITIONS as i32)
-        }) {
+        if coord
+            .iter()
+            .any(|&v| !v.is_finite() || v >= pos_bound || v < neg_bound)
+        {
             return Err(QwenImage2Error::Layout(format!(
                 "token {tok} coord {coord:?} out of QwenImage21Rope bounds [-{QWEN2_ROPE_NEG_POSITIONS}, {QWEN2_ROPE_POS_POSITIONS})"
             )));
@@ -508,6 +464,30 @@ pub fn build_qwen2_rope_ids_with_offsets(
         coords.push(coord);
     }
     Ok(coords)
+}
+
+/// Build 3-axis centered integer M-RoPE IDs with optional per-block `(h_offset, w_offset)`
+/// spatial shifts (used by [`OutpaintStrategy::UnpaddedShiftedRope`]).
+pub fn build_qwen2_rope_ids_with_offsets(
+    img_shapes: &[(u32, u32, u32)],
+    expanded_image_mask: &[bool],
+    spatial_offsets: &[(i32, i32)],
+) -> Result<Vec<[i32; 3]>> {
+    let block_lengths: Vec<usize> = img_shapes
+        .iter()
+        .map(|&(_f, h, w)| (h as usize) * (w as usize))
+        .collect();
+    let coords = build_qwen2_rope_coords_f32(
+        img_shapes,
+        &block_lengths,
+        expanded_image_mask,
+        spatial_offsets,
+        None,
+    )?;
+    Ok(coords
+        .into_iter()
+        .map(|[f, h, w]| [f as i32, h as i32, w as i32])
+        .collect())
 }
 
 pub fn build_qwen2_rope_ids(
@@ -541,24 +521,83 @@ pub fn build_joint_layout_with_ref_offsets(
     has_padded_tokens: bool,
     axes_dims: [usize; 3],
 ) -> Result<Qwen2JointLayout> {
+    build_joint_layout_with_compressed_refs(
+        prompt_len,
+        target_grid,
+        reference_grids,
+        ref_spatial_offsets,
+        None,
+        image_pad_mask,
+        has_padded_tokens,
+        axes_dims,
+    )
+}
+
+/// Build Qwen-Image 2.1 joint prefix+target layout supporting optional per-reference spatially
+/// compressed `(y, x)` coordinates from `strassen::diffusion::spatial_prune` (`cr-612`).
+///
+/// Each entry in `ref_compressed_coords` corresponds 1:1 with `reference_grids`: `Some(coords)`
+/// emits `coords.len()` DiT tokens using exact `(y, x)` coordinates (integer for 1×1 detail
+/// patches, `(y + 0.5, x + 0.5)` for 2×2 pooled centroids) while keeping the original grid's
+/// M-RoPE frame-axis advance `rh.max(rw)` so trailing text and target tokens remain invariant.
+#[allow(clippy::too_many_arguments)]
+pub fn build_joint_layout_with_compressed_refs(
+    prompt_len: usize,
+    target_grid: (u32, u32),
+    reference_grids: &[(u32, u32)],
+    ref_spatial_offsets: &[(i32, i32)],
+    ref_compressed_coords: Option<&[CompressedRefCoords]>,
+    image_pad_mask: Option<&[bool]>,
+    has_padded_tokens: bool,
+    axes_dims: [usize; 3],
+) -> Result<Qwen2JointLayout> {
     let target_len = (target_grid.0 as usize) * (target_grid.1 as usize);
     if target_len == 0 || !target_len.is_multiple_of(QWEN2_IMG_TOKENS_PER_SLOT) {
         return Err(QwenImage2Error::Layout(format!(
             "target latent grid {target_grid:?} ({target_len} tokens) must be a non-zero multiple of {QWEN2_IMG_TOKENS_PER_SLOT}"
         )));
     }
-    let mut reference_tokens = 0usize;
-    for &(rh, rw) in reference_grids {
+    if let Some(comp) = ref_compressed_coords
+        && comp.len() != reference_grids.len()
+    {
+        return Err(QwenImage2Error::Layout(format!(
+            "ref_compressed_coords length ({}) != reference_grids length ({})",
+            comp.len(),
+            reference_grids.len()
+        )));
+    }
+
+    let mut raw_reference_tokens = 0usize;
+    let mut ref_emitted_lengths = Vec::with_capacity(reference_grids.len());
+    for (pic_idx, &(rh, rw)) in reference_grids.iter().enumerate() {
         let rt = (rh as usize) * (rw as usize);
         if rt == 0 || !rt.is_multiple_of(QWEN2_IMG_TOKENS_PER_SLOT) {
             return Err(QwenImage2Error::Layout(format!(
                 "reference latent grid ({rh}, {rw}) ({rt} tokens) must be a non-zero multiple of {QWEN2_IMG_TOKENS_PER_SLOT}"
             )));
         }
-        reference_tokens = reference_tokens
+        raw_reference_tokens = raw_reference_tokens
             .checked_add(rt)
             .ok_or_else(|| QwenImage2Error::Layout("reference token count overflow".into()))?;
+        let emitted = match ref_compressed_coords.and_then(|c| c[pic_idx].as_deref()) {
+            Some(coords) => {
+                if coords.is_empty() || coords.len() > rt {
+                    return Err(QwenImage2Error::Layout(format!(
+                        "compressed reference {} has {} tokens, expected in 1..={rt}",
+                        pic_idx + 1,
+                        coords.len()
+                    )));
+                }
+                coords.len()
+            }
+            None => rt,
+        };
+        ref_emitted_lengths.push(emitted);
     }
+    let reference_tokens: usize = ref_emitted_lengths
+        .iter()
+        .try_fold(0usize, |acc, &n| acc.checked_add(n))
+        .ok_or_else(|| QwenImage2Error::Layout("compressed reference token count overflow".into()))?;
     if has_padded_tokens {
         return Err(QwenImage2Error::Layout(
             "padded prompt masks (`encoder_hidden_states_mask` with pad entries) are not supported"
@@ -612,25 +651,51 @@ pub fn build_joint_layout_with_ref_offsets(
             mask.to_vec()
         }
         None => {
-            if reference_tokens != 0 {
+            if raw_reference_tokens != 0 {
                 return Err(QwenImage2Error::Layout(format!(
-                    "reference_grids has {reference_tokens} tokens but image_pad_mask was omitted"
+                    "reference_grids has {raw_reference_tokens} tokens but image_pad_mask was omitted"
                 )));
             }
             vec![false; prompt_len]
         }
     };
 
-    let mut img_mask = Vec::with_capacity(slots.len() + target_len / QWEN2_IMG_TOKENS_PER_SLOT);
-    img_mask.extend_from_slice(&slots);
-    img_mask.resize(slots.len() + target_len / QWEN2_IMG_TOKENS_PER_SLOT, true);
+    let mut expanded = Vec::with_capacity(prompt_len + reference_tokens + target_len);
+    let mut prefix_runs = Vec::new();
+    let (mut i, mut ref_cursor, mut pic_idx) = (0usize, 0usize, 0usize);
+    while i < slots.len() {
+        let is_img = slots[i];
+        let start = i;
+        while i < slots.len() && slots[i] == is_img {
+            i += 1;
+        }
+        let run_slots = i - start;
+        if is_img {
+            let len = ref_emitted_lengths[pic_idx];
+            expanded.resize(expanded.len() + len, true);
+            prefix_runs.push(PrefixScatterRun::ReferenceImage {
+                src_start: ref_cursor,
+                len,
+            });
+            ref_cursor += len;
+            pic_idx += 1;
+        } else {
+            expanded.resize(expanded.len() + run_slots, false);
+            prefix_runs.push(PrefixScatterRun::Text {
+                src_start: start,
+                len: run_slots,
+            });
+        }
+    }
+    expanded.resize(expanded.len() + target_len, true);
 
-    let expanded = expand_image_pad_mask(&img_mask);
     let mut img_shapes: Vec<(u32, u32, u32)> =
         reference_grids.iter().map(|&(h, w)| (1u32, h, w)).collect();
     img_shapes.push((1u32, target_grid.0, target_grid.1));
+    let mut block_lengths = ref_emitted_lengths;
+    block_lengths.push(target_len);
 
-    let token_metadata = build_token_metadata(&expanded, &img_shapes)?;
+    let token_metadata = build_token_metadata_with_lengths(&expanded, &block_lengths)?;
     let total_len = expanded.len();
     let prefix_len = token_metadata.prefix_len;
     if prefix_len + target_len != total_len
@@ -646,40 +711,18 @@ pub fn build_joint_layout_with_ref_offsets(
         ));
     }
 
-    let mut prefix_runs = Vec::new();
-    let (mut i, mut ref_cursor) = (0usize, 0usize);
-    while i < slots.len() {
-        let is_img = slots[i];
-        let start = i;
-        while i < slots.len() && slots[i] == is_img {
-            i += 1;
-        }
-        let run_slots = i - start;
-        if is_img {
-            let len = run_slots * QWEN2_IMG_TOKENS_PER_SLOT;
-            prefix_runs.push(PrefixScatterRun::ReferenceImage {
-                src_start: ref_cursor,
-                len,
-            });
-            ref_cursor += len;
-        } else {
-            prefix_runs.push(PrefixScatterRun::Text {
-                src_start: start,
-                len: run_slots,
-            });
-        }
-    }
-
     let mut block_offsets = Vec::with_capacity(img_shapes.len());
     for i in 0..reference_grids.len() {
         block_offsets.push(ref_spatial_offsets.get(i).copied().unwrap_or((0, 0)));
     }
     block_offsets.push((0, 0));
-    let coords_f32: Vec<[f32; 3]> =
-        build_qwen2_rope_ids_with_offsets(&img_shapes, &expanded, &block_offsets)?
-            .into_iter()
-            .map(|[f, h, w]| [f as f32, h as f32, w as f32])
-            .collect();
+    let coords_f32 = build_qwen2_rope_coords_f32(
+        &img_shapes,
+        &block_lengths,
+        &expanded,
+        &block_offsets,
+        ref_compressed_coords,
+    )?;
     let axes = [
         RopeAxisSpec::new(axes_dims[0], QWEN2_ROPE_THETA),
         RopeAxisSpec::new(axes_dims[1], QWEN2_ROPE_THETA),
@@ -812,13 +855,16 @@ mod tests {
                 })
                 .collect();
 
-        let model = QwenImage2Model::base_21();
-        let expected = model.expected_tensors();
-        assert_eq!(expected.len(), QWEN2_EXPECTED_TRANSFORMER_TENSORS);
-        let rust_map: BTreeMap<String, Vec<u64>> =
-            expected.into_iter().map(|t| (t.key, t.shape)).collect();
+        let manifest = model::derive_manifest(&QwenImage2Config::base_21())
+            .expect("valid QwenImage2Config manifest");
+        assert_eq!(manifest.weights.len(), QWEN2_EXPECTED_TRANSFORMER_TENSORS);
+        let rust_map: BTreeMap<String, Vec<u64>> = manifest
+            .weights
+            .iter()
+            .map(|t| (t.key.clone(), t.shape.to_u64_vec()))
+            .collect();
         assert_eq!(rust_map, canonical);
-        assert_eq!(model.block_groups().len(), 1 + 32);
+        assert_eq!(manifest.groups.len(), 1 + 32);
     }
 
     #[test]
@@ -883,5 +929,84 @@ mod tests {
         for (&c, &s) in layout.rope.cos_f32.iter().zip(&layout.rope.sin_f32) {
             assert!((c * c + s * s - 1.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn compressed_reference_mrope_preserves_exact_1x1_coords_centroid_half_coords_and_target_invariance() {
+        // 2 text tokens + 4×4 ref (4 VLM slots = 16 VAE tokens) + 1 trailing text token + 2×4 target.
+        let img_pad = [false, false, true, true, true, true, false];
+        let full = build_joint_layout(
+            img_pad.len(),
+            (2, 4),
+            &[(4, 4)],
+            Some(&img_pad),
+            false,
+            QWEN2_ROPE_AXES_DIMS,
+        )
+        .unwrap();
+
+        // Compress the 4×4 reference down to 3 tokens:
+        // - exact 1×1 detail patches (0, 0) and (3, 2)
+        // - 2×2 pooled centroid (0.5, 2.5)
+        let comp_coords = vec![Some(vec![(0.0_f32, 0.0_f32), (0.5_f32, 2.5_f32), (3.0_f32, 2.0_f32)])];
+        let comp = build_joint_layout_with_compressed_refs(
+            img_pad.len(),
+            (2, 4),
+            &[(4, 4)],
+            &[],
+            Some(&comp_coords),
+            Some(&img_pad),
+            false,
+            QWEN2_ROPE_AXES_DIMS,
+        )
+        .unwrap();
+
+        assert_eq!(comp.reference_tokens, 3);
+        assert_eq!(comp.prefix_len, 2 + 3 + 1);
+        assert_eq!(comp.target_len, 8);
+        assert_eq!(
+            comp.token_metadata.prefix_segments,
+            vec![
+                PrefixSegment { start: 0, end: 2, is_text: true },
+                PrefixSegment { start: 2, end: 5, is_text: false },
+                PrefixSegment { start: 5, end: 6, is_text: true },
+            ]
+        );
+        assert_eq!(
+            comp.prefix_runs,
+            vec![
+                PrefixScatterRun::Text { src_start: 0, len: 2 },
+                PrefixScatterRun::ReferenceImage { src_start: 0, len: 3 },
+                PrefixScatterRun::Text { src_start: 6, len: 1 },
+            ]
+        );
+
+        let half = comp.rope.half_dim();
+        fn rope_row<'a>(tables: &'a NdRopeTables, tok: usize, half: usize) -> (&'a [f32], &'a [f32]) {
+            (
+                &tables.cos_f32[tok * half..(tok + 1) * half],
+                &tables.sin_f32[tok * half..(tok + 1) * half],
+            )
+        }
+        // Full-res ref patch (0, 0) -> full token index 2 + 0; (3, 2) -> full token index 2 + 14.
+        assert_eq!(rope_row(&comp.rope, 2, half), rope_row(&full.rope, 2, half));
+        assert_eq!(rope_row(&comp.rope, 4, half), rope_row(&full.rope, 2 + 3 * 4 + 2, half));
+        // Trailing text token and ALL 8 target image tokens MUST keep bit-exact M-RoPE tables!
+        assert_eq!(rope_row(&comp.rope, 5, half), rope_row(&full.rope, 2 + 16, half));
+        for t in 0..8 {
+            assert_eq!(
+                rope_row(&comp.rope, comp.prefix_len + t, half),
+                rope_row(&full.rope, full.prefix_len + t, half),
+                "target token {t} M-RoPE must be invariant to reference compression"
+            );
+        }
+        // Pooled centroid (0.5, 2.5) on 4×4 grid maps to centered [f=2.0, y=-1.5, x=0.5].
+        let axes = [
+            RopeAxisSpec::new(QWEN2_ROPE_AXES_DIMS[0], QWEN2_ROPE_THETA),
+            RopeAxisSpec::new(QWEN2_ROPE_AXES_DIMS[1], QWEN2_ROPE_THETA),
+            RopeAxisSpec::new(QWEN2_ROPE_AXES_DIMS[2], QWEN2_ROPE_THETA),
+        ];
+        let expected_centroid = NdRope::tables(&axes, &[[2.0_f32, -1.5_f32, 0.5_f32]], RopeLayout::Interleaved).unwrap();
+        assert_eq!(rope_row(&comp.rope, 3, half), rope_row(&expected_centroid, 0, half));
     }
 }

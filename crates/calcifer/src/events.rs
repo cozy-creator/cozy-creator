@@ -236,6 +236,8 @@ pub(crate) fn tell(api: Arc<Api>) {
                 if PROJECTS.said.receiver_count() == 0 {
                     project::model::forget(&api, &id);
                     PROJECTS.history.lock().expect("history lock").remove(&id);
+                    // So that a history started anew begins after what a page heard before: it has missed this one.
+                    next_seq();
                     continue;
                 }
                 // Redundant work must leave Told untouched: a later commit can arrive
@@ -353,6 +355,10 @@ pub(crate) fn project_vault(id: &str, state: &str) {
     }
     let _ = PROJECTS.said.send(StreamEvent::ProjectVault { id: id.to_owned(), state: state.to_owned() });
 }
+
+/// What every stream is told from now on.
+#[cfg(test)]
+pub(crate) fn heard() -> broadcast::Receiver<StreamEvent> { PROJECTS.said.subscribe() }
 
 /// The streams showing project `id` now.
 pub(crate) fn showing(id: &str) -> Vec<String> {

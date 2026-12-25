@@ -419,9 +419,9 @@ impl ComputeMachine for RemoteMachine {
                 })
                 .collect();
             let total: u64 = framed.iter().map(|(line, length, _)| line.len() as u64 + length).sum();
-            let mut held = None;
-            for attempt in 0..2 {
-                let lane = self.lane(0, attempt > 0).ok_or_else(|| LinkError::Unreachable("no connection to the machine".into()))?;
+            let (mut broke, mut openings) = (false, 0);
+            let held = loop {
+                let lane = self.lane(0, broke).ok_or_else(|| LinkError::Unreachable("no connection to the machine".into()))?;
                 let body = futures_util::stream::iter(framed.clone()).then(|(line, length, path)| async move {
                     let data = tokio::fs::read(&path).await?;
                     if data.len() as u64 != length {
@@ -430,15 +430,16 @@ impl ComputeMachine for RemoteMachine {
                     Ok::<_, std::io::Error>(bytes::Bytes::from([line, data].concat()))
                 });
                 match lane.put_objects(total, reqwest::Body::wrap_stream(body), background).await {
-                    Ok(answer) => {
-                        held = Some(answer);
-                        break;
+                    Ok(answer) => break answer,
+                    Err(MachineError::Transport(_)) if !broke => {
+                        broke = true;
+                        // A project the machine has closed is open again once anything is asked in it.
+                        let _ = self.machine.held_many(&[]).await;
                     }
-                    Err(MachineError::Transport(_)) if attempt == 0 => continue,
+                    Err(MachineError::Opened(_)) if openings < crate::machine_client::OPENINGS => openings += 1,
                     Err(err) => return Err(err.into()),
                 }
-            }
-            let held = held.ok_or_else(|| LinkError::Unanswered("batched upload produced no answer".into()))?;
+            };
             if held.len() != names.len() || held.iter().zip(&names).any(|(h, n)| h.digest != *n) {
                 return Err(LinkError::Unanswered("the machine answered for other objects than sent".into()));
             }
@@ -478,6 +479,7 @@ impl ComputeMachine for RemoteMachine {
             progress(from, None);
             // The most the machine has said it holds, by its stream or a part's answer.
             let landed = Arc::new(AtomicU64::new(from));
+            let mut unanswered = false;
             loop {
                 let before = v1::held_bytes(&held);
                 let parts = lanes::parts(&held, length, flights, most);
@@ -516,12 +518,15 @@ impl ComputeMachine for RemoteMachine {
                     Err(Ranged::Again(message)) if now == before => {
                         return Err(LinkError::Unanswered(message));
                     }
+                    // Every byte went and no answer came, as when the machine has closed the project and says so before it has read them.
+                    // Asked what it holds, it's open again.
+                    _ if now == before && !std::mem::replace(&mut unanswered, true) => {}
                     _ if now == before => {
                         return Err(LinkError::Unanswered(format!(
                             "the machine holds {now} of the {length} bytes of {digest} and took no more"
                         )));
                     }
-                    _ => {}
+                    _ => unanswered = false,
                 }
             }
         })
@@ -585,6 +590,10 @@ async fn put(
         Ok(held) => {
             landed.fetch_max(v1::held_bytes(&held), Ordering::Relaxed);
             Ok(())
+        }
+        Err(MachineError::Opened(message)) => {
+            leg.at.store(leg.first, Ordering::Relaxed);
+            Err(Ranged::Again(message))
         }
         Err(e) => match LinkError::from(e) {
             LinkError::Unreachable(message) | LinkError::Unanswered(message) | LinkError::Held(message) => {
@@ -885,11 +894,31 @@ pub(crate) mod tests {
 
     pub(crate) struct FakeMachine {
         id: String,
+        /// Its status says it serves, with a GPU: it is quoted, so runs are placed on it.
+        serves: bool,
     }
 
     impl FakeMachine {
         pub(crate) fn new(id: &str) -> Self {
-            Self { id: id.into() }
+            Self { id: id.into(), serves: false }
+        }
+
+        pub(crate) fn serving(id: &str) -> Self {
+            Self { id: id.into(), serves: true }
+        }
+
+        fn frame(&self) -> v1::StatusFrame {
+            let node = v1::NodeStatus { worker_id: self.id.clone(), ..Default::default() };
+            if !self.serves {
+                return v1::StatusFrame { node, ..Default::default() };
+            }
+            v1::StatusFrame {
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), ..node },
+                gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
+                serving_gpus: 1,
+                queue: Some(vec![]),
+                ..Default::default()
+            }
         }
     }
 
@@ -901,6 +930,7 @@ pub(crate) mod tests {
         fn with_private(&self, scope: crate::private_io::Scope) -> Arc<dyn ComputeMachine> {
             Arc::new(Self {
                 id: format!("{}?project={}", self.id, scope.storage.project_id),
+                serves: self.serves,
             })
         }
 
@@ -915,9 +945,10 @@ pub(crate) mod tests {
                     let scope_id = scope.scope_id_for_worker(&fake_spki).unwrap_or_default();
                     Arc::new(Self {
                         id: format!("{}?scope={scope_id}", self.id),
+                        serves: self.serves,
                     })
                 }
-                None => Arc::new(Self { id: self.id.clone() }),
+                None => Arc::new(Self { id: self.id.clone(), serves: self.serves }),
             }
         }
 
@@ -996,22 +1027,13 @@ pub(crate) mod tests {
         }
 
         fn status(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
-            let worker_id = self.id.clone();
-            Box::pin(async move {
-                Ok(v1::StatusFrame {
-                    node: v1::NodeStatus { worker_id, ..Default::default() },
-                    ..Default::default()
-                })
-            })
+            let frame = self.frame();
+            Box::pin(async move { Ok(frame) })
         }
 
         fn watch(&self) -> BoxFuture<'_, Result<MachineStream<v1::StatusFrame>, MachineError>> {
-            let worker_id = self.id.clone();
+            let frame = self.frame();
             Box::pin(async move {
-                let frame = v1::StatusFrame {
-                    node: v1::NodeStatus { worker_id, ..Default::default() },
-                    ..Default::default()
-                };
                 Ok(Box::pin(futures_util::stream::iter(vec![Ok(frame)])) as MachineStream<v1::StatusFrame>)
             })
         }

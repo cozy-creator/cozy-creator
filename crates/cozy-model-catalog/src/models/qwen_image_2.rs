@@ -3,8 +3,8 @@
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
-    QUANTIZE_SOURCE_SLOTS, QuantizeInput, weights_output,
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
+    QUANTIZE_SOURCE_SLOTS, QuantizeInput, RATIO_16_EXTRA_JSON, weights_output,
 };
 
 const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}";
@@ -14,6 +14,7 @@ const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"label
 pub struct GenerateInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = QWEN2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
+    #[cozy(inferable, extra_json = RATIO_16_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
     pub megapixels: f64,
@@ -27,6 +28,7 @@ pub struct GenerateInput {
 pub struct GenerateTurboInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = QWEN2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
+    #[cozy(inferable, extra_json = RATIO_16_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
     pub megapixels: f64,
@@ -42,7 +44,7 @@ pub struct ImageInput {
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
+    #[cozy(inferable, extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
     pub megapixels: f64,
@@ -270,8 +272,8 @@ const QWEN2_RECIPE_INCLUDE: &[&str] = &[
     "transformer.transformer_blocks.*.attn.to_[qkv].weight",
     "transformer.transformer_blocks.*.attn.to_out.0.weight",
     "transformer.transformer_blocks.*.img_mlp.*.weight",
-    "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
-    "text_encoder.model.language_model.layers.*.mlp.*_proj.weight",
+    "text_encoder.blk.*.attn_[qkvo]*.weight",
+    "text_encoder.blk.*.ffn_[gud]*.weight",
 ];
 
 const fn qwen2_recipe(
@@ -295,7 +297,7 @@ const fn qwen2_recipe(
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: QWEN2_RECIPE_INCLUDE,
-            exclude: GGML_DEFAULT_EXCLUDES,
+            exclude: &[],
             encodings,
             output_precision: Some("preserve"),
             hook: None,

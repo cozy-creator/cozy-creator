@@ -75,7 +75,7 @@ fn retain_with_hooks(
         retention_id: owner.into(),
     };
     {
-        let _custody = engine.object_custody.lock().unwrap();
+        let _custody = crate::private_io::within(scope.clone(), || engine.hold_objects());
         crate::private_io::within(scope, || {
             engine.bind_native_output_for(run, actor, owner, &crate::stored::encode(&native))
         })?;
@@ -421,7 +421,7 @@ fn commit(
                 .iter()
                 .filter(|p| p.output == product.output && p.op == op as i32)
                 .count();
-            product.index = items as u32;
+            return Ok(Some(encode(&stored::RunProduct { index: items as u32, ..product.clone() })));
         } else if prior
             .iter()
             .rev()

@@ -22,7 +22,7 @@ use tracing::warn;
 use rusqlite::OptionalExtension as _;
 
 use crate::{
-    api::{Api, Refusal},
+    api::{Api, Refusal, Refused},
     store::Answer,
 };
 
@@ -162,7 +162,10 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
             match folder.keyed(&key) {
                 Err(error) => Refusal(error).into_response(),
                 Ok(Some(kept)) if kept.digest != digest => conflict(&key),
-                Ok(Some(kept)) => replay(kept.answer),
+                Ok(Some(kept)) => match folder.settled() {
+                    Ok(()) => replay(kept.answer),
+                    Err(error) => Refusal(error).into_response(),
+                },
                 Ok(None) => {
                     let request = Request::from_parts(parts, Body::from(bytes));
                     let claim = Claim { key: Some((key.clone(), digest.clone())), ..Claim::default() };
@@ -224,6 +227,10 @@ fn conflict(key: &str) -> Response {
 
 /// A project write's answer, kept on its key's row: when it succeeded, or when its effect committed under the key whatever it answered.
 async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: Response) -> Response {
+    // Its effect may have committed, and only its flush failed: what its act said stands, and is answered once that is on the disk.
+    if response.extensions().get::<Refused>().is_some_and(|refused| refused.0 == super::folder::DISK_FAILED) {
+        return response;
+    }
     let recorded = match folder.keyed(key) {
         Ok(recorded) => recorded,
         Err(error) => return Refusal(error).into_response(),
@@ -262,10 +269,10 @@ async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: 
         true if said.is_some_and(|(status, kind, body)| status == parts.status.as_u16() && kind == content_type && body == bytes) => {}
         true => {
             if let Err(e) = folder.keep_answer(key, &digest, parts.status.as_u16(), &content_type, &bytes) {
-                warn!("keeping what Idempotency-Key {key} answered: {}", e.message);
+                warn!("a project: what a request answered isn't kept: {}", e.code);
             }
         }
-        false => warn!("Idempotency-Key {key}: its answer is longer than {MOST} bytes and isn't kept"),
+        false => warn!("a project: a request's answer is longer than {MOST} bytes and isn't kept"),
     }
     Response::from_parts(parts, Body::from(bytes))
 }

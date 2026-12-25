@@ -31,6 +31,7 @@ pub(crate) fn choices(sent: Vec<v1::ModelChoice>) -> Result<Vec<stored::ModelCho
                 source: choice.source,
                 profiles: choice.profiles,
                 trained_on: choice.trained_on,
+                archs: choice.archs,
                 components: choice.components,
                 adapters: choice
                     .adapters
@@ -240,7 +241,6 @@ fn spec_of(mut spec: v1::RunSpec, by_owner: bool) -> Result<(crate::runs::Spec, 
         models,
         attention_kernel: spec.attention_kernel,
         attention_capture: spec.attention_capture,
-        verify_plan: spec.verify_plan,
         project_scope: spec.project_scope,
         gpus: spec.gpus,
         lane: spec.lane,
@@ -326,19 +326,22 @@ pub(crate) fn resume(runs: &Arc<crate::runs::Runs>) -> std::io::Result<()> {
 }
 
 /// Opens `project` here for `actor`, and its interrupted runs go on. Refused as `file_held` while another program writes to its
-/// records and it has such runs (`private_io::admit`).
+/// records and it has such runs (`private_io::admit`), and while many requests already wait for its folder.
 pub(crate) fn open_private(runs: &Arc<Runs>, project: &v1::LocalPrivateStorage, token: &str, actor: &str) -> Result<(), Error> {
     let engine = &runs.service.engine;
-    let fresh = crate::private_io::admit(engine, project, token, actor)
-        .map_err(|error| match crate::project_objects::held_open(&error) {
+    let opened = crate::private_io::asking(crate::private_io::Asked::Opening, project, || crate::private_io::admit(engine, project, token, actor));
+    let fresh = opened
+        .map_err(|error| match crate::project_objects::held_open(&error) || crate::private_io::silent(&error) {
             true => crate::objects::Refused::from(error).into(),
             false => Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"),
         })?;
+    engine.looked(&project.project_id, true);
     if !fresh {
         return Ok(());
     }
     let resumed = crate::private_io::within(Some(project.clone()), || {
-        engine.reconcile()?;
+        // It opens though a run of it can't be ended, as when its disk is full: dispatch tries that again.
+        if let Err(error) = engine.reconcile_project(&project.project_id) { tracing::warn!("how a run ended couldn't be written: {}", crate::private_io::kind(&error)); }
         if let Some(pool) = runs.service.pool() {
             let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(engine, crate::sealed_vault::current_scope().as_deref());
         }
@@ -349,7 +352,6 @@ pub(crate) fn open_private(runs: &Arc<Runs>, project: &v1::LocalPrivateStorage, 
 
 fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
     runs.service.engine.interrupt_preparations(project)?;
-    runs.service.engine.mark_reconcile_needed();
     resume_scope(runs, Some(project))
 }
 
@@ -358,7 +360,7 @@ pub(crate) fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::
     let mut failed = None;
     for (run, actor, kept) in runs.service.engine.interrupted_for(project)? {
         if let Err(error) = resume_one(runs, &run, &actor, &kept) {
-            runs.service.engine.end_observation(&run);
+            runs.service.engine.leave(&run);
             crate::journal::missed(&mut failed, &run, &error);
         }
     }
@@ -371,7 +373,7 @@ fn resume_one(runs: &Arc<Runs>, run: &str, actor: &str, kept: &[u8]) -> std::io:
         .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {}", executor_api::misread(&e))));
     if spec.as_ref().is_ok_and(|kept| kept.access) {
         engine.park(run)?;
-        tracing::info!(run = %engine.caller_id(run), number = %run, "kept across the restart, needs_access: its sender sends its access again");
+        tracing::info!(run = %run, "kept across the restart, needs_access: its sender sends its access again");
         return Ok(());
     }
     let private = engine.private_storage(run)?;
@@ -477,23 +479,22 @@ impl Runs {
             });
             match spec {
                 Ok(spec) => {
-                    if let (Some(key), Some(asked)) = (&predicted, asked) {
-                        if !crate::ahead::adopts(key, &request.id, &spec.digest) {
-                            crate::ahead::differs(key, &request.id, identity_value(asked));
-                        }
-                    }
+                    let said = predicted.zip(asked).map(|(key, asked)| crate::ahead::adopts(self, actor, &key, &spec.digest, identity_value(asked)));
                     // Renewed from before it prepares: its first reads wait for the token.
                     let capability = spec.hub.as_ref().and_then(|hub| hub.capability.as_ref());
                     serving.extend(capability.map(|capability| capability.serves(&request.id, &self.service.engine)));
-                    sent.push((answers.len(), (request.id.clone(), spec)));
+                    sent.push(((answers.len(), said), (request.id.clone(), spec)));
                     answers.push((request.id, None));
                 }
                 Err(error) => answers.push((request.id, Some(Err(error)))),
             }
         }
-        let (at, sent): (Vec<usize>, Vec<_>) = sent.into_iter().unzip();
+        let (at, sent): (Vec<_>, Vec<_>) = sent.into_iter().unzip();
         let admitted = self.admit(&signer, sent).map_err(crate::objects::Refused::from)?;
-        for (at, admitted) in at.into_iter().zip(admitted) {
+        for ((at, said), admitted) in at.into_iter().zip(admitted) {
+            if let (Some(said), Ok((run, _))) = (said, &admitted) {
+                tracing::info!("run {} {said}", run.id);
+            }
             answers[at].1 = Some(admitted.map(|(_, new)| new).map_err(Error::from));
         }
         drop(serving);
@@ -563,6 +564,120 @@ mod tests {
         writer.execute_batch("ROLLBACK").unwrap();
         open_private(&runs, &one, &token, "actor").unwrap();
         assert_eq!(state(&ids[0]), State::Failed);
+    }
+
+    /// cl-1650: a run of one project can't be ended, as its disk is full. Another project opens all the same, and its interrupted run is
+    /// taken up.
+    #[test]
+    fn a_project_opens_though_anothers_run_cannot_be_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let [one, other] = ["one", "other"].map(|name| project(dir.path(), name));
+        let token = "a".repeat(64);
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        let engine = &runs.service.engine;
+        open_private(&runs, &one, &token, "actor").unwrap();
+        let ends = accept(&runs, "ends", "", Some(&one));
+        let records = crate::private_io::records(&one).unwrap();
+        records.full(true);
+        let ended = Outcome::Failed(crate::journal::Failure::machine("failed", "x".repeat(60_000)));
+        assert!(crate::journal::unwritten(&engine.end_preparation(&ends, ended).unwrap_err()));
+        crate::private_io::register(&other, &token, "actor").unwrap();
+        let interrupted = accept(&runs, "interrupted", "", Some(&other));
+        engine.leave(&interrupted);
+        open_private(&runs, &other, &token, "actor").unwrap();
+        // Taken up, it ends: nothing it was sent with says what to run.
+        assert_eq!(engine.get(&interrupted).unwrap().state, State::Failed);
+        records.full(false);
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&ends).unwrap().state, State::Failed);
+    }
+
+    /// A project's folder doesn't answer, and a request reads an ended run there. Status answers meanwhile, with the project's unfinished
+    /// run in the line; if that isn't in memory, without it.
+    #[cfg(unix)]
+    #[test]
+    fn status_waits_for_no_projects_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = project(dir.path(), "one");
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
+        let ended = accept(&runs, "ended", "", Some(&one));
+        runs.service.engine.fail_unstarted(&ended, "failed", "it ended").unwrap();
+        let waits = accept(&runs, "waits", "", Some(&one));
+        let held = std::fs::read(one.view_root.join(LOCAL_PRIVATE_MARKER)).unwrap();
+        let store = dir.path().join("store");
+        std::thread::scope(|threads| {
+            let silent = crate::execution::tests::Silent::at(&one.view_root);
+            let reading = threads.spawn(|| runs.service.engine.get(&ended).unwrap().state);
+            let waiting = silent.looked();
+            let status = || {
+                let (tell, told) = std::sync::mpsc::channel();
+                let (runs, store) = (&runs, &store);
+                threads.spawn(move || {
+                    let actor = crate::api::auth::VerifiedActor { public_key: [0x44; 32], owner: true, owns_machine: true };
+                    tell.send(crate::api::machine_status::held_by(runs, store, actor, 0).map(|held| held.queue.len()))
+                });
+                told.recv_timeout(std::time::Duration::from_secs(10)).ok().map(Result::unwrap)
+            };
+            let in_memory = status();
+            crate::private_io::finished(&one.project_id, &format!("execution:{waits}"));
+            let not = status();
+            silent.answers([waiting], &held);
+            assert_eq!(reading.join().unwrap(), State::Failed);
+            assert_eq!((in_memory, not), (Some(1), Some(0)));
+        });
+    }
+
+    /// A project's folder was gone and is back without answering, and who looks for it waits there. It's mounted anew in the same place, a
+    /// request finds it, and the project's runs are no longer left out (cl-1529).
+    #[cfg(unix)]
+    #[test]
+    fn a_request_that_finds_a_projects_folder_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = project(dir.path(), "one");
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        let engine = &runs.service.engine;
+        let open = || open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
+        open();
+        let run = accept(&runs, "waits", "", Some(&one));
+        let (marker, anew) = (one.view_root.join(LOCAL_PRIVATE_MARKER), dir.path().join("anew"));
+        std::fs::copy(&marker, &anew).unwrap();
+        let silent = crate::execution::tests::Silent::at(&one.view_root);
+        assert!(engine.folder_gone(&run, &crate::private_io::denied()));
+        engine.look_for_folders();
+        let waits = silent.looked();
+        std::fs::rename(&anew, &marker).unwrap();
+        assert!(engine.is_away(Some(&one)));
+        open();
+        assert!(!engine.is_away(Some(&one)));
+        drop(waits);
+    }
+
+    /// A project's run ends as Status reads the runs. Status answers all the same (cl-1529).
+    #[cfg(unix)]
+    #[test]
+    fn status_answers_as_a_projects_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = project(dir.path(), "one");
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
+        let ends = accept(&runs, "ends", "", Some(&one));
+        runs.service.engine.as_it_reads("public_terminals", move |journal| {
+            // Another thread's, as an end is.
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    journal.fail_unstarted(&ends, crate::journal::Failure::machine("failed", "it ended"))?;
+                    journal.commit_public_terminal(&ends, crate::stored::encode(&crate::stored::LogPage::default())).map(drop)
+                }).join().unwrap()
+            })
+        });
+        let actor = crate::api::auth::VerifiedActor { public_key: [0x44; 32], owner: true, owns_machine: true };
+        let status = crate::api::machine_status::held_by(&runs, &dir.path().join("store"), actor, 0).map(|held| held.queue.len());
+        assert!(status.is_ok(), "{:?}", status.err().map(|why| (why.code.clone(), why.message.clone())));
     }
 
     /// Each way a run of a project can end: no other program writes there before the run's outcome is written (cl-1518).

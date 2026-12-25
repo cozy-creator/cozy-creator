@@ -25,7 +25,7 @@ fn a_locked_project_s_result_says_nothing_of_its_files() {
     let mut event = VaultEvent::Completed { changed: VaultChanged {
         vault: api::calcifer::project::VaultStatus { encrypted: true, state: "unlocked".into(), path: "/project".into(),
             view: Some("/readable".into()), expires_at_ms: None, idle_timeout_s: 900, next: vec![], holding: String::new(), held_by: String::new(), kept: vec![] },
-        recovery_secret: Some("synthetic recovery".into()), ended: vec![], skipped_files: vec!["private-file.mp4".into()], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, index: None, stale_copies: vec![],
+        recovery_secret: Some("synthetic recovery".into()), ended: vec![], skipped_files: vec!["private-file.mp4".into()], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![],
     }};
     let only_its_secret = |event: &VaultEvent| {
         let said = serde_json::to_string(event).unwrap();
@@ -104,7 +104,7 @@ fn revoke_does_not_poison_queued_unlock_error() {
                 next: vec![], holding: String::new(), held_by: String::new(), kept: vec![],
             },
             recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![],
-            deferred: vec![], owed: None, unfinished: None, index: None, stale_copies: vec![],
+            deferred: vec![], owed: None, unfinished: None, stale_copies: vec![],
         },
     });
     let queued_decrypt = make_op("decrypt", VaultEvent::Accepted { action: "decrypt".into() });

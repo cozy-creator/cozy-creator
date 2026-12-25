@@ -84,11 +84,10 @@ pub(crate) fn measure(path: &Path) -> io::Result<Disk> {
     Disk::measure(path)
 }
 
-/// What one sweep removed: entries and bytes by kind, and the package environments by name.
+/// What one sweep removed: entries and bytes by kind.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Swept {
     kinds: BTreeMap<Kind, (usize, u64)>,
-    environments: Vec<String>,
 }
 
 impl Swept {
@@ -107,11 +106,7 @@ impl Swept {
 impl std::fmt::Display for Swept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kinds: Vec<String> = self.kinds.iter().map(|(kind, (n, bytes))| format!("{n} {} {}", kind.name(), size(*bytes))).collect();
-        write!(f, "{}", kinds.join(", "))?;
-        match self.environments.is_empty() {
-            true => Ok(()),
-            false => write!(f, " (environments: {})", self.environments.join(", ")),
-        }
+        f.write_str(&kinds.join(", "))
     }
 }
 
@@ -244,17 +239,15 @@ impl Entry {
 /// Delete generation `identity` under `generations` now (a removed installation's), unless a
 /// process holds it: renamed first, so no resolve finds it. The bytes it freed, or None when
 /// it is held (an executor of it still runs); reclaim removes it once nothing names it.
-pub(crate) fn remove_generation(generations: &Path, identity: &str) -> io::Result<Option<u64>> {
-    let path = generations.join(identity);
+pub(crate) fn remove_generation(path: PathBuf) -> io::Result<Option<u64>> {
     let Ok(filesystem) = FileId::at(&path).map(|id| id.dev) else {
         return Ok(Some(0));
     };
     let bytes = releasable(&path, filesystem, &open_files()).unwrap_or(0);
-    let label = label(&path);
     let mut entry = Entry { kind: Kind::Generation, path, used: SystemTime::now(), hold: None, guard: None };
     let removed = entry.remove()?;
     if removed {
-        tracing::info!("removed package environment {label}: {}", size(bytes));
+        tracing::info!("removed a package environment: {}", size(bytes));
     }
     Ok(removed.then_some(bytes))
 }
@@ -505,10 +498,8 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
     }
     let discard = |entry: &mut Entry, swept: &mut Swept| -> io::Result<()> {
         let bytes = releasable(&entry.path, filesystem, &open).unwrap_or(0);
-        let label = (entry.kind == Kind::Generation).then(|| label(&entry.path));
         if entry.remove()? {
             swept.add(entry.kind, 1, bytes);
-            swept.environments.extend(label);
         }
         Ok(())
     };
@@ -551,16 +542,6 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
         }
     }
     Ok(swept)
-}
-
-/// A generation as people name it: its record's package and version, else its identity.
-fn label(generation: &Path) -> String {
-    let record: Option<serde_json::Value> = fs::read(generation.join("generation.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let name = generation.file_name().unwrap_or_default().to_string_lossy();
-    match record.as_ref().and_then(|r| Some((r["package"].as_str()?, r["version"].as_str()?))) {
-        Some((package, version)) => format!("{package} {version}"),
-        None => name.into_owned(),
-    }
 }
 
 /// What fills the machine's disk, by kind, as last measured (`measure_usage`).

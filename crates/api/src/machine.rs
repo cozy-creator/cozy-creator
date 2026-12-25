@@ -205,7 +205,7 @@ pub mod path {
     /// `GET`: owner-only deterministic replay report over `Engine::NodeScheduler`'s WAL (`cl-1443`).
     pub const SCHEDULER_REPLAY: &str = "/v1/scheduler/replay";
     /// `POST` by this computer's controller: a project whose folder is gone (cl-1031). Every record of it here goes, as a lock's
-    /// does: 204 once nothing of it is here, 409 while a folder it ran in still holds it or its runs are active.
+    /// does, at once or as the last of its runs here ends: 204. 409 while a folder still holds it.
     pub const PROJECT_GONE: &str = "/v1/project-gone/{project_id}";
     /// `POST` a [`super::ViewGone`] by this computer's controller: what a lock that couldn't reach this machine owes it (cl-1064).
     /// Every project it ran in that vault view has its runs cancelled and its records retired, as a lock's close would have. 204.
@@ -227,8 +227,6 @@ pub mod path {
     pub const ARTIFACT_LEASE: &str = "/v1/artifacts/lease/{id}";
     /// `POST`: marks run outputs as durably saved on the client so disk-pressure reclaim may evict them (never unsaved outputs).
     pub const OUTPUTS_SAVED: &str = "/v1/outputs/saved";
-    /// `GET`: lists all non-ephemeral completed run outputs not yet marked durably saved by any client (`cl-1374`).
-    pub const OUTPUTS_UNSAVED: &str = "/v1/outputs/unsaved";
     /// `POST`: unlocks or initializes an encrypted worker vault scope (`project:<opaque_id>` or `scratch:<opaque_id>`).
     pub const VAULT_SCOPE_UNLOCK: &str = "/v1/vault-scopes/{scope}/unlock";
     /// `POST`: locks an encrypted worker vault scope, flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
@@ -415,29 +413,6 @@ pub struct SavedOutputsRequest {
 #[serde(default)]
 pub struct SavedOutputsResponse {
     pub marked: usize,
-}
-
-/// One non-ephemeral completed run output on this machine not yet marked durably saved by any
-/// client (`GET /v1/outputs/unsaved`, `cl-1374`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UnsavedOutput {
-    pub run_id: String,
-    pub output: String,
-    /// Content digest (`sha256:<hex>`).
-    pub digest: String,
-    pub length: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub target: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub actor: String,
-}
-
-/// Response to `GET /v1/outputs/unsaved`: all unsaved outputs across clients on this machine.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UnsavedOutputsResponse {
-    pub outputs: Vec<UnsavedOutput>,
 }
 
 
@@ -862,9 +837,6 @@ pub struct RunSpec {
     /// preserves full backward compatibility over wire and persisted state.
     #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
     pub priority: RequestPriority,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
@@ -1005,6 +977,10 @@ pub struct ModelChoice {
     /// The base component a LoRA source was trained on, as its uploader says (`--trained-on`);
     /// empty: what its producer's fields declare, or nothing.
     pub trained_on: String,
+    /// What a source's components are, by name (`*`: the only one with weights), as its uploader says (`--arch`), in place
+    /// of what they're detected as.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub archs: std::collections::BTreeMap<String, String>,
     /// Optional explicit checkpoint component selection (from `REF:component,…`, e.g.
     /// `prunaai/p-h3-image@0.2.1:prompt_upsampler` overriding a generic `model` slot).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1202,6 +1178,8 @@ pub struct RunState {
     /// The runs it waits for, by id (an update waits for those in flight).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waiting_for: Vec<String>,
+    /// When it last left this machine's line, Unix ms: from then on its files are taken from its project's folder. 0 until it first does.
+    pub starting_at_ms: u64,
     /// When it began executing (`running`), Unix ms: its time counts from here, never its queue's.
     /// 0 before it does.
     pub started_at_ms: u64,
@@ -1263,7 +1241,7 @@ pub struct Progress {
     pub fraction: f64,
     pub completed: u64,
     pub total: u64,
-    /// What `completed` counts: empty for steps, `tokens` for a decode's (`calcifer::Progress::unit`).
+    /// What `completed` counts (`calcifer::Progress::unit`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unit: String,
     pub bytes_done: u64,
@@ -1376,6 +1354,14 @@ pub struct Outcome {
     /// Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); none when CPU-only or unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_width: Option<u32>,
+    /// The priority it was scheduled at, whatever it asked for. None: nobody said it, or by a word only a newer cozy knows.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "known_priority")]
+    pub priority: Option<RequestPriority>,
+}
+
+/// A run's record is read whole though a newer cozy stored a priority this one has no word for.
+fn known_priority<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<RequestPriority>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// One request field served other than as sent.
@@ -1527,6 +1513,9 @@ pub struct EstimateJob {
     /// its size (`estimate::Shape`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub formula_at: Vec<(JobSize, f64)>,
+    /// About what its files take where a machine keeps them in memory (`StatusFrame::files_memory_bytes`). 0: its project isn't encrypted.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files_bytes: u64,
     /// Scheduling priority class for unified `api::estimate::plan_queue` Tier 0/1/2 modeling (`cl-1443`).
     #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
     pub priority: RequestPriority,
@@ -1706,7 +1695,8 @@ pub struct Quote {
     pub key: String,
     /// It can run here at all; one that can't has no times.
     pub fits: bool,
-    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_disk_full` (its weights,
+    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_memory_small` (its files, which
+    /// an encrypted project keeps only in memory there: `StatusFrame::files_memory_bytes`), `machine_disk_full` (its weights,
     /// the disk).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Reason>,
@@ -1858,6 +1848,10 @@ pub struct StatusFrame {
     /// Probed GPU-to-GPU interconnect class (reported once from startup NVML topology probe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interconnect: Option<InterconnectClass>,
+    /// The most memory the files of one run of an encrypted project may take, which a rental keeps only there (cl-1585). None: they
+    /// lie in the project itself, on a person's own computer, or it doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_memory_bytes: Option<u64>,
     /// The caller's lists' items (`PUT /v1/upcoming`, `/v1/prepare`), each as its run stands: ready once it succeeded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ahead: Vec<RunState>,
@@ -1873,11 +1867,6 @@ pub struct StatusFrame {
     /// (LAN first, then Tailscale/WireGuard CGNAT `100.64.0.0/10`, then optional public address).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reach_addresses: Vec<String>,
-    /// Count of non-ephemeral completed run outputs across all clients not yet marked durably
-    /// saved (`POST /v1/outputs/saved`). Drives event-based `cozy machine end` wakeups without
-    /// polling (`cl-1374`). Always 0 while the rental vault is locked.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub unsaved_outputs: u64,
 }
 
 /// Whether `ip` falls in RFC 6598 CGNAT (`100.64.0.0/10`), used by Tailscale and WireGuard meshes.
@@ -2543,8 +2532,8 @@ pub struct VaultLogEnvelope {
 /// The peer can verify completeness of the opaque manifest without the project keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultRotation {
-    /// Last sequence applied by the rotating client before it changed keys.
-    pub expected_seq: u64,
+    /// The id of the last entry of the log it replaces. None: that log has no entry.
+    pub last_entry: Option<String>,
     /// The encrypted portable keybag, preserving its exact JSON bytes.
     pub keybag: String,
     /// The `ETag` of the keybag it replaces.
@@ -2772,6 +2761,17 @@ mod tests {
         let parsed: RunSpec = serde_json::from_value(wire).unwrap();
         assert_eq!(parsed.priority, RequestPriority::Interactive);
         assert!(parsed.priority > bg.priority);
+
+        // A word this cozy doesn't know refuses a request, and says nothing in a run's record, which is read with all else in it.
+        assert!(serde_json::from_value::<RunSpec>(serde_json::json!({"priority": "later"})).is_err());
+        let outcome = |said: serde_json::Value| serde_json::from_value::<Outcome>(said).unwrap();
+        let read = |word: &str| outcome(serde_json::json!({"status": "succeeded", "gpu": "RTX 5090", "gpu_width": 2, "priority": word}));
+        let known = Outcome { status: "succeeded".into(), gpu: "RTX 5090".into(), gpu_width: Some(2), ..Default::default() };
+        assert_eq!(read("later"), known);
+        for (word, priority) in [("low", RequestPriority::Speculative), ("normal", RequestPriority::Background), ("interactive", RequestPriority::Interactive)] {
+            assert_eq!(read(word), Outcome { priority: Some(priority), ..known.clone() });
+        }
+        assert_eq!(outcome(serde_json::json!({})).priority, None);
     }
 
     #[test]

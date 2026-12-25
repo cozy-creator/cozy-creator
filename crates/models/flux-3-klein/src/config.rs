@@ -1,14 +1,10 @@
-//! FLUX.3 Image Klein domain configuration, `DitArchitecture`, `D8` 4081->4096 prompt padding,
+//! FLUX.3 Image Klein domain configuration, `D8` 4081->4096 prompt padding,
 //! and quantization lane policy (`flux-3-klein`).
 
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen_components::manifest::ComponentInspector;
-use tensorfs::format::Component;
-
-use crate::model::derive_manifest_from_author_forward;
+use tensorfs::format::{COZY_ARCH_FLUX3_KLEIN_DIT, Component, Header, V2_REQUIRED_ERROR};
 
 pub const FLUX3_PATCH_PX: u32 = 16;
 pub const FLUX3_DEFAULT_ALPHA: f64 = 16.0;
@@ -96,88 +92,45 @@ impl Flux3KleinConfig {
             && (self.mlp_ratio - c.mlp_ratio).abs() < 1e-5
     }
 
-    /// Infer exact [`Flux3KleinConfig`] from a `tensorfs::format::Component` regardless of tensor order.
-    pub fn from_component(component: &Component) -> strassen::Result<Self> {
-        let mut cfg = Self::base();
-        let insp = ComponentInspector::new(component);
-        let img_m = insp.count_indexed_prefix("mode_blocks.image.");
-        let cond_m = insp.count_indexed_prefix("mode_blocks.image_cond.");
-        let txt_m = insp.count_indexed_prefix("txt_mode_blocks.");
-        let single_n = insp.count_indexed_prefix("single_transformer_blocks.");
+    /// Canonical variant label for this validated configuration.
+    pub fn variant_name(&self) -> String {
+        if self.matches_canonical_dims() {
+            if self.flow_map { "flux-3-klein-distilled".into() } else { "flux-3-klein-base".into() }
+        } else {
+            format!("flux-3-klein-custom-{}m-{}s-d{}-{}", self.num_mode_blocks, self.num_single_blocks, self.dim, if self.flow_map { "flow" } else { "base" })
+        }
+    }
 
-        let mut inferred_dim = None;
-        if let Some((d, ic)) = insp.shape_2d("x_embedders.image.weight") { inferred_dim = Some(d); cfg.in_channels = ic; }
-        if let Some((d, cc)) = insp.shape_2d("x_embedders.image_cond.weight") { inferred_dim.get_or_insert(d); cfg.cond_in_channels = cc; }
-        if let Some((oc, d)) = insp.shape_2d("proj_out.weight") { cfg.out_channels = oc; inferred_dim.get_or_insert(d); }
-        if let Some((d, jad)) = insp.shape_2d("context_embedder.weight") { inferred_dim.get_or_insert(d); cfg.joint_attention_dim = jad; }
-        if let Some((d, td)) = insp.shape_2d("timestep_embedder.linear_1.weight") { inferred_dim.get_or_insert(d); cfg.timestep_channels = td; }
-        let inferred_hd = insp
-            .shape_1d("mode_blocks.image.0.attn.norm_q.weight")
-            .or_else(|| insp.shape_1d("single_transformer_blocks.0.attn.norm_q.weight"));
-        let inferred_ff = insp
-            .shape_2d("mode_blocks.image.0.ff.linear_out.weight")
-            .or_else(|| insp.shape_2d("single_transformer_blocks.0.ff.linear_out.weight"))
-            .map(|(d, ff)| { inferred_dim.get_or_insert(d); ff });
-
-        if let Some(v) = insp.get_usize("in_channels") { cfg.in_channels = v; }
-        if let Some(v) = insp.get_usize("cond_in_channels") { cfg.cond_in_channels = v; }
-        if let Some(v) = insp.get_usize("out_channels") { cfg.out_channels = v; }
-        if let Some(v) = insp.get_usize("joint_attention_dim") { cfg.joint_attention_dim = v; }
-        if let Some(v) = insp.get_usize("timestep_channels").or_else(|| insp.get_usize("timestep_embed_dim")) { cfg.timestep_channels = v; }
-        if let Some(v) = insp.get_usize("attention_head_dim").or(inferred_hd) { cfg.head_dim = v; }
-        if let Some(v) = insp.get_usize("num_attention_heads").or_else(|| insp.get_usize("num_heads")) {
-            cfg.num_heads = v;
-            cfg.dim = insp.get_usize("dim").or(inferred_dim).unwrap_or_else(|| cfg.num_heads.saturating_mul(cfg.head_dim));
-        } else if let Some(d) = insp.get_usize("dim").or(inferred_dim) {
-            if cfg.head_dim == 0 || !d.is_multiple_of(cfg.head_dim) {
-                return Err(strassen::Error::Config(format!("Flux3 dim ({d}) not divisible by head_dim ({})", cfg.head_dim)));
-            }
-            cfg.dim = d;
-            cfg.num_heads = d / cfg.head_dim;
-        }
-        if let Some(v) = insp.get_f64("mlp_ratio") {
-            cfg.mlp_ratio = v as f32;
-        } else if let Some(ff) = inferred_ff {
-            if cfg.dim == 0 { return Err(strassen::Error::Config("Flux3 inferred dim is zero".into())); }
-            cfg.mlp_ratio = (ff as f64 / cfg.dim as f64) as f32;
-        }
-        if let Some(v) = insp.get_usize("num_mode_blocks").or_else(|| insp.get_usize("num_layers")).or(img_m).or(cond_m).or(txt_m) {
-            cfg.num_mode_blocks = v;
-        }
-        if let Some(v) = insp.get_usize("num_single_blocks").or_else(|| insp.get_usize("num_single_layers")).or(single_n) {
-            cfg.num_single_blocks = v;
-        }
-        if let Some(v) = insp.get_f64("eps") { cfg.eps = v as f32; }
-        if let Some(v) = insp.get_f64("rope_theta") { cfg.rope_theta = v; }
-        if let Some(arr) = insp.config_json().get("axes_dims_rope").and_then(serde_json::Value::as_array) {
-            if arr.len() != 4 {
-                return Err(strassen::Error::Config(format!("axes_dims_rope must have 4 entries, got {}", arr.len())));
-            }
-            for (i, item) in arr.iter().enumerate() {
-                cfg.axes_dims_rope[i] = item.as_u64().ok_or_else(|| strassen::Error::Config(format!("axes_dims_rope[{i}] must be integer")))? as usize;
-            }
-        } else if cfg.head_dim != FLUX3_ROPE_AXES_DIMS.iter().sum::<usize>() {
-            let per = (cfg.head_dim / 4) & !1;
-            cfg.axes_dims_rope = [per, per, per, cfg.head_dim.saturating_sub(per * 3)];
-        }
-        cfg.flow_map = insp.get_bool("flow_map").unwrap_or_else(|| insp.has_prefix("target_timestep_embedder."));
-        if img_m.is_some() && cond_m.is_some() && txt_m.is_some() && (img_m != cond_m || img_m != txt_m) {
-            return Err(strassen::Error::Config(format!("inconsistent FLUX.3 mode block counts: image={img_m:?}, image_cond={cond_m:?}, txt={txt_m:?}")));
-        }
+    /// Deserialize and validate [`Flux3KleinConfig`] directly from a `cozytensors/2` component's
+    /// canonical typed `config` JSON (zero tensor-shape heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> strassen::Result<Self> {
+        let cfg: Self = component.config_as().map_err(|e| {
+            strassen::Error::Config(format!(
+                "invalid Flux3KleinConfig in cozytensors/2 component {:?}: {e}",
+                component.name
+            ))
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
-}
 
-/// Quick structural detector identifying a FLUX.3 Klein transformer component.
-pub fn looks_like_flux3_klein_component(component: &Component) -> bool {
-    let insp = ComponentInspector::new(component);
-    insp.has_tensor("mode_blocks.image.0.attn.to_q.weight")
-        && insp.has_tensor("mode_blocks.image_cond.0.attn.to_q.weight")
-        && insp.has_tensor("txt_mode_blocks.0.attn.to_q.weight")
-        && insp.has_tensor("early_stream_modulations.image.linear.weight")
-        && insp.has_tensor("single_stream_modulations.image.linear.weight")
-        && insp.has_tensor("single_transformer_blocks.0.attn.to_q.weight")
+    /// Validate a `cozytensors/2` header's `arch` tag (`cozy.flux_3_klein.dit/1`) and deserialize
+    /// [`Flux3KleinConfig`] from `component_name`.
+    pub fn from_v2_header(header: &Header, component_name: &str) -> strassen::Result<Self> {
+        if !header.is_v2() {
+            return Err(strassen::Error::Weights(V2_REQUIRED_ERROR.to_owned()));
+        }
+        let arch = header.component_arch(component_name);
+        if arch != Some(COZY_ARCH_FLUX3_KLEIN_DIT) {
+            return Err(strassen::Error::Config(format!(
+                "component {component_name:?}: expected arch {COZY_ARCH_FLUX3_KLEIN_DIT:?}, found {arch:?}"
+            )));
+        }
+        let comp = header.component(component_name).ok_or_else(|| {
+            strassen::Error::Weights(format!("missing component {component_name:?}"))
+        })?;
+        Self::from_config(comp)
+    }
 }
 
 /// Whether a FLUX.3 Klein tensor key is a quantizable linear weight.
@@ -198,33 +151,4 @@ pub fn default_steps(variant: &str, turbo: bool) -> usize {
 
 pub fn default_guidance(variant: &str, turbo: bool) -> f32 {
     if turbo || variant.contains("distilled") || variant.contains("turbo") { 1.0 } else { FLUX3_BASE_DEFAULT_GUIDANCE }
-}
-
-/// FLUX.3 Klein `DitArchitecture` descriptor whose manifest derives from [`crate::model::flux3_klein_forward`].
-#[derive(Debug, Clone)]
-pub struct Flux3KleinModel { pub config: Flux3KleinConfig }
-
-impl Flux3KleinModel {
-    pub fn new(config: Flux3KleinConfig) -> strassen::Result<Self> { config.validate()?; Ok(Self { config }) }
-    pub fn distilled() -> Self { Self { config: Flux3KleinConfig::distilled() } }
-    pub fn base() -> Self { Self { config: Flux3KleinConfig::base() } }
-    pub fn from_component(component: &Component) -> strassen::Result<Self> { Self::new(Flux3KleinConfig::from_component(component)?) }
-    pub fn expected_tensors(&self) -> Vec<ExpectedTensor> { derive_manifest_from_author_forward(&self.config).expect("validated Flux3KleinConfig").0 }
-    pub fn block_groups(&self) -> Vec<BlockGroupSpec> { derive_manifest_from_author_forward(&self.config).expect("validated Flux3KleinConfig").1 }
-    pub fn component_name(&self) -> &'static str { "transformer" }
-    pub fn variant_name(&self) -> String {
-        if self.config.matches_canonical_dims() {
-            if self.config.flow_map { "flux-3-klein-distilled".into() } else { "flux-3-klein-base".into() }
-        } else {
-            format!("flux-3-klein-custom-{}m-{}s-d{}-{}", self.config.num_mode_blocks, self.config.num_single_blocks, self.config.dim, if self.config.flow_map { "flow" } else { "base" })
-        }
-    }
-}
-
-impl DitArchitecture for Flux3KleinModel {
-    fn family(&self) -> &'static str { "flux3-klein" }
-    fn variant_name(&self) -> String { Self::variant_name(self) }
-    fn component_name(&self) -> &'static str { Self::component_name(self) }
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> { Self::expected_tensors(self) }
-    fn block_groups(&self) -> Vec<BlockGroupSpec> { Self::block_groups(self) }
 }

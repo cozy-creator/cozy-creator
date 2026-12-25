@@ -76,7 +76,7 @@ pub use crate::entrypoint_pkg::{
     EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn,
     PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn, ResolvedRequestAdapters,
     SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
-    TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec,
+    TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec, slot_config_extractor,
 };
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
@@ -145,7 +145,7 @@ pub use crate::weights::{
     INVOKE_UNBOUND_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
-    load_checkpoint_tokenizer, mount_typed_checkpoint_component, prefetch_checkpoint_needs,
+    load_checkpoint_tokenizer, prefetch_checkpoint_needs,
     serialize_component_tensors_to_safetensors,
 };
 

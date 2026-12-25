@@ -553,18 +553,6 @@ paths:
         '423':
           description: '`vault_locked`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
-  /v1/outputs/unsaved:
-    get:
-      summary: >-
-        Lists non-ephemeral completed run outputs across all accessible unlocked vault scopes not yet marked durably saved (`POST /v1/outputs/saved`).
-      operationId: list_unsaved_outputs
-      responses:
-        '200':
-          description: Unsaved outputs currently held on this machine
-          content: {application/json: {schema: {type: object}}}
-        '423':
-          description: '`vault_locked`'
-          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vault-scopes/{scope}/unlock:
     parameters:
       - {name: scope, in: path, required: true, description: '`project:<opaque_id>` or `scratch:<opaque_id>`', schema: {type: string}}
@@ -588,11 +576,13 @@ paths:
     parameters:
       - {name: scope, in: path, required: true, description: '`project:<opaque_id>` or `scratch:<opaque_id>`', schema: {type: string}}
     post:
-      summary: Locks an encrypted worker vault scope, flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
+      summary: >-
+        The caller has an encrypted worker vault scope open no more. With nobody else who uses it, it's locked, now or when what
+        goes on in it is over: flushes `journal.czvb1`, drops SQLite and zeroizes RAM keys.
       operationId: lock_vault_scope
       responses:
         '200':
-          description: Vault scope locked
+          description: Left; `locked` says whether the scope is locked now
           content: {application/json: {schema: {type: object}}}
         '400':
           description: '`invalid_project_scope`'
@@ -601,7 +591,7 @@ paths:
           description: '`vault_scope_not_found`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '409':
-          description: '`vault_not_sealed` or `vault_scope_busy`'
+          description: '`vault_not_sealed`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/runs/{id}/events:
     get:
@@ -803,7 +793,7 @@ paths:
       operationId: rotate_vault
       requestBody:
         required: true
-        description: 'The new keybag and snapshot, and in `replaces` the `ETag` of the keybag they replace'
+        description: 'The new keybag and snapshot, in `replaces` the `ETag` of the keybag they replace, and in `last_entry` the id of the last entry of the log they replace (`null` if it has none)'
         content: {application/json: {schema: {type: object}}}
       responses:
         '200':
@@ -819,7 +809,7 @@ paths:
           description: '`vault_sync_disabled`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '409':
-          description: '`vault_rotation_conflict`, `vault_rotation_incomplete`, or `vault_keybag_changed` (another computer replaced the keybag it names)'
+          description: '`vault_rotation_conflict` (the log ends with another entry than it names), `vault_rotation_incomplete`, or `vault_keybag_changed` (the keybag it names was replaced)'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vaults/{vault_id}/log:
     parameters:
@@ -1457,6 +1447,10 @@ components:
             identity). Empty from a machine that predates it.
         memoized: {type: boolean, description: 'Answered from a result this machine held: nothing ran.'}
         outputs: {type: array, items: {$ref: '#/components/schemas/Product'}}
+        priority:
+          type: string
+          enum: [speculative, background, interactive]
+          description: 'The priority it was scheduled at, whatever it asked for. Absent from a machine that predates it.'
         reason: {oneOf: [{$ref: '#/components/schemas/Reason'}, {type: 'null'}]}
         result:
           description: The result, canonical JSON, assets as digests.
@@ -1754,6 +1748,7 @@ components:
             When it began executing (`running`), Unix ms: its time counts from here, never its queue's. 0
             before it does.
           minimum: 0
+        starting_at_ms: {type: integer, format: int64, description: "When it last left this machine's line, Unix ms. 0 until it first does.", minimum: 0}
         state: {type: string, description: 'queued, preparing, needs_access (a restart interrupted its preparation: the same id and spec sent again bring its access), starting (out of its queue, its executor starting: `waiting` says what it does, `importing <package>`, `starting the executor`), running, succeeded, failed, canceled'}
         waiting: {type: string, description: 'Why a queued run waits, for people.'}
         waiting_for:
@@ -1960,6 +1955,7 @@ components:
         drive_bytes_per_s: {type: number, description: "What its downloads read off its datacenter's NFS drive, bytes a second, once 1 GiB came; 0 before; absent: it has no drive (cl-1282)."}
         serving_gpus: {type: integer, format: int32, minimum: 0, description: The most GPUs side by side in service.}
         nvlink: {type: boolean, description: Its GPUs talk over NVLink.}
+        files_memory_bytes: {type: integer, description: "The most room one run of an encrypted project may take for its files, on a machine that keeps them only in memory."}
         ahead:
           type: array
           items: {$ref: '#/components/schemas/RunState'}

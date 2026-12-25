@@ -80,12 +80,15 @@ pub(crate) struct FieldArgs {
     pub(crate) min_length: Option<(usize, Span)>,
     pub(crate) max_length: Option<(usize, Span)>,
     pub(crate) choices: Option<ChoicesSpec>,
+    pub(crate) choice: Option<Span>,
     pub(crate) staged_media: Option<(Vec<MediaKindArg>, Span)>,
     pub(crate) max_items: Option<(usize, Span)>,
     pub(crate) flatten: Option<Span>,
     pub(crate) omissible: bool,
     pub(crate) advanced: bool,
+    pub(crate) prose: bool,
     pub(crate) hidden: bool,
+    pub(crate) inferable: bool,
     pub(crate) type_json: Option<Expr>,
     pub(crate) extra_json: Option<Expr>,
 }
@@ -346,12 +349,15 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
         min_length: None,
         max_length: None,
         choices: None,
+        choice: None,
         staged_media: None,
         max_items: None,
         flatten: None,
         omissible: false,
         advanced: false,
+        prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
     };
@@ -446,6 +452,15 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
                         parenthesized!(content in input);
                         out.choices = Some(parse_choices(&content, key.span())?);
                     }
+                    "choice" => {
+                        if out.choice.is_some() {
+                            return Err(syn::Error::new(
+                                key.span(),
+                                "duplicate `choice` in #[cozy(...)]",
+                            ));
+                        }
+                        out.choice = Some(key.span());
+                    }
                     "staged_media" => {
                         if out.staged_media.is_some() {
                             return Err(syn::Error::new(
@@ -508,11 +523,29 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
                     "omissible" => {
                         out.omissible = true;
                     }
+                    "prose" => {
+                        out.prose = true;
+                    }
                     "advanced" => {
                         out.advanced = true;
                     }
                     "hidden" => {
                         out.hidden = true;
+                    }
+                    "inferable" => {
+                        if out.inferable {
+                            return Err(syn::Error::new(
+                                key.span(),
+                                "duplicate `inferable` in #[cozy(...)]",
+                            ));
+                        }
+                        if input.peek(Token![=]) {
+                            return Err(syn::Error::new(
+                                key.span(),
+                                "`inferable` is a boolean flag (`#[cozy(inferable)]`); document model-specific parameter guidance in PROMPT_GUIDE.md",
+                            ));
+                        }
+                        out.inferable = true;
                     }
                     "gt" => {
                         input.parse::<Token![=]>()?;

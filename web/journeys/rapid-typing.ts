@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test"
-import { createScratchProject, PageHealthGuard, readInspection, runCozy, StepScreenshots, waitForCanvasReady } from "./harness"
+import { createScratchProject, PageHealthGuard, readInspection, runCozy, StepScreenshots, VIDEO_TOOL, waitForCanvasReady } from "./harness"
+import { buildVideoShotYaml } from "./video-verify"
 
 const WORDS = "Ocean waves break against red lighthouse rocks. The camera pans slowly with the spray as the surf roars."
 // Over 200 zero-delay keystrokes deterministically crosses React's 50-update depth limit if any
@@ -33,25 +34,12 @@ test("rapid keyboard edits survive focus and save without React errors", async (
   }
 })
 
-test("rapid keyboard edits on ltx-2.5 video card with Off (Raw) survive focus and save without React errors", async ({ page }, info) => {
+test("rapid keyboard edits on a video card with Off (Raw) survive focus and save without React errors", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("rapid-typing-video", info)
   const scratch = createScratchProject("typing_video")
   try {
-    runCozy(
-      ["apply", "-f", "-"],
-      scratch.projectDir,
-      `shot:
-  kind: video
-  ltx-2.5/generate:
-    prompt: ""
-    duration_s: 2
-    resolution: 720p
-    aspect_ratio: "16:9"
-    audio: true
-    seed: 12345
-`,
-    )
+    runCozy(["apply", "-f", "-"], scratch.projectDir, buildVideoShotYaml("shot", VIDEO_TOOL, "", 12345).yaml)
     await page.goto(scratch.url)
     await waitForCanvasReady(page)
     await expect.poll(() => readInspection(page, (i) => i.names())).toEqual(["shot"])

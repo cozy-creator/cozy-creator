@@ -1013,15 +1013,15 @@ impl Client {
             if !retried.status().is_client_error() && !retried.status().is_server_error() {
                 return Ok(retried);
             }
-            let (retry_status, retry_path) = (retried.status(), retried.url().path().to_owned());
-            let retry_error = Error::refused(retried).await;
-            if retry_status.is_server_error() {
-                tracing::warn!(status = %retry_status, path = retry_path, "the Hub failed: {retry_error}");
+            let status = retried.status();
+            let error = Error::refused(retried).await;
+            if status.is_server_error() {
+                failed(status, &path, &error);
             }
-            return Err(retry_error);
+            return Err(error);
         }
         if status.is_server_error() {
-            tracing::warn!(%status, path, "the Hub failed: {error}");
+            failed(status, &path, &error);
         }
         Err(error)
     }
@@ -1115,7 +1115,7 @@ impl Client {
         let (method, path) = (request.method().clone(), request.url().path().to_owned());
         let response = self.http.execute(request).await.map_err(|e| {
             let error = Error::unanswered(&e);
-            tracing::warn!(%method, path, "the Hub did not answer: {error}");
+            tracing::warn!(%method, path = asks(&path), "the Hub did not answer: {error}");
             error
         })?;
         crate::hub::workload::observe(response.url(), response.headers());
@@ -1163,6 +1163,16 @@ impl Client {
         }
         Ok((request, bearer))
     }
+}
+
+/// What a log line says of a call to `path`: `/v1/packages`, without the package.
+fn asks(path: &str) -> &str {
+    path.match_indices('/').nth(2).map_or(path, |(at, _)| &path[..at])
+}
+
+fn failed(status: StatusCode, path: &str, error: &Error) {
+    let code = if let Error::Hub { code, .. } = error { code } else { "" };
+    tracing::warn!(%status, path = asks(path), code, "the Hub failed");
 }
 
 /// Replace the generic JSON preference; appending another Accept value leaves the

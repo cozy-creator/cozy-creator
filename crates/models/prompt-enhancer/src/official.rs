@@ -266,43 +266,72 @@ pub fn format_official_prompts(
     (system, user)
 }
 
-/// Unwraps structured output envelopes emitted by official native prompt enhancers.
-pub fn unwrap_native_output(cfg: NativeOutputUnwrapSpec, raw: &str) -> String {
+/// Structured result of unwrapping a native prompt rewriter's output envelope (`xs-291`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeUnwrapResult {
+    pub prompt: String,
+    pub aspect_ratio: Option<String>,
+}
+
+/// Unwraps structured output envelopes emitted by official native prompt enhancers, preserving
+/// prompt text AND any declared aspect-ratio parameter (`aspect_key` taking precedence over
+/// `ratio_follow_key`).
+pub fn unwrap_native_output_structured(
+    cfg: NativeOutputUnwrapSpec,
+    raw: &str,
+) -> NativeUnwrapResult {
     let cleaned = api::think::strip_think_blocks(raw);
     let trimmed = cleaned.trim();
     match cfg {
-        NativeOutputUnwrapSpec::None => trimmed.to_owned(),
-        NativeOutputUnwrapSpec::JsonField(keys) => {
-            extract_json_string_field(trimmed, keys).unwrap_or_else(|| trimmed.to_owned())
-        }
-        NativeOutputUnwrapSpec::LastJsonObject { prompt_keys, .. } => {
-            extract_last_json_string_field(trimmed, prompt_keys)
-                .unwrap_or_else(|| trimmed.to_owned())
+        NativeOutputUnwrapSpec::None => NativeUnwrapResult {
+            prompt: trimmed.to_owned(),
+            aspect_ratio: None,
+        },
+        NativeOutputUnwrapSpec::JsonField(keys) => NativeUnwrapResult {
+            prompt: extract_json_string_field(trimmed, keys).unwrap_or_else(|| trimmed.to_owned()),
+            aspect_ratio: None,
+        },
+        NativeOutputUnwrapSpec::LastJsonObject {
+            prompt_keys,
+            aspect_key,
+            ratio_follow_key,
+        } => {
+            let Some(map) =
+                api::param_inference::extract_last_json_object_with_any_key(trimmed, prompt_keys)
+            else {
+                return NativeUnwrapResult {
+                    prompt: trimmed.to_owned(),
+                    aspect_ratio: None,
+                };
+            };
+            let prompt = first_non_empty_string(&map, prompt_keys)
+                .unwrap_or_else(|| trimmed.to_owned());
+            let extract_aspect = |key: Option<&str>| -> Option<String> {
+                let k = key?;
+                let raw_val = map.get(k)?.as_str()?.trim();
+                api::param_inference::is_valid_aspect_ratio(raw_val).then(|| raw_val.to_owned())
+            };
+            let aspect_ratio =
+                extract_aspect(aspect_key).or_else(|| extract_aspect(ratio_follow_key));
+            NativeUnwrapResult {
+                prompt,
+                aspect_ratio,
+            }
         }
     }
+}
+
+/// Unwraps structured output envelopes emitted by official native prompt enhancers.
+pub fn unwrap_native_output(cfg: NativeOutputUnwrapSpec, raw: &str) -> String {
+    unwrap_native_output_structured(cfg, raw).prompt
 }
 
 fn extract_json_string_field(text: &str, keys: &[&str]) -> Option<String> {
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) {
         return first_non_empty_string(&map, keys);
     }
-    extract_last_json_string_field(text, keys)
-}
-
-fn extract_last_json_string_field(text: &str, keys: &[&str]) -> Option<String> {
-    let mut best = None;
-    for (idx, ch) in text.char_indices() {
-        if ch != '{' {
-            continue;
-        }
-        let mut de = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
-        if let Some(Ok(Value::Object(map))) = de.next()
-            && let Some(found) = first_non_empty_string(&map, keys)
-        {
-            best = Some(found);
-        }
-    }
-    best
+    api::param_inference::extract_last_json_object_with_any_key(text, keys)
+        .and_then(|map| first_non_empty_string(&map, keys))
 }
 
 fn first_non_empty_string(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -422,5 +451,38 @@ mod tests {
             ),
             "final"
         );
+    }
+
+    #[test]
+    fn unwrap_native_output_structured_extracts_wh_ratio_and_ratio_follow() {
+        let spec = NativeOutputUnwrapSpec::LastJsonObject {
+            prompt_keys: &["rewritten_prompt", "rewrited_prompt", "prompt"],
+            aspect_key: Some("wh_ratio"),
+            ratio_follow_key: Some("ratio_follow"),
+        };
+
+        // 1. `wh_ratio` extracted and takes precedence over `ratio_follow`.
+        let r1 = unwrap_native_output_structured(
+            spec,
+            r#"{"rewritten_prompt":"A wide panoramic sunset.","wh_ratio":"16:9","ratio_follow":"1:1"}"#,
+        );
+        assert_eq!(r1.prompt, "A wide panoramic sunset.");
+        assert_eq!(r1.aspect_ratio.as_deref(), Some("16:9"));
+
+        // 2. Falls back to `ratio_follow` when `wh_ratio` is absent or non-ratio.
+        let r2 = unwrap_native_output_structured(
+            spec,
+            r#"{"rewritten_prompt":"A tall portrait.","wh_ratio":"auto","ratio_follow":"9:16"}"#,
+        );
+        assert_eq!(r2.prompt, "A tall portrait.");
+        assert_eq!(r2.aspect_ratio.as_deref(), Some("9:16"));
+
+        // 3. Non-ratio `ratio_follow` sentinel (e.g. `"follow"` or boolean) yields `None`.
+        let r3 = unwrap_native_output_structured(
+            spec,
+            r#"{"rewritten_prompt":"Keep composition.","ratio_follow":"follow"}"#,
+        );
+        assert_eq!(r3.prompt, "Keep composition.");
+        assert_eq!(r3.aspect_ratio, None);
     }
 }

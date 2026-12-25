@@ -109,9 +109,6 @@ struct RunArgs {
     /// Skip automatic prompt enhancement and send the prompt verbatim.
     #[arg(long = "no-enhance", visible_alias = "raw")]
     no_enhance: bool,
-    /// Enable strict live StepVerifier qualification mode (fails on any plan drift).
-    #[arg(long = "verify-plan")]
-    verify_plan: bool,
 }
 
 impl RunArgs {
@@ -434,7 +431,6 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
                 args.detach,
                 args.rewriter,
                 args.no_enhance,
-                args.verify_plan,
             )
             .await;
         }
@@ -539,6 +535,7 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
     let mut input = match &args.input_file {
         Some(file) => {
             let (input, dir) = read_input(ctx, file, cwd)?;
+            sender.independent(&api::target::spelled(&file.to_string_lossy(), cwd, &ctx.user_home), false).await?;
             paths.add_all(&Value::Object(input.clone()), &dir, &format!("--input {}", file.display())).await?;
             Some(input)
         }
@@ -573,7 +570,6 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         stays: args.stays,
         rewriter: args.rewriter.clone(),
         no_enhance: args.no_enhance,
-        verify_plan: args.verify_plan,
         plain: false,
     })
 }
@@ -1018,6 +1014,28 @@ fn print_functions(ctx: &Context, target: &Target) {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// cl-1585: a file of an encrypted project goes into no plain project's run, whichever way it's named; into one of its own it does.
+    #[tokio::test]
+    async fn a_run_takes_an_encrypted_projects_file_only_where_it_stays_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        for name in ["film", "plain"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("request.yaml"), "prompt: some words\n").unwrap();
+        }
+        std::fs::write(dir.join("film/a.png"), "png").unwrap();
+        let (ctx, _) = crate::send::tests::two_encrypted_and_a_plain_project(&dir);
+        let ask = async |project: &str, given: &[&str]| {
+            let parsed = Command::try_parse_from(["run", "sdxl/generate"].iter().chain(given)).unwrap();
+            request(&ctx, &parsed.args.run, "sdxl/generate".into(), None, &dir.join(project), project.into()).await
+        };
+        for given in [["--file", "../film/a.png"].as_slice(), &["image=../film/a.png"], &["refs:=[\"../film/a.png\"]"], &["--input", "../film/request.yaml"]] {
+            assert_eq!(ask("plain", given).await.unwrap_err().code, "project_source_scope", "{given:?}");
+            ask("film", given).await.unwrap();
+        }
+        ask("plain", &["--input", "request.yaml"]).await.unwrap();
+    }
 
     #[derive(Parser, Debug)]
     struct Command {

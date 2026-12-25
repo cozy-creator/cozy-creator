@@ -17,7 +17,7 @@
 //! - The KV and the tensor table become `<file>.json` beside where the GGUF was; `export::gguf`
 //!   rebuilds the file from it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 
@@ -27,7 +27,7 @@ use serde_json::Value as Json;
 
 use crate::err::{refuse, Code, Result};
 use crate::format::decode::ggml::{blocks_shape, Type};
-use crate::format::{Dtype, Encoding};
+use crate::format::{Dtype, Encoding, GgufWords};
 use crate::gguf_names;
 
 /// The dtype of an unblocked ggml type, stored as a plain tensor.
@@ -173,6 +173,16 @@ impl At for File {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.read_exact_at(buf, offset)
             .map_err(|e| crate::err::classify_io("read a GGUF", e))
+    }
+}
+
+/// The first bytes of a file of that length, its header among them.
+impl At for (&File, u64) {
+    fn size(&self) -> u64 {
+        self.1
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        At::read_at(self.0, offset, buf)
     }
 }
 
@@ -492,6 +502,42 @@ pub(crate) struct Meta {
     pub tensors: Vec<Row>,
 }
 
+impl Meta {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("the record serializes")
+    }
+
+    /// What to say of its own tokenizer, where no other is there: that this version doesn't know its kind, or that the file
+    /// doesn't say of which it is.
+    pub(crate) fn tokenizer_doubt(&self) -> Option<String> {
+        let text = |key: &str| self.kv.iter().find(|(name, ..)| name == key).and_then(|(.., value)| value.as_str());
+        text("tokenizer.ggml.model").filter(|model| *model == "gpt2")?;
+        let kind = text("tokenizer.ggml.pre").unwrap_or_default();
+        match GgufWords::named(kind) {
+            None => Some(format!(
+                "this version of Cozy doesn't know its kind of tokenizer ({kind:?}), so it can't run it as a language model"
+            )),
+            Some(_) if matches!(kind, "" | "default") => Some(
+                "the file doesn't say how its tokenizer cuts a text into words. As a language model it may answer worse than it \
+                 should. If it does, take the model from the repository the file was made from, which has its tokenizer.json"
+                    .to_owned(),
+            ),
+            Some(_) => None,
+        }
+    }
+
+    /// With each tensor under the key it is stored by (`kept`: by its planned one), and no place for one whose bytes changed.
+    pub(crate) fn stored(mut self, kept: &BTreeMap<&str, &str>) -> Meta {
+        for row in &mut self.tensors {
+            let all = row.from.iter_mut().all(|(_, key, _)| kept.get(key.as_str()).map(|to| *key = (*to).to_owned()).is_some());
+            if !all {
+                row.from.clear();
+            }
+        }
+        self
+    }
+}
+
 /// One GGUF tensor: its bytes are its sources' concatenated, then rows re-permuted when
 /// `permute` names llama's head count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,7 +547,7 @@ pub(crate) struct Row {
     #[serde(rename = "type")]
     pub ty: String,
     pub ne: Vec<u64>,
-    /// `[component, key, role]`; role `""` for a plain tensor.
+    /// `[component, key, role]`; role `""` for a plain tensor. None when its import changed its bytes.
     pub from: Vec<(String, String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permute: Option<u64>,

@@ -305,79 +305,26 @@ pub(crate) struct ChatExecution {
     pub(crate) effective_priority: Option<::api::machine::RequestPriority>,
 }
 
-#[derive(Default)]
-struct RunningAttempts {
-    priorities: std::collections::HashMap<(String, String), ::api::machine::RequestPriority>,
-}
-
-impl RunningAttempts {
-    fn observe(&mut self, id: &RunId, machine: &str, queue: &[::api::machine::Queued]) {
-        for entry in queue {
-            if entry.own && entry.running && crate::store::calcifer_id(&entry.run) == id.as_str() {
-                self.priorities.insert((machine.to_owned(), entry.run.clone()), entry.priority);
-            }
+impl ChatExecution {
+    /// Of a run on `machine` that ended with `outcome`; empty unless it ran there and succeeded.
+    pub(crate) fn of(machine: String, outcome: &::api::machine::Outcome) -> Self {
+        if outcome.status != "succeeded" || outcome.memoized {
+            return Self::default();
         }
-    }
-
-    fn observe_machines(&mut self, api: &Api, id: &RunId) {
-        let seen = crate::machines::lock(&api.machines.seen);
-        for (name, state) in seen.iter() {
-            if let Some(queue) = state.frame.as_ref().and_then(|f| f.queue.as_deref()) {
-                self.observe(id, name, queue);
-            }
-        }
-    }
-
-    fn settled(
-        &self,
-        machine: Option<&str>,
-        sent_id: &str,
-        outcome: Option<&::api::machine::Outcome>,
-    ) -> ChatExecution {
-        let Some(machine) = machine.filter(|s| !s.trim().is_empty()) else {
-            return ChatExecution::default();
-        };
-        if !outcome.is_some_and(|o| o.status == "succeeded" && !o.memoized) {
-            return ChatExecution::default();
-        }
-        let key = (machine.to_owned(), sent_id.to_owned());
-        ChatExecution {
-            executed_machine: Some(machine.to_owned()),
-            effective_priority: self.priorities.get(&key).copied(),
-        }
+        Self { executed_machine: Some(machine), effective_priority: outcome.priority }
     }
 }
 
-/// Watch the existing Engine status stream alongside this response. Completed
-/// roots leave the status queue, so retain the observation until the winning
-/// attempt and actual machine are known from the settled run journal.
 pub(crate) async fn complete_chat_with_execution(
     backend: &VlmBackend,
     req: ChatRequest,
 ) -> Result<(String, ChatExecution), Error> {
     let VlmBackend::CalciferRun { api, .. } = backend;
-    let mut changed = api.calcifer.machines_changed();
     let asked = ask(backend, req).await?;
-    let id = asked.guard.id.clone();
-    let mut seen = RunningAttempts::default();
-    seen.observe_machines(api, &id);
-    let mut answer = std::pin::pin!(asked.answer());
-    let out = loop {
-        tokio::select! {
-            answer = &mut answer => break answer?,
-            Ok(()) = changed.changed() => seen.observe_machines(api, &id),
-        }
-    };
-    let execution = api.calcifer.run_store(id.as_str())
-        .and_then(|store| store.run(id.as_str()))
-        .ok()
-        .flatten()
-        .map(|row| {
-            let machine = row.machine.as_deref().map(|name| api.calcifer.machine_name_now(name));
-            seen.settled(machine.as_deref(), row.sent_id().as_str(), row.outcome.as_ref())
-        })
-        .unwrap_or_default();
-    Ok((out, execution))
+    let (project, id) = (asked.run.project_id.clone(), asked.guard.id.clone());
+    let out = asked.answer().await?;
+    let execution = crate::api::find_scoped(api, project.as_deref(), id.as_str()).await.ok().and_then(|row| Some(ChatExecution::of(api.calcifer.machine_name_now(row.machine.as_deref()?), row.outcome.as_ref()?)));
+    Ok((out, execution.unwrap_or_default()))
 }
 
 fn is_canceled(cancel: Option<&watch::Receiver<bool>>) -> bool {
@@ -391,6 +338,13 @@ async fn wait_canceled(cancel: Option<&mut watch::Receiver<bool>>) {
         }
         None => std::future::pending::<()>().await,
     }
+}
+
+/// The code of what a stop of Calcifer cut off: it didn't fail, and what asked for it asks again after the start.
+pub(crate) const STOPPING: &str = "calcifer_stopping";
+
+fn stopping() -> Error {
+    Error::new(Kind::Unavailable, STOPPING, "Calcifer is stopping.")
 }
 
 struct CalciferRunGuard {
@@ -409,15 +363,6 @@ impl Drop for CalciferRunGuard {
     }
 }
 
-/// Outcome of an internal JSON package call (`vlm::run_json_call`), preserving the executing
-/// machine and whether this call provisioned a new rental even on terminal run failure so
-/// callers that rent can reuse the newly rented pod instead of double-renting (`cl-1496`).
-pub(crate) struct JsonCallOutcome {
-    pub result: Result<Value, Error>,
-    pub executed_machine: Option<String>,
-    pub rented_new: bool,
-}
-
 /// A question put to a VLM: its run, followed to its end. Dropped before that, the run is canceled.
 struct Asked {
     guard: CalciferRunGuard,
@@ -429,37 +374,13 @@ struct Asked {
 }
 
 impl Asked {
-    fn execution_facts(&self) -> (Option<String>, bool) {
-        let (calcifer, id) = (&self.guard.api.calcifer, self.guard.id.as_str());
-        let row = calcifer
-            .run_store(id)
-            .and_then(|store| store.run(id))
-            .ok()
-            .flatten();
-        let machine = self
-            .run
-            .machine
-            .clone()
-            .or_else(|| row.as_ref().and_then(|r| r.machine.clone()));
-        let rented_new = row
-            .as_ref()
-            .is_some_and(|r| r.wants.starts_with("new:"));
-        (machine, rented_new)
-    }
-
     /// Awaits terminal completion and returns the settled run's JSON result document.
-    async fn result_value(self) -> Result<Value, Error> {
-        self.into_json_call_outcome().await?.result
-    }
-
-    /// Awaits terminal completion and returns [`JsonCallOutcome`], preserving `executed_machine`
-    /// and `rented_new` even when the run ends in `Failed`/`Canceled` so callers that rent do not
-    /// double-rent a second GPU pod (`cl-1496`).
-    async fn into_json_call_outcome(mut self) -> Result<JsonCallOutcome, Error> {
+    async fn result_value(mut self) -> Result<Value, Error> {
+        let project = self.run.project_id.clone();
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
                 received = self.tail.recv() => received,
-                () = wait_canceled(Some(&mut self.stop)) => return Err(Error::new(Kind::Unavailable, "calcifer_stopping", "Calcifer is stopping.")),
+                () = wait_canceled(Some(&mut self.stop)) => return Err(stopping()),
                 () = wait_canceled(self.cancel.as_mut()) => return Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled.")),
             };
             match received {
@@ -471,42 +392,21 @@ impl Asked {
                 )) if id == self.guard.id => self.run = run,
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(run) = self.record() {
-                        self.run = run;
-                    }
+                    self.run = crate::api::as_it_stands(&self.guard.api, project.as_deref(), &self.guard.id).await?;
                 }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(Error::new(
-                        Kind::Unavailable,
-                        "calcifer_stopping",
-                        "Calcifer is stopping.",
-                    ));
-                }
+                Err(broadcast::error::RecvError::Closed) => return Err(stopping()),
             }
         }
         self.guard.ended = true;
-        let (executed_machine, rented_new) = self.execution_facts();
         if self.run.status != Status::Completed {
-            let said = self
-                .run
-                .reason
-                .as_ref()
-                .map(|reason| reason.message.clone());
-            return Ok(JsonCallOutcome {
-                result: Err(Error::new(
-                    Kind::Unavailable,
-                    "vlm_run_failed",
-                    said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
-                )),
-                executed_machine,
-                rented_new,
-            });
+            let said = self.run.reason.map(|reason| reason.message);
+            return Err(Error::new(
+                Kind::Unavailable,
+                "vlm_run_failed",
+                said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
+            ));
         }
-        Ok(JsonCallOutcome {
-            result: Ok(self.run.result.unwrap_or(Value::Null)),
-            executed_machine,
-            rented_new,
-        })
+        Ok(self.run.result.unwrap_or(Value::Null))
     }
 
     /// Completed raw response text + `finish_reason` from the settled run result.
@@ -524,15 +424,6 @@ impl Asked {
     async fn answer(self) -> Result<String, Error> {
         let done = self.complete().await?;
         Ok(strip_think_blocks(&done.raw_text).trim().to_owned())
-    }
-
-    fn record(&self) -> Option<Run> {
-        let (calcifer, id) = (&self.guard.api.calcifer, self.guard.id.as_str());
-        let row = calcifer
-            .run_store(id)
-            .and_then(|store| store.run(id))
-            .ok()??;
-        calcifer.record(&row).ok()
     }
 }
 
@@ -695,11 +586,7 @@ where
         let received = tokio::select! {
             biased;
             () = wait_canceled(Some(&mut *stop)) => {
-                return Err(Error::new(
-                    Kind::Unavailable,
-                    "calcifer_stopping",
-                    "Calcifer is stopping.",
-                ));
+                return Err(stopping());
             }
             () = wait_canceled(cancel.as_deref_mut()) => {
                 return Err(Error::new(
@@ -804,52 +691,47 @@ fn build_vlm_input(
 /// Invokes a composable Cozy package target (such as `_/prompt-enhancer/enhance` or a custom
 /// third-party `.wasm` prompt enhancer) through Calcifer's unified placement, speculative idle
 /// gating, `preparing: true` retry loop, and cancel-on-drop guard, returning its settled JSON
-/// result document and executing machine name (`cl-1496`).
-#[allow(clippy::too_many_arguments)]
+/// result document (`cl-1496`).
 pub(crate) async fn run_json_call(
     api: &Arc<Api>,
-    project_id: Option<&str>,
-    on: &[On],
-    hub: &str,
-    agreed: Option<&Agreed>,
-    gpus: Option<u32>,
+    place: crate::enhance::Place,
     target: &str,
     input: Map<String, Value>,
-    priority: ::api::machine::RequestPriority,
-    allow_rent: bool,
-    cancel: Option<watch::Receiver<bool>>,
-) -> Result<JsonCallOutcome, Error> {
-    if is_canceled(cancel.as_ref()) {
-        return Err(Error::new(
-            Kind::Conflict,
-            "canceled",
-            "Request was canceled.",
-        ));
-    }
+) -> Result<Value, Error> {
+    let crate::enhance::Place { project, on, placed, hub, speculative, cancel } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
     } else {
         hub.to_owned()
     };
-    let asked = submit_internal_run(
-        api,
-        project_id,
-        on,
-        &hub,
-        agreed,
-        gpus,
-        target,
-        input,
-        Vec::new(),
-        Vec::new(),
-        true,
-        priority,
-        allow_rent,
-        cancel,
-    )
-    .await?;
-    asked.into_json_call_outcome().await
+    let priority = match speculative {
+        true => ::api::machine::RequestPriority::Speculative,
+        false => ::api::machine::RequestPriority::Interactive,
+    };
+    let ended = async {
+        let asked = submit_internal_run(
+            api,
+            project.as_deref(),
+            &on,
+            placed,
+            &hub,
+            None,
+            target,
+            input,
+            Vec::new(),
+            Vec::new(),
+            true,
+            priority,
+            !speculative,
+            cancel,
+        )
+        .await?;
+        asked.result_value().await
+    }
+    .await;
+    // A stop cancels it too (`vlm_routes::project_cancel_signal`), whichever is heard first.
+    ended.map_err(|error| if *api.stop_signal().borrow() { stopping() } else { error })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -895,9 +777,9 @@ async fn ask_calcifer_run(
         api,
         project_id,
         on,
+        false,
         hub,
         agreed,
-        None,
         target,
         input,
         vec![format!("model.model={checkpoint}")],
@@ -915,9 +797,9 @@ async fn submit_internal_run(
     api: &Arc<Api>,
     project_id: Option<&str>,
     on: &[On],
+    placed: bool,
     hub: &str,
     agreed: Option<&Agreed>,
-    gpus: Option<u32>,
     target: &str,
     input: Map<String, Value>,
     terms: Vec<String>,
@@ -983,7 +865,6 @@ async fn submit_internal_run(
         loras,
         project: project_id.map(str::to_owned),
         agreed: if allow_rent { agreed.cloned() } else { None },
-        gpus: gpus.filter(|_| allow_rent),
         no_enhance: true,
         plain,
         ..Default::default()
@@ -994,11 +875,7 @@ async fn submit_internal_run(
 
     let (submitted, guard, tail) = loop {
         if *stop.borrow() {
-            return Err(Error::new(
-                Kind::Unavailable,
-                "calcifer_stopping",
-                "Calcifer is stopping.",
-            ));
+            return Err(stopping());
         }
         if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(Error::new(
@@ -1024,7 +901,7 @@ async fn submit_internal_run(
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
         let (owner, ask) = (api.clone(), ask.clone());
         let submitting = async move {
-            let submitted = crate::runs::request_vlm(&owner, &key, ask, wire_priority).await?;
+            let submitted = crate::runs::request_vlm(&owner, &key, ask, wire_priority, placed).await?;
             let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
             Ok::<_, Error>((submitted, guard))
         };
@@ -1084,52 +961,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn observed_route_uses_only_completed_machine_and_matching_running_attempt() {
-        use ::api::machine::{Outcome, Queued, RequestPriority};
+    fn a_route_says_where_and_at_which_priority_its_chat_ran() {
+        use ::api::machine::{Outcome, RequestPriority};
 
-        let mut attempts = RunningAttempts::default();
-        let id = RunId::mint([42; 12]);
-        let mut root = Queued {
-            own: true,
-            run: id.to_string(),
-            priority: RequestPriority::Interactive,
-            ..Default::default()
-        };
-        let success = Outcome { status: "succeeded".into(), ..Default::default() };
-        let done = |seen: &RunningAttempts| {
-            seen.settled(Some("pod"), id.as_str(), Some(&success))
-        };
-        attempts.observe(&id, "pod", &[root.clone()]);
-        assert_eq!(done(&attempts).effective_priority, None, "only queued");
-        root.running = true;
-        attempts.observe(&id, "elsewhere", &[root.clone()]);
-        root.own = false;
-        attempts.observe(&id, "pod", &[root.clone()]);
-        root.own = true;
-        root.run = RunId::mint([1; 12]).to_string();
-        attempts.observe(&id, "pod", &[root.clone()]);
-        let missing = serde_json::to_value(done(&attempts)).unwrap();
-        assert_eq!(missing, json!({"executed_machine": "pod"}));
-
-        root.run = id.to_string();
-        attempts.observe(&id, "pod", &[root.clone()]);
-        assert_eq!(
-            serde_json::to_value(done(&attempts)).unwrap(),
-            json!({"executed_machine": "pod", "effective_priority": "interactive"})
-        );
-        root.run = format!("{id}~2");
-        assert_eq!(attempts.settled(Some("pod"), &root.run, Some(&success)).effective_priority, None);
-        root.priority = RequestPriority::Background;
-        attempts.observe(&id, "pod", &[root.clone()]);
-        let retry = attempts.settled(Some("pod"), &root.run, Some(&success));
-        assert_eq!(retry.effective_priority, Some(RequestPriority::Background));
-
-        let memo = Outcome { memoized: true, ..success.clone() };
-        for outcome in [Some(&memo), None] {
-            let unseen = attempts.settled(Some("pod"), id.as_str(), outcome);
-            assert_eq!(serde_json::to_value(unseen).unwrap(), json!({}));
-        }
-        assert_eq!(attempts.settled(None, id.as_str(), Some(&success)), ChatExecution::default());
+        let said = |outcome: Outcome| serde_json::to_value(ChatExecution::of("pod".into(), &outcome)).unwrap();
+        let ran = Outcome { status: "succeeded".into(), priority: Some(RequestPriority::Interactive), ..Default::default() };
+        assert_eq!(said(ran.clone()), json!({"executed_machine": "pod", "effective_priority": "interactive"}));
+        assert_eq!(said(Outcome { priority: None, ..ran.clone() }), json!({"executed_machine": "pod"}));
+        assert_eq!(said(Outcome { memoized: true, ..ran.clone() }), json!({}));
+        assert_eq!(said(Outcome { status: "failed".into(), ..ran }), json!({}));
     }
 
     #[test]

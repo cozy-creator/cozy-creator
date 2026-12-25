@@ -354,6 +354,7 @@ fn answer(
         }
         request
     });
+    let rewrites = callable.is_some_and(|callable| crate::enhance::rewrites(&package, interface, callable));
     let next = match function {
         Some(_) => vec![],
         None => public
@@ -367,7 +368,7 @@ fn answer(
             })
             .collect(),
     };
-    Target { package, function, release, release_from, summary, interface: document, functions, contract, request, next }
+    Target { package, function, release, release_from, summary, interface: document, functions, contract, request, rewrites, next }
 }
 
 /// The function local code's run calls: the one named, else its only public one.
@@ -621,7 +622,7 @@ const CACHED_REFRESH_PREFERENCE: Duration = Duration::from_secs(1);
 async fn asked(api: &Api, hub: &str, package: &str) -> Result<Arc<cards::Releases>, Error> {
     let reader = api.machines.hubs.reader(hub)?;
     // A Hub that takes the request and never answers is the client's to end (`hub_slow`, after 30 s of nothing).
-    Ok(Arc::new(cards::releases(&reader, package).await.inspect_err(|e| tracing::warn!("{package}'s releases at {hub}: {e}"))?))
+    Ok(Arc::new(cards::releases(&reader, package).await.inspect_err(|_| tracing::warn!("a package's releases at {hub} are unread"))?))
 }
 
 impl Releases {

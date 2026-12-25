@@ -33,6 +33,7 @@ fn portable_input(dir: &Path) {
                     None,
                 )
                 .unwrap();
+            component.set_arch("cozy.test/1").unwrap();
             component
                 .put(
                     "weight",

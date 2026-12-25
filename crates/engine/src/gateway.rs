@@ -110,7 +110,7 @@ async fn forward(request: Request) -> Response {
             asked = true;
             continue;
         }
-        tracing::info!(origin = %capability.origin(), %method, path = request.uri().path(), status = answer.status().as_u16(), "an executor's read, through the gateway");
+        tracing::info!(origin = %capability.origin(), %method, status = answer.status().as_u16(), "an executor's read, through the gateway");
         let mut response = Response::builder().status(answer.status().as_u16());
         for (name, value) in answer.headers().iter().filter(|(name, _)| !own(name) || *name == header::CONTENT_LENGTH) {
             response = response.header(name, value);

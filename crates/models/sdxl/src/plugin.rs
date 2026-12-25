@@ -43,7 +43,7 @@ use strassen::tensor::{DType, Layout, Tensor};
 use strassen::DenoiseGeometry;
 use strassen_components::media::encode_image_rgba;
 use strassen_media::aspect::{DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair};
-use strassen_media::edit_frame::{EditFrame, PreparedEditFrame, prepare_edit_frame};
+use strassen_media::edit_frame::{EditFrame, PreparedEditFrame, is_pure_outpaint, prepare_edit_frame};
 use strassen_media::fit::SizeRule;
 use strassen_media::image::{
     ImageOutputFormat, decode_image_file_rgb, decode_image_file_rgba, f32_chw_to_rgba_u8,
@@ -1020,12 +1020,7 @@ fn convert_and_validate_edit_frame(raw: Option<CatalogEditFrame>) -> Result<Opti
     let Some(f) = raw else {
         return Ok(None);
     };
-    let frame = EditFrame {
-        x: f.x,
-        y: f.y,
-        w: f.w,
-        h: f.h,
-    };
+    let frame = EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior);
     frame.validate().map_err(ModelError::InvalidInput)?;
     Ok(Some(frame))
 }
@@ -2610,6 +2605,7 @@ impl SdxlPlugin {
                 } else if let Some(pinit) = prepared_init.as_ref()
                     && let Some(mask_gray) = pinit.mask_gray.as_deref()
                     && let Some(clean_latent_f32) = img2img_clean_latent.as_ref()
+                    && is_pure_outpaint(req.edit_frame, &req.prompt, 1 + req.reference_images.len())
                 {
                     let masks =
                         build_sdxl_outpaint_inpaint_masks(mask_gray, pinit.width, pinit.height)?;
@@ -2891,6 +2887,7 @@ impl SdxlPlugin {
                 } else if let Some(pinit) = prepared_init.as_ref()
                     && let Some(mask_gray) = pinit.mask_gray.as_deref()
                     && let Some(clean_lat) = img2img_lat.as_ref()
+                    && is_pure_outpaint(req.edit_frame, &req.prompt, 1 + req.reference_images.len())
                 {
                     let masks =
                         build_sdxl_outpaint_inpaint_masks(mask_gray, pinit.width, pinit.height)?;
@@ -4114,12 +4111,7 @@ mod tests {
         let req = prepare_sdxl("generate", &payload, None).unwrap();
         assert_eq!(
             req.edit_frame,
-            Some(EditFrame {
-                x: -0.5,
-                y: 0.0,
-                w: 2.0,
-                h: 1.0,
-            })
+            Some(EditFrame::rect(-0.5, 0.0, 2.0, 1.0))
         );
         let (w, h) = resolve_sdxl_input_dimensions(&req, Some((768, 1024))).unwrap();
         assert!(w > h, "2x horizontal outpaint of 3:4 must stay landscape, got {w}x{h}");

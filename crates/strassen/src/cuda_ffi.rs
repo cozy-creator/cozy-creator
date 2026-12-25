@@ -2052,21 +2052,23 @@ impl DeviceBuf {
         unsafe { self.driver.stream_synchronize(stream.raw()) }
     }
 
-    /// Download `len` bytes from `self[byte_offset..]` into `dst` on `stream` without waiting.
-    /// The caller must wait for `stream` to pass this point before reading or dropping `dst`.
-    pub fn download_at_to_pinned_async(
+    /// Download `len` bytes from `self[byte_offset..]` into `dst[dst_offset..]` on `stream`
+    /// without waiting. The caller must wait for `stream` to pass this point before reading or
+    /// dropping `dst`.
+    pub fn download_at_to_pinned_offset_async(
         &self,
         byte_offset: usize,
         dst: &mut PinnedHostBuf,
+        dst_offset: usize,
         len: usize,
         stream: StreamHandle,
     ) -> Result<()> {
         if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes)
-            || len > dst.len()
+            || dst_offset.checked_add(len).is_none_or(|e| e > dst.len())
             || stream.raw().is_null()
         {
             return Err(Error::Kernel(
-                "DeviceBuf::download_at_to_pinned_async invalid bounds or stream".into(),
+                "DeviceBuf::download_at_to_pinned_offset_async invalid bounds or stream".into(),
             ));
         }
         if len == 0 {
@@ -2076,12 +2078,24 @@ impl DeviceBuf {
         // (`CU_MEMHOSTALLOC_PORTABLE`) that the caller keeps until `stream` completes.
         unsafe {
             self.driver.memcpy_dtoh_async(
-                dst.as_mut_slice().as_mut_ptr().cast(),
+                dst.as_mut_slice().as_mut_ptr().add(dst_offset).cast(),
                 self.ptr + byte_offset as u64,
                 len,
                 stream.raw(),
             )
         }
+    }
+
+    /// Download `len` bytes from `self[byte_offset..]` into `dst` on `stream` without waiting.
+    /// The caller must wait for `stream` to pass this point before reading or dropping `dst`.
+    pub fn download_at_to_pinned_async(
+        &self,
+        byte_offset: usize,
+        dst: &mut PinnedHostBuf,
+        len: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.download_at_to_pinned_offset_async(byte_offset, dst, 0, len, stream)
     }
 
     /// Asynchronously zero-fill the buffer on `stream`.
@@ -2266,10 +2280,24 @@ impl PinnedCounter {
         PinnedHostBuf::alloc_zeroed(driver, 4).map(Self)
     }
 
+    fn number(&self) -> &std::sync::atomic::AtomicU32 {
+        // SAFETY: four live bytes, aligned as every page-locked allocation is, which the host only reaches through here.
+        unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.ptr.cast()) }
+    }
+
     /// What it was when the stream was last waited for, or later.
     pub(crate) fn get(&self) -> u32 {
-        // SAFETY: four live bytes, aligned as every page-locked allocation is, and never written by the host again.
-        unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.ptr.cast()) }.load(std::sync::atomic::Ordering::Acquire)
+        self.number().load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether it wasn't 0, which it is then.
+    pub(crate) fn take(&self) -> bool {
+        self.number().swap(0, std::sync::atomic::Ordering::AcqRel) != 0
+    }
+
+    /// Lets the card set it once `stream` has done what is on it.
+    pub(crate) fn set_behind(&self, stream: StreamHandle) -> Result<()> {
+        self.0.driver.memset_d8_on_stream(self.0.on_card, 1, self.0.bytes, stream)
     }
 }
 
@@ -2387,6 +2415,30 @@ impl PinnedHostBuf {
     /// Allocate `bytes` of portable page-locked host memory and zero-initialize it.
     pub fn alloc_zeroed(driver: Arc<CudaDriver>, bytes: usize) -> Result<Self> {
         Self::alloc(driver, bytes)
+    }
+
+    /// Allocate zero-initialized page-locked host memory consuming a caller-provided
+    /// [`varena::PinnedHostReservation`] (e.g., already admitted & reclaimed via
+    /// `DeviceTensorStore::reserve_kv_host_budget`).
+    ///
+    /// Returns `Ok(None)` if `cuMemHostAlloc` declines under memory pressure, automatically
+    /// dropping `reservation` so exact bytes are credited back immediately.
+    pub fn try_alloc_with_reservation(
+        driver: Arc<CudaDriver>,
+        bytes: usize,
+        reservation: varena::PinnedHostReservation,
+    ) -> Result<Option<Self>> {
+        match Self::alloc_inner(driver, bytes, Some(reservation)) {
+            Ok(buf) => Ok(Some(buf)),
+            Err(err) => {
+                tracing::debug!(
+                    bytes,
+                    error = %err,
+                    "cuMemHostAlloc declined for pre-reserved pinned host buffer"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Atomically reserve `bytes` from `budget` (while verifying live `varena::ledger::host::admission`
@@ -5700,6 +5752,13 @@ impl StrassenKernelOps {
         self.sidecar.has_fp8_quantize()
     }
 
+    /// Whether the loaded sidecar exports native GPU KV-cache OCP FP8 E4M3FN quant/dequant kernels
+    /// (`kv_quantize_fp8_e4m3` + `kv_dequantize_fp8_e4m3`).
+    #[inline]
+    pub fn has_kv_fp8(&self) -> bool {
+        self.sidecar.has_kv_fp8()
+    }
+
     /// Whether the loaded sidecar exports FP8 rowwise quantization + GEMM (`quantize_fp8_rowwise` + `gemm_fp8_tma`).
     #[inline]
     pub fn has_fp8_gemm(&self) -> bool {
@@ -7298,6 +7357,84 @@ impl StrassenKernelOps {
                 m,
                 k,
                 prologue as *const CozyInt8Prologue,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Quantize contiguous F32 (`0`), BF16 (`1`), or FP16 (`2`) KV tensor directly on GPU into
+    /// OCP FP8 E4M3FN bytes + per-head/per-tensor `f32` scales (`kv_quantize_fp8_e4m3`, `cr-577`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_quantize_fp8_e4m3(
+        &self,
+        src: CuDevicePtr,
+        dst_fp8: CuDevicePtr,
+        dst_scales: CuDevicePtr,
+        src_dtype: i32,
+        outer_count: i64,
+        seq_len: i64,
+        heads: i64,
+        head_dim: i64,
+        layout_bhsd: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().kv_quantize_fp8_e4m3.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export kv_quantize_fp8_e4m3; rebuild strassen-kernels sidecar"
+                    .into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid device pointers matching `(outer_count, seq_len, heads, head_dim)` on `stream`.
+        check_cu("kv_quantize_fp8_e4m3", unsafe {
+            func(
+                src as *const c_void,
+                dst_fp8 as *mut u8,
+                dst_scales as *mut f32,
+                src_dtype,
+                outer_count,
+                seq_len,
+                heads,
+                head_dim,
+                i32::from(layout_bhsd),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Dequantize OCP FP8 E4M3FN KV bytes + `f32` scales directly on GPU into F32 (`0`), BF16 (`1`),
+    /// or FP16 (`2`) (`kv_dequantize_fp8_e4m3`, `cr-577`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_dequantize_fp8_e4m3(
+        &self,
+        src_fp8: CuDevicePtr,
+        src_scales: CuDevicePtr,
+        dst: CuDevicePtr,
+        dst_dtype: i32,
+        outer_count: i64,
+        seq_len: i64,
+        heads: i64,
+        head_dim: i64,
+        layout_bhsd: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().kv_dequantize_fp8_e4m3.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export kv_dequantize_fp8_e4m3; rebuild strassen-kernels sidecar"
+                    .into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid device pointers matching `(outer_count, seq_len, heads, head_dim)` on `stream`.
+        check_cu("kv_dequantize_fp8_e4m3", unsafe {
+            func(
+                src_fp8 as *const u8,
+                src_scales as *const f32,
+                dst as *mut c_void,
+                dst_dtype,
+                outer_count,
+                seq_len,
+                heads,
+                head_dim,
+                i32::from(layout_bhsd),
                 stream.raw(),
             )
         })

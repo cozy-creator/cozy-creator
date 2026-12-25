@@ -14,9 +14,10 @@ bookkeeping (uploads, uses, run objects, held memos) are the project's, in `.vau
 
 Paul, 2026-11-15: once an encrypted project is locked "there is no traces of it on the computer elsewhere, in any way. There are
 no temp files leftover, no records of the prompts or the runs, etc." At lock, Engine retires every machine journal row of the
-project's runs and every row its scope keyed, and Calcifer's index keeps only an opaque handle and the folder, so a list can offer
-Unlock. The list names it by the id and code in its own plaintext keybag (cl-1171), and the handle never leaves Calcifer; unlocking
-registers it again from its own project.db. The `J1` encrypted-vault journey's lock scans prove it (`crates/cozy-journeys`).
+project's runs and every row its scope keyed. Calcifer's index holds only an opaque handle and the folder of an encrypted project,
+unlocked or locked, so a list can offer Unlock (cl-1598). While Calcifer has it open, its id, code and keys are in Calcifer's
+memory, read from its own project.db and keybag. Locked, the list names it by the id and code in its own plaintext keybag (cl-1171); the handle
+never leaves Calcifer. The `J1` encrypted-vault journey searches the disk for it, unlocked and locked (`crates/cozy-journeys`).
 
 
 All project data that Cozy stores automatically belongs in the project's directory. For an encrypted project, durable contents belong inside its encrypted filesystem. This includes run identities and history, inputs, outputs, logs and errors, retry records, derived caches, source, execution scratch, browser project preferences and private execution bookkeeping. An encrypted outside journal or a hash-only outside execution index is still a violation.
@@ -38,7 +39,7 @@ Local worker health verifies project identity, migrated journal/object storage a
 - On lock or deletion, stop admission, quiesce the project's work and readers, commit its own history, close all owned processes/mappings/database handles, retire live views and then close the encrypted filesystem. Failed cleanup is a failure or pending state, never a successful lock/deletion receipt.
 - Resume project work after restart only through its authorized project storage. A closed project contributes only its permitted reference entry. Moving/copying a project carries its complete retained history.
 - Require a verified project owner for every managed execution journal payload, input and output object and scratch path before accepting or uploading private data. This is a storage ownership contract, not a host OS sandbox for untrusted native processes (third-party packages execute inside the sandboxed `cozy-wasm-host` WebAssembly runtime).
-- Global diagnostics must contain no project/run identifiers, paths, payloads, source errors or arbitrary tool output. Retain project diagnostics through that project's storage or a transient authorized response.
+- Global diagnostics may hold run identifiers, so that a problem can be traced. They must contain no project identifier, no name of a project, box, file or model of an encrypted project, and no path of one, payload, source error or arbitrary tool output. Retain project diagnostics through that project's storage or a transient authorized response.
 - Project HTTP responses are non-cacheable, including ordinary project media, errors, ranges and replays. Application browser state must not persist project data outside the project. Browser history/profile ownership is an explicit policy decision, not something JavaScript can silently erase.
 
 ## Existing history and migration

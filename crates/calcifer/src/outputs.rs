@@ -102,6 +102,8 @@ enum Failure {
     Lost { code: &'static str, why: String },
     /// Tried again after a pause, or once the machine changes.
     Again(String),
+    /// This computer's disk refused what was written: tried again from the first byte, and the person is told.
+    Unstored(String),
     /// Read whole, and its bytes are not this revision's. Tried again [`WRONG_READS`] times in all:
     /// a link can spoil one read, not every one.
     Wrong(String),
@@ -116,11 +118,10 @@ impl From<StoreError> for Failure {
     }
 }
 
-fn private_path(path: &Path) -> bool {
-    crate::project::vault::logical(path).ancestors().any(crate::project::vault::encrypted)
-}
+/// Whether the log leaves out the file at `path`, there or not yet.
+fn private_path(path: &Path) -> bool { !path.parent().is_some_and(crate::project::vault::nameable) }
 
-fn private_run(run: &RunRow) -> bool { private_path(&run.out_dir) }
+fn private_run(run: &RunRow) -> bool { !crate::project::vault::nameable(&run.out_dir) }
 
 fn export_warning(run: &RunRow, detail: impl std::fmt::Display) {
     if private_run(run) { warn!(run = %run.id, "private output transfer waits; open its project for details"); }
@@ -309,7 +310,7 @@ impl Calcifer {
                 Ok(()) => return Ok(()),
                 Err(Failure::Superseded) => return Err("a newer version of it was saved".into()),
                 Err(Failure::Lost { why: message, .. } | Failure::Refused(message)) => return Err(message),
-                Err(Failure::Again(message) | Failure::Wrong(message)) => message,
+                Err(Failure::Again(message) | Failure::Unstored(message) | Failure::Wrong(message)) => message,
             };
             let Some((wait, said)) = backoff.again(&why, false, None) else { return Err(why) };
             if !private_run(&run) { info!(run = %run.id, output = %item.name, "bringing it here: {said}"); }
@@ -324,6 +325,7 @@ impl Calcifer {
         let mut pause = Pause::default();
         let mut wrong: HashMap<(String, u32, u64), u32> = HashMap::new();
         loop {
+            if self.waits_for_folder(id) { return; }
             let (run, items) = match self.next_exports(id) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
@@ -407,6 +409,15 @@ impl Calcifer {
                         // Its run never reads completed with an output that isn't saved (cl-1060), typed by why.
                         let lost = ::api::calcifer::Reason { code: code.into(), message: format!("output {name} wasn't saved: {reason}"), ..Default::default() };
                         if let Ok(events) = self.with_run_store(id.as_str(), |store| store.outputs_not_saved(id.as_str(), &lost)) { self.publish(id, events); }
+                    }
+                    Err(Failure::Unstored(why)) => {
+                        let message = format!("This computer's disk refused output {name}: {why}. Cozy fetches it again until it's saved.");
+                        export_warning(&run, &message);
+                        if !run.warnings.iter().any(|said| said.message == message) {
+                            let said = ::api::calcifer::Warning { code: crate::slow::UNSTORED.into(), message };
+                            if let Ok(events) = self.with_run_store(id.as_str(), |store| store.warned(id.as_str(), &said)) { self.publish(id, events); }
+                        }
+                        again = true;
                     }
                     Err(Failure::Again(message) | Failure::Refused(message) | Failure::Wrong(message)) => {
                         export_warning(&run, format_args!("output {name} revision {rev} waits: {message}"));
@@ -682,7 +693,9 @@ impl Calcifer {
         let moved = Arc::new(AtomicU64::new(0));
         let key = (run.id.clone(), item.name.clone(), item.index);
         lock(&self.exports.moving).insert(key.clone(), (moved.clone(), item.length));
+        let there = || self.still_there(run.id.as_str()).map_err(|_| Failure::Again("its project's folder was moved".into()));
         let work = async {
+            there()?;
             blocking({
                 let (root, out_dir) = (root, out_dir.clone());
                 // A project's folder that has gone meanwhile (moved, deleted) stays gone.
@@ -726,7 +739,7 @@ impl Calcifer {
             let measured = self.measured(item, &staged).await;
             let _batch = batch(&gate).await.map_err(Failure::Again)?;
             // It waits on its project's turn and the store's commit: off the async workers, which answer the page.
-            tokio::task::block_in_place(|| self.land(run, item, &staged, &dest, measured.as_ref()))?;
+            tokio::task::block_in_place(|| there().and_then(|()| self.land(run, item, &staged, &dest, measured.as_ref())))?;
             remove(&suffixed(&dest, HELD));
             Ok(())
         };
@@ -797,7 +810,7 @@ impl Calcifer {
         let settled = self.row_store(run).and_then(|store| store.run(run.id.as_str())).ok().flatten().and_then(|now| now.settled_at_ms);
         let export_ms = began.elapsed().as_millis() as i64;
         if done.is_ok() && !private_run(run) && let Some(settled) = settled && crate::store::now_ms() - settled > LATE_LANDING_MS {
-            warn!(run = %run.id, output = %item.name, "landed {} ms after its run ended: its export began {} ms after, and took {export_ms} ms",
+            warn!(run = %run.id, "landed {} ms after its run ended: its export began {} ms after, and took {export_ms} ms",
                 crate::store::now_ms() - settled, crate::store::now_ms() - export_ms - settled);
         }
         done
@@ -970,6 +983,7 @@ pub(crate) async fn serve(
     let row = api::find_scoped(&api, project, run).await?;
     crate::project::vault::require_path(&row.out_dir).map_err(Refusal)?;
     let readable = crate::project::vault::readable_token(&row.out_dir);
+    let _open = api.calcifer.row_owner(&row)?;
     let number = api.calcifer.run_name(&row);
     let (item, file, landed_folder) = {
         // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).
@@ -1432,6 +1446,7 @@ async fn resume_tree_from_vault_objects(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
+            check(&file, length, &digest).await?;
             continue;
         }
         let Some(member_sources) = resolve_vault_object_sources(&area, &digest, length) else {
@@ -1632,14 +1647,17 @@ async fn fetch_file_single_shot(
     let sync_began = Instant::now();
     let std_file = file.into_std().await;
     let sync_batch = batch(gate).await.map_err(Failure::Again)?;
-    blocking(move || {
-        // Keep the vault read lease alive for the full duration of the blocking sync even if
-        // the caller cancels the outer future mid-sync.
-        let _sync_batch = sync_batch;
-        platform::durable::ordered(&std_file)
+    blocking({
+        let part = part.to_owned();
+        move || {
+            // Keep the vault read lease alive for the full duration of the blocking sync even if
+            // the caller cancels the outer future mid-sync.
+            let _sync_batch = sync_batch;
+            Ok(stored(&std_file, &part))
+        }
     })
     .await
-    .map_err(unwritable)?;
+    .map_err(unwritable)??;
     if !private {
         info!(
             run = %target.run,
@@ -1724,6 +1742,7 @@ async fn fetch_tree(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
+            check(&file, length, &digest).await?;
             continue;
         }
         let member = machine_client::OutputAt {
@@ -1794,6 +1813,22 @@ fn merged(mut stretches: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
+/// Puts the bytes of `file`, at `path`, on the disk.
+fn stored(file: &std::fs::File, path: &Path) -> Result<(), Failure> {
+    platform::durable::ordered(file).map_err(|e| unstored(path, e))
+}
+
+/// The disk refused to write or to read `path`. It goes: refused writes read whole until they leave memory, and a place that
+/// can't be read fails each resume.
+fn unstored(path: &Path, error: std::io::Error) -> Failure {
+    // A lock took the project's view away while it was at it: nothing the disk did.
+    if !path.exists() {
+        return Failure::Again(error.to_string());
+    }
+    remove(path);
+    Failure::Unstored(error.to_string())
+}
+
 /// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is.
 async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
     let private = private_path(path);
@@ -1809,10 +1844,12 @@ async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
             .open(&path)?;
         let (mut hasher, mut held, mut buffer) = (Sha256::new(), 0u64, vec![0; 1 << 20]);
         loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
+            let read = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Ok(Err(unstored(&path, e))),
+            };
             hasher.update(&buffer[..read]);
             held += read as u64;
         }
@@ -1824,7 +1861,9 @@ async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
             ))));
         }
         let sync_began = Instant::now();
-        platform::durable::ordered(&file)?;
+        if let Err(refused) = stored(&file, &path) {
+            return Ok(Err(refused));
+        }
         if !private { info!(path = %path.display(), phase = "output_check", bytes = held,
             blocking_queue_ms, hash_ms, sync_ms = sync_began.elapsed().as_secs_f64() * 1000.0); }
         Ok(Ok(()))

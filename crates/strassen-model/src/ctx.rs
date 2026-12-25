@@ -41,6 +41,14 @@ pub trait RunProgressSink: Send {
         self.on_stage(stage);
     }
     fn on_progress(&mut self, step: usize, total: usize, sigma: Option<f64>);
+    /// A step of a loop that can pause after it (`RequestHost::on_step`).
+    fn on_step(&mut self, step: usize, total: usize) {
+        self.on_progress(step, total, None);
+    }
+    /// A stage's count of something other than steps (`strassen::author::Request::count`).
+    fn on_count(&mut self, _done: usize, _total: usize, _unit: &str) {}
+    /// The run goes on within what it last named (`strassen::exec::signs`).
+    fn on_sign(&mut self) {}
     fn on_preview(&mut self, _frame: PreviewFrame) {}
     /// Stream incremental visible text output for a text/VLM generation field (`cr-401`).
     fn on_text_delta(&mut self, _output: &str, _index: u32, _delta: &str) {}
@@ -79,8 +87,11 @@ impl RunProgressSink for NoopProgressSink {
 pub struct RecordingProgressSink {
     pub stages: Vec<String>,
     pub progress_events: Vec<(usize, usize, Option<f64>)>,
+    /// Those of `progress_events` a run can pause after.
+    pub steps: Vec<(usize, usize)>,
     pub previews: Vec<PreviewFrame>,
     pub text_deltas: Vec<(String, u32, String)>,
+    pub signs: usize,
 }
 
 impl RunProgressSink for RecordingProgressSink {
@@ -90,6 +101,15 @@ impl RunProgressSink for RecordingProgressSink {
 
     fn on_progress(&mut self, step: usize, total: usize, sigma: Option<f64>) {
         self.progress_events.push((step, total, sigma));
+    }
+
+    fn on_step(&mut self, step: usize, total: usize) {
+        self.steps.push((step, total));
+        self.on_progress(step, total, None);
+    }
+
+    fn on_sign(&mut self) {
+        self.signs += 1;
     }
 
     fn on_preview(&mut self, frame: PreviewFrame) {
@@ -383,11 +403,8 @@ pub struct InvokeMeta {
     pub operation_name: Option<String>,
     /// Explicit project / authority scope isolating cross-request reusable LLM KV prefixes.
     pub authority_scope: Option<String>,
-    /// Optional host checkpoint bytes loaded from `Invoke.resume_checkpoint` (`cr-497`).
+    /// The state a paused call goes on from (`cr-497`).
     pub resume_checkpoint: Option<Arc<[u8]>>,
-    /// Target file path inside the active invocation's spool dir where rank 0 atomically writes
-    /// its step-boundary checkpoint on `Request::finish_paused` (`cr-497`).
-    pub pause_checkpoint_path: Option<PathBuf>,
 }
 
 /// Content-addressed reference image provenance recorded in [`RunArtifactMeta::references`].

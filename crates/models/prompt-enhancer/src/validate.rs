@@ -4,7 +4,7 @@
 use std::{collections::HashSet, fmt};
 
 use api::{
-    canonical_prompt::CanonicalPrompt,
+    canonical_prompt::{CanonicalPrompt, contains_media_label},
     think::{has_unclosed_think_block, strip_think_blocks},
 };
 
@@ -190,10 +190,10 @@ pub fn validate_enhanced_output(
             continue;
         }
         // Only require labels that were actually emitted into the compiled prompt.
-        if !contains_label(&canonical.prompt, label) {
+        if !contains_media_label(&canonical.prompt, label) {
             continue;
         }
-        if !contains_label(cleaned, label) {
+        if !contains_media_label(cleaned, label) {
             return Err(ValidationError::MissingMediaLabel(label.to_owned()));
         }
     }
@@ -336,61 +336,6 @@ fn strip_leading_markdown_title(text: &str) -> &str {
         rest
     } else {
         text
-    }
-}
-
-fn contains_label(haystack: &str, label: &str) -> bool {
-    if label.starts_with('<') && label.ends_with('>') {
-        return haystack.contains(label);
-    }
-    if contains_word_ci(haystack, label) {
-        return true;
-    }
-    ordinal_image_alias(label).is_some_and(|alias| contains_word_ci(haystack, alias))
-}
-
-fn contains_word_ci(haystack: &str, needle: &str) -> bool {
-    let hay_bytes = haystack.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    if needle_bytes.is_empty() || needle_bytes.len() > hay_bytes.len() {
-        return false;
-    }
-    for start in 0..=hay_bytes.len() - needle_bytes.len() {
-        let end = start + needle_bytes.len();
-        if !hay_bytes[start..end].eq_ignore_ascii_case(needle_bytes) {
-            continue;
-        }
-        let left_ok = start == 0 || !hay_bytes[start - 1].is_ascii_alphanumeric();
-        let right_ok = end == hay_bytes.len() || !hay_bytes[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
-        }
-    }
-    false
-}
-
-/// Maps plain `"image N"` labels (`N` in `1..=10`, case-insensitive) to their natural-English
-/// ordinal alias (`"first image"` .. `"tenth image"`), as emitted by FLUX.3 Klein's official
-/// prompt upsampler (`black-forest-labs/flux-3-klein-upsampler@0.2.0`).
-fn ordinal_image_alias(label: &str) -> Option<&'static str> {
-    let mut parts = label.split_ascii_whitespace();
-    let prefix = parts.next()?;
-    let num = parts.next()?;
-    if parts.next().is_some() || !prefix.eq_ignore_ascii_case("image") {
-        return None;
-    }
-    match num {
-        "1" => Some("first image"),
-        "2" => Some("second image"),
-        "3" => Some("third image"),
-        "4" => Some("fourth image"),
-        "5" => Some("fifth image"),
-        "6" => Some("sixth image"),
-        "7" => Some("seventh image"),
-        "8" => Some("eighth image"),
-        "9" => Some("ninth image"),
-        "10" => Some("tenth image"),
-        _ => None,
     }
 }
 

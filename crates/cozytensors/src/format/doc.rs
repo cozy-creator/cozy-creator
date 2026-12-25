@@ -306,6 +306,34 @@ pub fn is_gguf_record(asset: &str) -> bool {
     asset.to_ascii_lowercase().ends_with(".gguf.json")
 }
 
+/// By which rule a GGUF's own tokenizer cuts a text into words. The file only names it (`tokenizer.ggml.pre`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgufWords {
+    Gpt2,
+    Llama3,
+    Qwen2,
+    Qwen35,
+    Qwen4,
+    Tekken,
+}
+
+impl GgufWords {
+    /// The rule llama.cpp takes for `name` (b13710, `src/llama-vocab.cpp`). None: one this version doesn't know, as llama.cpp
+    /// refuses one that it doesn't. Two are ours: `gpt2`, as some files spell `gpt-2`, and GPT-2's rule for a file that names
+    /// none or `default`, which is nearer than llama.cpp's to what such a model was trained with (cr-593).
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "" | "default" | "gpt-2" | "gpt2" => Self::Gpt2,
+            "llama-bpe" | "llama3" | "llama-v3" => Self::Llama3,
+            "qwen2" | "deepseek-r1-qwen" => Self::Qwen2,
+            "qwen35" => Self::Qwen35,
+            "qwen4" => Self::Qwen4,
+            "tekken" => Self::Tekken,
+            _ => return None,
+        })
+    }
+}
+
 /// Borrowing deserializer over a component's [`Config`] map with full JSON-object semantics
 /// (`Option<T>` and newtype wrappers work the same as deserializing from `Value::Object`).
 struct ConfigDeserializer<'de>(&'de Config);
@@ -621,7 +649,8 @@ impl Header {
     /// Enforces:
     /// - Valid open, namespaced `arch` on every component (`is_valid_arch`)
     /// - Mandatory `group_id` on every tensor matching an entry in `groups`
-    /// - Canonical `ExecLayout::validate_canonical_v2` on every tensor (including `F32` scales)
+    /// - Canonical `ExecLayout::validate_canonical_v2` on every tensor (including `F32` scales) in an encoding a kernel
+    ///   computes with
     /// - 256B intra-slab part alignment, 4 KiB group boundary alignment, zero cross-group chunk
     ///   sharing, contiguous group chunk ranges, exact `aligned_bytes`, and GGML 512-elem zeroed
     ///   row tail room
@@ -853,12 +882,7 @@ impl Header {
                     && group_meta.kind == GroupKind::StageOnly
                     && gid >= GROUP_ADAPTER_STAGE_BASE;
 
-                let layout = crate::exec_layout::ExecLayout::validate_canonical_v2(tensor)?;
-                let ggml_tail = if matches!(layout, crate::exec_layout::ExecLayout::Ggml(_)) {
-                    crate::exec_layout::ExecLayout::ggml_placement(tensor)?.zeroed_tail_bytes
-                } else {
-                    0
-                };
+                let ggml_tail = crate::exec_layout::ExecLayout::reserved_tail_v2(tensor)?;
 
                 let track = tracks.entry(gid).or_insert_with(|| GroupTrack {
                     chunks: Vec::new(),
@@ -1300,15 +1324,9 @@ impl Header {
     /// `cozytensors/2` GGML 512-element zeroed row tail (`zeroed_tail_bytes`) immediately
     /// following a `ggml.*` `"blocks"` part (which may spill into the next contiguous chunk).
     pub fn tensor_reserved_spans(&self, tensor: &Tensor) -> Result<Vec<Span>> {
-        let ggml_tail = if self.is_v2()
-            && matches!(
-                crate::exec_layout::ExecLayout::validate_canonical_v2(tensor),
-                Ok(crate::exec_layout::ExecLayout::Ggml(_))
-            )
-        {
-            crate::exec_layout::ExecLayout::ggml_placement(tensor)?.zeroed_tail_bytes
-        } else {
-            0
+        let ggml_tail = match self.is_v2() {
+            true => crate::exec_layout::ExecLayout::reserved_tail_v2(tensor)?,
+            false => 0,
         };
         let mut out = Vec::new();
         for (role, loc) in tensor.locations() {

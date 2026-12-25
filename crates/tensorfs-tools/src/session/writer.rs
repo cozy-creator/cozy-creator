@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::failure::{fail, Failure, Kind, Result};
 use crate::format::{ClassRef, Config, Dtype, Encoding, ObjectRef, Tree, Value};
 use crate::store::Store;
-use crate::writer::{self as native, Data, Source};
+use crate::writer::{self as native, Data};
 
 use super::{from_native, io_failure, Checkpoint, Client, Component, Download, Endpoint, Ref, TokenProvider};
 
@@ -245,7 +245,7 @@ impl Writer {
             Ok(())
         })
     }
-    /// Declares component `name`. `config_file` names the file its config exports as
+    /// Declares component `name`; a new one's architecture is [`ComponentWriter::set_arch`]'s. `config_file` names the file its config exports as
     /// (`scheduler_config.json`); `None` keeps a reopened or base component's, else `config.json`.
     pub fn component(
         &mut self,
@@ -398,6 +398,11 @@ impl Writer {
 }
 
 impl ComponentWriter<'_> {
+    /// Its architecture (`cozy.minimax_h3.dit/1`, `alice/my_dit/1`); a commit needs each component's.
+    pub fn set_arch(&mut self, arch: &str) -> Result<()> {
+        self.writer.with(|raw| raw.get(&self.name).set_arch(arch).map_err(from_writer))
+    }
+
     /// Force a component-local packing group for puts and copies on this handle.
     /// Without an override, replacements and copies inherit existing metadata.
     pub fn with_group_id(mut self, id: u32) -> Self {
@@ -415,7 +420,7 @@ impl ComponentWriter<'_> {
         self.writer.with(|raw| {
             raw.get(&self.name)
                 .with_group_id(self.group_id)
-                .put(key, &dtype, shape, Data::Plain(Source::Read(data)))
+                .put(key, &dtype, shape, Data::Plain(data))
                 .map_err(from_writer)
         })
     }
@@ -433,7 +438,7 @@ impl ComponentWriter<'_> {
                 role: p.role,
                 dtype: p.dtype,
                 shape: p.shape,
-                data: Source::Read(p.data),
+                data: p.data,
             })
             .collect();
         self.writer.with(|raw| {

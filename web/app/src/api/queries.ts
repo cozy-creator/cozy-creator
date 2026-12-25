@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, keepPreviousData, queryOptions, replaceEqualDeep, type InfiniteData, type QueryClient } from "@tanstack/react-query"
-import type { Asset, Run, RunList, CalciferStatus } from "./calcifer"
+import type { Asset, CalciferStatus, ProjectEventCursor, Run, RunList, StreamEvent } from "./calcifer"
 import type { Project } from "../types"
 import type { Client, RunFilter } from "./client"
 import type { EventStream } from "./events"
@@ -67,6 +67,18 @@ export function withAssets(
   }
 }
 
+/** What the stream says of project `id` from here until `done`, for a read asked for now: `since` is what it said after that read's `covered`,
+ *  so the read is older than that. After a restart Calcifer counts anew, and nothing is (cl-1681). */
+export function hearing(stream: Pick<EventStream, "subscribe">, id: string) {
+  const said: { event: Extract<StreamEvent, { type: "project.changed" }>; began: number }[] = []
+  const done = stream.subscribe((event) => {
+    if (event.type === "project.changed" && event.id === id) said.push({ event, began: nextProjectOrder() })
+  })
+  const since = (covered: ProjectEventCursor | null | undefined) =>
+    said.filter(({ event: { cursor } }) => cursor && covered && cursor.generation === covered.generation && cursor.sequence > covered.sequence)
+  return { since, done }
+}
+
 export const projectQuery = (client: Client, stream: EventStream, id: string) =>
   queryOptions({
     queryKey: ["project", id],
@@ -74,9 +86,21 @@ export const projectQuery = (client: Client, stream: EventStream, id: string) =>
       await stream.whenShown(id, signal)
       signal.throwIfAborted()
       const began = nextProjectOrder()
-      const state = await client.project(id, signal)
-      signal.throwIfAborted()
-      return { ...state, began, wholeBegan: began }
+      const heard = hearing(stream, id)
+      try {
+        const read = await client.project(id, signal)
+        signal.throwIfAborted()
+        // What changed while it was read is laid over it. A change told without its rows is `Bridge.read`'s to read, so nothing from it on is covered.
+        let owed = false
+        return heard.since(read.covered).reduce<Project>((state, { event: { rows, gone, state: head, heads, cursor }, began }) => {
+          owed ||= !rows
+          if (!rows) return state
+          const each = <T>(value: T) => Object.fromEntries(rows.map(({ name }) => [name, value]))
+          return { ...withAssets(state, rows, gone ?? [], head ?? undefined, heads?.length ? each(heads) : {}, owed ? null : cursor, each(began)), began }
+        }, { ...read, began, wholeBegan: began })
+      } finally {
+        heard.done()
+      }
     },
     structuralSharing: keepAssets,
   })
@@ -164,11 +188,13 @@ export const runResultQuery = (client: Client, project: string, number: number) 
     staleTime: (query) => (query.state.data ? Number.POSITIVE_INFINITY : 0),
   })
 
-/** What only `?detail=full` says, read again when `settled` moves: its report comes once it ended. */
-export const runFullQuery = (client: Client, project: string, number: number, settled: number) =>
+/** What only `?detail=full` says, read again when `stage` moves: a queued run's prompt may still be rewritten, and its report comes once it
+ *  ended. What was read stands until then. */
+export const runFullQuery = (client: Client, project: string, number: number, stage: number) =>
   queryOptions({
-    queryKey: ["project-run", project, number, "full", settled],
+    queryKey: ["project-run", project, number, "full", stage],
     queryFn: ({ signal }) => client.runFull({ project, run: number }, signal),
+    placeholderData: (held, of) => (of?.queryKey[1] === project && of.queryKey[2] === number ? held : undefined),
   })
 
 export const machinesQuery = (client: Client) =>

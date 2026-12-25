@@ -224,6 +224,10 @@ async fn native_presence_fixture() {
         if read_first { assert!(told.iter().any(|assets| assets.is_null()), "{told:?} {event}") }
         else { assert!(told.iter().filter_map(|assets| assets.as_array()).flatten().any(|name| name == "words"), "{told:?} {event}") }
         assert!(event["cursor"]["sequence"].as_u64().unwrap() > full["covered"]["sequence"].as_u64().unwrap(), "snapshot covered a later write");
+        let read: serde_json::Value = client.post(format!("{base}/v1/projects/{id}/read")).bearer_auth("presence-fixture")
+            .json(&serde_json::json!({"names": ["words"]})).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&read["found"][0]["name"], &read["covered"]["generation"]), (&"words".into(), &event["cursor"]["generation"]));
+        assert!(read["covered"]["sequence"].as_u64().unwrap() >= event["cursor"]["sequence"].as_u64().unwrap(), "a read is as new as what was said before it: {read}");
         println!("{}", serde_json::json!({"schedule": if read_first { "GET-close-show-write" } else { "show-GET-write" }, "event": event}));
     }
     let mut many: Vec<String> = (0..64).map(|i| format!("absent-{i:02}")).collect();
@@ -236,6 +240,34 @@ async fn native_presence_fixture() {
     wait_closed(&api, &last, "omitted ID kept a Reader").await;
     println!("{}", serde_json::json!({"bounded_attempts": 64, "omitted_id_not_held": true}));
     board_handoff(&api, &client, &base, stream, &mut events, &mut buffered, &arrived).await;
+    // Another writer changes the project while no stream listens, and a box is read by name before the page's stream is back. What the page
+    // has is still older than that change, so it's told to read the project again.
+    let id = &last;
+    drop(events);
+    let nothing = serde_json::json!({"projects": []});
+    let soon = |what: &'static str| move |late: Result<(), tokio::time::error::Elapsed>| late.expect(what);
+    soon("the dropped stream stayed")(tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while client.put(format!("{base}/v1/events/{stream}")).bearer_auth("presence-fixture").json(&nothing).send().await.unwrap().status().is_success() { tokio::task::yield_now().await; }
+    }).await);
+    let have = crate::events::snapshot_cursor().unwrap();
+    let made = client.post(format!("{base}/v1/projects/{id}/assets")).bearer_auth("presence-fixture")
+        .json(&serde_json::json!({"name": "theirs", "tool": "", "fields": {"text": "theirs"}})).send().await.unwrap();
+    assert!(made.status().is_success(), "{}", made.text().await.unwrap());
+    soon("a change no one heard has no number")(tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while crate::events::snapshot_cursor().unwrap().sequence == have.sequence { tokio::task::yield_now().await; }
+    }).await);
+    let read = client.post(format!("{base}/v1/projects/{id}/read")).bearer_auth("presence-fixture").json(&serde_json::json!({"names": ["words"]})).send().await.unwrap();
+    assert!(read.status().is_success());
+    let response = client.get(format!("{base}/v1/events")).bearer_auth("presence-fixture").send().await.unwrap();
+    let (mut events, mut buffered): (Events, _) = (Box::pin(response.bytes_stream()), String::new());
+    let hello = next_event(&mut events, &mut buffered).await;
+    let stream = hello["stream"].as_str().unwrap();
+    let back = client.put(format!("{base}/v1/events/{stream}")).bearer_auth("presence-fixture")
+        .json(&serde_json::json!({"projects": [id], "have": {id.as_str(): have}})).send().await.unwrap();
+    assert!(back.status().is_success());
+    soon("the page wasn't told to read what it missed")(tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while changed(&mut events, &mut buffered, id).await["whole"] != true {}
+    }).await);
     if let Some(script) = std::env::var_os("COZY_PRESENCE_CLIENT_FIXTURE") {
         let url = base.clone();
         let output = tokio::task::spawn_blocking(move || Command::new("node").arg(script)

@@ -1,4 +1,5 @@
-//! Project video-node resolution and opt-in `video_timeline` draft application via `cozy` CLI.
+//! Project video-node resolution, approved Character description lookup, and opt-in
+//! `video_timeline` draft application via `cozy` CLI.
 //! Never submits renders or mutates anything unless `--apply` is explicitly passed.
 
 use std::fs::File;
@@ -10,7 +11,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use strassen_media::timeline::Timeline;
 
-use crate::brief::name_key;
+use crate::brief::{collapse_ws, contains_forbidden_h3_header, is_name, name_key};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedVideoNode {
@@ -56,7 +57,135 @@ fn find_node_entry<'a>(
         .iter()
         .find(|(name, _)| name_key(name) == wanted)
         .map(|(name, node)| (name.as_str(), node))
-        .ok_or_else(|| format!("Video node `{requested}` was not found in the current project."))
+        .ok_or_else(|| format!("Node `{requested}` was not found in the current project."))
+}
+
+/// Sanitize a Character Look/take description matching Calcifer's `format::character::description`:
+/// rejects model labels (`<`, `>`, `[`, `]`) and H3 section headers so untrusted text can never
+/// break downstream 6-section prompt structure.
+pub(crate) fn sanitize_character_description(raw: &str) -> Option<String> {
+    let clean = collapse_ws(raw);
+    if clean.is_empty() || clean.contains(['<', '>', '[', ']']) || contains_forbidden_h3_header(&clean) {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Extract a verified Character description from `cozy get <Character> --json` output.
+/// Strictly mirrors Calcifer's `format/character.rs`:
+/// - For a Character node (`character` object present): requires the requested Look (or Default)
+///   to exist with a non-empty `approved` take ID matching a unique take, then inspects ONLY
+///   `look.description` followed by that approved take's `description`. Never leaks unapproved
+///   draft takes, other Looks, or top-level `node.description`.
+/// - For a non-Character image node with `look_name.is_none()`: falls back to `node.description`.
+///
+/// Returns `None` gracefully when absent or invalid.
+pub(crate) fn parse_character_description_json(
+    root: &Value,
+    character_name: &str,
+    look_name: Option<&str>,
+) -> Option<String> {
+    let (_, node) = find_node_entry(root, character_name).ok()?;
+    if let Some(character) = node.get("character").filter(|v| !v.is_null()) {
+        let looks = character.get("looks").and_then(Value::as_array)?;
+        let wanted = name_key(look_name.unwrap_or("Default"));
+        let is_default_req = look_name.is_none() || wanted == "default";
+        let look = looks.iter().find(|look| {
+            let by_name = look
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| name_key(n) == wanted);
+            let by_alias = look
+                .get("aliases")
+                .and_then(Value::as_array)
+                .is_some_and(|aliases| {
+                    aliases
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|a| name_key(a) == wanted)
+                });
+            let by_default_id =
+                is_default_req && look.get("id").and_then(Value::as_str) == Some("default");
+            by_name || by_alias || by_default_id
+        })?;
+
+        let approved_id = look
+            .get("approved")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let takes = look.get("takes").and_then(Value::as_array)?;
+        let mut approved_takes = takes
+            .iter()
+            .filter(|t| t.get("id").and_then(Value::as_str) == Some(approved_id));
+        let approved_take = approved_takes.next()?;
+        if approved_takes.next().is_some() {
+            return None;
+        }
+
+        return look
+            .get("description")
+            .and_then(Value::as_str)
+            .and_then(sanitize_character_description)
+            .or_else(|| {
+                approved_take
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_character_description)
+            });
+    }
+
+    if look_name.is_some() {
+        return None;
+    }
+    node.get("description")
+        .and_then(Value::as_str)
+        .and_then(sanitize_character_description)
+}
+
+/// Best-effort lookup of a Character node's verified description via `cozy get --json -- <Name>`.
+/// Gracefully returns `None` outside a Cozy project or when the node has no description yet.
+pub(crate) fn fetch_character_description(
+    character_name: &str,
+    look_name: Option<&str>,
+) -> Option<String> {
+    let output = Command::new("cozy")
+        .args(["get", "--json", "--", character_name])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root: Value = serde_json::from_slice(&output.stdout).ok()?;
+    parse_character_description_json(&root, character_name, look_name)
+}
+
+/// Parse `--character-desc NAME[.Look]=DESCRIPTION` CLI override.
+pub(crate) fn parse_character_desc_override(
+    raw: &str,
+) -> Result<(String, Option<String>, String), String> {
+    let (lhs, rhs) = raw
+        .split_once('=')
+        .ok_or("Use `--character-desc 'Character[.Look]=description'`.".to_owned())?;
+    let target = lhs
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(lhs.trim());
+    let mut parts = target.split('.');
+    let actor = parts.next().unwrap_or_default().trim();
+    let look = parts.next().map(str::trim);
+    if !is_name(actor) || parts.next().is_some() || look.is_some_and(|l| !is_name(l)) {
+        return Err(format!(
+            "Invalid character target `{target}` in `--character-desc`."
+        ));
+    }
+    let desc = sanitize_character_description(rhs).ok_or_else(|| {
+        format!(
+            "Description for `{target}` must be non-empty plain text without angle/square brackets or H3 section headers."
+        )
+    })?;
+    Ok((actor.to_owned(), look.map(str::to_owned), desc))
 }
 
 /// Parse the JSON returned by `cozy get <Node> --takes --json` into a pinned video take.

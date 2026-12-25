@@ -1,0 +1,617 @@
+[
+  {
+    "name": "text only",
+    "request": {
+      "prompt": {
+        "text": "A lit street at night."
+      }
+    },
+    "told": [
+      "integrated_multimodal_description: A lit street at night.",
+      "",
+      "non_diegetic_music: N/A"
+    ]
+  },
+  {
+    "name": "text only, in the base format",
+    "request": {
+      "prompt": {
+        "text": "integrated_multimodal_description: [Shot 1] A lit street.\noverall_soundscape: Rain.\nnon_diegetic_music: N/A"
+      }
+    },
+    "told": [
+      "integrated_multimodal_description: [Shot 1] A lit street.",
+      "overall_soundscape: Rain.",
+      "non_diegetic_music: N/A"
+    ]
+  },
+  {
+    "name": "a reference without a description",
+    "request": {
+      "prompt": {
+        "text": "<hero> opens the red door.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>.",
+      "",
+      "summary:",
+      "[reference generation]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> opens the red door.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a reference with a description",
+    "request": {
+      "prompt": {
+        "text": "<hero> opens the red door.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "",
+      "summary:",
+      "[reference generation]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> opens the red door.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "two references with descriptions",
+    "request": {
+      "prompt": {
+        "text": "<hero> and <mara> open the red door.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          },
+          {
+            "key": "mara",
+            "type": "image",
+            "file": "mara_img",
+            "description": "Short, in green."
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "<mara> is the character shown in <Picture 2>. Short, in green.",
+      "",
+      "",
+      "summary:",
+      "[reference generation]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "<mara>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> and <mara> open the red door.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "the starter project's awaken",
+    "request": {
+      "prompt": {
+        "text": "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.\n[summary]\n<kyogre> bursts out of the stormy sea of <coast>.\n\n[detailed_description]\nA wide shot from the water's edge looks out over the stormy sea of <coast>, with lightning flickering behind the clouds. The water bulges at the center of the frame, and <kyogre> bursts out of it, facing right, with sheets of white water pouring off its fins. The camera tilts up at slow speed as heavy rain starts to fall.\n\n[overall_soundscape]\nHowling wind, crashing waves, and rolling thunder.",
+        "references": [
+          {
+            "key": "kyogre",
+            "type": "image",
+            "file": "kyogre_img",
+            "description": "Kyogre, the colossal blue whale-like legendary Pokémon with huge fins, no legs, and glowing red lines."
+          },
+          {
+            "key": "coast",
+            "type": "image",
+            "file": "coast_img",
+            "description": "A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center."
+          }
+        ]
+      },
+      "duration_s": 6
+    },
+    "told": [
+      "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.",
+      "subject_definitions:",
+      "<kyogre> is the character shown in <Picture 1>. Kyogre, the colossal blue whale-like legendary Pokémon with huge fins, no legs, and glowing red lines.",
+      "",
+      "<coast> is the character shown in <Picture 2>. A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.",
+      "",
+      "",
+      "summary:",
+      "[reference generation] <kyogre> bursts out of the stormy sea of <coast>.",
+      "",
+      "retention_analysis:",
+      "<kyogre>: fully_preserved - keep the look shown in the reference.",
+      "<coast>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "A wide shot from the water's edge looks out over the stormy sea of <coast>, with lightning flickering behind the clouds. The water bulges at the center of the frame, and <kyogre> bursts out of it, facing right, with sheets of white water pouring off its fins. The camera tilts up at slow speed as heavy rain starts to fall.",
+      "",
+      "overall_soundscape:",
+      "Howling wind, crashing waves, and rolling thunder.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "the starter project's awaken, without descriptions",
+    "request": {
+      "prompt": {
+        "text": "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.\n[summary]\n<kyogre> bursts out of the stormy sea of <coast>.\n\n[detailed_description]\nA wide shot from the water's edge looks out over the stormy sea of <coast>, with lightning flickering behind the clouds. The water bulges at the center of the frame, and <kyogre> bursts out of it, facing right, with sheets of white water pouring off its fins. The camera tilts up at slow speed as heavy rain starts to fall.\n\n[overall_soundscape]\nHowling wind, crashing waves, and rolling thunder.",
+        "references": [
+          {
+            "key": "kyogre",
+            "type": "image",
+            "file": "kyogre_img"
+          },
+          {
+            "key": "coast",
+            "type": "image",
+            "file": "coast_img"
+          }
+        ]
+      },
+      "duration_s": 6
+    },
+    "told": [
+      "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.",
+      "subject_definitions:",
+      "<kyogre> is the character shown in <Picture 1>.",
+      "<coast> is the character shown in <Picture 2>.",
+      "",
+      "summary:",
+      "[reference generation] <kyogre> bursts out of the stormy sea of <coast>.",
+      "",
+      "retention_analysis:",
+      "<kyogre>: fully_preserved - keep the look shown in the reference.",
+      "<coast>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "A wide shot from the water's edge looks out over the stormy sea of <coast>, with lightning flickering behind the clouds. The water bulges at the center of the frame, and <kyogre> bursts out of it, facing right, with sheets of white water pouring off its fins. The camera tilts up at slow speed as heavy rain starts to fall.",
+      "",
+      "overall_soundscape:",
+      "Howling wind, crashing waves, and rolling thunder.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "the starter project's erupt",
+    "request": {
+      "prompt": {
+        "text": "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.\n[summary]\n<groudon> claws its way out of the lava cliffs of <coast> and roars.\n\n[detailed_description]\nA wide shot from the rocks looks up at the lava cliffs of <coast>. The rock face cracks at the center of the frame, and <groudon> claws its way out, lava sliding off its stone plates in glowing strings. It rears up and roars toward the left. The camera pushes in at slow speed and shakes with each step.\n\n[overall_soundscape]\nCracking rock, hissing lava, heavy footfalls, and a deep roar.",
+        "references": [
+          {
+            "key": "groudon",
+            "type": "image",
+            "file": "groudon_img",
+            "description": "Groudon, the colossal red legendary Pokémon with grey stone plates and huge claws."
+          },
+          {
+            "key": "coast",
+            "type": "image",
+            "file": "coast_img",
+            "description": "A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center."
+          }
+        ]
+      },
+      "duration_s": 6
+    },
+    "told": [
+      "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.",
+      "subject_definitions:",
+      "<groudon> is the character shown in <Picture 1>. Groudon, the colossal red legendary Pokémon with grey stone plates and huge claws.",
+      "",
+      "<coast> is the character shown in <Picture 2>. A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.",
+      "",
+      "",
+      "summary:",
+      "[reference generation] <groudon> claws its way out of the lava cliffs of <coast> and roars.",
+      "",
+      "retention_analysis:",
+      "<groudon>: fully_preserved - keep the look shown in the reference.",
+      "<coast>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "A wide shot from the rocks looks up at the lava cliffs of <coast>. The rock face cracks at the center of the frame, and <groudon> claws its way out, lava sliding off its stone plates in glowing strings. It rears up and roars toward the left. The camera pushes in at slow speed and shakes with each step.",
+      "",
+      "overall_soundscape:",
+      "Cracking rock, hissing lava, heavy footfalls, and a deep roar.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "the starter project's clash",
+    "request": {
+      "prompt": {
+        "text": "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.\n[summary]\n<kyogre> and <groudon> fight on <coast> in one continuous shot with no cuts.\n\n[detailed_description]\nA wide shot shows <kyogre> in the surf on the left, facing right, and <groudon> on the rocks on the right, facing left. <kyogre> surges forward and fires a thick column of water across the frame, bursting into white steam against the stone plates of <groudon>. <groudon> answers with a wide torrent of orange fire across the surf as <kyogre> erupts from the water at the shoreline; the two crash together chest to chest, sending a wall of water and steam rushing toward the camera.\n\n[overall_soundscape]\nCrashing surf, roaring fire, bursts of steam, and deep impacts.",
+        "references": [
+          {
+            "key": "kyogre",
+            "type": "image",
+            "file": "kyogre_img",
+            "description": "Kyogre, the colossal blue whale-like legendary Pokémon with huge fins, no legs, and glowing red lines."
+          },
+          {
+            "key": "groudon",
+            "type": "image",
+            "file": "groudon_img",
+            "description": "Groudon, the colossal red legendary Pokémon with grey stone plates and huge claws."
+          },
+          {
+            "key": "coast",
+            "type": "image",
+            "file": "coast_img",
+            "description": "A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center."
+          }
+        ]
+      },
+      "duration_s": 15
+    },
+    "told": [
+      "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.",
+      "subject_definitions:",
+      "<kyogre> is the character shown in <Picture 1>. Kyogre, the colossal blue whale-like legendary Pokémon with huge fins, no legs, and glowing red lines.",
+      "",
+      "<groudon> is the character shown in <Picture 2>. Groudon, the colossal red legendary Pokémon with grey stone plates and huge claws.",
+      "",
+      "<coast> is the character shown in <Picture 3>. A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.",
+      "",
+      "",
+      "summary:",
+      "[reference generation] <kyogre> and <groudon> fight on <coast> in one continuous shot with no cuts.",
+      "",
+      "retention_analysis:",
+      "<kyogre>: fully_preserved - keep the look shown in the reference.",
+      "<groudon>: fully_preserved - keep the look shown in the reference.",
+      "<coast>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "A wide shot shows <kyogre> in the surf on the left, facing right, and <groudon> on the rocks on the right, facing left. <kyogre> surges forward and fires a thick column of water across the frame, bursting into white steam against the stone plates of <groudon>. <groudon> answers with a wide torrent of orange fire across the surf as <kyogre> erupts from the water at the shoreline; the two crash together chest to chest, sending a wall of water and steam rushing toward the camera.",
+      "",
+      "overall_soundscape:",
+      "Crashing surf, roaring fire, bursts of steam, and deep impacts.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "six sections, their words after the colon",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<Subject 1> is the woman in <hero>.\nsummary: [reference generation] <Subject 1> opens the red door.\nretention_analysis:\n<hero>: fully_preserved - keep her face and coat.\ndetailed_description: [Shot 1] <Subject 1> opens the red door and steps inside.\noverall_soundscape: Rain on stone.\nnon_diegetic_music: N/A",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<Subject 1> is the woman in <hero>.",
+      "<hero> is the character shown in <Picture 1>.",
+      "summary: [reference generation] <Subject 1> opens the red door.",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep her face and coat.",
+      "detailed_description: [Shot 1] <Subject 1> opens the red door and steps inside.",
+      "overall_soundscape: Rain on stone.",
+      "non_diegetic_music: N/A"
+    ]
+  },
+  {
+    "name": "six sections, their words on the next line",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<Subject 1> is the woman in <hero>.\n\nsummary:\n[reference generation] <Subject 1> opens the red door.\n\nretention_analysis:\n<hero>: fully_preserved - keep her face and coat.\n\ndetailed_description:\n[Shot 1] <Subject 1> opens the red door and steps inside.\n\noverall_soundscape:\nRain on stone.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<Subject 1> is the woman in <hero>.",
+      "<hero> is the character shown in <Picture 1>.",
+      "",
+      "summary:",
+      "[reference generation] <Subject 1> opens the red door.",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep her face and coat.",
+      "",
+      "detailed_description:",
+      "[Shot 1] <Subject 1> opens the red door and steps inside.",
+      "",
+      "overall_soundscape:",
+      "Rain on stone.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a sound",
+    "request": {
+      "prompt": {
+        "text": "<hero> sings along to <song>.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          },
+          {
+            "key": "song",
+            "type": "audio",
+            "file": "song_file",
+            "description": "A slow waltz on a piano."
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "<Audio 1> is the supplied audio reference for <song>. A slow waltz on a piano.",
+      "",
+      "",
+      "summary:",
+      "[reference generation + audio reference]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> sings along to <song>.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a video",
+    "request": {
+      "prompt": {
+        "text": "<hero> dances like <dance>.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          },
+          {
+            "key": "dance",
+            "type": "video",
+            "file": "dance_file",
+            "description": "Slow steps in a circle."
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "<dance> is the video reference in <Video 1>. Slow steps in a circle.",
+      "",
+      "",
+      "summary:",
+      "[reference generation]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> dances like <dance>.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a plate and a picture",
+    "request": {
+      "plate": "plate_file",
+      "edit": "character_swap",
+      "duration_s": 5,
+      "prompt": {
+        "text": "<hero> takes the dancer's place.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          }
+        ]
+      }
+    },
+    "told": [
+      "body_swap:",
+      "",
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "",
+      "summary:",
+      "[video editing + reference generation]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> takes the dancer's place.",
+      "",
+      "overall_soundscape:",
+      "N/A",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a plate and a picture (audio=generate)",
+    "request": {
+      "plate": "plate_file",
+      "edit": "character_swap",
+      "audio": "generate",
+      "duration_s": 5,
+      "prompt": {
+        "text": "<hero> takes the dancer's place.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          }
+        ]
+      }
+    },
+    "told": [
+      "body_swap:",
+      "",
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "",
+      "summary:",
+      "[video editing + reference generation]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> takes the dancer's place.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a plate alone",
+    "request": {
+      "plate": "plate_file",
+      "edit": "vfx_edit",
+      "duration_s": 5,
+      "prompt": {
+        "text": "The street floods."
+      }
+    },
+    "told": [
+      "vfx_edit:",
+      "",
+      "subject_definitions:",
+      "<Plate opening> is the world state shown in <Picture 1>: how the set is arranged and where everything in it stands.",
+      "",
+      "summary:",
+      "[video editing + reference generation]",
+      "",
+      "retention_analysis:",
+      "<Plate opening>: attribute_transfer - use the layout of the set in <Picture 1> as a starting point, not its exact frame, framing or moment.",
+      "",
+      "detailed_description:",
+      "The street floods.",
+      "",
+      "overall_soundscape:",
+      "N/A",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a first and a last frame",
+    "request": {
+      "prompt": {
+        "text": "[Shot 1] A lit street at night. [Shot 2] The same street by day."
+      },
+      "first_frame": "first_img",
+      "last_frame": "last_img",
+      "duration_s": 6
+    },
+    "told": [
+      "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot 2) aligns with the 6.00-second mark of the target video.",
+      "",
+      "integrated_multimodal_description: [Shot 1] A lit street at night. [Shot 2] The same street by day.",
+      "",
+      "non_diegetic_music: N/A"
+    ]
+  },
+  {
+    "name": "a last frame alone",
+    "request": {
+      "prompt": {
+        "text": "[Shot 1] A lit street at night. [Shot 2] The same street by day."
+      },
+      "last_frame": "last_img",
+      "duration_s": 6
+    },
+    "told": [
+      "How the reference pictures align with the target video — <Picture 1> (from [Shot 2]) aligns with the 6.00-second mark of the target video.",
+      "",
+      "integrated_multimodal_description: [Shot 1] A lit street at night. [Shot 2] The same street by day.",
+      "",
+      "non_diegetic_music: N/A"
+    ]
+  }
+]

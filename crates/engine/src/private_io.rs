@@ -3,11 +3,11 @@
 //! never becomes a plaintext fallback directory.
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     io::{self, Read},
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak},
 };
 
 use crate::{execution::Engine, project_objects::Records, storage::Store};
@@ -24,19 +24,30 @@ struct Verified {
     actor: String,
     token_hash: [u8; 32],
     store: Mutex<Option<Arc<Store>>>,
-    records: Mutex<Option<Arc<Records>>>,
+    records: OnceLock<Arc<Records>>,
+    /// Held while they're opened, which may never end.
+    opening: Mutex<()>,
     roots: Mutex<crate::storage::Roots>,
+    unfinished: Mutex<Unfinished>,
 }
+
+/// The records of a project's unfinished runs, which everybody asks for: read here, not in its folder, which may never answer. By
+/// their context, each by its payload's name (`private_journal`): only the machine journal says which is the run's, and one it
+/// doesn't name is never read. The one before is kept too, for as long as the journal may still name it.
+type Unfinished = HashMap<String, Vec<(String, Payload)>>;
+/// A payload, and whether it's the one its row names (`private_journal::newest`).
+pub(crate) type Payload = (Arc<[u8]>, bool);
 
 impl Verified {
     fn records(&self) -> io::Result<Arc<Records>> {
-        let mut held = self.records.lock().unwrap();
-        if let Some(records) = held.as_ref() {
+        if let Some(records) = self.records.get() {
             return Ok(records.clone());
         }
-        let records = Arc::new(Records::open(&area(&self.descriptor)?)?);
-        *held = Some(records.clone());
-        Ok(records)
+        let _opening = self.opening.lock().unwrap();
+        if self.records.get().is_none() {
+            let _ = self.records.set(Arc::new(Records::open(&area(&self.descriptor)?)?));
+        }
+        Ok(self.records.get().expect("opened just now").clone())
     }
 }
 
@@ -64,6 +75,16 @@ struct Births {
 
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     Sha256::digest(bytes.as_ref()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `descriptor` as the machine's journal keeps it: nothing there may say where an encrypted project is, so its path is a digest, as in a
+/// births file. Who opens the project says where it is (`resolve`).
+pub(crate) fn unplaced(descriptor: &LocalPrivateStorage) -> LocalPrivateStorage {
+    let mut descriptor = descriptor.clone();
+    if !descriptor.ordinary && descriptor.view_root.is_absolute() {
+        descriptor.view_root = hex(descriptor.view_root.to_string_lossy().as_bytes()).into();
+    }
+    descriptor
 }
 
 /// The name a view's births file has: Calcifer names it the same way (`Machines::end_executors`).
@@ -129,14 +150,62 @@ thread_local! {
     static HTTP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn denied() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "the local private workspace is locked or not authorized",
-    )
+/// What an error says, or one that wraps it, if a project's folder can't be reached or isn't open here; a run's reason, in a person's
+/// words (`Failure::encode`).
+pub(crate) const DENIED: &str = "the local private workspace is locked or not authorized";
+pub(crate) fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, DENIED)
+}
+
+/// How many have asked for each of a project's in its folder since that last answered anybody.
+static UNANSWERED: Mutex<BTreeMap<(Asked, PathBuf), usize>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Asked {
+    Opening,
+    Marker,
+    Records,
+}
+/// Each that waits keeps a thread of those all requests share. After so many without one answer, the next requests are told; of those one
+/// asks each time their count has doubled, as the folder may be there again for whoever asks anew.
+pub(crate) const UNANSWERED_REQUESTS: usize = 64;
+
+#[derive(Debug)]
+struct Silent;
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This project's folder isn't answering. Check the drive it's on; its runs go on once it answers.")
+    }
+}
+impl std::error::Error for Silent {}
+pub(crate) fn silent(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Silent>())
+}
+pub(crate) fn silent_again(error: &io::Error) -> Option<io::Error> {
+    silent(error).then(|| io::Error::new(error.kind(), Silent))
+}
+
+/// `ask`, which waits for `what` in the project's folder for as long as that takes; a request isn't let in where many already do (`Silent`).
+pub(crate) fn asking<T>(what: Asked, project: &LocalPrivateStorage, ask: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let _at_work = at_work(&project.project_id);
+    let asked = (what, project.view_root.clone());
+    {
+        let mut unanswered = UNANSWERED.lock().unwrap();
+        let unanswered = unanswered.entry(asked.clone()).or_default();
+        *unanswered += 1;
+        if *unanswered > UNANSWERED_REQUESTS && !unanswered.is_power_of_two() && (HTTP.get() || what == Asked::Opening) {
+            return Err(io::Error::other(Silent));
+        }
+    }
+    let answer = ask();
+    UNANSWERED.lock().unwrap().remove(&asked);
+    answer
 }
 
 fn marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
+    asking(Asked::Marker, descriptor, || read_marker(descriptor))
+}
+
+fn read_marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
     if descriptor.project_id.is_empty()
         || descriptor.project_id.len() > 256
         || descriptor.project_id.chars().any(char::is_control)
@@ -181,7 +250,8 @@ fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
+/// The scope `descriptor`'s project is open in here. Its folder isn't asked: it may be locked since.
+fn open_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
     let verified = VERIFIED
         .lock()
         .unwrap()
@@ -193,6 +263,48 @@ fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>>
     if descriptor.generation == 0 || descriptor.generation > verified.descriptor.generation {
         return Err(denied());
     }
+    Ok(verified)
+}
+
+/// What a run's `descriptor` names, as it's open here, for what asks nothing of its folder; what does looks there itself.
+pub(crate) fn as_opened(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateStorage> {
+    Ok(open_scope(descriptor)?.descriptor.clone())
+}
+
+/// `payload`, under `context`, is what the name `name` reads as: an unfinished run's record.
+pub(crate) fn keep_unfinished(descriptor: &LocalPrivateStorage, context: &str, name: &str, payload: Payload) {
+    let Ok(scope) = open_scope(descriptor) else { return };
+    let mut unfinished = scope.unfinished.lock().unwrap();
+    let kept = unfinished.entry(context.to_owned()).or_default();
+    kept.drain(..kept.len().saturating_sub(1));
+    kept.push((name.to_owned(), payload));
+}
+
+/// The payload `name` under `context`, if it's kept here.
+pub(crate) fn unfinished(descriptor: &LocalPrivateStorage, context: &str, name: &str) -> io::Result<Option<Payload>> {
+    let scope = open_scope(descriptor)?;
+    let unfinished = scope.unfinished.lock().unwrap();
+    Ok(unfinished.get(context).and_then(|kept| kept.iter().find(|(kept, _)| kept == name)).map(|(_, payload)| payload.clone()))
+}
+
+/// No row names the payload `name`: its write failed.
+pub(crate) fn not_written(descriptor: &LocalPrivateStorage, name: &str) {
+    if let Ok(scope) = open_scope(descriptor) {
+        scope.unfinished.lock().unwrap().values_mut().for_each(|kept| kept.retain(|(kept, _)| kept != name));
+    }
+}
+
+/// The run whose record `context` is ended, and the journal says so.
+pub(crate) fn finished(project_id: &str, context: &str) {
+    let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
+    if let Some(scope) = scope {
+        scope.unfinished.lock().unwrap().remove(context);
+    }
+}
+
+fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
+    let verified = open_scope(descriptor)?;
+    crate::private_journal::may_ask()?;
     let current = marker(&verified.descriptor)?;
     if digest(&current.token) != verified.token_hash {
         return Err(denied());
@@ -245,8 +357,10 @@ pub(crate) fn register(
                 actor: actor.to_owned(),
                 token_hash,
                 store: Mutex::new(None),
-                records: Mutex::new(None),
+                records: OnceLock::new(),
+                opening: Mutex::default(),
                 roots: Mutex::default(),
+                unfinished: Mutex::default(),
             }),
         );
         return Ok(true);
@@ -350,10 +464,19 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
             if fresh {
                 if unfinished()? { records.keep()?; }
                 // Its last run may have ended, and let go, just before there was anything to let go.
-                if !unfinished()? { records.let_go(); }
+                let turn = records.turn();
+                if !unfinished()? { records.let_go(turn, 0); }
+                let runs = engine.read_journal(|journal| journal.unfinished_records(&descriptor.project_id))?;
+                for submission in crate::private_journal::keep_unfinished(runs).into_iter().filter(|run| !run.preparation_id.is_empty()) {
+                    // Kept by the engine once read (`RunTable`); one that can't be is that run's own trouble.
+                    let _ = within(Some(scope.descriptor.clone()), || engine.preparation(&submission.actor, &submission.preparation_id));
+                }
             }
             Ok(())
         };
+        if fresh {
+            engine.opened(&descriptor.project_id);
+        }
         if let Err(error) = scope.records().and_then(keep) {
             if fresh && crate::project_objects::held_open(&error) {
                 VERIFIED.lock().unwrap().retain(|_, now| !Arc::ptr_eq(now, &scope));
@@ -369,12 +492,30 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
     }
 }
 
-/// The project has no unfinished run here any more (`Journal::rested`).
-pub(crate) fn let_go(project_id: &str) {
+/// `project_id` is new to `engine` for who next asks for something of it (`admit`).
+pub(crate) fn opens_anew(engine: &Engine, project_id: &str) {
     let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
-    if let Some(records) = scope.and_then(|scope| scope.records.lock().unwrap().clone()) {
-        records.let_go();
+    if let Some(scope) = scope {
+        scope.open.lock().unwrap().retain(|by| !std::ptr::eq(by.as_ptr(), engine));
     }
+}
+
+/// `project_id`'s own database, if it's open here.
+fn opened_records(project_id: &str) -> Option<Arc<Records>> {
+    VERIFIED.lock().unwrap().get(project_id)?.records.get().cloned()
+}
+/// How many units had kept `project_id` until now (`Records::turn`).
+pub(crate) fn turn(project_id: &str) -> Option<u64> {
+    opened_records(project_id).map(|records| records.turn())
+}
+/// A unit has let go of its locks: the projects it `kept`, and those none of whose runs went on as of the turn it saw.
+pub(crate) fn rest(rests: &BTreeMap<String, u64>, kept: &[LocalPrivateStorage]) {
+    for (project, turn) in rests {
+        if let Some(records) = opened_records(project) {
+            records.let_go(*turn, kept.iter().filter(|storage| storage.project_id == *project).count());
+        }
+    }
+    kept.iter().filter_map(|storage| opened_records(&storage.project_id)).for_each(|records| records.kept());
 }
 
 pub(crate) fn retain(
@@ -385,6 +526,20 @@ pub(crate) fn retain(
     let storage = store(&scope.descriptor)?;
     let retained = scope.roots.lock().unwrap().add(&storage, objects);
     retained
+}
+
+/// The scope a project is open in, not kept open by this.
+#[derive(Clone)]
+pub(crate) struct Open(String, Option<Weak<Verified>>);
+impl Open {
+    pub(crate) fn of(project_id: &str) -> Self {
+        Self(project_id.to_owned(), VERIFIED.lock().unwrap().get(project_id).map(Arc::downgrade))
+    }
+    /// Whether it's still open in the same one.
+    pub(crate) fn still(&self) -> bool {
+        let now = Self::of(&self.0).1;
+        now.zip(self.1.as_ref()).is_some_and(|(now, then)| now.ptr_eq(then))
+    }
 }
 
 /// Which scope a project was open in as it was looked at, not kept open by this, and whether its folder held it then.
@@ -398,6 +553,11 @@ impl Looked {
     fn current(&self, all: &HashMap<String, Arc<Verified>>, project_id: &str) -> bool {
         all.get(project_id).map(Arc::as_ptr) == self.scope.as_ref().map(Weak::as_ptr)
     }
+}
+
+/// Whether `project_id` is open here. Its folder isn't asked.
+pub(crate) fn is_open(project_id: &str) -> bool {
+    VERIFIED.lock().unwrap().contains_key(project_id)
 }
 
 /// Whether `project_id` is open here, in a folder that still holds it. The folder may never answer: never asked with a lock held.
@@ -446,8 +606,8 @@ pub(crate) fn close(descriptor: &LocalPrivateStorage, actor: &str) -> io::Result
     drop(all);
     forget_births(&descriptor.view_root);
     // Kept in its scope, closed, so that whoever still holds the scope opens no other.
-    let records = scope.records.lock().unwrap().clone();
-    records.map_or(Ok(()), |records| records.close())
+    let _opening = scope.opening.lock().unwrap();
+    scope.records.get().map_or(Ok(()), |records| records.close())
 }
 
 /// HTTP blocking work carries the verified scope. Background work reads its immutable
@@ -458,7 +618,100 @@ pub(crate) fn current() -> Option<LocalPrivateStorage> {
         .or_else(|| REQUEST.try_with(Clone::clone).ok())
 }
 
+/// This thread's work for a project, until dropped.
+pub(crate) struct AtWork(bool);
+static AT_WORK: LazyLock<Mutex<HashMap<u32, String>>> = LazyLock::new(Mutex::default);
+/// This thread works for `project_id`, whose folder it may ask: it may never come back (`wait_out`).
+pub(crate) fn at_work(project_id: &str) -> AtWork {
+    let (mut all, tid) = (AT_WORK.lock().unwrap_or_else(|e| e.into_inner()), platform::process::current_tid());
+    let first = tid != 0 && !all.contains_key(&tid);
+    if first {
+        all.insert(tid, project_id.to_owned());
+    }
+    AtWork(first)
+}
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        if self.0 {
+            AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).remove(&platform::process::current_tid());
+        }
+    }
+}
+/// Whether a thread, this one aside, works for one of `projects`.
+pub(crate) fn working(projects: &BTreeSet<String>) -> bool {
+    let own = platform::process::current_tid();
+    AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(tid, project)| *tid != own && projects.contains(project))
+}
+/// How long all the threads left may show no progress before the machine's stop leaves them.
+const STALL: std::time::Duration = if cfg!(test) { std::time::Duration::from_secs(2) } else { platform::contain::STALL };
+/// As the machine stops: waits until it's `done`, or until threads that work for `projects` are left and none of them moves any more, as in
+/// a folder that doesn't answer. Those projects. Only Linux says whether a thread moves; elsewhere this waits.
+pub(crate) fn wait_out(projects: &BTreeSet<String>, done: impl Fn() -> bool) -> BTreeSet<String> {
+    let (mut seen, mut since) = (vec![], std::time::Instant::now());
+    while !done() {
+        let own = platform::process::current_tid();
+        let left: Vec<(u32, String)> = AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(tid, project)| **tid != own && projects.contains(*project)).map(|(tid, project)| (*tid, project.clone())).collect();
+        let now: Vec<_> = left.iter().map(|(tid, _)| (*tid, platform::process::thread_meter(std::process::id(), *tid))).collect();
+        if now.is_empty() || now != seen || now.iter().any(|(_, meter)| meter.is_none()) {
+            (seen, since) = (now, std::time::Instant::now());
+        } else if since.elapsed() >= STALL {
+            return left.into_iter().map(|(_, project)| project).collect();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    BTreeSet::new()
+}
+
+/// What a run `takes` from its project's folder before it starts, on a thread of its own. Some(None): the folder isn't there. None: that
+/// thread doesn't move any more (as in `wait_out`). Then it's `left`, `later` hears whether the folder is there, and what it took is dropped.
+pub(crate) fn taken<T: Send + 'static>(
+    storage: &LocalPrivateStorage, takes: impl FnOnce() -> io::Result<T> + Send + 'static, left: impl FnOnce(), later: impl FnOnce(bool) + Send + 'static,
+) -> Option<Option<io::Result<T>>> {
+    struct Taking<T> {
+        thread: Option<u32>,
+        took: Option<Option<io::Result<T>>>,
+        left: bool,
+    }
+    let taking = Arc::new((Mutex::new(Taking { thread: None, took: None, left: false }), Condvar::new()));
+    let (its, folder) = (taking.clone(), storage.clone());
+    let thread = std::thread::Builder::new().name("project-folder".into()).spawn(move || {
+        let _at_work = at_work(&folder.project_id);
+        its.0.lock().unwrap().thread = Some(platform::process::current_tid());
+        let took = resolve(&folder).and_then(|_| takes());
+        let took = (took.is_ok() || resolve(&folder).is_ok()).then_some(took);
+        let mut taking = its.0.lock().unwrap();
+        if taking.left {
+            drop(taking);
+            let there = took.is_some();
+            drop(took);
+            return later(there);
+        }
+        taking.took = Some(took);
+        its.1.notify_all();
+    });
+    let thread = match thread {
+        Ok(thread) => thread,
+        Err(error) => return Some(Some(Err(error))),
+    };
+    let (mut seen, mut since) = (None, std::time::Instant::now());
+    let mut now = taking.0.lock().unwrap();
+    loop {
+        if let Some(took) = now.took.take() { return Some(took); }
+        if thread.is_finished() { return Some(Some(Err(io::Error::other("the thread that took this run's files broke off")))); }
+        let meter = now.thread.and_then(|thread| platform::process::thread_meter(std::process::id(), thread));
+        if meter.is_none() || meter != seen {
+            (seen, since) = (meter, std::time::Instant::now());
+        } else if since.elapsed() >= STALL {
+            left();
+            now.left = true;
+            return None;
+        }
+        now = taking.1.wait_timeout(now, std::time::Duration::from_millis(20)).unwrap().0;
+    }
+}
+
 pub(crate) fn within<T>(scope: Option<LocalPrivateStorage>, work: impl FnOnce() -> T) -> T {
+    let _at_work = scope.as_ref().map(|scope| at_work(&scope.project_id));
     struct Restore(Option<LocalPrivateStorage>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -564,9 +817,18 @@ pub(crate) fn kind(error: &io::Error) -> String {
     }
 }
 
-/// Whether the machine's log may hold what run `run`'s work says: a project's stays in that run's own history.
+/// Whether the machine's log may hold what run `run`'s work says: a project's stays in that run's own history, and a list's item
+/// doesn't say whose it is.
 fn said_openly(engine: &crate::execution::Engine, run: &str) -> bool {
-    !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None))
+    !engine.is_zero_trace()
+        && current().is_none()
+        && !crate::ahead::hidden(engine.run_name(run).sent_as())
+        && matches!(engine.private_storage(run), Ok(None))
+}
+
+/// What a line about run `run` adds where the machine's log may hold it, else nothing.
+pub(crate) fn openly(engine: &crate::execution::Engine, run: &str, detail: std::fmt::Arguments) -> String {
+    if said_openly(engine, run) { detail.to_string() } else { String::new() }
 }
 
 /// `what` of run `run` failed: the log has the error's text, or of a project's run its `kind`, and its root's own history the text.
@@ -603,7 +865,8 @@ pub(crate) fn info(engine: &crate::execution::Engine, run: &str, detail: impl st
 /// Public provider weights keep the shared model cache. A private local weight file
 /// cannot be imported there until model imports have their own protected-store contract.
 pub(crate) fn check_model_source(source: &str) -> io::Result<()> {
-    if current().is_none() || source.trim().is_empty() { return Ok(()); }
+    let private = current().is_some() || crate::sealed_vault::in_project();
+    if !private || source.trim().is_empty() { return Ok(()); }
     if source.starts_with("object://") || source.starts_with("input://")
         || matches!(tensorfs::hf_remote::parse(source), Ok(tensorfs::hf_remote::Spec::Local(_)))
     {
@@ -617,16 +880,71 @@ pub(crate) fn check_model_source(source: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// A project's folder goes right after it was found there: nothing a run makes in it brings it back.
-    #[test]
-    fn a_folder_gone_since_it_was_looked_at_stays_gone() {
-        let dir = tempfile::tempdir().unwrap();
-        let (was, now) = (platform::durable::canonical(dir.path()).unwrap().join("was"), dir.path().join("now"));
+    fn opened_in(dir: &std::path::Path) -> LocalPrivateStorage {
+        let was = platform::durable::canonical(dir).unwrap().join("was");
         fs::create_dir(&was).unwrap();
         let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: was.clone(), ordinary: false };
         let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "1".repeat(64) };
         fs::write(was.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
         register(&storage, &marker.token, "actor").unwrap();
+        storage
+    }
+
+    /// What takes a run's files breaks off: whoever waits for them hears of it.
+    #[test]
+    fn a_thread_that_breaks_off_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let took = taken(&opened_in(dir.path()), || -> io::Result<()> { panic!("it broke off") }, || (), |_| ());
+        assert!(took.unwrap().unwrap().is_err());
+    }
+
+    /// An input comes a byte at a time, for longer than a thread may stand still: the run waits for all of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_copy_is_waited_for_while_it_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (comes, mut sends) = io::pipe().unwrap();
+        let every = STALL / 4;
+        let sender = std::thread::spawn(move || for _ in 0..8 {
+            std::thread::sleep(every);
+            io::Write::write_all(&mut sends, b"x").unwrap();
+        });
+        let mut input = crate::ephemeral::Part::from(fs::File::from(std::os::fd::OwnedFd::from(comes)));
+        let mut copy = fs::File::create(dir.path().join("copy")).unwrap();
+        let took = taken(&opened_in(dir.path()), move || io::copy(&mut input, &mut copy), || panic!("it was left"), |_| ());
+        assert_eq!(took.unwrap().unwrap().unwrap(), 8);
+        sender.join().unwrap();
+    }
+
+    /// A project's last run ends just as another is accepted: no other program writes to its records between that one's record there and
+    /// its row, nor because of an end that didn't know of it.
+    #[test]
+    fn a_project_stays_kept_while_its_next_run_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = opened_in(dir.path());
+        records(&storage).unwrap();
+        let other = rusqlite::Connection::open(storage.view_root.join(AREA).join("objects.sqlite3")).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let writes = || other.execute_batch("BEGIN IMMEDIATE; COMMIT").is_ok();
+        let last_ended = |turn: u64| rest(&BTreeMap::from([(storage.project_id.clone(), turn)]), &[]);
+        assert!(writes());
+        let before = turn(&storage.project_id).unwrap();
+        crate::project_objects::change(&storage, true, false, |_| Ok(())).unwrap();
+        last_ended(before);
+        assert!(!writes(), "its row is yet to come");
+        rest(&BTreeMap::new(), std::slice::from_ref(&storage));
+        last_ended(before);
+        assert!(!writes(), "it goes on");
+        last_ended(turn(&storage.project_id).unwrap());
+        assert!(writes());
+    }
+
+    /// A project's folder goes right after it was found there: nothing a run makes in it brings it back.
+    #[test]
+    fn a_folder_gone_since_it_was_looked_at_stays_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = opened_in(dir.path());
+        let (was, now) = (storage.view_root.clone(), dir.path().join("now"));
 
         let found = resolve(&storage).unwrap();
         fs::rename(&was, &now).unwrap();

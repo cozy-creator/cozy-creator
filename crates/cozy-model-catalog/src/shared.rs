@@ -6,13 +6,22 @@ use cozy_plugin_spec::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Normalized `[0, 1]` crop rectangle for localized in-place editing (`<edit:name>`).
+/// The language models that run: `qwen-lm` has a loader for each and no other (its `ARCHITECTURES`), and every chat package runs them all.
+pub const LANGUAGE_MODELS: &[&str] = &["cozy.qwen3.lm/1", "cozy.qwen3_vl.lm/1", "cozy.qwen3_5.lm/1", "cozy.qwen4.lm/1"];
+
+/// Normalized `[0, 1]` crop/outpaint rectangle for localized in-place editing (`<edit:name>`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditFrame {
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// Workflow (1) Pure Outpainting flag (Owner decision 2026-12-25 / `cr-584`):
+    /// when `true` on a single-image outpaint, strictly preserve the source overlap interior and
+    /// only extend outpaint margins. Defaults to `false` (Workflow (2): edit freely across the
+    /// expanded canvas with zero interior locking).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_interior: bool,
 }
 
 impl EditFrame {
@@ -23,7 +32,7 @@ impl EditFrame {
 }
 
 /// Canonical `type_json` override for `Option<EditFrame>` fields across image model catalogs.
-pub const EDIT_FRAME_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}";
+pub const EDIT_FRAME_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"},{\"default\":false,\"extra\":{\"inferable\":true},\"name\":\"preserve_interior\",\"type\":\"bool\",\"wire\":\"optional\"}],\"name\":\"EditFrame\"}]}";
 
 /// Canonical `type_json` override for `Option<f64>` fields.
 pub const OPT_FLOAT_TYPE_JSON: &str = "{\"union\":[\"float\",\"null\"]}";
@@ -144,38 +153,6 @@ pub const RETIRED_INSTRUCTIONS_KEEP_UNCHANGED: &[RetiredFieldSpec] = &[
         name: "keep_unchanged",
         reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.",
     },
-];
-
-/// Standard GGML quantization exclusion globs shared across catalog recipes (mirrors
-/// `tensorfs_tools::quantize::GGML_DEFAULT_EXCLUDES`).
-pub const GGML_DEFAULT_EXCLUDES: &[&str] = &[
-    "*visual.*",
-    "*vision_tower.*",
-    "*vision_model.*",
-    "*multi_modal_projector.*",
-    "*mm_projector.*",
-    "*embed_vision.*",
-    "*embed_audio.*",
-    "*mlp.gate.weight",
-    "*shared_expert_gate.weight",
-    "*block_sparse_moe.gate.weight",
-];
-
-/// Extended GGML quantization exclusion globs for hybrid linear-attention / SSM models
-/// (`GGML_DEFAULT_EXCLUDES` plus `linear_attn.out_proj` and `ssm_out`).
-pub const GGML_SSM_DEFAULT_EXCLUDES: &[&str] = &[
-    "*visual.*",
-    "*vision_tower.*",
-    "*vision_model.*",
-    "*multi_modal_projector.*",
-    "*mm_projector.*",
-    "*embed_vision.*",
-    "*embed_audio.*",
-    "*mlp.gate.weight",
-    "*shared_expert_gate.weight",
-    "*block_sparse_moe.gate.weight",
-    "*linear_attn.out_proj.weight",
-    "*ssm_out.weight",
 ];
 
 /// Canonical bidirectional mapping of the 5 historical family-slug spelling pairs between

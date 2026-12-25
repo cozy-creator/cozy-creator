@@ -6,7 +6,7 @@
 //! ([`Records`]), and before its end is.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io,
     sync::{
         Arc, Mutex,
@@ -27,7 +27,7 @@ use crate::{
 /// and never collides with SQLite `last_insert_rowid()`.
 const FIRST_EPHEMERAL_CHILD_ID: u64 = 1_000_000_000_000;
 
-/// Shared SQLite / sealed-vault journal handles owned by both `Engine` and [`AsyncJournalWriter`]
+/// Shared SQLite / sealed-vault journal handles owned by both `Engine` and its [`ProjectThreads`]
 /// without creating an `Arc<Engine>` cycle.
 pub(crate) struct JournalBackend {
     pub(crate) journal: Option<Mutex<Journal>>,
@@ -43,31 +43,33 @@ pub(crate) struct JournalBackend {
 impl JournalBackend {
     pub(crate) fn with_local_journal<T>(
         &self,
-        f: impl FnOnce(&mut Journal) -> io::Result<T>,
+        mut f: impl FnMut(&mut Journal) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut guard = self.journal.as_ref().expect("local journal").lock().unwrap();
-        let out = f(&mut guard);
-        drop(guard);
-        if !self.zero_trace && Journal::wal_retry() {
-            if let Some(reader) = &self.reader {
-                reader
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .empty_wal();
-            }
+        crate::private_journal::unit(false, || {
+            let mut guard = self.journal.as_ref().expect("local journal").lock().unwrap();
+            let out = f(&mut guard);
+            self.empty_owed(&guard);
+            out
+        })
+    }
+
+    /// Does an emptying that the journal's WAL owes (a reader outside Engine held a retirement's pages), on the status reader's connection,
+    /// which holds that reader off: not if it reads just now, then a later write does it. With the journal `_held`, as in `Engine::empty_wal`.
+    pub(crate) fn empty_owed(&self, _held: &Journal) {
+        if let (false, Some(Ok(reader))) = (self.zero_trace, self.reader.as_ref().map(Mutex::try_lock)) {
+            if Journal::wal_retry() { reader.empty_wal(); }
         }
-        out
     }
 
     pub(crate) fn with_journal_normal_sync<T>(
         &self,
-        f: impl FnOnce(&mut Journal) -> io::Result<T>,
+        f: impl FnMut(&mut Journal) -> io::Result<T>,
     ) -> io::Result<T> {
         if let Some(vault) = &self.sealed_vault {
             let scope = vault.active_unlocked()?;
             return scope.with_journal_coalesced(f);
         }
-        self.with_local_journal(|j| j.with_normal_sync(f))
+        self.with_local_journal(f)
     }
 
     /// What waits for the journal of `scope`, or for the machine's own. None: that scope is locked.
@@ -79,35 +81,46 @@ impl JournalBackend {
     }
 
     /// Writes what waits of `run`, as far as it can be now.
-    fn write_records(&self, run: &RunKey) {
+    pub(crate) fn write_records(&self, run: &RunKey) {
         // What can't be stays in line, and what is lost is said there.
         let _ = crate::sealed_vault::within_scope_opt(run.scope.as_deref(), || {
             self.with_journal_normal_sync(|journal| journal.at_once(|journal| journal.write_records(&run.id)))
         });
     }
 
-    /// Writes what waits of every run, as far as it can be now, or once another program is done, if it `waits`: for all together as long as
-    /// for one. False: some of it still waits.
-    pub(crate) fn write_all_records(&self, waits: bool) -> bool {
+    /// Writes what waits of every run in `of` (of all: None), as far as it can be now, or once another program is done, if it `waits`: for
+    /// all together as long as for one. False: some of it still waits.
+    pub(crate) fn write_records_of(&self, of: Option<Option<&str>>, waits: bool) -> bool {
         let mut all = true;
         let scopes = self.sealed_vault.as_ref().map_or_else(|| vec![None], |vault| vault.unlocked_scopes().into_iter().map(Some).collect());
         for scope in scopes {
-            let runs = self.records(scope.as_deref()).map(|records| records.names()).unwrap_or_default();
-            if runs.is_empty() {
-                continue;
+            let runs = self.records(scope.as_deref()).map(|records| records.names(of)).unwrap_or_default();
+            for run in &runs {
+                let written = crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
+                    self.with_journal_normal_sync(|journal| match waits && all {
+                        true => journal.write_records(run),
+                        false => journal.at_once(|journal| journal.write_records(run)),
+                    })
+                });
+                all &= written.is_ok();
             }
-            let written = crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
-                self.with_journal_normal_sync(|journal| {
-                    for run in &runs {
-                        let written = if waits && all { journal.write_records(run) } else { journal.at_once(|journal| journal.write_records(run)) };
-                        all &= written.is_ok();
-                    }
-                    Ok(())
-                })
-            });
-            all &= written.is_ok();
         }
         all
+    }
+
+    /// The projects one of whose runs has something that waits.
+    pub(crate) fn projects_waiting(&self) -> BTreeSet<String> {
+        self.records.runs().values().filter_map(|waiting| waiting.project.clone()).collect()
+    }
+
+    /// Keeps `record` of `run` until it's written, by the caller if as many wait as may: not for who has the journal. Whether a thread has
+    /// to be told.
+    pub(crate) fn keep_record(&self, run: &RunKey, record: Record) -> bool {
+        let Some(records) = self.records(run.scope.as_deref()) else { return false };
+        if records.full(&run.id) {
+            self.write_records(run);
+        }
+        records.add(&run.id, record)
     }
 
     /// What still waits is never written.
@@ -152,13 +165,15 @@ impl Record {
 }
 
 /// What was asked for of a journal's runs and isn't in it yet. `Journal::write_records` writes it, each run's in order, and before
-/// anything else changes in that run: its end can't go ahead of it (cl-1564). Asked for by [`AsyncJournalWriter`] a moment later, so that no
+/// anything else changes in that run: its end can't go ahead of it (cl-1564). Asked for by a thread of their project ([`ProjectThreads`]) a moment later, so that no
 /// caller waits for the disk. What can't be written because another program holds the journal, or its disk is full, stays here.
 #[derive(Default)]
 pub(crate) struct Records(Mutex<BTreeMap<String, Waiting>>);
 
 #[derive(Default)]
 struct Waiting {
+    /// Its run's.
+    project: Option<String>,
     records: VecDeque<Record>,
     bytes: u64,
     /// The thread was told of them, and hasn't looked yet.
@@ -194,6 +209,7 @@ impl Records {
             waiting.lost += 1;
             return false;
         }
+        waiting.project = record.private.as_ref().map(|private| private.project_id.clone());
         waiting.bytes += record.bytes();
         waiting.records.push_back(record);
         !std::mem::replace(&mut waiting.told, true)
@@ -233,13 +249,14 @@ impl Records {
     pub(crate) fn back(&self, run: &str, record: Record, why: Option<String>) {
         let mut runs = self.runs();
         let waiting = runs.entry(run.to_owned()).or_default();
+        waiting.project = record.private.as_ref().map(|private| private.project_id.clone());
         waiting.bytes += record.bytes();
         waiting.records.push_front(record);
         (waiting.writing, waiting.why) = (false, why);
     }
 
-    fn names(&self) -> Vec<String> {
-        self.runs().keys().cloned().collect()
+    fn names(&self, of: Option<Option<&str>>) -> Vec<String> {
+        self.runs().iter().filter(|(_, waiting)| of.is_none_or(|of| waiting.project.as_deref() == of)).map(|(run, _)| run.clone()).collect()
     }
 
     /// Nothing is written any more.
@@ -261,51 +278,48 @@ impl Waiting {
     }
 }
 
-/// The thread that writes [`Records`] (`engine-journal-bg`, `cl-1495`). It never waits for another program.
-pub(crate) struct AsyncJournalWriter {
-    backend: Arc<JournalBackend>,
-    asked: Mutex<Option<mpsc::Sender<RunKey>>>,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
+type Job = Box<dyn FnOnce() + Send>;
 
-impl AsyncJournalWriter {
-    pub(crate) fn start(backend: Arc<JournalBackend>) -> io::Result<Self> {
-        let (asked, runs) = mpsc::channel::<RunKey>();
-        let writes = Arc::clone(&backend);
-        let thread = std::thread::Builder::new().name("engine-journal-bg".into()).spawn(move || {
-            for run in runs {
-                writes.write_records(&run);
-            }
-        })?;
-        Ok(Self { backend, asked: Mutex::new(Some(asked)), thread: Mutex::new(Some(thread)) })
+/// Work that nobody waits for, each project's in order (None: the machine's own), on a thread that lasts as long as there is some: a
+/// project's folder that doesn't answer holds up that project's alone.
+#[derive(Default)]
+pub(crate) struct ProjectThreads(Mutex<HashMap<Option<String>, (std::thread::ThreadId, VecDeque<Job>)>>);
+
+impl ProjectThreads {
+    fn all(&self) -> std::sync::MutexGuard<'_, HashMap<Option<String>, (std::thread::ThreadId, VecDeque<Job>)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `record` of `run` is written a moment later. Not for who has the journal: if as many wait as may, the caller writes them first.
-    pub(crate) fn enqueue(&self, run: RunKey, record: Record) {
-        let Some(records) = self.backend.records(run.scope.as_deref()) else { return };
-        if records.full(&run.id) {
-            self.backend.write_records(&run);
+    pub(crate) fn add(self: &Arc<Self>, project: Option<String>, job: impl FnOnce() + Send + 'static) {
+        let mut threads = self.all();
+        if let Some((_, jobs)) = threads.get_mut(&project) {
+            return jobs.push_back(Box::new(job));
         }
-        if records.add(&run.id, record) {
-            if let Some(asked) = &*self.asked.lock().unwrap_or_else(|e| e.into_inner()) {
-                let _ = asked.send(run);
-            }
+        let (all, its) = (Arc::clone(self), project.clone());
+        match std::thread::Builder::new().name("engine-journal-bg".into()).spawn(move || all.work(&its)) {
+            Ok(thread) => drop(threads.insert(project, (thread.thread().id(), VecDeque::from([Box::new(job) as Job])))),
+            Err(error) => tracing::warn!("no thread for what is yet to be recorded: {error}"),
         }
     }
 
-    /// Writes what is asked for so far, waiting for another program once, and ends the thread.
-    pub(crate) fn shutdown(&self) {
-        self.asked.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        let _ = thread.join();
-        self.backend.write_all_records(true);
-        self.backend.give_up_records();
+    fn work(&self, project: &Option<String>) {
+        let _at_work = project.as_ref().map(|project| crate::private_io::at_work(project));
+        loop {
+            let mut threads = self.all();
+            let Some(job) = threads.get_mut(project).and_then(|(_, jobs)| jobs.pop_front()) else {
+                threads.remove(project);
+                return;
+            };
+            drop(threads);
+            // One that panics said so, and the next go on.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        }
     }
-}
 
-impl Drop for AsyncJournalWriter {
-    fn drop(&mut self) {
-        self.shutdown();
+    /// Whether none has anything left, but for the thread that asks.
+    pub(crate) fn done(&self) -> bool {
+        let own = std::thread::current().id();
+        self.all().values().all(|(thread, _)| *thread == own)
     }
 }
 

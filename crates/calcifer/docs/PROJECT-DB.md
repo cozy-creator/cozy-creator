@@ -42,7 +42,7 @@ an `edited-*` side copy. The retained version's media and timeline stay in `file
 | `asked(digest, text)` | The project's boxes as a render asked them (its snapshot, JSON, by sha256), until the render ends; one `walk_unread` names stays |
 | `measured(sha256, record)` | What is measured of a file. Disposable |
 | `request_keys(key, digest, status, content_type, body, at_ms)` | One write's `Idempotency-Key`, its ask's digest and its answer, a day |
-| `ops(id, seq, at_ms, by, words, edits, changes, undone)` | One history entry: undo/redo |
+| `ops(id, seq, at_ms, by, words, edits, changes, undone)` | One history entry: undo/redo. `id` is the same on every computer; `seq` only orders them, and two computers can give the same one |
 | `project_keys(key, ord)` | Every key its runs were named by (`KEY-N`, cl-987), in the order it took them: the last is its key now |
 
 Schema 4 (cl-885): a read takes the `head`, `boxes`, `fields` and `canvas` rows, the heads and `meta` `conflicts`, which each commit
@@ -95,13 +95,13 @@ An entry is a native history-map record with a permanent `uid`; `id` is a local 
 - `asset {name, before?, after?}`: a box added, gone, or rewritten, each side its fields (JSON);
 - `fields {name, fields: {field: [before, after]}}`;
 - `card {name, before?, after?}`;
-- `take {name, number, noun, before, after}` (`absent`, `listed`, `discarded`);
+- `take {name, id, number, noun, before, after}` (`absent`, `listed`, `discarded`): the take is found by `id`, as a sync can give it another `number`;
 - `renamed {from, to}`.
 
 The writes record their changes as they're made; the act composes them (consecutive changes of one thing fold, a rename is all its
-own) and writes the entry in the same transaction. A request sharing a `Cozy-Edit` with a standing entry joins it. Undo and redo check
-each change is as the entry left it ("`name`'s `field` changed since", naming the later entry) and put it back, all in one
-transaction: refused part way, nothing moved. The last 200 entries are kept. History is loaded only from
+own) and writes the entry in the same transaction. A request sharing a `Cozy-Edit` with a standing entry joins it. Undo and redo put each
+change back, all in one transaction: refused part way, nothing moved. What isn't as the entry left it any more stays ("`name`'s `field`
+changed since"): each item of a list and each entry of a map by itself, and a text unless all of it still stands in one piece. The last 200 entries are kept. History is loaded only from
 the current native CRDT document; physical `.history.json` files are never imported.
 
 ## Keys

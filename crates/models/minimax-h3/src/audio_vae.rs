@@ -2,8 +2,8 @@
 //! networks on the Strassen Developer API (1,087 FP32 checkpoint tensors, 32 kHz stereo,
 //! `hop = 800`, 40 Hz latent rate, zero legacy `v1`).
 //!
-//! Folds PyTorch `weight_norm` (`weight_g`/`weight_v` -> folded `weight`) via
-//! [`fold_weight_norm_dim0`] when mounting into [`strassen::author::CheckpointWeightStore`].
+//! Expects canonical `cozytensors/2` Audio VAE weights where pack-time `tfs migrate-v2` has
+//! already folded `weight_g`/`weight_v` -> `.weight` and concatenated `pre_block.attn.qkv.bias`.
 
 #![forbid(unsafe_code)]
 
@@ -14,39 +14,10 @@ use strassen::author::CheckpointWeightStore;
 use strassen::author::net::BiasMode;
 use strassen::prelude::*;
 use strassen_components::fixture::convert_bytes_to_f32;
+use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
 pub use strassen_media::audio::kaiser_sinc_filter1d;
-
-/// Fold PyTorch `torch.nn.utils.weight_norm(..., dim=0)` at load time:
-/// `w[i, ...] = (weight_g[i] / ||weight_v[i, ...]||_2) * weight_v[i, ...]`.
-pub fn fold_weight_norm_dim0(
-    weight_g: &[f32],
-    weight_v: &[f32],
-    dim0: usize,
-    inner_stride: usize,
-) -> strassen::Result<Vec<f32>> {
-    let expected_v = dim0
-        .checked_mul(inner_stride)
-        .ok_or_else(|| strassen::Error::Config("fold_weight_norm_dim0: size overflow".into()))?;
-    if weight_g.len() != dim0 || weight_v.len() != expected_v {
-        return Err(strassen::Error::Config(format!(
-            "fold_weight_norm_dim0: len mismatch g={} (exp {dim0}), v={} (exp {expected_v})",
-            weight_g.len(),
-            weight_v.len()
-        )));
-    }
-    let mut folded = vec![0.0f32; expected_v];
-    for i in 0..dim0 {
-        let row = &weight_v[i * inner_stride..(i + 1) * inner_stride];
-        let norm = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
-        let scale = if norm > 0.0 { f64::from(weight_g[i]) / norm } else { 0.0 };
-        for (o, &v) in folded[i * inner_stride..(i + 1) * inner_stride].iter_mut().zip(row) {
-            *o = (f64::from(v) * scale) as f32;
-        }
-    }
-    Ok(folded)
-}
 
 use crate::{H3_AUDIO_LATENTS_PER_SECOND, H3_AUDIO_SAMPLING_RATE, MinimaxH3Error, Result};
 
@@ -76,6 +47,14 @@ pub const H3_AUDIO_LATENTS_STD: [f32; 32] = [
     1.718_046, 1.630_722, 1.866_122_6, 1.561_376_8,
 ];
 
+fn default_audio_latents_mean() -> Vec<f32> {
+    H3_AUDIO_LATENTS_MEAN.to_vec()
+}
+
+fn default_audio_latents_std() -> Vec<f32> {
+    H3_AUDIO_LATENTS_STD.to_vec()
+}
+
 /// Complete structural hyperparameters of `AutoencoderKLMiniMaxH3Audio`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct H3AudioVaeConfig {
@@ -93,7 +72,9 @@ pub struct H3AudioVaeConfig {
     pub resblock_dilation_sizes: Vec<Vec<usize>>,
     pub activation_upsample_ratio: usize,
     pub activation_kernel_size: usize,
+    #[serde(default = "default_audio_latents_mean")]
     pub latents_mean: Vec<f32>,
+    #[serde(default = "default_audio_latents_std")]
     pub latents_std: Vec<f32>,
 }
 
@@ -142,6 +123,19 @@ impl H3AudioVaeConfig {
         self.decoder_dim >> self.decoder_rates.len()
     }
 
+    /// Deserialize and validate [`H3AudioVaeConfig`] directly from a `cozytensors/2` component's
+    /// canonical typed `config` JSON (`tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        let cfg: Self = component.config_as().map_err(|e| {
+            MinimaxH3Error::Config(format!(
+                "invalid H3AudioVaeConfig in cozytensors/2 component {:?}: {e}",
+                component.name
+            ))
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     pub fn validate(&self) -> Result<()> {
         let enc_hop: usize = self.encoder_rates.iter().copied().product();
         let dec_hop: usize = self.decoder_rates.iter().copied().product();
@@ -165,9 +159,9 @@ impl H3AudioVaeConfig {
     }
 }
 
-/// Mount all 1,087 strict-FP32 Audio VAE tensors from `checkpoint`'s `"audio_vae"` component onto
-/// `store` under `slot`, folding `weight_g`/`weight_v` via [`fold_weight_norm_dim0`] and packing
-/// `pre_block.attn.qkv.bias` + pooling helpers once at load time.
+/// Mount strict-FP32 Audio VAE tensors from `checkpoint`'s `"audio_vae"` component onto `store`
+/// under `slot` (expects canonical `cozytensors/2` pre-folded `.weight` and pre-concatenated
+/// `pre_block.attn.qkv.bias` emitted by `tfs migrate-v2`).
 pub fn mount_h3_audio_vae_checkpoint(
     cfg: &H3AudioVaeConfig,
     checkpoint: &Checkpoint,
@@ -175,6 +169,11 @@ pub fn mount_h3_audio_vae_checkpoint(
     slot: &str,
 ) -> Result<()> {
     cfg.validate()?;
+    if !checkpoint.header().is_v2() {
+        return Err(MinimaxH3Error::Config(
+            tensorfs::format::V2_REQUIRED_ERROR.into(),
+        ));
+    }
     let comp = checkpoint
         .component("audio_vae")
         .map_err(|e| MinimaxH3Error::Config(format!("missing `audio_vae` component: {e}")))?;
@@ -214,18 +213,7 @@ pub fn mount_h3_audio_vae_checkpoint(
     };
     let fold_c1d = |prefix: &str, out_c: usize, in_c: usize, k: usize, has_bias: bool| -> Result<()> {
         let weight_key = format!("{prefix}.weight");
-        if let Some(pre_folded) = raw_f32.get(&weight_key) {
-            ins(&weight_key, &[out_c, in_c, k], pre_folded)?;
-        } else {
-            let folded = fold_weight_norm_dim0(
-                get(&format!("{prefix}.weight_g"))?,
-                get(&format!("{prefix}.weight_v"))?,
-                out_c,
-                in_c * k,
-            )
-            .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;
-            ins(&weight_key, &[out_c, in_c, k], &folded)?;
-        }
+        ins(&weight_key, &[out_c, in_c, k], get(&weight_key)?)?;
         if has_bias {
             ins(&format!("{prefix}.bias"), &[out_c], get(&format!("{prefix}.bias"))?)?;
         }
@@ -233,18 +221,7 @@ pub fn mount_h3_audio_vae_checkpoint(
     };
     let fold_ct1d = |prefix: &str, in_c: usize, out_c: usize, k: usize| -> Result<()> {
         let weight_key = format!("{prefix}.weight");
-        if let Some(pre_folded) = raw_f32.get(&weight_key) {
-            ins(&weight_key, &[in_c, out_c, k], pre_folded)?;
-        } else {
-            let folded = fold_weight_norm_dim0(
-                get(&format!("{prefix}.weight_g"))?,
-                get(&format!("{prefix}.weight_v"))?,
-                in_c,
-                out_c * k,
-            )
-            .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;
-            ins(&weight_key, &[in_c, out_c, k], &folded)?;
-        }
+        ins(&weight_key, &[in_c, out_c, k], get(&weight_key)?)?;
         ins(&format!("{prefix}.bias"), &[out_c], get(&format!("{prefix}.bias"))?)
     };
 
@@ -307,15 +284,7 @@ pub fn mount_h3_audio_vae_checkpoint(
     ] {
         ins(k, &sh, get(k)?)?;
     }
-    if let Some(pre_cat) = raw_f32.get("pre_block.attn.qkv.bias") {
-        ins("pre_block.attn.qkv.bias", &[3 * ld], pre_cat)?;
-    } else {
-        let mut qkv_bias = Vec::with_capacity(3 * ld);
-        qkv_bias.extend_from_slice(get("pre_block.attn.q_bias")?);
-        qkv_bias.extend_from_slice(get("pre_block.attn.zero_k_bias")?);
-        qkv_bias.extend_from_slice(get("pre_block.attn.v_bias")?);
-        ins("pre_block.attn.qkv.bias", &[3 * ld], &qkv_bias)?;
-    }
+    ins("pre_block.attn.qkv.bias", &[3 * ld], get("pre_block.attn.qkv.bias")?)?;
 
     // Uniform head-mean & adaptive-avg-pool projection matrix `[lc, ld]` (combines head mean-pool
     // across `num_attention_heads` with `adaptive_avg_pool1d(head_dim -> lc)` in one F32 linear!).
