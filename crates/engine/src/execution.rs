@@ -342,20 +342,23 @@ fn all_ended(processes: &[Birth]) -> bool {
         .all(|birth| is_own_birth(birth) || matches!(birth.ended(), Ok(true)))
 }
 
-/// A cancel of a preparing run past its point of no return is refused; any other stops it.
+/// A cancel of a preparing run past its point of no return is refused, and so is one of a run that completed and only has yet to be
+/// written down (`ends`: `Engine::unwritten_ends`); any other stops it.
 /// Returns the preparation's [`Cancel`] token and [`Halt`] callback so the caller invokes both
 /// AFTER releasing `preparations`, `owned`, and `progress` locks (preventing self-thread
 /// re-entrant lock deadlocks when a cancel callback cancels child runs).
 fn stop_preparation(
     preparations: &mut HashMap<RunKey, Preparation>,
+    ends: &Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
     key: &RunKey,
     journal: impl FnOnce() -> io::Result<Execution>,
 ) -> io::Result<(Execution, Option<Cancel>, Option<Halt>)> {
+    let refused = |why: &str| Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
     if preparations.get(key).is_some_and(|preparation| preparation.committed) {
-        return Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            "this run's upload is finalizing at its Hub and ends on its own",
-        ));
+        return refused("this run's upload is finalizing at its Hub and ends on its own");
+    }
+    if matches!(ends.lock().unwrap().get(key), Some((Outcome::Completed(_), processes)) if processes.is_empty()) {
+        return refused("this run has completed, and this machine is still writing that down");
     }
     let record = journal()?;
     let (prep_stop, halt) = preparations
@@ -2809,7 +2812,7 @@ impl Engine {
             let mut progress = self.progress.lock();
             let mut flush = JournalFlush::Done;
             let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-            let (mut record, prep_stop, halt) = stop_preparation(&mut preparations, &key, || {
+            let (mut record, prep_stop, halt) = stop_preparation(&mut preparations, &self.unwritten_ends, &key, || {
                 if let Some((rec, waiters)) = self.run_table.mutate(&key, |live| {
                     let record = &mut live.record;
                     if record.state.terminal() || record.cancel_actor.is_some() {
@@ -2879,7 +2882,7 @@ impl Engine {
                 self.with_journal_deferred(|journal| {
                     let prior = journal.reserve_run_cancellation(actor, id)?;
                     let prior_key = RunKey::new(scope.clone(), &prior.id);
-                    let (record, prep_stop, halt) = stop_preparation(&mut preparations, &prior_key, || {
+                    let (record, prep_stop, halt) = stop_preparation(&mut preparations, &self.unwritten_ends, &prior_key, || {
                         journal.cancel_observed(&prior.id, actor, progress.get(&prior_key))
                     })?;
                     Ok((record, prep_stop, halt, prior_key))
@@ -4887,19 +4890,30 @@ mod tests {
         let run = accept("canceled");
         let upload = engine.stoppable(&run);
         let cancel = || engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None));
-        let (record, ..) = stop_preparation(&mut engine.preparations.lock().unwrap(), &engine.run_key(&run), cancel).unwrap();
+        let (record, ..) = stop_preparation(&mut engine.preparations.lock().unwrap(), &engine.unwritten_ends, &engine.run_key(&run), cancel).unwrap();
         assert!(record.state == State::Canceled && !upload.stop.is_cancelled());
         assert!(!upload.commit(), "a canceled upload was published");
 
-        // Published first: neither cancel reaches it, and it ends as what it is.
+        // Published first: neither cancel reaches it, also when another program keeps its end from being written.
         let run = accept("published");
         let upload = engine.stoppable(&run);
         assert!(upload.commit());
-        for refused in [engine.cancel(&run, "actor"), engine.cancel_run("actor", "published")] {
-            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
-        }
+        let neither_cancels = || {
+            for answer in [engine.cancel(&run, "actor"), engine.cancel_run("actor", "published")] {
+                assert_eq!(answer.map(|record| record.state).map_err(|error| error.kind()), Err(io::ErrorKind::ResourceBusy));
+            }
+        };
+        neither_cancels();
+        engine.with_journal(|journal| journal.give_up_after(std::time::Duration::from_millis(20))).unwrap();
+        let other = rusqlite::Connection::open(dir.path().join("engine/executions.sqlite3")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
         let result = ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
-        let ended = engine.end_preparation(&run, Outcome::Completed(result)).unwrap();
+        assert!(engine.end_preparation(&run, Outcome::Completed(result)).is_err());
+        drop(upload);
+        other.execute_batch("COMMIT").unwrap();
+        neither_cancels();
+        engine.reconcile().unwrap();
+        let ended = engine.get(&run).unwrap();
         assert!(ended.state == State::Completed && ended.cancel_actor.is_none());
     }
 
