@@ -445,8 +445,8 @@ pub(crate) struct NewRun {
     pub stays: Vec<String>,
     /// The runs submitted with it: those on its machine go there in one admission (cl-816). Empty: alone.
     pub batch: String,
-    /// Calcifer's own run (`Kind::Here`): its job's ask, which a next Calcifer carries out again (cl-866). A call: what's still to be
-    /// done before it's sent (`runs::Unwritten`).
+    /// Calcifer's own run (`Kind::Here`): its job's ask, which a next Calcifer carries out again (cl-866). A call: what
+    /// its input doesn't say of its prompt (`runs::Prompt`).
     pub job: Option<Vec<u8>>,
     /// What one of Calcifer's jobs does: kept on its state.db row (cl-1028).
     pub task: Task,
@@ -1500,13 +1500,15 @@ pub(crate) trait RunJournal {
         })
     }
 
-    /// What run `id` waited for as its job is done, and `text` says so in its log: it can be sent now, with `payload` if that changed (cl-1578).
-    fn prepared(&self, id: &str, payload: Option<v1::Json>, level: &str, text: &str) -> Result<Vec<Event>> {
+    /// What run `id` waited for as its job is done, and `text` says so in its log: it can be sent now, with `payload` if that changed
+    /// (cl-1578). `job`: what it goes on keeping.
+    fn prepared(&self, id: &str, payload: Option<v1::Json>, job: Option<Vec<u8>>, level: &str, text: &str) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
             let Some(mut row) = run_in(tx, id)?.filter(|row| row.state == State::Queued) else { return Ok(vec![]) };
             row.spec.payload = payload.or(row.spec.payload);
             let spec = seal_run(tx, id, &run_context(id, "spec"), &serde_json::to_vec(&row.spec).expect("serializes"))?;
-            tx.execute("UPDATE runs SET spec = ?2, job = NULL WHERE id = ?1", params![id, spec])?;
+            let job = job.map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
+            tx.execute("UPDATE runs SET spec = ?2, job = ?3 WHERE id = ?1", params![id, spec, job])?;
             Ok(vec![note_in(tx, id, level, text)?])
         })
     }

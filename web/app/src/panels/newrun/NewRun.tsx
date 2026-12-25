@@ -13,7 +13,7 @@ import { DropZone, FileRow, useFiles } from "../FileDrop"
 import { shown } from "../format"
 import { OnMachine } from "../machines/OnMachine"
 import { runName } from "../runs/words"
-import { hideFiles, revealFiles } from "./fields"
+import { hideFiles, revealFiles, typedInput } from "./fields"
 import { RunForm, UNREADABLE } from "./RunForm"
 
 /** Local code names a path on this computer: only a terminal can. */
@@ -59,7 +59,7 @@ function Picker({ onPick }: { onPick: (target: string) => void }) {
 }
 
 /** Run any function: a form from its interface, or YAML text. */
-function Asking({ target, resolved, id, startInput }: { target: string; resolved: Target; id: string; startInput?: Record<string, unknown> }) {
+function Asking({ target, resolved, id, startInput, rewriter }: { target: string; resolved: Target; id: string; startInput?: Record<string, unknown>; rewriter?: string | null }) {
   const { client } = useConnection()
   const navigate = useNavigate()
   const to = useTo()
@@ -121,8 +121,9 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
       ...(terms.length ? { terms } : {}),
       ...(loraList.length ? { loras: loraList } : {}),
       ...(lane.trim() ? { lane: lane.trim() } : {}),
+      ...(rewriter ? { rewriter } : {}),
     }
-  }, [target, id, mode, values, text, modelTerms, loras, lane])
+  }, [target, id, mode, values, text, modelTerms, loras, lane, rewriter])
 
   const done = ({ run, notes, replay }: Submitted) => {
     // One note for one run, whatever it has to say.
@@ -288,8 +289,8 @@ export function NewRun() {
   }, [only, resolved])
 
   const startInput = useMemo(() => {
-    const input = asked?.request?.input
-    return input && Object.fromEntries(Object.entries(input).filter(([name, value]) => !(name === "seed" && value === undefined)))
+    if (!asked?.request) return undefined
+    return Object.fromEntries(Object.entries(typedInput(asked.request)).filter(([name, value]) => !(name === "seed" && value === undefined)))
   }, [asked])
 
   const title = picked ? `Run ${shown(picked)}` : "New run"
@@ -303,6 +304,8 @@ export function NewRun() {
       <Failure error={askedError} lead={`Couldn't load run ${again}`} />
       {again && asked && !asked.request && <p className="warn">Cozy has no record of what run {again} was asked to do.</p>}
       {again && asked?.request && <p className="muted">Copied from run {again}: its input, models and LoRAs. Its precision, GPUs and attention kernel aren't copied.</p>}
+      {again && Object.keys(asked?.request?.prompt?.typed ?? {}).length > 0 && <p className="muted">The prompt is as it was typed, not as it was rewritten.</p>}
+      {again && asked?.request?.prompt?.rewriter === "off" && <p className="muted">Its prompt was sent as typed, without a rewrite. So is this one.</p>}
       {!picked && !again && <Picker onPick={setPicked} />}
       {local && picked && (
         <p className="muted">{picked} is a path on this computer, so it can only run from a terminal.</p>
@@ -321,7 +324,7 @@ export function NewRun() {
         </ul>
       )}
       {resolved?.function && picked && (!again || asked) && (
-        <Asking key={`${picked}:${again ?? ""}`} target={picked} resolved={resolved} id={id} startInput={startInput} />
+        <Asking key={`${picked}:${again ?? ""}`} target={picked} resolved={resolved} id={id} startInput={startInput} rewriter={asked?.request?.prompt?.rewriter} />
       )}
     </DrawerFrame>
   )
