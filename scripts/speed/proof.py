@@ -34,7 +34,10 @@ with sync_playwright() as pw:
             if f(): return True
             g.wait(200)
         return bool(f())
-    def called(old, new): at = g.at(old, "title"); g.p.mouse.dblclick(at["x"], at["y"]); g.wait(500); g.p.keyboard.press("Control+a"); g.p.keyboard.type(new); g.p.keyboard.press("Enter")
+    def field():
+        """The name field, open and taking the keys: a person types once they see it."""
+        began = time.time(); there = soon(lambda: g.js("() => document.activeElement?.matches('input.nm-field')"), 10000); say("the name field came after", round((time.time() - began) * 1000), "ms" if there else "ms, not there"); g.wait(300)
+    def called(old, new): at = g.at(old, "title"); g.p.mouse.dblclick(at["x"], at["y"]); field(); g.p.keyboard.press("Control+a"); g.p.keyboard.type(new); g.p.keyboard.press("Enter")
     def start(): g.open(proj); g.wait(2500); g.p.keyboard.press("f"); g.wait(1500); [(g.p.locator("button[aria-label='Zoom out']").first.click(), g.wait(500)) for _ in range(2)]
     def server(): return g.js("async () => { const id = location.pathname.split('/')[2]; const r = await fetch(`/v1/projects/${id}`); return r.json() }")
     def asset(name): return next((a for a in server()["assets"] if a["name"] == name), None)
@@ -75,7 +78,7 @@ with sync_playwright() as pw:
         check("Esc in its name takes the dropped file back", sorted(ns()) == sorted(before), set(ns()) - set(before)); g.wait(2500); check("and nothing of it is saved", not any("imports" in w[1] for w in writes(n)), writes(n))
     def renamed_going():
         hold(); g.drop(g.spot(), fresh("set_4.png", "r")); g.wait(800); g.p.keyboard.press("Enter"); g.wait(400); name = next(x for x in ns() if "set_4" in x); dbl(name); g.shot(f"{kind}-2-open-while-going"); check("the card opens on its picture while its file is still going", g.js("() => { const i = document.querySelector('.focus-viewport .buffered-image img, .focus-viewport .buffered-image canvas'); return Boolean(i && i.getBoundingClientRect().width > 100) }")); esc()
-        at = g.at(name, "title"); g.p.mouse.dblclick(at["x"], at["y"]); g.wait(500); g.p.keyboard.press("Control+a"); g.p.keyboard.type("later"); g.p.keyboard.press("Enter"); g.wait(600); check("it's renamed at once", "later" in ns(), ns()); many = len(ns()); seen = []
+        at = g.at(name, "title"); g.p.mouse.dblclick(at["x"], at["y"]); field(); g.p.keyboard.press("Control+a"); g.p.keyboard.type("later"); g.p.keyboard.press("Enter"); g.wait(600); check("it's renamed at once", "later" in ns(), ns()); many = len(ns()); seen = []
         let_go()
         for _ in range(40): seen.append(len(ns())); g.wait(100)
         check("and at Calcifer once it's there, with never a second card for it", asset("later") is not None and asset(name) is None and set(seen) == {many}, set(seen)); g.shot(f"{kind}-2-renamed")
@@ -264,7 +267,7 @@ with sync_playwright() as pw:
         was = takes() if kind == "sealed" else None
         g.drop(g.spot(), fresh("long.mp4", "k")); named()
         if kind == "sealed": hold(); g.drop(found("cup"), fresh("drop1k.png", "late")); g.wait(700)
-        subprocess.run(["pkill", "-9", "-f", str(W/"cozy")]); g.wait(1500); print("opened", h.cozy("open", "--port", "18818", "--json", cwd=proj if kind == "plain" else W/"projects"/"small").stdout[-200:])
+        subprocess.run(["pkill", "-9", "-f", str(W/"cozy")]); g.wait(1500); print("opened", h.cozy("open", "--port", "18818", "--json", cwd=proj if kind == "plain" else None).stdout[-200:])
         if kind == "sealed":
             g.wait(3000); g.shot(f"{kind}-8-locked-by-the-restart"); say("page says", text()[:300].replace("\n", " | ")); now, n = traces(marks); check("locked by the restart, nothing of the file is on the disk in the clear", not now - old, n, sorted(now - old)[:9])
             check("the page says the project is locked", soon(lambda: "This project is locked" in text(), 60000), text()[:300], subprocess.run(["pgrep", "-af", "cozy"], capture_output=True, text=True).stdout[-600:]); g.shot(f"{kind}-8-page-locked"); check("and has given back every address of a file", not g.js("() => [...window.__urls]"), g.js("() => [...window.__urls]")[:3]); let_go()
