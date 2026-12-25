@@ -23,8 +23,8 @@
 //!    - NEVER touches `libstrassen_kernels_sm*` or `strassen_kernels_apple.metallib`.
 //!
 //! - CPU-only hosts: zero downloads and zero network traffic.
-//! - Always fail-open on offline / rate-limit / verification failure at boot: logs a clear
-//!   actionable warning and lets the machine continue booting.
+//! - Offline / rate-limit / verification failure at boot: logs a clear actionable warning and lets the
+//!   machine continue booting. No executor starts on kernels or a cuDNN that then can't work.
 
 use std::{
     collections::BTreeMap,
@@ -33,7 +33,7 @@ use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -104,7 +104,7 @@ pub(crate) fn acquire_sidecars_lock(home: &Home) -> io::Result<platform::lock::H
         .map_err(io::Error::from)
 }
 
-/// Machine-readable error returned by local sidecar provisioning (handled fail-open at boot).
+/// Machine-readable error returned by local sidecar provisioning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProvisionError {
     pub(crate) code: &'static str,
@@ -1374,7 +1374,7 @@ fn refused_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsReport, fa
 ///   returns immediately with zero network calls.
 /// - Cold boot or ABI-mismatched boot (missing or ABI-stale per-SM sidecar on local OR rental):
 ///   downloads, verifies (Sigstore + SHA-256 + `check_strassen_sidecar_abi`),
-///   and atomically swaps ONLY missing/incompatible items fail-open, invalidating `updates`'s
+///   and atomically swaps ONLY missing/incompatible items, invalidating `updates`'s
 ///   Strassen digest cache on swap.
 /// - With `replace_earlier_runtime` an earlier CUDA runtime of ours is replaced too. If that fails it stays, and the next
 ///   start tries again.
@@ -1866,9 +1866,13 @@ impl SidecarHealer {
         })
     }
 
-    /// Non-blocking read of the last verified sidecar library directory, if any.
+    /// Non-blocking read of the last verified sidecar library directory, if any: None while a download holds the state.
     pub(crate) fn cached_lib_dir(&self) -> Option<PathBuf> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
         guard.last_env.as_ref().map(|env| env.lib_dir.clone())
     }
 
@@ -2531,6 +2535,10 @@ mod tests {
         let refused = "NVIDIA's libraries on this machine are incomplete".to_owned();
         let healer = SidecarHealer::new(paths, home, updates, gpus, runtime.handle().clone(), false, false, downloads, Some(refused.clone())).unwrap();
         assert_eq!(healer.ensure_ready().unwrap_err(), refused);
+        // A machine's status asks this while a download holds the state.
+        let downloading = healer.state.lock().unwrap();
+        assert_eq!(healer.cached_lib_dir(), None);
+        drop(downloading);
         // Its next attempt decides anew. The card's kernels are missing here still.
         assert!(!healer.heal_after_error("libstrassen_kernels_sm89: missing"));
         assert_eq!(healer.ensure_ready(), Ok(None));
