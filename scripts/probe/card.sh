@@ -5,8 +5,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) who=cardcheck model=qwen/qwen3.5-9b
 say() { echo "$(date +%T) $*"; }
 command -v python3 >/dev/null || { say "no python3 here"; exit 1; }
-# A rental's own runtime holds some 500 MiB while it's idle.
-busy() { [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" -gt 600 ]; }
+# A rental's own engine holds up to 1.1 GiB while it's idle.
+busy() { [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" -gt 1500 ]; }
 if busy; then say "another program uses the card, so nothing was started:"; nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv,noheader; exit 1; fi
 id $who >/dev/null 2>&1 && { say "the user $who is still there, from an earlier run?"; exit 1; }
 useradd -m -s /bin/bash $who; home=$(getent passwd $who | cut -d: -f6)
