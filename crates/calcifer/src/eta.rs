@@ -1,6 +1,6 @@
 //! A run's time left (CALCIFER-API.md "Time left"), the whole job's: until its results are here. Before it runs, a prior: what the
-//! runs like it took, phase by phase, on this machine, else on others of its GPU, else on another card scaled by the Hub's per-SKU
-//! speeds (cl-921, as cl-913's bar). As it runs, that prior blended with its own steps: a stage's first step carries its warm-up and
+//! runs like it took, phase by phase, on this machine, else on others of its GPU (cl-921, as cl-913's bar), else its machine's quote.
+//! As it runs, that prior blended with its own steps: a stage's first step carries its warm-up and
 //! is never its pace once a later one is in; the median of its latest steps is, weighed more with each one. Phases it hasn't reached
 //! come from the prior; what Engine says before the prior's first stage (its executor starting, its models loading) is that prior's
 //! lead. Its results' bytes, as its runs' were, come here at its machine's measured rate. What's shown eases to a new estimate over a
@@ -267,21 +267,6 @@ impl Prior {
         Prior { basis, runs: 0, lead_ms: ms, stages: vec![], tail_ms: 0.0, confidence, weight: GPU_WEIGHT }
     }
 
-    /// Another card's runs as this card's: each time `factor` times as long (the Hub's speed of that card over this one's), trusted
-    /// less and weighed less against the run's own steps.
-    pub(crate) fn scaled(mut self, factor: f64) -> Self {
-        self.lead_ms *= factor;
-        self.tail_ms *= factor;
-        for stage in &mut self.stages {
-            stage.ms *= factor;
-            if let Some(steps) = &mut stage.steps {
-                (steps.first_ms, steps.steady_ms) = (steps.first_ms * factor, steps.steady_ms * factor);
-            }
-        }
-        (self.basis, self.confidence, self.weight) = (EtaBasis::Card, self.confidence * 0.7, self.weight / 2.0);
-        self
-    }
-
     /// As asked for `steps` steps, where its input says: each stage that steps takes that many.
     pub(crate) fn with_steps(mut self, steps: Option<u64>) -> Self {
         for each in self.stages.iter_mut().filter_map(|stage| stage.steps.as_mut()) {
@@ -423,18 +408,6 @@ impl Clock {
             self.prior = Some(Prior::whole((finish - start).max(0.0), basis));
         }
         self.quoted = Some(quoted);
-    }
-
-    /// It stands on no runs like it, only on its machine's quote of another card's: another card's runs would say more.
-    pub(crate) fn needs_prior(&self) -> bool {
-        self.prior.as_ref().is_none_or(|held| held.stages.is_empty() && held.basis != EtaBasis::Machine)
-    }
-
-    /// With no runs like it on this machine or its card: another card's (`Prior::scaled`).
-    pub(crate) fn prior_if_none(&mut self, prior: Prior) {
-        if self.needs_prior() {
-            self.prior = Some(prior);
-        }
     }
 
     /// What `progress`, reported at `at` with its rate worked out here, has left of the bytes it moves; none moving at a known rate,

@@ -67,8 +67,8 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
   )
 }
 
-/** Slow here, opened under the box's fields: how long it takes where it would go against a rented GPU, then Render on a new one of that GPU,
- *  its price asked for this render and agreed in place (cl-1004, cl-1066). Closes on its ✕, Escape, or a click whose press began outside it. */
+/** Slow here, opened under the box's fields: how long it takes where it would go against a rented GPU, then Render on a new rental of the
+ *  card the person picks, its price asked for this render and agreed in place (cl-1004, cl-1066, cl-1548). Closes on its ✕, Escape, or a click whose press began outside it. */
 export function SlowNotice({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const estimates = useSignal(store.estimates)
@@ -92,8 +92,7 @@ export function SlowNotice({ name, view }: { name: string; view: NodeRecord }) {
           transition={POPOVER_TRANSITION}
         >
           <p>{faster.line}</p>
-          <p>{faster.rent.line}</p>
-          <RenderOnNew name={name} sku={faster.rent.sku} onDone={close} />
+          <RenderOnNew name={name} onDone={close} />
           <CloseInPlace onClose={close} />
         </m.div>
       )}

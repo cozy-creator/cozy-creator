@@ -380,7 +380,8 @@ impl Machines {
                 reason.next = commands(&reason.message);
             }
             if reason.code == "does_not_fit" && reason.next.is_empty() {
-                reason.next.push(format!("cozy run {} … --on new", row.target));
+                reason.next.push(format!("cozy run {} … --on new:<card>", row.target));
+                reason.next.push("cozy machine rent".into());
             }
             for next in &mut reason.next {
                 *next = next.replace("<machine>", name);

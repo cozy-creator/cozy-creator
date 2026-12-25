@@ -8,7 +8,7 @@
 //!    `COZY_LLAMA_URL`, `COZY_LLAMA_API_KEY`) is set (`config_retired`, cl-1378).
 //! 2. Submit `qwen4/ask` unpinned through Calcifer's unified placement path (soonest-finish across
 //!    eligible machines, encrypted-project peer exclusion of cl-1363, or renting under the caller's
-//!    agreement when `--on new` is requested).
+//!    agreement when `--on new:<card>` is requested).
 use std::{
     fmt,
     sync::{Arc, OnceLock},
@@ -411,7 +411,7 @@ impl Drop for CalciferRunGuard {
 
 /// Outcome of an internal JSON package call (`vlm::run_json_call`), preserving the executing
 /// machine and whether this call provisioned a new rental even on terminal run failure so
-/// `--on new` callers can reuse the newly rented pod instead of double-renting (`cl-1496`).
+/// callers that rent can reuse the newly rented pod instead of double-renting (`cl-1496`).
 pub(crate) struct JsonCallOutcome {
     pub result: Result<Value, Error>,
     pub executed_machine: Option<String>,
@@ -443,7 +443,7 @@ impl Asked {
             .or_else(|| row.as_ref().and_then(|r| r.machine.clone()));
         let rented_new = row
             .as_ref()
-            .is_some_and(|r| r.wants == "new" || r.wants.starts_with("new:"));
+            .is_some_and(|r| r.wants.starts_with("new:"));
         (machine, rented_new)
     }
 
@@ -453,7 +453,7 @@ impl Asked {
     }
 
     /// Awaits terminal completion and returns [`JsonCallOutcome`], preserving `executed_machine`
-    /// and `rented_new` even when the run ends in `Failed`/`Canceled` so `--on new` callers do not
+    /// and `rented_new` even when the run ends in `Failed`/`Canceled` so callers that rent do not
     /// double-rent a second GPU pod (`cl-1496`).
     async fn into_json_call_outcome(mut self) -> Result<JsonCallOutcome, Error> {
         while !is_terminal_status(self.run.status) {
@@ -812,7 +812,7 @@ pub(crate) async fn run_json_call(
     on: &[On],
     hub: &str,
     agreed: Option<&Agreed>,
-    rent_for_jobs: Option<&[crate::rentals::Placing]>,
+    gpus: Option<u32>,
     target: &str,
     input: Map<String, Value>,
     priority: ::api::machine::RequestPriority,
@@ -838,7 +838,7 @@ pub(crate) async fn run_json_call(
         on,
         &hub,
         agreed,
-        rent_for_jobs,
+        gpus,
         target,
         input,
         Vec::new(),
@@ -917,7 +917,7 @@ async fn submit_internal_run(
     on: &[On],
     hub: &str,
     agreed: Option<&Agreed>,
-    rent_for_jobs: Option<&[crate::rentals::Placing]>,
+    gpus: Option<u32>,
     target: &str,
     input: Map<String, Value>,
     terms: Vec<String>,
@@ -983,6 +983,7 @@ async fn submit_internal_run(
         loras,
         project: project_id.map(str::to_owned),
         agreed: if allow_rent { agreed.cloned() } else { None },
+        gpus: gpus.filter(|_| allow_rent),
         no_enhance: true,
         plain,
         ..Default::default()
@@ -1011,12 +1012,6 @@ async fn submit_internal_run(
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("vlm-{}", hex::encode(nonce));
-        if allow_rent
-            && matches!(ask.on.as_slice(), [On::New(_)])
-            && let Some(jobs) = rent_for_jobs.filter(|j| !j.is_empty())
-        {
-            crate::runs::keep_auto_jobs(api, project_id, &key, jobs).await?;
-        }
         // Owner decision (2026-12-17, xs-262; 2026-12-18, cl-1426): live user-blocked VLM requests
         // run at `RequestPriority::Interactive`; speculative drafting prep is gated above to idle
         // ready machines (no rentals, no busy GPUs) and sent on the wire as `Background` so
@@ -1173,12 +1168,12 @@ mod tests {
                 assert!(agreed.is_none());
             }
         }
-        let rental_backend = VlmBackend::resolve_with(&api, None, vec![On::New(None)], String::new(), None)
-            .expect("standalone routing with --on new must resolve cleanly");
+        let rental_backend = VlmBackend::resolve_with(&api, None, vec![On::New("rtx-4090".into())], String::new(), None)
+            .expect("standalone routing on a new rental must resolve cleanly");
         match rental_backend {
             VlmBackend::CalciferRun { project_id, on, .. } => {
                 assert!(project_id.is_none());
-                assert_eq!(on, vec![On::New(None)]);
+                assert_eq!(on, vec![On::New("rtx-4090".into())]);
             }
         }
 
