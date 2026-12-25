@@ -1052,6 +1052,27 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
     assert!(detached_mount.end().is_err(), "DetachedMount::end must refuse");
 }
 
+fn rental(name: &str, address: &str, server: &engine::in_process::SealedVaultWorkerServer, key: PathBuf) -> crate::store::MachineRow {
+    crate::store::MachineRow {
+        name: name.into(),
+        kind: api::calcifer::MachineKind::Rental,
+        trust: crate::store::Trust::Own,
+        hub: String::new(),
+        rental_id: Some(format!("r-{name}")),
+        endpoint: Some(crate::store::Endpoint {
+            address: address.into(),
+            addresses: vec![],
+            pin: server.cert_pin(),
+            worker_id: api::ids::Digest::from_bytes(server.cert_pin()).to_string(),
+        }),
+        key,
+        state: api::calcifer::MachineState::Ready,
+        served: true,
+        reason: None,
+        tier: None,
+    }
+}
+
 /// Follows the machine `name` as Calcifer does; back once its stream is there.
 async fn follow(api: &Arc<Api>, name: &str) {
     api.machines.watch(&api.calcifer.store().machine(name).unwrap().unwrap());
@@ -1117,24 +1138,7 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     let there = tempfile::tempdir().unwrap();
     let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
     let way = Way::to(server.address()).await;
-    let row = crate::store::MachineRow {
-        name: "rental-away".into(),
-        kind: api::calcifer::MachineKind::Rental,
-        trust: crate::store::Trust::Own,
-        hub: String::new(),
-        rental_id: Some("r-away-1".into()),
-        endpoint: Some(crate::store::Endpoint {
-            address: way.address.clone(),
-            addresses: vec![],
-            pin: server.cert_pin(),
-            worker_id: api::ids::Digest::from_bytes(server.cert_pin()).to_string(),
-        }),
-        key: key_path,
-        state: api::calcifer::MachineState::Ready,
-        served: true,
-        reason: None,
-        tier: None,
-    };
+    let row = rental("rental-away", &way.address, &server, key_path);
     api.calcifer.store().put_machine(&row).unwrap();
     follow(&api, "rental-away").await;
 
@@ -1203,6 +1207,49 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     }
     assert_eq!(api.machines.picture(&row).unwrap().status.unwrap().locked_projects, 1);
     assert!(link.runs(u64::MAX, 1).await.is_err(), "a link made before opens it again");
+    api.machines.close();
+}
+
+/// The first warm run after Calcifer's start adds to what the machine kept ready before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_warm_run_adds_to_the_machines_warm_set() {
+    use api::machine::{capability::MlDsa65Keypair, RunKind, RunSpec, WarmItem, WarmLevel, WarmSet};
+    use crate::{machine_client::{Auth, Machine}, store::RunJournal as _};
+
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let key_path = temp.path().join("warm-key.pem");
+    let key = MlDsa65Keypair::from_seed(&[0x5b; 32]).unwrap();
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let store = api.calcifer.maintenance_store();
+    store.put_machine(&rental("rental-warm", server.address(), &server, key_path)).unwrap();
+
+    let item = |entrypoint: &str| WarmItem { entrypoint: entrypoint.into(), level: WarmLevel::Installed, ..Default::default() };
+    let link = api.calcifer.link("rental-warm").unwrap().unwrap();
+    link.held_many(&[]).await.unwrap();
+    let scope = link.status().await.unwrap().vault_scopes.remove(0).scope;
+    server.keep_warm(&scope, &key.verifying_key(), &[item("draw")]).unwrap();
+    // As after a start of the machine, nothing was asked there yet.
+    let auth = Auth::Key { key: Arc::new(key), pin: server.cert_pin(), legacy_rental_worker: None };
+    assert!(Machine::new(server.address(), server.cert_pin(), auth).unwrap().lock_vault_scope(&scope).await.unwrap().locked);
+
+    let warm = |at: u8, entrypoint: &str| {
+        let key = format!("warm-{at}");
+        let spec = RunSpec { kind: RunKind::Warm, set: Some(WarmSet { items: vec![item(entrypoint)] }), ..Default::default() };
+        let new = crate::store::NewRun {
+            project: None, id: api::ids::RunId::mint([at; 12]), kind: api::calcifer::Kind::Warm, target: entrypoint.into(),
+            hub: None, machine: Some("rental-warm".into()), pinned: false, spec, out_dir: temp.path().to_owned(), warnings: vec![],
+            inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: crate::store::Task::None,
+        };
+        store.submit(&key, &key, new).unwrap().0
+    };
+    // One this computer sent before, and the first since Calcifer's start.
+    let (_, run) = (warm(1, "draw"), warm(2, "paint"));
+    api.calcifer.known_warm(&run, "rental-warm", &link).await.unwrap();
+    let sent = api.calcifer.sent_spec(&run, "rental-warm").await.unwrap();
+    assert_eq!(sent.set.unwrap().items, [item("draw"), item("paint")]);
     api.machines.close();
 }
 

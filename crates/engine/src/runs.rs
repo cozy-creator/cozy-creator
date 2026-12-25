@@ -199,7 +199,7 @@ impl Runs {
         waits
     }
 
-    /// Whether `scope` is locked now. A lock takes from memory what a run, a memo or a chat left of the project.
+    /// Whether `scope` is locked now. A lock takes from memory what a run, a memo, a chat or an unfinished upload left of the project.
     pub(crate) fn lock_if_unused(&self, scope: &str, lifecycle: &crate::machine::lifecycle::Lifecycle) -> Result<bool, crate::sealed_vault::LockError> {
         let engine = &self.service.engine;
         let Some(vault) = engine.sealed_vault() else { return Ok(false) };
@@ -212,6 +212,7 @@ impl Runs {
             return Ok(false);
         }
         self.purge_vault_wasm_memo(scope);
+        self.objects.drop_unfinished(scope);
         if let Some(Err(error)) = self.service.pool().map(|pool| pool.close_project_namespace(scope)) {
             tracing::warn!("a locked project's executors: {}", crate::private_io::kind(&error));
         }

@@ -1376,6 +1376,12 @@ impl Objects {
         }
     }
 
+    /// What uploads left unfinished in `vault_scope`, which is locked now: sent again, each starts over.
+    pub(crate) fn drop_unfinished(&self, vault_scope: &str) {
+        self.encrypted_partials.lock().unwrap().retain(|(scope, ..), begun| scope != vault_scope || !begun.is_over());
+        self.begun.lock().unwrap().retain(|key, _| key.strip_prefix(vault_scope).is_none_or(|key| !key.starts_with(':')));
+    }
+
     /// The upload of `digest`, `length` bytes, for this signer: joined while under way, else
     /// resumed from the ranges the store kept of the one this signer began. None once the object
     /// is stored. The store makes its room: the machine's garbage, then what it may evict.
@@ -1418,7 +1424,7 @@ impl Objects {
             let scope = self.engine.active_scope()?;
             let partial = {
                 let mut partials = self.encrypted_partials.lock().unwrap();
-                if let Some(existing) = partials.get(&key) {
+                if let Some(existing) = partials.get(&key).filter(|begun| !begun.is_over()) {
                     if existing.length() != length {
                         return Err(refused(
                             "invalid_request",

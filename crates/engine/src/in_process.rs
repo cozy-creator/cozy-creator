@@ -2254,6 +2254,20 @@ impl Drop for VaultPeerServer {
     }
 }
 
+pub(crate) fn keep_warm(runs: &Runs, actor: &str, items: &[v1::WarmItem]) -> io::Result<()> {
+    let kept = |item: &v1::WarmItem| {
+        let member = crate::gpu_service::KeptMember {
+            installation: String::new(),
+            level: serde_json::to_value(item.level)?.as_str().unwrap_or_default().to_owned(),
+            preparation: String::new(),
+            item: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, serde_json::to_vec(item)?),
+        };
+        Ok(serde_json::to_string(&member)?)
+    };
+    let members = items.iter().map(kept).collect::<io::Result<Vec<_>>>()?;
+    runs.service.engine.with_journal(|journal| journal.replace_warm_set(actor, &members))
+}
+
 /// Real pinned-TLS Engine HTTP server with encrypted-at-rest sealed worker vaults enabled
 /// (`EncryptObjects::Ephemeral`), used by Calcifer integration tests to exercise the full
 /// `Cozy-Project-Scope` + `423 project_locked` auto-unlock + `POST /v1/vault-scopes/{scope}/lock`
@@ -2263,6 +2277,7 @@ pub struct SealedVaultWorkerServer {
     cert_pin: [u8; 32],
     spki_id: [u8; 32],
     engine_dir: PathBuf,
+    runs: Arc<Runs>,
     task: tokio::task::AbortHandle,
 }
 
@@ -2372,7 +2387,7 @@ impl SealedVaultWorkerServer {
             wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
-        let router = crate::api::http::router(identity, runs);
+        let router = crate::api::http::router(identity, runs.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -2402,8 +2417,15 @@ impl SealedVaultWorkerServer {
             cert_pin,
             spki_id,
             engine_dir,
+            runs,
             task,
         })
+    }
+
+    /// `items` are the warm set of `key` in the open `scope`, as a warm run there leaves them.
+    pub fn keep_warm(&self, scope: &str, key: &::api::machine::capability::MlDsa65VerifyingKey, items: &[v1::WarmItem]) -> io::Result<()> {
+        let actor = actor_id(VerifiedActor { public_key: key.actor_bytes(), owner: true, owns_machine: true });
+        crate::sealed_vault::within_scope(scope.to_owned(), || keep_warm(&self.runs, &actor, items))
     }
 
     pub fn address(&self) -> &str {

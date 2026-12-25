@@ -1184,6 +1184,11 @@ impl ScopeEncryptedPartial {
         self.object.length
     }
 
+    /// Whether what it was written into has been locked since: it takes no more.
+    pub(crate) fn is_over(&self) -> bool {
+        self.scope.is_closing()
+    }
+
     pub(crate) fn held(&self) -> Vec<(u64, u64)> {
         self.state.lock().unwrap().ranges.clone()
     }
@@ -1347,7 +1352,7 @@ pub(crate) fn let_go_with_keys(vault: Arc<SealedVaultManager>, keys: crate::api:
             let named: HashSet<String> = (keys.admitted().iter())
                 .map(|key| crate::runs::actor_id(crate::api::auth::VerifiedActor { public_key: key.actor_bytes(), owner: false, owns_machine: false }))
                 .collect();
-            vault.let_go(|actor| !named.contains(actor));
+            vault.let_go(|_, actor| !named.contains(actor));
         }
     }
 }
@@ -1384,7 +1389,7 @@ impl Drop for Connected {
             left == 0
         };
         if last {
-            self.vault.let_go(|actor| actor == self.actor);
+            self.vault.leave_projects(&self.actor);
         }
     }
 }
@@ -1816,15 +1821,16 @@ impl SealedVaultManager {
         out
     }
 
-    /// The keys `gone` names have nothing open here any more. A project left with nobody who uses it is locked, at once or when
+    /// The keys `gone` names in a scope have it open no more. A project left with nobody who uses it is locked, at once or when
     /// what goes on in it is over.
-    pub(crate) fn let_go(&self, gone: impl Fn(&str) -> bool) {
+    pub(crate) fn let_go(&self, gone: impl Fn(&str, &str) -> bool) {
         let entries: Vec<_> = self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner).values().cloned().collect();
         let mut left = false;
         for entry in entries {
             let mut state = entry.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let openers = state.authorized_actors.len();
-            state.authorized_actors.retain(|actor| !gone(actor));
+            let ScopeEntryState { keybag, authorized_actors, .. } = &mut *state;
+            authorized_actors.retain(|actor| !gone(&keybag.scope_id, actor));
             if state.authorized_actors.len() < openers && is_project(&state.keybag.scope_id) {
                 (state.unused, left) = (true, true);
             }
@@ -1834,10 +1840,15 @@ impl SealedVaultManager {
         }
     }
 
-    /// A Status stream of `actor` begins. What the key opened before counts no more: its next request opens what it still has open.
+    /// `actor` has no project open any more. Where its ordinary runs are is never locked, and stays open to it.
+    fn leave_projects(&self, actor: &str) {
+        self.let_go(|scope, opener| is_project(scope) && opener == actor);
+    }
+
+    /// A Status stream of `actor` begins. The projects the key opened before count no more: its next request opens what it still has open.
     pub(crate) fn connect(self: &Arc<Self>, actor: &str) -> Connected {
         *self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(actor.to_owned()).or_default() += 1;
-        self.let_go(|opener| opener == actor);
+        self.leave_projects(actor);
         Connected { vault: Arc::clone(self), actor: actor.to_owned() }
     }
 
@@ -1976,8 +1987,16 @@ impl SealedVaultManager {
     /// `actor` closes `scope_id`. It stays open for another key that has it open.
     pub(crate) fn leave(&self, scope_id: &str, actor: &str) -> Result<(), LockError> {
         let entry = self.entry(scope_id)?;
-        let mut state = entry.state.lock().unwrap();
-        state.unused |= state.authorized_actors.remove(actor);
+        let left = {
+            let mut state = entry.state.lock().unwrap();
+            let left = state.authorized_actors.remove(actor);
+            state.unused |= left;
+            left
+        };
+        // What still goes on in it, the caller doesn't wait for.
+        if left {
+            self.unused.notify_one();
+        }
         Ok(())
     }
 

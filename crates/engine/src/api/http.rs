@@ -2461,19 +2461,53 @@ mod tests {
         assert_eq!(axum::body::to_bytes(download.into_body(), 1 << 20).await.unwrap(), film);
         assert!(locked().await);
 
-        // A run that waits is going, and so is one whose thread still puts away what it used.
+        // An upload in parts, between two of which it's locked: opened again, it takes the whole file anew.
+        let (scene, half) = (&film[..200_000], 100_000);
+        let digest = format!("sha256:{}", tensorfs::sha256::hex(&tensorfs::sha256::digest(scene)));
+        let mut parts = app.clone();
+        let mut part = async |from: usize, to: usize| {
+            let request = Request::put(format!("/v1/objects/{digest}")).header(header::AUTHORIZATION, &first).header(v1::PROJECT_SCOPE, SCOPE)
+                .header(header::CONTENT_LENGTH, to - from).header(header::CONTENT_RANGE, format!("bytes {from}-{}/{}", to - 1, scene.len()));
+            let answer = send(&mut parts, request.body(Body::from(scene[from..to].to_vec())).unwrap()).await;
+            (answer.status(), answer.headers().get(v1::HELD).cloned())
+        };
+        let holds = |from: usize, to: usize| (StatusCode::NO_CONTENT, Some(held(&[(from as u64, to as u64)])));
         open(&mut app, &first).await;
-        let id = crate::sealed_vault::within_scope(SCOPE.into(), || {
-            let accepting = crate::journal::Accepting { id: "run-1", digest: "run-1", invocation: Default::default(), objects: &[], spec: b"{}" };
+        let unfinished = vault.unlocked_scope(SCOPE).unwrap().partials_dir.clone();
+        assert_eq!(part(0, half).await, holds(0, half));
+        assert!(close(&mut app, &first).await);
+        assert_eq!(std::fs::read_dir(unfinished).unwrap().count(), 0);
+        open(&mut app, &first).await;
+        assert_eq!(part(half, scene.len()).await, holds(half, scene.len()));
+        assert_eq!(part(0, half).await, holds(0, scene.len()));
+
+        // A run that waits is going, and so is one whose thread still puts away what it used.
+        let begun = |id: &str| crate::sealed_vault::within_scope(SCOPE.into(), || {
+            let accepting = crate::journal::Accepting { id, digest: id, invocation: Default::default(), objects: &[], spec: b"{}" };
             engine.accept_runs("actor", vec![accepting], false).unwrap().remove(0).unwrap().0.id
         });
+        let canceled = |id: &str| crate::sealed_vault::within_scope(SCOPE.into(), || engine.cancel(id, "actor").map(drop)).unwrap();
+        let done = |id: &str| {
+            crate::sealed_vault::within_scope(SCOPE.into(), || engine.mark_owned_for_test(id, false));
+            engine.notify_activity();
+        };
+        let id = begun("run-1");
         drop(following);
         assert!(stays_open().await, "a run waits");
-        crate::sealed_vault::within_scope(SCOPE.into(), || engine.cancel(&id, "actor").map(drop)).unwrap();
+        canceled(&id);
         assert!(stays_open().await, "its thread isn't done");
-        crate::sealed_vault::within_scope(SCOPE.into(), || engine.mark_owned_for_test(&id, false));
-        engine.notify_activity();
+        done(&id);
         assert!(locked().await);
+
+        // Its computer closes it and stays connected.
+        let following = follow(&mut app, &first).await;
+        open(&mut app, &first).await;
+        let id = begun("run-2");
+        canceled(&id);
+        assert!(!close(&mut app, &first).await && stays_open().await, "the run's thread isn't done");
+        done(&id);
+        assert!(locked().await);
+        drop(following);
 
         // One request, with no stream.
         open(&mut app, &first).await;
@@ -2491,6 +2525,52 @@ mod tests {
         keys.renew(vec![one.verifying_key(), two.verifying_key()]);
         open(&mut app, &first).await;
         assert!(stays_open().await && asked(&mut app, &first).await == StatusCode::OK);
+    }
+
+    /// A computer that connects again is told of its ordinary runs what it was told before.
+    #[tokio::test]
+    async fn each_status_stream_tells_of_the_same_runs_and_warm_set() {
+        const SCOPE: &str = "scratch:44444444444444444444444444444444";
+        let dir = tempfile::tempdir().unwrap();
+        let worker = "worker-status-streams";
+        let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x53; 32]).unwrap();
+        let actor = actor_id(VerifiedActor { public_key: key.verifying_key().actor_bytes(), owner: true, owns_machine: true });
+        let keys = crate::api::auth::Keys::fixed(vec![key.verifying_key()]);
+        let (mut app, runs) = test_router(dir.path(), worker, keys, api::config::EncryptObjects::Ephemeral);
+        let auth = machine_cap(&key, worker);
+        let body = serde_json::to_vec(&v1::VaultUnlockRequest { key_b64: STANDARD.encode([0x43; 32]) }).unwrap();
+        let request = Request::post(format!("/v1/vault-scopes/{SCOPE}/unlock")).header(header::AUTHORIZATION, &auth);
+        assert_eq!(send(&mut app, request.body(Body::from(body)).unwrap()).await.status(), StatusCode::OK);
+
+        let warm = v1::WarmItem { entrypoint: "draw".into(), level: v1::WarmLevel::Installed, ..Default::default() };
+        crate::sealed_vault::within_scope(SCOPE.into(), || {
+            crate::in_process::keep_warm(&runs, &actor, std::slice::from_ref(&warm)).unwrap();
+            let accepting = crate::journal::Accepting { id: "run-1", digest: "run-1", invocation: Default::default(), objects: &[], spec: b"{}" };
+            runs.service.engine.accept_runs(&actor, vec![accepting], false).unwrap().remove(0).unwrap();
+        });
+        let mut followed = app.clone();
+        // A stream and the first picture it sends.
+        let mut follows = async || {
+            let request = Request::get(path::STATUS).header(header::AUTHORIZATION, &auth).header(v1::PROJECT_SCOPE, SCOPE);
+            let request = request.header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+            let mut stream = send(&mut followed, request).await.into_body().into_data_stream();
+            let mut said = String::new();
+            while !said.contains("\n\n") {
+                said.push_str(std::str::from_utf8(&stream.next().await.unwrap().unwrap()).unwrap());
+            }
+            let data = said.lines().find_map(|line| line.strip_prefix("data:")).unwrap();
+            let frame: v1::StatusFrame = serde_json::from_str(data).unwrap();
+            let warm: Vec<_> = frame.warm.into_iter().map(|item| (item.entrypoint, item.level)).collect();
+            (stream, frame.queue.unwrap().len(), warm)
+        };
+        let told = (1, vec![(warm.entrypoint.clone(), warm.level)]);
+        let (first, queue, warm) = follows().await;
+        assert_eq!((queue, warm), told);
+        let (second, queue, warm) = follows().await;
+        assert_eq!((queue, warm), told, "a stream that begins while the last one goes on");
+        drop((first, second));
+        let (_third, queue, warm) = follows().await;
+        assert_eq!((queue, warm), told, "one that begins after the last one ended");
     }
 
     #[tokio::test]
