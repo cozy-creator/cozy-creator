@@ -157,7 +157,9 @@ pub fn estimate_invoke_activation_working_set(
 /// `strassen::exec` + `varena` admission (zero `DryRun`, always non-zero working-set floor).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAdmissionSpec {
+    /// All weights of the component the blocks belong to.
     pub total_weight_bytes: u64,
+    /// What every pass reads beside its blocks.
     pub pinned_weight_bytes: u64,
     pub block_vmm_bytes: Vec<u64>,
     pub peak_activation_bytes: u64,
@@ -622,6 +624,7 @@ impl GpuDeviceResidency {
         };
 
         let lookahead = strassen::exec::planner::select_lookahead_residency_mode(
+            vmm_align_saturating(spec.total_weight_bytes),
             pinned_vmm,
             &aligned_blocks,
             peak_act_vmm,

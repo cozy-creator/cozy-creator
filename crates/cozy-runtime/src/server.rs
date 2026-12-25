@@ -77,6 +77,7 @@ use strassen::internal::tokenizer::Tokenizer;
 use strassen::internal::weights::ResolvedModelWeights;
 use strassen::{Error, Memory, OutOfMemory, Result, ShortAt, Shortage};
 use strassen_model::LazyResource;
+use tensorfs_tools::format::layout::GROUP_STAGE_LM_HEAD;
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
@@ -336,7 +337,7 @@ fn extract_v2_header_group_layout(
     let mut pinned: u64 = 0;
     let mut total: u64 = 0;
     let mut by_block: BTreeMap<u32, u64> = BTreeMap::new();
-    for meta in groups.values() {
+    for (&group_id, meta) in groups {
         total = total.saturating_add(meta.aligned_bytes);
         match meta.kind {
             tensorfs::format::GroupKind::PinnedShared => {
@@ -346,11 +347,12 @@ fn extract_v2_header_group_layout(
                 let entry = by_block.entry(index).or_insert(0);
                 *entry = entry.saturating_add(meta.aligned_bytes);
             }
-            tensorfs::format::GroupKind::StageOnly => {
-                // StageOnly groups (LM head, vision tower, MTP draft, AdaLN tables, grafted LoRAs)
-                // are staged on demand and must stay in `total` only — NOT `pinned` — matching
-                // `ResolvedModelWeights::from_v2_header` so 6 GiB VRAM caps do not blow up.
+            // Read in the same pass as the blocks, so a plan holds it beside them.
+            tensorfs::format::GroupKind::StageOnly if group_id == GROUP_STAGE_LM_HEAD => {
+                pinned = pinned.saturating_add(meta.aligned_bytes);
             }
+            // Vision tower, MTP draft, AdaLN tables, grafted LoRAs: only some passes read them.
+            tensorfs::format::GroupKind::StageOnly => {}
         }
     }
     if cpu_pinned_bytes > 0 {
@@ -731,7 +733,7 @@ impl LoadedConstruction {
                     .iter()
                     .map(|&b| crate::gpu_residency::vmm_align_saturating(b))
                     .collect();
-                ((*total).max(weight_bytes), *pinned, block_vmm)
+                (*total, *pinned, block_vmm)
             } else {
                 (weight_bytes, weight_bytes, Vec::new())
             };
@@ -739,7 +741,7 @@ impl LoadedConstruction {
         let (peak_activation_bytes, min_activation_bytes) = estimate_invoke_activation_working_set(
             geometry,
             hidden_dim,
-            total_weight_bytes,
+            total_weight_bytes.max(weight_bytes),
             ranks,
         );
         LiveAdmissionSpec {
