@@ -1434,15 +1434,19 @@ impl Engine {
         Ok(crate::ephemeral::Part::File(crate::storage::file(&store, object)?))
     }
 
-    /// Gives a run object that is a plain file of the open store a second name, `dest`. False for one kept in any other way.
+    /// Gives a run object that is a plain file of its store a second name, `dest`. False for one kept in any other way.
     pub(crate) fn link_run_part(&self, run: &str, object: &tensorfs::format::ObjectRef, dest: &Path) -> io::Result<bool> {
-        if self.private_storage(run)?.is_some()
+        let scope = self.private_storage(run)?;
+        if scope.as_ref().is_some_and(|scope| !scope.ordinary)
             || self.backend.sealed_vault.is_some()
             || !matches!(self.open_run_part(Some(run), object)?, crate::ephemeral::Part::File(_))
         {
             return Ok(false);
         }
-        let store = self.run_store();
+        let store = match &scope {
+            Some(scope) => crate::private_io::store(scope)?,
+            None => self.run_store().clone(),
+        };
         std::fs::hard_link(store.path(object).map_err(crate::storage::io_error)?, dest)?;
         if !store.flushes() {
             platform::durable::ordered(&std::fs::File::open(dest)?)?;
