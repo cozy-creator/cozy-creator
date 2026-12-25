@@ -2913,7 +2913,7 @@ pub struct CalciferActivity {
     pub pages: u32,
     /// Runs not yet settled, Calcifer's own among them (`here`).
     pub runs: u32,
-    /// Calcifer's own runs not yet settled: an upload, a publish.
+    /// Runs not yet settled that a restart would cut off: Calcifer's own (an upload, a publish) and those on this computer.
     pub here: u32,
     /// Requests it is serving now, other than this one: an upload, a submission, a page's write.
     pub requests: u32,

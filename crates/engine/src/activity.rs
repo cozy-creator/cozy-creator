@@ -400,7 +400,8 @@ impl Drop for Waiting {
         // Its last wait, its run still named while it is listed this once.
         match operation.listed {
             true => drop(listed.remove(&self.id)),
-            false => operation.ended = Some(Instant::now()),
+            // Kept until Status has listed it, without the machine: that holds the store, and a stop waits for the store.
+            false => (operation.ended, operation.objects.sources) = (Some(Instant::now()), vec![]),
         }
     }
 }

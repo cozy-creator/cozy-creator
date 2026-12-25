@@ -133,19 +133,6 @@ impl OwnerRelease {
     pub fn wait(&self) {
         self.signal.wait();
     }
-
-    /// Waits on the process-local condvar up to `timeout` until this [`OwnerLock`] drops and
-    /// releases the OS lock. Returns `true` if released, `false` if timed out while handles in
-    /// this process remain alive.
-    pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        let done = self.signal.done.lock().unwrap_or_else(PoisonError::into_inner);
-        let (done, _) = self
-            .signal
-            .cv
-            .wait_timeout_while(done, timeout, |released| !*released)
-            .unwrap_or_else(PoisonError::into_inner);
-        *done
-    }
 }
 
 #[derive(Debug)]
@@ -1329,9 +1316,6 @@ mod tests {
 
         // Second StoreWriter on any path alias fails loudly from process-local state without deadlocking.
         assert!(matches!(StoreWriter::open_exclusive(&alias), Err(Error::StoreBusy { .. })));
-
-        // Same-thread bounded wait on OwnerRelease never deadlocks even while this thread holds handles.
-        assert!(!release.wait_timeout(Duration::from_millis(20)));
 
         // Cross-process exclusion remains enforced via OS flock while in-process handles live.
         #[cfg(target_os = "linux")]

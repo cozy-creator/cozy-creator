@@ -683,12 +683,12 @@ fn held_tree(store: &crate::storage::Store, choice: &stored::ModelChoice) -> Res
 
 /// `header` with its repo `files` as a new commit of `destination` in lane `lane`, uploaded from
 /// `store` to the run's TensorFS endpoint under the requester's newest capability at its Hub, else the
-/// one the request carried.
+/// one the request carried. `stop` ends it at any point, its commit too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upload(
     options: &api::machine::TensorFSOptions, hub: Option<&hub::Source>, destination: &str, lane: &str,
     header: &ObjectRef, files: &std::collections::BTreeMap<String, ObjectRef>, store: &tensorfs::store::Store,
-    control: &tensorfs::fetch::UploadControl<'_>,
+    control: &tensorfs::fetch::UploadControl<'_>, stop: &Stop,
 ) -> Result<tensorfs::fetch::Uploaded, Refused> {
     use tensorfs::fetch::{bearer, upload_checkpoint, Client, Endpoint, SourcePolicy};
     let failed = |error: String| refused("upload_failed", error);
@@ -719,7 +719,9 @@ pub(crate) fn upload(
         endpoint = endpoint.anonymous();
     }
     let runtime = tensorfs::fetch::runtime().map_err(|error| failed(error.to_string()))?;
-    runtime.block_on(upload_checkpoint(&endpoint, destination, &tree, store, control)).map_err(|error| failed(error.to_string()))
+    runtime.block_on(stop.unless(upload_checkpoint(&endpoint, destination, &tree, store, control)))
+        .ok_or_else(|| failed("stopped".into()))?
+        .map_err(|error| failed(error.to_string()))
 }
 
 /// Target package/application of a child call resolved uniformly across same-package,
@@ -878,7 +880,8 @@ impl Runs {
     /// (`published::predicted`), each at once, in its package's order. Another package's function (`<distribution>/<function>`,
     /// cl-1123) resolves as its child run will: in the App of `callees`, its environment's, that holds it, with the choices addressed
     /// to its slots and its own default lane (`child_spec`). A called function that doesn't resolve is left out, said; its own is the
-    /// run's refusal. `own`: its own function's plan, when its preparation made one (cl-1281: one with slots that calls others).
+    /// run's refusal, and so is a stop. `own`: its own function's plan, when its preparation made one (cl-1281: one with slots that
+    /// calls others).
     #[allow(clippy::too_many_arguments)]
     fn needs(
         &self, id: &str, installation: &Installation, hub: Option<hub::Source>, asker: &Asker,
@@ -911,7 +914,7 @@ impl Runs {
         for (function, read) in functions.into_iter().zip(each) {
             match read {
                 Ok(plan) => plans.extend(plan.map(|plan| (function.split_once('/').map(|(distribution, _)| distribution), plan))),
-                Err(error) if function == entrypoint => return Err(error),
+                Err(error) if function == entrypoint || error.code == crate::published::CANCELED => return Err(error),
                 Err(error) => match crate::private_io::current().is_none() {
                     true => tracing::warn!("run {id}: {function}'s weights aren't fetched ahead: {}", error.message),
                     false => tracing::warn!("private run {id}: model prefetch is unavailable"),
@@ -1163,7 +1166,13 @@ impl Runs {
         if open { 0 } else { root.width }
     }
 
-    /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds.
+    /// The machine stops: what still prepares ends, and every wait on a Hub. Those runs prepare again at the next start.
+    pub(crate) fn stop_preparing(&self) {
+        self.service.engine.stop_preparations();
+        self.publisher.machine().end();
+    }
+
+    /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds or the machine stops.
     pub(crate) fn prepare_later(self: &Arc<Self>, actor: &str, run: &str, mut spec: Spec) -> io::Result<()> {
         let vault_scope = crate::sealed_vault::current_scope()
             .or_else(|| self.service.engine.vault_scope_for_run(run));
@@ -1176,6 +1185,7 @@ impl Runs {
         let thread = std::thread::Builder::new().name(format!("prepare-{run}"));
         thread.spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(spec.local_private.clone(), || {
             let stoppable = this.service.engine.stoppable(&run);
+            let removes = spec.remove;
             // A panic (a thread the container's task cap refused) ends the run FAILED: no
             // preparation outlives the thread that would end it.
             let prepared = std::panic::AssertUnwindSafe(|| this.prepare(&actor, &run, spec, &stoppable));
@@ -1186,6 +1196,8 @@ impl Runs {
             });
             let ended = match outcome {
                 Ok(None) => Ok(()),
+                // What the machine's stop may have cut short counts for nothing. A removal reads no Hub, and removes nothing a second time.
+                _ if stoppable.interrupted() && !removes => Ok(()),
                 Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
                 Err(Refused { code, message, .. }) => {
                     let origin = if code.starts_with("invalid")
@@ -1440,7 +1452,7 @@ impl Runs {
                     retrying: &|line| observe(&format!("{stage}: {line}"), 0, 0),
                     commit: &|| stoppable.commit(),
                 };
-                let uploaded = upload(options, hub.as_ref(), destination, &spec.lane, &header, &files, upload_store, &control)
+                let uploaded = upload(options, hub.as_ref(), destination, &spec.lane, &header, &files, upload_store, &control, &stoppable.stop)
                     .map_err(|error| match stoppable.stop.is_cancelled() {
                         true => refused(crate::published::CANCELED, "the upload was canceled before its commit; admitted objects remain available"),
                         false => error,
@@ -1576,7 +1588,7 @@ impl Runs {
                 None => crate::published::ModelSource::Named(&choice.source),
             };
             let import = crate::activity::Import::new(&choice.source, &self.service.engine.caller_id(id));
-            let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, stop, &|stage, done, total| {
+            let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, &stoppable.stop, &|stage, done, total| {
                 import.moved(stage, done, total);
                 observe(stage, done, total)
             })?;
@@ -1632,7 +1644,7 @@ impl Runs {
             let source = hub_access()?;
             // The Hub's grant of the run's reads, waited for as it shows: each attempt it doesn't answer (cl-1189).
             if let Some(capability) = &source.capability {
-                capability.granted(stop, &|said| observe(&said, 0, 0));
+                capability.granted(&stoppable.stop, &|said| observe(&said, 0, 0));
             }
             let downloaded = publisher.download(&self.service, source, named, &hardware, structure, self.order(id, spec, 0), stop, &room, &|done, total| {
                 // Every byte is here (a total this small is still only the header's): what is left is the disk's,
@@ -1747,14 +1759,10 @@ impl Runs {
     fn writes_video(&self, stop: &Stop) -> Result<(), Refused> {
         let Some(path) = self.service.pool().and_then(|pool| pool.process_path()) else { return Ok(()) };
         let runtime = tensorfs::fetch::runtime().map_err(|error| refused("preparation_failed", error.to_string()))?;
-        let starts = runtime.block_on(async {
-            tokio::select! {
-                () = stop.cancelled() => true,
-                starts = api::tools::starts_ffmpeg(path.clone()) => starts,
-            }
-        });
-        if starts {
-            return Ok(());
+        match runtime.block_on(stop.unless(api::tools::starts_ffmpeg(path.clone()))) {
+            Some(true) => return Ok(()),
+            Some(false) => (),
+            None => return Err(refused(crate::published::CANCELED, "The run was canceled while it was getting ready.")),
         }
         let anywhere = [path, api::tools::path()].concat();
         Err(refused("ffmpeg_missing", match platform::tools::working_ffmpeg(&anywhere) {
@@ -3829,7 +3837,7 @@ impl Runs {
             retrying: &|line| observe(&format!("{stage}: {line}"), 0, 0),
             commit: &|| !cancelled(),
         };
-        let uploaded = upload(&options, hub.as_ref(), &destination, lane, &header, &files, &store, &control)
+        let uploaded = upload(&options, hub.as_ref(), &destination, lane, &header, &files, &store, &control, &Stop::default())
             .map_err(|error| match cancelled() {
                 true => refused(crate::published::CANCELED, "the upload was canceled before its commit; admitted objects remain available"),
                 false => error,
@@ -4023,6 +4031,156 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// The machine stops while its Hub is asked for a LoRA's strength: no later run gets the 1 that stands in for an unread one.
+    #[test]
+    fn a_strength_the_stop_left_unread_is_read_again() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = hub::Source { origin: format!("http://{}", hub.local_addr().unwrap()), ca_der: None, capability: None };
+        let (ask, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || for (nth, socket) in hub.incoming().enumerate() {
+            let (mut socket, ask) = (socket.unwrap(), ask.clone());
+            std::thread::spawn(move || {
+                let mut head = [0; 4096];
+                while let Ok(1..) = socket.read(&mut head) {
+                    let _ = ask.send(());
+                    if nth > 0 {
+                        let card = r#"{"model": {"org": "author", "name": "look", "strength": 0.5}}"#;
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{card}", card.len()).unwrap();
+                    }
+                }
+            });
+        });
+        let spec = |runs: &Arc<Runs>| {
+            let store = runs.publisher.store();
+            let look = crate::storage::local(store, "local/look").unwrap().unwrap();
+            crate::held_models::Pulled { model: "author/look".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: look.tree.clone() }.record(store).unwrap();
+            let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+            models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+            models[2].adapters = vec![stored::DownloadAdapterRef { manifest: look.header.id(), ..Default::default() }];
+            Spec { hub: Some(source.clone()), ..asked_of("generate", json!({}), &models, (true, "")) }
+        };
+        let strengths = |runs: &Arc<Runs>| -> Vec<f64> {
+            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let plans = plans.iter().map(|plan| serde_json::from_slice::<Plan>(&plan.document).unwrap());
+            plans.flat_map(|plan| plan.slots).filter_map(|slot| slot.adapted).flat_map(|adapted| adapted.adapters).map(|lora| lora.strength).collect()
+        };
+
+        let first = local_package(dir.path(), "_/minimax-h3");
+        let (runs, asks) = (first.clone(), spec(&first));
+        let preparing = std::thread::spawn(move || prepare(&runs, asks).map_err(|refused| refused.code));
+        asked.recv_timeout(std::time::Duration::from_secs(30)).expect("its strength is asked");
+        first.stop_preparing();
+        assert_eq!(preparing.join().unwrap(), Err(crate::published::CANCELED));
+        assert!(strengths(&first).is_empty());
+        drop(first);
+
+        let next = local_package(dir.path(), "_/minimax-h3");
+        let _ = prepare(&next, spec(&next)); // its plan is made; this Hub has nothing more for it
+        let read = strengths(&next);
+        assert!(!read.is_empty() && read.iter().all(|strength| *strength == 0.5), "{read:?}");
+    }
+
+    /// Once a preparation is stopped, its reads may have been cut, so no plan is made of them.
+    #[test]
+    fn a_stopped_preparation_comes_to_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+        let run = read::lease_tests::accept_claimed(&runs, "actor", "canceled", 0, "", 0).id;
+        let stoppable = runs.service.engine.stoppable(&run);
+        stoppable.stop.cancel();
+        let answer = runs.prepare("actor", &run, asked_of("generate", json!({}), &models, (true, "")), &stoppable);
+        assert_eq!(answer.map(drop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
+        assert!(runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap().is_empty());
+        assert!(prepared(&runs, "generate", json!({}), &models).is_ok());
+
+        // Nor does a video run take an ffmpeg it stopped waiting for as one that works.
+        assert_eq!(runs.writes_video(&stoppable.stop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
+        assert_eq!(runs.writes_video(&Stop::default()).map_err(|refused| refused.code), Err("ffmpeg_missing"));
+    }
+
+    /// In a process of its own: a process declares its local origins once.
+    #[test]
+    fn what_a_stop_cuts_short_is_not_written_down() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::model_need_tests::cut_short", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by what_a_stop_cuts_short_is_not_written_down"]
+    #[test]
+    fn cut_short() {
+        use std::{io::Read as _, time::{Duration, Instant}};
+        let dir = tempfile::tempdir().unwrap();
+        // Its Hub never answers.
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", hub.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let (ask, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || for socket in hub.incoming() {
+            let (mut socket, ask) = (socket.unwrap(), ask.clone());
+            std::thread::spawn(move || {
+                while let Ok(1..) = socket.read(&mut [0; 4096]) {
+                    let _ = ask.send(());
+                }
+            });
+        });
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let store = runs.publisher.store();
+        let base = crate::storage::local(store, "local/base").unwrap().unwrap();
+        crate::held_models::Pulled { model: "author/first".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: base.tree }.record(store).unwrap();
+        let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [
+            {"name": "make", "models": [{"path": "make.models.first", "class": "Model", "components": ["transformer"]}], "calls": [{"package": "acme/two", "function": "draw"}]},
+            {"name": "draw", "internal": true, "models": [{"path": "draw.models.second", "class": "Model", "default": "author/second@0.1.0"}]},
+        ]});
+        let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime")));
+        crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
+        let engine = runs.service.engine.clone();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        engine.bind_installation(Installation {
+            actor: "actor".into(), alias: "two".into(), generation, package: "acme/two".into(), release: "0.1.0".into(), interface, ..Default::default()
+        }).unwrap();
+        let submit = |id: &str, source, function: &str, remove| {
+            let hub = Some(hub::Source::new(&origin, None, None).unwrap());
+            let spec = Spec { source, hub, remove, ..asked_of(function, json!({}), &[local_choice("first", "base", &[])], (true, "")) };
+            runs.submit("actor", id, spec).map_err(|refused| refused.message).unwrap().id
+        };
+        let two = || Source::Installation("two".into());
+        // The run once its preparation's thread is done.
+        let prepared = |run: &str| {
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let record = engine.get(run).unwrap();
+                if record.state.terminal() || (record.progress.is_some() && !engine.is_preparing(run)) {
+                    return engine.get(run).unwrap().state;
+                }
+                assert!(Instant::now() < until, "run {run} still prepares");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // `make`'s own model is here, and the Hub is asked for that of the function it calls.
+        let cut = ["warm", "cozy:prepare:guess"].map(|id| {
+            let run = submit(id, two(), "make", false);
+            asked.recv_timeout(Duration::from_secs(30)).expect("the Hub is asked");
+            run
+        });
+        runs.stop_preparing();
+        for run in cut {
+            assert_eq!(prepared(&run), crate::journal::State::Queued);
+        }
+        assert_eq!(engine.function_reads().unwrap(), [], "what a guess read is only part of what its function reads");
+        // One whose work was done as the machine stopped is done again at the next start; a removal, which would find nothing, isn't.
+        assert_eq!(prepared(&submit("install", Source::Models, "", false)), crate::journal::State::Queued);
+        assert_eq!(prepared(&submit("remove", two(), "", true)), crate::journal::State::Completed);
     }
 
     /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.
