@@ -109,7 +109,7 @@ with sync_playwright() as pw:
     def make(**cards):
         h.cozy("apply", "-f", "-", cwd=proj, stdin=json.dumps({name: {"kind": "image", "flux.3-klein/image": {"prompt": said}} if isinstance(said, str) else said for name, said in cards.items()})); check("made by the command line, they're on the page", soon(lambda: all(name in ns() for name in cards)), list(cards)); g.p.keyboard.press("Escape"); g.p.keyboard.press("f"); g.wait(1500)
         for _ in range(6):
-            if all(100 < (g.at(name) or {"y": 0})["y"] < 850 for name in cards): break
+            if all(260 < x and 60 < y and x + w < 1580 and y + tall < 900 for x, y, w, tall in map(bounds, cards)): break
             g.p.mouse.move(900, 500); g.p.keyboard.down("Control"); g.p.mouse.wheel(0, 200); g.p.keyboard.up("Control"); g.wait(900)
     def said(name): return ((asset(name) or {}).get("fields") or {}).get("prompt", "")
     def types(name, words):
@@ -124,7 +124,7 @@ with sync_playwright() as pw:
         make(harbour="a quiet harbour", twin_1="<pic2> in the snow", twin_2="<pic2> at night"); hold(); n = len(g.reqs); g.drop(g.at("harbour"), fresh("drop1k.png", "w")); g.wait(1200); types("harbour", " with boats"); check("what's typed beside a file on its way is saved at once, without its name", soon(lambda: "with boats" in said("harbour")) and "drop1k" not in said("harbour"), said("harbour")); g.shot(f"{kind}-12-words-first")
         dbl("harbour"); check("and the card shows both", "with boats" in text(".focus-viewport") and "drop1k" in text(".focus-viewport"), text(".focus-viewport")[:200]); g.shot(f"{kind}-12-words-first-open"); esc()
         g.p.keyboard.press("Control+z"); check("Undo takes those words back at Calcifer too, meanwhile", soon(lambda: "with boats" not in said("harbour")), said("harbour")); g.p.keyboard.press("Control+Shift+z"); check("and Redo says them again", soon(lambda: "with boats" in said("harbour")), said("harbour"))
-        g.drop(g.at("twin_1"), fresh("drop1k2.png", "w")); g.wait(900); types("twin_2", " in May"); render("twin_2"); check("another card that names the same picture renders, and its words are saved", soon(lambda: "in May" in said("twin_2")) and len(rendered(n)) == 1, rendered(n), said("twin_2")); check("and no file is there yet", not any("imports" in w[1] for w in writes(n)))
+        g.drop(g.at("twin_1"), fresh("drop1k2.png", "w")); g.wait(900); types("twin_2", " in May"); render("twin_2"); check("another card that names the same picture renders, and its words are saved", soon(lambda: "in May" in said("twin_2") and len(rendered(n)) == 1), rendered(n), said("twin_2")); check("and no file is there yet", not any("imports" in w[1] for w in writes(n)))
         let_go(); check("then the cards name the files", soon(lambda: "drop1k" in said("harbour") and "drop1k2" in said("twin_1"), 30000)); g.wait(1500); check("once each, beside the words", said("harbour").count("<") == 1 and "with boats" in said("harbour") and said("twin_1").count("<") == 2, said("harbour"), said("twin_1")); g.shot(f"{kind}-12-words-first-saved")
     def render_refused():
         """A render never goes without the file it was asked with."""
