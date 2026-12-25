@@ -540,11 +540,15 @@ fn ran(ffmpeg: &FsPath, args: &[OsString], out: &FsPath) -> Result<(), String> {
     // Bounded threads per fallback ffmpeg job (video/JPEG): fast while keeping cores free for the page.
     let done = Media::new(ffmpeg).args(["-y", "-v", "error", "-nostdin", "-filter_threads", "2"]).args(args).args(["-threads", "2"]).arg(out).output();
     let done = done.map_err(|e| e.to_string())?;
-    let written = std::fs::metadata(out).is_ok_and(|meta| meta.len() > 0);
-    match done.status.success() && written {
+    match done.status.success() && written(out) {
         true => Ok(()),
         false => Err(String::from_utf8_lossy(&done.stderr).lines().next().unwrap_or("it wrote nothing").to_owned()),
     }
+}
+
+/// Whether ffmpeg wrote anything into `out`: it can succeed without.
+fn written(out: &FsPath) -> bool {
+    std::fs::metadata(out).is_ok_and(|meta| meta.len() > 0)
 }
 
 fn strs(args: &[&str]) -> Vec<OsString> {
@@ -642,8 +646,8 @@ fn seconds(ffprobe: &FsPath, drawing: &Drawing) -> f64 {
 /// A video's poster at `out`: drawn as its frame is looked at, so again only when the one chosen isn't the last looked at.
 fn still(ffmpeg: &FsPath, source: &str, seconds: f64, scale: &str, out: &FsPath) -> Result<(), String> {
     match poster_at(ffmpeg, source, seconds, Some((scale, out))) {
-        (_, true) => Ok(()),
-        (at, false) => poster(ffmpeg, source, at, scale, out),
+        (_, true) if written(out) => Ok(()),
+        (at, _) => poster(ffmpeg, source, at, scale, out),
     }
 }
 
@@ -692,7 +696,7 @@ fn spread(ffmpeg: &FsPath, source: &str, at: f64, drawn: Option<(&str, &FsPath)>
 
 /// The frame at `at`; the first if that fails, as a length can mislead.
 fn poster(ffmpeg: &FsPath, source: &str, at: f64, scale: &str, out: &FsPath) -> Result<(), String> {
-    let after = strs(&["-vf", scale, "-q:v", "3"]);
+    let after = strs(&["-map", "0:v:0", "-vf", scale, "-q:v", "3"]);
     let opening = input(source);
     if at > 0.0 && run(ffmpeg, &[strs(&["-ss", &format!("{at:.3}")]), opening.clone()].concat(), &after, out).is_ok() {
         return Ok(());
