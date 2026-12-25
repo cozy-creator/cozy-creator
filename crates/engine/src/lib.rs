@@ -42,7 +42,6 @@ mod objects;
 mod one_per;
 mod origin;
 mod others;
-mod output_capacity;
 use tensorfs::precision;
 mod process;
 pub(crate) mod private_io;

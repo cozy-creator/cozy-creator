@@ -51,7 +51,7 @@ use crate::media_io::{
 };
 use crate::server::{
     GeneratedImage, OutputSchema, send_committed_text_delta, send_progress_frame,
-    send_stage_frame, send_stage_frame_with_phase, send_text_delta,
+    send_sign_frame, send_stage_frame, send_stage_frame_with_phase, send_text_delta,
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1108,6 +1108,7 @@ pub struct IpcRunProgressSink<'a> {
     last_at: Instant,
     io_error: Option<std::io::Error>,
     previews_enabled: bool,
+    signs: u64,
 }
 
 impl<'a> IpcRunProgressSink<'a> {
@@ -1125,6 +1126,7 @@ impl<'a> IpcRunProgressSink<'a> {
             last_at: Instant::now(),
             io_error: None,
             previews_enabled: false,
+            signs: 0,
         }
     }
 
@@ -1197,6 +1199,17 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
 
     fn on_step(&mut self, step: usize, total: usize) {
         self.report(step, total, Some(executor_api::StagePhase::Denoise));
+    }
+
+    fn on_sign(&mut self) {
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        self.signs += 1;
+        if let Err(err) = send_sign_frame(&mut self.writer, &self.request_id, self.signs) {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
     }
 
     fn on_text_delta(&mut self, output: &str, index: u32, delta: &str) {
@@ -3017,6 +3030,32 @@ mod tests {
         expected.extend((1..=8).map(|n| ("denoising".to_owned(), n, 8, Some(executor_api::StagePhase::Denoise))));
         expected.push(("decoding".to_owned(), 1, 1, None));
         assert_eq!(counted, expected);
+    }
+
+    /// cr-596: the engine takes 240 s without a frame for a hang.
+    #[test]
+    fn a_sign_within_a_step_is_a_frame_that_names_no_stage_and_no_step() {
+        let mut wire = Vec::<u8>::new();
+        let mut sink = IpcRunProgressSink::new("r1", &mut wire, Arc::new(AtomicBool::new(false)));
+        sink.on_stage("denoising");
+        sink.on_sign();
+        sink.on_sign();
+        sink.on_step(1, 4);
+
+        let mut wire = std::io::Cursor::new(wire);
+        let mut frames = Vec::new();
+        while let Some(bytes) = executor_api::read_frame(&mut wire).unwrap() {
+            let frame: executor_api::Frame = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!((frame.event, frame.request_id.as_str()), (Some(executor_api::Event::Progress), "r1"));
+            frames.push((frame.stage, frame.phase, frame.position, frame.total, frame.substep.map(|sign| sign.done)));
+        }
+        let expected = [
+            ("denoising".to_owned(), None, None, None, None),
+            (String::new(), None, None, None, Some(1)),
+            (String::new(), None, None, None, Some(2)),
+            ("denoising".to_owned(), Some(executor_api::StagePhase::Denoise), Some(1), Some(4), None),
+        ];
+        assert_eq!(frames, expected);
     }
 
     #[test]

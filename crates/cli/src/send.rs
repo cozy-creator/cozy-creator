@@ -9,7 +9,7 @@ use std::{
 };
 
 use api::{
-    calcifer::{Sent, path_key},
+    calcifer::{Sent, path_key, project::{Address, VaultStatus}},
     code::LocalCode,
     error::{Error, Kind},
     ids::Digest,
@@ -80,8 +80,6 @@ pub(crate) struct Sender<'a> {
     ctx: &'a Context,
     calcifer: Client,
     project: Option<String>,
-    /// An explicit export (a model installed from a file): it may name a project's file, said once.
-    export: bool,
     /// No progress off a terminal: `said` is its one line.
     quiet: bool,
     /// The files that moved bytes, and the bytes.
@@ -94,7 +92,6 @@ impl<'a> Sender<'a> {
             ctx,
             calcifer: ctx.calcifer().await?,
             project: None,
-            export: false,
             quiet: false,
             sent: Default::default(),
         })
@@ -105,27 +102,28 @@ impl<'a> Sender<'a> {
             ctx,
             calcifer: ctx.calcifer().await?,
             project: Some(project.to_owned()),
-            export: false,
             quiet: false,
             sent: Default::default(),
         })
     }
 
-    /// What a person exports on purpose: a project's own file goes too, outside its protection, with a warning.
-    pub(crate) async fn export(ctx: &'a Context) -> Result<Self, Error> {
-        Ok(Self { export: true, ..Self::new(ctx).await? })
+    /// Whether `path` (a folder: with its files) is independent of any project. A plaintext project's own goes too, with no memo of its
+    /// path (cl-1066, fix don't refuse); an encrypted one's goes only where it stays encrypted (cl-1585).
+    pub(crate) async fn independent(&self, path: &Path, tree: bool) -> Result<bool, Error> {
+        if self.encrypts().await? { return Ok(false); }
+        let owners = project_input(self.ctx, path, tree).await?;
+        if owners.iter().any(|owner| owner.encrypted) {
+            let what = if tree { "holds a file of an encrypted project" } else { "is in an encrypted project" };
+            return Err(Error::new(Kind::Forbidden, "project_source_scope", format!("{} {what}, and Cozy would keep it unencrypted.", path.display()))
+                .remedy("Copy it out of the project first, if you want that"));
+        }
+        Ok(self.project.is_none() && owners.is_empty())
     }
 
-    /// Whether `path` (a folder: with its files) is independent of any project. A plaintext project's own goes as an export does, with
-    /// no memo of its path (cl-1066, fix don't refuse); an encrypted one's only from that project, or exported on purpose.
-    async fn independent(&self, path: &Path, tree: bool) -> Result<bool, Error> {
-        if self.project.is_some() { return Ok(false); }
-        let Some(owner) = project_input(self.ctx, path, tree).await? else { return Ok(true) };
-        if !self.export && encrypted(self.ctx, &owner).await? {
-            return Err(Error::new(Kind::Forbidden, "project_source_scope", format!("{} is inside an encrypted project.", path.display()))
-                .remedy("Use it from that project, or export a copy of it first"));
-        }
-        Ok(false)
+    /// Whether what's sent is kept in an encrypted project.
+    async fn encrypts(&self) -> Result<bool, Error> {
+        let Some(project) = &self.project else { return Ok(false) };
+        Ok(self.calcifer.get::<VaultStatus>(&crate::calcifer_client::path(&["v1", "projects", project, "vault"])).await?.encrypted)
     }
 
     /// The package at `path` as local code from here: in a project, that project's (its copy and generation are the project's);
@@ -418,7 +416,7 @@ async fn source_scope(ctx: &Context, plan: &api::code::SourcePlan, scope: CodeSc
     for directory in directories {
         let directory = directory.to_str().ok_or_else(|| Error::new(Kind::Usage, "project_path", "The source path is not UTF-8"))?;
         let path = crate::calcifer_client::path(&["v1", "projects", directory, "address"]);
-        let owner = match client.get::<api::calcifer::project::Address>(&path).await {
+        let owner = match client.get::<Address>(&path).await {
             Ok(owner) => Some(owner),
             Err(error) if error.code == "project_not_found" => None,
             Err(error) => return Err(error),
@@ -433,28 +431,29 @@ async fn source_scope(ctx: &Context, plan: &api::code::SourcePlan, scope: CodeSc
     Ok(())
 }
 
-/// The folder of the project a file/tree is (by its path, an alias or any resolved source), if any: an independent one must not
-/// create a global digest memo or CAS copy from it. Tree enumeration hashes nothing.
-async fn project_input(ctx: &Context, path: &Path, tree: bool) -> Result<Option<String>, Error> {
+/// The projects that a file/tree is from (by its path, an alias or any resolved source): an independent one must not
+/// create a global digest memo or CAS copy from them. Tree enumeration hashes nothing.
+async fn project_input(ctx: &Context, path: &Path, tree: bool) -> Result<Vec<VaultStatus>, Error> {
     let mut paths = vec![path.to_path_buf()];
     if tree {
         paths.extend(api::tree::walk(path, true)
             .map_err(|error| Error::new(Kind::Usage, "tree_unreadable", error.to_string()))?.into_values());
     }
-    project_input_owner(ctx, paths).await
+    in_projects(ctx, paths).await
 }
 
 /// A remote build sends its source outside project storage. Even plain projects
 /// require a separate checkout. Check the actual input paths before zipping.
 pub(crate) async fn independent_build_sources(ctx: &Context, paths: impl Iterator<Item = PathBuf>) -> Result<(), Error> {
-    if project_input_owner(ctx, paths).await?.is_some() {
+    if !in_projects(ctx, paths).await?.is_empty() {
         return Err(Error::new(Kind::Forbidden, "project_source_scope", "Remote build source belongs to a Cozy project")
             .remedy("Use a separate checkout outside any Cozy project"));
     }
     Ok(())
 }
 
-async fn project_input_owner(ctx: &Context, paths: impl IntoIterator<Item = PathBuf>) -> Result<Option<String>, Error> {
+/// The projects that `paths` are in, as they're written and with their links followed.
+async fn in_projects(ctx: &Context, paths: impl IntoIterator<Item = PathBuf>) -> Result<Vec<VaultStatus>, Error> {
     let mut directories = BTreeSet::new();
     for path in paths {
         for path in [std::path::absolute(&path).map_err(|error| unreadable(&path, error))?,
@@ -464,22 +463,17 @@ async fn project_input_owner(ctx: &Context, paths: impl IntoIterator<Item = Path
         }
     }
     let client = ctx.calcifer().await?;
+    let mut found = vec![];
     for directory in directories {
         let directory = directory.to_str().ok_or_else(|| Error::new(Kind::Usage, "project_path", "The source path is not UTF-8"))?;
-        let route = crate::calcifer_client::path(&["v1", "projects", directory, "address"]);
-        match client.get::<api::calcifer::project::Address>(&route).await {
-            Ok(_) => return Ok(Some(directory.to_owned())),
+        let route = crate::calcifer_client::path(&["v1", "projects", directory, "vault"]);
+        match client.get(&route).await {
+            Ok(owner) => found.push(owner),
             Err(error) if error.code == "project_not_found" => {},
             Err(error) => return Err(error),
         }
     }
-    Ok(None)
-}
-
-/// Whether the project holding `directory` is encrypted.
-async fn encrypted(ctx: &Context, directory: &str) -> Result<bool, Error> {
-    let route = crate::calcifer_client::path(&["v1", "projects", directory, "vault"]);
-    Ok(ctx.calcifer().await?.get::<api::calcifer::project::VaultStatus>(&route).await?.encrypted)
+    Ok(found)
 }
 
 /// `raw`, when it is written as a path here: its file (a folder too, with `folders`) sent, `raw` its digest and `name` its name.
@@ -489,8 +483,7 @@ pub(crate) async fn held(ctx: &Context, raw: &mut String, name: &mut Option<Stri
     }
     let cwd = std::env::current_dir().map_err(|e| Error::new(Kind::Internal, "cwd", format!("the working directory: {e}")))?;
     let path = spelled(raw, &cwd, &ctx.user_home);
-    // A model made from a file is an explicit export, a project's file too.
-    let sender = Sender::export(ctx).await?;
+    let sender = Sender::new(ctx).await?;
     let digest = match std::fs::metadata(&path) {
         Ok(meta) if meta.is_file() => sender.file(&path).await?,
         Ok(meta) if meta.is_dir() && folders => sender.tree(&path).await?,
@@ -571,8 +564,9 @@ fn unreadable(path: &Path, e: std::io::Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::{Read as _, Write as _};
 
     /// Sent from outside any project, a package's owner reads what stays out of it, as from inside one. In a process of its own, whose
@@ -610,5 +604,65 @@ mod tests {
         let loaded = api::config::Loaded { config: Default::default(), home: platform::paths::Home::under(&dir), user_home: dir.clone(), warnings: vec![] };
         let ctx = Context::new(false, false, false, loaded, crate::output::Term::detect()).with_calcifer(crate::calcifer_client::Client::for_test(&dir, address));
         assert_eq!(Sender::independent_code(&ctx, &package).await.unwrap().tree, Digest::of(b"captured"));
+    }
+
+    /// A Calcifer that knows two encrypted projects, `film` and `other`, and a plain one, `plain`, by a folder of theirs in `dir` or their
+    /// id, and how many files it was sent.
+    pub(crate) fn two_encrypted_and_a_plain_project(dir: &Path) -> (Context, std::sync::Arc<AtomicU64>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sent = std::sync::Arc::new(AtomicU64::new(0));
+        let puts = sent.clone();
+        std::thread::spawn(move || for socket in listener.incoming() {
+            let (mut socket, mut raw) = (socket.unwrap(), vec![0; 64 << 10]);
+            let asked = socket.read(&mut raw).unwrap();
+            let asked = String::from_utf8_lossy(&raw[..asked]).into_owned();
+            let line = asked.lines().next().unwrap_or_default();
+            // By a folder of it, or its id.
+            let project = ["film", "plain", "other"].into_iter().find(|name| line.contains(&format!("%2F{name}/")) || line.contains(&format!("/projects/{name}/")));
+            let (status, body) = match line {
+                line if line.starts_with("PUT ") => { puts.fetch_add(1, Ordering::Relaxed); ("201 Created", json!({})) }
+                line if line.contains("/vault ") && project.is_some() => {
+                    let vault = json!({"encrypted": project != Some("plain"), "state": "unlocked", "path": "/", "idle_timeout_s": 0});
+                    ("200 OK", vault)
+                }
+                line if line.starts_with("HEAD ") => ("404 Not Found", Value::Null),
+                _ => ("404 Not Found", json!(api::error::Envelope { error: Error::new(Kind::NotFound, "project_not_found", "It isn't in a project.") })),
+            };
+            let body = if body.is_null() { String::new() } else { body.to_string() };
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let loaded = api::config::Loaded { config: Default::default(), home: platform::paths::Home::under(dir), user_home: dir.to_owned(), warnings: vec![] };
+        (Context::new(false, false, false, loaded, crate::output::Term::detect()).with_calcifer(crate::calcifer_client::Client::for_test(dir, address)), sent)
+    }
+
+    /// A file in an encrypted project goes to no place that keeps it unencrypted: not to what's kept for every project, nor to a plain
+    /// project, also not through a link, or in a folder beside a plain project's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_encrypted_projects_file_is_sent_only_where_it_stays_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        for (name, link) in [("film/lora.safetensors", None), ("plain/lora.safetensors", None), ("link.safetensors", Some("film/lora.safetensors")), ("models/a/lora.safetensors", Some("film/lora.safetensors")), ("models/b/lora.safetensors", Some("plain/lora.safetensors"))] {
+            std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+            match link {
+                None => std::fs::write(dir.join(name), "weights").unwrap(),
+                Some(to) => std::os::unix::fs::symlink(dir.join(to), dir.join(name)).unwrap(),
+            }
+        }
+        let (ctx, sent) = two_encrypted_and_a_plain_project(&dir);
+        for name in ["film/lora.safetensors", "link.safetensors", "film", "models"] {
+            let refused = held(&ctx, &mut dir.join(name).to_str().unwrap().to_owned(), &mut None, true).await.unwrap_err();
+            assert_eq!((refused.code.as_str(), sent.load(Ordering::Relaxed)), ("project_source_scope", 0), "{name}: {refused:?}");
+        }
+        let link = dir.join("link.safetensors");
+        let refused = Sender::for_project(&ctx, "plain").await.unwrap().file(&link).await.unwrap_err();
+        assert_eq!((refused.code.as_str(), sent.load(Ordering::Relaxed)), ("project_source_scope", 0), "{refused:?}");
+        for project in ["film", "other"] {
+            Sender::for_project(&ctx, project).await.unwrap().file(&link).await.unwrap();
+        }
+        let mut raw = dir.join("plain/lora.safetensors").to_str().unwrap().to_owned();
+        held(&ctx, &mut raw, &mut None, true).await.unwrap();
+        assert_eq!((raw, sent.load(Ordering::Relaxed)), (Digest::of(b"weights").to_string(), 3));
     }
 }

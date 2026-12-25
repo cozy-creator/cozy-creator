@@ -3902,6 +3902,15 @@ mod tests {
                 .fold(0.0_f32, f32::max)
         };
 
+        // cr-596: every block of every step gives a sign, however the step is computed.
+        let signs = host.engine().signs();
+        let mut given = signs.given();
+        let mut every_block_gave_a_sign = |harness: &mut LocalRunHarness| {
+            let before = std::mem::replace(&mut given, signs.given());
+            assert!(given - before >= 2 * cfg.num_layers as u64, "{} signs in 2 steps of {} blocks", given - before, cfg.num_layers);
+            assert!(std::mem::take(&mut harness.sink.signs) > 0, "nobody was told");
+        };
+
         for fold in [false, true] {
             let baseline = run_case(
                 &mut host,
@@ -3912,6 +3921,7 @@ mod tests {
                 fold,
                 &H3CondOptConfig::disabled(),
             );
+            every_block_gave_a_sign(&mut harness);
 
             // 1. Refresh on step 1 runs exact full bidirectional passes through the per-block
             //    KvCache driver -> must match `sample_streams` bit-for-bit!
@@ -3944,6 +3954,8 @@ mod tests {
                 "fold={fold}: per-block capture/refresh audio must match sample_streams bit-for-bit"
             );
 
+            every_block_gave_a_sign(&mut harness);
+
             // 2. Step-0 capture + Step-1 reuse across Tier 0 (Vram BF16), Tier 1 (Host BF16),
             //    and Tier 2 (Disk FP8 E4M3 + AES-256-GCM).
             let tier0_bf16 = run_case(
@@ -3963,6 +3975,7 @@ mod tests {
                     kv_min_cond_tokens: 1,
                 },
             );
+            every_block_gave_a_sign(&mut harness);
             let tier1_bf16 = run_case(
                 &mut host,
                 &mut harness,

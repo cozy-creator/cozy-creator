@@ -75,6 +75,9 @@ use crate::exec::schedule_opt::{
 use crate::exec::schedule_opt::{
     collect_zero_copy_reshape_aliases, sibling_linear_output_consumers_max_use,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::signs::Signs;
+use crate::exec::signs::WORK_PER_SIGN;
 use crate::exec::tensor_store::{
     BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
     StateSlotId,
@@ -430,6 +433,7 @@ fn keep_merged_copies(
     cuda: &CudaEngineInner,
     dma_ring: &mut PinnedDmaRing,
     work: Option<MergeWork>,
+    signs: &Signs,
 ) -> Result<Option<MergeWork>, ExecError> {
     // Holding this plan's copies keeps the cache from dropping one to store another.
     let mut held = Vec::new();
@@ -479,6 +483,7 @@ fn keep_merged_copies(
             };
             let loaded = load_weight_for_dma_ref(host_weights, Some(source), w)?;
             dma_ring.load(|ring| loaded.queue(cuda, ring, None, staging, 0))?;
+            signs.give();
             if readbacks.is_empty()
                 && let Some((earlier, copy)) = copying.pop_front()
             {
@@ -1477,6 +1482,10 @@ pub struct LiveExecBackend {
     /// Handle IDs of active `ExecInput::DeviceDirect` inputs for the current graph step so
     /// `enforce_persistent_host_ram_tier` never evicts an in-place mutated state buffer mid-step.
     active_direct_input_ids: BTreeSet<u64>,
+    /// The ends of blocks of the graph that runs behind which there is a sign (`exec::signs`).
+    signs_after: Vec<NodeId>,
+    /// What was computed since the last one.
+    work_since_sign: u64,
     /// Retain non-required pinned weights & high-water arena across multi-stage plans on the same
     /// session (e.g. `forward_prefix` -> `forward_step` -> `vae_decode`) whenever VRAM budget fits.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -1547,6 +1556,8 @@ impl LiveExecBackend {
             check_followed_graphs: false,
             inject_node_left_as_it_was: false,
             active_direct_input_ids: BTreeSet::new(),
+            signs_after: Vec::new(),
+            work_since_sign: 0,
             retain_pinned_within_budget: false,
             running: BTreeSet::new(),
             engine,
@@ -2779,6 +2790,7 @@ impl LiveExecBackend {
                 ExecInput::Host(_) | ExecInput::Device(_) => None,
             })
             .collect();
+        self.signs_after.clone_from(&plan.signs.after);
         let done = self.dispatch_bound_plan(
             graph,
             plan,
@@ -2795,7 +2807,28 @@ impl LiveExecBackend {
             Ok(done)
         });
         self.active_direct_input_ids.clear();
+        self.work_since_sign = plan.signs.since(self.work_since_sign);
+        if done.is_ok() && self.work_since_sign >= WORK_PER_SIGN {
+            self.work_since_sign = 0;
+            #[cfg(feature = "cuda")]
+            let _stream = self.engine.cuda_inner().ok().map(|cuda| cuda.lock_exec_stream());
+            if let Err(e) = self.give_sign() {
+                tracing::warn!(error = %e, "no sign behind this run");
+            }
+        }
         done
+    }
+
+    /// Says that the work goes on: on a card once that has got here, on the CPU at once, as what came before is done.
+    fn give_sign(&self) -> Result<(), ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("sign", 0, e))?;
+            let given = self.engine.signs().give_behind(cuda.compute_stream());
+            return given.map_err(|e| map_strassen_err("sign", 0, e));
+        }
+        self.engine.signs().give();
+        Ok(())
     }
 
     fn dispatch_bound_plan(
@@ -9714,10 +9747,11 @@ impl ExecBackend for LiveExecBackend {
                 self.stats.total_device_allocations.saturating_add(1);
         }
 
-        if matches!(
-            node.op,
-            OpKind::BlockEnter(_) | OpKind::BlockExit(_) | OpKind::WeightH2D { .. }
-        ) {
+        if matches!(node.op, OpKind::BlockExit(_)) {
+            // The CPU takes long enough for each of them to be worth one.
+            return if !self.engine.is_cuda() || self.signs_after.contains(&node.id) { self.give_sign() } else { Ok(()) };
+        }
+        if matches!(node.op, OpKind::BlockEnter(_) | OpKind::WeightH2D { .. }) {
             return Ok(());
         }
         self.cost_tracker.mark_compute_start();
@@ -12783,7 +12817,7 @@ impl LiveExecBackend {
                 let adapters = src.adapters_for_ref(&required_pinned[key]);
                 std::cmp::Reverse(adapters.ok().flatten().map_or(0, |a| a.work_size().0))
             });
-            match keep_merged_copies(plan, host_weights, src, cuda, &mut dma_ring, merge_work) {
+            match keep_merged_copies(plan, host_weights, src, cuda, &mut dma_ring, merge_work, self.engine.signs()) {
                 Ok(work) => state.merge_work = work,
                 Err(e) => {
                     state.dma_ring = Some(dma_ring);
@@ -12797,6 +12831,7 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(what, bytes as u64, e))
         };
         let upload_t0 = Instant::now();
+        let signs = self.engine.signs();
         let mut loaded: Vec<(WeightKey, (PinnedWeightBuf, u64))> = Vec::new();
         let queue_slabs = |dma_ring: &mut PinnedDmaRing| -> Result<(), ExecError> {
             for (members, is_ggml) in &slab_groups {
@@ -12829,6 +12864,7 @@ impl LiveExecBackend {
                         });
                     }
                     loaded.queue(cuda, dma_ring, None, &slab, off)?;
+                    signs.give();
                     uploaded_bytes = uploaded_bytes.saturating_add(len as u64);
                     offsets.push((key.clone(), off as u64, *expected_bytes));
                     off = off.saturating_add(len);
@@ -12890,6 +12926,7 @@ impl LiveExecBackend {
                         let mut gdn_a_log = None;
                         if !data.is_empty() {
                             data.queue(cuda, dma_ring, None, &buf, 0)?;
+                            signs.give();
                             // Pin a lossless BF16 mirror of small F32 RMSNorm weights when EVERY
                             // element is bit-exact BF16 either directly (`raw_exact`, e.g. Qwen3
                             // GGUF) or as zero-centered `1.0_f32 + bf16(v - 1.0_f32)` (`zc_exact`,
@@ -13088,6 +13125,7 @@ impl LiveExecBackend {
                     Some(all) => Arc::clone(all),
                     None => Arc::new(experts::read(cuda, slots, weights, experts, load)?),
                 };
+                signs.give();
                 // They stay in RAM if there is no room for the slots.
                 in_ram.insert(layer.clone(), Arc::clone(&all));
                 loaded.push((key, experts::make_room(cuda, slots, all)?));

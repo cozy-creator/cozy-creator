@@ -91,16 +91,15 @@ fn low_pass_channel(src: &[f32], h: usize, w: usize) -> Vec<f32> {
 fn wavelet_frame(restored: &[f32], source: &[f32], h: usize, w: usize) -> Vec<f32> {
     let hw = h * w;
     let mut out = vec![0.0_f32; 3 * hw];
-    for c in 0..3 {
+    out.par_chunks_mut(hw).enumerate().for_each(|(c, dst)| {
         let r_ch = &restored[c * hw..(c + 1) * hw];
         let s_ch = &source[c * hw..(c + 1) * hw];
         let r_low = low_pass_channel(r_ch, h, w);
         let s_low = low_pass_channel(s_ch, h, w);
-        let dst = &mut out[c * hw..(c + 1) * hw];
         for i in 0..hw {
             dst[i] = (r_ch[i] - r_low[i] + s_low[i]).clamp(-1.0, 1.0);
         }
-    }
+    });
     out
 }
 
@@ -157,12 +156,25 @@ fn lab_f_inv(t: f64) -> f64 {
     }
 }
 
+/// How many pixels one core converts at a time.
+const SHARE: usize = 1 << 14;
+
+/// `convert` of each pixel, given its number, into three planes.
+fn each_pixel(planes: [&mut [f32]; 3], convert: impl Fn(usize) -> [f32; 3] + Sync) {
+    let [p0, p1, p2] = planes.map(|plane| plane.par_chunks_mut(SHARE));
+    (p0, p1, p2).into_par_iter().enumerate().for_each(|(share, (p0, p1, p2))| {
+        for k in 0..p0.len() {
+            [p0[k], p1[k], p2[k]] = convert(share * SHARE + k);
+        }
+    });
+}
+
 fn to_lab(rgb: &[f32], hw: usize) -> [Vec<f32>; 3] {
     let mut l_ch = vec![0.0_f32; hw];
     let mut a_ch = vec![0.0_f32; hw];
     let mut b_ch = vec![0.0_f32; hw];
     let (r_in, g_in, b_in) = (&rgb[..hw], &rgb[hw..2 * hw], &rgb[2 * hw..3 * hw]);
-    for i in 0..hw {
+    each_pixel([&mut l_ch, &mut a_ch, &mut b_ch], |i| {
         let r = srgb_to_linear(((f64::from(r_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
         let g = srgb_to_linear(((f64::from(g_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
         let b = srgb_to_linear(((f64::from(b_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
@@ -172,10 +184,12 @@ fn to_lab(rgb: &[f32], hw: usize) -> [Vec<f32>; 3] {
             lab_f((RGB_TO_XYZ[1][0] * r + RGB_TO_XYZ[1][1] * g + RGB_TO_XYZ[1][2] * b) / D65[1]);
         let fz =
             lab_f((RGB_TO_XYZ[2][0] * r + RGB_TO_XYZ[2][1] * g + RGB_TO_XYZ[2][2] * b) / D65[2]);
-        l_ch[i] = (116.0 * fy - 16.0) as f32;
-        a_ch[i] = (500.0 * (fx - fy)) as f32;
-        b_ch[i] = (200.0 * (fy - fz)) as f32;
-    }
+        [
+            (116.0 * fy - 16.0) as f32,
+            (500.0 * (fx - fy)) as f32,
+            (200.0 * (fy - fz)) as f32,
+        ]
+    });
     [l_ch, a_ch, b_ch]
 }
 
@@ -183,7 +197,7 @@ fn from_lab(lab: &[Vec<f32>; 3], hw: usize) -> Vec<f32> {
     let mut out = vec![0.0_f32; 3 * hw];
     let (r_out, rest) = out.split_at_mut(hw);
     let (g_out, b_out) = rest.split_at_mut(hw);
-    for i in 0..hw {
+    each_pixel([r_out, g_out, b_out], |i| {
         let fy = (f64::from(lab[0][i]) + 16.0) / 116.0;
         let fx = fy + f64::from(lab[1][i]) / 500.0;
         let fz = fy - f64::from(lab[2][i]) / 200.0;
@@ -196,10 +210,8 @@ fn from_lab(lab: &[Vec<f32>; 3], hw: usize) -> Vec<f32> {
             linear_to_srgb(XYZ_TO_RGB[1][0] * x + XYZ_TO_RGB[1][1] * y + XYZ_TO_RGB[1][2] * z);
         let b =
             linear_to_srgb(XYZ_TO_RGB[2][0] * x + XYZ_TO_RGB[2][1] * y + XYZ_TO_RGB[2][2] * z);
-        r_out[i] = (r.clamp(0.0, 1.0) * 2.0 - 1.0) as f32;
-        g_out[i] = (g.clamp(0.0, 1.0) * 2.0 - 1.0) as f32;
-        b_out[i] = (b.clamp(0.0, 1.0) * 2.0 - 1.0) as f32;
-    }
+        [r, g, b].map(|v| (v.clamp(0.0, 1.0) * 2.0 - 1.0) as f32)
+    });
     out
 }
 
@@ -207,13 +219,13 @@ fn from_lab(lab: &[Vec<f32>; 3], hw: usize) -> Vec<f32> {
 fn quantile_match(values: &[f32], reference: &[f32]) -> Vec<f32> {
     let n = values.len();
     debug_assert_eq!(n, reference.len());
-    let mut order: Vec<usize> = (0..n).collect();
-    order.par_sort_unstable_by(|&i, &j| values[i].total_cmp(&values[j]));
+    let mut order: Vec<(f32, u32)> = values.iter().copied().zip(0..).collect();
+    order.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut ref_sorted = reference.to_vec();
     ref_sorted.par_sort_unstable_by(f32::total_cmp);
     let mut matched = vec![0.0_f32; n];
-    for (rank, &idx) in order.iter().enumerate() {
-        matched[idx] = ref_sorted[rank];
+    for (&(_, idx), value) in order.iter().zip(ref_sorted) {
+        matched[idx as usize] = value;
     }
     matched
 }
@@ -240,9 +252,10 @@ fn lab_frame(restored: &[f32], source: &[f32], h: usize, w: usize) -> Vec<f32> {
     let wav = wavelet_frame(restored, source, h, w);
     let [mut l_c, a_c, b_c] = to_lab(&wav, hw);
     let [l_s, a_s, b_s] = to_lab(source, hw);
-    let a_m = quantile_match(&a_c, &a_s);
-    let b_m = quantile_match(&b_c, &b_s);
-    let l_m = quantile_match(&l_c, &l_s);
+    let (l_m, (a_m, b_m)) = rayon::join(
+        || quantile_match(&l_c, &l_s),
+        || rayon::join(|| quantile_match(&a_c, &a_s), || quantile_match(&b_c, &b_s)),
+    );
     for i in 0..hw {
         l_c[i] = 0.8 * l_c[i] + 0.2 * l_m[i];
     }
@@ -482,6 +495,22 @@ mod tests {
                 "{m:?} must be bit-exact repeatable"
             );
             assert!(a.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        }
+    }
+
+    #[test]
+    fn a_pixel_converts_the_same_whoever_shares_the_frame() {
+        let hw = 2 * SHARE + 7;
+        let rgb: Vec<f32> = (0..3 * hw).map(|i| (i * 7919 % 2003) as f32 / 1001.0 - 1.0).collect();
+        let lab = to_lab(&rgb, hw);
+        let back = from_lab(&lab, hw);
+        for i in 0..hw {
+            let alone = to_lab(&[rgb[i], rgb[hw + i], rgb[2 * hw + i]], 1);
+            let alone_back = from_lab(&alone, 1);
+            for c in 0..3 {
+                assert_eq!(lab[c][i].to_bits(), alone[c][0].to_bits(), "pixel {i} channel {c}");
+                assert_eq!(back[c * hw + i].to_bits(), alone_back[c].to_bits(), "pixel {i} channel {c}");
+            }
         }
     }
 }

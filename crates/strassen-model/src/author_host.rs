@@ -1890,6 +1890,7 @@ impl HostAuthorSession {
             sess_guard.clear_peak_plan_vram_bytes();
             sess_guard.clear_executed_kernels();
             sess_guard.set_request_spec(spec);
+            let signs = sess_guard.backend().engine().signs();
 
             let (text_encoder, sink) = env.text_encoder_and_sink_mut();
             let wants_previews = sink.wants_previews();
@@ -2053,8 +2054,15 @@ impl HostAuthorSession {
                 host = host.with_wait_permit(permit);
             }
 
-            let out = strassen::exec::with_request_cancellation(cancel_flag, || {
-                with_request(&mut host, |req| block_on(f(req, arg)))
+            let goes_on = || {
+                if let Ok(mut guard) = sink_ref.lock() {
+                    guard.0.on_sign();
+                }
+            };
+            let out = signs.with(goes_on, || {
+                strassen::exec::with_request_cancellation(cancel_flag, || {
+                    with_request(&mut host, |req| block_on(f(req, arg)))
+                })
             });
             vram_monitor.sample_now();
             let collected = RequestCollectedMeta {

@@ -4461,6 +4461,9 @@ impl Failure {
             message: message.into(),
         }
     }
+    pub(crate) fn folder_gone() -> Self {
+        Self::machine("project_folder_gone", "This run's project folder couldn't be reached, so the run didn't finish. Check the drive it's on, then run it again.")
+    }
     pub(crate) fn abandoned(why: &str) -> Self {
         Self {
             status: 5,
@@ -4481,8 +4484,7 @@ impl Failure {
     }
     /// As a run's record keeps it, for a person to read.
     pub(crate) fn encode(&self) -> String {
-        let gone = || Self::machine("project_folder_gone", "This run's project folder couldn't be reached, so the run didn't finish. Check the drive it's on, then run it again.");
-        let gone = self.message.contains(crate::private_io::DENIED).then(gone);
+        let gone = self.message.contains(crate::private_io::DENIED).then(Self::folder_gone);
         serde_json::to_string(gone.as_ref().unwrap_or(self)).expect("failure fields are JSON strings and integers")
     }
     pub(crate) fn decode(text: &str) -> io::Result<Self> {

@@ -101,8 +101,8 @@ pub(crate) struct Machines {
     /// Told when a rental is ordered or a machine is ready on a new boot: a dev home's RC follower fetches the RC's `cozy` for one on its
     /// way and moves one that is idle (cl-1201).
     pub(crate) rc_ready: Notify,
-    /// When the last update by hand of each machine's software was asked, and its key: one asked before it that is ready later isn't done.
-    pub(crate) by_hand: tokio::sync::Mutex<HashMap<String, (std::time::Instant, String)>>,
+    /// For each machine, since one that doesn't answer holds its `turn`.
+    pub(crate) by_hand: Mutex<HashMap<String, Arc<crate::update::ByHand>>>,
     /// What each machine is told to have ready (cl-967).
     pub(crate) lists: crate::prefetch::Lists,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
@@ -116,9 +116,6 @@ pub(crate) struct Machines {
     /// In-flight rental key aliases being minted between `write_key` and `begin_ask`, protecting
     /// them from concurrent orphan key sweeps during `list_hubs()`.
     pub(crate) minting_rental_keys: Mutex<HashSet<String>>,
-    /// Remote worker vault scopes whose lock RPC timed out or failed while a rental was unreachable;
-    /// retried automatically when the machine's status stream reconnects, cleared once confirmed or ended.
-    owed_scope_locks: Mutex<HashMap<String, BTreeSet<String>>>,
 }
 
 /// How long a rental may say nothing after an update restarted it before this computer calls it broken (cl-977). Its own
@@ -296,14 +293,13 @@ impl Machines {
             download_url: config.download_url.as_ref().map(|url| url.as_str().to_owned()),
             rc: crate::rc::Rc::default(),
             rc_ready: Notify::new(),
-            by_hand: tokio::sync::Mutex::default(),
+            by_hand: Mutex::default(),
             lists: crate::prefetch::Lists::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
             securefs: config.machine.securefs.clone(),
             minting_rental_keys: Mutex::default(),
-            owed_scope_locks: Mutex::default(),
             calcifer,
         });
         me.calcifer.serve_with(&me);
@@ -393,6 +389,13 @@ impl Machines {
         let entry = seen.entry(name.to_owned()).or_default();
         entry.frame = Some(frame);
         entry.heard = Some(crate::store::now_ms());
+    }
+
+    /// `record_test_frame` of a machine whose Status stream is open.
+    #[cfg(test)]
+    pub(crate) fn stream_test_frame(&self, name: &str, frame: v1::StatusFrame) {
+        self.record_test_frame(name, frame);
+        lock(&self.seen).get_mut(name).expect("just recorded").streaming = true;
     }
 
     /// The time left of downloads `ids` on `machine`, the longest, as its Status says them (cl-1205): what a run waiting on them waits
@@ -1530,17 +1533,9 @@ impl Machines {
             .collect()
     }
 
-    /// Concurrent fan-out of `POST /v1/vault-scopes/{scope_id_W}/lock` across the given
-    /// `(machine_name, scope_id_W)` targets with a short bounded timeout so remote workers
-    /// immediately flush `journal.czvb1`, drop the project's SQLite connection, and zeroize
-    /// `K_proj_worker_W` from RAM without blocking local locking when a remote machine is offline.
-    /// Any live `Trust::Own` target that fails or times out is recorded in `owed_scope_locks` and
-    /// retried automatically when that machine reconnects.
-    pub(crate) async fn lock_project_scopes(
-        &self,
-        targets: Vec<(String, String)>,
-        timeout: Duration,
-    ) {
+    /// Closes each `(machine, scope)` there at once. A machine locks a project by itself when nobody uses it there any more, so one
+    /// that gives no answer is followed anew: what this computer had open there counts no more as its new Status stream begins.
+    pub(crate) async fn lock_project_scopes(self: &Arc<Self>, targets: Vec<(String, String)>, timeout: Duration) {
         let mut resolved = Vec::new();
         for (name, scope_id) in targets {
             let Ok(Some(row)) = self.store().machine(&name) else {
@@ -1552,74 +1547,38 @@ impl Machines {
             let link = self.calcifer.link(&name).ok().flatten();
             resolved.push((name, link, scope_id));
         }
-        self.lock_scopes(resolved, timeout).await;
-    }
-
-    /// Locks each scope on its machine over the connection given. One that isn't locked, or has no connection, is owed
-    /// (`owed_scope_locks`); answers those machines.
-    async fn lock_scopes(&self, targets: Vec<(String, Option<Link>, String)>, timeout: Duration) -> Vec<String> {
-        let futs = targets.into_iter().map(|(name, link, scope)| async move {
-            let Some(link) = link else { return (name, scope, Err(())) };
-            let outcome = match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
-                Ok(Ok(())) | Ok(Err(LinkError::NotFound)) => Ok(()),
-                Ok(Err(LinkError::Refused { ref code, .. }))
-                    if matches!(
-                        code.as_str(),
-                        "vault_scope_not_found" | "vault_not_sealed" | "route_not_found"
-                    ) =>
-                {
-                    Ok(())
-                }
-                Ok(Err(error)) => {
-                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock owed for retry: {error}");
-                    Err(())
-                }
-                Err(_) => {
-                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock timed out; owed for retry");
-                    Err(())
-                }
-            };
-            (name, scope, outcome)
-        });
-        let results = futures_util::future::join_all(futs).await;
-        let mut unlocked = BTreeSet::new();
-        let mut owed = lock(&self.owed_scope_locks);
-        for (name, scope, outcome) in results {
-            match outcome {
-                Ok(()) => {
-                    if let Some(set) = owed.get_mut(&name) {
-                        set.remove(&scope);
-                        if set.is_empty() {
-                            owed.remove(&name);
-                        }
-                    }
-                }
-                Err(()) => {
-                    unlocked.insert(name.clone());
-                    owed.entry(name).or_default().insert(scope);
-                }
+        for name in self.lock_scopes(resolved, timeout).await {
+            if let Some((_, _, task)) = lock(&self.watching).remove(&name) {
+                task.abort();
+            }
+            if let Ok(Some(row)) = self.store().machine(&name) {
+                self.watch(&row);
             }
         }
-        unlocked.into_iter().collect()
     }
 
-    fn has_owed_scope_locks(&self, name: &str) -> bool {
-        lock(&self.owed_scope_locks)
-            .get(name)
-            .is_some_and(|scopes| !scopes.is_empty())
-    }
-
-    async fn flush_owed_scope_locks(self: Arc<Self>, name: String) {
-        let targets: Vec<(String, String)> = {
-            let owed = lock(&self.owed_scope_locks);
-            let Some(scopes) = owed.get(&name) else {
-                return;
-            };
-            scopes.iter().cloned().map(|scope| (name.clone(), scope)).collect()
-        };
-        if !targets.is_empty() {
-            self.lock_project_scopes(targets, Duration::from_secs(5)).await;
-        }
+    /// Closes each scope on its machine over the connection given; answers the machines that gave no answer to one.
+    async fn lock_scopes(&self, targets: Vec<(String, Option<Link>, String)>, timeout: Duration) -> BTreeSet<String> {
+        let futs = targets.into_iter().map(|(name, link, scope)| async move {
+            let Some(link) = link else { return Some(name) };
+            match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
+                Ok(Ok(()) | Err(LinkError::NotFound)) => None,
+                Ok(Err(LinkError::Refused { ref code, .. }))
+                    if matches!(code.as_str(), "vault_scope_not_found" | "vault_not_sealed" | "route_not_found") =>
+                {
+                    None
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(machine = %name, "it didn't lock a project: {error}");
+                    Some(name)
+                }
+                Err(_) => {
+                    tracing::debug!(machine = %name, "it didn't answer a project's lock in time");
+                    Some(name)
+                }
+            }
+        });
+        futures_util::future::join_all(futs).await.into_iter().flatten().collect()
     }
 
     /// The machine whose kept lines `text` reads: as `named`, or by its name the one ended machine that had it when no live
@@ -2151,6 +2110,7 @@ impl Machines {
         let working = || self.calcifer.project_store(project).and_then(|store| store.working("local")).is_ok_and(|n| n > 0);
         while working() {
             let scoped = (|| {
+                self.calcifer.owner_of(project).filter(|owner| owner.in_place())?;
                 let store = self.calcifer.project_store(project).ok()?;
                 let (id, root) = store.execution_scope();
                 let scope = crate::private_io::scope_for_project(id, root).ok()?;
@@ -2214,10 +2174,7 @@ impl Machines {
             }
         }
         // Read after the cut.
-        let mut open: BTreeSet<(String, String)> = crate::project::vault::remote_scopes(self).into_iter().collect();
-        for (name, scopes) in lock(&self.owed_scope_locks).iter() {
-            open.extend(scopes.iter().map(|scope| (name.clone(), scope.clone())));
-        }
+        let open: BTreeSet<(String, String)> = crate::project::vault::remote_scopes(self).into_iter().collect();
         let targets = open.into_iter().filter_map(|(name, scope)| {
             let link = last.get(name.as_str())?.clone();
             Some((name, link, scope))
@@ -2226,7 +2183,7 @@ impl Machines {
         for row in &rows {
             self.watch(row);
         }
-        unlocked
+        unlocked.into_iter().collect()
     }
 
     /// Records the machine as gone for good: its runs settle as the core rules, and it is no
@@ -2236,7 +2193,6 @@ impl Machines {
             warn!(machine = name, "recording its end: {e}");
         }
         self.cleanup_ended_rental_artifacts(name);
-        lock(&self.owed_scope_locks).remove(name);
         if let Some((_, _, task)) = lock(&self.watching).remove(name) {
             task.abort();
         }
@@ -2326,11 +2282,6 @@ impl Machines {
         let link = (self.calcifer.link(name).map_err(LinkError::Unreachable)?)
             .ok_or_else(|| LinkError::Unreachable("it has no address yet".into()))?;
         let mut frames = link.watch().await?;
-        if self.has_owed_scope_locks(name) {
-            let me = self.clone();
-            let machine_name = name.to_owned();
-            self.spawn(async move { me.flush_owed_scope_locks(machine_name).await });
-        }
         let mut busy = false;
         loop {
             let next = tokio::select! {
@@ -3741,6 +3692,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             .collect(),
         others: vec![],
         kept_alive_ms: (frame.kept_alive_unix_ms > 0).then_some(frame.kept_alive_unix_ms),
+        locked_projects: frame.vault_scopes.iter().filter(|scope| scope.locked && scope.scope.starts_with("project:")).count() as u32,
     }
 }
 
