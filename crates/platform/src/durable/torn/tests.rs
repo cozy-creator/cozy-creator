@@ -10,6 +10,7 @@ use std::{
     fs::{self, File},
     io,
     mem::zeroed,
+    ops::Range,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
     ptr,
@@ -180,6 +181,15 @@ fn create(database: &Path) -> Connection {
     open
 }
 
+/// One whose saves end twice, each in a block that the next doesn't begin in (`sealed::flushed_by`), or as `create` has it.
+fn create_as(database: &Path, twice: bool) -> Connection {
+    let open = create(database);
+    if twice {
+        sealed::flushed_by(&open, &Durable::for_path(database.to_owned(), true)).unwrap();
+    }
+    open
+}
+
 fn save(database: &Connection, n: i64) {
     let what = format!("{n:04}{}", "x".repeat(n as usize * 397 % 9000));
     database
@@ -274,9 +284,12 @@ impl Was {
 fn a_torn_block_costs_the_last_save_at_most() {
     let _one = encrypted();
     let dir = tempfile::tempdir().unwrap();
-    for copied in [0, 12, 20] {
-        let from = dir.path().join(format!("{copied}.db"));
-        let writer = create(&from);
+    for (twice, copied) in [false, true]
+        .into_iter()
+        .flat_map(|twice| [0, 12, 20].map(|copied| (twice, copied)))
+    {
+        let from = dir.path().join(format!("{copied}-{twice}.db"));
+        let writer = create_as(&from, twice);
         let mut ends = vec![end(&writer)];
         // Its read keeps the log from beginning anew once all of it is copied.
         let reader = Connection::open(&from).unwrap();
@@ -309,7 +322,8 @@ fn a_torn_block_costs_the_last_save_at_most() {
             }
             was.put(&to);
             tear(&to, block);
-            let later = length == BLOCK && last - PAGE >= end;
+            // The last save's end is behind the block, which its copy says nothing of.
+            let later = length == BLOCK && last - PAGE * (1 + u64::from(twice)) >= end;
             // Only the last save is torn, and each of its pages says whether the save ends with it.
             let own = ends[19] <= begin
                 && !(ends[19]..last)
@@ -352,14 +366,126 @@ fn a_save_shares_no_block_with_the_next() {
     let _one = encrypted();
     let dir = tempfile::tempdir().unwrap();
     let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
-    let writer = create(&from);
-    sealed::flushed_by(&writer, &Durable::for_path(from.clone(), true)).unwrap();
+    let writer = create_as(&from, true);
     for n in 1..=40 {
         save(&writer, n);
         Was::of(&from).put(&to);
         tear(&to, end(&writer) / BLOCK);
         assert_eq!(count(&to), n);
     }
+}
+
+/// Only the flush that ends a save is left to `flushed_by`. Without the one before a checkpoint, a power loss could leave a part of a save
+/// in the database whose log never reached the disk.
+#[test]
+fn only_the_flush_of_a_save_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = create_as(&dir.path().join("a.db"), true);
+    let flushes = |what: &dyn Fn()| {
+        sealed::FLUSHES.take();
+        what();
+        sealed::FLUSHES.take()
+    };
+    assert_eq!(flushes(&|| save(&writer, 1)), [0, 1]);
+    let copies = || copy_all(&writer, "PASSIVE").unwrap();
+    assert_eq!(flushes(&copies), [1, 0]);
+    // The log begins anew, and its header is on the disk before a page is.
+    assert_eq!(flushes(&|| save(&writer, 2)), [1, 1]);
+}
+
+/// Whichever blocks of a save reached the disk as the power went, and whichever of them are torn: no save before it is lost, and the
+/// project opens if it did with the log of an earlier build in the same state.
+#[test]
+fn a_save_that_ends_twice_keeps_no_project_shut() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("to.db");
+    let mut shut = vec![];
+    for (before, pages) in [(0, 1), (0, 2), (2, 1), (2, 2), (2, 3)] {
+        // The log without the save, with it, and the blocks that it wrote.
+        let [once, twice] = [false, true].map(|twice| {
+            let from = dir.path().join(format!("{before}-{pages}-{twice}.db"));
+            let writer = create_as(&from, twice);
+            for table in 0..pages {
+                let new = format!("CREATE TABLE t{table}(n INTEGER PRIMARY KEY)");
+                writer.execute_batch(&new).unwrap();
+            }
+            copy_all(&writer, "TRUNCATE").unwrap();
+            let save = |n: i64| {
+                let add = |table| format!("INSERT INTO t{table} VALUES ({n});");
+                let all: String = (0..pages).map(add).collect();
+                writer
+                    .execute_batch(&format!("BEGIN; {all} COMMIT"))
+                    .unwrap();
+            };
+            (1..=before).for_each(save);
+            let (was, begin) = (Was::of(&from).log, end(&writer));
+            save(before + 1);
+            let blocks = begin / BLOCK..(end(&writer) - 1) / BLOCK + 1;
+            (was, Was::of(&from), blocks)
+        });
+        let written = (once.2.end - once.2.start) as u32;
+        assert_eq!(twice.2.end - twice.2.start, u64::from(written) + 1);
+        // Of each block, whether it is whole, torn or still as it was. How many saves are there then, and how many it says are missing.
+        let opens = |(was, now, blocks): &(Vec<u8>, Was, Range<u64>), state: u32| {
+            let is = |block: u64| state / 3_u32.pow((block - blocks.start) as u32) % 3;
+            let mut left = Was {
+                database: now.database.clone(),
+                log: now.log.clone(),
+            };
+            for at in (blocks.start * BLOCK) as usize..left.log.len() {
+                if is(at as u64 / BLOCK) == 2 {
+                    left.log[at] = was.get(at).copied().unwrap_or(0);
+                }
+            }
+            left.put(&to);
+            let torn = blocks.clone().filter(|block| is(*block) == 1);
+            tear(&to, torn.clone().next().ok_or("nothing is torn")?);
+            for (_, all) in TORN.lock().unwrap().values_mut() {
+                all.extend(torn.clone().map(|block| (block, ALWAYS)));
+            }
+            let database = try_open(&to).map_err(|why| why.to_string())?;
+            assert_eq!(found(&database).unwrap(), 0);
+            let there = (0..pages).map(|table| {
+                let ask = format!("SELECT COUNT(*) FROM t{table}");
+                let there = database.query_row(&ask, [], |row| row.get::<_, i64>(0));
+                there.unwrap()
+            });
+            let there: Vec<_> = there.collect();
+            assert!(there.iter().all(|other| *other == there[0]), "{there:?}");
+            let said = kept(&to).first().map_or(0, |kept| kept.saves.unwrap());
+            Ok::<_, String>((there[0], said))
+        };
+        let mut opened = 0;
+        for state in 0..3_u32.pow(written) {
+            let Ok((there, said)) = opens(&once, state) else {
+                continue;
+            };
+            // With no save before it the log doesn't show whether saves end twice, so it now opens in some states in which it didn't.
+            if before == 0 && said > 1 {
+                continue;
+            }
+            opened += 1;
+            for more in 0..3 {
+                let now = opens(&twice, state + more * 3_u32.pow(written));
+                let what = format!("{pages} pages after {before} saves, {state} and {more}");
+                let (now, says) = match now {
+                    Ok(now) => now,
+                    Err(why) => {
+                        shut.push(format!("{what}: {why}"));
+                        continue;
+                    }
+                };
+                assert!(now >= there.max(before), "{what}: {now} saves, not {there}");
+                let all = (0..written).all(|block| state / 3_u32.pow(block) % 3 < 2) && more < 2;
+                let missing = (before + 1 - now) as u32;
+                let right = !all || before == 0 || (missing..=2).contains(&says);
+                assert!(right, "{what}: {says}");
+            }
+        }
+        assert!(opened > 0);
+    }
+    assert!(shut.is_empty(), "{shut:#?}");
 }
 
 /// Most saves leave the end of the page they come to last as it was: then the last one isn't lost either, wherever that page's older
@@ -506,8 +632,9 @@ fn it_opens_only_as_a_save_left_it() {
         random ^= random << 17;
         random % most
     };
-    let (mut opened, mut refused) = (0, 0);
-    for story in 0..150 {
+    let (mut opened, mut refused) = ([0; 2], [0; 2]);
+    for story in 0..300 {
+        let twice = story >= 150;
         let from = dir.path().join(format!("{story}.db"));
         let writer = create(&from);
         for table in 0..5 {
@@ -515,7 +642,10 @@ fn it_opens_only_as_a_save_left_it() {
             writer.execute_batch(&new).unwrap();
         }
         copy_all(&writer, "TRUNCATE").unwrap();
-        writer.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        match twice {
+            true => sealed::flushed_by(&writer, &Durable::for_path(from.clone(), true)).unwrap(),
+            false => writer.execute_batch("PRAGMA synchronous=OFF").unwrap(),
+        }
         // Mostly the whole log is in the database.
         let copied = 20 - below(3) * below(4);
         let mut states = vec![state(&writer)];
@@ -538,16 +668,17 @@ fn it_opens_only_as_a_save_left_it() {
         let Ok(database) = try_open(&to) else {
             was.is(&to);
             assert!(kept(&to).is_empty());
-            refused += 1;
+            refused[usize::from(twice)] += 1;
             continue;
         };
-        opened += 1;
+        opened[usize::from(twice)] += 1;
         let now = state(&database);
         let there = states.iter().rposition(|state| *state == now);
         let there = there.unwrap_or_else(|| panic!("{many} blocks: no save left it so"));
         assert!(20 - there <= kept(&to)[0].saves.unwrap() as usize);
     }
-    assert!(opened > 0 && refused > 0, "{opened}, {refused}");
+    let all = opened.iter().chain(&refused).all(|many| *many > 0);
+    assert!(all, "{opened:?}, {refused:?}");
 }
 
 /// A read that fails for a moment, or for as long as the disk doesn't answer, costs nothing: only a block that the disk has, and the

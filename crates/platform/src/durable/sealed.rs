@@ -207,8 +207,9 @@ unsafe extern "C" fn open_file(
                 }
                 methods.xFileControl = Some(control);
                 methods.xWrite = Some(copy);
-                // A write cut short breaks its whole block, not only the bytes that it writes. Told so, SQLite ends a flushed commit
-                // where a block does, by writing its last page once more, and the next commit begins behind that.
+                // A write cut short breaks its whole block, not only the bytes that it writes. Told so, SQLite writes the last page of
+                // a flushed commit once more if it ends within a block. The next commit begins in the block that this copy ends in,
+                // which holds nothing that is only there.
                 let mut only_those = 0;
                 let (what, with) = (ffi::SQLITE_FCNTL_POWERSAFE_OVERWRITE, &raw mut only_those);
                 (*own).xFileControl.expect("a file answers")(file, what, with.cast());
@@ -286,12 +287,19 @@ unsafe extern "C" fn lock(
 unsafe extern "C" fn flush(file: *mut ffi::sqlite3_file, how: c_int) -> c_int {
     // SAFETY: SQLite's own call, on its own method, and on the database that the log is of.
     unsafe {
-        if (*ours((*ours(file)).database)).flushed && how & 0x0f == ffi::SQLITE_SYNC_NORMAL {
-            return ffi::SQLITE_OK;
+        let left = (*ours((*ours(file)).database)).flushed && how & 0x0f == ffi::SQLITE_SYNC_NORMAL;
+        #[cfg(all(test, unix))]
+        FLUSHES.with(|all| all.borrow_mut()[usize::from(left)] += 1);
+        match left {
+            true => ffi::SQLITE_OK,
+            false => (*(*ours(file)).own).xSync.expect("a file is flushed")(file, how),
         }
-        (*(*ours(file)).own).xSync.expect("a file is flushed")(file, how)
     }
 }
+
+// How many flushes of a log this thread made, and how many it left out.
+#[cfg(all(test, unix))]
+thread_local!(pub(super) static FLUSHES: std::cell::RefCell<[u32; 2]> = const { std::cell::RefCell::new([0; 2]) });
 
 /// From now on `durable` flushes the commits of `database`, many at once, or none does if none need be flushed. SQLite only gives a
 /// commit a block of its own to end in if it is to flush it (`synchronous=FULL`), so it's told to, and that flush is left out.
