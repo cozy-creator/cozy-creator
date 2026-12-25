@@ -471,6 +471,10 @@ impl Service {
         crate::reclaim::wake_all();
         Ok(true)
     }
+    #[cfg(test)]
+    pub(crate) fn job(&self, run: &RunKey) -> Option<crate::scheduler::JobId> {
+        self.submitted_gpu_jobs.lock().unwrap().get(run).map(|sent| sent.job)
+    }
     /// Stops the dispatch loop and executor pool unconditionally (used during in-process
     /// host shutdown). Always wakes waiters and joins `machine-dispatch` even if `pool.stop()`
     /// returns an error, so no thread touches the journal or store after locks are dropped.

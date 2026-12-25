@@ -64,7 +64,6 @@ pub async fn get_pinned(url: &str, from: u64, sink: &mut (dyn FnMut(u64, &[u8]) 
 /// byte, whose answer states the whole (`Content-Range`, or a server that sends all of it: `Content-Length`). `roots`:
 /// PEM roots beyond the public ones.
 pub async fn length_pinned(url: &str, roots: Option<&[u8]>) -> Result<u64> {
-    let display_url = net::shown(url);
     let policy = SourcePolicy { any_host: true, max_redirects: 5, ..Default::default() };
     let client = match roots {
         Some(pem) => Client::with_roots(policy, pem)?,
@@ -72,19 +71,9 @@ pub async fn length_pinned(url: &str, roots: Option<&[u8]>) -> Result<u64> {
     };
     let mut backoff = Backoff::transfer();
     loop {
-        let (why, wait) = match client.get_authorized(url, &[("range".into(), "bytes=0-0".into())], None).await {
-            Ok(answer) if !ask::weather(answer.status()) => {
-                let length = match answer.status() {
-                    206 => answer.content_range().and_then(|(_, total)| total),
-                    200 => answer.header("content-length").and_then(|length| length.parse().ok()),
-                    status @ (404 | 410) => return refuse(Code::REF_NOT_FOUND, format!("{display_url}: HTTP {status}")),
-                    _ => None,
-                };
-                return length.ok_or_else(|| Refusal { code: Code::ORIGIN_REFUSED, detail: format!("{display_url}: HTTP {} with no length", answer.status()) });
-            }
-            Ok(answer) => (format!("{display_url}: HTTP {}", answer.status()), answer.stated_wait()),
-            Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => (refusal.detail, None),
-            Err(error) => return Err(error.refusal()),
+        let (why, wait) = match length_asked(&client, url).await {
+            Ok(length) => return length,
+            Err(weather) => weather,
         };
         match backoff.again(&why, false, wait) {
             Some((pause, line)) => {
@@ -93,6 +82,31 @@ pub async fn length_pinned(url: &str, roots: Option<&[u8]>) -> Result<u64> {
             }
             None => return Err(Refusal { code: Code::HUB_UNREACHABLE, detail: backoff.spent(&why) }),
         }
+    }
+}
+
+/// [`length_pinned`] asked once, for a caller that goes on without the file: with no network it says so at once.
+pub async fn length_pinned_now(url: &str) -> Result<u64> {
+    let policy = SourcePolicy { any_host: true, max_redirects: 5, ..Default::default() };
+    length_asked(&Client::new(policy), url).await.unwrap_or_else(|(why, _)| Err(Refusal { code: Code::HUB_UNREACHABLE, detail: why }))
+}
+
+/// One ask for the length; or why it may answer later, and the wait it states.
+async fn length_asked(client: &Client, url: &str) -> std::result::Result<Result<u64>, (String, Option<std::time::Duration>)> {
+    let display_url = net::shown(url);
+    match client.get_authorized(url, &[("range".into(), "bytes=0-0".into())], None).await {
+        Ok(answer) if !ask::weather(answer.status()) => {
+            let length = match answer.status() {
+                206 => answer.content_range().and_then(|(_, total)| total),
+                200 => answer.header("content-length").and_then(|length| length.parse().ok()),
+                status @ (404 | 410) => return Ok(refuse(Code::REF_NOT_FOUND, format!("{display_url}: HTTP {status}"))),
+                _ => None,
+            };
+            Ok(length.ok_or_else(|| Refusal { code: Code::ORIGIN_REFUSED, detail: format!("{display_url}: HTTP {} with no length", answer.status()) }))
+        }
+        Ok(answer) => Err((format!("{display_url}: HTTP {}", answer.status()), answer.stated_wait())),
+        Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => Err((refusal.detail, None)),
+        Err(error) => Ok(Err(error.refusal())),
     }
 }
 

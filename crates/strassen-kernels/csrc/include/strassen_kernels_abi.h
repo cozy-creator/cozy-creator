@@ -489,7 +489,7 @@ typedef struct StrassenQsaSparseAttnDesc {
 } StrassenQsaSparseAttnDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (250 slots)
+ * C-ABI kernel prototypes (252 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -741,9 +741,6 @@ STRASSEN_EXPORT int64_t cudnn_sdpa_workspace_bytes(int batch, int heads, int seq
 
 STRASSEN_KERNEL(fn_type = "FnStrassenCudnnSetCacheDir", unit = "shims/cudnn_fe.cpp", group = "cudnn", precision = "cudnn", sm = "all", os = "all")
 STRASSEN_EXPORT CuResult cudnn_set_cache_dir(const uint8_t* path_utf8, size_t path_len);
-
-STRASSEN_KERNEL(fn_type = "FnStrassenAimGateFuseF32", unit = "custom/dat2.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f32")
-STRASSEN_EXPORT CuResult dat2_aim_gate_f32(const void* attened_blc, const void* conv_nchw, const void* c_map, const void* s_map, void* out_blc, int batch, int channels, int64_t hw, int swapped, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenDeformIm2Col", unit = "custom/conv2d.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult deformable_im2col_bf16(const void* input, const void* offset, const void* mask, void* col, int batch, int c_in, int h_in, int w_in, int k_h, int k_w, int pad_h, int pad_w, int stride_h, int stride_w, int dil_h, int dil_w, int offset_groups, int h_out, int w_out, int h_out_start, int strip_h, cudaStream_t stream);
@@ -1171,6 +1168,12 @@ STRASSEN_EXPORT CuResult strassen_ggml_ssm_conv(const StrassenGgmlSsmConvDesc* d
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlSsmConvState", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_ssm_conv_state(const StrassenGgmlSsmConvStateDesc* desc, cudaStream_t stream);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenGgmlMulMatVecF", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,f16,bf16", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_ggml_mul_mat_vec_f(const void* weight, int32_t weight_type, const void* x, int32_t x_type, float* out, int32_t cols, int32_t rows, int32_t batch, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenGgmlRmsNorm", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,bf16", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_ggml_rms_norm(const void* x, int32_t x_type, const float* weight_opt, int32_t weight_rows, void* out, int32_t cols, int32_t rows, int32_t batch, float eps, cudaStream_t stream);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlTopKF32", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,i32", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_top_k_f32(const float* x, int32_t* ids, int32_t ncols, int32_t nrows, int32_t k, void* scratch, size_t scratch_bytes, cudaStream_t stream);
 
@@ -1246,6 +1249,15 @@ STRASSEN_EXPORT CuResult window_reverse_bf16(const void* src, void* dst, int bat
 STRASSEN_KERNEL(fn_type = "FnStrassenWindowPartitionShift", unit = "custom/window_attention.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f32")
 STRASSEN_EXPORT CuResult window_reverse_f32(const void* src, void* dst, int batch, int h, int w, int hp, int wp, int c, int h_sp, int w_sp, int shift_h, int shift_w, cudaStream_t stream);
 
+/* What stands last on the stream the calling thread is about to launch on (`csrc/include/launch.cuh`). */
+#define STRASSEN_TAIL_UNKNOWN 0  /* outside a launch that was announced: nothing may start early */
+#define STRASSEN_TAIL_OTHER 1    /* a copy, an event, a library call, or nothing */
+#define STRASSEN_TAIL_KERNEL 2   /* a kernel of this library */
+
+/* Sets it and returns the value before. A launch in between leaves STRASSEN_TAIL_KERNEL behind. */
+STRASSEN_KERNEL(fn_type = "FnStrassenStreamTail", unit = "custom/elementwise.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all")
+STRASSEN_EXPORT int strassen_stream_tail(int tail);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
@@ -1303,7 +1315,6 @@ STRASSEN_BUNDLE_FIELD(mul_bf16, mul_bf16, false)
 STRASSEN_BUNDLE_FIELD(mul_f32, mul_f32, false)
 STRASSEN_BUNDLE_FIELD(l2_normalize_rows_f32, l2_normalize_f32, false)
 STRASSEN_BUNDLE_FIELD(scale_softmax_rows_f32, scaled_softmax_f32, false)
-STRASSEN_BUNDLE_FIELD(aim_gate_fuse_f32, dat2_aim_gate_f32, false)
 STRASSEN_BUNDLE_FIELD(group_norm_f16, group_norm_f16, false)
 STRASSEN_BUNDLE_FIELD(im2col_nchw_strip_f16, im2col_f16, false)
 STRASSEN_BUNDLE_FIELD(bias_nhwc_to_nchw_strip_f16, nhwc_to_nchw_add_bias_f16, false)
@@ -1325,6 +1336,7 @@ STRASSEN_BUNDLE_FIELD(mul_f16, mul_f16, false)
 STRASSEN_BUNDLE_END()
 
 STRASSEN_BUNDLE(name = "StrassenElementwiseBundle", all_optional = false)
+STRASSEN_BUNDLE_FIELD(stream_tail, strassen_stream_tail, true)
 STRASSEN_BUNDLE_FIELD(rms_norm_bf16, rms_norm_bf16, true)
 STRASSEN_BUNDLE_FIELD(qk_rms_norm_bf16, qk_rms_norm_bf16, true)
 STRASSEN_BUNDLE_FIELD(silu_bf16, silu_bf16, true)
@@ -1518,11 +1530,13 @@ STRASSEN_BUNDLE_FIELD(mmid_plan, strassen_ggml_mmid_plan, true)
 STRASSEN_BUNDLE_FIELD(mmq, strassen_ggml_mmq, true)
 STRASSEN_BUNDLE_FIELD(mmq_workspace_bytes, strassen_ggml_mmq_workspace_bytes, true)
 STRASSEN_BUNDLE_FIELD(mmvq, strassen_ggml_mmvq, true)
+STRASSEN_BUNDLE_FIELD(mul_mat_vec_f, strassen_ggml_mul_mat_vec_f, true)
 STRASSEN_BUNDLE_FIELD(qsa_pack_topk_blocks, strassen_ggml_qsa_pack_topk_blocks, true)
 STRASSEN_BUNDLE_FIELD(qsa_scatter_and_pool_norm, strassen_ggml_qsa_scatter_and_pool_norm, true)
 STRASSEN_BUNDLE_FIELD(qsa_scatter_pooled, strassen_ggml_qsa_scatter_pooled, true)
 STRASSEN_BUNDLE_FIELD(quantize_mmq_q8_1, strassen_ggml_quantize_mmq_q8_1, true)
 STRASSEN_BUNDLE_FIELD(quantize_q8_1, strassen_ggml_quantize_q8_1, true)
+STRASSEN_BUNDLE_FIELD(rms_norm, strassen_ggml_rms_norm, true)
 STRASSEN_BUNDLE_FIELD(rms_norm_q8_1, strassen_ggml_rms_norm_q8_1, true)
 STRASSEN_BUNDLE_FIELD(rope, strassen_ggml_rope, true)
 STRASSEN_BUNDLE_FIELD(set_kv_max, strassen_ggml_set_kv_max, true)

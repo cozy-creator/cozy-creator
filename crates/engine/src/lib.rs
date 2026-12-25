@@ -40,6 +40,7 @@ mod memory;
 mod native_executor;
 pub use native_executor::enable_multi_call_runtime;
 mod objects;
+mod one_per;
 mod origin;
 mod others;
 mod output_capacity;

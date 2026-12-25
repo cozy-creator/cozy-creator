@@ -335,6 +335,13 @@ enum ggml_unary_op ggml_get_unary_op(const struct ggml_tensor * tensor) {
     return static_cast<enum ggml_unary_op>(ggml_get_op_params_i32(tensor, 0));
 }
 
+enum ggml_prec ggml_prec_get_acc(const struct ggml_tensor * a) {
+    if (!a || (a->op != GGML_OP_MUL_MAT && a->op != GGML_OP_MUL_MAT_ID)) {
+        return GGML_PREC_UNDEFINED;
+    }
+    return static_cast<enum ggml_prec>(ggml_get_op_params_i32(a, 0));
+}
+
 void ggml_rope_yarn_corr_dims(
         int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, bool truncate, float dims[2]) {
     float start = yarn_corr_dim(n_dims, n_ctx_orig, beta_fast, freq_base);

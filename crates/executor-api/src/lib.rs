@@ -301,7 +301,7 @@ impl Command {
     /// default; the error names a needed member's path (`spool`, `bits`) or an unknown `cmd`.
     pub fn decode(data: &[u8]) -> Result<Command, String> {
         fn one<T: serde::de::DeserializeOwned>(fields: Value) -> Result<T, String> {
-            serde_path_to_error::deserialize(fields).map_err(|e| e.to_string())
+            serde_path_to_error::deserialize(fields).map_err(|e| misread_at(&e))
         }
         let fields: Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
         let cmd = fields.get("cmd").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -1586,7 +1586,7 @@ impl Request {
     /// the error names a needed member's path or an unknown `kind`.
     pub fn decode(fields: Value) -> Result<Request, String> {
         fn one<T: serde::de::DeserializeOwned>(fields: Value) -> Result<T, String> {
-            serde_path_to_error::deserialize(fields).map_err(|e| e.to_string())
+            serde_path_to_error::deserialize(fields).map_err(|e| misread_at(&e))
         }
         let kind = fields.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned();
         Ok(match kind.as_str() {
@@ -1790,6 +1790,36 @@ impl std::fmt::Debug for TensorFSOptions {
     }
 }
 
+/// `bytes` as a `T`, or the member that doesn't fit and what was expected there, without its value.
+pub fn read_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let read = serde_path_to_error::deserialize(&mut json).map_err(|e| misread_at(&e))?;
+    json.end().map_err(|e| misread(&e))?;
+    Ok(read)
+}
+
+/// Why a JSON document couldn't be read, for a log, a kept record or an answer: what was expected and where, without the value.
+pub fn misread(error: &serde_json::Error) -> String {
+    let said = error.to_string();
+    if !error.is_data() || said.starts_with("missing field `") {
+        return said;
+    }
+    let quotes = ["invalid type: ", "invalid value: ", "invalid length ", "unknown variant `", "unknown field `"];
+    match said.rsplit_once(", expected ").filter(|_| quotes.iter().any(|quote| said.starts_with(quote))) {
+        Some((_, expected)) => format!("a value doesn't fit: expected {expected}"),
+        None if error.line() > 0 => format!("a value doesn't fit, at line {} column {}", error.line(), error.column()),
+        None => "a value doesn't fit".into(),
+    }
+}
+
+/// [`misread`], after the path of the member it is about.
+pub fn misread_at(error: &serde_path_to_error::Error<serde_json::Error>) -> String {
+    match error.path().iter().next() {
+        Some(_) => format!("{}: {}", error.path(), misread(error.inner())),
+        None => misread(error.inner()),
+    }
+}
+
 /// Bytes as base64 text.
 pub mod base64_bytes {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1811,6 +1841,36 @@ pub mod base64_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document whose value doesn't fit is told where and what was expected, in every way serde words it: never the value.
+    #[test]
+    fn an_unread_document_is_told_without_its_values() {
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Shot {
+            #[allow(dead_code)]
+            seconds: u8,
+            #[serde(default)]
+            #[allow(dead_code)]
+            look: Option<Look>,
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Look {
+            Wide,
+        }
+        let told = |text: &str| misread(&serde_json::from_str::<Shot>(text).unwrap_err());
+        assert_eq!(told(r#"{"seconds":"a secret, expected or not"}"#), "a value doesn't fit: expected u8 at line 1 column 38");
+        assert_eq!(told(r#"{"look":"wide"}"#), "missing field `seconds` at line 1 column 15");
+        assert_eq!(told(r#"{"seconds":1"#), "EOF while parsing an object at line 1 column 12");
+        for text in [r#"{"seconds":31337}"#, r#"{"seconds":1,"look":"secret"}"#, r#"{"seconds":1,"secret":2}"#, r#"["secret"]"#, r#""secret""#] {
+            let told = told(text);
+            assert!(told.starts_with("a value doesn't fit") && !told.contains("secret") && !told.contains("31337"), "{told}");
+        }
+        let call = serde_json::json!({"cmd": "invoke", "request_id": ["secret"]});
+        let told = Command::decode(&serde_json::to_vec(&call).unwrap()).unwrap_err();
+        assert!(told.starts_with("request_id: a value doesn't fit") && !told.contains("secret"), "{told}");
+    }
     use std::io::Cursor;
 
     #[test]

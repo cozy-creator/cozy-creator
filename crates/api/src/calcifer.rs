@@ -65,7 +65,7 @@ pub struct SubmitRun {
     /// The Tensorhub origin the run belongs to.
     pub hub: String,
     pub kind: Kind,
-    /// What it runs, for people (`org/pkg/fn@release`).
+    /// What it runs, for people (`org/pkg/fn@release`); a built-in names the Cozy release its machine runs it on, once it began.
     pub target: String,
     /// The spec as it is sent to the machine, frozen at submit.
     pub spec: crate::machine::RunSpec,

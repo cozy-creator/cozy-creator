@@ -1674,13 +1674,15 @@ impl Engine {
         }
         let record = self.with_journal(|j| j.redeliver(id))?;
         self.notify_activity();
+        self.ended(&record);
         Ok(record.state == State::Starting)
     }
     pub(crate) fn wait_for_vram(&self, id: &str, needs: u64) -> io::Result<()> {
         if let Some(((), waiters)) = self.run_table.mutate(&self.run_key(id), |live| live.record.wait_for_vram(needs))? {
             waiters.fire();
         } else {
-            self.with_journal(|j| j.wait_for_vram(id, needs))?;
+            let record = self.with_journal(|j| j.wait_for_vram(id, needs))?;
+            self.ended(&record);
         }
         self.notify_activity();
         Ok(())
@@ -2119,6 +2121,9 @@ impl Engine {
         drop((progress, owned));
         flush.wait_or_say("what a run was bound to");
         self.notify_activity();
+        if let Ok(record) = &record {
+            self.ended(record);
+        }
         record
     }
 
@@ -2203,6 +2208,9 @@ impl Engine {
         }
         let record = self.write_preparation_end(id, outcome);
         self.end_observation(id);
+        if let Ok(record) = &record {
+            self.ended(record);
+        }
         record
     }
 
@@ -2313,6 +2321,7 @@ impl Engine {
             self.run_table.evict_flushed_top_level(&key);
         }
         self.notify_activity();
+        self.ended(&record);
         flushed.map(|()| record)
     }
 
@@ -2740,6 +2749,7 @@ impl Engine {
                 self.prune_if_parent_terminal(id);
             } else {
                 self.run_table.evict_flushed_top_level(&key);
+                self.ended(&record);
             }
         }
         flushed.map(|()| record)
@@ -2794,6 +2804,7 @@ impl Engine {
         }
         if record.state.terminal() {
             self.run_table.evict_flushed_top_level(&prior_key);
+            self.ended(&record);
         }
         flushed.map(|()| record)
     }
@@ -3536,9 +3547,7 @@ impl Engine {
         }
         crate::held_models::changed();
         self.notify_activity();
-        if let Some(settled) = self.settled.get().filter(|_| record.state.terminal() && record.invocation.parent.is_empty()) {
-            settled(&record);
-        }
+        self.ended(&record);
         // Owner decision (2026-12-16): All inputs, outputs, and prompts stay encrypted on disk on
         // the worker until explicitly deleted or evicted under disk pressure (never unlinked
         // immediately on terminal completion and never expired by a TTL timer).
@@ -3547,6 +3556,23 @@ impl Engine {
             if let Err(error) = self.erase_project(&scope.project_id, None, false) { tracing::warn!("a project whose folder is gone keeps its records here: {error}"); }
         }
         Ok(record)
+    }
+
+    /// `record` as written, the caller holding no lock of the engine's. If it ended and is a root, its outcome is made now, from what
+    /// this machine holds now, before other programs may write to its project's records (`Journal::said`). The scheduler's own thread does
+    /// this for a run it refuses, so the outcome of a run without a result may wait neither for that thread nor for another run.
+    fn ended(&self, record: &Execution) {
+        if !record.state.terminal() {
+            return;
+        }
+        if let Some(settled) = self.settled.get().filter(|_| record.invocation.parent.is_empty()) {
+            settled(record);
+        }
+        if record.invocation.local_private.is_some() {
+            if let Err(error) = self.with_journal_coalesced(|journal| Ok(journal.said(record))) {
+                tracing::warn!("other programs still can't write to a project's records: {error}");
+            }
+        }
     }
 
     /// Custody is durable before post-response cleanup; no terminal or public result yet. The dispatch loop finishes it once
@@ -4141,6 +4167,7 @@ impl Engine {
         self.flush_journal();
         let scope = self.current_vault_scope();
         let (mut changed, mut failed) = self.write_ends(true);
+        let mut settled = vec![];
         let owned = self.owned.lock();
         let mut remaining_unowned = 0usize;
         for record in self.read_journal(|journal| journal.active(usize::MAX))? {
@@ -4149,14 +4176,14 @@ impl Engine {
                 continue;
             }
             match self.with_journal_deferred(|journal| Self::settle_orphan(journal, &record.id)) {
-                Ok((true, flush)) => {
-                    changed = true;
+                Ok((Some(record), flush)) => {
                     if let Err(error) = flush.wait() {
                         remaining_unowned += 1;
                         crate::journal::missed(&mut failed, &record.id, &error);
                     }
+                    settled.push(record);
                 }
-                Ok((false, _)) => remaining_unowned += 1,
+                Ok((None, _)) => remaining_unowned += 1,
                 Err(error) => {
                     remaining_unowned += 1;
                     crate::journal::missed(&mut failed, &record.id, &error);
@@ -4167,7 +4194,8 @@ impl Engine {
             self.has_unowned_orphans.store(false, Ordering::Release);
         }
         drop(owned);
-        if changed {
+        settled.iter().for_each(|record| self.ended(record));
+        if changed || !settled.is_empty() {
             self.active.lock().unwrap().retain(|key, _| {
                 if key.scope != scope {
                     return true;
@@ -4197,7 +4225,7 @@ impl Engine {
                 continue;
             }
             let written = record.and_then(|record| match record.state {
-                State::Queued => self.write_preparation_end(&key.id, outcome).map(|_| true),
+                State::Queued => self.write_preparation_end(&key.id, outcome).map(|record| { self.ended(&record); true }),
                 // One stuck in the kernel runs nothing again (`settle`).
                 _ if all_ended(&processes) || platform::contain::all_stuck(&processes) => self.finish(&key.id, outcome).map(|_| {
                     self.prune_if_parent_terminal(&key.id);
@@ -4229,20 +4257,21 @@ impl Engine {
         }
     }
 
-    /// Ends or requeues active run `id`, which no process of this incarnation runs, once its own process has ended.
-    fn settle_orphan(journal: &mut Journal, id: &str) -> io::Result<bool> {
+    /// Ends or requeues active run `id`, which no process of this incarnation runs, once its own process has ended. Answers its record
+    /// if it did.
+    fn settle_orphan(journal: &mut Journal, id: &str) -> io::Result<Option<Execution>> {
         let record = journal.get(id)?;
         if !matches!(record.state, State::Starting | State::Running) {
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(pending) = record.pending_completion {
             // A known outcome is never requeued or replaced by owner loss.
             return match pending.exited() {
-                Ok(true) => journal.finish(id, pending.outcome).map(|_| true),
-                Ok(false) => Ok(false),
+                Ok(true) => journal.finish(id, pending.outcome).map(Some),
+                Ok(false) => Ok(None),
                 Err(error) => {
                     tracing::warn!("execution {id}: pending exit unproven: {error}");
-                    Ok(false)
+                    Ok(None)
                 }
             };
         }
@@ -4251,18 +4280,18 @@ impl Engine {
             Some(birth) if is_own_birth(birth) => (),
             Some(birth) => match birth.ended() {
                 Ok(true) => (),
-                Ok(false) => return Ok(false),
+                Ok(false) => return Ok(None),
                 Err(error) => {
                     tracing::warn!("execution {id}: cannot prove executor termination: {error}");
-                    return Ok(false);
+                    return Ok(None);
                 }
             },
         }
-        if record.state == State::Starting {
-            journal.requeue_unstarted(id)?;
+        let settled = if record.state == State::Starting {
+            journal.requeue_unstarted(id)?
         } else if record.cancel_actor.is_some() {
             // A journaled cancel ends it CANCELED, however it stopped.
-            journal.finish(id, Outcome::Canceled)?;
+            journal.finish(id, Outcome::Canceled)?
         } else {
             // One plain line for its user (cl-1268); how this incarnation knows, in its log.
             let failure = if record.process.is_none() {
@@ -4272,9 +4301,9 @@ impl Engine {
                 tracing::warn!(execution = %id, "owner lost before durable result custody; exact executor birth has ended; started work will not be replayed");
                 crate::journal::Failure::machine("machine_stopped", "<machine>'s worker stopped while this run was going, so the run did not finish. Run it again.")
             };
-            journal.finish(id, Outcome::Failed(failure))?;
-        }
-        Ok(true)
+            journal.finish(id, Outcome::Failed(failure))?
+        };
+        Ok(Some(settled))
     }
 
     fn bound_custody_inline(
@@ -4913,12 +4942,85 @@ mod tests {
         assert_eq!(engine.get(&run).unwrap().state, State::Failed);
     }
 
+    /// A folder that doesn't answer: whoever reads its marker waits for what `looked` returns.
+    #[cfg(unix)]
+    struct Silent(PathBuf);
+
+    #[cfg(unix)]
+    impl Silent {
+        fn at(folder: &Path) -> Self {
+            let silent = Self(folder.join(api::machine::LOCAL_PRIVATE_MARKER));
+            silent.again();
+            silent
+        }
+
+        fn again(&self) {
+            let _ = fs::remove_file(&self.0);
+            assert!(std::process::Command::new("mkfifo").arg(&self.0).status().unwrap().success());
+        }
+
+        fn looked(&self) -> fs::File {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let began = std::time::Instant::now();
+            loop {
+                match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0) {
+                    Ok(answer) => return answer,
+                    Err(why) => assert!(began.elapsed().as_secs() < 10, "nothing looked at the folder: {why}"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        /// The marker is a file with `held` from here on, for whoever looks next; the one who waits reads the same.
+        fn answers(&self, mut waiting: fs::File, held: &[u8]) {
+            let next = self.0.with_extension("next");
+            fs::write(&next, held).unwrap();
+            fs::rename(&next, &self.0).unwrap();
+            io::Write::write_all(&mut waiting, held).unwrap();
+        }
+    }
+
+    /// A check failed: whoever still waits is let go, so that the test ends.
+    #[cfg(unix)]
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _writer = fs::OpenOptions::new().read(true).write(true).open(&self.0);
+                let _ = fs::remove_file(&self.0);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Whether another project's runs end and go in, and packages are found, while a folder is silent.
+    #[cfg(unix)]
+    fn others_go_on<'a>(threads: &'a std::thread::Scope<'a, '_>, engine: &'a Engine, theirs: &'a str, other: &'a api::machine::LocalPrivateStorage) -> bool {
+        let (tell, told) = std::sync::mpsc::channel();
+        threads.spawn(move || {
+            engine.get(theirs).unwrap();
+            ends(engine, theirs);
+            goes_in(engine, "next", other);
+            let packages = tempfile::tempdir().unwrap();
+            assert!(crate::catalog::Catalog::new(packages.path()).unwrap().record(&"a".repeat(32)).is_err());
+            let _ = tell.send(());
+        });
+        told.recv_timeout(std::time::Duration::from_secs(10)).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn another_project(engine: &Engine, dir: &Path) -> (api::machine::LocalPrivateStorage, String) {
+        let beside = platform::durable::canonical(dir).unwrap().join("beside");
+        fs::create_dir(&beside).unwrap();
+        let other = project_open(&crate::uuid::simple().to_string(), &beside, 1);
+        let theirs = goes_in(engine, "theirs", &other);
+        (other, theirs)
+    }
+
     /// Of a project said to be gone, a folder doesn't answer: one it ran in or the one it's open in, as the machine is told or as the
     /// records are about to go. Other projects' runs are read, end and are accepted meanwhile.
     #[cfg(unix)]
     #[test]
     fn a_folder_that_never_answers_holds_up_no_other_project() {
-        use std::os::unix::fs::OpenOptionsExt as _;
         for (open, ending, answered) in [(false, false, 0), (false, true, 0), (true, false, 0), (true, false, 1)] {
             let (dir, engine, project, was, now) = a_project_to_move();
             let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
@@ -4926,58 +5028,50 @@ mod tests {
             fs::rename(&was, &now).unwrap();
             if ending { assert!(!engine.forget_project(&project, "actor").unwrap()); }
             project_open(&project, &now, 1);
-            let beside = platform::durable::canonical(dir.path()).unwrap().join("beside");
-            fs::create_dir(&beside).unwrap();
-            let other = project_open(&crate::uuid::simple().to_string(), &beside, 1);
-            let theirs = goes_in(&engine, "theirs", &other);
+            let (other, theirs) = another_project(&engine, dir.path());
 
             let held = fs::read(now.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
-            let marker = if open { &now } else { fs::create_dir(&was).unwrap(); &was }.join(api::machine::LOCAL_PRIVATE_MARKER);
-            // Whoever reads its marker waits for what `looked` returns.
-            let silence = || {
-                let _ = fs::remove_file(&marker);
-                assert!(std::process::Command::new("mkfifo").arg(&marker).status().unwrap().success());
-            };
-            let looked = || {
-                let began = std::time::Instant::now();
-                loop {
-                    match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&marker) {
-                        Ok(answer) => return answer,
-                        Err(why) => assert!(began.elapsed().as_secs() < 10, "nothing looked at the folder: {why}"),
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            };
-            silence();
+            let folder = if open { &now } else { fs::create_dir(&was).unwrap(); &was };
             std::thread::scope(|threads| {
+                let silent = Silent::at(folder);
                 let going = threads.spawn(|| {
                     if ending { ends(&engine, &run); }
                     !ending && engine.forget_project(&project, "actor").unwrap_or(false)
                 });
                 for _ in 0..answered {
-                    let unread = looked();
-                    silence();
+                    let unread = silent.looked();
+                    silent.again();
                     drop(unread);
                 }
-                let mut answer = looked();
-                let (tell, told) = std::sync::mpsc::channel();
-                threads.spawn(|| {
-                    let tell = tell;
-                    engine.get(&theirs).unwrap();
-                    ends(&engine, &theirs);
-                    goes_in(&engine, "next", &other);
-                    let _ = tell.send(());
-                });
-                let in_time = told.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
-                io::Write::write_all(&mut answer, &held).unwrap();
-                drop(answer);
+                let waiting = silent.looked();
+                let in_time = others_go_on(threads, &engine, &theirs, &other);
+                silent.answers(waiting, &held);
                 assert!(!going.join().unwrap());
                 assert!(in_time, "open: {open}, ending: {ending}, answered: {answered}");
             });
-            fs::remove_file(&marker).unwrap();
-            fs::write(&marker, &held).unwrap();
             assert_eq!(engine.get(&run).unwrap().state, State::Failed);
         }
+    }
+
+    /// Opened where it moved to while its earlier folder doesn't answer: it alone waits, and opens once that folder no longer holds it.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_opened_again_waits_for_its_earlier_folder_alone() {
+        let (dir, engine, project, was, now) = a_project_to_move();
+        project_open(&project, &was, 1);
+        let (other, theirs) = another_project(&engine, dir.path());
+        fs::rename(&was, &now).unwrap();
+        fs::create_dir(&was).unwrap();
+        std::thread::scope(|threads| {
+            let silent = Silent::at(&was);
+            let opening = threads.spawn(|| project_open(&project, &now, 1));
+            let waiting = silent.looked();
+            let in_time = others_go_on(threads, &engine, &theirs, &other);
+            silent.answers(waiting, b"");
+            opening.join().unwrap();
+            assert!(in_time);
+        });
+        assert!(crate::private_io::look(&project).held);
     }
 
     /// The clean-up a lock owes is done though the project was unlocked in another view since, and leaves it open there.

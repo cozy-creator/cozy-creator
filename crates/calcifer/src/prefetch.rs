@@ -995,11 +995,7 @@ pub(crate) fn default_qwen4_prepare_item() -> Option<v1::Predicted> {
         key: String::new(),
         spec: v1::RunSpec {
             kind: v1::RunKind::Call,
-            source: Some(v1::Source::Release(v1::Release {
-                package: builtin.package.to_owned(),
-                release: api::RELEASE.to_owned(),
-                ..Default::default()
-            })),
+            source: Some(v1::Source::Release(v1::Release::of(builtin.package, "", ""))),
             entrypoint: "ask".to_owned(),
             models: vec![v1::ModelChoice {
                 parameter: "ask.models.model".to_owned(),
@@ -1617,7 +1613,7 @@ mod demand_tests {
         match item.spec.source.as_ref() {
             Some(v1::Source::Release(rel)) => {
                 assert_eq!(rel.package, builtin.package);
-                assert_eq!(rel.release, api::RELEASE);
+                assert_eq!(rel.release, "", "a machine runs its own Cozy's");
             }
             other => panic!("expected release source, got {other:?}"),
         }
