@@ -1019,12 +1019,11 @@ async fn encode_h3_qwen3vl_on_request<'r>(
     for r in llm_refs {
         match r {
             TextEncodeRefMedia::Audio => {
+                // Qwen3-VL has no audio tower: `<Audio N>:` is text-only without `<__media__>`,
+                // matching `TextEncodeRefMedia::Video { has_audio: true }` below and
+                // `native_te_adapter.rs`.
                 audio_idx += 1;
                 formatted.push_str(&format!("<Audio {audio_idx}>: "));
-                media_items.push(req.stage_media(HostMedia::AudioPlaceholder {
-                    sample_rate: H3_AUDIO_SAMPLING_RATE,
-                    channels: 2,
-                })?);
             }
             TextEncodeRefMedia::Image(img) => {
                 pic_idx += 1;
