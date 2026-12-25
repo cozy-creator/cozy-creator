@@ -5,15 +5,22 @@ import { isProjectRetired, projectRetired } from "./transport"
 
 /** One thing a person did. The page already shows it; this is its way to Calcifer. */
 export interface Action<T = unknown> {
-  /** What it changes, by names of the page's own: it goes after what's queued before it that changes or needs any of that. */
+  /** What it changes, by names of the page's own: it goes after what's queued before it that changes any of that. */
   changes?: readonly string[]
-  /** What it uses as it was when this was done: it goes after what changes any of that, and is refused with what won't come (`giveUp`). */
-  needs?: readonly string[]
   /** What it only goes after: what changes that later may go before it. */
   after?: readonly string[]
-  /** What it can't be sent without: a file's bytes. Until that's there, only what changes, needs or comes after the same waits behind it. Asked
-   *  again with a refusal, which may only mean that it's gone since; nothing to wait for, and it's refused. */
+  /** What it can't be sent without: a file's bytes. Until they're there, only what changes or comes after the same waits behind it, and
+   *  what `uses` the project. Asked again with a refusal, which may only mean that they're gone since; nothing to wait for, and it's refused. */
   until?(refusal?: unknown): Promise<unknown> | undefined
+  /** The box or take it brings, as a person calls it: refused, all that `uses` the project after it is too. */
+  brings?: string
+  /** It uses the project as it is now, a render or a question to a chat: all before it goes first, and all after it later. It's never sent without
+   *  what one before it was to bring. By these names it can be taken back (`giveUp`). */
+  uses?: readonly string[]
+  /** It waits for nothing that waits: a cancel. */
+  atOnce?: boolean
+  /** A new name for what's still being made: it goes right after that, before all that says it. */
+  naming?: boolean
   /** The edit of the project's history it's part of. */
   edit?: string
   /** Local project privacy scope; never serialized or sent as authority. */
@@ -48,6 +55,8 @@ const LONGEST_PAUSE_MS = 5000
 /** Waiting this long on one is worth a word. */
 const SLOW_MS = 2000
 const HELD = "file_held"
+/** Why a render or a question wasn't sent: a file before it isn't with Calcifer. */
+export const FILE_NOT_SAVED = "file_not_saved"
 
 /** A try that didn't reach Calcifer, or whose answer never came back: the same ask goes again. */
 export function lost(error: unknown): boolean {
@@ -55,11 +64,11 @@ export function lost(error: unknown): boolean {
 }
 
 /** What a canvas uses of the queue. */
-export type OutboxPort = Pick<Outbox, "add" | "back" | "wait" | "owed" | "edits"> & { giveUp(error: unknown, things?: readonly string[]): void }
+export type OutboxPort = Pick<Outbox, "add" | "back" | "wait" | "owed" | "edits"> & { giveUp(error: unknown, name?: string): boolean }
 
 /**
  * Ordered, one at a time, for every project this tab has open: frontend first, then this, then the answer. What can't reach Calcifer waits here,
- * however long, and goes when it can; only an upload is overtaken, by what has nothing to do with it. It lives as long as the tab: leaving with
+ * however long, and goes when it can; only an upload is overtaken, by what doesn't use it. It lives as long as the tab: leaving with
  * something in it asks the browser's own question.
  */
 
@@ -90,7 +99,7 @@ export class Outbox {
         this.add({ ...action, get project() { return owned() } })
       },
       edits: () => this.edits(),
-      giveUp: (error, things) => this.giveUp(owned(), error, things),
+      giveUp: (error, name) => this.giveUp(owned(), error, name),
       back: () => this.back(),
       wait: (tries, signal) => this.wait(tries, signal),
     }
@@ -142,10 +151,20 @@ export class Outbox {
       return
     }
     if (action.view) this.queue = this.queue.filter((held) => held.view !== action.view || this.active.has(held))
-    this.queue.push(action)
+    this.queue.splice(this.placeOf(action), 0, action)
     this.hold(action, action.until?.())
     this.tell()
     void this.drain()
+  }
+
+  private placeOf({ naming, project, changes }: Action<any>): number {
+    if (!naming) return this.queue.length
+    const same = (held: Action<any> | undefined) => held?.project === project && held?.changes?.some((thing) => changes?.includes(thing))
+    const made = this.queue.findIndex(same)
+    if (made < 0) return this.queue.length
+    let at = made + 1
+    while (this.queue[at]?.naming && same(this.queue[at])) at++
+    return at
   }
 
   /** `action` isn't sent until `ready`. */
@@ -158,8 +177,7 @@ export class Outbox {
       },
       (error) => {
         if (!this.waiting.delete(action)) return
-        this.settle(action)
-        action.refused?.(error)
+        this.refuse(action, error)
         void this.drain()
       },
     )
@@ -169,15 +187,14 @@ export class Outbox {
   private held(): Set<Action<any>> {
     const held = new Set<Action<any>>()
     const changed = new Set<string>()
-    const used = new Set<string>()
     for (const action of this.queue) {
+      if (action.view || action.atOnce) continue
       const named = (things: readonly string[] = []) => things.map((thing) => `${action.project} ${thing}`)
-      const changes = named(action.changes)
-      const needs = named(action.needs)
-      if (!this.waiting.has(action) && !changes.some((thing) => changed.has(thing) || used.has(thing)) && ![...needs, ...named(action.after)].some((thing) => changed.has(thing))) continue
+      const before = [...held].filter(({ project }) => project === action.project)
+      const waits = this.waiting.has(action) || (action.uses ? before.length > 0 : before.some(({ uses }) => uses)) || named([...(action.changes ?? []), ...(action.after ?? [])]).some((thing) => changed.has(thing))
+      if (!waits) continue
       held.add(action)
-      for (const thing of changes) changed.add(thing)
-      for (const thing of needs) used.add(thing)
+      for (const thing of named(action.changes)) changed.add(thing)
     }
     return held
   }
@@ -187,16 +204,22 @@ export class Outbox {
     return this.queue.find((action) => !held.has(action))
   }
 
-  /** Refuses what of `project` needs any of `things`, which won't come. None said: whatever of it waits for what it needs. */
-  private giveUp(project: string | null, error: unknown, things?: readonly string[]) {
+  /** Takes back what `uses` `project` and isn't sent yet: by `name`, or all that waits. Whether there was any. */
+  private giveUp(project: string | null, error: unknown, name?: string): boolean {
     const held = this.held()
-    for (const action of [...this.queue]) {
-      if (action.project !== project || this.active.has(action)) continue
-      if (!(things ? action.needs?.some((thing) => things.includes(thing)) : action.needs && held.has(action))) continue
-      this.settle(action)
-      action.refused?.(error)
-    }
-    void this.drain()
+    const given = this.queue.filter((action) => action.project === project && action.uses && !this.active.has(action) && (name === undefined ? held.has(action) : action.uses.includes(name)))
+    for (const action of given) this.settle(action)
+    for (const action of given) action.refused?.(error)
+    if (given.length) void this.drain()
+    return given.length > 0
+  }
+
+  /** `action` is refused, and with what it was to bring, all that was to use the project after it. */
+  private refuse(action: Action<any>, error: unknown) {
+    const uses = action.brings ? this.queue.slice(this.queue.indexOf(action)).filter((later) => later.uses && later.project === action.project) : []
+    for (const one of [action, ...uses]) this.settle(one)
+    action.refused?.(error)
+    for (const one of uses) one.refused?.(new ApiError(409, { kind: "conflict", code: FILE_NOT_SAVED, message: `${action.brings} wasn't saved` }))
   }
 
   /** `action` is answered. */
@@ -274,9 +297,9 @@ export class Outbox {
           this.active.delete(action)
           return this.hold(action, again)
         }
+        if (was === undefined) return this.refuse(action, error)
         this.settle(action)
-        if (was === undefined) action.refused?.(error)
-        else action.done?.(was)
+        action.done?.(was)
         return
       }
       if (this.cancelled.has(action)) return

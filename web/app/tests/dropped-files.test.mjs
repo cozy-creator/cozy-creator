@@ -31,7 +31,7 @@ const vite = await createServer({
 after(() => vite.close())
 const load = (path) => vite.ssrLoadModule(`/src/${path}.ts`)
 const { CanvasStore } = await load("canvas/CanvasStore")
-const { sentFieldsOf } = await load("canvas/state/types")
+const { optimisticTakesOf, sentFieldsOf } = await load("canvas/state/types")
 const { Placer } = await load("canvas/place")
 const { Outbox } = await load("api/outbox")
 const { addPhotos } = await load("canvas/character/edit")
@@ -49,12 +49,13 @@ const picture = (name) => {
   return new File([bytes], name, { type: "image/png" })
 }
 const tool = { id: "t/img", label: "Img", name: "Img", makes: "image", fields: [{ field: "prompt", type: "prompt", label: "Prompt" }] }
-const card = (name, prompt) => ({ name, standing: "missing", kind: "image", noun: "version", tool: tool.id, versions: 0, status: "", fields: { prompt, node_kind: "image" }, etag: `of ${name}`, chosen: [] })
+const card = (name, prompt) => ({ name, standing: "missing", kind: "image", noun: "version", tool: tool.id, versions: 0, last_number: 0, status: "", fields: { prompt, node_kind: "image" }, etag: `of ${name}`, chosen: [] })
+const chat = { id: "t/chat", label: "Chat", name: "Chat", makes: "text", fields: [{ field: "prompt", type: "prompt", label: "Prompt" }, { field: "messages", type: "group", list: true, label: "Messages" }] }
 const main = { output: "image", field: "image", path: "files/a.png", sha256: "aa".repeat(32), width: 64, height: 64 }
-const hero = { name: "hero", standing: "current", kind: "image", noun: "version", versions: 1, prefixes: [{ number: 1, prefix: "aa", main }], version: 1, approved: 1, pinned: true, status: "", fields: { node_kind: "image" }, etag: "of hero", ...main }
+const hero = { name: "hero", standing: "current", kind: "image", noun: "version", versions: 1, last_number: 1, prefixes: [{ number: 1, prefix: "aa", main }], version: 1, approved: 1, pinned: true, status: "", fields: { node_kind: "image" }, etag: "of hero", ...main }
 
 describe("While a dropped file is on its way to Calcifer", () => {
-  let id, sent, drafts, uploads, refusal, called, answered, outbox, store, placer, assets
+  let id, sent, drafts, uploads, refusal, called, machines, answered, outbox, store, placer, assets
   const read = (list) => {
     const began = nextProjectOrder()
     store.applyState({ id, assets: (assets = list), entities: [], began, wholeBegan: began, heads: [`h${began}`] })
@@ -67,6 +68,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
     uploads = []
     refusal = undefined
     called = (name) => name
+    machines = ["m"]
     answered = Promise.resolve()
     const etags = new Map()
     const held = new Map(list.map(({ name, fields }) => [name, fields]))
@@ -90,7 +92,11 @@ describe("While a dropped file is on its way to Calcifer", () => {
         return { etag: etags.get(name) ?? "none", was, fields: { ...said, ...("timeline" in said && { timeline: null }) }, heads: [`h${made}`] }
       },
       newAsset: async (_, __, { name, fields }) => (sent.push(`new ${name}: ${fields.prompt ?? ""}`), { name, etag: `e${++made}` }),
-      render: async (_, names) => (sent.push(`render ${names}`), {}),
+      render: async (_, names, __, ___, { question, pickup }) => (sent.push(`render ${names}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
+      cancelRun: async ({ run }) => (sent.push(`cancel run ${run}`), {}),
+      cancelTakes: async (_, takes) => (sent.push(`cancel ${takes}`), {}),
+      cancelRender: async (_, names) => (sent.push(`cancel ${names}`), { canceled: [] }),
+      addVersion: async (_, name) => (sent.push(`add to ${name}`), { number: 3 }),
       import: async (_, __, { name, source }) => {
         sent.push(`import ${name}`)
         await answered
@@ -109,9 +115,9 @@ describe("While a dropped file is on its way to Calcifer", () => {
     }
     outbox = new Outbox()
     store = new CanvasStore(new Proxy(client, { get: (of, key) => of[key] ?? (async () => ({})), has: () => true }), outbox.scoped(() => store?.projectId ?? id, id), id, [], {
-      machines: () => ["m"], readAgain() {}, forget() {}, forgotten() {}, readWhole() {},
+      machines: () => machines, askMachine() {}, readAgain() {}, forget() {}, forgotten() {}, readWhole() {},
     })
-    store.addTools([tool])
+    store.addTools([tool, chat])
     store.attach(new Proxy({}, { get: (_, key) => (key === "getNodes" ? () => [] : key === "getViewport" ? () => ({ x: 0, y: 0, zoom: 1 }) : () => undefined) }))
     read(list)
     store.applyCanvas(Object.fromEntries(list.map(({ name }, i) => [name, { x: i * 400, y: 0, w: 240 }])), 0, 1)
@@ -140,6 +146,17 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.deepEqual(sent, ["shot: a cat", "shot: a big cat"])
     await landed()
     assert.deepEqual(sent.slice(2), ["import ref", "shot: a big cat <ref>", "render shot"])
+  })
+
+  it("is called what its name field says when a render is pressed with the field still open", async () => {
+    placer.add([picture("pic.png")], { x: 0, y: 500 })
+    await settled()
+    store.draft("pic", "a lamp")
+    await landed()
+    assert.deepEqual(sent, [])
+    store.run("shot")
+    await settled(150)
+    assert.deepEqual([sent, names()], [["import a_lamp", "render shot"], ["a_lamp", "shot"]])
   })
 
   it("renders nothing without it when it can't be saved, and no card names it", async () => {
@@ -184,7 +201,18 @@ describe("While a dropped file is on its way to Calcifer", () => {
     store.acceptName("ref", "hero")
     assert.deepEqual([names(), prompt()], [["hero", "shot"], "a dog <hero>"])
     await landed()
-    assert.deepEqual(sent.slice(1), ["import ref", "shot: a cat <hero>", "render shot", "shot: a dog <hero>", "rename ref hero"])
+    assert.deepEqual(sent.slice(1), ["import ref", "rename ref hero", "shot: a cat <hero>", "render shot", "shot: a dog <hero>"])
+  })
+
+  it("says another card by the name it was given meanwhile", async () => {
+    open(hero, card("shot", "<hero> runs"))
+    await drop()
+    store.setField("shot", "refs", ["<hero>", "<ref>"])
+    await settled()
+    store.draft("hero", "boy")
+    store.acceptName("hero", "boy")
+    await landed()
+    assert.deepEqual(sent, ['shot: ["<hero>"]', "rename hero boy", "import ref", 'shot: ["<boy>","<ref>"]'])
   })
 
   it("doesn't take another's box of that name for it", async () => {
@@ -222,14 +250,110 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.deepEqual(names(), ["ref_2", "shot"])
   })
 
-  it("keeps nothing else waiting: other cards that name the same box go on", async () => {
+  it("keeps no words waiting, but every render, and what's typed after one", async () => {
     open(hero, card("shot", "<hero> runs"), card("other", "<hero> sleeps"))
     await drop("shot")
-    store.run("other")
     store.setField("other", "prompt", "<hero> eats")
     store.setField("hero", "description", "a boy")
+    store.run("other")
+    store.setField("other", "prompt", "<hero> drinks")
     await settled()
-    assert.deepEqual(sent, ["shot: <hero> runs", "render other", "other: <hero> eats", "hero: a boy"])
+    assert.deepEqual(sent.splice(0), ["shot: <hero> runs", "other: <hero> eats", "hero: a boy"])
+    await landed()
+    assert.deepEqual(sent, ["import ref", "shot: <hero> runs <ref>", "render other", "other: <hero> drinks"])
+  })
+
+  it("renders with it where a text the card names does", async () => {
+    open({ ...card("cast", undefined), kind: "text", tool: undefined, fields: { text: "the man", node_kind: "text" } }, card("shot", "a street, <cast>"))
+    await drop()
+    store.setField("cast", "text", "the man <ref>")
+    store.run("shot")
+    await landed()
+    assert.deepEqual(sent, ["cast: the man", "import ref", "cast: the man <ref>", "render shot"])
+  })
+
+  it("never sends a render that's canceled meanwhile, and cancels another at once", async () => {
+    open({ ...card("shot", "a cat"), making: [12] })
+    await drop()
+    store.run("shot")
+    const { id: take } = optimisticTakesOf(store.get("shot"))[0]
+    store.cancelTake("shot", { id: "take-of-12", run: 12 })
+    await settled()
+    assert.deepEqual(sent.splice(0), ["cancel run 12"])
+    store.cancelTake("shot", { id: take })
+    assert.equal(store.get("shot").render.kind, "quiet")
+    store.run("shot")
+    store.cancelRender("shot")
+    await settled()
+    assert.deepEqual(sent.splice(0), ["cancel shot"])
+    await landed()
+    assert.deepEqual([sent, optimisticTakesOf(store.get("shot"))], [["import ref"], []])
+    await drop()
+    store.run("shot")
+    store.remove(["shot"])
+    await landed()
+    assert.deepEqual(sent, ["import ref", "import ref_2"], "nor one whose card is gone")
+  })
+
+  it("never takes one file for another, whatever Calcifer calls them", async () => {
+    called = (name) => (name === "ref" ? "ref_2" : "ref_3")
+    placer.add([picture("ref.png"), picture("ref.png")], { x: 0, y: 500 }, { placed: (names) => store.takeInto("shot", names) })
+    await settled()
+    assert.equal(prompt(), "a cat <ref> <ref_2>")
+    store.run("shot")
+    await landed()
+    await landed()
+    assert.deepEqual([prompt(), names()], ["a cat <ref_2> <ref_3>", ["ref_2", "ref_3", "shot"]])
+    assert.equal(sent.filter((line) => /^shot|^render/.test(line)).slice(-2).join("; "), "shot: a cat <ref_2> <ref_3>; render shot")
+  })
+
+  describe("a chat's question", () => {
+    const typed = () => store.valueOf("talk", "prompt")
+    const ask = async (words, on = ["m"]) => {
+      open({ ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } }, { ...hero, name: "clip" })
+      await drop()
+      store.setDraft("talk", "prompt", "")
+      machines = on
+      store.ask("talk", words, undefined)
+      await settled()
+      assert.deepEqual(sent.filter((line) => line.startsWith("render")), [])
+    }
+    it("goes with its picture, by the name it has then", async () => {
+      await ask("what's this? <ref>")
+      called = (name) => `${name}_2`
+      await landed()
+      assert.deepEqual([sent.at(-1), store.get("talk").ui.chat.sent.map(({ asked }) => asked.text)], ["render talk: what's this? <ref_2>", ["what's this? <ref_2>"]])
+    })
+    it("is asked so too, or is back, where it waits for a computer to be picked", async () => {
+      for (const [saved, waits, back] of [[true, "what's this? <ref_2>", ""], [false, undefined, "what's this?"]]) {
+        await ask("what's this? <ref>", [])
+        called = (name) => `${name}_2`
+        if (!saved) refusal = new ApiError(507, { kind: "capacity", code: "disk_full", message: "The disk is full" })
+        await landed()
+        assert.deepEqual([store.get("talk").ui.waiting?.question, typed()], [waits, back])
+        await store.save("talk")
+      }
+    })
+    it("is back where it was written when a file isn't saved", async () => {
+      await ask("what's this? <ref> <clip>")
+      store.setDraft("talk", "prompt", "and that?")
+      refusal = new ApiError(507, { kind: "capacity", code: "disk_full", message: "The disk is full" })
+      await landed()
+      assert.deepEqual([typed(), sent.filter((line) => line.startsWith("render")), store.get("talk").ui.chat.sent], ["what's this? <clip>\n\nand that?", [], []])
+      await store.save("talk")
+    })
+  })
+
+  it("goes on from a video's take that's still on its way, by the number it gets", async () => {
+    open({ ...hero, name: "clip" }, card("shot", "a cat"))
+    const upload = Promise.withResolvers()
+    store.dropVersion(store.get("clip").id, "two.png", { output: "image", field: "image", width: 64, height: 64 }, { file: {} }, async () => (await upload.promise, `sha256:${"cc".repeat(32)}`))
+    store.run("shot", { pickup: { take: "<clip.2>", out_frame: 0 } })
+    await settled()
+    assert.deepEqual(sent, [])
+    upload.resolve()
+    await settled()
+    assert.deepEqual(sent, ["add to clip", "render shot from <clip.3>"])
   })
 
   it("leaves its name out of what a page that goes says last", async () => {

@@ -35,7 +35,7 @@ function mediaOf(file: File): MediaKind {
 function assetOf(kind: MediaKind, sha256: string, { width, height, duration_ms }: Omit<Read, "file">): Asset {
   const main = { output: kind, field: kind, path: "", sha256, width, height, duration_ms }
   const fields = kind === "file" ? undefined : { node_kind: kind }
-  return { name: "", standing: "current", kind, noun: kind === "video" ? "take" : "version", versions: 1, prefixes: [{ number: 1, prefix: "", main }], version: 1, approved: 1, pinned: true, status: "", fields, ...main }
+  return { name: "", standing: "current", kind, noun: kind === "video" ? "take" : "version", versions: 1, last_number: 1, prefixes: [{ number: 1, prefix: "", main }], version: 1, approved: 1, pinned: true, status: "", fields, ...main }
 }
 
 export interface Hooks {
@@ -48,7 +48,7 @@ export interface Hooks {
 /**
  * One act, from the drop to a constant in the project. The element is there at once, an asset like any other with its file shown from here
  * (`PageFiles`); its name and its bytes go on side by side, and `POST imports` goes when both are ready. What's done meanwhile goes on past it,
- * but for what changes or needs it (`Outbox`). A tab closed before that leaves nothing in the project.
+ * but for what changes it, and what a person sends (`Outbox`). A tab closed before that leaves nothing in the project.
  */
 export class Placer {
   private store: CanvasStore
