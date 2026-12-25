@@ -12253,8 +12253,14 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(what, bytes as u64, e))
         };
         if !keep_quant && target_quant_scratch > 0 {
-            state.quant_act_scratch = Some(scratch(target_quant_scratch, "prepare_cuda_quant_scratch")?);
-            self.stats.total_device_allocations = self.stats.total_device_allocations.saturating_add(1);
+            match scratch(target_quant_scratch, "prepare_cuda_quant_scratch") {
+                // Where no steps are merged it only saves time, and no plan is given up for that.
+                Err(_) if decode_reserved == 0 && planned_quant_scratch == 0 => {}
+                buf => {
+                    state.quant_act_scratch = Some(buf?);
+                    self.stats.total_device_allocations = self.stats.total_device_allocations.saturating_add(1);
+                }
+            }
         }
 
         room.turn(planned.fused_out_bytes);
