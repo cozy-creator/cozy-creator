@@ -10,6 +10,9 @@ if os.environ.get("RELEASED", "0.29.0"): # as "rc" the released one, and as "min
 import signal
 from lib import *
 HOMES = {side: Home("home-" + side, os.environ[f"COZY_{side.upper()}"]) for side in ("rc", "mine")}; (T / "projects").mkdir(exist_ok=True)
+class Own:
+    """A plain project as 0.29.0 makes one too: it knows no `--no-open`."""
+    def __init__(s, h, name): s.h = h; s.dir = T / "projects" / name; o = h.cozy("new", s.dir, "--unencrypted", "--json"); check(f"{name}: created", o.code == 0, o)
 def note(p, name, size):
     o = subprocess.run([p.h.binary, "apply", "-f", "-"], cwd=p.dir, env=p.h.env(), input=f'{name}:\n  kind: text\n  text: "{name} {"x" * size}"\n', text=True, capture_output=True, timeout=90); return o.returncode, (o.stdout + o.stderr)[-400:]
 def index(p):
@@ -21,7 +24,7 @@ def log(p): f = p.dir / "project.db-wal"; return f.stat().st_size / 1e6 if f.exi
 most = {}
 for h in HOMES.values(): h.start()
 for how, burst, pause in (("bursts of ten", 10, .7), ("bursts of three", 3, .3), ("one after the other", 10, 0)):
-    PS = {side: Project(h, f"{side}-{how}".replace(" ", "-"), True) for side, h in HOMES.items()}; began = time.time(); sizes = {side: [] for side in PS}; n = 0
+    PS = {side: Own(h, f"{side}-{how}".replace(" ", "-")) for side, h in HOMES.items()}; began = time.time(); sizes = {side: [] for side in PS}; n = 0
     while time.time() - began < 100:
         n += 1
         for side, p in PS.items():
