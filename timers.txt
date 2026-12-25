@@ -140,6 +140,7 @@ crates/cozy-eval/src/runner.rs | run_command_with_timeout#2 | recv_timeout | 2s 
 crates/cozy-eval/src/runner.rs | run_command_with_timeout#3 | recv_timeout | 250ms | n | sampling cadence slice for eval command output
 crates/cozy-eval/src/runner.rs | run_command_with_timeout#4 | recv_timeout | 250ms | n | sampling cadence slice for eval command output
 crates/cozy-journeys/src/harness.rs | http_client | timeout | 15s | a | per-request HTTP timeout when verifying live Calcifer project page responds HTTP 200
+crates/cozy-runtime/src/child_dispatch.rs | IpcChildDispatcher::submit_wire | recv_timeout | 50ms | n | wake backstop to observe external raw AtomicBool cancel flag while awaiting multiplexed child completion
 crates/cozy-runtime/src/model_need.rs | InFlight::wait | wait_timeout | 15ms | n | condvar wake slice to observe cancellation while awaiting model fetch
 crates/cozy-runtime/src/model_need.rs | IpcObjectFetcher::run_rpc | recv_timeout | 15ms | n | channel wake slice to observe cancellation while awaiting engine object RPC
 crates/cozy-runtime/src/quantize.rs | execute | recv_timeout | 250ms | n | sampling cadence slice forwarding quantization progress frames
@@ -154,6 +155,7 @@ crates/engine/src/ahead.rs | put | elapsed_cmp | ADOPTABLE | n | speculative pre
 crates/engine/src/api/cozy1.rs | session | tokio::sleep_until | dyn | c | session heartbeat / keepalive wake deadline
 crates/engine/src/api/server.rs | booting | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
 crates/engine/src/api/server.rs | serve_http | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
+crates/engine/src/device_executor.rs | DeviceExecutor::connect | set_write_timeout | WORKER_WRITE_TIMEOUT | a | single-call worker IPC socket write silence bound preventing stalled worker deadlock
 crates/engine/src/device_executor.rs | DeviceExecutor::exchange_inner | set_read_timeout | sample_interval | n | IPC read slice to wake and sample executor liveness meters (never kills on slice)
 crates/engine/src/device_executor.rs | DeviceExecutor::exchange_observed | set_read_timeout | None | n | restore blocking socket read after observed exchange
 crates/engine/src/execution.rs | Engine::accept_runs | elapsed_cmp | 100ms | n | status frame coalescing cadence on run acceptance
@@ -193,6 +195,7 @@ crates/engine/src/reclaim.rs | wait_asked_or_stopped | wait_timeout_while | most
 crates/engine/src/runs.rs | Runs::prepare | elapsed_cmp | 250ms | n | progress frame throttle during run preparation
 crates/engine/src/runs.rs | Runs::publish | elapsed_cmp | 250ms | n | progress frame throttle during output publish
 crates/engine/src/runs/read.rs | Runs::log_page | instant_deadline | LOOK_AGAIN | n | how long a quiet run's log is waited on before its record is read again
+crates/engine/src/scheduler/shell.rs | Reactor::on_worker_spawned | set_write_timeout | WORKER_WRITE_TIMEOUT | a | single-call worker IPC socket write silence bound preventing reactor deadlock on stalled worker
 crates/engine/src/sealed_vault.rs | SealedVaultManager::open | wait_timeout_while | JOURNAL_COALESCE_INTERVAL | n | background coalescing window batching dirty sealed journal flushes
 crates/engine/src/service.rs | Service::free_executor_holds | instant_deadline | RELEASE_WAIT | e | brief post-shutdown grace for stopped executors to release store holds
 crates/engine/src/service.rs | Service::reclaim_loop | elapsed_cmp | SWEEP_EVERY | n | periodic reclaim loop cadence

@@ -322,6 +322,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             digest: "sha256:abc".into(),
             length: 15,
             order: 0,
+            ..InputFile::default()
         },
     );
     write_frame(

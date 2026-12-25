@@ -327,6 +327,7 @@ pub(crate) fn resume(runs: &Arc<crate::runs::Runs>) -> std::io::Result<()> {
 
 pub(crate) fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
     runs.service.engine.interrupt_preparations(project)?;
+    runs.service.engine.mark_reconcile_needed();
     resume_scope(runs, Some(project))
 }
 
